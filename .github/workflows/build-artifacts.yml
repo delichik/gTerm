@@ -107,7 +107,7 @@ jobs:
         run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Import macOS signing certificate
-        if: runner.os == 'macOS' && secrets.MACOS_CERT_P12_BASE64 != ''
+        if: runner.os == 'macOS'
         shell: bash
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
@@ -115,6 +115,10 @@ jobs:
           MACOS_API_KEY_P8_BASE64: ${{ secrets.MACOS_API_KEY_P8_BASE64 }}
         run: |
           set -euo pipefail
+          if [ -z "${MACOS_CERT_P12_BASE64:-}" ]; then
+            echo "MACOS_CERT_P12_BASE64 not set; skipping macOS signing certificate import."
+            exit 0
+          fi
           keychain="$RUNNER_TEMP/gterm-signing.keychain-db"
           cert_p12="$RUNNER_TEMP/gterm-cert.p12"
           keychain_pass=$(openssl rand -hex 24)
