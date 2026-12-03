@@ -123,13 +123,35 @@ pub struct InstallerContext<'a> {
     pub root: &'a Path,
     pub out_dir: &'a Path,
     pub work_dir: &'a Path,
+    /// Host entry executable (`gterm`; headless, spawns the GUI Shell child).
     pub binary: &'a Path,
+    /// Thin role executables shipped beside [`Self::binary`] (GUI Shell /
+    /// SessionWorker / MCP daemon).
+    pub role_binaries: &'a [PathBuf],
     pub version: &'a str,
     pub target: &'a str,
     pub target_os: TargetOs,
     pub arch: Arch,
     /// Artifact base name without extension, e.g. `yshell-v0.1.0-linux-x86_64`.
     pub name: String,
+}
+
+impl InstallerContext<'_> {
+    /// Resolve the role executables as absolute paths for a packaging template.
+    fn role_binary_paths(&self) -> Result<[String; 3]> {
+        let [shell, worker, daemon] = self.role_binaries else {
+            bail!(
+                "expected {} role binaries next to {}",
+                crate::dist::ROLE_BINARY_NAMES.len(),
+                self.binary.display()
+            );
+        };
+        Ok([
+            absolute_path(shell)?,
+            absolute_path(worker)?,
+            absolute_path(daemon)?,
+        ])
+    }
 }
 
 /// Check that a format can be produced for `os` on this host, with an install
@@ -186,23 +208,41 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
     // `resolve_fonts_dir()`; without them the binary panics at startup.
     let fonts_dir = work.join("fonts");
     crate::dist::copy_shipped_fonts_public(ctx.root, &fonts_dir)?;
+    // Ship themes beside the exe (`INSTALLFOLDER\themes\`) for
+    // `resolve_shipped_themes_dir()`.
+    let themes_dir = work.join("themes");
+    crate::dist::copy_shipped_themes_public(ctx.root, &themes_dir)?;
 
-    let template = ctx.root.join("packaging/windows/yshell.wxs");
+    let template = ctx.root.join("packaging/windows/gterm.wxs");
+    let version = msi_version(ctx.version);
+    let binary_path = absolute_path(ctx.binary)?;
+    let [shell_bin, worker_bin, daemon_bin] = ctx.role_binary_paths()?;
+    let readme = absolute_path(&ctx.root.join("README.md"))?;
+    let license = absolute_path(&ctx.root.join("LICENSE"))?;
+    let license_rtf = absolute_path(&license_rtf_path)?;
+    let fonts = absolute_path(&fonts_dir)?;
+    let themes = absolute_path(&themes_dir)?;
+    let icon = absolute_path(&ctx.root.join("assets/icons/gterm.ico"))?;
     let rendered = render_template(
         &template,
         &[
-            ("@VERSION@", &msi_version(ctx.version)),
-            ("@BINARY@", &absolute_path(ctx.binary)?),
-            ("@README@", &absolute_path(&ctx.root.join("README.md"))?),
-            ("@LICENSE@", &absolute_path(&ctx.root.join("LICENSE"))?),
-            ("@LICENSE_RTF@", &absolute_path(&license_rtf_path)?),
-            ("@FONTS_DIR@", &absolute_path(&fonts_dir)?),
+            ("@VERSION@", version.as_str()),
+            ("@BINARY@", binary_path.as_str()),
+            ("@SHELL_BIN@", shell_bin.as_str()),
+            ("@SESSION_WORKER_BIN@", worker_bin.as_str()),
+            ("@MCP_DAEMON_BIN@", daemon_bin.as_str()),
+            ("@README@", readme.as_str()),
+            ("@LICENSE@", license.as_str()),
+            ("@LICENSE_RTF@", license_rtf.as_str()),
+            ("@FONTS_DIR@", fonts.as_str()),
+            ("@THEMES_DIR@", themes.as_str()),
+            ("@ICON@", icon.as_str()),
         ],
     )?;
-    let source = work.join("yshell.wxs");
+    let source = work.join("gterm.wxs");
     fs::write(&source, rendered)?;
 
-    let object = work.join("yshell.wixobj");
+    let object = work.join("gterm.wixobj");
     let mut compile = Command::new(&candle);
     compile
         .args(["-nologo", "-arch"])
@@ -243,20 +283,33 @@ fn dmg(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
 
         let stage = ctx.work_dir.join("dmg");
         recreate_dir(&stage)?;
-        let app = stage.join("YShell.app");
+        let app = stage.join("gTerm.app");
         let macos_dir = app.join("Contents/MacOS");
         let resources_dir = app.join("Contents/Resources");
         fs::create_dir_all(&macos_dir)?;
         fs::create_dir_all(&resources_dir)?;
 
-        copy_file(ctx.binary, &macos_dir.join("yshell"), true)?;
-        // Beside the binary (`Contents/MacOS/fonts`) for `resolve_fonts_dir()`.
-        crate::dist::copy_shipped_fonts_public(ctx.root, &macos_dir.join("fonts"))?;
+        copy_file(ctx.binary, &macos_dir.join("gterm"), true)?;
+        // The Host entry (`gterm`) spawns these role executables as siblings.
+        let mut staged_helpers = Vec::with_capacity(ctx.role_binaries.len());
+        for role in ctx.role_binaries {
+            let name = role
+                .file_name()
+                .with_context(|| format!("{} has no file name", role.display()))?;
+            let dest_bin = macos_dir.join(name);
+            copy_file(role, &dest_bin, true)?;
+            staged_helpers.push(dest_bin);
+        }
+        // Keep non-executable assets in `Contents/Resources/` (`resolve_fonts_dir()`
+        // and `resolve_shipped_themes_dir()` check `../Resources/` for `.app`
+        // bundles) so Apple codesign/notarization does not reject `Contents/MacOS/`.
+        crate::dist::copy_shipped_fonts_public(ctx.root, &resources_dir.join("fonts"))?;
+        crate::dist::copy_shipped_themes_public(ctx.root, &resources_dir.join("themes"))?;
 
-        let icon_source = ctx.root.join("assets/icons/yshell.icns");
+        let icon_source = ctx.root.join("assets/icons/gterm.icns");
         let icon_entry = if icon_source.is_file() {
-            copy_file(&icon_source, &resources_dir.join("yshell.icns"), false)?;
-            "  <key>CFBundleIconFile</key>\n  <string>yshell</string>\n".to_string()
+            copy_file(&icon_source, &resources_dir.join("gterm.icns"), false)?;
+            "  <key>CFBundleIconFile</key>\n  <string>gterm</string>\n".to_string()
         } else {
             String::new()
         };
@@ -276,6 +329,15 @@ fn dmg(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
             false,
         )?;
 
+        let sign_config = crate::macos_sign::sign_app_bundle(&app, &staged_helpers)?;
+        if !sign_config.is_developer_id() {
+            copy_file(
+                &ctx.root.join("packaging/macos/README-macOS.txt"),
+                &stage.join("README-macOS.txt"),
+                false,
+            )?;
+        }
+
         {
             use std::os::unix::fs::symlink;
             let applications = stage.join("Applications");
@@ -287,12 +349,13 @@ fn dmg(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         let mut command = Command::new(hdiutil);
         command
             .args(["create", "-volname"])
-            .arg(format!("YShell {}", short_version(ctx.version)))
+            .arg(format!("gTerm {}", short_version(ctx.version)))
             .arg("-srcfolder")
             .arg(&stage)
             .args(["-ov", "-format", "UDZO"])
             .arg(&dest);
         context::run(command)?;
+        crate::macos_sign::sign_and_notarize_dmg(&dest, &sign_config)?;
         Ok(dest)
     }
 }
@@ -346,10 +409,31 @@ fn rpm(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         fs::create_dir_all(top.join(dir))?;
     }
     let sources = top.join("SOURCES");
-    copy_file(ctx.binary, &sources.join("yshell"), true)?;
+    copy_file(ctx.binary, &sources.join("gterm"), true)?;
+    // Role executables must sit in /usr/bin beside `gterm` (sibling lookup).
+    for role in ctx.role_binaries {
+        let name = role
+            .file_name()
+            .with_context(|| format!("{} has no file name", role.display()))?;
+        copy_file(role, &sources.join(name), true)?;
+    }
     copy_file(
-        &ctx.root.join("packaging/linux/yshell.desktop"),
-        &sources.join("yshell.desktop"),
+        &ctx.root.join("packaging/linux/gterm.desktop"),
+        &sources.join("gterm.desktop"),
+        false,
+    )?;
+    for sz in ["16x16", "32x32", "48x48", "128x128", "256x256", "512x512"] {
+        let icon_dest = sources.join("icons").join(sz);
+        fs::create_dir_all(&icon_dest)?;
+        copy_file(
+            &ctx.root.join(format!("assets/icons/linux/{sz}/gterm.png")),
+            &icon_dest.join("gterm.png"),
+            false,
+        )?;
+    }
+    copy_file(
+        &ctx.root.join("assets/icons/svg/gterm.svg"),
+        &sources.join("gterm.svg"),
         false,
     )?;
     copy_file(&ctx.root.join("LICENSE"), &sources.join("LICENSE"), false)?;
@@ -359,17 +443,18 @@ fn rpm(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         false,
     )?;
     crate::dist::copy_shipped_fonts_public(ctx.root, &sources.join("fonts"))?;
+    crate::dist::copy_shipped_themes_public(ctx.root, &sources.join("themes"))?;
 
     let (version, release) = rpm_version(ctx.version);
     let spec = render_template(
-        &ctx.root.join("packaging/linux/yshell.spec.in"),
+        &ctx.root.join("packaging/linux/gterm.spec.in"),
         &[
             ("@VERSION@", &version),
             ("@RELEASE@", &release),
             ("@ARCH@", ctx.arch.rpm()),
         ],
     )?;
-    let spec_path = top.join("SPECS/yshell.spec");
+    let spec_path = top.join("SPECS/gterm.spec");
     fs::write(&spec_path, spec)?;
 
     let mut command = Command::new(&rpmbuild);
@@ -638,8 +723,8 @@ mod tests {
     #[test]
     fn msi_wxs_ships_fonts_beside_the_executable() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let wxs = fs::read_to_string(root.join("packaging/windows/yshell.wxs"))
-            .expect("read packaging/windows/yshell.wxs");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
         assert!(
             wxs.contains("@FONTS_DIR@"),
             "MSI template must take a staged fonts directory"
@@ -649,12 +734,90 @@ mod tests {
             "MSI must install fonts next to the exe (resolve_fonts_dir)"
         );
         assert!(
-            wxs.contains("ComponentRef Id=\"YShellFonts\""),
+            wxs.contains("ComponentRef Id=\"GTermFonts\""),
             "MSI feature must include the fonts component"
         );
         assert!(
             wxs.contains("DejaVuSansMono.ttf"),
             "MSI must package the primary DejaVu face"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_ships_themes_beside_the_executable() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+        assert!(
+            wxs.contains("@THEMES_DIR@"),
+            "MSI template must take a staged themes directory"
+        );
+        assert!(
+            wxs.contains("Name=\"themes\""),
+            "MSI must install themes next to the exe (resolve_shipped_themes_dir)"
+        );
+        assert!(
+            wxs.contains("ComponentRef Id=\"GTermThemes\""),
+            "MSI feature must include the themes component"
+        );
+        assert!(
+            wxs.contains("yshell-default.toml"),
+            "MSI must package the default terminal theme"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_installs_every_role_executable_beside_the_host_entry() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+        assert!(
+            wxs.contains("@BINARY@"),
+            "MSI template must install the Host entry executable"
+        );
+        assert!(
+            wxs.contains("@ICON@") && wxs.contains("gterm.exe"),
+            "MSI template must configure the gterm.exe icon and shortcut"
+        );
+        for (placeholder, component) in [
+            ("@SHELL_BIN@", "GTermUiExecutable"),
+            ("@SESSION_WORKER_BIN@", "GTermSessionWorkerExecutable"),
+            ("@MCP_DAEMON_BIN@", "GTermMcpDaemonExecutable"),
+        ] {
+            assert!(
+                wxs.contains(placeholder),
+                "MSI template must install {placeholder}"
+            );
+            assert!(
+                wxs.contains(&format!("Component Id=\"{component}\"")),
+                "MSI must define the {component} component"
+            );
+            assert!(
+                wxs.contains(&format!("ComponentRef Id=\"{component}\"")),
+                "MSI feature must reference {component}"
+            );
+        }
+        assert!(
+            !wxs.contains("@HOST_BIN@") && !wxs.contains("GTermHostExecutable"),
+            "gterm.exe is the Host entry; there is no separate gterm-host binary"
+        );
+    }
+
+    #[test]
+    fn macos_first_launch_docs_include_recursive_quarantine_command() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dmg_readme = fs::read_to_string(root.join("packaging/macos/README-macOS.txt"))
+            .expect("read packaging/macos/README-macOS.txt");
+        assert!(
+            dmg_readme.contains("xattr -dr com.apple.quarantine /Applications/gTerm.app"),
+            "DMG guide must document recursive quarantine removal for gTerm.app"
+        );
+
+        let portable = fs::read_to_string(root.join("packaging/PORTABLE.txt"))
+            .expect("read packaging/PORTABLE.txt");
+        assert!(
+            portable.contains("xattr -dr com.apple.quarantine"),
+            "PORTABLE.txt must document recursive quarantine removal for all role binaries"
         );
     }
 }

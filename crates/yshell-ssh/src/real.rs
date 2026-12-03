@@ -9,7 +9,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ssh2::{Channel, KeyboardInteractivePrompt, MethodType, Session};
 
@@ -242,6 +242,8 @@ pub struct RealConnectionAttempt {
     /// Server advertised authentication methods learned after the handshake
     /// (`None` = not queried yet or the server did not return a list).
     pub auth_methods: Option<AuthMethods>,
+    /// Wall clock anchor for per-stage timings in the connection log.
+    started_at: Instant,
 }
 
 #[derive(Debug)]
@@ -262,6 +264,10 @@ struct RealNativeShellSession {
     channel: Channel,
     closed: bool,
     disconnect_reported: bool,
+    opened_at: Instant,
+    last_activity: Instant,
+    first_output_logged: bool,
+    pending_error: Option<SshError>,
 }
 
 impl RealSshAdapter {
@@ -510,10 +516,104 @@ const LIBSSH2_ERROR_METHOD_NONE: i32 = -17;
 const LIBSSH2_ERROR_AUTHENTICATION_FAILED: i32 = -18;
 const LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED: i32 = -19;
 const LIBSSH2_ERROR_METHOD_NOT_SUPPORTED: i32 = -33;
+const LIBSSH2_ERROR_EAGAIN: i32 = -37;
 
 /// Seconds of idle SSH I/O before libssh2 sends a keepalive probe.
 /// Matches common client defaults (OpenSSH `ServerAliveInterval` style).
 const NATIVE_SSH_KEEPALIVE_INTERVAL_SECS: u32 = 15;
+
+/// Upper bound for graceful channel/session close during disconnect.
+/// Interactive shells clear the session timeout to 0 (infinite), so switching
+/// back to blocking mode without a finite timeout can hang indefinitely on a
+/// dead or half-open TCP connection.
+const NATIVE_SSH_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Cap how many bytes a single `poll_output` drain buffers so a fast remote
+/// producer cannot balloon memory or starve control writes like `Ctrl+C`.
+const MAX_DRAIN_BYTES_PER_POLL: usize = 64 * 1024;
+
+fn should_send_keepalive(last_activity: Instant, now: Instant, interval: Duration) -> bool {
+    now.saturating_duration_since(last_activity) >= interval
+}
+
+fn describe_channel_read_failure(
+    stream_name: &str,
+    io_error: &io::Error,
+    ssh2_detail: Option<&str>,
+) -> String {
+    match ssh2_detail {
+        Some(detail) if !detail.is_empty() => {
+            format!("failed while reading SSH {stream_name}: {io_error} ({detail})")
+        }
+        _ => format!("failed while reading SSH {stream_name}: {io_error}"),
+    }
+}
+
+fn format_channel_read_error(
+    session: &Session,
+    channel: &Channel,
+    stream_name: &str,
+    io_error: &io::Error,
+    opened_at: Instant,
+) -> SshError {
+    let last_error = ssh2::Error::last_session_error(session);
+    let eof = channel.eof();
+    let exit_status = channel.exit_status().ok();
+    let elapsed_ms = opened_at.elapsed().as_millis();
+    let ssh2_detail = last_error.as_ref().map(ToString::to_string);
+    tracing::warn!(
+        target: "yshell::ssh",
+        stream = stream_name,
+        io_kind = ?io_error.kind(),
+        io_error = %io_error,
+        ssh2_code = ?last_error.as_ref().map(ssh2::Error::code),
+        ssh2_message = last_error.as_ref().map(ssh2::Error::message).unwrap_or(""),
+        eof,
+        exit_status,
+        elapsed_ms,
+        "ssh channel read failed"
+    );
+    SshError::new(
+        SshErrorKind::Io,
+        describe_channel_read_failure(stream_name, io_error, ssh2_detail.as_deref()),
+    )
+}
+
+fn resize_nonblocking_pty(channel: &mut Channel, size: PtySize) -> SshResult<()> {
+    let mut retries = 0u32;
+    loop {
+        match channel.request_pty_size(
+            size.columns as u32,
+            size.rows as u32,
+            Some(size.pixel_width as u32),
+            Some(size.pixel_height as u32),
+        ) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.code() == ssh2::ErrorCode::Session(LIBSSH2_ERROR_EAGAIN) => {
+                retries += 1;
+                if retries > 500 {
+                    return Err(SshError::new(
+                        SshErrorKind::Channel,
+                        format!(
+                            "SSH PTY resize to {}x{} stalled waiting for backpressure to clear",
+                            size.columns, size.rows
+                        ),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => {
+                return Err(SshError::new(
+                    SshErrorKind::Channel,
+                    format!(
+                        "failed to resize SSH PTY to {}x{}: {error}",
+                        size.columns, size.rows
+                    ),
+                ));
+            }
+        }
+    }
+}
 
 fn ssh2_error_code(error: &ssh2::Error) -> Option<i32> {
     match error.code() {
@@ -577,6 +677,21 @@ fn finish_native_auth_call(
         cancelled,
         prompt_log,
     } = call;
+    // Log the server's actual answer (libssh2 code + message) next to the
+    // method we offered. A bare "invalid credentials" in the UI cannot tell a
+    // wrong password from a server that silently disallows password auth.
+    if let Some(error) = outcome.as_ref().err() {
+        tracing::warn!(
+            target: "yshell::ssh",
+            method = kind.label(),
+            code = ?error.code(),
+            error = %error,
+            cancelled,
+            server_auth_banner = %session.banner().unwrap_or(""),
+            elapsed_ms = attempt.started_at.elapsed().as_millis(),
+            "ssh authentication failed"
+        );
+    }
     let detail = if cancelled {
         "native keyboard-interactive authentication was cancelled by the user".to_owned()
     } else {
@@ -746,11 +861,19 @@ impl ShellSession for RealShellSessionPlaceholder {
     }
 
     fn poll_output(&mut self) -> SshResult<Vec<u8>> {
-        self.refresh_transport_state();
+        if let Some(chunk) = self.pending_output.pop_front() {
+            return Ok(chunk);
+        }
         match &mut self.transport {
-            RealShellTransport::Scaffold => Ok(self.pending_output.pop_front().unwrap_or_default()),
+            RealShellTransport::Scaffold => {
+                self.refresh_transport_state();
+                Ok(self.pending_output.pop_front().unwrap_or_default())
+            }
             RealShellTransport::Native(session) => {
                 session.drain_into(&mut self.pending_output)?;
+                if self.pending_output.is_empty() {
+                    self.refresh_transport_state();
+                }
                 Ok(self.pending_output.pop_front().unwrap_or_default())
             }
         }
@@ -841,7 +964,12 @@ impl RealShellSessionPlaceholder {
     }
 
     fn try_start_live_shell(&mut self) -> SshResult<()> {
-        if self.attempt.stage != RealConnectionStage::SshHandshake {
+        // `TcpConnect` = the socket has not been opened yet (the scaffold no
+        // longer dials), `SshHandshake` = a caller advanced past the dial.
+        if !matches!(
+            self.attempt.stage,
+            RealConnectionStage::TcpConnect | RealConnectionStage::SshHandshake
+        ) {
             return Ok(());
         }
         if !matches!(self.attempt.plan.proxy, ProxyConfig::None) {
@@ -983,6 +1111,7 @@ impl RealConnectionAttempt {
             history: Vec::new(),
             action_log: Vec::new(),
             auth_methods: None,
+            started_at: Instant::now(),
         };
         attempt.record_snapshot(
             RealConnectionStage::Prepared,
@@ -1033,6 +1162,17 @@ impl RealConnectionAttempt {
     }
 
     pub fn advance_to(&mut self, stage: RealConnectionStage, note: impl Into<String>) {
+        let note = note.into();
+        // Per-stage timing in the debug log: "TCP waited forever / auth waited
+        // forever" must be answerable from the log alone.
+        tracing::debug!(
+            target: "yshell::ssh",
+            stage = stage.label(),
+            server = %format!("{}:{}", self.plan.host, self.plan.port),
+            elapsed_ms = self.started_at.elapsed().as_millis(),
+            note = %note,
+            "ssh connection stage"
+        );
         self.stage = stage;
         self.record_snapshot(stage, note);
         notify_connection_stage(stage);
@@ -1181,10 +1321,12 @@ impl RealConnectionAttempt {
     }
 
     pub fn execute_current_action(&mut self) -> SshResult<RealTransportExecutionReport> {
-        match self.next_action() {
-            RealTransportAction::OpenTcpSocket { .. } => self.execute_tcp_connect_action(),
-            _ => Ok(self.execute_current_action_scaffold()),
-        }
+        // No transport action opens a socket here: the live hand-off
+        // (`try_start_live_shell` → `establish_native_session`) owns the single
+        // TCP connection. The old scaffold dialled, reported, closed the socket
+        // and let the live path dial again — two TCP connections per open, one
+        // extra RTT, and two confusing records in the log.
+        Ok(self.execute_current_action_scaffold())
     }
 
     fn record_action(
@@ -1210,112 +1352,13 @@ impl RealConnectionAttempt {
         });
     }
 
-    fn execute_tcp_connect_action(&mut self) -> SshResult<RealTransportExecutionReport> {
-        let action = self.next_action();
-        let report_stage = self.stage;
-        let target = format!("{}:{}", self.plan.host, self.plan.port);
-        let resolved = (self.plan.host.as_str(), self.plan.port)
-            .to_socket_addrs()
-            .map_err(|error| {
-                self.record_action(
-                    action.clone(),
-                    RealTransportActionOutcome::Failed,
-                    format!("DNS resolution failed for `{target}`: {error}"),
-                );
-                self.mark_failed(format!("DNS resolution failed before TCP connect: {error}"));
-                SshError::new(
-                    SshErrorKind::Dns,
-                    format!("failed to resolve `{target}` before TCP connect: {error}"),
-                )
-            })?;
-        let addresses = resolved.collect::<Vec<_>>();
-        if addresses.is_empty() {
-            self.record_action(
-                action.clone(),
-                RealTransportActionOutcome::Failed,
-                format!("DNS resolution for `{target}` produced no socket addresses."),
-            );
-            self.mark_failed("DNS resolution produced no socket addresses.");
-            return Err(SshError::new(
-                SshErrorKind::Dns,
-                format!("failed to resolve `{target}` before TCP connect: no socket addresses"),
-            ));
-        }
-
-        let mut last_error = None;
-        for address in addresses {
-            match TcpStream::connect_timeout(&address, self.plan.connect_timeout) {
-                Ok(stream) => {
-                    let peer = stream.peer_addr().unwrap_or(address);
-                    let local = stream.local_addr().ok();
-                    let detail = match local {
-                        Some(local) => format!(
-                            "TCP socket opened from `{local}` to `{peer}`. The socket was released immediately because persistent SSH transport retention is not wired yet."
-                        ),
-                        None => format!(
-                            "TCP socket opened to `{peer}`. The socket was released immediately because persistent SSH transport retention is not wired yet."
-                        ),
-                    };
-                    let record = RealTransportActionRecord {
-                        action: action.clone(),
-                        outcome: RealTransportActionOutcome::Completed,
-                        detail,
-                    };
-                    self.action_log.push(record.clone());
-                    // D1：执行细节只进日志；报告不再写进终端网格。
-                    tracing::debug!(
-                        target: "yshell::ssh",
-                        detail = record.detail.as_str(),
-                        "tcp connect action completed"
-                    );
-                    self.advance_to(
-                        RealConnectionStage::SshHandshake,
-                        format!(
-                            "TCP connect reached `{peer}`. SSH handshake is the next live step once persistent transport plumbing is wired."
-                        ),
-                    );
-                    return Ok(RealTransportExecutionReport {
-                        stage: report_stage,
-                        action,
-                        record: Some(record.clone()),
-                        summary: format!(
-                            "live-execution stage={} {}",
-                            report_stage.label(),
-                            record.summary()
-                        ),
-                    });
-                }
-                Err(error) => {
-                    last_error = Some((address, error));
-                }
-            }
-        }
-
-        let (address, error) = last_error.expect("tcp connect attempted at least one address");
-        let kind = map_tcp_connect_error_kind(&error);
-        let detail = format!("TCP connect to `{address}` failed: {error}");
-        let record = RealTransportActionRecord {
-            action: action.clone(),
-            outcome: RealTransportActionOutcome::Failed,
-            detail: detail.clone(),
-        };
-        self.action_log.push(record.clone());
-        tracing::debug!(
-            target: "yshell::ssh",
-            detail = detail.as_str(),
-            "tcp connect action failed"
-        );
-        self.mark_failed(format!("TCP connect failed for `{address}`: {error}"));
-        Err(SshError::new(kind, detail))
-    }
-
     fn scaffold_action_detail(&self, action: &RealTransportAction) -> String {
         match action {
             RealTransportAction::NegotiateProxy { protocol, address } => format!(
                 "Proxy negotiation scaffold for `{protocol}` via `{address}` is defined, but no live proxy implementation is wired yet."
             ),
             RealTransportAction::OpenTcpSocket { address } => format!(
-                "TCP connect scaffold for `{address}` is defined, but no live socket implementation is wired yet."
+                "TCP connect to `{address}` is performed by the live transport hand-off."
             ),
             RealTransportAction::PerformSshHandshake { server } => format!(
                 "SSH handshake scaffold for `{server}` is defined, but no live handshake implementation is wired yet."
@@ -1468,7 +1511,9 @@ impl RealNativeShellSession {
         // servers with ClientAlive) do not silently reset an otherwise healthy
         // session mid-use.
         session.set_timeout(0);
-        session.set_keepalive(true, NATIVE_SSH_KEEPALIVE_INTERVAL_SECS);
+        // `want_reply = false`: OpenSSH replies to `want_reply = true` keepalives
+        // with `SSH_MSG_REQUEST_FAILURE` that libssh2's channel read loop does not drain.
+        session.set_keepalive(false, NATIVE_SSH_KEEPALIVE_INTERVAL_SECS);
         session.set_blocking(false);
         attempt.record_action(
             RealTransportAction::OpenShell,
@@ -1479,11 +1524,16 @@ impl RealNativeShellSession {
             RealConnectionStage::Connected,
             "Interactive shell is live inside the embedded SSH transport.",
         );
+        let now = Instant::now();
         Ok(Self {
             session,
             channel,
             closed: false,
             disconnect_reported: false,
+            opened_at: now,
+            last_activity: now,
+            first_output_logged: false,
+            pending_error: None,
         })
     }
 
@@ -1500,32 +1550,90 @@ impl RealNativeShellSession {
     }
 
     fn drain_into(&mut self, queue: &mut VecDeque<Vec<u8>>) -> SshResult<()> {
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
         if self.closed {
             return Ok(());
         }
-        // keepalive_send is a no-op until the configured idle interval elapses;
-        // call it every poll so probes actually go out on the UI tick.
-        //
-        // A failing probe is NEVER fatal: the socket send buffer can be full
-        // for a moment (EAGAIN) and libssh2 reports that as a socket error,
-        // so killing the session here is what made healthy connections drop
-        // ("SSH connection lost"). The channel read below is the authoritative
-        // signal: a really dead socket makes `recv` return 0, which libssh2
-        // reports as "socket disconnected".
-        if let Err(error) = self.session.keepalive_send() {
-            tracing::debug!(
-                target: "yshell::ssh",
-                "SSH keepalive probe failed (continuing): {error}"
-            );
+        let now = Instant::now();
+        let interval = Duration::from_secs(u64::from(NATIVE_SSH_KEEPALIVE_INTERVAL_SECS));
+        // Only send keepalive after real idle time: libssh2 initializes
+        // `keepalive_last_sent = 0`, so calling `keepalive_send()` unconditionally
+        // fires a global request on the very first poll right after connect/resize.
+        if should_send_keepalive(self.last_activity, now, interval) {
+            self.last_activity = now;
+            if let Err(error) = self.session.keepalive_send() {
+                tracing::debug!(
+                    target: "yshell::ssh",
+                    "SSH keepalive probe failed (continuing): {error}"
+                );
+            }
         }
-        if let Err(error) = drain_channel_stream(&mut self.channel, queue) {
-            self.mark_closed_after_transport_error();
-            return Err(error);
-        }
-        let mut stderr = self.channel.stderr();
-        if let Err(error) = drain_read_stream(&mut stderr, queue) {
-            self.mark_closed_after_transport_error();
-            return Err(error);
+        let before_stdout = queue.len();
+        let stdout_bytes = match drain_read_stream_raw(&mut self.channel, queue) {
+            Ok(bytes) => bytes,
+            Err(io_error) => {
+                let error = format_channel_read_error(
+                    &self.session,
+                    &self.channel,
+                    "stdout",
+                    &io_error,
+                    self.opened_at,
+                );
+                self.mark_closed_after_transport_error();
+                if queue.len() > before_stdout {
+                    self.last_activity = Instant::now();
+                    self.pending_error = Some(error);
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        let stderr_result = {
+            let mut stderr = self.channel.stderr();
+            drain_read_stream_raw(&mut stderr, queue)
+        };
+        let stderr_bytes = match stderr_result {
+            Ok(bytes) => bytes,
+            Err(io_error) => {
+                let error = format_channel_read_error(
+                    &self.session,
+                    &self.channel,
+                    "stderr",
+                    &io_error,
+                    self.opened_at,
+                );
+                self.mark_closed_after_transport_error();
+                if !queue.is_empty() {
+                    self.last_activity = Instant::now();
+                    if stdout_bytes > 0 && !self.first_output_logged {
+                        self.first_output_logged = true;
+                        tracing::debug!(
+                            target: "yshell::ssh",
+                            bytes = stdout_bytes,
+                            elapsed_ms = self.opened_at.elapsed().as_millis(),
+                            "ssh shell received first output"
+                        );
+                    }
+                    self.pending_error = Some(error);
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        let total_bytes = stdout_bytes + stderr_bytes;
+        if total_bytes > 0 {
+            self.last_activity = Instant::now();
+            if !self.first_output_logged {
+                self.first_output_logged = true;
+                tracing::debug!(
+                    target: "yshell::ssh",
+                    bytes = total_bytes,
+                    elapsed_ms = self.opened_at.elapsed().as_millis(),
+                    "ssh shell received first output"
+                );
+            }
         }
         Ok(())
     }
@@ -1581,7 +1689,10 @@ impl RealNativeShellSession {
         retries = 0;
         loop {
             match self.channel.flush() {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.last_activity = Instant::now();
+                    return Ok(());
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     retries += 1;
                     if retries > 500 {
@@ -1605,25 +1716,23 @@ impl RealNativeShellSession {
     }
 
     fn resize_pty(&mut self, size: PtySize) -> SshResult<()> {
-        self.channel
-            .request_pty_size(
-                size.columns as u32,
-                size.rows as u32,
-                Some(size.pixel_width as u32),
-                Some(size.pixel_height as u32),
-            )
-            .map_err(|error| {
-                SshError::new(
-                    SshErrorKind::Channel,
-                    format!(
-                        "failed to resize SSH PTY to {}x{}: {error}",
-                        size.columns, size.rows
-                    ),
-                )
-            })
+        if self.closed {
+            return Err(SshError::new(
+                SshErrorKind::Channel,
+                "cannot resize a closed SSH shell".to_owned(),
+            ));
+        }
+        resize_nonblocking_pty(&mut self.channel, size)?;
+        self.last_activity = Instant::now();
+        Ok(())
     }
 
     fn disconnect(&mut self) -> SshResult<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.session
+            .set_timeout(session_timeout_ms(NATIVE_SSH_DISCONNECT_TIMEOUT));
         self.session.set_blocking(true);
         let close_result = self.channel.close().map_err(|error| {
             SshError::new(
@@ -1767,8 +1876,9 @@ impl SshTransport {
             return;
         }
         self.session.set_timeout(0);
+        // `want_reply = false`: avoid accumulating unhandled `REQUEST_FAILURE` packets.
         self.session
-            .set_keepalive(true, NATIVE_SSH_KEEPALIVE_INTERVAL_SECS);
+            .set_keepalive(false, NATIVE_SSH_KEEPALIVE_INTERVAL_SECS);
         self.session.set_blocking(false);
     }
 
@@ -1835,22 +1945,30 @@ impl SshTransport {
             )
         })?;
         self.session.set_timeout(0);
+        // `want_reply = false`: avoid accumulating unhandled `REQUEST_FAILURE` packets.
         self.session
-            .set_keepalive(true, NATIVE_SSH_KEEPALIVE_INTERVAL_SECS);
+            .set_keepalive(false, NATIVE_SSH_KEEPALIVE_INTERVAL_SECS);
         self.session.set_blocking(false);
         self.shell_attached.store(true, Ordering::SeqCst);
         notify_connection_stage(RealConnectionStage::Connected);
+        let now = Instant::now();
         Ok(Box::new(SshTransportShellSession {
             transport: self.clone(),
             channel,
             closed: false,
             pending_output: VecDeque::new(),
+            opened_at: now,
+            last_activity: now,
+            first_output_logged: false,
+            pending_error: None,
         }))
     }
 
     /// Sends a disconnect message and marks the transport unusable.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.session
+            .set_timeout(session_timeout_ms(NATIVE_SSH_DISCONNECT_TIMEOUT));
         let _ = self.session.disconnect(None, "closed by yshell", None);
     }
 }
@@ -1865,6 +1983,10 @@ struct SshTransportShellSession {
     channel: Channel,
     closed: bool,
     pending_output: VecDeque<Vec<u8>>,
+    opened_at: Instant,
+    last_activity: Instant,
+    first_output_logged: bool,
+    pending_error: Option<SshError>,
 }
 
 impl std::fmt::Debug for SshTransportShellSession {
@@ -1882,28 +2004,94 @@ impl ShellSession for SshTransportShellSession {
     }
 
     fn poll_output(&mut self) -> SshResult<Vec<u8>> {
+        if let Some(chunk) = self.pending_output.pop_front() {
+            self.last_activity = Instant::now();
+            return Ok(chunk);
+        }
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
         if self.closed {
             return Ok(Vec::new());
         }
-        // A failing keepalive probe is never fatal (see
-        // `RealNativeShellSession`): the channel read below decides whether the
-        // session is really dead.
-        if let Err(error) = self.transport.session().keepalive_send() {
-            tracing::debug!(
-                target: "yshell::ssh",
-                "SSH keepalive probe failed (continuing): {error}"
-            );
+        let now = Instant::now();
+        let interval = Duration::from_secs(u64::from(NATIVE_SSH_KEEPALIVE_INTERVAL_SECS));
+        // Only send keepalive after real idle time (see `RealNativeShellSession`).
+        if should_send_keepalive(self.last_activity, now, interval) {
+            self.last_activity = now;
+            if let Err(error) = self.transport.session().keepalive_send() {
+                tracing::debug!(
+                    target: "yshell::ssh",
+                    "SSH keepalive probe failed (continuing): {error}"
+                );
+            }
         }
-        if let Err(error) = drain_channel_stream(&mut self.channel, &mut self.pending_output) {
-            self.closed = true;
-            self.transport.mark_closed();
-            return Err(error);
-        }
-        let mut stderr = self.channel.stderr();
-        if let Err(error) = drain_read_stream(&mut stderr, &mut self.pending_output) {
-            self.closed = true;
-            self.transport.mark_closed();
-            return Err(error);
+        let stdout_bytes = match drain_read_stream_raw(&mut self.channel, &mut self.pending_output)
+        {
+            Ok(bytes) => bytes,
+            Err(io_error) => {
+                let error = format_channel_read_error(
+                    self.transport.session(),
+                    &self.channel,
+                    "stdout",
+                    &io_error,
+                    self.opened_at,
+                );
+                self.closed = true;
+                self.transport.mark_closed();
+                if let Some(chunk) = self.pending_output.pop_front() {
+                    self.last_activity = Instant::now();
+                    self.pending_error = Some(error);
+                    return Ok(chunk);
+                }
+                return Err(error);
+            }
+        };
+        let stderr_result = {
+            let mut stderr = self.channel.stderr();
+            drain_read_stream_raw(&mut stderr, &mut self.pending_output)
+        };
+        let stderr_bytes = match stderr_result {
+            Ok(bytes) => bytes,
+            Err(io_error) => {
+                let error = format_channel_read_error(
+                    self.transport.session(),
+                    &self.channel,
+                    "stderr",
+                    &io_error,
+                    self.opened_at,
+                );
+                self.closed = true;
+                self.transport.mark_closed();
+                if let Some(chunk) = self.pending_output.pop_front() {
+                    self.last_activity = Instant::now();
+                    if stdout_bytes > 0 && !self.first_output_logged {
+                        self.first_output_logged = true;
+                        tracing::debug!(
+                            target: "yshell::ssh",
+                            bytes = stdout_bytes,
+                            elapsed_ms = self.opened_at.elapsed().as_millis(),
+                            "ssh shell received first output"
+                        );
+                    }
+                    self.pending_error = Some(error);
+                    return Ok(chunk);
+                }
+                return Err(error);
+            }
+        };
+        let total_bytes = stdout_bytes + stderr_bytes;
+        if total_bytes > 0 {
+            self.last_activity = Instant::now();
+            if !self.first_output_logged {
+                self.first_output_logged = true;
+                tracing::debug!(
+                    target: "yshell::ssh",
+                    bytes = total_bytes,
+                    elapsed_ms = self.opened_at.elapsed().as_millis(),
+                    "ssh shell received first output"
+                );
+            }
         }
         Ok(self.pending_output.pop_front().unwrap_or_default())
     }
@@ -1955,7 +2143,10 @@ impl ShellSession for SshTransportShellSession {
         retries = 0;
         loop {
             match self.channel.flush() {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.last_activity = Instant::now();
+                    return Ok(());
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     retries += 1;
                     if retries > 500 {
@@ -1980,28 +2171,24 @@ impl ShellSession for SshTransportShellSession {
     }
 
     fn resize_pty(&mut self, size: PtySize) -> SshResult<()> {
-        self.channel
-            .request_pty_size(
-                size.columns as u32,
-                size.rows as u32,
-                Some(size.pixel_width as u32),
-                Some(size.pixel_height as u32),
-            )
-            .map_err(|error| {
-                SshError::new(
-                    SshErrorKind::Channel,
-                    format!(
-                        "failed to resize SSH PTY to {}x{}: {error}",
-                        size.columns, size.rows
-                    ),
-                )
-            })
+        if self.closed {
+            return Err(SshError::new(
+                SshErrorKind::Channel,
+                "cannot resize a closed SSH shell".to_owned(),
+            ));
+        }
+        resize_nonblocking_pty(&mut self.channel, size)?;
+        self.last_activity = Instant::now();
+        Ok(())
     }
 
     fn disconnect(&mut self) -> SshResult<()> {
         if self.closed {
             return Ok(());
         }
+        self.transport
+            .session()
+            .set_timeout(session_timeout_ms(NATIVE_SSH_DISCONNECT_TIMEOUT));
         self.transport.session().set_blocking(true);
         let close_result = self.channel.close().map_err(|error| {
             SshError::new(
@@ -2025,8 +2212,52 @@ fn connect_authenticated_native_session(attempt: &mut RealConnectionAttempt) -> 
     Ok(session)
 }
 
+/// Logs the negotiated transport parameters once the handshake succeeded.
+///
+/// This is the line to look at when a server "should work" but does not: the
+/// server version (OpenSSH release / vendor patch level) plus the actual KEX /
+/// host-key / cipher / MAC choices make an algorithm-compatibility problem
+/// distinguishable from authentication or host-key trouble.
+fn log_native_negotiation(
+    session: &Session,
+    attempt: &RealConnectionAttempt,
+    server_version: Option<&str>,
+) {
+    let method = |kind: MethodType| session.methods(kind).unwrap_or("");
+    tracing::info!(
+        target: "yshell::ssh",
+        server = %format!("{}:{}", attempt.plan.host, attempt.plan.port),
+        server_version = server_version.unwrap_or(""),
+        server_auth_banner = %session.banner().unwrap_or(""),
+        kex = method(MethodType::Kex),
+        host_key_algorithm = method(MethodType::HostKey),
+        crypt_cs = method(MethodType::CryptCs),
+        crypt_sc = method(MethodType::CryptSc),
+        mac_cs = method(MethodType::MacCs),
+        mac_sc = method(MethodType::MacSc),
+        comp_cs = method(MethodType::CompCs),
+        comp_sc = method(MethodType::CompSc),
+        elapsed_ms = attempt.started_at.elapsed().as_millis(),
+        "ssh transport negotiated"
+    );
+}
+
 /// TCP connect + SSH handshake + host key verification + auth-method discovery.
 fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Session> {
+    // Compatibility context first: which server, which auth method, which host
+    // key policy and timeout the attempt runs with. Without this a "cannot
+    // connect" report has no way to tell a policy problem from an algorithm or
+    // credential problem.
+    tracing::info!(
+        target: "yshell::ssh",
+        server = %format!("{}:{}", attempt.plan.host, attempt.plan.port),
+        username = %attempt.plan.username,
+        auth = attempt.plan.auth_strategy.label(),
+        host_key_policy = attempt.plan.host_key_policy.label(),
+        proxy = attempt.plan.proxy.label(),
+        connect_timeout_s = attempt.plan.connect_timeout.as_secs(),
+        "ssh connection attempt starting"
+    );
     attempt.advance_to(
         RealConnectionStage::TcpConnect,
         "Opening a TCP socket for the SSH session.",
@@ -2035,6 +2266,22 @@ fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Se
         attempt.mark_failed(error.message.clone());
         error.with_connection_stage(RealConnectionStage::TcpConnect.label())
     })?;
+    // Peek the server's version line before libssh2 swallows it: "which server
+    // rejected us" is the first thing a compatibility report needs.
+    let server_version = peek_server_version(&stream);
+    match server_version.as_deref() {
+        Some(version) => tracing::info!(
+            target: "yshell::ssh",
+            server = %format!("{}:{}", attempt.plan.host, attempt.plan.port),
+            server_version = %version,
+            "ssh server version"
+        ),
+        None => tracing::debug!(
+            target: "yshell::ssh",
+            server = %format!("{}:{}", attempt.plan.host, attempt.plan.port),
+            "ssh server did not send a version line before the handshake"
+        ),
+    }
     attempt.advance_to(
         RealConnectionStage::SshHandshake,
         "TCP socket is open. Performing the SSH handshake.",
@@ -2051,14 +2298,34 @@ fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Se
     session.set_timeout(session_timeout_ms(attempt.plan.connect_timeout));
     // Prefer modern KEX before handshake to avoid DH-GEX-first Session(-5) failures.
     apply_preferred_kex_methods(&session);
-    session.handshake().map_err(|error| {
-        native_stage_error(
+    if let Err(error) = session.handshake() {
+        let auth_banner = session.banner().unwrap_or("");
+        // Record what the server said and what we support: an algorithm
+        // mismatch is only diagnosable with both lists.
+        tracing::warn!(
+            target: "yshell::ssh",
+            server = %format!("{}:{}", attempt.plan.host, attempt.plan.port),
+            server_version = server_version.as_deref().unwrap_or(""),
+            server_auth_banner = %auth_banner,
+            code = ?error.code(),
+            error = %error,
+            client_kex = ?session.supported_algs(MethodType::Kex).ok(),
+            client_host_key = ?session.supported_algs(MethodType::HostKey).ok(),
+            elapsed_ms = attempt.started_at.elapsed().as_millis(),
+            "ssh handshake failed"
+        );
+        let message = match server_version.as_deref() {
+            Some(version) => format!("SSH handshake failed: {error} (server: {version})"),
+            None => format!("SSH handshake failed: {error}"),
+        };
+        return Err(native_stage_error(
             attempt,
             RealConnectionStage::SshHandshake,
             SshErrorKind::Handshake,
-            format!("SSH handshake failed: {error}"),
-        )
-    })?;
+            message,
+        ));
+    }
+    log_native_negotiation(&session, attempt, server_version.as_deref());
     attempt.record_action(
         RealTransportAction::PerformSshHandshake {
             server: format!("{}:{}", attempt.plan.host, attempt.plan.port),
@@ -2077,6 +2344,15 @@ fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Se
     // (before any credential is sent) so the runtime can present the auth
     // window; the query is best effort and never fails the connection.
     let methods = query_native_auth_methods(&session, &attempt.plan.username);
+    // The advertised method list is what decides whether our configured method
+    // can ever succeed; keep it in the log even for successful connections.
+    tracing::debug!(
+        target: "yshell::ssh",
+        server = %format!("{}:{}", attempt.plan.host, attempt.plan.port),
+        auth_methods = methods.map(|methods| methods.describe()).unwrap_or_default(),
+        configured_auth = attempt.plan.auth_strategy.label(),
+        "ssh server auth methods"
+    );
     let auth_note = match methods {
         Some(methods) => format!(
             "Host key accepted. SSH authentication is next. Server auth methods: {}.",
@@ -2197,6 +2473,14 @@ fn connect_native_stream(plan: &RealConnectionPlan) -> SshResult<TcpStream> {
         }
     }
     let (address, error) = last_error.expect("native connect attempted at least one address");
+    tracing::warn!(
+        target: "yshell::ssh",
+        target = %target,
+        address = %address,
+        kind = ?error.kind(),
+        %error,
+        "ssh tcp connect failed"
+    );
     Err(SshError::new(
         map_tcp_connect_error_kind(&error),
         format!("failed to open SSH TCP stream to `{address}`: {error}"),
@@ -2205,6 +2489,35 @@ fn connect_native_stream(plan: &RealConnectionPlan) -> SshResult<TcpStream> {
 
 fn session_timeout_ms(timeout: Duration) -> u32 {
     timeout.as_millis().clamp(1, u32::MAX as u128) as u32
+}
+
+/// Reads (without consuming) the server's `SSH-2.0-…` version line.
+///
+/// `libssh2` consumes the version exchange itself and the Rust `ssh2` wrapper
+/// does not expose the peer version, but "which server rejected us" is the
+/// first thing a compatibility report needs. `peek` leaves the bytes in the
+/// socket so libssh2 can still parse them right afterwards.
+fn peek_server_version(stream: &TcpStream) -> Option<String> {
+    // Real SSH servers send the version line immediately after accept; a
+    // non-SSH listener sends nothing, so a short bound costs one RTT at most.
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .ok()?;
+    let mut buffer = [0u8; 256];
+    let version = match stream.peek(&mut buffer) {
+        Ok(count) if count > 0 => {
+            let text = String::from_utf8_lossy(&buffer[..count]);
+            text.lines()
+                .next()
+                .map(str::trim)
+                .filter(|line| line.starts_with("SSH-"))
+                .map(str::to_owned)
+        }
+        _ => None,
+    };
+    // Restore blocking reads: libssh2 owns this socket from here on.
+    let _ = stream.set_read_timeout(None);
+    version
 }
 
 fn verify_native_host_key(session: &Session, attempt: &mut RealConnectionAttempt) -> SshResult<()> {
@@ -2222,6 +2535,18 @@ fn verify_native_host_key(session: &Session, attempt: &mut RealConnectionAttempt
     };
     let server = format!("{}:{}", attempt.plan.host, attempt.plan.port);
     let policy = attempt.plan.host_key_policy.clone();
+    // Always log what the server presented, even when it is trusted: it is the
+    // only record of the key a TOFU/Strict decision is about.
+    tracing::debug!(
+        target: "yshell::ssh",
+        server = %server,
+        algorithm = %presented.algorithm,
+        fingerprint = %presented.fingerprint,
+        known = attempt.plan.known_hosts.get(&attempt.plan.host, attempt.plan.port).is_some(),
+        policy = attempt.plan.host_key_policy.label(),
+        elapsed_ms = attempt.started_at.elapsed().as_millis(),
+        "ssh host key presented"
+    );
 
     // 唯一静默信任的分支：显式测试策略 accept-any-for-testing。
     if matches!(
@@ -2343,27 +2668,25 @@ fn authenticate_native_session(
     )
 }
 
-fn drain_channel_stream(channel: &mut Channel, queue: &mut VecDeque<Vec<u8>>) -> SshResult<()> {
-    drain_read_stream(channel, queue)
-}
-
-fn drain_read_stream(reader: &mut impl Read, queue: &mut VecDeque<Vec<u8>>) -> SshResult<()> {
-    loop {
+fn drain_read_stream_raw(
+    reader: &mut impl Read,
+    queue: &mut VecDeque<Vec<u8>>,
+) -> Result<usize, io::Error> {
+    let mut total = 0usize;
+    while total < MAX_DRAIN_BYTES_PER_POLL {
         let mut buffer = [0u8; 4096];
         match reader.read(&mut buffer) {
             Ok(0) => break,
-            Ok(count) => queue.push_back(buffer[..count].to_vec()),
+            Ok(count) => {
+                total = total.saturating_add(count);
+                queue.push_back(buffer[..count].to_vec());
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                return Err(SshError::new(
-                    SshErrorKind::Io,
-                    format!("failed while reading SSH output: {error}"),
-                ))
-            }
+            Err(error) => return Err(error),
         }
     }
-    Ok(())
+    Ok(total)
 }
 
 fn native_host_key_algorithm_label(key_type: ssh2::HostKeyType) -> &'static str {
@@ -2428,14 +2751,17 @@ mod tests {
     };
 
     use super::{
-        classify_native_auth_problem, describe_challenges, native_host_key_problem,
-        native_stage_error, ssh2_error_code, strategy_from_attempt, RealAuthStrategy,
+        classify_native_auth_problem, describe_challenges, describe_channel_read_failure,
+        drain_read_stream_raw, native_host_key_problem, native_stage_error, session_timeout_ms,
+        should_send_keepalive, ssh2_error_code, strategy_from_attempt, RealAuthStrategy,
         RealConnectionAttempt, RealConnectionStage, RealSshAdapter, RealTransportActionOutcome,
+        MAX_DRAIN_BYTES_PER_POLL, NATIVE_SSH_DISCONNECT_TIMEOUT,
     };
 
     #[test]
     fn real_backend_open_shell_reports_handshake_failure_for_non_ssh_listener() {
-        let (port, accept_handle) = start_tcp_probe_target(2);
+        // One accept: a shell open must dial the server exactly once.
+        let (port, accept_handle) = start_tcp_probe_target(1);
         let client = ShellClient::with_real_backend();
         let config = localhost_agent_config(port);
 
@@ -2445,6 +2771,76 @@ mod tests {
         accept_handle.join().expect("accept thread");
         assert_eq!(error.kind, SshErrorKind::Handshake);
         assert!(error.message.contains("SSH handshake failed"));
+    }
+
+    /// `peek` must see the version line without consuming it, otherwise libssh2
+    /// would fail the version exchange.
+    #[test]
+    fn peek_server_version_reads_without_consuming() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind peek probe");
+        let port = listener.local_addr().expect("listener addr").port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept peek probe");
+            stream
+                .write_all(b"SSH-2.0-PeekTest\r\n")
+                .expect("write version");
+            stream.flush().expect("flush version");
+            thread::sleep(Duration::from_millis(100));
+        });
+
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        assert_eq!(
+            super::peek_server_version(&stream).as_deref(),
+            Some("SSH-2.0-PeekTest")
+        );
+        // The bytes stay in the socket for libssh2.
+        let mut buffer = [0u8; 64];
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("read timeout");
+        let read = (&stream)
+            .read(&mut buffer)
+            .expect("read version after peek");
+        server.join().expect("peek server thread");
+        assert!(String::from_utf8_lossy(&buffer[..read]).starts_with("SSH-2.0-PeekTest"));
+    }
+
+    /// 兼容性诊断：握手失败时错误里必须带上服务器版本串，否则"连不上"只能靠猜。
+    #[test]
+    fn handshake_failure_reports_the_server_banner() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind banner probe");
+        let port = listener.local_addr().expect("listener addr").port();
+        let server = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.write_all(b"SSH-2.0-CompatProbe_9.9\r\n");
+            let _ = stream.flush();
+            // Closing right after the banner forces a handshake failure while
+            // the client already knows the peer version.
+            thread::sleep(Duration::from_millis(30));
+        });
+
+        let client = ShellClient::with_real_backend();
+        let mut config = localhost_agent_config(port);
+        config.connect_timeout = Duration::from_secs(5);
+        let error = client
+            .open_shell(&config)
+            .expect_err("a peer that only greets must fail the handshake");
+        server.join().expect("banner server thread");
+
+        assert_eq!(error.kind, SshErrorKind::Handshake);
+        assert!(
+            error.message.contains("CompatProbe_9.9"),
+            "handshake failures must name the server: {}",
+            error.message
+        );
     }
 
     #[test]
@@ -2621,24 +3017,36 @@ mod tests {
 
     #[test]
     fn real_connect_returns_stage_aware_connection_attempt() {
-        let (port, accept_handle) = start_tcp_probe_target(1);
+        // Connecting is bookkeeping only: no socket is opened until the live
+        // transport hand-off. Regression guard for the old double dial.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind no-dial probe");
+        let port = listener.local_addr().expect("listener addr").port();
+        listener
+            .set_nonblocking(true)
+            .expect("non-blocking listener");
         let adapter = RealSshAdapter;
         let config = localhost_agent_config(port);
 
         let attempt = adapter.connect(&config).expect("real connection attempt");
-        accept_handle.join().expect("accept thread");
-        assert_eq!(attempt.stage, RealConnectionStage::SshHandshake);
+        assert_eq!(attempt.stage, RealConnectionStage::TcpConnect);
         assert_eq!(attempt.plan.username, "alice");
-        assert_eq!(attempt.history.len(), 3);
+        assert_eq!(attempt.history.len(), 2);
         assert_eq!(attempt.action_log.len(), 1);
         assert_eq!(
             attempt
                 .latest_action_record()
                 .expect("action record")
                 .outcome,
-            RealTransportActionOutcome::Completed
+            RealTransportActionOutcome::Blocked
         );
-        assert!(attempt.history[2].note.contains("SSH handshake"));
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            matches!(
+                listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "connect() must not dial the server; the live transport owns the only socket"
+        );
     }
 
     #[test]
@@ -2874,7 +3282,10 @@ mod tests {
         assert!(report.summary().contains("scaffold-execution"));
         assert_eq!(record.outcome, RealTransportActionOutcome::Blocked);
         assert_eq!(record.action.summary(), "tcp-connect:example.test:22");
-        assert!(record.detail.contains("no live socket implementation"));
+        assert_eq!(
+            record.detail,
+            "TCP connect to `example.test:22` is performed by the live transport hand-off."
+        );
         assert_eq!(attempt.action_log.len(), 1);
     }
 
@@ -2911,32 +3322,32 @@ mod tests {
 
     #[test]
     fn real_connection_attempt_marks_failed_when_tcp_probe_cannot_connect() {
+        // The TCP dial now happens in the live transport path; a closed port
+        // must still surface as a TcpConnect failure there.
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind closed-port probe");
         let port = listener.local_addr().expect("listener addr").port();
         drop(listener);
 
-        let adapter = RealSshAdapter;
-        let config = localhost_agent_config(port);
-        let mut attempt = RealConnectionAttempt::prepared(
-            adapter.plan_connection(&config).expect("plan connection"),
-        );
-        attempt.advance_to(
-            RealConnectionStage::TcpConnect,
-            "Entering tcp-connect stage for failure testing.",
-        );
+        let client = SshClient::with_real_backend();
+        let mut config = localhost_agent_config(port);
+        config.connect_timeout = Duration::from_secs(2);
+        let mut attempt = client.connect(&config).expect("connection bookkeeping");
 
-        let error = attempt
-            .execute_current_action()
+        let error = client
+            .exec(&mut attempt, "true")
             .expect_err("tcp connect should fail once listener is gone");
-        assert_eq!(error.kind, crate::error::SshErrorKind::TcpConnect);
-        assert_eq!(attempt.stage, RealConnectionStage::Failed);
-        assert_eq!(
-            attempt
-                .latest_action_record()
-                .expect("action record")
-                .outcome,
-            RealTransportActionOutcome::Failed
+        // Windows reports a closed loopback port either as "refused" or as a
+        // connect timeout depending on timing; both must be attributed to the
+        // TCP stage instead of being swallowed.
+        assert!(
+            matches!(
+                error.kind,
+                crate::error::SshErrorKind::TcpConnect | crate::error::SshErrorKind::Timeout
+            ),
+            "unexpected error: {error}"
         );
+        assert_eq!(error.connection_stage, Some("tcp-connect"));
+        assert_eq!(attempt.stage, RealConnectionStage::Failed);
         assert!(attempt.current_summary().contains("failed"));
     }
 
@@ -3224,5 +3635,101 @@ mod tests {
             .unwrap_or_else(|| panic!("YSHELL_LIVE_SSH_TARGET must include :port"));
         let port = port.parse::<u16>().expect("live ssh port");
         (username.to_owned(), host.to_owned(), port)
+    }
+
+    #[test]
+    fn should_send_keepalive_waits_for_full_idle_interval() {
+        let base = std::time::Instant::now();
+        let interval = Duration::from_secs(15);
+
+        assert!(!should_send_keepalive(base, base, interval));
+        assert!(!should_send_keepalive(
+            base,
+            base + Duration::from_secs(14),
+            interval
+        ));
+        assert!(should_send_keepalive(
+            base,
+            base + Duration::from_secs(15),
+            interval
+        ));
+        assert!(should_send_keepalive(
+            base,
+            base + Duration::from_secs(30),
+            interval
+        ));
+    }
+
+    #[test]
+    fn describe_channel_read_failure_includes_ssh2_error_detail() {
+        let io_err = std::io::Error::other("transport read");
+        assert_eq!(
+            describe_channel_read_failure("stdout", &io_err, Some("[Session(-43)] transport read")),
+            "failed while reading SSH stdout: transport read ([Session(-43)] transport read)"
+        );
+        assert_eq!(
+            describe_channel_read_failure("stderr", &io_err, None),
+            "failed while reading SSH stderr: transport read"
+        );
+        assert_eq!(
+            describe_channel_read_failure("stdout", &io_err, Some("")),
+            "failed while reading SSH stdout: transport read"
+        );
+    }
+
+    #[test]
+    fn disconnect_timeout_is_bounded_and_nonzero() {
+        let timeout_ms = session_timeout_ms(NATIVE_SSH_DISCONNECT_TIMEOUT);
+        assert!(timeout_ms > 0);
+        assert!(timeout_ms <= 5_000);
+    }
+
+    #[test]
+    fn drain_read_stream_raw_caps_bytes_per_poll() {
+        use std::collections::VecDeque;
+        use std::io::Cursor;
+
+        let payload = vec![b'x'; MAX_DRAIN_BYTES_PER_POLL * 4];
+        let mut cursor = Cursor::new(payload);
+        let mut queue = VecDeque::new();
+
+        let first = drain_read_stream_raw(&mut cursor, &mut queue).expect("first drain");
+        assert_eq!(first, MAX_DRAIN_BYTES_PER_POLL);
+        let drained_bytes: usize = queue.iter().map(Vec::len).sum();
+        assert_eq!(drained_bytes, MAX_DRAIN_BYTES_PER_POLL);
+        assert_eq!(cursor.position() as usize, MAX_DRAIN_BYTES_PER_POLL);
+    }
+
+    #[test]
+    fn drain_read_stream_raw_keeps_partial_chunks_before_error() {
+        use std::collections::VecDeque;
+        use std::io::{self, Read};
+
+        struct ChunkThenErrorReader {
+            sent: bool,
+        }
+
+        impl Read for ChunkThenErrorReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let chunk = b"fatal message\n";
+                    buf[..chunk.len()].copy_from_slice(chunk);
+                    return Ok(chunk.len());
+                }
+                Err(io::Error::other("transport read"))
+            }
+        }
+
+        let mut reader = ChunkThenErrorReader { sent: false };
+        let mut queue = VecDeque::new();
+        let error = drain_read_stream_raw(&mut reader, &mut queue)
+            .expect_err("second read should return transport read");
+        assert_eq!(error.to_string(), "transport read");
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            queue.pop_front().as_deref(),
+            Some(b"fatal message\n".as_slice())
+        );
     }
 }

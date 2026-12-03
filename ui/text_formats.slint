@@ -72,7 +72,7 @@ export global TextFormats {
     public pure function terminal-title-display(has_session: bool, name: string) -> string {
         return has_session
             ? @tr("MainWindow" => "Terminal: {0}", name)
-            : @tr("MainWindow" => "YShell terminal");
+            : @tr("MainWindow" => "gTerm terminal");
     }
 
     public pure function terminal-body-display(kind: string, body: string) -> string {
@@ -472,6 +472,9 @@ export global TextFormats {
         }
         if kind == "session-connect-failed" {
             return @tr("MainWindow" => "Could not connect to {0}.", param_1);
+        }
+        if kind == "session-worker-exited" {
+            return @tr("MainWindow" => "Session worker for `{0}` exited; reconnect the tab.", param_1);
         }
         if kind == "session-password-required" {
             return @tr("MainWindow" => "Password required for {0}.", param_1);

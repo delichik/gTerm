@@ -1,14 +1,13 @@
 // WinUI 3 形态的文本输入框（TextBox）。
 //
 // 规范：docs/product/ui-winui3-design-language.md §5.2
-// 形态：32px 高、圆角 4、`control-fill` 底 + `control-stroke` 描边；聚焦时描边转
-// `accent` 并在底部显示 2px 强调条（Fluent 2 的输入框形态）。
+// 形态：32px 高、圆角 4、`control-fill-solid` 底 + `control-stroke` 描边；
+// 聚焦时描边保持，底部 2px accent 强调条（Fluent 2 TextBox / 原型 form.css）。
 //
 // 用途：替换主窗口里剩余的 std-widgets `LineEdit`（std 控件只能跟随系统明暗，
 // 无法随 `Theme` 深浅切换）。LineEdit 的文本编辑能力由 `TextInput` 提供。
 
 import { Theme } from "../../theme.slint";
-import { FocusRing } from "controls.slint";
 
 export component WinTextInput inherits Rectangle {
     in property <string> placeholder-text: "";
@@ -18,14 +17,24 @@ export component WinTextInput inherits Rectangle {
     in property <bool> enabled: true;
     in property <InputType> input-type <=> input.input-type;
     in property <bool> read-only: false;
+    /// 行内改名 / 搜索栏等需要消费 Esc，避免误触发外层工具窗/弹窗。
+    in property <bool> consume-escape: false;
+    /// 错误状态（§5.2：critical 描边与底部指示条）
+    in property <bool> invalid: false;
     /// 字体族覆盖：默认与窗口一致；等宽场景（终端查找栏 / 路径类输入）传 `Theme.font-mono`
     in property <string> font-family: Theme.font-ui;
     /// 字号覆盖：默认 body（14/20）
     in property <length> font-size: Theme.font-body;
     out property <bool> has-focus: input.has-focus;
+    /// 变为可见且启用时自动聚焦并全选（原地改名 / 新建行）。
+    in property <bool> auto-focus: false;
 
     callback accepted();
     callback edited(string);
+    /// Esc：调用方取消编辑（TextInput 本身不消费 Esc）。
+    callback cancelled();
+    /// 曾持有焦点后失焦：调用方用作「点击其它处 = 确认」。
+    callback focus-lost();
 
     height: Theme.control-height;
     // WP2：不让内部 TextInput 的内容宽驱动本控件 preferred-width（QC / 查找栏会被撑开）。
@@ -34,27 +43,28 @@ export component WinTextInput inherits Rectangle {
     preferred-width: 0px;
     border-radius: Theme.radius-control;
     border-width: 1px;
-    border-color: root.has-focus ? Theme.accent : Theme.control-stroke;
-    background: Theme.control-fill;
+    // 原型：聚焦时描边保持 control-stroke（错误态 critical），仅底部 2px 指示条。
+    border-color: (root.invalid && root.enabled) ? Theme.critical : Theme.control-stroke;
+    background: !root.enabled ? Theme.control-fill-disabled
+        : root.has-focus ? Theme.card-fill
+        : padding_touch.has-hover ? Theme.control-fill-hover-solid
+        : Theme.control-fill-solid;
+    animate background { duration: Theme.duration-faster; easing: ease-out; }
     animate border-color { duration: Theme.duration-faster; easing: ease-out; }
 
-    // TextInput 不提供 FocusReason，环跟输入焦点走；底部强调条保持原有形态。
-    FocusRing {
-        visible-ring: root.has-focus && root.enabled;
-        radius: root.border-radius;
-        target-width: root.width;
-        target-height: root.height;
-    }
-
-    // 聚焦时底部 2px 强调条
+    // 原型 TextBox：鼠标/键盘聚焦都只用底部 2px 指示条（无外圈 FocusRing）。
+    private property <bool> focus-bar-active: root.has-focus && root.enabled;
     Rectangle {
-        visible: root.has-focus && root.enabled;
-        x: 1px;
+        x: root.focus-bar-active ? 1px : parent.width / 2;
         y: parent.height - 2px;
-        width: parent.width - 2px;
+        width: root.focus-bar-active ? max(0px, parent.width - 2px) : 0px;
         height: 2px;
         border-radius: 1px;
-        background: Theme.accent;
+        opacity: root.focus-bar-active ? 1.0 : 0.0;
+        background: root.invalid ? Theme.critical : Theme.accent;
+        animate opacity { duration: Theme.duration-faster; easing: ease-out; }
+        animate x { duration: Theme.duration-fast; easing: ease-out; }
+        animate width { duration: Theme.duration-fast; easing: ease-out; }
     }
 
     // 占位符（空文本时显示；不占用布局空间）
@@ -64,8 +74,9 @@ export component WinTextInput inherits Rectangle {
         color: root.enabled ? Theme.text-tertiary : Theme.text-disabled;
         font-family: root.font-family;
         font-size: root.font-size;
-        x: Theme.spacing-12;
-        width: parent.width - 2 * Theme.spacing-12;
+        // 原型 `.input` 水平内边距 10。
+        x: 10px;
+        width: parent.width - 20px;
         height: parent.height;
         vertical-alignment: center;
         wrap: no-wrap;
@@ -80,9 +91,9 @@ export component WinTextInput inherits Rectangle {
 
     // 绝对定位：避免 HorizontalLayout 把 TextInput 的内容 preferred-width 向上传播。
     input := TextInput {
-        x: Theme.spacing-12;
+        x: 10px;
         y: 0;
-        width: max(0px, parent.width - 2 * Theme.spacing-12);
+        width: max(0px, parent.width - 20px);
         height: parent.height;
         vertical-alignment: center;
         single-line: true;
@@ -97,6 +108,14 @@ export component WinTextInput inherits Rectangle {
         text-cursor-width: 1px;
         edited => { root.edited(self.text); }
         accepted => { root.accepted(); }
+        // Esc 在 TextInput 拿到焦点时不会冒泡到兄弟 FocusScope；默认冒泡，行内编辑等显式拦截。
+        key-pressed(event) => {
+            if (event.text == "\u{001b}") {
+                root.cancelled();
+                return root.consume-escape ? accept : reject;
+            }
+            return reject;
+        }
     }
 
     /// 供调用方聚焦（例如菜单里的"快速连接"；不能叫 focus，那是内建函数名）
@@ -110,5 +129,22 @@ export component WinTextInput inherits Rectangle {
 
     public function clear-input-focus() {
         input.clear-focus();
+    }
+
+    function arm-auto-focus() {
+        if (root.auto-focus && root.visible && root.enabled) {
+            input.focus();
+            input.select-all();
+        }
+    }
+
+    changed visible => { root.arm-auto-focus(); }
+    changed enabled => { root.arm-auto-focus(); }
+    changed auto-focus => { root.arm-auto-focus(); }
+
+    changed has-focus => {
+        if (!input.has-focus) {
+            root.focus-lost();
+        }
     }
 }

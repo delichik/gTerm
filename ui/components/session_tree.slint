@@ -10,6 +10,7 @@
 //       Theme token。导出的属性/回调是主窗口与 Rust 的契约，名字与类型保持稳定。
 import { Theme } from "../theme.slint";
 import { Icon } from "basic/icons.slint";
+import { WinScrollIndicator } from "basic/controls.slint";
 import { WinTextInput } from "basic/text_input.slint";
 
 /// Rust 侧 `yshell_app::SessionTreeRow` 的 Slint 镜像（字段一一对应）。
@@ -70,9 +71,11 @@ component SessionTreeRowItem inherits Rectangle {
                 - Theme.icon-size-small * 2
                 - Theme.spacing-8 * 2
         );
-    /// 名称完整显示后仍留得下 detail-min-width（含一档间距）才显示次要信息
+    /// 名称完整显示后仍留得下 detail-min-width（含一档间距）才显示次要信息。
+    /// 原地改名时隐藏副信息，把横向空间全给输入框（TextInput 不自动横滚）。
     property <bool> detail-visible:
-        root.node.detail != ""
+        !root.renaming
+            && root.node.detail != ""
             && root.text-space - label_text.preferred-width - Theme.spacing-8 >= root.detail-min-width;
     /// 次要信息宽度：名称优先，余量（扣掉间距）都给副信息，不够就省略号
     property <length> detail-width:
@@ -82,15 +85,18 @@ component SessionTreeRowItem inherits Rectangle {
                 max(0px, root.text-space - label_text.preferred-width - Theme.spacing-8)
             )
             : 0px;
-    /// 名称宽度：优先满足完整名称（上限是 text-space 减去副信息实际占位）
+    /// 名称宽度：优先满足完整名称（上限是 text-space 减去副信息实际占位）；
+    /// 改名态占满 text-space，尽量露出完整草稿。
     property <length> label-width:
-        max(
-            0px,
-            min(
-                label_text.preferred-width,
-                root.text-space - (root.detail-visible ? root.detail-width + Theme.spacing-8 : 0px)
-            )
-        );
+        root.renaming
+            ? root.text-space
+            : max(
+                0px,
+                min(
+                    label_text.preferred-width,
+                    root.text-space - (root.detail-visible ? root.detail-width + Theme.spacing-8 : 0px)
+                )
+            );
 
     /// A5：悬停提示 —— 名称被省略时给出完整名称，并附副信息（副信息也可能被省略）。
     property <string> tooltip-text:
@@ -99,20 +105,23 @@ component SessionTreeRowItem inherits Rectangle {
         text: @markdown("\{root.tooltip-text}");
     }
 
-    // 选中指示条（与 WinNavItem 一致：3×16 强调色）
+    // 选中指示条（与 WinNavItem / 原型一致：left 4 · 3×16）
     Rectangle {
-        visible: root.selected;
-        x: 0;
-        y: (parent.height - 16px) / 2;
+        x: 4px;
+        y: (parent.height - self.height) / 2;
         width: 3px;
-        height: 16px;
+        height: root.selected ? 16px : 6px;
+        opacity: root.selected ? 1.0 : 0.0;
         border-radius: 2px;
         background: Theme.accent;
+        animate opacity { duration: Theme.duration-fast; easing: ease-out; }
+        animate height { duration: Theme.duration-fast; easing: ease-out; }
     }
 
     // 覆盖整行的命中区（参考 sftp_panel 的做法：整行一个 TouchArea，
     // 悬停/选中底由行容器绘制）。先声明让它位于行内容之下，箭头判定用 mouse-x。
     row_touch := TouchArea {
+        enabled: !root.renaming;
         clicked => {
             if (root.node.kind == "folder" && self.mouse-x <= root.chevron-hit-width) {
                 root.toggle();
@@ -146,7 +155,8 @@ component SessionTreeRowItem inherits Rectangle {
             background: transparent;
 
             Icon {
-                name: root.node.expanded ? "chevron-down" : "chevron-right";
+                name: "chevron-right";
+                icon-rotation: root.node.expanded ? 90deg : 0deg;
                 icon-size: Theme.icon-size-small;
                 icon-color: Theme.text-secondary;
                 y: (parent.height - self.height) / 2;
@@ -173,32 +183,29 @@ component SessionTreeRowItem inherits Rectangle {
             }
         }
 
-        // 名称列：显式宽度；会话行双击名称进入原地改名（Enter 提交 / Esc 取消）。
+        // 名称列：显式宽度。原地改名由右键 Rename 进入（Enter / 失焦确认，Esc 取消）；
+        // 双击走整行 activate（Connect），不在名称上另挂改名命中区。
         label_slot := Rectangle {
             width: root.label-width;
             height: parent.height;
+            clip: false;
 
             rename_input := WinTextInput {
                 visible: root.renaming;
                 enabled: root.renaming;
+                auto-focus: true;
+                consume-escape: true;
                 width: parent.width;
                 height: Theme.control-height-compact;
                 y: (parent.height - self.height) / 2;
                 font-size: Theme.font-body;
                 text <=> root.rename-text;
                 accepted => { root.rename-committed(root.rename-text); }
-            }
-
-            rename_scope := FocusScope {
-                visible: root.renaming;
-                width: parent.width;
-                height: parent.height;
-                key-pressed(event) => {
-                    if (event.text == "\u{001b}") {
-                        root.rename-canceled();
-                        return accept;
+                cancelled => { root.rename-canceled(); }
+                focus-lost => {
+                    if (root.renaming) {
+                        root.rename-committed(root.rename-text);
                     }
-                    return reject;
                 }
             }
 
@@ -213,12 +220,7 @@ component SessionTreeRowItem inherits Rectangle {
                 overflow: elide;
                 width: parent.width;
                 height: parent.height;
-            }
-
-            if !root.renaming && root.node.kind == "session" : TouchArea {
-                width: parent.width;
-                height: parent.height;
-                double-clicked => { root.rename-requested(); }
+                animate color { duration: Theme.duration-faster; easing: ease-out; }
             }
         }
 
@@ -306,7 +308,7 @@ export component SessionTree inherits Rectangle {
             }
         }
 
-        Flickable {
+        tree_flick := Flickable {
             visible: root.rows.length > 0;
             x: 0;
             y: 0;
@@ -315,7 +317,7 @@ export component SessionTree inherits Rectangle {
             content-width: self.width;
             content-height: rows_layout.preferred-height;
 
-            // A9：列表视口内的空白处左键 = 清空选中。声明在行布局之前 = 位于行下层，
+            // A9：列表视口内的空白处左键 = 清空选中，右键 = 打开空白区菜单。声明在行布局之前 = 位于行下层，
             // 行自己的命中区优先；高度取 `max(视口, 内容)` 以便滚动到底部时仍覆盖
             // 可见空白区。滚轮/滚动条由 Flickable 继续处理（滚轮事件沿祖先冒泡）。
             TouchArea {
@@ -324,6 +326,14 @@ export component SessionTree inherits Rectangle {
                 width: parent.width;
                 height: max(parent.height, rows_layout.preferred-height);
                 clicked => { root.blank-clicked(); }
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                        root.blank-context-menu-requested(
+                            self.absolute-position.x + self.mouse-x,
+                            self.absolute-position.y + self.mouse-y
+                        );
+                    }
+                }
             }
 
             rows_layout := VerticalLayout {
@@ -369,12 +379,22 @@ export component SessionTree inherits Rectangle {
                 }
             }
         }
+
+        WinScrollIndicator {
+            visible: root.rows.length > 0 && tree_flick.content-height > tree_flick.height + 0.5px;
+            x: parent.width - self.width - 2px;
+            y: Theme.spacing-4;
+            height: max(0px, parent.height - 2 * Theme.spacing-4);
+            viewport-position: tree_flick.content-y;
+            content-extent: tree_flick.content-height;
+            viewport-extent: tree_flick.height;
+        }
     }
 
     background: transparent;
     // A7：行少时贴合内容，行多时由宿主给的 `vertical-stretch: 1` 占满面板
-    // 剩余高度（不再是 320px 硬上限 + 树外死区）；内部 Flickable 负责滚动。
-    height: max(root.row-height * 2, root.content-height + 2px);
+    // 剩余高度；设置 min-height 而非固定 height，避免挤压时锁死面板最小高度。
+    min-height: root.row-height * 2;
 
     if root.rows.length == 0 : Text {
         text: root.empty-text;

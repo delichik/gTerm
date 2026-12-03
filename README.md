@@ -1,6 +1,6 @@
-# YShell
+# gTerm
 
-YShell is an open-source, cross-platform SSH terminal and SFTP client planned for Windows, Linux, and macOS.
+gTerm (formerly YShell) is an open-source, cross-platform multi-protocol terminal and SFTP client planned for Windows, Linux, and macOS.
 
 Current product focus: move toward an app-owned SSH/SFTP implementation. Any path that delegates live shell or file-transfer work to local system `ssh` / `sftp` should be treated as a temporary validation bridge, not release progress.
 
@@ -10,16 +10,16 @@ The repository is a Rust workspace with crate boundaries, a native Slint app she
 
 ## Native app shell
 
-Running `yshell` without arguments starts the native Slint main window with the session manager, toolbar, terminal area, SFTP/tunnel/quick-command docks, and status bar wired to Rust callbacks.
+Running `gterm` without arguments starts the headless Host entry and opens the native Slint main window (`gterm-ui`) with the session manager, toolbar, terminal area, SFTP/tunnel/quick-command docks, and status bar wired to Rust callbacks.
 
 The CLI also exposes smoke-friendly commands:
 
 ```bash
-yshell --config-dir /tmp/yshell-config --check-config
-yshell --config-dir /tmp/yshell-config --print-config-dir
-yshell --config-dir /tmp/yshell-config
-yshell --quick-connect user@example.com
-yshell --version
+gterm --config-dir /tmp/gterm-config --check-config
+gterm --config-dir /tmp/gterm-config --print-config-dir
+gterm --config-dir /tmp/gterm-config
+gterm --quick-connect user@example.com
+gterm --version
 ```
 
 `--config-dir <path>` selects the configuration directory (test / smoke isolation and portable runs) and is the **only** configuration override: app settings (language, appearance, motion, fonts, local shell, secret store) are read from that directory, never from `YSHELL_*` environment variables.
@@ -28,20 +28,20 @@ Quick Connect input is parsed and validated both from the CLI and from the nativ
 
 ### MCP (AI control of terminal sessions)
 
-MCP is an opt-in product feature: open YShell → **Settings → AI / MCP → Enable MCP**. The GUI then hosts a local endpoint. AI hosts (Cursor, Claude Desktop, or any stdio MCP client) start `yshell --mcp` as their MCP server process — that flag is not a user workflow.
+MCP is an opt-in product feature: open gTerm → **Settings → AI / MCP → Enable MCP**. The Host then starts `gterm-mcp-daemon`. AI hosts (Cursor, Claude Desktop, or any stdio MCP client) start `gterm --mcp` as their MCP server process — that flag is not a user workflow.
 
 ```json
 {
   "mcpServers": {
-    "yshell": {
-      "command": "yshell",
+    "gterm": {
+      "command": "gterm",
       "args": ["--mcp"]
     }
   }
 }
 ```
 
-If `yshell` is not on `PATH`, set `command` to the absolute path of the binary. Prerequisites: GUI running and MCP enabled.
+If `gterm` is not on `PATH`, set `command` to the absolute path of the binary. Prerequisites: GUI running and MCP enabled.
 
 **In scope:** list saved profiles and terminal tabs; after user approval, `session_run` (wait for output), input/output, keys, connect/disconnect/duplicate. Sessions report blockers (`password`, `host_key`, …) when the GUI still needs you.
 
@@ -76,11 +76,11 @@ cargo xtask help                  # all commands and options
 
 | Artifact | Selection | Built with |
 |---|---|---|
-| `yshell-<version>-<platform>-portable.zip` / `.tar.gz` | `--formats portable` (default) | built in (zip / tar.gz) |
-| `yshell-<version>-windows-x86_64.msi` | `--formats portable,msi` | WiX Toolset v3 |
-| `yshell-<version>-macos-<arch>.dmg` | `--formats portable,dmg` | `hdiutil` |
-| `yshell-<version>-linux-x86_64.deb` | `--formats portable,deb` | cargo-deb |
-| `yshell-<version>-linux-x86_64.rpm` | `--formats portable,rpm` | `rpmbuild` |
+| `gterm-<version>-<platform>-portable.zip` / `.tar.gz` | `--formats portable` (default) | built in (zip / tar.gz) |
+| `gterm-<version>-windows-x86_64.msi` | `--formats portable,msi` | WiX Toolset v3 |
+| `gterm-<version>-macos-<arch>.dmg` | `--formats portable,dmg` | `hdiutil` |
+| `gterm-<version>-linux-x86_64.deb` | `--formats portable,deb` | cargo-deb |
+| `gterm-<version>-linux-x86_64.rpm` | `--formats portable,rpm` | `rpmbuild` |
 
 Every artifact gets a `.sha256` sidecar and `cargo xtask checksums --dir dist`
 aggregates them into `SHA256SUMS.txt`. Installers are built natively, so each
@@ -104,41 +104,36 @@ local toolchain is required:
 
 See [docs/product/github-actions-release.md](docs/product/github-actions-release.md) for details.
 
-## Linux/WSL development
+> **macOS first launch:** Release DMGs default to ad-hoc signing until Apple Developer ID notarization secrets are configured. Drag `gTerm.app` into `/Applications` and clear the download quarantine attribute before opening:
+>
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/gTerm.app
+> ```
+
+## Linux development
 
 Linux is the current development focus; Windows and macOS use the same
-commands. The supported setup is WSL2 (Debian 13) with a current Rust
-toolchain. Note that Debian's packaged `rustc` 1.85 is too old for the locked
-dependencies (MSRV is 1.92), so install Rust with rustup:
+commands. Use a current Rust toolchain (MSRV 1.92); Debian's packaged `rustc`
+1.85 is too old, so install Rust with rustup:
 
 ```bash
 export RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c rustfmt -c clippy
 ```
 
-The repository lives on the WSL filesystem at `/root/yshell`; Windows
-accesses it as `\\wsl.localhost\debian\root\yshell`. The old `D:\NewSpace\yshell`
-copy is a frozen historical backup - do not edit code or build in it. Start
-each shell by sourcing [scripts/wsl-env.sh](scripts/wsl-env.sh), which puts the
-rustup toolchain on `PATH` (non-login shells otherwise get Debian's `rustc`
-1.85) and points `CARGO_TARGET_DIR` at the shared `/root/yshell-target`:
+Builds use the standard in-repo `target/` directory (see
+[docs/agents/build-artifacts.md](docs/agents/build-artifacts.md)); do not point
+`CARGO_TARGET_DIR` outside the repository:
 
 ```bash
-cd /root/yshell
-source scripts/wsl-env.sh
 cargo xtask doctor   # prints the apt command for the Linux build/runtime libraries
 cargo xtask test     # cargo test --workspace --all-features
 cargo xtask run      # run the native app from source
 cargo xtask dist     # build the release artifacts into dist/
 ```
 
-Builds must run from the WSL filesystem (9p mounts such as `/mnt/*` are very
-slow for cargo). Run the dev build from Windows (needs WSLg, i.e. Windows 11 or
-a recent WSL):
-
-```powershell
-wsl.exe -e bash -lc 'cd /root/yshell && source scripts/wsl-env.sh && cargo xtask run'
-```
+If you build under WSL, keep the repository on the native ext4 filesystem
+(`/root/...`); 9p mounts such as `/mnt/*` make cargo builds very slow.
 
 Live SSH/SFTP smoke tests run against a disposable Docker container:
 

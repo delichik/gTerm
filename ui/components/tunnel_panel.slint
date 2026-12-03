@@ -32,10 +32,8 @@ export component TunnelPanel inherits Rectangle {
     private property <string> stop-text: @tr("Stop tunnel");
     private property <string> runtime-not-provisioned-tip: @tr("runtime not provisioned");
 
-    // PANEL-2：行高 = padding 4+4 + 名称行 + spacing-4 + compact 动作行 24。
-    // 旧值用满血 32 按钮会把窄栏摘要挤没；改用 control-height-compact。
-    private property <length> row-height: 2 * Theme.spacing-4
-        + (Theme.font-caption + 2px) + Theme.spacing-4 + Theme.control-height-compact;
+    // 原型 `.tunnel-row` 最小高度 `--row-h` = 64。
+    private property <length> row-height: Theme.control-height * 2;
 
     if root.rows.length == 0 : Text {
         text: root.empty-kind == "none"
@@ -58,6 +56,7 @@ export component TunnelPanel inherits Rectangle {
 
         tunnel_list := ListView {
             vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
             // PANEL-2：视口按行高整数倍对齐，底部不出现被腰斩的半行；空间
             // 不足一行时仍保留可滚动视口（而不是 0 高度导致完全无法滚动）。
             height: min(root.height,
@@ -74,7 +73,7 @@ export component TunnelPanel inherits Rectangle {
 
                 VerticalLayout {
                     padding-left: Theme.spacing-4;
-                    padding-right: Theme.spacing-4;
+                    padding-right: Theme.spacing-12;
                     padding-top: Theme.spacing-4;
                     padding-bottom: Theme.spacing-4;
                     spacing: Theme.spacing-4;
