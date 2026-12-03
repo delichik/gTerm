@@ -23,7 +23,7 @@
 | 同步输入 N9 | **双向组模型**：逐会话 Sync 开关（进/出组）；组一旦开启，**所有会话都显示 banner**（组外为 Off）；**结束全部同步**解散整组（不做 Pause）；状态栏 chip；AI/MCP 输入自动退出同步；不弹 KEYS 确认（D23） |
 | 本地终端 | runtime/PTY 已有；**本版无 UI 入口**（`+` 开 QC；`open_local_terminal` 仅测试/预留） |
 | 基建 | Slint 1.18、R1/R2 拆分、L2 Esc/遮罩、对比度 xtask、真实 SSH only |
-| MCP（终端控制） | Settings → **MCP** 独立分区（原型）：Enable / Port / Listen(Local\|LAN) / API key / View user / Control user / Auto-approve；默认关。AI 创建的标签带 AI 标志（TabBar 原型）。实现仍含授权锁 + `session_run`/blocker；不含 SFTP、不含代填密码/host key（见 D34） |
+| MCP（终端控制） | Settings → **MCP** 独立分区（原型）：Enable / Port / Listen(Local\|LAN) / API key / View user / Control user / Auto-approve；默认关。标准 **HTTP/SSE** 传输（Streamable HTTP `POST/DELETE /mcp` + Legacy SSE `GET /sse` + `POST /messages`），已移除旧 stdio `--mcp`。AI 创建的标签带 AI 标志（TabBar 原型）。实现含授权锁 + `session_run`/blocker；不含 SFTP、不含代填密码/host key（见 D34） |
 | D38 四角色多进程 | Host（拥有 AppRuntime）/ SessionWorker / McpDaemon / Shell；**Host-as-entry**：`gterm` 即 Host 进程入口（headless；已有 Host 时请求它开新窗后退出，否则成为该 config dir 的全局唯一 Host 并 spawn 一个 `gterm-ui --attach` GUI 子进程）；发布 **4 个二进制**（`gterm` + `gterm-ui` / `gterm-session-worker` / `gterm-mcp-daemon`，argv 角色 flag 保留）；单实例锁 + IPC 断开/父进程存活检测（无持久 run-state）+ 子进程回收 + 优雅关机序列；零窗关机；二次启动请求已有 Host 开新窗；Host 重启后 Shell 懒重连；Host 死级联：Windows Job Object（`KILL_ON_JOB_CLOSE`）/ Linux `PR_SET_PDEATHSIG` / macOS parent-pid watchdog。未闭环见 §3「远程 Shell UI 完整度」。`YSHELL_TEST_INPROCESS_HOST=1` 同进程完整 GUI |
 
 ---

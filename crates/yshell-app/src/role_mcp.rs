@@ -17,6 +17,7 @@ pub fn run() -> AppResult<()> {
             bind_host,
             port,
             token,
+            api_key,
             generation,
             parent_pid,
         } => {
@@ -26,6 +27,7 @@ pub fn run() -> AppResult<()> {
                 bind_host,
                 port,
                 token,
+                api_key,
                 generation,
                 parent_pid,
             })

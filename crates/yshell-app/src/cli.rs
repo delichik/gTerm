@@ -75,7 +75,6 @@ pub(crate) enum CliCommand {
     QuickConnect(String),
     Version,
     Help,
-    Mcp,
     /// Headless Host process (D38).
     Host,
     /// GUI Shell role (same binary path as default run for now).
@@ -91,6 +90,7 @@ pub(crate) enum CliCommand {
         bind_host: String,
         port: u16,
         token: String,
+        api_key: String,
         generation: u64,
         parent_pid: u32,
     },
@@ -130,6 +130,7 @@ impl CliCommand {
                 bind_host: String::new(),
                 port: 0,
                 token: String::new(),
+                api_key: String::new(),
                 generation: 0,
                 parent_pid: 0,
             },
@@ -155,6 +156,7 @@ impl CliInvocation {
         let mut mcp_bind = "127.0.0.1".to_owned();
         let mut mcp_port = yshell_config::default_mcp_port();
         let mut mcp_token = String::new();
+        let mut mcp_api_key = String::new();
         let mut ipc_port = 0u16;
         let mut ipc_token = String::new();
         let mut args = args.into_iter();
@@ -205,6 +207,11 @@ impl CliInvocation {
                         .next()
                         .ok_or_else(|| AppError::new("--mcp-token requires a token"))?;
                 }
+                "--mcp-api-key" => {
+                    mcp_api_key = args
+                        .next()
+                        .ok_or_else(|| AppError::new("--mcp-api-key requires a value"))?;
+                }
                 "--ipc-port" => {
                     let value = args
                         .next()
@@ -228,7 +235,6 @@ impl CliInvocation {
                 }
                 "--version" | "-V" => set_command(&mut command, CliCommand::Version)?,
                 "--help" | "-h" => set_command(&mut command, CliCommand::Help)?,
-                "--mcp" => set_command(&mut command, CliCommand::Mcp)?,
                 "--host" => set_command(&mut command, CliCommand::Host)?,
                 "--shell" => set_command(&mut command, CliCommand::Shell)?,
                 "--attach" => set_command(&mut command, CliCommand::AttachShell)?,
@@ -254,6 +260,7 @@ impl CliInvocation {
                         bind_host: String::new(),
                         port: 0,
                         token: String::new(),
+                        api_key: String::new(),
                         generation: 0,
                         parent_pid: 0,
                     },
@@ -285,12 +292,14 @@ impl CliInvocation {
                 bind_host,
                 port,
                 token,
+                api_key,
                 generation: gen,
                 parent_pid: parent,
             } => {
                 *bind_host = mcp_bind;
                 *port = mcp_port;
                 *token = mcp_token;
+                *api_key = mcp_api_key;
                 *gen = generation;
                 *parent = parent_pid;
                 if token.is_empty() {
@@ -317,7 +326,7 @@ fn set_command(slot: &mut Option<CliCommand>, command: CliCommand) -> AppResult<
 
 pub(crate) fn print_help() {
     println!(
-        "gTerm\n\nUSAGE:\n    gterm [OPTIONS]\n\nOPTIONS:\n    --config-dir <path>       Use <path> as the configuration directory (test / smoke isolation)\n    --check-config            Validate configuration discovery\n    --print-config-dir        Print the configuration directory\n    --quick-connect <input>   Run the runtime quick-connect path without launching UI\n    --mcp                     Host-facing MCP stdio bridge (AI clients; enable MCP in Settings first)\n    --host                    Run the Host only, without spawning a GUI Shell (debug/headless)\n    --shell                   Run/attach a GUI Shell, ensuring a Host exists\n    --attach                  Attach this GUI Shell to a running Host (internal; no Host spawn)\n    --session-worker <id>     Run a SessionWorker child (Host-spawned)\n    --mcp-daemon              Run standalone MCP TCP listener (Host-spawned)\n    --generation <n>          Host generation for worker/daemon children\n    --parent-pid <pid>        Parent Host pid for worker/daemon children\n    --ipc-port <port>         SessionWorker Host IPC port\n    --ipc-token <token>       SessionWorker Host IPC token\n    --mcp-bind <host>         MCP daemon bind host\n    --mcp-port <port>         MCP daemon port\n    --mcp-token <token>       MCP daemon endpoint token\n    --version                 Print version\n    --help                    Print help\n\nDEFAULT: become the unique Host for this configuration directory and spawn one\nGUI Shell window; a second launch only asks the running Host to open a window.\n\nCONFIGURATION:\n    All application settings (language, appearance, motion, fonts, local shell,\n    secret store) are read from the configuration directory only; gTerm does\n    not use environment variables for configuration.\n\nSee docs/prototypes/process-architecture.md for the Host/Session/MCP/Shell model."
+        "gTerm\n\nUSAGE:\n    gterm [OPTIONS]\n\nOPTIONS:\n    --config-dir <path>       Use <path> as the configuration directory (test / smoke isolation)\n    --check-config            Validate configuration discovery\n    --print-config-dir        Print the configuration directory\n    --quick-connect <input>   Run the runtime quick-connect path without launching UI\n    --host                    Run the Host only, without spawning a GUI Shell (debug/headless)\n    --shell                   Run/attach a GUI Shell, ensuring a Host exists\n    --attach                  Attach this GUI Shell to a running Host (internal; no Host spawn)\n    --session-worker <id>     Run a SessionWorker child (Host-spawned)\n    --mcp-daemon              Run standalone MCP HTTP/SSE server (Host-spawned)\n    --generation <n>          Host generation for worker/daemon children\n    --parent-pid <pid>        Parent Host pid for worker/daemon children\n    --ipc-port <port>         SessionWorker Host IPC port\n    --ipc-token <token>       SessionWorker Host IPC token\n    --mcp-bind <host>         MCP daemon bind host\n    --mcp-port <port>         MCP daemon port\n    --mcp-token <token>       MCP daemon internal Host token\n    --mcp-api-key <key>       Optional HTTP/SSE API key for MCP clients\n    --version                 Print version\n    --help                    Print help\n\nDEFAULT: become the unique Host for this configuration directory and spawn one\nGUI Shell window; a second launch only asks the running Host to open a window.\n\nCONFIGURATION:\n    All application settings (language, appearance, motion, fonts, local shell,\n    secret store) are read from the configuration directory only; gTerm does\n    not use environment variables for configuration.\n\nSee docs/prototypes/process-architecture.md for the Host/Session/MCP/Shell model."
     );
 }
 
@@ -483,6 +492,7 @@ mod tests {
                 bind_host: "127.0.0.1".to_owned(),
                 port: 9,
                 token: "secret".to_owned(),
+                api_key: String::new(),
                 generation: 1,
                 parent_pid: 0,
             }

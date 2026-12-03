@@ -155,7 +155,7 @@ pub(crate) struct WindowManager {
     /// Second-instance attach commands from the Host bridge.
     shell_inbox: crate::host::ShellInbox,
     /// Last failed MCP daemon spawn fingerprint so we do not retry every tick.
-    mcp_failed_bind: Option<(String, u16, String)>,
+    mcp_failed_bind: Option<(String, u16, String, String)>,
 }
 
 impl WindowManager {
@@ -202,10 +202,8 @@ impl WindowManager {
         );
         let mcp_inbox = host.borrow().mcp_inbox();
         let shell_inbox = host.borrow().shell_inbox();
-        // MCP is opt-in: clear any stale endpoint until Settings enables it.
+        // MCP is opt-in: start disabled until Settings enables it.
         {
-            let config_dir = runtime.borrow().config_dir.clone();
-            let _ = yshell_mcp::clear_endpoint(&config_dir);
             runtime.borrow_mut().mcp_endpoint_token = None;
             runtime
                 .borrow_mut()
@@ -716,7 +714,7 @@ impl WindowManager {
             let stopped = self
                 .host
                 .borrow_mut()
-                .reconcile_mcp_daemon(false, "", 0, "")
+                .reconcile_mcp_daemon(false, "", 0, "", "")
                 .unwrap_or(false);
             if stopped {
                 let mut runtime = self.runtime.borrow_mut();
@@ -727,7 +725,7 @@ impl WindowManager {
             return false;
         }
 
-        let (bind_host, port, token) = {
+        let (bind_host, port, token, api_key) = {
             let runtime = self.runtime.borrow();
             if let Err(error) = runtime.mcp_validate_listen_config() {
                 drop(runtime);
@@ -739,28 +737,27 @@ impl WindowManager {
                 let _ = self
                     .host
                     .borrow_mut()
-                    .reconcile_mcp_daemon(false, "", 0, "");
+                    .reconcile_mcp_daemon(false, "", 0, "", "");
                 return true;
             }
             (
                 runtime.config_document.ui.mcp_listen.bind_host().to_owned(),
                 runtime.config_document.ui.mcp_port,
                 runtime.mcp_resolve_endpoint_token(),
+                runtime.config_document.ui.mcp_api_key.trim().to_owned(),
             )
         };
 
-        if self
-            .mcp_failed_bind
-            .as_ref()
-            .is_some_and(|(h, p, t)| h == &bind_host && *p == port && t == &token)
-        {
+        if self.mcp_failed_bind.as_ref().is_some_and(|(h, p, t, k)| {
+            h == &bind_host && *p == port && t == &token && k == &api_key
+        }) {
             return false;
         }
 
         match self
             .host
             .borrow_mut()
-            .reconcile_mcp_daemon(true, &bind_host, port, &token)
+            .reconcile_mcp_daemon(true, &bind_host, port, &token, &api_key)
         {
             Ok(false) => false,
             Ok(true) => {
@@ -773,7 +770,7 @@ impl WindowManager {
                 runtime.set_status_kind(
                     "mcp-listener-ready",
                     format!(
-                        "MCP daemon ready on {bind_host}:{port}. Point your AI host at gterm --mcp."
+                        "MCP HTTP/SSE server ready at http://{bind_host}:{port}/mcp (SSE: /sse)."
                     ),
                     port.to_string(),
                     String::new(),
@@ -782,7 +779,7 @@ impl WindowManager {
             }
             Err(error) => {
                 tracing::warn!(error = %error, "MCP daemon failed to start");
-                self.mcp_failed_bind = Some((bind_host, port, token));
+                self.mcp_failed_bind = Some((bind_host, port, token, api_key));
                 let mut runtime = self.runtime.borrow_mut();
                 runtime.mcp_endpoint_token = None;
                 runtime.set_mcp_listener_status(crate::runtime::mcp::McpListenerStatus::Failed {

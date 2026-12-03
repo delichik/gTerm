@@ -1114,7 +1114,7 @@ export component SettingsDialog inherits Rectangle {
                                     }
 
                                     FormHint {
-                                        text: @tr("Add this stdio server in your AI host; do not run it yourself.");
+                                        text: @tr("Connect your AI host via Streamable HTTP (/mcp) or SSE (/sse).");
                                     }
                                     HorizontalLayout {
                                         spacing: 0px;
@@ -1126,7 +1126,7 @@ export component SettingsDialog inherits Rectangle {
                                             background: transparent;
                                         }
                                         Text {
-                                            text: "command = \"gterm\", args = [\"--mcp\"]";
+                                            text: "http://" + (root.mcp-listen-lan ? "0.0.0.0" : "127.0.0.1") + ":" + root.mcp-port-text + "/mcp";
                                             color: Theme.text-primary;
                                             font-size: Theme.font-caption;
                                             font-family: Theme.font-mono;

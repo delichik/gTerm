@@ -1,19 +1,18 @@
-//! Loopback IPC server hosted by the GUI process for `yshell --mcp`.
+//! HTTP/SSE MCP server hosted by `gterm-mcp-daemon` and forwarded to Host.
 //!
 //! Worker threads never touch `AppRuntime` directly. They enqueue jobs onto
-//! [`McpInbox`]; the Slint timer tick drains them on the UI thread.
+//! [`McpInbox`]; the Host / UI tick drains them on the main thread.
 
 use std::collections::VecDeque;
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use yshell_mcp::{
-    clear_endpoint, handle_connection, write_endpoint, EndpointInfo, IpcRequest, IpcResponse,
-    IpcResult, METHOD_REQUEST_CONTROL, METHOD_SESSION_RUN,
+    handle_http_connection, IpcRequest, IpcResponse, IpcResult, McpHttpState,
+    METHOD_REQUEST_CONTROL, METHOD_SESSION_RUN,
 };
 
 use crate::error::{AppError, AppResult};
@@ -107,17 +106,15 @@ impl McpInbox {
     }
 }
 
-/// Stops the accept loop and clears the endpoint file.
+/// Stops the HTTP/SSE accept loop.
 pub struct McpServerHandle {
     shutdown: Arc<AtomicBool>,
-    config_dir: PathBuf,
     pub port: u16,
 }
 
 impl McpServerHandle {
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let _ = clear_endpoint(&self.config_dir);
     }
 }
 
@@ -127,43 +124,40 @@ impl Drop for McpServerHandle {
     }
 }
 
-/// Bind TCP on `bind_host:port`, publish `mcp-endpoint.json`, and accept connections.
-///
-/// `endpoint_host` is what `yshell --mcp` connects to (normally `127.0.0.1` even
-/// when the acceptor listens on `0.0.0.0` for LAN).
+/// Bind TCP on `bind_host:port` and serve standard MCP over HTTP/SSE.
 pub fn start_mcp_server(
-    config_dir: PathBuf,
     bind_host: &str,
     port: u16,
-    endpoint_host: &str,
-    endpoint_token: String,
+    internal_token: String,
+    api_key: String,
     inbox: McpInbox,
 ) -> AppResult<McpServerHandle> {
     let listener = TcpListener::bind((bind_host, port)).map_err(AppError::from_error)?;
     let bound_port = listener.local_addr().map_err(AppError::from_error)?.port();
-    let info = EndpointInfo {
-        host: endpoint_host.to_owned(),
-        port: bound_port,
-        token: endpoint_token.clone(),
-    };
-    write_endpoint(&config_dir, &info).map_err(AppError::from_error)?;
+
+    let inbox_for_req = inbox.clone();
+    let inbox_for_disc = inbox;
+    let state = McpHttpState::new(
+        internal_token,
+        api_key,
+        move |request| dispatch_via_inbox(&inbox_for_req, request),
+        move |client_id| inbox_for_disc.push(McpJob::ReleaseClient { client_id }),
+    );
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let accept_shutdown = Arc::clone(&shutdown);
     thread::Builder::new()
         .name("yshell-mcp-accept".into())
-        .spawn(move || accept_loop(listener, accept_shutdown, inbox))
+        .spawn(move || accept_loop(listener, accept_shutdown, state))
         .map_err(AppError::from_error)?;
 
-    let _ = endpoint_token;
     Ok(McpServerHandle {
         shutdown,
-        config_dir,
         port: bound_port,
     })
 }
 
-/// Mint a fresh endpoint token for this GUI session.
+/// Mint a fresh internal Host ↔ daemon token for this session.
 #[must_use]
 pub fn new_endpoint_token() -> String {
     format!(
@@ -175,7 +169,7 @@ pub fn new_endpoint_token() -> String {
     )
 }
 
-fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, inbox: McpInbox) {
+fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, state: McpHttpState) {
     if let Err(error) = listener.set_nonblocking(true) {
         tracing::warn!(error = %error, "mcp listener nonblocking failed");
         return;
@@ -183,29 +177,14 @@ fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, inbox: McpInbox
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let inbox = inbox.clone();
-                let shutdown = Arc::clone(&shutdown);
+                let state = state.clone();
+                let conn_shutdown = Arc::clone(&shutdown);
                 let _ = thread::Builder::new()
                     .name("yshell-mcp-conn".into())
                     .spawn(move || {
-                        let last_client = Arc::new(Mutex::new(None::<String>));
-                        let last_client_for_handler = Arc::clone(&last_client);
-                        let inbox_for_handler = inbox.clone();
-                        let result = handle_connection(stream, move |request| {
-                            if let Ok(mut guard) = last_client_for_handler.lock() {
-                                *guard = Some(request.client_id.clone());
-                            }
-                            dispatch_via_inbox(&inbox_for_handler, request)
-                        });
-                        if let Ok(guard) = last_client.lock() {
-                            if let Some(client_id) = guard.clone() {
-                                inbox.push(McpJob::ReleaseClient { client_id });
-                            }
+                        if let Err(error) = handle_http_connection(stream, &state, &conn_shutdown) {
+                            tracing::debug!(error = %error, "mcp HTTP connection closed");
                         }
-                        if let Err(error) = result {
-                            tracing::debug!(error = %error, "mcp connection closed");
-                        }
-                        let _ = shutdown;
                     });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {

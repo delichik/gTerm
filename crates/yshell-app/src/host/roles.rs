@@ -33,6 +33,7 @@ pub struct McpDaemonArgs {
     pub bind_host: String,
     pub port: u16,
     pub token: String,
+    pub api_key: String,
     pub generation: u64,
     pub parent_pid: u32,
 }
@@ -250,11 +251,10 @@ pub fn run_mcp_daemon(args: McpDaemonArgs) -> AppResult<()> {
 
     let inbox = McpInbox::new();
     let handle = start_mcp_server(
-        args.config_dir.clone(),
         &args.bind_host,
         args.port,
-        "127.0.0.1",
         args.token.clone(),
+        args.api_key.clone(),
         inbox.clone(),
     )?;
     tracing::info!(
@@ -316,13 +316,21 @@ fn forward_mcp_job(bridge: &HostBridgeClient, job: McpJob) {
             reply,
         } => {
             tracing::debug!(%client_id, "mcp daemon requesting request-control");
-            let result = bridge
-                .mcp_begin_control(client_id, endpoint_token)
-                .map_err(|error| error.to_string());
-            if let Err(error) = &result {
-                tracing::warn!(%error, "mcp request-control was denied");
+            let bridge = bridge.clone();
+            let spawned = thread::Builder::new()
+                .name("yshell-mcp-consent".into())
+                .spawn(move || {
+                    let result = bridge
+                        .mcp_begin_control(client_id, endpoint_token)
+                        .map_err(|error| error.to_string());
+                    if let Err(error) = &result {
+                        tracing::warn!(%error, "mcp request-control was denied");
+                    }
+                    let _ = reply.send(result);
+                });
+            if let Err(error) = spawned {
+                tracing::warn!(%error, "failed to spawn mcp consent forwarder");
             }
-            let _ = reply.send(result);
         }
         McpJob::ReleaseClient { client_id } => {
             tracing::debug!(%client_id, "mcp daemon releasing request-control");

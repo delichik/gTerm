@@ -1,19 +1,13 @@
-//! MCP stdio bridge and local IPC protocol for controlling a running YShell GUI.
+//! MCP Streamable HTTP / SSE transport and Host IPC protocol for gTerm.
 //!
-//! The GUI process hosts a loopback TCP endpoint described by
-//! [`endpoint_path`] when the user enables MCP in Settings. `yshell --mcp` is
-//! the host-facing MCP server entrypoint (stdio JSON-RPC); it forwards tool
-//! calls to that endpoint. Users do not run `--mcp` by hand.
+//! When MCP is enabled in Settings, `gterm-mcp-daemon` serves standard MCP over
+//! HTTP/1.1 (`POST /mcp` Streamable HTTP and `GET /sse` + `POST /messages`
+//! legacy SSE) and forwards tool calls into the running Host process.
 
-mod endpoint;
-mod ipc;
+mod http;
 mod protocol;
-mod stdio;
 
-pub use endpoint::{
-    clear_endpoint, endpoint_path, load_endpoint, write_endpoint, EndpointInfo, ENDPOINT_FILE_NAME,
-};
-pub use ipc::{handle_connection, read_message, write_message, IpcError};
+pub use http::{handle_http_connection, tool_descriptors, McpHttpState};
 pub use protocol::{
     ConnectedSessionInfo, IpcErrorBody, IpcRequest, IpcResponse, IpcResult, OutputMode,
     SavedSessionInfo, MCP_BOUNDARIES_TEXT, MCP_HOST_CONFIG_SNIPPET, METHOD_CONNECT_SAVED,
@@ -22,4 +16,3 @@ pub use protocol::{
     METHOD_REQUEST_CONTROL, METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_RUN,
     METHOD_SESSION_SEND_KEY,
 };
-pub use stdio::{run_stdio_server, StdioServerError};

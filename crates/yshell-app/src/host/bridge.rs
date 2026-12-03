@@ -320,6 +320,7 @@ pub fn clear_host_bridge(config_dir: &Path) -> std::io::Result<()> {
 }
 
 /// Client used by `--mcp-daemon` to forward jobs into the Host.
+#[derive(Clone)]
 pub struct HostBridgeClient {
     info: HostBridgeInfo,
 }

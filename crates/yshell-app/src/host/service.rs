@@ -81,8 +81,11 @@ pub struct HostService {
     shell_ever_attached: bool,
     /// Loopback bridge the MCP daemon dials into.
     bridge: Option<HostBridgeHandle>,
-    /// Fingerprint of the running MCP daemon child (`bind`, port, token).
-    mcp_daemon_fingerprint: Option<(String, u16, String)>,
+    /// Fingerprint of the running MCP daemon child (`bind`, port, token, api_key).
+    mcp_daemon_fingerprint: Option<(String, u16, String, String)>,
+    /// Last failed MCP daemon fingerprint so the 5ms supervisor tick does not
+    /// respawn-loop until Settings changes or MCP is toggled.
+    mcp_failed_fingerprint: Option<(String, u16, String, String)>,
     /// Connect-job receiver when Host owns the worker (out-of-process Host).
     connect_job_rx: Option<std::sync::mpsc::Receiver<crate::connect_jobs::ConnectJobMessage>>,
     /// SFTP transfer worker messages drained on Host (D38 remote Shell).
@@ -170,6 +173,7 @@ impl HostService {
             shell_ever_attached: false,
             bridge,
             mcp_daemon_fingerprint: None,
+            mcp_failed_fingerprint: None,
             connect_job_rx: Some(connect_job_rx),
             sftp_job_rx: Some(sftp_job_rx),
         })))
@@ -240,25 +244,41 @@ impl HostService {
         {
             let enabled = self.runtime.borrow().mcp_enabled();
             if !enabled {
-                let _ = self.reconcile_mcp_daemon(false, "", 0, "");
+                let _ = self.reconcile_mcp_daemon(false, "", 0, "", "");
             } else if self.runtime.borrow().mcp_validate_listen_config().is_ok() {
-                let (bind, port, token) = {
+                let (bind, port, token, api_key, retry_requested) = {
                     let runtime = self.runtime.borrow();
                     (
                         runtime.config_document.ui.mcp_listen.bind_host().to_owned(),
                         runtime.config_document.ui.mcp_port,
                         runtime.mcp_resolve_endpoint_token(),
+                        runtime.config_document.ui.mcp_api_key.trim().to_owned(),
+                        runtime.mcp_listener_status
+                            == crate::runtime::mcp::McpListenerStatus::Disabled,
                     )
                 };
-                if self
-                    .reconcile_mcp_daemon(true, &bind, port, &token)
-                    .unwrap_or(false)
-                {
-                    let mut runtime = self.runtime.borrow_mut();
-                    runtime.mcp_endpoint_token = Some(token);
-                    runtime.set_mcp_listener_status(
-                        crate::runtime::mcp::McpListenerStatus::Ready { port },
-                    );
+                if retry_requested {
+                    self.mcp_failed_fingerprint = None;
+                }
+                match self.reconcile_mcp_daemon(true, &bind, port, &token, &api_key) {
+                    Ok(true) => {
+                        let mut runtime = self.runtime.borrow_mut();
+                        runtime.mcp_endpoint_token = Some(token);
+                        runtime.set_mcp_listener_status(
+                            crate::runtime::mcp::McpListenerStatus::Ready { port },
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.mcp_failed_fingerprint = Some((bind, port, token, api_key));
+                        let mut runtime = self.runtime.borrow_mut();
+                        runtime.mcp_endpoint_token = None;
+                        runtime.set_mcp_listener_status(
+                            crate::runtime::mcp::McpListenerStatus::Failed {
+                                message: error.to_string(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -548,8 +568,10 @@ impl HostService {
         bind_host: &str,
         port: u16,
         token: &str,
+        api_key: &str,
     ) -> AppResult<bool> {
         if !enabled {
+            self.mcp_failed_fingerprint = None;
             return Ok(self.stop_mcp_daemon());
         }
         if self.bridge.is_none() {
@@ -558,21 +580,41 @@ impl HostService {
             ));
         }
         if self
+            .mcp_failed_fingerprint
+            .as_ref()
+            .is_some_and(|(h, p, t, k)| h == bind_host && *p == port && t == token && k == api_key)
+        {
+            return Ok(false);
+        }
+        if self
             .mcp_daemon_fingerprint
             .as_ref()
-            .is_some_and(|(h, p, t)| h == bind_host && *p == port && t == token)
+            .is_some_and(|(h, p, t, k)| h == bind_host && *p == port && t == token && k == api_key)
             && self.mcp_pid.is_some_and(super::liveness::process_is_alive)
         {
             return Ok(false);
         }
         let _ = self.stop_mcp_daemon();
-        let child = spawn_mcp_daemon(&self.config_dir, bind_host, port, token, self.generation)?;
+        let child = spawn_mcp_daemon(
+            &self.config_dir,
+            bind_host,
+            port,
+            token,
+            api_key,
+            self.generation,
+        )?;
         let pid = child.id();
         if pid != current_pid() {
             let _ = self.track_child_pid(pid);
         }
         self.mcp_pid = Some(pid);
-        self.mcp_daemon_fingerprint = Some((bind_host.to_owned(), port, token.to_owned()));
+        self.mcp_failed_fingerprint = None;
+        self.mcp_daemon_fingerprint = Some((
+            bind_host.to_owned(),
+            port,
+            token.to_owned(),
+            api_key.to_owned(),
+        ));
         self.children.push(TrackedChild {
             pid,
             child,
@@ -590,7 +632,7 @@ impl HostService {
         let had = self.mcp_daemon_fingerprint.take().is_some() || self.mcp_pid.is_some();
         if !had {
             // Called from every supervisor tick while MCP is disabled; do not
-            // rewrite run-state / clear the endpoint when nothing is running.
+            // touch process state when nothing is running.
             return false;
         }
         if let Some(pid) = self.mcp_pid {
@@ -598,7 +640,6 @@ impl HostService {
             self.children.retain(|tracked| tracked.child.id() != pid);
         }
         self.mcp_pid = None;
-        let _ = yshell_mcp::clear_endpoint(&self.config_dir);
         had
     }
 
@@ -697,6 +738,9 @@ impl HostService {
             }
             HostCommand::McpExited => {
                 self.mcp_pid = None;
+                if let Some(fp) = self.mcp_daemon_fingerprint.take() {
+                    self.mcp_failed_fingerprint = Some(fp);
+                }
                 self.runtime.borrow_mut().set_mcp_listener_status(
                     crate::runtime::mcp::McpListenerStatus::Failed {
                         message: "MCP daemon exited unexpectedly".to_owned(),

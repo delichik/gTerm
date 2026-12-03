@@ -58,6 +58,7 @@ pub fn spawn_mcp_daemon(
     bind_host: &str,
     port: u16,
     token: &str,
+    api_key: &str,
     generation: u64,
 ) -> AppResult<Child> {
     let exe = role_exe(ProcessRole::McpDaemon);
@@ -78,8 +79,11 @@ pub fn spawn_mcp_daemon(
         .arg("--mcp-port")
         .arg(port.to_string())
         .arg("--mcp-token")
-        .arg(token)
-        .arg("--generation")
+        .arg(token);
+    if !api_key.is_empty() {
+        cmd.arg("--mcp-api-key").arg(api_key);
+    }
+    cmd.arg("--generation")
         .arg(generation.to_string())
         .arg("--parent-pid")
         .arg(current_pid().to_string())

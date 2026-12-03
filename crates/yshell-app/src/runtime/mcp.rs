@@ -1252,7 +1252,7 @@ mod tests {
             panic!("expected mcp info");
         };
         assert!(boundaries.contains("Cannot"));
-        assert!(host_config.contains("--mcp"));
+        assert!(host_config.contains("/mcp"));
     }
 
     #[test]

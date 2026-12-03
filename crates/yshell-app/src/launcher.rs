@@ -43,10 +43,6 @@ fn dispatch(invocation: CliInvocation) -> AppResult<()> {
             cli::print_help();
             Ok(())
         }
-        CliCommand::Mcp => {
-            let config_dir = cli::resolve_config_dir(invocation.config_dir)?;
-            yshell_mcp::run_stdio_server(&config_dir).map_err(AppError::from_error)
-        }
         // Default launch and `--shell` both mean "make sure a window exists":
         // Host entry owns the singleton Host and opens a window (or asks the
         // running Host for another one).
@@ -79,6 +75,7 @@ fn dispatch(invocation: CliInvocation) -> AppResult<()> {
             bind_host,
             port,
             token,
+            api_key,
             generation,
             parent_pid,
         } => {
@@ -88,6 +85,7 @@ fn dispatch(invocation: CliInvocation) -> AppResult<()> {
                 bind_host,
                 port,
                 token,
+                api_key,
                 generation,
                 parent_pid,
             })
