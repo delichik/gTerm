@@ -20,6 +20,7 @@
 // 约定：颜色与尺寸只引用 Theme token。
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { TextFormats } from "../text_formats.slint";
 import { Icon } from "basic/icons.slint";
 import { WinButton, WinIconButton, WinIconToggle, WinSpinner } from "basic/controls.slint";
 import { WinTextInput } from "basic/text_input.slint";
@@ -800,7 +801,7 @@ export component FilePane inherits Rectangle {
 
             Text {
                 visible: root.rows.length == 0 && root.error-text == "";
-                text: root.empty-text;
+                text: TextFormats.file-pane-empty-display(root.empty-text);
                 color: Theme.text-tertiary;
                 font-size: Theme.font-caption;
                 x: Theme.spacing-8;

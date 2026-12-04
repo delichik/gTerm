@@ -94,7 +94,10 @@ export component TunnelPanel inherits Rectangle {
                         }
 
                         Text {
-                            text: row.status-text;
+                            text: row.status-id == "idle" ? @tr("Idle")
+                                : row.status-id == "active" ? @tr("Active")
+                                : row.status-id == "error" ? @tr("Error")
+                                : row.status-text;
                             color: row.status-id == "error" ? Theme.critical
                                 : row.status-id == "active" ? Theme.accent
                                 : Theme.text-tertiary;

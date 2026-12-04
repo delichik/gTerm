@@ -4,6 +4,7 @@
 //   * 每叶 = tab 栏 + terminal，同框描边（spacing 0）。
 //   * DropArea 包整叶；tab 栏子区优先「移入」，余区六段分屏；预览盖满整叶。
 import { Theme } from "../theme.slint";
+import { TextFormats } from "../text_formats.slint";
 import { TerminalView } from "terminal_view.slint";
 import { WorkspaceTab } from "workspace_tab_model.slint";
 import { WorkspaceTabBar } from "workspace_tab_bar.slint";
@@ -448,7 +449,7 @@ component SplitPaneLeaf inherits Rectangle {
                     selected-index: root.sftp.selected-index;
                     sort-column: root.sftp.sort-column-text;
                     sort-ascending: root.sftp.sort-ascending;
-                    sort-text: root.sftp.sort-text;
+                    sort-text: TextFormats.sftp-sort-summary(root.sftp.sort-column-text, root.sftp.sort-ascending);
                     show-hidden: root.sftp.show-hidden;
                     item-count: root.sftp.item-count;
                     dir-count: root.sftp.dir-count;
@@ -470,7 +471,7 @@ component SplitPaneLeaf inherits Rectangle {
                     local-permissions-visible: root.sftp.local-permissions-visible;
                     local-sort-column: root.sftp.local-sort-column-text;
                     local-sort-ascending: root.sftp.local-sort-ascending;
-                    local-sort-text: root.sftp.local-sort-text;
+                    local-sort-text: TextFormats.sftp-sort-summary(root.sftp.local-sort-column-text, root.sftp.local-sort-ascending);
                     local-item-count: root.sftp.local-item-count;
                     local-dir-count: root.sftp.local-dir-count;
                     local-selected-count: root.sftp.local-selected-count;

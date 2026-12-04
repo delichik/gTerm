@@ -10,6 +10,13 @@ import { Icon } from "../components/basic/icons.slint";
 import { WinButton, WinCheckBox, WinScrollIndicator } from "../components/basic/controls.slint";
 import { ToolWindowChrome } from "../components/tool_window_chrome.slint";
 
+export struct ConfirmDetailRow {
+    kind: string,
+    count-1: int,
+    count-2: int,
+    fallback: string,
+}
+
 export component CompactConfirmWindow inherits Window {
     title: root.display-title();
     no-frame: true;
@@ -26,14 +33,18 @@ export component CompactConfirmWindow inherits Window {
 
     in property <string> title-text: @tr("Confirm");
     in property <string> message-text: "";
-    /// `editor-discard` / `close-tabs` 的标题、正文、确认按钮走 TextFormats；
-    /// 其余 kind 继续用 Rust 传入的 title-text / message-text / confirm-label。
+    /// 全部确认弹窗 kind 走 TextFormats 翻译；未知 kind 回退 Rust 传入文案。
     in property <string> kind: "";
     in property <bool> close-tabs-single: false;
     in property <string> close-tabs-name: "";
     in property <int> close-tabs-count: 0;
     in property <int> close-tabs-active-count: 0;
-    /// 关标签 / 退出确认的后果清单（项目符号行；空 = 只显示 message）。
+    in property <string> param-1: "";
+    in property <string> param-2: "";
+    in property <int> count-1: 0;
+    /// 关标签 / 退出确认的后果清单（结构化，供 TextFormats 翻译）。
+    in property <[ConfirmDetailRow]> detail-rows: [];
+    /// 兼容未结构化调用方的纯文本后果清单。
     in property <[string]> details: [];
     /// 后果清单下的补充说明（端口转发等；空 = 不显示）。
     in property <string> note-text: "";
@@ -50,38 +61,26 @@ export component CompactConfirmWindow inherits Window {
     callback title_drag_requested();
 
     pure function display-title() -> string {
-        if root.kind == "editor-discard" {
-            return TextFormats.editor-discard-confirm-title();
-        }
-        if root.kind == "close-tabs" {
-            return TextFormats.close-tabs-confirm-title(root.close-tabs-single);
-        }
-        return root.title-text;
+        return TextFormats.confirm-title(root.kind, root.close-tabs-single, root.title-text);
     }
 
     pure function display-message() -> string {
-        if root.kind == "editor-discard" {
-            return TextFormats.editor-discard-confirm-message();
-        }
-        if root.kind == "close-tabs" {
-            return TextFormats.close-tabs-confirm-message(
-                root.close-tabs-single,
-                root.close-tabs-name,
-                root.close-tabs-count,
-                root.close-tabs-active-count,
-            );
-        }
-        return root.message-text;
+        return TextFormats.confirm-message(
+            root.kind,
+            root.close-tabs-single,
+            root.close-tabs-name,
+            root.close-tabs-count,
+            root.close-tabs-active-count,
+            root.param-1,
+            root.param-2,
+            root.count-1,
+            root.detail-rows.length > 0 || root.details.length > 0,
+            root.message-text,
+        );
     }
 
     pure function display-confirm-label() -> string {
-        if root.kind == "editor-discard" {
-            return TextFormats.editor-discard-confirm-label();
-        }
-        if root.kind == "close-tabs" {
-            return TextFormats.close-tabs-confirm-label();
-        }
-        return root.confirm-label;
+        return TextFormats.confirm-label(root.kind, root.confirm-label);
     }
 
     private property <bool> is-dangerous: root.destructive;
@@ -155,7 +154,33 @@ export component CompactConfirmWindow inherits Window {
                         }
 
                         // --- Consequences list (close tab / quit) -----------------------
-                        if root.details.length > 0 : VerticalLayout {
+                        if root.detail-rows.length > 0 : VerticalLayout {
+                            spacing: Theme.spacing-8;
+                            vertical-stretch: 0;
+
+                            for row in root.detail-rows : HorizontalLayout {
+                                spacing: Theme.spacing-8;
+                                alignment: start;
+                                cross-axis-alignment: start;
+
+                                Text {
+                                    text: "•";
+                                    color: root.is-dangerous ? Theme.critical : Theme.text-secondary;
+                                    font-size: Theme.font-body;
+                                    vertical-alignment: top;
+                                }
+
+                                Text {
+                                    text: TextFormats.confirm-detail-row(row.kind, row.count-1, row.count-2, row.fallback);
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-body;
+                                    horizontal-stretch: 1;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.detail-rows.length == 0 && root.details.length > 0 : VerticalLayout {
                             spacing: Theme.spacing-8;
                             vertical-stretch: 0;
 
@@ -182,7 +207,7 @@ export component CompactConfirmWindow inherits Window {
                         }
 
                         if root.note-text != "" : Text {
-                            text: root.note-text;
+                            text: TextFormats.confirm-note-display(root.note-text);
                             color: Theme.text-tertiary;
                             font-size: Theme.font-caption;
                             wrap: word-wrap;

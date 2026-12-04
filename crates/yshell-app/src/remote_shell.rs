@@ -3080,6 +3080,7 @@ fn wire_shell_window_callbacks(
                 return;
             }
             write_clipboard(&clipboard, &text);
+            window.set_status_kind_text("copied-connection-error".into());
             window.set_status_text("Copied the connection error.".into());
         });
     }

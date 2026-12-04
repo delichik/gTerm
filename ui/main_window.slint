@@ -28,7 +28,7 @@ import { AuthKeyOption, AuthKeyboardPrompt } from "components/auth_prompt_dialog
 import { TriStateField } from "pages/folder_editor.slint";
 // 独立 OS 弹窗（模态 owned aux）；由 Rust DialogWindowManager 创建/show/hide。
 export { AboutWindow } from "windows/about_window.slint";
-export { CompactConfirmWindow } from "windows/compact_confirm_window.slint";
+export { CompactConfirmWindow, ConfirmDetailRow } from "windows/compact_confirm_window.slint";
 export { SettingsWindow } from "windows/settings_window.slint";
 export { MasterPasswordWindow } from "windows/master_password_window.slint";
 export { MasterPasswordUnlockWindow } from "windows/master_password_unlock_window.slint";
@@ -2569,7 +2569,7 @@ export component MainWindow inherits Window {
                     sftp-selected-index: root.sftp_selected_index;
                     sftp-sort-column: root.sftp_sort_column_text;
                     sftp-sort-ascending: root.sftp_sort_ascending;
-                    sftp-sort-text: root.sftp_sort_text;
+                    sftp-sort-text: TextFormats.sftp-sort-summary(root.sftp_sort_column_text, root.sftp_sort_ascending);
                     sftp-show-hidden: root.sftp_show_hidden;
                     sftp-item-count: root.sftp_item_count;
                     sftp-dir-count: root.sftp_dir_count;

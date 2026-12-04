@@ -476,6 +476,9 @@ export global TextFormats {
         if kind == "session-worker-exited" {
             return @tr("MainWindow" => "Session worker for `{0}` exited; reconnect the tab.", param_1);
         }
+        if kind == "copied-connection-error" {
+            return @tr("MainWindow" => "Copied the connection error.");
+        }
         if kind == "session-password-required" {
             return @tr("MainWindow" => "Password required for {0}.", param_1);
         }
@@ -1968,5 +1971,215 @@ export global TextFormats {
             return @tr("MainWindow" => "No Proxy");
         }
         return id;
+    }
+
+    // --- 通用确认弹窗（CompactConfirmWindow）全部 kind 翻译 --------------------
+    public pure function confirm-title(kind: string, close_tabs_single: bool, fallback: string) -> string {
+        if kind == "editor-discard" {
+            return editor-discard-confirm-title();
+        }
+        if kind == "close-tabs" {
+            return close-tabs-confirm-title(close_tabs_single);
+        }
+        if kind == "private-keys-remove" {
+            return @tr("MainWindow" => "Remove Managed Key");
+        }
+        if kind == "proxies-remove" {
+            return @tr("MainWindow" => "Delete Proxy Profile");
+        }
+        if kind == "theme-manager-remove" {
+            return @tr("MainWindow" => "Delete Theme");
+        }
+        if kind == "host-keys-clear" {
+            return @tr("MainWindow" => "Clear All Host Keys");
+        }
+        if kind == "host-keys-remove" {
+            return @tr("MainWindow" => "Remove Host Keys");
+        }
+        if kind == "close-window" {
+            return @tr("MainWindow" => "Close Window");
+        }
+        if kind == "clear-scrollback" {
+            return @tr("MainWindow" => "Clear Scrollback");
+        }
+        if kind == "delete-session" {
+            return @tr("MainWindow" => "Delete Saved Session");
+        }
+        if kind == "quit" {
+            return @tr("MainWindow" => "Quit gTerm");
+        }
+        if kind == "mcp-control" {
+            return @tr("MainWindow" => "Allow AI control of terminals");
+        }
+        return fallback;
+    }
+
+    public pure function confirm-message(
+        kind: string,
+        close_tabs_single: bool,
+        close_tabs_name: string,
+        close_tabs_count: int,
+        close_tabs_active_count: int,
+        param_1: string,
+        param_2: string,
+        count_1: int,
+        has_details: bool,
+        fallback: string,
+    ) -> string {
+        if kind == "editor-discard" {
+            return editor-discard-confirm-message();
+        }
+        if kind == "close-tabs" {
+            return close-tabs-confirm-message(
+                close_tabs_single,
+                close_tabs_name,
+                close_tabs_count,
+                close_tabs_active_count,
+            );
+        }
+        if kind == "private-keys-remove" {
+            if param_1 == "" {
+                return @tr("MainWindow" => "Select a managed key to remove.");
+            }
+            return @tr(
+                "MainWindow" => "Removing `{0}` deletes its private key material and passphrase from the secret store. Used by: {1}.",
+                param_1,
+                param_2 == "none" ? @tr("MainWindow" => "none") : param_2
+            );
+        }
+        if kind == "proxies-remove" {
+            return @tr("MainWindow" => "This removes the managed proxy profile and its saved password from the secret store.");
+        }
+        if kind == "theme-manager-remove" {
+            if count_1 > 0 {
+                return @tr(
+                    "MainWindow" => "Delete “{0}”? {1} theme reference(s) will switch to the built-in default theme.",
+                    param_1,
+                    count_1
+                );
+            }
+            return @tr(
+                "MainWindow" => "Delete “{0}”? This removes the user theme file and cannot be undone.",
+                param_1
+            );
+        }
+        if kind == "host-keys-clear" {
+            return @tr("MainWindow" => "Remove every saved host key from disk? This cannot be undone.");
+        }
+        if kind == "host-keys-remove" {
+            return @tr("MainWindow" => "Remove all saved keys for the selected host:port? This deletes the entire group, not just the selected key.");
+        }
+        if kind == "close-window" {
+            return @tr(
+                "MainWindow" => "Close this window? {n} active session will be disconnected." | "Close this window? {n} active sessions will be disconnected." % count_1,
+                count_1
+            );
+        }
+        if kind == "clear-scrollback" {
+            return @tr("MainWindow" => "Clear the terminal scrollback buffer? The live screen stays as-is.");
+        }
+        if kind == "delete-session" {
+            return @tr("MainWindow" => "This permanently removes the selected saved session from disk.");
+        }
+        if kind == "quit" {
+            return has_details
+                ? @tr("MainWindow" => "Quit the application while sessions are still active?")
+                : @tr("MainWindow" => "Quit gTerm now? Active runtime sessions will be disconnected.");
+        }
+        if kind == "mcp-control" {
+            return @tr("MainWindow" => "An AI agent wants control of gTerm terminal sessions: run commands, read the screen, and open or close tabs. It cannot fill passwords or accept host keys — those stay in this app. Allow?");
+        }
+        return fallback;
+    }
+
+    public pure function confirm-label(kind: string, fallback: string) -> string {
+        if kind == "editor-discard" {
+            return editor-discard-confirm-label();
+        }
+        if kind == "close-tabs" || kind == "close-window" {
+            return close-tabs-confirm-label();
+        }
+        if kind == "private-keys-remove" || kind == "host-keys-remove" {
+            return @tr("MainWindow" => "Remove");
+        }
+        if kind == "proxies-remove" || kind == "theme-manager-remove" || kind == "delete-session" {
+            return @tr("MainWindow" => "Delete");
+        }
+        if kind == "host-keys-clear" {
+            return @tr("MainWindow" => "Clear All");
+        }
+        if kind == "clear-scrollback" {
+            return @tr("MainWindow" => "Clear Scrollback");
+        }
+        if kind == "quit" {
+            return @tr("MainWindow" => "Quit");
+        }
+        if kind == "mcp-control" {
+            return @tr("MainWindow" => "Allow");
+        }
+        return fallback;
+    }
+
+    public pure function confirm-detail-row(kind: string, count_1: int, count_2: int, fallback: string) -> string {
+        if kind == "close-active-ssh" {
+            return @tr("MainWindow" => "Disconnect {0} active SSH session(s) on the closing tab(s).", count_1);
+        }
+        if kind == "close-sftp-tabs" {
+            return @tr("MainWindow" => "Stop the SFTP panel on {0} closing tab(s).", count_1);
+        }
+        if kind == "close-unsaved-buffer" {
+            return @tr("MainWindow" => "Unsaved terminal buffer content is not preserved.");
+        }
+        if kind == "close-transfers" {
+            return @tr("MainWindow" => "Cancel {0} in-flight file transfer(s).", count_1);
+        }
+        if kind == "close-tunnels" {
+            return @tr("MainWindow" => "Stop {0} port forward(s) attached to the closing session(s).", count_1);
+        }
+        if kind == "quit-active-ssh" {
+            return @tr("MainWindow" => "Disconnect {0} active SSH session(s).", count_1);
+        }
+        if kind == "quit-sftp-transfers" {
+            return @tr("MainWindow" => "Stop SFTP where open ({0} tab(s)) and cancel {1} in-flight file transfer(s).", count_1, count_2);
+        }
+        if kind == "quit-all-tabs" {
+            return @tr("MainWindow" => "Close all workspace tabs ({0}).", count_1);
+        }
+        if kind == "quit-tunnels" {
+            return @tr("MainWindow" => "Stop {0} port forward(s) tied to those sessions.", count_1);
+        }
+        return fallback;
+    }
+
+    public pure function confirm-note-display(note: string) -> string {
+        if note == "Port forwards tied to those sessions stop with them (see Tunnels panel)." {
+            return @tr("MainWindow" => "Port forwards tied to those sessions stop with them (see Tunnels panel).");
+        }
+        return note;
+    }
+
+    /// 本地 / 远端文件栏空目录提示翻译（Rust 保留英文回退以兼容既有单测）。
+    public pure function file-pane-empty-display(empty_text: string) -> string {
+        if empty_text == "No visible files. Enable Hidden to include dotfiles." {
+            return @tr("MainWindow" => "No visible files. Enable Hidden to include dotfiles.");
+        }
+        if empty_text == "This directory is empty." {
+            return @tr("MainWindow" => "This directory is empty.");
+        }
+        return empty_text;
+    }
+
+    /// Private Key Deploy 弹窗摘要文案。
+    public pure function private-key-deploy-summary(target: string, fallback: string) -> string {
+        if target != "" {
+            return @tr("MainWindow" => "Append the public key to ~/.ssh/authorized_keys on {0} (idempotent; directory/file permissions are fixed).", target);
+        }
+        if fallback == "Open an SSH session to the target host first." {
+            return @tr("MainWindow" => "Open an SSH session to the target host first.");
+        }
+        if fallback == "Open a session to the target host first; the key is appended idempotently with permission fixes." {
+            return @tr("MainWindow" => "Open a session to the target host first; the key is appended idempotently with permission fixes.");
+        }
+        return fallback;
     }
 }

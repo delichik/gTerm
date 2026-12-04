@@ -1306,12 +1306,44 @@ impl RemoteDialogHost {
         let mcp = spec.kind == CONFIRM_MCP_CONSENT;
         window.set_kind(
             match spec.kind {
+                CONFIRM_KEYS_REMOVE => "private-keys-remove",
+                CONFIRM_PROXIES_REMOVE => "proxies-remove",
+                CONFIRM_THEME_REMOVE => "theme-manager-remove",
+                CONFIRM_HOST_KEYS_CLEAR => "host-keys-clear",
+                CONFIRM_HOST_KEYS_REMOVE => "host-keys-remove",
                 CONFIRM_EDITOR_DISCARD => "editor-discard",
                 CONFIRM_CLOSE_TABS => "close-tabs",
+                CONFIRM_CLOSE_WINDOW => "close-window",
+                CONFIRM_CLEAR_SCROLLBACK => "clear-scrollback",
+                CONFIRM_DELETE_SESSION => "delete-session",
+                CONFIRM_QUIT => "quit",
+                CONFIRM_MCP_CONSENT => "mcp-control",
                 _ => "",
             }
             .into(),
         );
+        let (param_1, param_2, count_1) = match spec.kind {
+            CONFIRM_KEYS_REMOVE => {
+                let (label, used_by) = crate::dialog_windows::parse_private_key_remove_params(
+                    &projection.private_keys_remove_warning_text,
+                );
+                (label, used_by, 0)
+            }
+            CONFIRM_THEME_REMOVE => (
+                projection.theme_manager_remove_name_text.clone(),
+                String::new(),
+                projection.theme_manager_remove_reference_count,
+            ),
+            CONFIRM_CLOSE_WINDOW => (
+                String::new(),
+                String::new(),
+                projection.close_window_confirm_active_count,
+            ),
+            _ => (String::new(), String::new(), 0),
+        };
+        window.set_param_1(param_1.into());
+        window.set_param_2(param_2.into());
+        window.set_count_1(count_1);
         window.set_close_tabs_single(projection.close_tabs_confirm_single);
         window.set_close_tabs_name(projection.close_tabs_confirm_name_text.clone().into());
         window.set_close_tabs_count(projection.close_tabs_confirm_count);
@@ -1324,21 +1356,20 @@ impl RemoteDialogHost {
             String::new()
         };
         window.set_note_text(note.into());
-        let detail_lines = if close_tabs {
-            projection
-                .close_tabs_confirm_details
-                .iter()
-                .map(|line| SharedString::from(line.as_str()))
-                .collect::<Vec<_>>()
+        let raw_details = if close_tabs {
+            projection.close_tabs_confirm_details.as_slice()
         } else if quit {
-            projection
-                .quit_confirm_details
-                .iter()
-                .map(|line| SharedString::from(line.as_str()))
-                .collect::<Vec<_>>()
+            projection.quit_confirm_details.as_slice()
         } else {
-            Vec::new()
+            &[]
         };
+        window.set_detail_rows(crate::dialog_windows::parse_confirm_detail_rows(
+            raw_details,
+        ));
+        let detail_lines = raw_details
+            .iter()
+            .map(|line| SharedString::from(line.as_str()))
+            .collect::<Vec<_>>();
         window.set_details(ModelRc::new(VecModel::from(detail_lines)));
         window.set_destructive(!mcp);
         window.set_show_dont_ask_again(close_tabs || quit || close_window || mcp);

@@ -16,8 +16,8 @@ use copypasta::{ClipboardContext, ClipboardProvider};
 
 use crate::bootstrap::generated_ui::{
     AboutWindow, AuthKeyOption, AuthKeyboardPrompt, AuthPromptWindow, CompactConfirmWindow,
-    EditorTunnelRow, FolderEditorWindow, HostKeyWindow, HostKeysWindow, InheritSource,
-    KnownHostAddWindow, KnownHostExportWindow, KnownHostImportWindow, LoggingWindow,
+    ConfirmDetailRow, EditorTunnelRow, FolderEditorWindow, HostKeyWindow, HostKeysWindow,
+    InheritSource, KnownHostAddWindow, KnownHostExportWindow, KnownHostImportWindow, LoggingWindow,
     LoginStepKeysWindow, LoginStepRow, LoginStepWaitWindow, MainWindow, MasterPasswordUnlockWindow,
     MasterPasswordWindow, NewFolderWindow, PasswordPromptWindow, PrivateKeyDeployWindow,
     PrivateKeyExportWindow, PrivateKeyGenerateWindow, PrivateKeyImportWindow, PrivateKeysWindow,
@@ -1042,15 +1042,46 @@ impl DialogWindowManager {
         }
         window.set_title_text(spec.title.into());
         window.set_message_text(spec.message.into());
+        window.set_detail_rows(parse_confirm_detail_rows(&spec.details));
         window.set_details(option_model(&spec.details));
         window.set_note_text(spec.note.into());
         window.set_confirm_label(spec.confirm_label.into());
         let ui_kind = match spec.kind {
+            ConfirmKind::PrivateKeysRemove => "private-keys-remove",
+            ConfirmKind::ProxiesRemove => "proxies-remove",
+            ConfirmKind::ThemeManagerRemove => "theme-manager-remove",
+            ConfirmKind::HostKeysClear => "host-keys-clear",
+            ConfirmKind::HostKeysRemove => "host-keys-remove",
             ConfirmKind::EditorDiscard => "editor-discard",
             ConfirmKind::CloseTabs => "close-tabs",
-            _ => "",
+            ConfirmKind::CloseWindow => "close-window",
+            ConfirmKind::ClearScrollback => "clear-scrollback",
+            ConfirmKind::DeleteSession => "delete-session",
+            ConfirmKind::Quit => "quit",
+            ConfirmKind::McpControl => "mcp-control",
         };
         window.set_kind(ui_kind.into());
+        let (param_1, param_2, count_1) = match spec.kind {
+            ConfirmKind::PrivateKeysRemove => {
+                let (label, used_by) =
+                    parse_private_key_remove_params(&projection.private_keys_remove_warning_text);
+                (label, used_by, 0)
+            }
+            ConfirmKind::ThemeManagerRemove => (
+                projection.theme_manager_remove_name_text.clone(),
+                String::new(),
+                projection.theme_manager_remove_reference_count,
+            ),
+            ConfirmKind::CloseWindow => (
+                String::new(),
+                String::new(),
+                projection.close_window_confirm_active_count,
+            ),
+            _ => (String::new(), String::new(), 0),
+        };
+        window.set_param_1(param_1.into());
+        window.set_param_2(param_2.into());
+        window.set_count_1(count_1);
         window.set_close_tabs_single(spec.close_tabs_single);
         window.set_close_tabs_name(spec.close_tabs_name.clone().into());
         window.set_close_tabs_count(spec.close_tabs_count);
@@ -4179,9 +4210,148 @@ pub(crate) fn sync_private_key_deploy(
     } else {
         format!("Append the public key to ~/.ssh/authorized_keys on {target} (idempotent; directory/file permissions are fixed).")
     };
+    w.set_target_text(target.into());
     w.set_summary_text(summary.into());
     w.set_command_text(p.private_keys_deploy_command_text.clone().into());
     w.set_error_text(p.keys_deploy_error_text.clone().into());
+}
+
+pub(crate) fn parse_private_key_remove_params(warning: &str) -> (String, String) {
+    let Some(rest) = warning.strip_prefix("Removing `") else {
+        return (String::new(), String::new());
+    };
+    let Some((label, tail)) = rest.split_once(
+        "` deletes its private key material and passphrase from the secret store. Used by: ",
+    ) else {
+        return (String::new(), String::new());
+    };
+    let used_by = tail.strip_suffix('.').unwrap_or(tail);
+    (label.to_owned(), used_by.to_owned())
+}
+
+pub(crate) fn parse_confirm_detail_rows(lines: &[String]) -> ModelRc<ConfirmDetailRow> {
+    let rows = lines
+        .iter()
+        .map(|line| parse_confirm_detail_row(line))
+        .collect::<Vec<_>>();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn parse_confirm_detail_row(line: &str) -> ConfirmDetailRow {
+    if let Some(n) = line
+        .strip_prefix("Disconnect ")
+        .and_then(|s| s.strip_suffix(" active SSH session(s) on the closing tab(s)."))
+        .and_then(|s| s.parse::<i32>().ok())
+    {
+        return ConfirmDetailRow {
+            kind: "close-active-ssh".into(),
+            count_1: n,
+            count_2: 0,
+            fallback: line.into(),
+        };
+    }
+    if let Some(n) = line
+        .strip_prefix("Stop the SFTP panel on ")
+        .and_then(|s| s.strip_suffix(" closing tab(s)."))
+        .and_then(|s| s.parse::<i32>().ok())
+    {
+        return ConfirmDetailRow {
+            kind: "close-sftp-tabs".into(),
+            count_1: n,
+            count_2: 0,
+            fallback: line.into(),
+        };
+    }
+    if line == "Unsaved terminal buffer content is not preserved." {
+        return ConfirmDetailRow {
+            kind: "close-unsaved-buffer".into(),
+            count_1: 0,
+            count_2: 0,
+            fallback: line.into(),
+        };
+    }
+    if let Some(n) = line
+        .strip_prefix("Cancel ")
+        .and_then(|s| s.strip_suffix(" in-flight file transfer(s)."))
+        .and_then(|s| s.parse::<i32>().ok())
+    {
+        return ConfirmDetailRow {
+            kind: "close-transfers".into(),
+            count_1: n,
+            count_2: 0,
+            fallback: line.into(),
+        };
+    }
+    if let Some(n) = line
+        .strip_prefix("Stop ")
+        .and_then(|s| s.strip_suffix(" port forward(s) attached to the closing session(s)."))
+        .and_then(|s| s.parse::<i32>().ok())
+    {
+        return ConfirmDetailRow {
+            kind: "close-tunnels".into(),
+            count_1: n,
+            count_2: 0,
+            fallback: line.into(),
+        };
+    }
+    if let Some(n) = line
+        .strip_prefix("Disconnect ")
+        .and_then(|s| s.strip_suffix(" active SSH session(s)."))
+        .and_then(|s| s.parse::<i32>().ok())
+    {
+        return ConfirmDetailRow {
+            kind: "quit-active-ssh".into(),
+            count_1: n,
+            count_2: 0,
+            fallback: line.into(),
+        };
+    }
+    if let Some(rest) = line.strip_prefix("Stop SFTP where open (") {
+        if let Some((tabs, tail)) = rest.split_once(" tab(s)) and cancel ") {
+            if let (Ok(n), Some(m)) = (
+                tabs.parse::<i32>(),
+                tail.strip_suffix(" in-flight file transfer(s).")
+                    .and_then(|s| s.parse::<i32>().ok()),
+            ) {
+                return ConfirmDetailRow {
+                    kind: "quit-sftp-transfers".into(),
+                    count_1: n,
+                    count_2: m,
+                    fallback: line.into(),
+                };
+            }
+        }
+    }
+    if let Some(n) = line
+        .strip_prefix("Close all workspace tabs (")
+        .and_then(|s| s.strip_suffix(")."))
+        .and_then(|s| s.parse::<i32>().ok())
+    {
+        return ConfirmDetailRow {
+            kind: "quit-all-tabs".into(),
+            count_1: n,
+            count_2: 0,
+            fallback: line.into(),
+        };
+    }
+    if let Some(n) = line
+        .strip_prefix("Stop ")
+        .and_then(|s| s.strip_suffix(" port forward(s) tied to those sessions."))
+        .and_then(|s| s.parse::<i32>().ok())
+    {
+        return ConfirmDetailRow {
+            kind: "quit-tunnels".into(),
+            count_1: n,
+            count_2: 0,
+            fallback: line.into(),
+        };
+    }
+    ConfirmDetailRow {
+        kind: "".into(),
+        count_1: 0,
+        count_2: 0,
+        fallback: line.into(),
+    }
 }
 
 pub(crate) fn sync_logging(w: &LoggingWindow, p: &AppProjection, _m: Option<&MainWindow>) {

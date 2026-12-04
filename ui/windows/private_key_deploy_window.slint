@@ -5,6 +5,7 @@
 // 会话完成（A0 `SshClient::exec`），本窗只负责选择与确认。
 
 import { Theme } from "../theme.slint";
+import { TextFormats } from "../text_formats.slint";
 import { WinButton, WinComboBox, WinScrollIndicator } from "../components/basic/controls.slint";
 import { FormHint, FormRow } from "../components/basic/forms.slint";
 import { ToolWindowChrome } from "../components/tool_window_chrome.slint";
@@ -27,6 +28,7 @@ export component PrivateKeyDeployWindow inherits Window {
     in property <string> public-key-text: "";
     in property <[string]> target-options: [];
     in-out property <int> target-index: 0;
+    in property <string> target-text: "";
     in property <string> summary-text: "";
     in property <string> command-text: "";
     in property <string> error-text: "";
@@ -79,7 +81,7 @@ export component PrivateKeyDeployWindow inherits Window {
             }
 
             FormHint {
-                text: root.summary-text;
+                text: TextFormats.private-key-deploy-summary(root.target-text, root.summary-text);
                 indent: false;
             }
 
