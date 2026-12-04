@@ -339,12 +339,8 @@ impl WindowManager {
         window.show().map_err(AppError::from_error)?;
         surface.sync_scale_factor(&window);
         surface.refresh(&window);
-        // Win11：无框窗口默认直角；DWM 圆角需显式 opt-in。同时把可能落在屏外的
-        // 窗口钳回工作区并强制整窗重绘（屏外客户区否则会透出桌面）。HWND 可能要
-        // 等事件循环首帧才就绪，因此 show 后立即试一次，再定时补几轮。
-        crate::win_chrome::ensure_window_on_screen(window.window());
-        crate::win_chrome::apply_rounded_corners(window.window());
-        crate::win_chrome::finish_main_window_chrome_when_ready(window.as_weak(), 8);
+        // Win11 圆角 + 按当前显示器分辨率与 DPI 缩放适配首次启动尺寸并居中。
+        crate::win_chrome::setup_initial_main_window(&window);
 
         // X（窗口关闭按钮）：窗口级语义（带活动连接 → 确认后断开；最后一个窗口 = 退出）。
         //

@@ -209,6 +209,7 @@ fn create_remote_window(
         }
     }
     // Platform fonts + configured language baseline (same as the main window).
+    entry.window.set_native_title_drag(cfg!(windows));
     crate::bootstrap::apply_fonts(&entry.window);
     crate::bootstrap::apply_language(entry.window.get_settings_language_text().as_str());
 
@@ -223,6 +224,7 @@ fn create_remote_window(
     wire_window_lifecycle(&entry, shell, client);
 
     entry.window.show().map_err(AppError::from_error)?;
+    crate::win_chrome::setup_initial_main_window(&entry.window);
     if let Some(value) = &initial_projection {
         render_terminal_frame(&entry, client, value);
     }

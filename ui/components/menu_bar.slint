@@ -144,6 +144,7 @@ export component MenuBar inherits Rectangle {
                     // 外层 WindowMoveArea 处理，这里不创建覆盖层。
                     if root.native-title-drag : TitleBarDragTouch {
                         native-drag: true;
+                        double-clicked-blank() => { root.maximize-toggle-requested(); }
                         drag-requested() => { root.title-drag-requested(); }
                     }
                 }

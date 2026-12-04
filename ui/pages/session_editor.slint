@@ -291,11 +291,15 @@ component ManagedKeyPicker inherits Rectangle {
     }
 
     picker := PopupWindow {
-        width: max(root.width, 280px);
+        x: 0px;
         y: root.height + 2px;
+        width: max(root.width, 280px);
+        height: min(max(1, root.options.length) * (Theme.control-height + Theme.spacing-12) + 8px, 360px);
         close-policy: close-on-click-outside;
 
         Rectangle {
+            width: parent.width;
+            height: parent.height;
             background: Theme.flyout-background;
             border-width: 1px;
             border-color: Theme.card-stroke;
@@ -303,7 +307,7 @@ component ManagedKeyPicker inherits Rectangle {
             drop-shadow-blur: Theme.shadow-blur;
             drop-shadow-color: Theme.shadow-color;
             drop-shadow-offset-y: Theme.shadow-offset-y;
-            height: min(options_layout.preferred-height + 8px, 360px);
+            clip: true;
 
             Flickable {
                 width: parent.width;

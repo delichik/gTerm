@@ -44,9 +44,6 @@ export component TitleBarDragTouch inherits TouchArea {
     }
 
     pointer-event(event) => {
-        if (!root.native-drag) {
-            return;
-        }
         if (event.button == PointerEventButton.left) {
             if (event.kind == PointerEventKind.down) {
                 root.drag-triggered = false;
@@ -55,12 +52,16 @@ export component TitleBarDragTouch inherits TouchArea {
                 if (!root.press-in-bounds) {
                     // 抓取残留送来的按下（点在标题栏之外）：不当作拖动起点。
                     root.armed = false;
-                    root.clear-slint-grab-deferred();
+                    if (root.native-drag) {
+                        root.clear-slint-grab-deferred();
+                    }
                     return;
                 }
-                root.press-x = self.mouse-x;
-                root.press-y = self.mouse-y;
-                root.armed = true;
+                if (root.native-drag) {
+                    root.press-x = self.mouse-x;
+                    root.press-y = self.mouse-y;
+                    root.armed = true;
+                }
             } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
                 root.armed = false;
             }
@@ -84,14 +85,15 @@ export component TitleBarDragTouch inherits TouchArea {
     clicked => {
         if (root.drag-triggered) {
             root.drag-triggered = false;
+            root.press-in-bounds = false;
         } else if (root.press-in-bounds) {
+            // 勿在这里清 press-in-bounds：Slint 双击时先触发 clicked 再触发 double-clicked。
             root.clicked-blank();
         }
-        root.press-in-bounds = false;
     }
 
     double-clicked => {
-        if (root.press-in-bounds) {
+        if (!root.drag-triggered && root.press-in-bounds) {
             root.double-clicked-blank();
         }
         root.press-in-bounds = false;
@@ -196,11 +198,11 @@ export component CaptionButton inherits Rectangle {
         y: (parent.height - self.height) / 2;
     }
 
-    Tooltip {
-        text: @markdown("\{root.access-label}");
-    }
-
     touch := TouchArea {
         clicked => { root.clicked(); }
+    }
+
+    Tooltip {
+        text: @markdown("\{root.access-label}");
     }
 }

@@ -17,15 +17,11 @@ pub fn set_resizable(window: &slint::Window, resizable: bool) {
     });
 }
 
-/// 独立弹窗 show 后收尾：Win11 圆角 + 不可缩放 + 关掉 DWM 整窗过渡。
+/// 独立弹窗 show 后收尾：Win11 圆角 + 不可缩放。
 ///
-/// Owned 工具窗在系统「动画效果」开启时，关闭常有淡出、打开却没有对应淡入
-/// （不对称）。设计语言 §6.1 明确软件渲染器不做整窗淡入，因此这里强制关掉
-/// 该窗的 DWM transition，开合都瞬间切换，并与 `Theme.animations-enabled`
-/// 下的控件级动效分开。
+/// 保留系统 DWM 窗口过渡动画（不再强制设置 `DWMWA_TRANSITIONS_FORCEDISABLED`）。
 pub fn prepare_aux_window(window: &slint::Window) {
     apply_rounded_corners(window);
-    disable_dwm_transitions(window);
     set_resizable(window, false);
 }
 
@@ -345,6 +341,179 @@ pub fn select_backend() -> AppResult<()> {
     Ok(())
 }
 
+/// 主窗默认与最小逻辑尺寸（与 `ui/main_window.slint` 对齐）。
+const DEFAULT_MAIN_LOGICAL_WIDTH: f64 = 1440.0;
+const DEFAULT_MAIN_LOGICAL_HEIGHT: f64 = 900.0;
+const MIN_MAIN_LOGICAL_WIDTH: f64 = 880.0;
+const MIN_MAIN_LOGICAL_HEIGHT: f64 = 600.0;
+/// 首次启动时主窗占显示器可用工作区的最大比例（留出呼吸边距，不顶满屏幕）。
+const INITIAL_WORK_AREA_RATIO: f64 = 0.88;
+
+/// 主窗首次 `show()` 后的统一收尾：按当前显示器分辨率与 DPI 缩放适配初始尺寸并居中，
+/// 再补做 Win11 圆角；若 HWND 尚未就绪则按帧重试直到落地。
+pub fn setup_initial_main_window<W: slint::ComponentHandle + 'static>(window: &W) {
+    let fitted = fit_initial_window_to_monitor(window.window());
+    apply_rounded_corners(window.window());
+    finish_main_window_chrome_when_ready_inner(window.as_weak(), fitted, 8);
+}
+
+/// 根据显示器可用工作区（物理像素）与缩放因子计算首次启动主窗矩形 `(x, y, width, height)`（物理像素）。
+///
+/// * 高分屏：保持默认 `1440×900` 逻辑像素并居中。
+/// * 小屏或高 DPI 缩放（如 1080p@125%/150%）：缩到工作区 88% 以内，尽量不低于
+///   `880×600` 最小尺寸，且永不超过可用工作区。
+pub(crate) fn initial_window_rect_in_work_area(
+    work: (i32, i32, i32, i32),
+    scale_factor: f64,
+) -> (i32, i32, i32, i32) {
+    let (work_left, work_top, work_right, work_bottom) = work;
+    let work_w = (work_right - work_left).max(1);
+    let work_h = (work_bottom - work_top).max(1);
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let work_logical_w = f64::from(work_w) / scale;
+    let work_logical_h = f64::from(work_h) / scale;
+
+    let max_logical_w = work_logical_w * INITIAL_WORK_AREA_RATIO;
+    let max_logical_h = work_logical_h * INITIAL_WORK_AREA_RATIO;
+
+    let target_logical_w = DEFAULT_MAIN_LOGICAL_WIDTH
+        .min(max_logical_w)
+        .max(MIN_MAIN_LOGICAL_WIDTH)
+        .min(work_logical_w);
+    let target_logical_h = DEFAULT_MAIN_LOGICAL_HEIGHT
+        .min(max_logical_h)
+        .max(MIN_MAIN_LOGICAL_HEIGHT)
+        .min(work_logical_h);
+
+    let phys_w = ((target_logical_w * scale).round() as i32).clamp(1, work_w);
+    let phys_h = ((target_logical_h * scale).round() as i32).clamp(1, work_h);
+    let x = work_left + ((work_w - phys_w) / 2).max(0);
+    let y = work_top + ((work_h - phys_h) / 2).max(0);
+    (x, y, phys_w, phys_h)
+}
+
+/// 按当前显示器可用工作区与缩放适配首次启动主窗尺寸并居中。返回是否已成功应用。
+pub fn fit_initial_window_to_monitor(window: &slint::Window) -> bool {
+    #[cfg(windows)]
+    {
+        fit_initial_window_to_monitor_windows(window)
+    }
+    #[cfg(not(windows))]
+    {
+        fit_initial_window_to_monitor_winit(window)
+    }
+}
+
+#[cfg(not(windows))]
+fn fit_initial_window_to_monitor_winit(window: &slint::Window) -> bool {
+    use slint::winit_030::winit::dpi::{PhysicalPosition, PhysicalSize};
+    use slint::winit_030::WinitWindowAccessor;
+
+    let mut applied = false;
+    let _ = window.with_winit_window(|winit_window| {
+        if winit_window.is_maximized() || winit_window.is_minimized().unwrap_or(false) {
+            applied = true;
+            return;
+        }
+        let Some(monitor) = winit_window
+            .current_monitor()
+            .or_else(|| winit_window.primary_monitor())
+        else {
+            return;
+        };
+        let pos = monitor.position();
+        let size = monitor.size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let work = (
+            pos.x,
+            pos.y,
+            pos.x + size.width as i32,
+            pos.y + size.height as i32,
+        );
+        let (x, y, w, h) = initial_window_rect_in_work_area(work, monitor.scale_factor());
+        let _ = winit_window.request_inner_size(PhysicalSize::new(w as u32, h as u32));
+        winit_window.set_outer_position(PhysicalPosition::new(x, y));
+        applied = true;
+    });
+    applied
+}
+
+#[cfg(windows)]
+fn fit_initial_window_to_monitor_windows(window: &slint::Window) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, RedrawWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsZoomed, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+    };
+
+    let Some(hwnd) = hwnd_of(window) else {
+        return false;
+    };
+
+    #[allow(unsafe_code)]
+    unsafe {
+        if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+            return true;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return false;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rcWork: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dwFlags: 0,
+        };
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return false;
+        }
+        let work = (
+            info.rcWork.left,
+            info.rcWork.top,
+            info.rcWork.right,
+            info.rcWork.bottom,
+        );
+        let scale = f64::from(window.scale_factor());
+        let (x, y, w, h) = initial_window_rect_in_work_area(work, scale);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let _ = RedrawWindow(
+            hwnd as HWND,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
+    true
+}
+
 /// 把窗口整体钳回最近显示器的工作区，并强制整窗重绘。
 ///
 /// Windows 上无框 + 软件渲染 + DWM 圆角时，若启动时窗体有一部分在屏幕外，
@@ -360,19 +529,30 @@ pub fn ensure_window_on_screen(window: &slint::Window) {
     }
 }
 
-/// `show()` 后 HWND / 尺寸可能尚未落地：轮询补做 on-screen 钳位 + 圆角。
-pub fn finish_main_window_chrome_when_ready<W: slint::ComponentHandle + 'static>(
+fn finish_main_window_chrome_when_ready_inner<W: slint::ComponentHandle + 'static>(
     weak: slint::Weak<W>,
+    fitted: bool,
     attempts_left: u8,
 ) {
     slint::Timer::single_shot(AUX_WINDOW_READY_POLL, move || {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        ensure_window_on_screen(window.window());
+        let now_fitted = if fitted {
+            true
+        } else {
+            fit_initial_window_to_monitor(window.window())
+        };
+        if !now_fitted {
+            ensure_window_on_screen(window.window());
+        }
         apply_rounded_corners(window.window());
-        if !window_hwnd_ready(window.window()) && attempts_left > 0 {
-            finish_main_window_chrome_when_ready(window.as_weak(), attempts_left - 1);
+        if (!now_fitted || !window_hwnd_ready(window.window())) && attempts_left > 0 {
+            finish_main_window_chrome_when_ready_inner(
+                window.as_weak(),
+                now_fitted,
+                attempts_left - 1,
+            );
         }
     });
 }
@@ -682,7 +862,36 @@ fn restored_drag_origin(
 
 #[cfg(test)]
 mod tests {
-    use super::{centered_aux_origin, clamp_window_origin_to_work_area, restored_drag_origin};
+    use super::{
+        centered_aux_origin, clamp_window_origin_to_work_area, initial_window_rect_in_work_area,
+        restored_drag_origin,
+    };
+
+    #[test]
+    fn initial_window_rect_keeps_default_on_high_res() {
+        // 3840x2100 @ 150% -> 2560x1400 logical -> 1440x900 logical = 2160x1350 physical, centered.
+        assert_eq!(
+            initial_window_rect_in_work_area((0, 0, 3840, 2100), 1.5),
+            (840, 375, 2160, 1350)
+        );
+    }
+
+    #[test]
+    fn initial_window_rect_shrinks_on_1080p_150_percent_scale() {
+        // 1920x1020 @ 150% -> 1280x680 logical -> 88% is 1126.4x598.4 -> clamped to min_h=600 -> 1690x900 physical.
+        let (x, y, w, h) = initial_window_rect_in_work_area((0, 0, 1920, 1020), 1.5);
+        assert!(w <= 1920 && h <= 1020);
+        assert_eq!((w, h), (1690, 900));
+        assert_eq!((x, y), ((1920 - w) / 2, (1020 - h) / 2));
+    }
+
+    #[test]
+    fn initial_window_rect_never_exceeds_small_work_area() {
+        // 1366x720 @ 150% -> 910.6x480 logical (smaller than min_h=600) -> clamped to work area height.
+        let (x, y, w, h) = initial_window_rect_in_work_area((100, 50, 1466, 770), 1.5);
+        assert!(w <= 1366 && h <= 720);
+        assert!(x >= 100 && y >= 50);
+    }
 
     #[test]
     fn center_aux_origin_centers_in_owner_client_rect() {

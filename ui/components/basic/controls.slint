@@ -305,10 +305,7 @@ export component WinIconButton inherits Rectangle {
         y: (parent.height - self.height) / 2;
     }
 
-    // §5.7：图标化操作要有 Tooltip。
-    if root.tooltip-text != "" : Tooltip {
-        text: @markdown("\{root.tooltip-text}");
-    }
+    private property <string> effective-tooltip: root.tooltip-text != "" ? root.tooltip-text : root.accessible-name;
 
     touch := TouchArea {
         pointer-event(event) => {
@@ -317,6 +314,12 @@ export component WinIconButton inherits Rectangle {
             }
         }
         clicked => { root.clicked(); }
+    }
+
+    // §5.7：图标化操作要有 Tooltip。必须放在 TouchArea 之后（Slint 倒序命中，
+    // TooltipArea 返回 ForwardAndObserve 不会阻断点击；放在前面会被 TouchArea 吞掉）。
+    if root.effective-tooltip != "" : Tooltip {
+        text: @markdown("\{root.effective-tooltip}");
     }
 
     /// 供宿主把键盘焦点移入本按钮
@@ -855,9 +858,7 @@ export component WinIconToggle inherits Rectangle {
         y: (parent.height - self.height) / 2;
     }
 
-    if root.tooltip-text != "" : Tooltip {
-        text: @markdown("\{root.tooltip-text}");
-    }
+    private property <string> effective-tooltip: root.tooltip-text != "" ? root.tooltip-text : root.accessible-name;
 
     touch := TouchArea {
         pointer-event(event) => {
@@ -866,6 +867,10 @@ export component WinIconToggle inherits Rectangle {
             }
         }
         clicked => { root.toggle(); }
+    }
+
+    if root.effective-tooltip != "" : Tooltip {
+        text: @markdown("\{root.effective-tooltip}");
     }
 
     function toggle() {
@@ -1560,12 +1565,18 @@ export component WinComboBox inherits Rectangle {
     }
 
     // close-on-click-outside：点选项本身不立刻关掉，由点击回调里 close()。
+    // 必须显式给 PopupWindow 自身设 height，否则 Slint 1.18 的 CloseOnClickOutside
+    // 用 item_geometry(0) 判命中时会算出高度 0，按下选项瞬间就被当作"点在外面"关掉。
     popup := PopupWindow {
-        width: max(root.width, 180px);
+        x: 0px;
         y: root.height + 2px;
+        width: max(root.width, 180px);
+        height: min(max(1, root.model.length) * Theme.row-height-list + 8px, 260px);
         close-policy: close-on-click-outside;
 
         Rectangle {
+            width: parent.width;
+            height: parent.height;
             background: Theme.flyout-background;
             border-width: 1px;
             border-color: Theme.card-stroke;
@@ -1573,12 +1584,12 @@ export component WinComboBox inherits Rectangle {
             drop-shadow-blur: Theme.shadow-blur;
             drop-shadow-color: Theme.shadow-color;
             drop-shadow-offset-y: Theme.shadow-offset-y;
-            height: min(items-layout.preferred-height, 260px);
             clip: true;
 
             popup_flick := Flickable {
                 width: parent.width;
                 height: parent.height;
+                interactive: self.content-height > self.height;
                 content-width: self.width;
                 content-height: items-layout.preferred-height;
 
