@@ -54,6 +54,8 @@ regex = { workspace = true }
 tracing.workspace = true
 # UI 语言：跟随系统时读取 OS locale（Windows 上 LC_ALL/LANG 常为空）。
 sys-locale = "0.3"
+# 解压编译期压缩内嵌的开源许可证文本（Cargo.lock 已有 flate2/miniz_oxide）。
+flate2 = "1"
 
 # Slint 窗口后端按平台拆分（不要再全局写死 backend-winit-x11）：
 # - Linux：仅 X11。主开发/e2e 在 WSLg + Xvfb；Wayland 会多一套依赖，且当前未验收。
@@ -76,6 +78,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphic
 libc = "0.2"
 
 [build-dependencies]
+flate2 = "1"
 slint-build = "=1.18.1"
 # Embed PE FileVersion / ProductVersion on Windows (About + Explorer).
 winresource = "0.1"

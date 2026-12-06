@@ -1,6 +1,6 @@
 //! Callback wiring for out-of-process tool windows.
 //!
-//! Most callbacks are an [`AppRuntimeClient::call_value`] into Host
+//! Most callbacks are an [`RemoteRuntimeClient::call_value`] into Host
 //! `runtime_dispatch`. Settings L-tier fields (appearance, terminal, SFTP
 //! defaults) stay on the window until Save. File picks stay in the Shell
 //! (rfd) and come back as `apply_file_dialog_picked`, except the Settings
@@ -30,16 +30,16 @@ use crate::bootstrap::{
 };
 use crate::dialog_windows::write_clipboard;
 use crate::host::shell_ipc::HostShellClient;
-use crate::host::AppRuntimeClient;
+use crate::host::RemoteRuntimeClient;
 use crate::runtime::AppProjection;
 
 pub(crate) type FileTx = Sender<FileDialogOutcome>;
 
-fn rt_of(client: &Arc<HostShellClient>) -> AppRuntimeClient {
-    AppRuntimeClient::remote(Arc::clone(client))
+fn rt_of(client: &Arc<HostShellClient>) -> RemoteRuntimeClient {
+    RemoteRuntimeClient::new(Arc::clone(client))
 }
 
-fn call(rt: &AppRuntimeClient, method: &str, args: Value) {
+fn call(rt: &RemoteRuntimeClient, method: &str, args: Value) {
     if let Err(error) = rt.call_value(method, args) {
         tracing::warn!(method, error = %error, "remote dialog call failed");
     }
@@ -69,7 +69,7 @@ fn preview_settings_theme(
 /// baseline. That call does not receive the draft, so abandoned L-tier edits
 /// are not written. Paint the returned theme immediately.
 fn revert_settings_preview(
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     settings: &Weak<SettingsWindow>,
     main: &Option<Weak<MainWindow>>,
 ) {
@@ -127,7 +127,7 @@ fn reset_terminal_draft(window: &SettingsWindow) {
 }
 
 /// Push the Shell draft into Host, then the caller runs `save_settings_all`.
-fn push_settings_draft(rt: &AppRuntimeClient, window: &SettingsWindow) {
+fn push_settings_draft(rt: &RemoteRuntimeClient, window: &SettingsWindow) {
     call(
         rt,
         "update_settings_appearance_mode",
@@ -294,7 +294,7 @@ fn save_name(path: &str, fallback: &str) -> String {
     }
 }
 
-fn copy_public_key(rt: &AppRuntimeClient, method: &str) {
+fn copy_public_key(rt: &RemoteRuntimeClient, method: &str) {
     match rt.call_value(method, json!([])) {
         Ok(Value::String(text)) => {
             let copied = write_clipboard(&text);

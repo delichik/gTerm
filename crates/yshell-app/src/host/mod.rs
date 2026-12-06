@@ -34,7 +34,7 @@ pub use roles::{
     role_exe, role_exe_name, run_host_headless, run_mcp_daemon, run_session_worker, McpDaemonArgs,
     SessionWorkerArgs,
 };
-pub use runtime_client::AppRuntimeClient;
+pub use runtime_client::{AppRuntimeClient, RemoteRuntimeClient};
 pub use service::HostService;
 pub use shell_inbox::{ShellCommand, ShellInbox};
 #[allow(unused_imports)]

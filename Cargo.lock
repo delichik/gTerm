@@ -6971,6 +6971,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "copypasta",
+ "flate2",
  "libc",
  "raw-window-handle",
  "regex",

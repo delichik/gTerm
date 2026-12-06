@@ -4482,8 +4482,9 @@ pub(crate) fn sync_sftp_chmod(w: &SftpChmodWindow, p: &AppProjection) {
     w.invoke_sync_mode();
 }
 
-/// 构建期嵌入的完整开源许可证清单（`cargo metadata` 生成）。
-const OPEN_SOURCE_LICENSES: &str = include_str!("../assets/open_source_licenses.txt");
+/// 构建期 zlib 压缩内嵌的完整开源许可证清单（原始 4.5 MB → ~300 KB，由 `build.rs` 生成）。
+const OPEN_SOURCE_LICENSES_ZLIB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/open_source_licenses.txt.zlib"));
 
 /// About 展开区预览上限：行数优先（ComplexText 量高成本随行数涨）。
 const ABOUT_LICENSES_PREVIEW_MAX_LINES: usize = 80;
@@ -4495,29 +4496,36 @@ pub(crate) struct AboutLicensesPreview {
 }
 
 pub(crate) fn about_licenses_preview() -> AboutLicensesPreview {
-    let mut end = OPEN_SOURCE_LICENSES.len();
+    use std::io::BufRead;
+
+    let decoder = flate2::read::ZlibDecoder::new(OPEN_SOURCE_LICENSES_ZLIB);
+    let mut reader = std::io::BufReader::new(decoder);
+    let mut preview = String::new();
+    let mut line_buf = String::new();
     let mut lines = 0usize;
     let mut truncated = false;
-    for (idx, ch) in OPEN_SOURCE_LICENSES.char_indices() {
-        if ch == '\n' {
-            lines += 1;
-            if lines >= ABOUT_LICENSES_PREVIEW_MAX_LINES {
-                end = idx;
-                truncated = true;
-                break;
+
+    loop {
+        line_buf.clear();
+        match reader.read_line(&mut line_buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let has_newline = line_buf.ends_with('\n');
+                if has_newline && lines + 1 >= ABOUT_LICENSES_PREVIEW_MAX_LINES {
+                    preview.push_str(line_buf.trim_end_matches('\n'));
+                    lines = ABOUT_LICENSES_PREVIEW_MAX_LINES + 3;
+                    truncated = true;
+                    break;
+                }
+                preview.push_str(&line_buf);
+                lines += 1;
             }
+            Err(_) => break,
         }
     }
-    if !truncated {
-        if !OPEN_SOURCE_LICENSES.is_empty() && !OPEN_SOURCE_LICENSES.ends_with('\n') {
-            lines += 1;
-        }
-    } else {
-        // 截断提示行也计入估高。
-        lines = ABOUT_LICENSES_PREVIEW_MAX_LINES + 3;
-    }
+
     AboutLicensesPreview {
-        text: OPEN_SOURCE_LICENSES[..end].into(),
+        text: preview.into(),
         truncated,
         lines: i32::try_from(lines).unwrap_or(i32::MAX),
     }
@@ -4530,9 +4538,35 @@ pub(crate) fn open_full_open_source_licenses() {
             return;
         }
         let path = dir.join("open_source_licenses.txt");
-        if std::fs::write(&path, OPEN_SOURCE_LICENSES).is_err() {
+        let Ok(mut file) = std::fs::File::create(&path) else {
+            return;
+        };
+        let mut decoder = flate2::read::ZlibDecoder::new(OPEN_SOURCE_LICENSES_ZLIB);
+        if std::io::copy(&mut decoder, &mut file).is_err() {
             return;
         }
         crate::bootstrap::spawn_open_path(path.display().to_string());
     });
+}
+
+#[cfg(test)]
+mod license_tests {
+    use std::io::Read;
+
+    use super::*;
+
+    #[test]
+    fn compressed_licenses_preview_and_full_stream_work() {
+        let preview = about_licenses_preview();
+        assert!(preview.truncated);
+        assert!(preview.text.contains("gTerm — Open source licenses"));
+        assert_eq!(preview.lines, (ABOUT_LICENSES_PREVIEW_MAX_LINES + 3) as i32);
+
+        let mut full = String::new();
+        flate2::read::ZlibDecoder::new(OPEN_SOURCE_LICENSES_ZLIB)
+            .read_to_string(&mut full)
+            .expect("decompress full open_source_licenses.txt");
+        assert!(full.len() > preview.text.len());
+        assert!(full.starts_with(preview.text.as_str()));
+    }
 }

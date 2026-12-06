@@ -2,7 +2,7 @@
 //!
 //! Host is the only disk writer. Shell shows tool windows from `AppProjection`
 //! flags / Shell-local open signals and sends UiCalls through
-//! [`AppRuntimeClient::Remote`].
+//! [`RemoteRuntimeClient`].
 //!
 //! About, New Folder, the SFTP entry dialog, and quit / close-window /
 //! delete-session / clear-scrollback / MCP-consent confirms are Shell windows
@@ -48,7 +48,7 @@ use crate::dialog_windows::{
 };
 use crate::error::{AppError, AppResult};
 use crate::host::shell_ipc::{projection_from_json, HostShellClient};
-use crate::host::AppRuntimeClient;
+use crate::host::RemoteRuntimeClient;
 use crate::remote_dialog_wire::{self, FileTx};
 use crate::runtime::AppProjection;
 
@@ -355,7 +355,7 @@ impl RemoteDialogHost {
 
     /// Apply Shell-local file picks even when the Host projection is not dirty.
     pub fn poll_local(&mut self, client: &Arc<HostShellClient>) {
-        let rt = AppRuntimeClient::remote(Arc::clone(client));
+        let rt = RemoteRuntimeClient::new(Arc::clone(client));
         while let Ok(outcome) = self.file_rx.try_recv() {
             if let FileDialogOutcome::Picked { kind, path } = outcome {
                 // SFTP editor Browse is part of the Settings L draft.
@@ -1202,7 +1202,7 @@ impl RemoteDialogHost {
             let quit = Rc::clone(&self.quit);
             let pending_exit = Rc::clone(&self.pending_exit);
             let refresh = Rc::clone(&self.needs_refresh);
-            let rt = AppRuntimeClient::remote(Arc::clone(client));
+            let rt = RemoteRuntimeClient::new(Arc::clone(client));
             let weak = window.as_weak();
             window.on_confirmed({
                 let kind_cell = Rc::clone(&kind_cell);
@@ -1269,7 +1269,7 @@ impl RemoteDialogHost {
                 let quit = Rc::clone(&self.quit);
                 let pending_exit = Rc::clone(&self.pending_exit);
                 let refresh = Rc::clone(&self.needs_refresh);
-                let rt = AppRuntimeClient::remote(Arc::clone(client));
+                let rt = RemoteRuntimeClient::new(Arc::clone(client));
                 move || {
                     dispatch_remote_confirm(
                         &rt,
@@ -1562,7 +1562,7 @@ fn active_confirm(
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_remote_confirm(
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     kind: u8,
     confirmed: bool,
     clear: &Cell<bool>,
