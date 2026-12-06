@@ -55,8 +55,6 @@ cargo xtask doctor    # 当前机器有哪些工具、能出哪些格式
 |---|---|
 | `fmt` | 校验 `Cargo.lock` 是否最新，然后 `cargo xtask fmt` |
 | `lint` | `cargo xtask lint`（clippy `-D warnings`，Linux 需要 X11/XCB 开发包） |
-| `test` | 矩阵 `ubuntu-latest` / `windows-latest` / `macos-latest`，`cargo xtask test` |
-| `live-ssh` | Linux 上用 `scripts/test-ssh/run.sh test` 起临时 sshd 容器跑 live SSH/SFTP 冒烟测试 |
 | `deny` | `taiki-e/install-action` 安装 cargo-deny，`cargo xtask deny` |
 | `package` | 复用 `build-artifacts.yml` 在三种 runner 上完整打包（PR 不跑），确保安装包链路不腐化 |
 
