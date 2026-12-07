@@ -406,12 +406,13 @@ export component SettingsDialog inherits Rectangle {
                         selected: root.section == "sftp";
                         clicked => { root.section = "sftp"; }
                     }
-                    SettingsNavItem {
-                        text: @tr("Shortcuts");
-                        icon: "edit";
-                        enabled: false;
-                        hint: @tr("Not available in this version.");
-                    }
+                    // 尚未实现，暂隐藏：Shortcuts 快捷键自定义分区。
+                    // SettingsNavItem {
+                    //     text: @tr("Shortcuts");
+                    //     icon: "edit";
+                    //     enabled: false;
+                    //     hint: @tr("Not available in this version.");
+                    // }
                 }
             }
 
