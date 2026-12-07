@@ -16,7 +16,7 @@ pub enum OperatingSystem {
     Unix,
     /// Apple platforms using `~/Library/Application Support`.
     MacOs,
-    /// Windows platforms using `%APPDATA%`.
+    /// Windows platforms using `%USERPROFILE%\Documents\gTerm`.
     Windows,
 }
 
@@ -83,16 +83,16 @@ impl ConfigPathResolver {
     /// Discovers the configuration directory.
     ///
     /// Precedence:
-    /// 1. Platform default (`XDG_CONFIG_HOME`, `%APPDATA%`, or macOS app support)
-    /// 2. Home-directory fallback for Unix/macOS when applicable
+    /// 1. Platform default (`XDG_CONFIG_HOME`, `%USERPROFILE%\Documents\gTerm`, or macOS app support)
+    /// 2. Home-directory fallback when applicable
     ///
     /// Empty environment variables are ignored. Test/smoke isolation uses the
     /// `--config-dir` CLI argument instead of an environment override.
     pub fn discover_config_dir(&self) -> Result<PathBuf, ConfigPathError> {
         match self.os {
             OperatingSystem::Windows => self
-                .non_empty_env("APPDATA")
-                .map(|base| PathBuf::from(base).join("YShell"))
+                .windows_home_dir()
+                .map(|home| home.join("Documents").join("gTerm"))
                 .ok_or(ConfigPathError::MissingBaseDirectory { os: self.os }),
             OperatingSystem::MacOs => self
                 .non_empty_env("HOME")
@@ -112,6 +112,19 @@ impl ConfigPathResolver {
                 })
                 .ok_or(ConfigPathError::MissingBaseDirectory { os: self.os }),
         }
+    }
+
+    fn windows_home_dir(&self) -> Option<PathBuf> {
+        if let Some(profile) = self.non_empty_env("USERPROFILE") {
+            return Some(PathBuf::from(profile));
+        }
+        if let (Some(drive), Some(path)) = (
+            self.non_empty_env("HOMEDRIVE"),
+            self.non_empty_env("HOMEPATH"),
+        ) {
+            return Some(PathBuf::from(format!("{drive}{path}")));
+        }
+        self.non_empty_env("HOME").map(PathBuf::from)
     }
 
     fn non_empty_env(&self, key: &str) -> Option<&str> {
@@ -179,17 +192,14 @@ mod tests {
     }
 
     #[test]
-    fn windows_uses_appdata() {
-        let path = resolver(
-            OperatingSystem::Windows,
-            &[("APPDATA", r"C:\Users\me\AppData\Roaming")],
-        )
-        .discover_config_dir()
-        .expect("appdata should resolve");
+    fn windows_uses_documents_gterm() {
+        let path = resolver(OperatingSystem::Windows, &[("USERPROFILE", r"C:\Users\me")])
+            .discover_config_dir()
+            .expect("USERPROFILE should resolve");
 
         assert_eq!(
             path,
-            PathBuf::from(r"C:\Users\me\AppData\Roaming").join("YShell")
+            PathBuf::from(r"C:\Users\me").join("Documents").join("gTerm")
         );
     }
 
