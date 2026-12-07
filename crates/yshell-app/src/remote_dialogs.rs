@@ -1378,19 +1378,21 @@ impl RemoteDialogHost {
         window.set_details(ModelRc::new(VecModel::from(detail_lines)));
         window.set_destructive(!mcp);
         window.set_show_dont_ask_again(close_tabs || quit || close_window || mcp);
-        window.set_dont_ask_again(match spec.kind {
-            CONFIRM_CLOSE_TABS => main
-                .map(|window| window.get_close_confirm_dont_ask_again())
-                .unwrap_or(false),
-            CONFIRM_QUIT => main
-                .map(|window| window.get_quit_confirm_dont_ask_again())
-                .unwrap_or(false),
-            CONFIRM_CLOSE_WINDOW => main
-                .map(|window| window.get_close_window_confirm_dont_ask_again())
-                .unwrap_or(false),
-            CONFIRM_MCP_CONSENT => projection.settings_mcp_auto_approve_control,
-            _ => false,
-        });
+        if !self.confirm_shown || self.confirm_kind.get() != spec.kind {
+            window.set_dont_ask_again(match spec.kind {
+                CONFIRM_CLOSE_TABS => main
+                    .map(|window| window.get_close_confirm_dont_ask_again())
+                    .unwrap_or(false),
+                CONFIRM_QUIT => main
+                    .map(|window| window.get_quit_confirm_dont_ask_again())
+                    .unwrap_or(false),
+                CONFIRM_CLOSE_WINDOW => main
+                    .map(|window| window.get_close_window_confirm_dont_ask_again())
+                    .unwrap_or(false),
+                CONFIRM_MCP_CONSENT => projection.settings_mcp_auto_approve_control,
+                _ => false,
+            });
+        }
         self.confirm_kind.set(spec.kind);
         if !self.confirm_shown {
             self.begin_modal(main);

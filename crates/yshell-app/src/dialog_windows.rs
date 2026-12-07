@@ -1090,13 +1090,16 @@ impl DialogWindowManager {
         window.set_close_tabs_active_count(spec.close_tabs_active_count);
         window.set_destructive(spec.destructive);
         window.set_show_dont_ask_again(spec.show_dont_ask);
-        window.set_dont_ask_again(spec.dont_ask);
         let was_open = self.confirm_kind.is_some();
+        let kind_changed = self.confirm_kind != Some(spec.kind);
+        if !was_open || kind_changed {
+            window.set_dont_ask_again(spec.dont_ask);
+        }
         self.confirm_kind = Some(spec.kind);
         if !was_open {
             self.show_aux_modal(window, main, owner_id)?;
+            window.invoke_focus_dialog();
         }
-        window.invoke_focus_dialog();
         Ok(())
     }
 
