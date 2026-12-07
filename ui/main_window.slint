@@ -33,6 +33,7 @@ export { SettingsWindow } from "windows/settings_window.slint";
 export { MasterPasswordWindow } from "windows/master_password_window.slint";
 export { MasterPasswordUnlockWindow } from "windows/master_password_unlock_window.slint";
 export { SessionEditorWindow } from "windows/session_editor_window.slint";
+export { SessionManagerWindow } from "windows/session_manager_window.slint";
 export { FolderEditorWindow } from "windows/folder_editor_window.slint";
 export { PrivateKeysWindow } from "windows/private_keys_window.slint";
 export { ProxiesWindow } from "windows/proxies_window.slint";
@@ -675,6 +676,7 @@ export component MainWindow inherits Window {
     in-out property <string> new_folder_parent_id_text: "";
     in-out property <string> new_root_folder_name_text: "";
     in-out property <bool> about_dialog_visible: false;
+    in-out property <bool> session_manager_dialog_visible: false;
     in-out property <bool> settings_dialog_visible: false;
     in-out property <bool> delete_session_dialog_visible: false;
     in-out property <string> delete_session_confirmation_text: "";
@@ -1313,6 +1315,11 @@ export component MainWindow inherits Window {
                 }
                 return true;
             }
+            // Ctrl+Shift+O：独立弹窗版会话管理器（与 File > Sessions... 一致）
+            if (shortcut-key(text, "o", "O")) {
+                root.session_manager_dialog_visible = true;
+                return true;
+            }
             return false;
         }
         // Ctrl+N：新建会话（与 File > New Session 同一回调：打开 Session Editor）
@@ -1381,6 +1388,7 @@ export component MainWindow inherits Window {
     // --- Menu models ---------------------------------------------------------
     property <[MenuEntry]> file_menu_entries: [
         { label: @tr("New Session"), shortcut: root.shortcut-new-session, enabled: true, checked: false, separator: false },
+        { label: @tr("Sessions..."), shortcut: "Ctrl+Shift+O", enabled: true, checked: false, separator: false },
         { label: @tr("Quick Connect"), shortcut: root.shortcut-quick-connect, enabled: true, checked: false, separator: false },
         // W5-A3：没有活动会话时无处保存。
         {
@@ -2026,15 +2034,16 @@ export component MainWindow inherits Window {
     /// 一级菜单选中：menu 0..5 = File/Edit/Session/View/Tools/Help。
     function dispatch_menu(menu: int, index: int) {
         if (menu == 0) {
-            // File（4 = Import/Export 禁用占位，无动作）
+            // File（5 = Import/Export 禁用占位，无动作）
             if (index == 0) { root.start_new_saved_session_editor(); }
-            else if (index == 1) { root.focus-quick-connect(); }
-            else if (index == 2) { root.save_session(); }
-            else if (index == 5) {
+            else if (index == 1) { root.session_manager_dialog_visible = true; }
+            else if (index == 2) { root.focus-quick-connect(); }
+            else if (index == 3) { root.save_session(); }
+            else if (index == 6) {
                 root.open_settings_appearance();
                 root.settings_dialog_visible = true;
             }
-            else if (index == 6) {
+            else if (index == 7) {
                 if (root.settings_confirm_quit_app) { root.quit_dialog_visible = true; }
                 else { root.quit_app(); }
             }

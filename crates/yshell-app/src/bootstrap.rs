@@ -6467,7 +6467,7 @@ fn set_auth_challenge_prompts_if_changed(window: &MainWindow, prompts: &[AuthPro
     )));
 }
 
-fn session_tree_row_from(row: &crate::runtime::SessionTreeRow) -> SessionTreeRow {
+pub(crate) fn session_tree_row_from(row: &crate::runtime::SessionTreeRow) -> SessionTreeRow {
     SessionTreeRow {
         kind: row.kind.clone().into(),
         depth: row.depth,
@@ -6489,7 +6489,7 @@ fn session_tree_row_from(row: &crate::runtime::SessionTreeRow) -> SessionTreeRow
 /// (`i-slint-core` `window.rs`: `click_state.reset()`), which turns a
 /// double-click into two single clicks — i.e. "double-click a session to open
 /// it" stops working.
-fn session_tree_row_matches(
+pub(crate) fn session_tree_row_matches(
     current: &SessionTreeRow,
     next: &crate::runtime::SessionTreeRow,
 ) -> bool {

@@ -28,9 +28,9 @@ use crate::bootstrap::generated_ui::{
     LoggingWindow, LoginStepKeysWindow, LoginStepWaitWindow, MainWindow,
     MasterPasswordUnlockWindow, MasterPasswordWindow, NewFolderWindow, PasswordPromptWindow,
     PrivateKeyDeployWindow, PrivateKeyExportWindow, PrivateKeyGenerateWindow,
-    PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow, SessionEditorWindow, SettingsWindow,
-    SftpChmodWindow, SftpConflictWindow, SftpEntryWindow, SftpPropertiesWindow, Theme,
-    ThemeManagerWindow, TunnelEditorWindow,
+    PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow, SessionEditorWindow,
+    SessionManagerWindow, SettingsWindow, SftpChmodWindow, SftpConflictWindow, SftpEntryWindow,
+    SftpPropertiesWindow, Theme, ThemeManagerWindow, TunnelEditorWindow,
 };
 use crate::bootstrap::{
     apply_app_theme_indices, apply_reduce_motion, apply_tool_window_theme, dialog_kind_name,
@@ -108,6 +108,7 @@ pub struct RemoteDialogHost {
     sftp_properties: Slot<SftpPropertiesWindow>,
     sftp_chmod: Slot<SftpChmodWindow>,
     about: Slot<AboutWindow>,
+    session_manager: Slot<SessionManagerWindow>,
     new_folder: Slot<NewFolderWindow>,
     sftp_entry: Slot<SftpEntryWindow>,
     confirm: Option<CompactConfirmWindow>,
@@ -116,6 +117,7 @@ pub struct RemoteDialogHost {
     host_keys_clear: Rc<Cell<bool>>,
     host_keys_remove: Rc<Cell<bool>>,
     about_open: Rc<Cell<bool>>,
+    session_manager_open: Rc<Cell<bool>>,
     clear_scrollback: Rc<Cell<bool>>,
     delete_session: Rc<Cell<bool>>,
     quit: Rc<Cell<bool>>,
@@ -172,6 +174,7 @@ impl RemoteDialogHost {
             sftp_properties: Slot::default(),
             sftp_chmod: Slot::default(),
             about: Slot::default(),
+            session_manager: Slot::default(),
             new_folder: Slot::default(),
             sftp_entry: Slot::default(),
             confirm: None,
@@ -180,6 +183,7 @@ impl RemoteDialogHost {
             host_keys_clear: Rc::new(Cell::new(false)),
             host_keys_remove: Rc::new(Cell::new(false)),
             about_open: Rc::new(Cell::new(false)),
+            session_manager_open: Rc::new(Cell::new(false)),
             clear_scrollback: Rc::new(Cell::new(false)),
             delete_session: Rc::new(Cell::new(false)),
             quit: Rc::new(Cell::new(false)),
@@ -247,6 +251,7 @@ impl RemoteDialogHost {
         hide(&mut self.sftp_properties);
         hide(&mut self.sftp_chmod);
         hide(&mut self.about);
+        hide(&mut self.session_manager);
         hide(&mut self.new_folder);
         hide(&mut self.sftp_entry);
         if let Some(window) = self.confirm.as_ref() {
@@ -281,6 +286,7 @@ impl RemoteDialogHost {
             return false;
         };
         main.get_about_dialog_visible()
+            || main.get_session_manager_dialog_visible()
             || main.get_clear_scrollback_dialog_visible()
             || main.get_delete_session_dialog_visible()
             || main.get_quit_dialog_visible()
@@ -289,6 +295,7 @@ impl RemoteDialogHost {
             || main.get_host_keys_remove_dialog_visible()
             || main.get_sftp_dialog_kind() != "none"
             || self.about_open.get()
+            || self.session_manager_open.get()
             || self.clear_scrollback.get()
             || self.delete_session.get()
             || self.quit.get()
@@ -297,6 +304,7 @@ impl RemoteDialogHost {
             || self.host_keys_remove.get()
             || self.sftp_dialog_kind.borrow().as_str() != "none"
             || self.about.shown
+            || self.session_manager.shown
             || self.new_folder.shown
             || self.sftp_entry.shown
             || self.confirm_shown
@@ -315,6 +323,10 @@ impl RemoteDialogHost {
         if main.get_about_dialog_visible() {
             self.about_open.set(true);
             main.set_about_dialog_visible(false);
+        }
+        if main.get_session_manager_dialog_visible() {
+            self.session_manager_open.set(true);
+            main.set_session_manager_dialog_visible(false);
         }
         if main.get_clear_scrollback_dialog_visible() {
             self.clear_scrollback.set(true);
@@ -389,6 +401,7 @@ impl RemoteDialogHost {
         let main_ref = main.as_ref();
         let reduce = self.reduce_motion.get();
         self.sync_about(projection, main_ref)?;
+        self.sync_session_manager(client, projection, main_ref)?;
         self.sync_unlock(client, projection, main_ref)?;
         self.sync_master_password(client, projection, main_ref)?;
         self.sync_password(client, projection, main_ref)?;
@@ -1039,6 +1052,85 @@ impl RemoteDialogHost {
             }
             self.about.shown = false;
             self.end_modal(main);
+        }
+        Ok(())
+    }
+
+    fn sync_session_manager(
+        &mut self,
+        client: &Arc<HostShellClient>,
+        projection: &AppProjection,
+        main: Option<&MainWindow>,
+    ) -> AppResult<()> {
+        let want = self.session_manager_open.get();
+        if want {
+            if self.session_manager.window.is_none() {
+                let window = SessionManagerWindow::new().map_err(AppError::from_error)?;
+                remote_dialog_wire::wire_session_manager(
+                    &window,
+                    Arc::clone(client),
+                    Rc::clone(&self.session_manager_open),
+                    Rc::clone(&self.new_folder_open),
+                    Rc::clone(&self.new_folder_parent_id),
+                    Rc::clone(&self.delete_session),
+                    Rc::clone(&self.needs_refresh),
+                );
+                self.session_manager.window = Some(window);
+            }
+            if let Some(window) = self.session_manager.window.as_ref() {
+                apply_tool_window_theme(&window.global::<Theme>(), projection);
+                if let Some(main) = main {
+                    apply_reduce_motion(
+                        &window.global::<Theme>(),
+                        main.global::<Theme>().get_reduce_motion(),
+                    );
+                }
+                if window.get_search_text().as_str() != projection.session_search_text {
+                    window.set_search_text(projection.session_search_text.clone().into());
+                }
+                let current_rows = window.get_tree_rows();
+                let rows_unchanged = current_rows.row_count()
+                    == projection.session_tree_rows.len()
+                    && current_rows
+                        .iter()
+                        .zip(&projection.session_tree_rows)
+                        .all(|(cur, next)| crate::bootstrap::session_tree_row_matches(&cur, next));
+                if !rows_unchanged {
+                    window.set_tree_rows(ModelRc::new(VecModel::from(
+                        projection
+                            .session_tree_rows
+                            .iter()
+                            .map(crate::bootstrap::session_tree_row_from)
+                            .collect::<Vec<_>>(),
+                    )));
+                }
+                let selected_id = projection
+                    .session_tree_rows
+                    .iter()
+                    .find(|row| row.selected)
+                    .map(|row| row.id.clone())
+                    .unwrap_or_default();
+                window.set_selected_id(selected_id.into());
+                window.set_has_saved_selection(projection.has_saved_selection);
+                if !self.session_manager.shown {
+                    window.show().map_err(AppError::from_error)?;
+                    crate::win_chrome::prepare_aux_window(window.window());
+                    if let Some(main) = main {
+                        crate::win_chrome::finish_owned_aux_window_when_ready(
+                            window.as_weak(),
+                            main.as_weak(),
+                            8,
+                        );
+                    }
+                    window.invoke_focus_search();
+                    self.session_manager.shown = true;
+                }
+            }
+        } else if self.session_manager.shown {
+            if let Some(window) = self.session_manager.window.as_ref() {
+                let _ = window.hide();
+            }
+            self.session_manager.shown = false;
         }
         Ok(())
     }

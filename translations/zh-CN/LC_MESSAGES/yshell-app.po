@@ -7685,3 +7685,55 @@ msgstr "保存"
 msgctxt "SessionTreeRow"
 msgid "Saved Sessions"
 msgstr "已保存会话"
+
+msgctxt "MainWindow"
+msgid "Sessions..."
+msgstr "会话管理器..."
+
+msgctxt "SessionManagerWindow"
+msgid "Sessions"
+msgstr "会话管理器"
+
+msgctxt "SessionManagerWindow"
+msgid "No saved sessions yet."
+msgstr "暂无已保存会话。"
+
+msgctxt "SessionManagerWindow"
+msgid "Search sessions"
+msgstr "搜索会话"
+
+msgctxt "SessionManagerWindow"
+msgid "New Session"
+msgstr "新建会话"
+
+msgctxt "SessionManagerWindow"
+msgid "New Folder"
+msgstr "新建文件夹"
+
+msgctxt "SessionManagerWindow"
+msgid "Refresh"
+msgstr "刷新"
+
+msgctxt "SessionManagerWindow"
+msgid "Edit"
+msgstr "编辑"
+
+msgctxt "SessionManagerWindow"
+msgid "Duplicate"
+msgstr "复制"
+
+msgctxt "SessionManagerWindow"
+msgid "Delete"
+msgstr "删除"
+
+msgctxt "SessionManagerWindow"
+msgid "Close"
+msgstr "关闭"
+
+msgctxt "SessionManagerWindow"
+msgid "SFTP"
+msgstr "SFTP"
+
+msgctxt "SessionManagerWindow"
+msgid "Connect"
+msgstr "连接"

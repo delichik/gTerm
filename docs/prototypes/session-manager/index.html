@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>gTerm — Sessions Manager (Standalone Window)</title>
+  <link rel="stylesheet" href="../_theme.css">
+  <link rel="stylesheet" href="../form.css">
+  <link rel="stylesheet" href="../_chrome.css">
+  <link rel="stylesheet" href="../_proto.css">
+  <style>
+    body { margin: 0; padding: 24px; background: var(--window-bg); color: var(--text-primary); font-family: var(--font-ui); }
+    .meta { max-width: 720px; margin: 0 0 12px; font-size: 13px; color: var(--text-secondary); }
+    .meta a { color: var(--text-primary); }
+    .dialog {
+      width: 640px; height: 480px;
+      display: flex; flex-direction: column;
+      background: var(--window-bg); border: 1px solid var(--card-stroke); border-radius: 8px;
+      box-shadow: 0 12px 32px rgba(0,0,0,0.28); overflow: hidden;
+    }
+    .dlg-title {
+      height: 36px; padding: 0 12px 0 16px; display: flex; align-items: center; justify-content: space-between;
+      border-bottom: 1px solid var(--divider); font-size: 13px; font-weight: 600;
+    }
+    .dlg-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; }
+    .toolbar { display: flex; gap: 8px; align-items: center; }
+    .toolbar input { flex: 1; height: 32px; padding: 0 10px; border-radius: 4px; border: 1px solid var(--card-stroke); background: var(--card-fill); color: var(--text-primary); font: inherit; font-size: 13px; }
+    .tree-box {
+      flex: 1; min-height: 0; overflow: auto;
+      border: 1px solid var(--card-stroke); border-radius: 6px; background: var(--card-fill); padding: 4px;
+    }
+    .row {
+      height: 30px; padding: 0 10px; display: flex; align-items: center; gap: 8px;
+      border-radius: 4px; font-size: 13px; cursor: default;
+    }
+    .row:hover { background: var(--subtle-hover); }
+    .row.sel { background: var(--subtle-selected); font-weight: 600; }
+    .row.indent1 { padding-left: 26px; }
+    .row.indent2 { padding-left: 44px; }
+    .row .detail { margin-left: auto; font-size: 12px; color: var(--text-secondary); font-weight: 400; }
+    .dlg-footer {
+      padding: 12px 16px; border-top: 1px solid var(--divider);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .btn-group { display: flex; gap: 8px; }
+    button {
+      height: 32px; padding: 0 12px; border-radius: 4px;
+      border: 1px solid var(--card-stroke); background: var(--card-fill);
+      color: var(--text-primary); font: inherit; font-size: 13px; cursor: pointer;
+    }
+    button.accent { background: var(--accent); color: var(--accent-text); border-color: transparent; font-weight: 600; }
+    button:disabled { opacity: 0.45; cursor: default; }
+  </style>
+</head>
+<body>
+  <p class="meta">
+    <strong>Sessions Manager (Standalone Dialog)</strong> · 面向关闭/隐藏左侧会话栏的用户，通过 <code>File → Sessions…</code>（<code>Ctrl+Shift+O</code>）随时唤起。
+    复用与侧边栏相同的 <code>SessionTree</code> 树模型与增删改连能力。
+    <a href="../index.html">prototypes index</a> · <a href="../main-shell/index.html">main-shell</a>
+  </p>
+
+  <div class="dialog" role="dialog" aria-label="Sessions">
+    <div class="dlg-title">
+      <span>Sessions</span>
+      <button type="button" style="height:26px;padding:0 8px;border:0;background:transparent">✕</button>
+    </div>
+    <div class="dlg-body">
+      <div class="toolbar">
+        <input type="text" placeholder="Search sessions" aria-label="Search sessions">
+        <button type="button">+ New Session</button>
+        <button type="button">New Folder</button>
+        <button type="button" title="Refresh">↻</button>
+      </div>
+      <div class="tree-box" role="tree" aria-label="Saved sessions">
+        <div class="row"><span>▾</span> <span>📁</span> <span>Saved Sessions</span></div>
+        <div class="row indent1"><span>▾</span> <span>📁</span> <span>Production</span></div>
+        <div class="row indent2 sel"><span>💻</span> <span>edge-01</span> <span class="detail">alice@10.0.1.10:22</span></div>
+        <div class="row indent2"><span>💻</span> <span>db-primary</span> <span class="detail">ops@10.0.2.20:22</span></div>
+        <div class="row indent1"><span>💻</span> <span>staging-web</span> <span class="detail">deploy@staging.local:22</span></div>
+      </div>
+    </div>
+    <div class="dlg-footer">
+      <div class="btn-group">
+        <button type="button">Edit</button>
+        <button type="button">Duplicate</button>
+        <button type="button">Delete</button>
+      </div>
+      <div class="btn-group">
+        <button type="button">Close</button>
+        <button type="button">SFTP</button>
+        <button type="button" class="accent">Connect</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

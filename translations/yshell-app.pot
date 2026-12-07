@@ -7920,3 +7920,55 @@ msgstr ""
 msgctxt "SessionTreeRow"
 msgid "Saved Sessions"
 msgstr ""
+
+msgctxt "MainWindow"
+msgid "Sessions..."
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Sessions"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "No saved sessions yet."
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Search sessions"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "New Session"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "New Folder"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Refresh"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Edit"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Duplicate"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Delete"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Close"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "SFTP"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Connect"
+msgstr ""
