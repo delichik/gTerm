@@ -12,13 +12,7 @@ name: Dev build
 # without the `dev/` prefix (`win/ui-opt` → first segment).
 
 on:
-  push:
-    branches:
-      - dev
-      - "dev/**"
-      - "win/**"
-      - "mac/**"
-      - "linux/**"
+  workflow_dispatch:
 
 permissions:
   contents: write
