@@ -961,6 +961,9 @@ fn sync_window_secondary_viewport(entry: &RemoteWindow, rt: &RemoteRuntimeClient
         entry.last_secondary_viewport.set((0, 0));
         return;
     }
+    if crate::bootstrap::viewport_sync_suspended(entry.window.window()) {
+        return;
+    }
     let width = entry.window.get_terminal_viewport_secondary_width_px();
     let height = entry.window.get_terminal_viewport_secondary_height_px();
     if width <= 0.0 || height <= 0.0 {
@@ -988,6 +991,11 @@ fn sync_window_secondary_viewport(entry: &RemoteWindow, rt: &RemoteRuntimeClient
 /// Throttled viewport / DPI reporting for one window. The Shell owns the window,
 /// the Host owns the PTY, so the grid must be pushed over the bridge.
 fn sync_window_viewport(entry: &RemoteWindow, rt: &RemoteRuntimeClient, focused: bool) {
+    // Minimized: the collapsed layout is not a real viewport; keep the PTY and
+    // renderer scale at their last good values until the window is restored.
+    if crate::bootstrap::viewport_sync_suspended(entry.window.window()) {
+        return;
+    }
     let tick = entry.viewport_ticks.get().wrapping_add(1);
     entry.viewport_ticks.set(tick);
     let scale = crate::bootstrap::sanitize_scale_factor(entry.window.window().scale_factor());

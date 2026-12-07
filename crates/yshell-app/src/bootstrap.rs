@@ -5358,6 +5358,34 @@ pub(crate) fn frame_image(frame: &yshell_terminal::TerminalFrame) -> slint::Imag
     ))
 }
 
+/// Whether the window's current layout must **not** be reported as the PTY
+/// grid.
+///
+/// When a window is minimized (Windows reports a 0×0 / tiny client area), the
+/// Slint layout collapses and the terminal viewport degenerates to the minimum
+/// grid (20×4). Pushing that to the PTY makes the shell / TUI reflow into a tiny
+/// area that stays tiny after restore (existing output is not re-wrapped back).
+/// Keep the last good size until the window is restored instead.
+pub(crate) fn viewport_sync_suspended(window: &slint::Window) -> bool {
+    use slint::winit_030::WinitWindowAccessor;
+
+    if window.is_minimized() {
+        return true;
+    }
+    let size = window.size();
+    if size.width == 0 || size.height == 0 {
+        return true;
+    }
+    let mut winit_suspended = false;
+    let _ = window.with_winit_window(|winit_window| {
+        let inner = winit_window.inner_size();
+        if winit_window.is_minimized().unwrap_or(false) || inner.width == 0 || inner.height == 0 {
+            winit_suspended = true;
+        }
+    });
+    winit_suspended
+}
+
 /// Map a logical-pixel viewport onto terminal columns/rows.
 ///
 /// `cell_size` is in **physical** pixels (the renderer rasterizes at
