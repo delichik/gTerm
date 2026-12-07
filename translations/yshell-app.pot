@@ -7972,3 +7972,59 @@ msgstr ""
 msgctxt "SessionManagerWindow"
 msgid "Connect"
 msgstr ""
+
+msgctxt "FindWindow"
+msgid "Find"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Find what:"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Regex (Rust syntax)"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Search terminal text"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Match case"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Match whole word"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Regular expression"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Search across all tabs"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Direction"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Up"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Down"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Close"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Enter text to search across all open tabs."
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "No matches in any open tab."
+msgstr ""

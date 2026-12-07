@@ -7737,3 +7737,59 @@ msgstr "SFTP"
 msgctxt "SessionManagerWindow"
 msgid "Connect"
 msgstr "连接"
+
+msgctxt "FindWindow"
+msgid "Find"
+msgstr "查找"
+
+msgctxt "FindWindow"
+msgid "Find what:"
+msgstr "查找内容："
+
+msgctxt "FindWindow"
+msgid "Regex (Rust syntax)"
+msgstr "正则表达式（Rust 语法）"
+
+msgctxt "FindWindow"
+msgid "Search terminal text"
+msgstr "搜索终端文本"
+
+msgctxt "FindWindow"
+msgid "Match case"
+msgstr "区分大小写"
+
+msgctxt "FindWindow"
+msgid "Match whole word"
+msgstr "全词匹配"
+
+msgctxt "FindWindow"
+msgid "Regular expression"
+msgstr "正则表达式"
+
+msgctxt "FindWindow"
+msgid "Search across all tabs"
+msgstr "跨标签页搜索"
+
+msgctxt "FindWindow"
+msgid "Direction"
+msgstr "方向"
+
+msgctxt "FindWindow"
+msgid "Up"
+msgstr "向上"
+
+msgctxt "FindWindow"
+msgid "Down"
+msgstr "向下"
+
+msgctxt "FindWindow"
+msgid "Close"
+msgstr "关闭"
+
+msgctxt "FindWindow"
+msgid "Enter text to search across all open tabs."
+msgstr "输入关键字以跨所有打开的标签页搜索。"
+
+msgctxt "FindWindow"
+msgid "No matches in any open tab."
+msgstr "所有打开的标签页中均无匹配项。"

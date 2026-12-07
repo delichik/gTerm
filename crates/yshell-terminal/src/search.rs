@@ -8,6 +8,7 @@ use crate::{grid::TerminalGrid, selection::GridPoint};
 pub struct SearchQuery {
     pub text: String,
     pub case_sensitive: bool,
+    pub whole_word: bool,
     pub regex: bool,
 }
 
@@ -23,6 +24,7 @@ impl SearchQuery {
         Self {
             text: text.into(),
             case_sensitive: false,
+            whole_word: false,
             regex: false,
         }
     }
@@ -30,6 +32,12 @@ impl SearchQuery {
     #[must_use]
     pub const fn case_sensitive(mut self, case_sensitive: bool) -> Self {
         self.case_sensitive = case_sensitive;
+        self
+    }
+
+    #[must_use]
+    pub const fn whole_word(mut self, whole_word: bool) -> Self {
+        self.whole_word = whole_word;
         self
     }
 
@@ -63,6 +71,7 @@ impl SearchQuery {
         } else {
             self.text.to_lowercase()
         };
+        let whole_word = self.whole_word;
 
         grid.visible_lines()
             .into_iter()
@@ -79,18 +88,20 @@ impl SearchQuery {
                 while let Some(found) = haystack[offset..].find(&needle) {
                     let start_byte = offset + found;
                     let end_byte = start_byte + needle.len();
-                    let start_col = line[..start_byte].chars().count() as u16;
-                    let end_col = line[..end_byte].chars().count().saturating_sub(1) as u16;
-                    matches.push(SearchMatch {
-                        start: GridPoint {
-                            column: start_col,
-                            row: row as u16,
-                        },
-                        end: GridPoint {
-                            column: end_col,
-                            row: row as u16,
-                        },
-                    });
+                    if !whole_word || is_whole_word_boundary(&haystack, start_byte, end_byte) {
+                        let start_col = line[..start_byte].chars().count() as u16;
+                        let end_col = line[..end_byte].chars().count().saturating_sub(1) as u16;
+                        matches.push(SearchMatch {
+                            start: GridPoint {
+                                column: start_col,
+                                row: row as u16,
+                            },
+                            end: GridPoint {
+                                column: end_col,
+                                row: row as u16,
+                            },
+                        });
+                    }
                     offset = end_byte;
                 }
                 matches
@@ -103,23 +114,50 @@ impl SearchQuery {
             .case_insensitive(!self.case_sensitive)
             .build()
             .map_err(|error| format!("Invalid regex: {error}"))?;
+        let whole_word = self.whole_word;
 
         Ok(grid
             .visible_lines()
             .into_iter()
             .enumerate()
-            .flat_map(|(row, line)| regex_matches_on_line(&pattern, &line, row as u16))
+            .flat_map(|(row, line)| {
+                regex_matches_on_line(&pattern, &line, row as u16, whole_word)
+            })
             .collect())
     }
 }
 
-fn regex_matches_on_line(pattern: &Regex, line: &str, row: u16) -> Vec<SearchMatch> {
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn is_whole_word_boundary(line: &str, start_byte: usize, end_byte: usize) -> bool {
+    let before_ok = line[..start_byte]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !is_word_char(ch));
+    let after_ok = line[end_byte..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !is_word_char(ch));
+    before_ok && after_ok
+}
+
+fn regex_matches_on_line(
+    pattern: &Regex,
+    line: &str,
+    row: u16,
+    whole_word: bool,
+) -> Vec<SearchMatch> {
     pattern
         .find_iter(line)
         .filter_map(|found| {
             let start_byte = found.start();
             let end_byte = found.end();
             if start_byte >= end_byte {
+                return None;
+            }
+            if whole_word && !is_whole_word_boundary(line, start_byte, end_byte) {
                 return None;
             }
             let start_col = line[..start_byte].chars().count() as u16;

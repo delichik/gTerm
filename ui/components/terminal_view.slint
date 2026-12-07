@@ -624,8 +624,8 @@ export component TerminalView inherits Rectangle {
             }
         }
 
-        // --- 查找栏（P1：窄宽时控件可横向滚动，隐藏次要标签，避免挤成 `…`）---
-        if root.interactive && root.find-visible : Rectangle {
+        // 查找已改为独立非模态 FindWindow，不再在终端底部占高渲染内嵌查找栏。
+        if false && root.interactive && root.find-visible : Rectangle {
             // 40px = 32px 控件 + 上下各 4px（M 轮5 实测值）
             height: Theme.control-height + 2 * Theme.spacing-4;
             background: Theme.terminal-chrome-fill;

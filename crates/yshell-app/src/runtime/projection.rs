@@ -731,6 +731,8 @@ impl AppRuntime {
             terminal_has_screen_content: focus_terminal
                 .is_some_and(SessionRuntime::has_screen_content),
             terminal_search_query_text: self.terminal_search_query.clone(),
+            terminal_search_case_sensitive: self.terminal_search_case_sensitive,
+            terminal_search_whole_word: self.terminal_search_whole_word,
             terminal_search_regex: self.terminal_search_regex,
             terminal_search_error_text: self.terminal_search_error.clone(),
             terminal_search_kind_text: terminal_search_kind_text.to_owned(),
@@ -2355,6 +2357,10 @@ pub struct AppProjection {
     /// WP2：当前屏幕有可见内容（Select/Copy Screen 启用条件）。
     pub terminal_has_screen_content: bool,
     pub terminal_search_query_text: String,
+    #[serde(default)]
+    pub terminal_search_case_sensitive: bool,
+    #[serde(default)]
+    pub terminal_search_whole_word: bool,
     pub terminal_search_regex: bool,
     pub terminal_search_error_text: String,
     pub terminal_search_kind_text: String,

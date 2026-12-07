@@ -23,9 +23,9 @@ use serde_json::json;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 
 use crate::bootstrap::generated_ui::{
-    AboutWindow, AuthPromptWindow, CompactConfirmWindow, FolderEditorWindow, HostKeyWindow,
-    HostKeysWindow, KnownHostAddWindow, KnownHostExportWindow, KnownHostImportWindow,
-    LoggingWindow, LoginStepKeysWindow, LoginStepWaitWindow, MainWindow,
+    AboutWindow, AuthPromptWindow, CompactConfirmWindow, FindAcrossMatchRow, FindWindow,
+    FolderEditorWindow, HostKeyWindow, HostKeysWindow, KnownHostAddWindow, KnownHostExportWindow,
+    KnownHostImportWindow, LoggingWindow, LoginStepKeysWindow, LoginStepWaitWindow, MainWindow,
     MasterPasswordUnlockWindow, MasterPasswordWindow, NewFolderWindow, PasswordPromptWindow,
     PrivateKeyDeployWindow, PrivateKeyExportWindow, PrivateKeyGenerateWindow,
     PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow, SessionEditorWindow,
@@ -109,6 +109,7 @@ pub struct RemoteDialogHost {
     sftp_chmod: Slot<SftpChmodWindow>,
     about: Slot<AboutWindow>,
     session_manager: Slot<SessionManagerWindow>,
+    find: Slot<FindWindow>,
     new_folder: Slot<NewFolderWindow>,
     sftp_entry: Slot<SftpEntryWindow>,
     confirm: Option<CompactConfirmWindow>,
@@ -118,6 +119,7 @@ pub struct RemoteDialogHost {
     host_keys_remove: Rc<Cell<bool>>,
     about_open: Rc<Cell<bool>>,
     session_manager_open: Rc<Cell<bool>>,
+    find_open: Rc<Cell<bool>>,
     clear_scrollback: Rc<Cell<bool>>,
     delete_session: Rc<Cell<bool>>,
     quit: Rc<Cell<bool>>,
@@ -175,6 +177,7 @@ impl RemoteDialogHost {
             sftp_chmod: Slot::default(),
             about: Slot::default(),
             session_manager: Slot::default(),
+            find: Slot::default(),
             new_folder: Slot::default(),
             sftp_entry: Slot::default(),
             confirm: None,
@@ -184,6 +187,7 @@ impl RemoteDialogHost {
             host_keys_remove: Rc::new(Cell::new(false)),
             about_open: Rc::new(Cell::new(false)),
             session_manager_open: Rc::new(Cell::new(false)),
+            find_open: Rc::new(Cell::new(false)),
             clear_scrollback: Rc::new(Cell::new(false)),
             delete_session: Rc::new(Cell::new(false)),
             quit: Rc::new(Cell::new(false)),
@@ -252,6 +256,7 @@ impl RemoteDialogHost {
         hide(&mut self.sftp_chmod);
         hide(&mut self.about);
         hide(&mut self.session_manager);
+        hide(&mut self.find);
         hide(&mut self.new_folder);
         hide(&mut self.sftp_entry);
         if let Some(window) = self.confirm.as_ref() {
@@ -287,6 +292,7 @@ impl RemoteDialogHost {
         };
         main.get_about_dialog_visible()
             || main.get_session_manager_dialog_visible()
+            || main.get_terminal_find_visible()
             || main.get_clear_scrollback_dialog_visible()
             || main.get_delete_session_dialog_visible()
             || main.get_quit_dialog_visible()
@@ -296,6 +302,7 @@ impl RemoteDialogHost {
             || main.get_sftp_dialog_kind() != "none"
             || self.about_open.get()
             || self.session_manager_open.get()
+            || self.find_open.get()
             || self.clear_scrollback.get()
             || self.delete_session.get()
             || self.quit.get()
@@ -305,6 +312,7 @@ impl RemoteDialogHost {
             || self.sftp_dialog_kind.borrow().as_str() != "none"
             || self.about.shown
             || self.session_manager.shown
+            || self.find.shown
             || self.new_folder.shown
             || self.sftp_entry.shown
             || self.confirm_shown
@@ -327,6 +335,10 @@ impl RemoteDialogHost {
         if main.get_session_manager_dialog_visible() {
             self.session_manager_open.set(true);
             main.set_session_manager_dialog_visible(false);
+        }
+        if main.get_terminal_find_visible() {
+            self.find_open.set(true);
+            main.set_terminal_find_visible(false);
         }
         if main.get_clear_scrollback_dialog_visible() {
             self.clear_scrollback.set(true);
@@ -402,6 +414,7 @@ impl RemoteDialogHost {
         let reduce = self.reduce_motion.get();
         self.sync_about(projection, main_ref)?;
         self.sync_session_manager(client, projection, main_ref)?;
+        self.sync_find(client, projection, main_ref)?;
         self.sync_unlock(client, projection, main_ref)?;
         self.sync_master_password(client, projection, main_ref)?;
         self.sync_password(client, projection, main_ref)?;
@@ -1131,6 +1144,89 @@ impl RemoteDialogHost {
                 let _ = window.hide();
             }
             self.session_manager.shown = false;
+        }
+        Ok(())
+    }
+
+    /// Modeless Find tool window: never disables the main window so the user
+    /// can freely interact with terminals and other windows while Find is open.
+    fn sync_find(
+        &mut self,
+        client: &Arc<HostShellClient>,
+        projection: &AppProjection,
+        main: Option<&MainWindow>,
+    ) -> AppResult<()> {
+        let want = self.find_open.get();
+        if want {
+            if self.find.window.is_none() {
+                let window = FindWindow::new().map_err(AppError::from_error)?;
+                remote_dialog_wire::wire_find(
+                    &window,
+                    Arc::clone(client),
+                    Rc::clone(&self.find_open),
+                    Rc::clone(&self.needs_refresh),
+                );
+                self.find.window = Some(window);
+            }
+            if let Some(window) = self.find.window.as_ref() {
+                apply_tool_window_theme(&window.global::<Theme>(), projection);
+                if let Some(main) = main {
+                    apply_reduce_motion(
+                        &window.global::<Theme>(),
+                        main.global::<Theme>().get_reduce_motion(),
+                    );
+                }
+                if window.get_query_text().as_str() != projection.terminal_search_query_text {
+                    window.set_query_text(projection.terminal_search_query_text.clone().into());
+                }
+                window.set_match_case(projection.terminal_search_case_sensitive);
+                window.set_whole_word(projection.terminal_search_whole_word);
+                window.set_use_regex(projection.terminal_search_regex);
+                window.set_search_across(projection.terminal_search_across);
+                window.set_error_text(projection.terminal_search_error_text.clone().into());
+                let summary = if projection.terminal_search_query_text.trim().is_empty() {
+                    String::new()
+                } else if projection.terminal_search_match_count > 0 {
+                    format!(
+                        "{} / {}",
+                        projection.terminal_search_current_index.max(1),
+                        projection.terminal_search_match_count
+                    )
+                } else {
+                    "0 / 0".to_owned()
+                };
+                window.set_summary_text(summary.into());
+                let rows: Vec<FindAcrossMatchRow> = projection
+                    .terminal_find_across_rows
+                    .iter()
+                    .map(|row| FindAcrossMatchRow {
+                        tab_id: row.tab_id.clone().into(),
+                        title: row.title.clone().into(),
+                        snippet: row.snippet.clone().into(),
+                        match_count: row.match_count,
+                    })
+                    .collect();
+                window.set_across_rows(ModelRc::new(VecModel::from(rows)));
+                window.set_across_selected_index(projection.terminal_find_across_selected_index);
+                if !self.find.shown {
+                    window.show().map_err(AppError::from_error)?;
+                    crate::win_chrome::prepare_aux_window(window.window());
+                    if let Some(main) = main {
+                        crate::win_chrome::finish_owned_aux_window_when_ready(
+                            window.as_weak(),
+                            main.as_weak(),
+                            8,
+                        );
+                    }
+                    window.invoke_focus_query();
+                    self.find.shown = true;
+                }
+            }
+        } else if self.find.shown {
+            if let Some(window) = self.find.window.as_ref() {
+                let _ = window.hide();
+            }
+            self.find.shown = false;
         }
         Ok(())
     }

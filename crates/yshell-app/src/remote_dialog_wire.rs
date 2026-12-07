@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use slint::{CloseRequestResponse, ComponentHandle, Model, SharedString, Weak};
 
 use crate::bootstrap::generated_ui::{
-    AuthPromptWindow, FolderEditorWindow, HostKeyWindow, HostKeysWindow, KnownHostAddWindow,
-    KnownHostExportWindow, KnownHostImportWindow, LoggingWindow, LoginStepKeysWindow,
+    AuthPromptWindow, FindWindow, FolderEditorWindow, HostKeyWindow, HostKeysWindow,
+    KnownHostAddWindow, KnownHostExportWindow, KnownHostImportWindow, LoggingWindow, LoginStepKeysWindow,
     LoginStepWaitWindow, MainWindow, MasterPasswordUnlockWindow, MasterPasswordWindow,
     NewFolderWindow, PasswordPromptWindow, PrivateKeyDeployWindow, PrivateKeyExportWindow,
     PrivateKeyGenerateWindow, PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow,
@@ -1962,6 +1962,105 @@ pub(crate) fn wire_session_manager(
                     refresh.set(true);
                 }
             }
+        }
+    });
+}
+
+pub(crate) fn wire_find(
+    window: &FindWindow,
+    client: Arc<HostShellClient>,
+    open: Rc<Cell<bool>>,
+    refresh: Rc<Cell<bool>>,
+) {
+    let rt = rt_of(&client);
+    title_drag!(window);
+    window.on_dismiss({
+        let open = Rc::clone(&open);
+        let refresh = Rc::clone(&refresh);
+        move || {
+            open.set(false);
+            refresh.set(true);
+        }
+    });
+    window.window().on_close_requested({
+        let open = Rc::clone(&open);
+        let refresh = Rc::clone(&refresh);
+        move || {
+            open.set(false);
+            refresh.set(true);
+            CloseRequestResponse::HideWindow
+        }
+    });
+    window.on_find_text({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |query: SharedString| {
+            call(&rt, "find_in_active_terminal", json!([query.as_str()]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_find_next({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move || {
+            call(&rt, "select_next_terminal_match", json!([]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_find_prev({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move || {
+            call(&rt, "select_previous_terminal_match", json!([]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_match_case_changed({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |enabled| {
+            call(&rt, "set_terminal_search_case_sensitive", json!([enabled]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_whole_word_changed({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |enabled| {
+            call(&rt, "set_terminal_search_whole_word", json!([enabled]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_regex_changed({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |enabled| {
+            call(&rt, "set_terminal_search_regex", json!([enabled]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_across_changed({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |enabled| {
+            call(&rt, "set_terminal_search_across", json!([enabled]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_activate_across_match({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |index| {
+            call(&rt, "activate_terminal_find_across_match", json!([index]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
         }
     });
 }

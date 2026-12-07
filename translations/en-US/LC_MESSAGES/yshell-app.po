@@ -7778,3 +7778,59 @@ msgstr "SFTP"
 msgctxt "SessionManagerWindow"
 msgid "Connect"
 msgstr "Connect"
+
+msgctxt "FindWindow"
+msgid "Find"
+msgstr "Find"
+
+msgctxt "FindWindow"
+msgid "Find what:"
+msgstr "Find what:"
+
+msgctxt "FindWindow"
+msgid "Regex (Rust syntax)"
+msgstr "Regex (Rust syntax)"
+
+msgctxt "FindWindow"
+msgid "Search terminal text"
+msgstr "Search terminal text"
+
+msgctxt "FindWindow"
+msgid "Match case"
+msgstr "Match case"
+
+msgctxt "FindWindow"
+msgid "Match whole word"
+msgstr "Match whole word"
+
+msgctxt "FindWindow"
+msgid "Regular expression"
+msgstr "Regular expression"
+
+msgctxt "FindWindow"
+msgid "Search across all tabs"
+msgstr "Search across all tabs"
+
+msgctxt "FindWindow"
+msgid "Direction"
+msgstr "Direction"
+
+msgctxt "FindWindow"
+msgid "Up"
+msgstr "Up"
+
+msgctxt "FindWindow"
+msgid "Down"
+msgstr "Down"
+
+msgctxt "FindWindow"
+msgid "Close"
+msgstr "Close"
+
+msgctxt "FindWindow"
+msgid "Enter text to search across all open tabs."
+msgstr "Enter text to search across all open tabs."
+
+msgctxt "FindWindow"
+msgid "No matches in any open tab."
+msgstr "No matches in any open tab."

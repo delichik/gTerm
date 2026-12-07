@@ -506,8 +506,19 @@ impl SessionRuntime {
         case_sensitive: bool,
         regex: bool,
     ) -> Result<Vec<SearchMatch>, String> {
+        self.find_visible_text_with_options(query, case_sensitive, false, regex)
+    }
+
+    pub fn find_visible_text_with_options(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        whole_word: bool,
+        regex: bool,
+    ) -> Result<Vec<SearchMatch>, String> {
         SearchQuery::new(query)
             .case_sensitive(case_sensitive)
+            .whole_word(whole_word)
             .regex(regex)
             .try_find_in_grid(&self.terminal_grid)
     }

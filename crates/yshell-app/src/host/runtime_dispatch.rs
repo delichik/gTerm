@@ -598,6 +598,20 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "set_terminal_search_case_sensitive" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_terminal_search_case_sensitive(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "set_terminal_search_whole_word" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_terminal_search_whole_word(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
         "set_ui_language" => {
             let a0 = arg_str(&args, 0)?;
             runtime

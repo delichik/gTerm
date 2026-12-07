@@ -16,7 +16,8 @@ use copypasta::{ClipboardContext, ClipboardProvider};
 
 use crate::bootstrap::generated_ui::{
     AboutWindow, AuthKeyOption, AuthKeyboardPrompt, AuthPromptWindow, CompactConfirmWindow,
-    ConfirmDetailRow, EditorTunnelRow, FolderEditorWindow, HostKeyWindow, HostKeysWindow,
+    ConfirmDetailRow, EditorTunnelRow, FindAcrossMatchRow, FindWindow, FolderEditorWindow,
+    HostKeyWindow, HostKeysWindow,
     InheritSource, KnownHostAddWindow, KnownHostExportWindow, KnownHostImportWindow, LoggingWindow,
     LoginStepKeysWindow, LoginStepRow, LoginStepWaitWindow, MainWindow, MasterPasswordUnlockWindow,
     MasterPasswordWindow, NewFolderWindow, PasswordPromptWindow, PrivateKeyDeployWindow,
@@ -137,6 +138,7 @@ fn confirm_spec(
 struct LocalDialogFlags {
     about: bool,
     session_manager: bool,
+    find: bool,
     settings: bool,
     clear_scrollback: bool,
     delete_session: bool,
@@ -172,6 +174,8 @@ pub(crate) struct DialogWindowManager {
     about_shown: bool,
     session_manager: Option<SessionManagerWindow>,
     session_manager_shown: bool,
+    find: Option<FindWindow>,
+    find_shown: bool,
     confirm: Option<CompactConfirmWindow>,
     confirm_kind: Option<ConfirmKind>,
     settings: Option<SettingsWindow>,
@@ -264,6 +268,8 @@ impl DialogWindowManager {
                 about_shown: false,
                 session_manager: None,
                 session_manager_shown: false,
+                find: None,
+                find_shown: false,
                 confirm: None,
                 confirm_kind: None,
                 settings: None,
@@ -346,6 +352,10 @@ impl DialogWindowManager {
             self.local.session_manager = true;
             window.set_session_manager_dialog_visible(false);
         }
+        if window.get_terminal_find_visible() {
+            self.local.find = true;
+            window.set_terminal_find_visible(false);
+        }
         if window.get_settings_dialog_visible() {
             self.local.settings = true;
             window.set_settings_dialog_visible(false);
@@ -395,6 +405,7 @@ impl DialogWindowManager {
         let file_dialog_tx = self.file_dialog_tx.clone();
         self.sync_about(projection, main, owner_id)?;
         self.sync_session_manager(Rc::clone(&runtime), host.clone(), projection, main)?;
+        self.sync_find(Rc::clone(&runtime), host.clone(), projection, main)?;
         self.sync_confirm(projection, main, owner_id, window_runtime.clone())?;
         self.sync_settings(projection, main, owner_id, window_runtime.clone())?;
         // D35: startup unlock first, then the Set/Change/Remove/Reset sub-dialog,
@@ -904,6 +915,83 @@ impl DialogWindowManager {
                 let _ = window.hide();
             }
             self.session_manager_shown = false;
+        }
+        Ok(())
+    }
+
+    fn sync_find(
+        &mut self,
+        runtime: Rc<RefCell<crate::runtime::AppRuntime>>,
+        host: Weak<RefCell<DialogHost>>,
+        projection: &AppProjection,
+        main: Option<&MainWindow>,
+    ) -> AppResult<()> {
+        let want = self.local.find;
+        if want {
+            if self.find.is_none() {
+                let window = FindWindow::new().map_err(AppError::from_error)?;
+                wire_find_window(&window, runtime, host);
+                self.find = Some(window);
+            }
+            if let Some(window) = self.find.as_ref() {
+                apply_tool_window_theme(&window.global::<Theme>(), projection);
+                if let Some(main) = main {
+                    apply_reduce_motion(
+                        &window.global::<Theme>(),
+                        main.global::<Theme>().get_reduce_motion(),
+                    );
+                }
+                if window.get_query_text().as_str() != projection.terminal_search_query_text {
+                    window.set_query_text(projection.terminal_search_query_text.clone().into());
+                }
+                window.set_match_case(projection.terminal_search_case_sensitive);
+                window.set_whole_word(projection.terminal_search_whole_word);
+                window.set_use_regex(projection.terminal_search_regex);
+                window.set_search_across(projection.terminal_search_across);
+                window.set_error_text(projection.terminal_search_error_text.clone().into());
+                let summary = if projection.terminal_search_query_text.trim().is_empty() {
+                    String::new()
+                } else if projection.terminal_search_match_count > 0 {
+                    format!(
+                        "{} / {}",
+                        projection.terminal_search_current_index.max(1),
+                        projection.terminal_search_match_count
+                    )
+                } else {
+                    "0 / 0".to_owned()
+                };
+                window.set_summary_text(summary.into());
+                let rows: Vec<FindAcrossMatchRow> = projection
+                    .terminal_find_across_rows
+                    .iter()
+                    .map(|row| FindAcrossMatchRow {
+                        tab_id: row.tab_id.clone().into(),
+                        title: row.title.clone().into(),
+                        snippet: row.snippet.clone().into(),
+                        match_count: row.match_count,
+                    })
+                    .collect();
+                window.set_across_rows(ModelRc::new(VecModel::from(rows)));
+                window.set_across_selected_index(projection.terminal_find_across_selected_index);
+                if !self.find_shown {
+                    window.show().map_err(AppError::from_error)?;
+                    crate::win_chrome::prepare_aux_window(window.window());
+                    if let Some(main) = main {
+                        crate::win_chrome::finish_owned_aux_window_when_ready(
+                            window.as_weak(),
+                            main.as_weak(),
+                            8,
+                        );
+                    }
+                    window.invoke_focus_query();
+                    self.find_shown = true;
+                }
+            }
+        } else if self.find_shown {
+            if let Some(window) = self.find.as_ref() {
+                let _ = window.hide();
+            }
+            self.find_shown = false;
         }
         Ok(())
     }
@@ -3167,6 +3255,81 @@ fn wire_session_manager_window(
                 if !id.is_empty() {
                     let _ = rt.borrow_mut().rename_saved_session(&id, name.as_ref());
                 }
+            }
+        }
+    });
+}
+
+fn wire_find_window(
+    window: &FindWindow,
+    runtime: Rc<RefCell<crate::runtime::AppRuntime>>,
+    host: Weak<RefCell<DialogHost>>,
+) {
+    wire_tool_title_drag!(window);
+    window.on_dismiss({
+        let host = host.clone();
+        move || {
+            if let Some(host) = host.upgrade() {
+                host.borrow_mut().dialogs.local.find = false;
+            }
+        }
+    });
+    window.window().on_close_requested({
+        let host = host.clone();
+        move || {
+            if let Some(host) = host.upgrade() {
+                host.borrow_mut().dialogs.local.find = false;
+            }
+            CloseRequestResponse::HideWindow
+        }
+    });
+    window.on_find_text({
+        let rt = Rc::clone(&runtime);
+        move |q| {
+            let _ = rt.borrow_mut().find_in_active_terminal(q.as_ref());
+        }
+    });
+    window.on_find_next({
+        let rt = Rc::clone(&runtime);
+        move || {
+            let _ = rt.borrow_mut().select_next_terminal_match();
+        }
+    });
+    window.on_find_prev({
+        let rt = Rc::clone(&runtime);
+        move || {
+            let _ = rt.borrow_mut().select_previous_terminal_match();
+        }
+    });
+    window.on_match_case_changed({
+        let rt = Rc::clone(&runtime);
+        move |enabled| {
+            let _ = rt.borrow_mut().set_terminal_search_case_sensitive(enabled);
+        }
+    });
+    window.on_whole_word_changed({
+        let rt = Rc::clone(&runtime);
+        move |enabled| {
+            let _ = rt.borrow_mut().set_terminal_search_whole_word(enabled);
+        }
+    });
+    window.on_regex_changed({
+        let rt = Rc::clone(&runtime);
+        move |enabled| {
+            let _ = rt.borrow_mut().set_terminal_search_regex(enabled);
+        }
+    });
+    window.on_across_changed({
+        let rt = Rc::clone(&runtime);
+        move |enabled| {
+            let _ = rt.borrow_mut().set_terminal_search_across(enabled);
+        }
+    });
+    window.on_activate_across_match({
+        let rt = Rc::clone(&runtime);
+        move |index| {
+            if let Ok(idx) = usize::try_from(index) {
+                let _ = rt.borrow_mut().activate_terminal_find_across_match(idx);
             }
         }
     });
