@@ -22,6 +22,7 @@
 | 多窗口 N7 Phase 1 | 菜单迁窗、关窗确认 |
 | 同步输入 N9 | **双向组模型**：逐会话 Sync 开关（进/出组）；组一旦开启，**所有会话都显示 banner**（组外为 Off）；**结束全部同步**解散整组（不做 Pause）；状态栏 chip；AI/MCP 输入自动退出同步；不弹 KEYS 确认（D23） |
 | 本地终端 | runtime/PTY 已有；**本版无 UI 入口**（`+` 开 QC；`open_local_terminal` 仅测试/预留） |
+| 代理真连 | Proxy Manager（SOCKS4 / SOCKS4a / SOCKS5 / HTTP CONNECT，含凭据与远端 DNS）与探测；native SSH / SFTP 均通过代理隧道建连 |
 | 基建 | Slint 1.18、R1/R2 拆分、L2 Esc/遮罩、对比度 xtask、真实 SSH only |
 | MCP（终端控制） | Settings → **MCP** 独立分区（原型）：Enable / Port / Listen(Local\|LAN) / API key / View user / Control user / Auto-approve；默认关。标准 **HTTP/SSE** 传输（Streamable HTTP `POST/DELETE /mcp` + Legacy SSE `GET /sse` + `POST /messages`），已移除旧 stdio `--mcp`。AI 创建的标签带 AI 标志（TabBar 原型）。实现含授权锁 + `session_run`/blocker；不含 SFTP、不含代填密码/host key（见 D34） |
 | D38 四角色多进程 | Host（拥有 AppRuntime）/ SessionWorker / McpDaemon / Shell；**Host-as-entry**：`gterm` 即 Host 进程入口（headless；已有 Host 时请求它开新窗后退出，否则成为该 config dir 的全局唯一 Host 并 spawn 一个 `gterm-ui --attach` GUI 子进程）；发布 **4 个二进制**（`gterm` + `gterm-ui` / `gterm-session-worker` / `gterm-mcp-daemon`，argv 角色 flag 保留）；单实例锁 + IPC 断开/父进程存活检测（无持久 run-state）+ 子进程回收 + 优雅关机序列；零窗关机；二次启动请求已有 Host 开新窗；Host 重启后 Shell 懒重连；Host 死级联：Windows Job Object（`KILL_ON_JOB_CLOSE`）/ Linux `PR_SET_PDEATHSIG` / macOS parent-pid watchdog。未闭环见 §3「远程 Shell UI 完整度」。`YSHELL_TEST_INPROCESS_HOST=1` 同进程完整 GUI |
@@ -54,7 +55,6 @@ UI 为 disabled + tooltip、空态，或决策延后。**不是待补闭环。**
 | 项 | 缺口 |
 |---|---|
 | SSH 端口转发 | 可配 + Dock Start/Stop；runtime 不 provision |
-| 会话 Proxy 真连 | Manager/探测可用；native SSH/SFTP 拒绝 proxy |
 | Secret Store / 主密码 | 原型已补：Security 卡片、Set/Change/Remove/Reset、启动解锁（D35）。主密码状态机与启动解锁已接线；不再读 `YSHELL_MASTER_PASSWORD`（生产默认 OS keychain，文件加密库只在测试中显式注入），仍未加密 session/key 文件（真缺口） |
 | Appearance 主题 | 原型已有 App theme（Mode / Accent）+ Terminal style 下拉，Settings 已有控件并即时预览 / Save 持久化；外观只读 `[ui] appearance_mode / appearance_accent`（不再有 `YSHELL_THEME` / `YSHELL_ACCENT` 环境变量）；Appearance 仍在页面内内联编辑字体 / 主题，未改为 Profile 下拉 |
 | Terminal 交互设置 | 原型已有 Middle / Right click、Multi-line paste、Auto copy；runtime 未接线 |

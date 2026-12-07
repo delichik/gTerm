@@ -948,7 +948,7 @@ impl AppRuntime {
         &self,
         profile: &ProxyProfile,
     ) -> AppResult<ProxyConfig> {
-        let address = format!("{}:{}", profile.host.trim(), profile.port);
+        let address = yshell_ssh::format_host_port(&profile.host, profile.port);
         let username = profile
             .username
             .as_deref()

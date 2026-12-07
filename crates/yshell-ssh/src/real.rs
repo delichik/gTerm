@@ -24,7 +24,7 @@ use crate::{
     error::{SshError, SshErrorKind, SshResult},
     forwarding::TunnelConfig,
     host_key::{HostKeyPolicy, KnownHosts},
-    proxy::ProxyConfig,
+    proxy::{connect_via_proxy, ProxyConfig},
     pty::PtySize,
     AuthMethod, PtyConfig,
 };
@@ -761,7 +761,6 @@ impl SshAdapter for RealSshAdapter {
         session: &mut Self::Session,
         attempt: AuthAttempt,
     ) -> SshResult<()> {
-        ensure_single_attempt_supported(session)?;
         if attempt.username().trim().is_empty() {
             return Err(SshError::configuration("ssh username must not be empty"));
         }
@@ -803,7 +802,6 @@ impl SshAdapter for RealSshAdapter {
         username: &str,
         prompter: &mut dyn KeyboardInteractivePrompter,
     ) -> SshResult<()> {
-        ensure_single_attempt_supported(session)?;
         if username.trim().is_empty() {
             return Err(SshError::configuration("ssh username must not be empty"));
         }
@@ -828,17 +826,6 @@ impl SshAdapter for RealSshAdapter {
             "Single-attempt native authentication completed; the transport was released.",
         );
         Ok(())
-    }
-}
-
-fn ensure_single_attempt_supported(session: &RealConnectionAttempt) -> SshResult<()> {
-    if matches!(session.plan.proxy, ProxyConfig::None) {
-        Ok(())
-    } else {
-        Err(SshError::new(
-            SshErrorKind::Proxy,
-            "single-attempt authentication does not support proxy negotiation yet",
-        ))
     }
 }
 
@@ -964,19 +951,15 @@ impl RealShellSessionPlaceholder {
     }
 
     fn try_start_live_shell(&mut self) -> SshResult<()> {
-        // `TcpConnect` = the socket has not been opened yet (the scaffold no
-        // longer dials), `SshHandshake` = a caller advanced past the dial.
+        // `ProxyNegotiation` / `TcpConnect` = the socket has not been opened
+        // yet (the scaffold no longer dials), `SshHandshake` = a caller
+        // advanced past the dial.
         if !matches!(
             self.attempt.stage,
-            RealConnectionStage::TcpConnect | RealConnectionStage::SshHandshake
+            RealConnectionStage::ProxyNegotiation
+                | RealConnectionStage::TcpConnect
+                | RealConnectionStage::SshHandshake
         ) {
-            return Ok(());
-        }
-        if !matches!(self.attempt.plan.proxy, ProxyConfig::None) {
-            tracing::debug!(
-                target: "yshell::ssh",
-                "live shell handoff is not available while proxy negotiation is still scaffold-only"
-            );
             return Ok(());
         }
         if !self.attempt.plan.tunnels.is_empty() {
@@ -1804,12 +1787,6 @@ impl SshTransport {
     /// shell channel, so an SFTP-only tab can connect without allocating a PTY.
     pub fn connect(config: &SshConnectionConfig) -> SshResult<Self> {
         config.validate()?;
-        if !matches!(config.proxy, ProxyConfig::None) {
-            return Err(SshError::new(
-                SshErrorKind::Unsupported,
-                "native SSH transport does not support proxy negotiation yet",
-            ));
-        }
         let plan = RealSshAdapter.plan_connection(config)?;
         let mut attempt = RealConnectionAttempt::prepared(plan);
         let session = connect_authenticated_native_session(&mut attempt)?;
@@ -2258,14 +2235,50 @@ fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Se
         connect_timeout_s = attempt.plan.connect_timeout.as_secs(),
         "ssh connection attempt starting"
     );
-    attempt.advance_to(
-        RealConnectionStage::TcpConnect,
-        "Opening a TCP socket for the SSH session.",
-    );
-    let stream = connect_native_stream(&attempt.plan).map_err(|error| {
-        attempt.mark_failed(error.message.clone());
-        error.with_connection_stage(RealConnectionStage::TcpConnect.label())
-    })?;
+    let stream = if matches!(attempt.plan.proxy, ProxyConfig::None) {
+        attempt.advance_to(
+            RealConnectionStage::TcpConnect,
+            "Opening a TCP socket for the SSH session.",
+        );
+        connect_native_stream(&attempt.plan).map_err(|error| {
+            attempt.mark_failed(error.message.clone());
+            error.with_connection_stage(RealConnectionStage::TcpConnect.label())
+        })?
+    } else {
+        let protocol = attempt.plan.proxy.label();
+        let proxy_address = attempt
+            .plan
+            .proxy
+            .address()
+            .unwrap_or("<missing-proxy-address>")
+            .to_owned();
+        attempt.advance_to(
+            RealConnectionStage::ProxyNegotiation,
+            format!("Connecting through `{protocol}` proxy `{proxy_address}`."),
+        );
+        let stream = connect_via_proxy(
+            &attempt.plan.proxy,
+            &attempt.plan.host,
+            attempt.plan.port,
+            attempt.plan.connect_timeout,
+        )
+        .map_err(|error| {
+            attempt.mark_failed(error.message.clone());
+            error.with_connection_stage(RealConnectionStage::ProxyNegotiation.label())
+        })?;
+        attempt.record_action(
+            RealTransportAction::NegotiateProxy {
+                protocol,
+                address: proxy_address.clone(),
+            },
+            RealTransportActionOutcome::Completed,
+            format!(
+                "Established `{protocol}` proxy tunnel via `{proxy_address}` to `{}:{}`.",
+                attempt.plan.host, attempt.plan.port
+            ),
+        );
+        stream
+    };
     // Peek the server's version line before libssh2 swallows it: "which server
     // rejected us" is the first thing a compatibility report needs.
     let server_version = peek_server_version(&stream);
@@ -2740,6 +2753,7 @@ fn native_stage_error(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
     use std::time::Duration;
@@ -2747,7 +2761,7 @@ mod tests {
     use crate::{
         AuthAttempt, AuthMethod, AuthMethods, AuthProblemKind, ForwardingKind,
         KeyboardInteractiveChallenge, Prompt, ProxyConfig, ShellClient, ShellSession, SshAdapter,
-        SshClient, SshConnectionConfig, SshErrorKind, TunnelConfig,
+        SshClient, SshConnectionConfig, SshErrorKind, SshTransport, TunnelConfig,
     };
 
     use super::{
@@ -2984,6 +2998,29 @@ mod tests {
 
     #[test]
     fn real_backend_uses_proxy_negotiation_stage_when_proxy_is_configured() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind socks5 stub");
+        let proxy_address = listener.local_addr().expect("proxy addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept proxy client");
+            let mut hdr = [0u8; 2];
+            socket.read_exact(&mut hdr).expect("greeting hdr");
+            let mut methods = vec![0u8; usize::from(hdr[1])];
+            socket.read_exact(&mut methods).expect("methods");
+            socket.write_all(&[0x05, 0x00]).expect("method reply");
+            let mut req_hdr = [0u8; 4];
+            socket.read_exact(&mut req_hdr).expect("connect hdr");
+            assert_eq!(req_hdr, [0x05, 0x01, 0x00, 0x03]);
+            let mut dlen = [0u8; 1];
+            socket.read_exact(&mut dlen).expect("dlen");
+            let mut domain = vec![0u8; usize::from(dlen[0]) + 2];
+            socket.read_exact(&mut domain).expect("domain+port");
+            // Report tunnel open, then close immediately so libssh2 fails at
+            // the SSH handshake stage (proving proxy negotiation succeeded).
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 22])
+                .expect("connect reply");
+        });
+
         let client = ShellClient::with_real_backend();
         let mut config = SshConnectionConfig::new(
             "example.test",
@@ -2993,26 +3030,18 @@ mod tests {
             },
         );
         config.proxy = ProxyConfig::Socks5 {
-            address: "127.0.0.1:1080".to_owned(),
+            address: proxy_address,
             username: None,
             password: None,
             resolve_dns_by_proxy: true,
         };
 
-        let mut shell = client.open_shell(&config).expect("real shell scaffold");
-        assert_eq!(shell.attempt.stage, RealConnectionStage::ProxyNegotiation);
-        // D1：连接计划/阶段推进只进 tracing 日志，不再经 poll_output 进入终端。
-        assert!(shell.poll_output().expect("prepared output").is_empty());
-        assert!(shell.poll_output().expect("plan output").is_empty());
-        assert_eq!(
-            shell
-                .attempt
-                .latest_action_record()
-                .expect("action record")
-                .action
-                .summary(),
-            "proxy:socks5@127.0.0.1:1080"
-        );
+        let error = client
+            .open_shell(&config)
+            .expect_err("stub closes right after proxy tunnel opens");
+        assert_eq!(error.kind, SshErrorKind::Handshake);
+        assert_eq!(error.connection_stage, Some("ssh-handshake"));
+        server.join().expect("socks5 stub");
     }
 
     #[test]
@@ -3472,11 +3501,22 @@ mod tests {
     }
 
     #[test]
-    fn single_attempt_authentication_rejects_proxy_plans_before_transport() {
+    fn single_attempt_authentication_connects_through_configured_proxy() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind rejecting proxy");
+        let proxy_address = listener.local_addr().expect("proxy addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut hdr = [0u8; 2];
+            socket.read_exact(&mut hdr).expect("greeting hdr");
+            let mut methods = vec![0u8; usize::from(hdr[1])];
+            socket.read_exact(&mut methods).expect("methods");
+            socket.write_all(&[0x05, 0xff]).expect("reject methods");
+        });
+
         let adapter = RealSshAdapter;
         let mut config = localhost_agent_config(22);
         config.proxy = ProxyConfig::Socks5 {
-            address: "127.0.0.1:1080".to_owned(),
+            address: proxy_address,
             username: None,
             password: None,
             resolve_dns_by_proxy: true,
@@ -3491,9 +3531,40 @@ mod tests {
                     username: "alice".to_owned(),
                 },
             )
-            .expect_err("proxy negotiation is not wired for single-attempt auth");
+            .expect_err("proxy rejected auth methods");
 
         assert_eq!(error.kind, SshErrorKind::Proxy);
+        assert_eq!(error.connection_stage, Some("proxy-negotiation"));
+        assert_eq!(attempt.stage, RealConnectionStage::Failed);
+        server.join().expect("proxy server");
+    }
+
+    #[test]
+    fn ssh_transport_connect_negotiates_through_http_connect_proxy() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind http proxy");
+        let proxy_address = listener.local_addr().expect("proxy addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 512];
+            let read = socket.read(&mut buf).expect("read CONNECT");
+            let request = String::from_utf8_lossy(&buf[..read]);
+            assert!(request.starts_with("CONNECT 127.0.0.1:22 HTTP/1.1\r\n"));
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .expect("write 200");
+        });
+
+        let mut config = localhost_agent_config(22);
+        config.proxy = ProxyConfig::HttpConnect {
+            address: proxy_address,
+            username: None,
+            password: None,
+        };
+        let error = SshTransport::connect(&config)
+            .expect_err("stub closes right after HTTP 200 so handshake fails");
+        assert_eq!(error.kind, SshErrorKind::Handshake);
+        assert_eq!(error.connection_stage, Some("ssh-handshake"));
+        server.join().expect("http proxy");
     }
 
     #[test]
