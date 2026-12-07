@@ -1789,9 +1789,9 @@ msgstr "复制错误信息"
 
 #: ui/components/terminal_view.slint:352
 msgctxt "TerminalView"
-msgid "scrolled back {n} line"
-msgid_plural "scrolled back {n} lines"
-msgstr[0] "已回滚 {n} 行"
+msgid "{n} line below"
+msgid_plural "{n} lines below"
+msgstr[0] "下方 {n} 行"
 
 #: ui/components/terminal_view.slint:360
 msgctxt "TerminalView"

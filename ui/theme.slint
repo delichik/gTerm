@@ -173,6 +173,8 @@ export global Theme {
     out property <length> terminal-padding-x: 6px;
     /// 终端表面内容区上下内边距（UI-1 / D9：pane 贴边，上下不再留白）。
     out property <length> terminal-padding-y: 0px;
+    /// 终端右侧常驻滚动条槽宽：占用内容宽度（视口列数据此扣除），无可回翻时显示为禁用态。
+    out property <length> terminal-scrollbar-width: 12px;
     /// 终端配色预览表面高度（Settings 外观 / Session Editor Terminal Style 共用，
     /// 两边视觉一致；宽度跟随内容区整行）。
     ///

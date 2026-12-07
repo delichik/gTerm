@@ -177,7 +177,8 @@ export component TerminalWorkspace inherits VerticalLayout {
     /// 叶描边宽度（与 workspace_split.slint 的 SplitPaneLeaf.border-width 一致）。
     property <length> split-leaf-border: 2px;
     property <float> split-leaf-bottom-border-px: root.split-leaf-border / 1px;
-    property <float> split-pane-chrome-w-px: root.split-tv-pad-x-px;
+    // TerminalView 右侧常驻滚动条槽同样占用宽度。
+    property <float> split-pane-chrome-w-px: root.split-tv-pad-x-px + Theme.terminal-scrollbar-width / 1px;
     property <float> split-pane-chrome-h-px:
         root.split-tv-pad-y-px + root.split-tab-bar-px + root.split-leaf-bottom-border-px;
     property <float> split-inner-width-px: Math.max(split_host.width / 1px, 1.0);

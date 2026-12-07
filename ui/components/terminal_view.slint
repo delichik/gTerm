@@ -1,6 +1,7 @@
 import { Theme } from "../theme.slint";
 import { WinButton, WinCheckBox, WinIconButton } from "basic/controls.slint";
 import { WinTextInput } from "basic/text_input.slint";
+import { Icon } from "basic/icons.slint";
 
 // 终端滚动条数据通道（§5.17）：Rust 投影写入总行数/视口行数，滚动条把
 // 点击/拖拽换算成"距顶部行号"后回调（bootstrap 里绑定到 runtime）。
@@ -14,7 +15,8 @@ export global TerminalScrollInfo {
 }
 
 // 终端表面（§5.17）：8px 圆角 + 1px 静默描边 + 内边距 12。
-// 表面内不再有标题条与底栏；滚动/选择反馈改为覆盖在表面右上角的小浮层。
+// 表面内不再有标题条与底栏；选择反馈为右上角小胶囊，回翻提示为右下角「回到底部」胶囊；
+// 右侧为常驻滚动条槽（占用内容宽度，无可回翻时显示禁用态）。
 // 聚焦不再切 accent 描边（深色底上蓝框过重）。
 export component TerminalView inherits Rectangle {
     // E21：这些属性每次启动都由 Rust 投影覆盖；默认值置空，避免投影到达前闪现英文
@@ -61,7 +63,8 @@ export component TerminalView inherits Rectangle {
     in property <bool> interactive: true;
     out property <bool> terminal-focused: root.interactive && terminal_focus.has-focus;
     // E16/UI-1：内边距统一走 Theme token；左右 2×，上下为 0（D9）。
-    out property <float> terminal-viewport-width-px: terminal_surface.width / 1px - 2 * Theme.terminal-padding-x / 1px;
+    // 右侧常驻滚动条槽（Theme.terminal-scrollbar-width）占用宽度，视口列数据此扣除。
+    out property <float> terminal-viewport-width-px: terminal_surface.width / 1px - 2 * Theme.terminal-padding-x / 1px - Theme.terminal-scrollbar-width / 1px;
     out property <float> terminal-viewport-height-px: terminal_surface.height / 1px - 2 * Theme.terminal-padding-y / 1px;
 
     /// P1：非交互叶子被点击时请求宿主切换焦点（分屏未聚焦 pane）。
@@ -83,10 +86,10 @@ export component TerminalView inherits Rectangle {
     callback dismiss-find();
     callback context-menu-requested(length, length);
 
-    // --- 滚动条几何（§5.17）：4px 细条、覆盖式，不影响终端内容宽度 -------------
-    // 可回翻行数 = 总行数 - 视口行数；只有 >0 时才显示滚动条。
+    // --- 滚动条几何（§5.17）：常驻右侧槽，占用内容宽度 ---------------------------
+    // 可回翻行数 = 总行数 - 视口行数；>0 时滚动条可用，否则显示为禁用态（不隐藏）。
     property <int> scroll-max-offset: Math.max(root.scrollback-lines - root.viewport-rows, 0);
-    property <bool> scrollbar-visible: root.scroll-max-offset > 0;
+    property <bool> scrollbar-enabled: root.interactive && root.scroll-max-offset > 0;
     // 滑块长度比例 = 视口行数 / 总行数。
     property <float> scroll-thumb-ratio: root.scrollback-lines > 0 ? root.viewport-rows * 1.0 / root.scrollback-lines : 1.0;
     // 0 = 贴底（live 视图），1 = 贴顶（最旧一行）。
@@ -126,7 +129,7 @@ export component TerminalView inherits Rectangle {
             terminal_focus := FocusScope {
                 x: Theme.terminal-padding-x;
                 y: Theme.terminal-padding-y;
-                width: parent.width - 2 * Theme.terminal-padding-x;
+                width: parent.width - 2 * Theme.terminal-padding-x - Theme.terminal-scrollbar-width;
                 height: parent.height - 2 * Theme.terminal-padding-y;
                 enabled: root.interactive;
 
@@ -329,90 +332,91 @@ export component TerminalView inherits Rectangle {
                 }
             }
 
-            // 滚动 / 选择反馈：右上角小浮层（半透明 chrome 底 + 4px 圆角），不占整行
-            if root.interactive && (root.scroll-offset > 0 || root.selection-active) : Rectangle {
-                x: parent.width - self.width - Theme.terminal-padding-x - 8px;
-                y: Theme.terminal-padding-y;
-                width: feedback_row.preferred-width;
-                height: feedback_row.preferred-height;
-                background: Theme.terminal-chrome-fill;
-                border-radius: Theme.radius-control;
+            // 选择反馈：内容区右上角小胶囊（与回翻提示分开，不再挤在同一浮层）。
+            if root.interactive && root.selection-active : Rectangle {
+                x: terminal_focus.x + terminal_focus.width - self.width - Theme.spacing-8;
+                y: Theme.terminal-padding-y + Theme.spacing-8;
+                width: selection_label.preferred-width + 2 * Theme.spacing-12;
+                height: 24px;
+                border-radius: self.height / 2;
+                background: Theme.panel-background;
                 border-width: 1px;
-                border-color: Theme.terminal-border;
+                border-color: Theme.control-stroke;
+                drop-shadow-color: Theme.shadow-color;
+                drop-shadow-blur: 6px;
+                drop-shadow-offset-y: 2px;
 
-                feedback_row := HorizontalLayout {
-                    padding-left: Theme.spacing-12;
-                    padding-right: Theme.spacing-8;
-                    padding-top: Theme.spacing-4;
-                    padding-bottom: Theme.spacing-4;
-                    spacing: Theme.spacing-8;
-                    alignment: center;
-
-                    if root.scroll-offset > 0 : Text {
-                        text: @tr("scrolled back {n} line" | "scrolled back {n} lines" % root.scroll-offset);
-                        color: Theme.caution;
-                        font-size: Theme.font-caption;
-                        vertical-alignment: center;
-                        wrap: no-wrap;
-                    }
-
-                    if root.selection-active : Text {
-                        text: @tr("selection");
-                        color: Theme.accent;
-                        font-size: Theme.font-caption;
-                        font-weight: Theme.weight-semibold;
-                        vertical-alignment: center;
-                        wrap: no-wrap;
-                    }
-
-                    if root.scroll-offset > 0 : WinButton {
-                        text: @tr("Bottom");
-                        clicked => { root.scroll-to-bottom(); }
-                    }
+                selection_label := Text {
+                    text: @tr("selection");
+                    color: Theme.accent;
+                    font-size: Theme.font-caption;
+                    font-weight: Theme.weight-semibold;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    wrap: no-wrap;
                 }
             }
 
-            // --- 滚动条（§5.17）：4px 细条 + 圆角，覆盖在表面右侧内缘，不占内容宽度 ---
-            // 仅当存在可回翻行时出现；常态 40% 不透明度，悬停（滑块或轨道）/拖拽中 60%。
-            if root.interactive && root.scrollbar-visible : Rectangle {
-                x: parent.width - self.width - Theme.spacing-4;
-                y: Theme.spacing-4;
-                width: Theme.spacing-4;
-                height: parent.height - 2 * Theme.spacing-4;
-                background: transparent;
-                clip: true;
+            // 回翻提示：内容区右下角「回到底部」胶囊（下方行数 + chevron-down），整块可点。
+            // 淡入 + 轻微上浮；贴底时 opacity 归零且不拦截指针。
+            if root.interactive : jump_pill := Rectangle {
+                property <bool> shown: root.scroll-offset > 0;
+                property <bool> hovered: jump_touch.has-hover;
+                x: terminal_focus.x + terminal_focus.width - self.width - Theme.spacing-12;
+                y: parent.height - self.height - Theme.spacing-12 + (self.shown ? 0px : 6px);
+                width: jump_row.preferred-width;
+                height: 28px;
+                opacity: self.shown ? 1.0 : 0.0;
+                visible: self.shown || self.opacity > 0.01;
+                animate opacity, y { duration: Theme.duration-fast; easing: ease-out; }
+                border-radius: self.height / 2;
+                background: Theme.panel-background;
+                border-width: 1px;
+                border-color: Theme.control-stroke;
+                drop-shadow-color: Theme.shadow-color;
+                drop-shadow-blur: 8px;
+                drop-shadow-offset-y: 2px;
+                accessible-role: button;
+                accessible-label: @tr("Bottom");
+                accessible-action-default => { root.scroll-to-bottom(); }
 
-                // 滑块长度 = 视口行数 / 总行数 × 轨道高度，最小 24px 保证可抓取。
-                property <float> track-px: self.height / 1px;
-                property <float> thumb-px: Math.max(self.track-px * root.scroll-thumb-ratio, 24.0);
-                property <float> travel-px: Math.max(self.track-px - self.thumb-px, 0.0);
-
-                scroll_thumb := Rectangle {
-                    width: parent.width;
-                    height: parent.thumb-px * 1px;
-                    // scroll-fraction = 0 时贴底（live），= 1 时贴顶（最旧一行）
-                    y: (parent.travel-px * (1.0 - root.scroll-fraction)) * 1px;
-                    border-radius: self.width / 2;
-                    background: Theme.text-tertiary;
-                    opacity: scroll_bar_touch.dragging || scroll_bar_touch.has-hover ? 0.6 : 0.4;
-                    animate opacity { duration: Theme.duration-faster; easing: ease-out; }
+                // 悬停 / 按下叠色（底色保持不透明，避免终端文字透出）。
+                Rectangle {
+                    border-radius: parent.border-radius;
+                    background: jump_touch.pressed
+                        ? Theme.subtle-pressed
+                        : (parent.hovered ? Theme.subtle-hover : transparent);
                 }
 
-                // Slint 1.9 的 TouchArea 没有 pressed 回调，pointer-event 也没有返回值
-                //（无法 reject），拖拽状态自建：down 抓取滑块 → move 跟随鼠标 → up/cancel 释放。
-                scroll_bar_touch := TouchArea {
-                    property <bool> dragging: false;
-                    // 按下时抓取点在滑块内的偏移：拖拽期间保持不变，滑块不会跳变。
-                    property <length> drag-anchor: 0px;
-                    property <bool> over-thumb: self.has-hover
-                        && self.mouse-y >= scroll_thumb.y
-                        && self.mouse-y <= scroll_thumb.y + scroll_thumb.height;
+                jump_row := HorizontalLayout {
+                    padding-left: Theme.spacing-12;
+                    padding-right: Theme.spacing-8;
+                    spacing: Theme.spacing-4;
 
-                    // E6：设计语言 §5 禁止 hand 光标——滚动条滑块保持默认箭头
-                    //（拖拽把手才用 col/row-resize）。
+                    Text {
+                        text: @tr("{n} line below" | "{n} lines below" % root.scroll-offset);
+                        color: jump_pill.hovered ? Theme.text-primary : Theme.text-secondary;
+                        font-size: Theme.font-caption;
+                        vertical-alignment: center;
+                        wrap: no-wrap;
+                    }
 
-                    // 条带上的滚轮与终端内容一致（3 行/格）：条带位于表面内边距上，
-                    // 若不接手就会成为"滚轮死区"。
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            name: "chevron-down";
+                            icon-size: 12px;
+                            icon-color: jump_pill.hovered ? Theme.text-primary : Theme.text-secondary;
+                        }
+                    }
+                }
+
+                jump_touch := TouchArea {
+                    enabled: parent.shown;
+                    clicked => {
+                        root.scroll-to-bottom();
+                        terminal_focus.focus();
+                    }
                     scroll-event(event) => {
                         if (event.delta-y != 0) {
                             root.scroll-lines(event.delta-y > 0 ? 3 : -3);
@@ -420,35 +424,110 @@ export component TerminalView inherits Rectangle {
                         }
                         reject
                     }
+                }
+            }
 
-                    pointer-event(event) => {
-                        // 注意：Slint 的 move 事件 button 是 `other`（不是 left），
-                        // 所以按 kind 分派、只有 down 才看 button。
-                        if (event.kind == PointerEventKind.down) {
-                            if (event.button == PointerEventButton.left) {
-                                // 点滚动条也把键盘焦点留在终端（与点终端内容一致）。
-                                terminal_focus.focus();
-                                if (self.over-thumb) {
-                                    self.dragging = true;
-                                    self.drag-anchor = self.mouse-y - scroll_thumb.y;
-                                } else {
-                                    // 点击轨道：滑块跳到点击位置对应的行。
+            // --- 滚动条（§5.17）：右侧常驻槽，占用内容宽度（视口列已扣除）-------------
+            // 可回翻时：6px 圆角滑块，悬停/拖拽加宽到 8px 并加深；
+            // 无可回翻（或非交互分屏叶）时显示为禁用态：满高淡色滑块，不响应点击/拖拽。
+            scroll_gutter := Rectangle {
+                x: parent.width - self.width;
+                y: 0px;
+                width: Theme.terminal-scrollbar-width;
+                height: parent.height;
+                background: Theme.terminal-chrome-fill;
+
+                // 与内容区之间的细分隔线
+                Rectangle {
+                    x: 0px;
+                    width: 1px;
+                    height: parent.height;
+                    background: Theme.terminal-border;
+                }
+
+                scroll_track := Rectangle {
+                    x: 0px;
+                    y: Theme.spacing-4;
+                    width: parent.width;
+                    height: parent.height - 2 * Theme.spacing-4;
+                    clip: true;
+
+                    // 滑块长度 = 视口行数 / 总行数 × 轨道高度，最小 24px 保证可抓取。
+                    property <float> track-px: self.height / 1px;
+                    property <float> thumb-px: Math.max(self.track-px * root.scroll-thumb-ratio, 24.0);
+                    property <float> travel-px: Math.max(self.track-px - self.thumb-px, 0.0);
+
+                    scroll_thumb := Rectangle {
+                        property <bool> active: root.scrollbar-enabled
+                            && (scroll_bar_touch.dragging || scroll_bar_touch.has-hover);
+                        width: self.active ? 8px : 6px;
+                        x: (parent.width - self.width) / 2;
+                        height: root.scrollbar-enabled ? parent.thumb-px * 1px : parent.height;
+                        // scroll-fraction = 0 时贴底（live），= 1 时贴顶（最旧一行）
+                        y: root.scrollbar-enabled
+                            ? (parent.travel-px * (1.0 - root.scroll-fraction)) * 1px
+                            : 0px;
+                        border-radius: self.width / 2;
+                        background: Theme.text-tertiary;
+                        opacity: !root.scrollbar-enabled ? 0.18 : (self.active ? 0.75 : 0.45);
+                        animate opacity, width { duration: Theme.duration-faster; easing: ease-out; }
+                    }
+
+                    // Slint 1.9 的 TouchArea 没有 pressed 回调，pointer-event 也没有返回值
+                    //（无法 reject），拖拽状态自建：down 抓取滑块 → move 跟随鼠标 → up/cancel 释放。
+                    scroll_bar_touch := TouchArea {
+                        enabled: root.interactive;
+                        property <bool> dragging: false;
+                        // 按下时抓取点在滑块内的偏移：拖拽期间保持不变，滑块不会跳变。
+                        property <length> drag-anchor: 0px;
+                        property <bool> over-thumb: self.has-hover
+                            && self.mouse-y >= scroll_thumb.y
+                            && self.mouse-y <= scroll_thumb.y + scroll_thumb.height;
+
+                        // E6：设计语言 §5 禁止 hand 光标——滚动条滑块保持默认箭头
+                        //（拖拽把手才用 col/row-resize）。
+
+                        // 槽上的滚轮与终端内容一致（3 行/格），避免成为"滚轮死区"。
+                        scroll-event(event) => {
+                            if (event.delta-y != 0) {
+                                root.scroll-lines(event.delta-y > 0 ? 3 : -3);
+                                return accept;
+                            }
+                            reject
+                        }
+
+                        pointer-event(event) => {
+                            // 注意：Slint 的 move 事件 button 是 `other`（不是 left），
+                            // 所以按 kind 分派、只有 down 才看 button。
+                            if (event.kind == PointerEventKind.down) {
+                                if (event.button == PointerEventButton.left) {
+                                    // 点滚动条也把键盘焦点留在终端（与点终端内容一致）。
+                                    terminal_focus.focus();
+                                    if (!root.scrollbar-enabled) {
+                                        return;
+                                    }
+                                    if (self.over-thumb) {
+                                        self.dragging = true;
+                                        self.drag-anchor = self.mouse-y - scroll_thumb.y;
+                                    } else {
+                                        // 点击轨道：滑块跳到点击位置对应的行。
+                                        TerminalScrollInfo.scroll-to-line(
+                                            root.scroll-line-at-y(self.mouse-y / 1px, parent.travel-px)
+                                        );
+                                    }
+                                }
+                            } else if (event.kind == PointerEventKind.move) {
+                                if (self.dragging && root.scrollbar-enabled) {
                                     TerminalScrollInfo.scroll-to-line(
-                                        root.scroll-line-at-y(self.mouse-y / 1px, parent.travel-px)
+                                        root.scroll-line-at-y(
+                                            (self.mouse-y - self.drag-anchor) / 1px,
+                                            parent.travel-px
+                                        )
                                     );
                                 }
+                            } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                                self.dragging = false;
                             }
-                        } else if (event.kind == PointerEventKind.move) {
-                            if (self.dragging) {
-                                TerminalScrollInfo.scroll-to-line(
-                                    root.scroll-line-at-y(
-                                        (self.mouse-y - self.drag-anchor) / 1px,
-                                        parent.travel-px
-                                    )
-                                );
-                            }
-                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
-                            self.dragging = false;
                         }
                     }
                 }

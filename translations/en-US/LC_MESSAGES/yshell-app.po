@@ -1783,10 +1783,10 @@ msgstr "Copy error"
 
 #: ui/components/terminal_view.slint:352
 msgctxt "TerminalView"
-msgid "scrolled back {n} line"
-msgid_plural "scrolled back {n} lines"
-msgstr[0] "scrolled back {n} line"
-msgstr[1] "scrolled back {n} lines"
+msgid "{n} line below"
+msgid_plural "{n} lines below"
+msgstr[0] "{n} line below"
+msgstr[1] "{n} lines below"
 
 #: ui/components/terminal_view.slint:360
 msgctxt "TerminalView"

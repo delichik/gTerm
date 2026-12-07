@@ -1852,8 +1852,8 @@ msgstr ""
 
 #: ui/components/terminal_view.slint:352
 msgctxt "TerminalView"
-msgid "scrolled back {n} line"
-msgid_plural "scrolled back {n} lines"
+msgid "{n} line below"
+msgid_plural "{n} lines below"
 msgstr[0] ""
 msgstr[1] ""
 

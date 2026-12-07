@@ -172,6 +172,49 @@
     .term-buffer.local { background: #222; }
     .term-buffer .dim { color: #aaa; }
     .term-buffer .hi { background: #555; }
+    /* Scrollbar gutter: always present, takes width (PTY columns exclude it). Disabled = faint full-height thumb. */
+    .term-scroll {
+      flex: 0 0 12px;
+      position: relative;
+      background: #2a2a2a;
+      border-left: 1px solid #3a3a3a;
+    }
+    .term-scroll .thumb {
+      position: absolute;
+      left: 3px;
+      width: 6px;
+      top: 4px;
+      bottom: 4px;
+      border-radius: 3px;
+      background: #fff;
+      opacity: 0.18;
+      transition: opacity .1s, width .1s, left .1s;
+    }
+    .term-scroll.enabled .thumb { top: auto; bottom: 4px; height: 38%; opacity: 0.45; }
+    .term-scroll.enabled.scrolled .thumb { bottom: auto; top: 22%; }
+    .term-scroll.enabled:hover .thumb { left: 2px; width: 8px; border-radius: 4px; opacity: 0.75; }
+    /* Jump-to-bottom pill: bottom-right of the content area, whole pill clickable. */
+    .jump-pill {
+      position: absolute;
+      right: 24px;
+      bottom: 12px;
+      height: 28px;
+      display: none;
+      align-items: center;
+      gap: 4px;
+      padding: 0 8px 0 12px;
+      border-radius: 14px;
+      border: 1px solid var(--card-stroke);
+      background: var(--card-fill);
+      color: var(--text-secondary);
+      font-size: 12px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+      cursor: default;
+      z-index: 5;
+    }
+    .jump-pill.open { display: inline-flex; }
+    .jump-pill:hover { color: var(--text-primary); background: var(--subtle-hover); }
+    .jump-pill .chev { font-size: 10px; }
     .find-across {
       display: none;
       flex: 0 0 240px;
@@ -332,6 +375,8 @@
     <button type="button" data-state="find" title="Find bar (Ctrl+F)">Find bar (Ctrl+F)</button>
     <button type="button" data-state="find-across" title="Find Across SSH">Find Across SSH</button>
     <button type="button" data-state="rec" title="REC active">REC active</button>
+    <button type="button" data-state="scrolled" title="Scrolled back into scrollback">Scrolled back</button>
+    <button type="button" data-state="no-scrollback" title="No scrollback yet (scrollbar disabled)">No scrollback</button>
   </div>
   <div class="tools" role="group" aria-label="Sync input demo">
     <span>Sync input:</span>
@@ -363,6 +408,8 @@
           Oct 30 14:01:02 edge nginx[882]: <span class="hi">error</span> open() "/var/www/missing" failed<br>
           <span class="dim">alice@edge-01:~$</span> _
         </div>
+        <div class="term-scroll enabled" id="termScroll" aria-label="Terminal scrollbar (always visible)"><div class="thumb"></div></div>
+        <button type="button" class="jump-pill" id="jumpPill" title="Scroll to bottom">128 lines below <span class="chev">&#9660;</span></button>
         <aside class="find-across" id="findAcross" aria-label="Find across SSH sessions">
           <div class="find-across-head">
             <span>Find Across SSH</span>
@@ -420,6 +467,8 @@
       <li><strong>Clear Scrollback</strong> → in-board confirm (no typed confirm word) · full pattern → <a href="../../compact-confirm/index.html">compact-confirm</a>.</li>
       <li><strong>Start Logging</strong> → <a href="../../logging/index.html">logging</a> · <strong>REC</strong> state shows chip + note at bottom.</li>
       <li><strong>Find Across SSH</strong> — side panel (default) or stack bottom when toggled in HUD demo; click match focuses that session tab (<a href="tab-bar.html">tab-bar</a>).</li>
+      <li><strong>Scrollbar</strong> — right gutter 12px, <em>always visible</em> and takes width (PTY columns exclude it). No scrollback → disabled look (faint full-height thumb, no drag/click). Hover/drag widens thumb 6→8px.</li>
+      <li><strong>Scrolled back</strong> — bottom-right pill <code>128 lines below ▾</code>（中文「下方 128 行」）; click = jump to live bottom; fades out at bottom. Selection uses a separate small pill at top-right.</li>
       <li><strong>Local terminal</strong> — prompt <code>PS C:\&gt;</code> / local bash.</li>
     </ul>
   </div>
@@ -439,6 +488,8 @@
       var syncText = document.getElementById("syncText");
       var syncRecv = document.getElementById("syncRecv");
       var syncBtns = document.querySelectorAll(".tools button[data-sync]");
+      var termScroll = document.getElementById("termScroll");
+      var jumpPill = document.getElementById("jumpPill");
 
       var sshHtml =
         '<span class="dim">alice@edge-01:~$</span> uptime<br>' +
@@ -483,6 +534,10 @@
         ctxMenu.classList.toggle("open", state === "ctx");
         clearScrim.classList.remove("open");
 
+        termScroll.classList.toggle("enabled", state !== "no-scrollback");
+        termScroll.classList.toggle("scrolled", state === "scrolled");
+        jumpPill.classList.toggle("open", state === "scrolled");
+
         var recOn = state === "rec";
         recNote.classList.toggle("open", recOn);
 
@@ -492,7 +547,9 @@
           ctx: "Context menu pinned — Input Sync flyout",
           find: "Inline find bar (Ctrl+F)",
           "find-across": "Find Across SSH — side match list",
-          rec: "REC active — logging to file"
+          rec: "REC active — logging to file",
+          scrolled: "Scrolled back 128 lines — jump pill visible",
+          "no-scrollback": "No scrollback — scrollbar disabled (still visible)"
         };
         setHud(labels[state] || state);
       }
@@ -512,6 +569,8 @@
       });
 
       syncRecv.addEventListener("change", syncReceiveText);
+
+      jumpPill.addEventListener("click", function () { applyState("default"); setHud("Jumped to live bottom"); });
 
       termSurface.addEventListener("contextmenu", function (ev) {
         ev.preventDefault();
