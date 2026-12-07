@@ -215,6 +215,31 @@
     .jump-pill.open { display: inline-flex; }
     .jump-pill:hover { color: var(--text-primary); background: var(--subtle-hover); }
     .jump-pill .chev { font-size: 10px; }
+    /* AI operating glow: slow pulsing translucent low-brightness multi-color border around terminal. */
+    .ai-glow {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      opacity: 0;
+      z-index: 4;
+      border: 2px solid transparent;
+      background:
+        linear-gradient(180deg, rgba(86, 182, 245, 0.24), transparent 14px) top / 100% 14px no-repeat,
+        linear-gradient(0deg, rgba(196, 130, 245, 0.24), transparent 14px) bottom / 100% 14px no-repeat,
+        linear-gradient(90deg, rgba(78, 205, 196, 0.22), transparent 14px) left / 14px 100% no-repeat,
+        linear-gradient(270deg, rgba(235, 128, 178, 0.22), transparent 14px) right / 14px 100% no-repeat;
+      box-shadow:
+        inset 0 0 0 2px rgba(126, 168, 248, 0.35),
+        inset 0 0 14px rgba(168, 126, 248, 0.22);
+      transition: opacity 0.25s ease-out;
+    }
+    .ai-glow.open {
+      animation: ai-breathe 3.6s ease-in-out infinite;
+    }
+    @keyframes ai-breathe {
+      0%, 100% { opacity: 0.38; }
+      50% { opacity: 0.92; }
+    }
     .find-across {
       display: none;
       flex: 0 0 240px;
@@ -377,6 +402,7 @@
     <button type="button" data-state="rec" title="REC active">REC active</button>
     <button type="button" data-state="scrolled" title="Scrolled back into scrollback">Scrolled back</button>
     <button type="button" data-state="no-scrollback" title="No scrollback yet (scrollbar disabled)">No scrollback</button>
+    <button type="button" data-state="ai" title="AI operating on this terminal">AI operating</button>
   </div>
   <div class="tools" role="group" aria-label="Sync input demo">
     <span>Sync input:</span>
@@ -409,6 +435,7 @@
           <span class="dim">alice@edge-01:~$</span> _
         </div>
         <div class="term-scroll enabled" id="termScroll" aria-label="Terminal scrollbar (always visible)"><div class="thumb"></div></div>
+        <div class="ai-glow" id="aiGlow" aria-hidden="true"></div>
         <button type="button" class="jump-pill" id="jumpPill" title="Scroll to bottom">128 lines below <span class="chev">&#9660;</span></button>
         <aside class="find-across" id="findAcross" aria-label="Find across SSH sessions">
           <div class="find-across-head">
@@ -469,6 +496,7 @@
       <li><strong>Find Across SSH</strong> — side panel (default) or stack bottom when toggled in HUD demo; click match focuses that session tab (<a href="tab-bar.html">tab-bar</a>).</li>
       <li><strong>Scrollbar</strong> — right gutter 12px, <em>always visible</em> and takes width (PTY columns exclude it). No scrollback → disabled look (faint full-height thumb, no drag/click). Hover/drag widens thumb 6→8px.</li>
       <li><strong>Scrolled back</strong> — bottom-right pill <code>128 lines below ▾</code>（中文「下方 128 行」）; click = jump to live bottom; fades out at bottom. Selection uses a separate small pill at top-right.</li>
+      <li><strong>AI operating</strong> — slow pulsing (3.6s breath) translucent low-brightness multi-color glow border around the terminal surface; pointer-transparent; static when reduce-motion is on.</li>
       <li><strong>Local terminal</strong> — prompt <code>PS C:\&gt;</code> / local bash.</li>
     </ul>
   </div>
@@ -490,6 +518,7 @@
       var syncBtns = document.querySelectorAll(".tools button[data-sync]");
       var termScroll = document.getElementById("termScroll");
       var jumpPill = document.getElementById("jumpPill");
+      var aiGlow = document.getElementById("aiGlow");
 
       var sshHtml =
         '<span class="dim">alice@edge-01:~$</span> uptime<br>' +
@@ -537,6 +566,7 @@
         termScroll.classList.toggle("enabled", state !== "no-scrollback");
         termScroll.classList.toggle("scrolled", state === "scrolled");
         jumpPill.classList.toggle("open", state === "scrolled");
+        aiGlow.classList.toggle("open", state === "ai");
 
         var recOn = state === "rec";
         recNote.classList.toggle("open", recOn);
@@ -549,7 +579,8 @@
           "find-across": "Find Across SSH — side match list",
           rec: "REC active — logging to file",
           scrolled: "Scrolled back 128 lines — jump pill visible",
-          "no-scrollback": "No scrollback — scrollbar disabled (still visible)"
+          "no-scrollback": "No scrollback — scrollbar disabled (still visible)",
+          ai: "AI operating — slow pulsing translucent multi-color glow border"
         };
         setHud(labels[state] || state);
       }

@@ -61,6 +61,8 @@ export component TerminalView inherits Rectangle {
     in property <bool> embedded: false;
     /// P1：非聚焦分屏叶子只做位图预览 + 点击聚焦，不接手选择/滚动/按键/查找/overlay。
     in property <bool> interactive: true;
+    /// AI（MCP）正在操作当前终端：边框呈现缓慢闪烁的半透明低亮度多彩光效。
+    in property <bool> ai-controlling: false;
     out property <bool> terminal-focused: root.interactive && terminal_focus.has-focus;
     // E16/UI-1：内边距统一走 Theme token；左右 2×，上下为 0（D9）。
     // 右侧常驻滚动条槽（Theme.terminal-scrollbar-width）占用宽度，视口列数据此扣除。
@@ -530,6 +532,94 @@ export component TerminalView inherits Rectangle {
                             }
                         }
                     }
+                }
+            }
+
+            // AI（MCP）操作态：终端四周缓慢闪烁的半透明低亮度多彩光效边框（纯视觉，不拦截指针）。
+            if root.ai-controlling : ai_glow := Rectangle {
+                property <bool> pulse-high: false;
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                border-radius: parent.border-radius;
+                background: transparent;
+                opacity: Theme.reduce-motion ? 0.55 : (self.pulse-high ? 0.85 : 0.32);
+                animate opacity {
+                    duration: Theme.animations-enabled ? 1800ms : 0ms;
+                    easing: ease-in-out;
+                }
+
+                Timer {
+                    interval: 1800ms;
+                    running: root.ai-controlling && Theme.animations-enabled;
+                    triggered => {
+                        ai_glow.pulse-high = !ai_glow.pulse-high;
+                    }
+                }
+
+                // 顶边：青 → 蓝紫
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 2px;
+                    background: @linear-gradient(90deg, #4ECDC488 0%, #56B6F588 50%, #A78BFA88 100%);
+                }
+                Rectangle {
+                    x: 0px;
+                    y: 2px;
+                    width: parent.width;
+                    height: 12px;
+                    background: @linear-gradient(180deg, #56B6F530 0%, #56B6F500 100%);
+                }
+
+                // 右边：蓝紫 → 玫粉
+                Rectangle {
+                    x: parent.width - 2px;
+                    y: 0px;
+                    width: 2px;
+                    height: parent.height;
+                    background: @linear-gradient(180deg, #A78BFA88 0%, #E879F988 50%, #F472B688 100%);
+                }
+                Rectangle {
+                    x: parent.width - 14px;
+                    y: 0px;
+                    width: 12px;
+                    height: parent.height;
+                    background: @linear-gradient(270deg, #C084FC30 0%, #C084FC00 100%);
+                }
+
+                // 底边：玫粉 → 琥珀/青
+                Rectangle {
+                    x: 0px;
+                    y: parent.height - 2px;
+                    width: parent.width;
+                    height: 2px;
+                    background: @linear-gradient(270deg, #F472B688 0%, #C084FC88 50%, #38BDF888 100%);
+                }
+                Rectangle {
+                    x: 0px;
+                    y: parent.height - 14px;
+                    width: parent.width;
+                    height: 12px;
+                    background: @linear-gradient(0deg, #E879F92E 0%, #E879F900 100%);
+                }
+
+                // 左边：青绿 → 天蓝
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: 2px;
+                    height: parent.height;
+                    background: @linear-gradient(0deg, #38BDF888 0%, #4ECDC488 50%, #56B6F588 100%);
+                }
+                Rectangle {
+                    x: 2px;
+                    y: 0px;
+                    width: 12px;
+                    height: parent.height;
+                    background: @linear-gradient(90deg, #4ECDC42E 0%, #4ECDC400 100%);
                 }
             }
         }

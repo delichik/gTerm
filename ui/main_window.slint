@@ -2673,6 +2673,7 @@ export component MainWindow inherits Window {
                     connection-overlay-error: root.connection_overlay_error_text;
                     connection-overlay-failed: root.connection_overlay_failed;
                     connection-overlay-pending: root.connection_overlay_pending;
+                    ai-controlling: root.mcp_controlling;
                     connection-retry() => { root.retry_connection_overlay(); }
                     connection-cancel() => { root.cancel_connection_overlay(); }
                     connection-copy-error() => { root.copy_connection_overlay_error(); }

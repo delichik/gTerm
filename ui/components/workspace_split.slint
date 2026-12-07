@@ -57,6 +57,7 @@ component SplitPaneLeaf inherits Rectangle {
     in property <string> connection-overlay-error: "";
     in property <bool> connection-overlay-failed: false;
     in property <bool> connection-overlay-pending: false;
+    in property <bool> ai-controlling: false;
     in property <bool> view-visible: true;
 
     /// 终端交互：非空且当前标签是 Terminal 模式。
@@ -377,6 +378,7 @@ component SplitPaneLeaf inherits Rectangle {
                         connection-overlay-error: root.connection-overlay-error;
                         connection-overlay-failed: root.connection-overlay-failed;
                         connection-overlay-pending: root.connection-overlay-pending;
+                        ai-controlling: root.show-terminal && root.focused && root.ai-controlling && !root.quick-connect;
                         focus-requested() => { root.focus-requested(); }
                         connection-retry() => { root.connection-retry(); }
                         connection-cancel() => { root.connection-cancel(); }
@@ -572,6 +574,7 @@ export component WorkspaceSplitView inherits Rectangle {
     in property <string> connection-overlay-error: "";
     in property <bool> connection-overlay-failed: false;
     in property <bool> connection-overlay-pending: false;
+    in property <bool> ai-controlling: false;
     in property <bool> view-visible: true;
 
     /// 由聚焦叶的 TerminalView 上报；此前写死 false，导致分屏后焦点恢复/窗口激活失灵。
@@ -718,6 +721,7 @@ export component WorkspaceSplitView inherits Rectangle {
         connection-overlay-error: root.connection-overlay-error;
         connection-overlay-failed: root.connection-overlay-failed;
         connection-overlay-pending: root.connection-overlay-pending;
+        ai-controlling: root.ai-controlling;
         view-visible: root.view-visible;
         terminal-focus-changed(has-focus) => {
             if (leaf.focused) {

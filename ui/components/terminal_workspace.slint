@@ -333,6 +333,7 @@ export component TerminalWorkspace inherits VerticalLayout {
     in property <string> connection-overlay-error: "";
     in property <bool> connection-overlay-failed: false;
     in property <bool> connection-overlay-pending: false;
+    in property <bool> ai-controlling: false;
 
     // --- WP4：分屏 -----------------------------------------------------------
     in property <bool> split-active: false;
@@ -516,6 +517,7 @@ export component TerminalWorkspace inherits VerticalLayout {
                                 connection-overlay-error: root.connection-overlay-error;
                                 connection-overlay-failed: root.connection-overlay-failed;
                                 connection-overlay-pending: root.connection-overlay-pending;
+                                ai-controlling: root.ai-controlling && root.terminal-visible && !root.split-active;
                                 connection-retry() => { root.connection-retry(); }
                                 connection-cancel() => { root.connection-cancel(); }
                                 connection-copy-error() => { root.connection-copy-error(); }
@@ -728,6 +730,7 @@ export component TerminalWorkspace inherits VerticalLayout {
                 connection-overlay-error: root.connection-overlay-error;
                 connection-overlay-failed: root.connection-overlay-failed;
                 connection-overlay-pending: root.connection-overlay-pending;
+                ai-controlling: root.ai-controlling;
                 view-visible: root.split-active;
                 quick-connect-summary-text: root.quick-connect-summary-text;
                 quick-connect-history-enabled: root.quick-connect-history-enabled;
