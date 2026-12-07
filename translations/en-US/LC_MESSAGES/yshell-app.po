@@ -7721,3 +7721,8 @@ msgstr "Cancel"
 msgctxt "TunnelEditorWindow"
 msgid "Save"
 msgstr "Save"
+
+#: ui/components/session_tree.slint:103
+msgctxt "SessionTreeRow"
+msgid "Saved Sessions"
+msgstr "Saved Sessions"

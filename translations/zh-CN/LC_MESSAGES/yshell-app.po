@@ -7680,3 +7680,8 @@ msgstr "取消"
 msgctxt "TunnelEditorWindow"
 msgid "Save"
 msgstr "保存"
+
+#: ui/components/session_tree.slint:103
+msgctxt "SessionTreeRow"
+msgid "Saved Sessions"
+msgstr "已保存会话"

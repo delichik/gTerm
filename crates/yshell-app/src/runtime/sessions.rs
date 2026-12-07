@@ -84,6 +84,47 @@ impl AppRuntime {
         Ok(self.projection())
     }
 
+    pub fn create_saved_folder_in_parent(
+        &mut self,
+        parent_folder_id: Option<&str>,
+        name: &str,
+    ) -> AppResult<AppProjection> {
+        let parent_id = parent_folder_id.map(str::trim).filter(|id| !id.is_empty());
+        let Some(parent_id) = parent_id else {
+            return self.create_root_saved_folder(name);
+        };
+        let folder_name = name.trim().to_owned();
+        if folder_name.is_empty() {
+            return Err(AppError::new("new folder name must not be empty"));
+        }
+        if folder_name.contains('/') || folder_name.contains('\0') {
+            return Err(AppError::new(
+                "new folder name must not contain `/` or null characters",
+            ));
+        }
+        let parent_label = self
+            .target_saved_sessions_folder_mut(parent_id)?
+            .name
+            .clone();
+        let new_folder_id = self.next_folder_id(&folder_name);
+        self.config_store
+            .session_tree()
+            .create_folder(
+                &mut self.config_document.folders,
+                Some(parent_id),
+                FolderProfile::new(new_folder_id, folder_name.clone()),
+            )
+            .map_err(AppError::from_error)?;
+        self.collapsed_saved_folders.remove(parent_id);
+        self.set_status_kind(
+            "session-folder-created",
+            format!("Created folder `{folder_name}` under `{parent_label}`."),
+            folder_name,
+            parent_label,
+        );
+        Ok(self.projection())
+    }
+
     /// D12：在指定文件夹下打开"新建会话"编辑器（文件夹右键菜单 New Session Here）。
     pub fn start_new_saved_session_editor_in_folder(
         &mut self,

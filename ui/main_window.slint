@@ -672,6 +672,7 @@ export component MainWindow inherits Window {
     in-out property <length> context_menu_x: 0px;
     in-out property <length> context_menu_y: 0px;
     in-out property <bool> new_folder_dialog_visible: false;
+    in-out property <string> new_folder_parent_id_text: "";
     in-out property <string> new_root_folder_name_text: "";
     in-out property <bool> about_dialog_visible: false;
     in-out property <bool> settings_dialog_visible: false;
@@ -1852,8 +1853,9 @@ export component MainWindow inherits Window {
             tooltip: root.saved_tree_menu_kind_text == "folder" ? "" : @tr("Right-click a folder first.")
         },
         {
-            label: @tr("New Folder..."), shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Not available in this version.")
+            label: @tr("New Folder..."), shortcut: "",
+            enabled: root.saved_tree_menu_kind_text == "folder", checked: false, separator: false,
+            tooltip: root.saved_tree_menu_kind_text == "folder" ? "" : @tr("Right-click a folder first.")
         },
         {
             label: @tr("Rename..."), shortcut: "", enabled: false, checked: false, separator: false,
@@ -1878,8 +1880,7 @@ export component MainWindow inherits Window {
     property <[MenuEntry]> saved_session_blank_menu_entries: [
         { label: @tr("New Session"), shortcut: root.shortcut-new-session, enabled: true, checked: false, separator: false },
         {
-            label: @tr("New Folder..."), shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Not available in this version.")
+            label: @tr("New Folder..."), shortcut: "", enabled: true, checked: false, separator: false
         },
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
         {
@@ -2148,6 +2149,11 @@ export component MainWindow inherits Window {
                 if (index == 0) {
                     root.start_new_saved_session_editor_in_folder(root.saved_session_tree_selected_id);
                 }
+                else if (index == 1) {
+                    root.new_folder_parent_id_text = root.saved_session_tree_selected_id;
+                    root.new_root_folder_name_text = "";
+                    root.new_folder_dialog_visible = true;
+                }
                 else if (index == 5) { root.edit_folder_defaults(); }
             } else {
                 if (index == 0) { root.open_selected_saved_session(); }
@@ -2164,6 +2170,11 @@ export component MainWindow inherits Window {
         } else if (which == 1) {
             // 会话树空白区菜单
             if (index == 0) { root.start_new_saved_session_editor(); }
+            else if (index == 1) {
+                root.new_folder_parent_id_text = "";
+                root.new_root_folder_name_text = "";
+                root.new_folder_dialog_visible = true;
+            }
             else if (index == 7) { root.refresh_saved_sessions(); }
         } else if (which == 2) {
             // 图标条菜单

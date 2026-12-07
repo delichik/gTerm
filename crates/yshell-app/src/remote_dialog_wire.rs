@@ -1737,6 +1737,7 @@ pub(crate) fn wire_new_folder(
     window: &NewFolderWindow,
     client: Arc<HostShellClient>,
     open: Rc<Cell<bool>>,
+    parent_id: Rc<RefCell<String>>,
     refresh: Rc<Cell<bool>>,
 ) {
     let rt = rt_of(&client);
@@ -1760,12 +1761,18 @@ pub(crate) fn wire_new_folder(
     });
     window.on_confirmed({
         let open = Rc::clone(&open);
+        let parent_id = Rc::clone(&parent_id);
         let refresh = Rc::clone(&refresh);
         let rt = rt.clone();
         move |name: SharedString| {
             open.set(false);
             refresh.set(true);
-            call(&rt, "create_root_saved_folder", json!([name.as_str()]));
+            let parent = std::mem::take(&mut *parent_id.borrow_mut());
+            call(
+                &rt,
+                "create_saved_folder_in_parent",
+                json!([parent, name.as_str()]),
+            );
             call(&rt, "mark_ui_dirty", json!([]));
         }
     });

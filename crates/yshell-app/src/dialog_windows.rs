@@ -140,6 +140,7 @@ struct LocalDialogFlags {
     delete_session: bool,
     quit: bool,
     new_folder: bool,
+    new_folder_parent_id: String,
     host_keys_clear: bool,
     host_keys_remove: bool,
     /// Non-"none" opens the SFTP entry tool window.
@@ -353,6 +354,7 @@ impl DialogWindowManager {
         }
         if window.get_new_folder_dialog_visible() {
             self.local.new_folder = true;
+            self.local.new_folder_parent_id = window.get_new_folder_parent_id_text().to_string();
             window.set_new_folder_dialog_visible(false);
         }
         if window.get_host_keys_clear_dialog_visible() {
@@ -2915,8 +2917,19 @@ fn wire_new_folder_window(
     let rt = Rc::clone(&runtime);
     window.on_confirmed(move |name| {
         if let Some(host) = host.upgrade() {
-            host.borrow_mut().dialogs.local.new_folder = false;
-            let _ = rt.borrow_mut().create_root_saved_folder(name.as_ref());
+            let parent_id = {
+                let mut h = host.borrow_mut();
+                h.dialogs.local.new_folder = false;
+                std::mem::take(&mut h.dialogs.local.new_folder_parent_id)
+            };
+            let parent = if parent_id.trim().is_empty() {
+                None
+            } else {
+                Some(parent_id.as_str())
+            };
+            let _ = rt
+                .borrow_mut()
+                .create_saved_folder_in_parent(parent, name.as_ref());
         }
     });
 }

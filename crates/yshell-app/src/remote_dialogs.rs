@@ -120,6 +120,7 @@ pub struct RemoteDialogHost {
     delete_session: Rc<Cell<bool>>,
     quit: Rc<Cell<bool>>,
     new_folder_open: Rc<Cell<bool>>,
+    new_folder_parent_id: Rc<RefCell<String>>,
     sftp_dialog_kind: Rc<RefCell<String>>,
     /// Shell should hide the main window and detach after quit / close confirm.
     pending_exit: Rc<Cell<bool>>,
@@ -183,6 +184,7 @@ impl RemoteDialogHost {
             delete_session: Rc::new(Cell::new(false)),
             quit: Rc::new(Cell::new(false)),
             new_folder_open: Rc::new(Cell::new(false)),
+            new_folder_parent_id: Rc::new(RefCell::new(String::new())),
             sftp_dialog_kind: Rc::new(RefCell::new("none".into())),
             pending_exit: Rc::new(Cell::new(false)),
             needs_refresh: Rc::new(Cell::new(false)),
@@ -328,6 +330,8 @@ impl RemoteDialogHost {
         }
         if main.get_new_folder_dialog_visible() {
             self.new_folder_open.set(true);
+            *self.new_folder_parent_id.borrow_mut() =
+                main.get_new_folder_parent_id_text().to_string();
             main.set_new_folder_dialog_visible(false);
         }
         if main.get_host_keys_clear_dialog_visible() {
@@ -1053,6 +1057,7 @@ impl RemoteDialogHost {
                     &window,
                     Arc::clone(client),
                     Rc::clone(&self.new_folder_open),
+                    Rc::clone(&self.new_folder_parent_id),
                     Rc::clone(&self.needs_refresh),
                 );
                 self.new_folder.window = Some(window);
