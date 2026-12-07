@@ -4,16 +4,6 @@ on:
   push:
     tags:
       - "v*.*.*"
-      - "portable-*"
-  workflow_dispatch:
-    inputs:
-      version:
-        description: >-
-          Version label used in artifact names (leave empty for a dev build
-          derived from the commit).
-        required: false
-        type: string
-        default: ""
 
 permissions:
   contents: write
