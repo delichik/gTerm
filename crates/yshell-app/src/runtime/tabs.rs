@@ -1985,12 +1985,22 @@ impl AppRuntime {
     pub(crate) fn bind_runtime_tab(&mut self, tab_id: &str, session_id: &str, sftp: bool) {
         if let Some(index) = self.tab_index(tab_id) {
             if self.tabs[index].is_new_tab() {
-                self.tabs[index].kind = TabKind::Terminal {
-                    session_id: session_id.to_owned(),
+                self.tabs[index].kind = if sftp {
+                    TabKind::Sftp {
+                        session_id: session_id.to_owned(),
+                    }
+                } else {
+                    TabKind::Terminal {
+                        session_id: session_id.to_owned(),
+                    }
                 };
                 self.tabs[index].quick_connect_input.clear();
                 self.tabs[index].quick_connect_error.clear();
                 self.tabs[index].unread = 0;
+                if sftp {
+                    self.ensure_sftp_tab_state(tab_id);
+                    self.restore_sftp_tab(tab_id);
+                }
                 self.register_tab_in_focused_window(tab_id);
                 self.active_tab_id = Some(tab_id.to_owned());
                 self.active_session_id = Some(session_id.to_owned());
@@ -2082,15 +2092,14 @@ impl AppRuntime {
 
     /// 标签是否可以就地承载新会话（不新开标签）。
     ///
-    /// 只有"已断开/未连接"的终端/SFTP 标签可以复用。**New Tab（快速连接页）
-    /// 不参与**：它是带输入框的工作区，被新会话顶掉的话用户正在输入的目标
-    /// （以及那个输入框）就没了。
+    /// 新标签（New Tab / 快速连接页）以及已断开/未连接/失败的终端或 SFTP 标签
+    /// 均可优先复用（位置不变），避免每次连接都多出一个空闲标签。
     pub(crate) fn tab_reusable_for_new_session(&self, tab_id: &str) -> bool {
         let Some(index) = self.tab_index(tab_id) else {
             return false;
         };
         if self.tabs[index].is_new_tab() {
-            return false;
+            return true;
         }
         let Some(session_id) = self.tabs[index].session_id() else {
             return false;

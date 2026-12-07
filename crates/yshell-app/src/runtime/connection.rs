@@ -30,7 +30,8 @@ impl AppRuntime {
     pub fn handle_quick_connect(&mut self, input: &str) -> AppResult<AppProjection> {
         let target = parse_quick_connect(input).map_err(AppError::from_error)?;
         let runtime = SessionRuntime::from_quick_connect(target, self.allocate_runtime_ordinal());
-        self.activate_runtime_session(runtime)
+        let reuse_tab_id = self.reusable_active_tab_id();
+        self.activate_runtime_session_bound(runtime, reuse_tab_id)
     }
 
     /// 旧 `+` 行为：新建一个草稿终端标签（`SessionRuntime::draft`）。

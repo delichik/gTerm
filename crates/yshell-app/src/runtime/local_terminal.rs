@@ -135,8 +135,14 @@ impl AppRuntime {
         runtime.log_runtime_event("Local terminal tab opened. PTY shell is attached.");
 
         self.sessions.insert(session_key.clone(), runtime);
-        self.attach_tab(&tab_id_text, &session_key);
-        self.active_tab_id = Some(tab_id_text);
+        let reuse_tab_id = self.reusable_active_tab_id();
+        self.attach_or_bind_runtime_tab(
+            reuse_tab_id.as_deref(),
+            &tab_id_text,
+            &session_key,
+            false,
+        );
+        self.active_tab_id = Some(reuse_tab_id.unwrap_or(tab_id_text));
         self.active_session_id = Some(session_key.clone());
         // 本地标签没有 SSH/SFTP：生命周期固定为 disconnected（不触发远端连接）。
         let _ = self.sync_sftp_lifecycle_for_session(&session_key, false);
