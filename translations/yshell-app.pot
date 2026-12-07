@@ -8028,3 +8028,11 @@ msgstr ""
 msgctxt "FindWindow"
 msgid "No matches in any open tab."
 msgstr ""
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be renamed."
+msgstr ""
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be deleted."
+msgstr ""

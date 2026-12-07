@@ -1350,12 +1350,33 @@ impl AppRuntime {
                         profile_id.clone(),
                     )
                 }),
-            None => (
-                "none".to_owned(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
+            None => match &self.selected_saved_folder_id {
+                Some(folder_id) => self
+                    .config_document
+                    .find_folder(folder_id)
+                    .map(|folder| {
+                        (
+                            "folder".to_owned(),
+                            folder.name.clone(),
+                            String::new(),
+                            folder.id.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            "none".to_owned(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        )
+                    }),
+                None => (
+                    "none".to_owned(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            },
         }
     }
 

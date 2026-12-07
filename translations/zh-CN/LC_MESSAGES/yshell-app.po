@@ -7793,3 +7793,11 @@ msgstr "输入关键字以跨所有打开的标签页搜索。"
 msgctxt "FindWindow"
 msgid "No matches in any open tab."
 msgstr "所有打开的标签页中均无匹配项。"
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be renamed."
+msgstr "内置根文件夹不可重命名。"
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be deleted."
+msgstr "内置根文件夹不可删除。"

@@ -1296,6 +1296,8 @@ fn wire_main_callbacks(
     );
     wire0!(on_save_session, "save_active_session");
     wire0!(on_refresh_saved_sessions, "refresh_saved_sessions");
+    wire0!(on_expand_all_saved_folders, "expand_all_saved_folders");
+    wire0!(on_collapse_all_saved_folders, "collapse_all_saved_folders");
     wire0!(
         on_load_selected_saved_session_into_editor,
         "load_selected_saved_session_into_editor"

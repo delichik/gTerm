@@ -7834,3 +7834,11 @@ msgstr "Enter text to search across all open tabs."
 msgctxt "FindWindow"
 msgid "No matches in any open tab."
 msgstr "No matches in any open tab."
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be renamed."
+msgstr "Built-in root folder cannot be renamed."
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be deleted."
+msgstr "Built-in root folder cannot be deleted."

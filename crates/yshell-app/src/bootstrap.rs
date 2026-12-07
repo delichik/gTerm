@@ -3112,6 +3112,30 @@ pub(crate) fn wire_callbacks(
     let weak = window.as_weak();
     let runtime_ref = Rc::clone(&runtime);
     let surface = surface_source.clone();
+    window.on_expand_all_saved_folders(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let projection = runtime_ref.borrow_mut().expand_all_saved_folders();
+        apply_projection(&window, &projection);
+        surface.refresh(&window);
+    });
+
+    let weak = window.as_weak();
+    let runtime_ref = Rc::clone(&runtime);
+    let surface = surface_source.clone();
+    window.on_collapse_all_saved_folders(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let projection = runtime_ref.borrow_mut().collapse_all_saved_folders();
+        apply_projection(&window, &projection);
+        surface.refresh(&window);
+    });
+
+    let weak = window.as_weak();
+    let runtime_ref = Rc::clone(&runtime);
+    let surface = surface_source.clone();
     window.on_load_selected_saved_session_into_editor(move || {
         let Some(window) = weak.upgrade() else {
             return;

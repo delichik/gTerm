@@ -372,6 +372,9 @@ impl AppRuntime {
         session_id: &str,
         new_name: &str,
     ) -> AppResult<AppProjection> {
+        if self.config_document.find_folder(session_id).is_some() {
+            return self.rename_saved_folder(session_id, new_name);
+        }
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
             return Err(AppError::new("session name cannot be empty"));
@@ -401,6 +404,82 @@ impl AppRuntime {
             String::new(),
         );
         Ok(self.projection())
+    }
+
+    pub fn rename_saved_folder(
+        &mut self,
+        folder_id: &str,
+        new_name: &str,
+    ) -> AppResult<AppProjection> {
+        if folder_id == SAVED_SESSIONS_FOLDER_ID {
+            return Err(AppError::new("the built-in Saved Sessions root cannot be renamed"));
+        }
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::new("folder name cannot be empty"));
+        }
+        if trimmed.contains('/') || trimmed.contains('\0') {
+            return Err(AppError::new(
+                "folder name must not contain `/` or null characters",
+            ));
+        }
+        self.config_store
+            .session_tree()
+            .rename_folder(&mut self.config_document.folders, folder_id, trimmed)
+            .map_err(AppError::from_error)?;
+        self.set_status_kind(
+            "session-renamed",
+            format!("Renamed folder to `{trimmed}`."),
+            trimmed.to_owned(),
+            String::new(),
+        );
+        Ok(self.projection())
+    }
+
+    pub fn delete_saved_folder(&mut self, folder_id: &str) -> AppResult<AppProjection> {
+        if folder_id == SAVED_SESSIONS_FOLDER_ID {
+            return Err(AppError::new("the built-in Saved Sessions root cannot be deleted"));
+        }
+        let removed = self
+            .config_store
+            .session_tree()
+            .delete_folder(&mut self.config_document.folders, folder_id)
+            .map_err(AppError::from_error)?;
+        self.collapsed_saved_folders.remove(folder_id);
+        if self.selected_saved_folder_id.as_deref() == Some(folder_id) {
+            self.selected_saved_folder_id = None;
+        }
+        if let Some(selected_session) = self.selected_saved_session_id.as_deref() {
+            if self.config_document.find_session(selected_session).is_none() {
+                self.selected_saved_session_id = None;
+            }
+        }
+        self.set_status_kind(
+            "session-deleted",
+            format!("Deleted folder `{}`.", removed.name),
+            removed.name,
+            String::new(),
+        );
+        Ok(self.projection())
+    }
+
+    pub fn expand_all_saved_folders(&mut self) -> AppProjection {
+        self.collapsed_saved_folders.clear();
+        self.projection()
+    }
+
+    pub fn collapse_all_saved_folders(&mut self) -> AppProjection {
+        fn collect_ids(folders: &[FolderProfile], out: &mut BTreeSet<String>) {
+            for folder in folders {
+                out.insert(folder.id.clone());
+                collect_ids(&folder.folders, out);
+            }
+        }
+        collect_ids(
+            &self.config_document.folders,
+            &mut self.collapsed_saved_folders,
+        );
+        self.projection()
     }
 
     /// 已保存会话所在目录的 id（用于同目录内的名称清洗与去重）。
@@ -470,6 +549,11 @@ impl AppRuntime {
     }
 
     pub fn delete_selected_saved_session(&mut self) -> AppResult<AppProjection> {
+        if self.selected_saved_session_id.is_none() {
+            if let Some(folder_id) = self.selected_saved_folder_id.clone() {
+                return self.delete_saved_folder(&folder_id);
+            }
+        }
         let profile_id = self
             .selected_saved_session_id
             .clone()

@@ -1058,6 +1058,8 @@ export component MainWindow inherits Window {
     // S1：会话树空白区菜单 —— 根目录建文件夹（一次性传入弹窗名称）与刷新会话树。
     callback create_root_saved_folder(string);
     callback refresh_saved_sessions();
+    callback expand_all_saved_folders();
+    callback collapse_all_saved_folders();
     /// A9：会话树/侧栏空白区左键 —— 清空已保存会话选中（需要 Rust 处理分支，
     /// 见 WS-A 报告的跨组请求；未接线前该点击不产生任何动作）。
     callback clear_saved_session_selection();
@@ -1867,12 +1869,20 @@ export component MainWindow inherits Window {
             tooltip: root.saved_tree_menu_kind_text == "folder" ? "" : @tr("Right-click a folder first.")
         },
         {
-            label: @tr("Rename..."), shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Not available in this version.")
+            label: @tr("Rename..."), shortcut: "",
+            enabled: root.saved_tree_menu_kind_text == "folder" && root.saved_session_tree_selected_id != "saved-sessions",
+            checked: false, separator: false,
+            tooltip: root.saved_session_tree_selected_id == "saved-sessions"
+                ? @tr("Built-in root folder cannot be renamed.")
+                : ""
         },
         {
-            label: @tr("Delete..."), shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Not available in this version.")
+            label: @tr("Delete..."), shortcut: "",
+            enabled: root.saved_tree_menu_kind_text == "folder" && root.saved_session_tree_selected_id != "saved-sessions",
+            checked: false, separator: false,
+            tooltip: root.saved_session_tree_selected_id == "saved-sessions"
+                ? @tr("Built-in root folder cannot be deleted.")
+                : ""
         },
         {
             label: @tr("Connect All"), shortcut: "", enabled: false, checked: false, separator: false,
@@ -1885,7 +1895,6 @@ export component MainWindow inherits Window {
         }
     ];
     // S1（§14.1 / context-menu-design §5.3）：会话树空白区菜单。
-    // Import/Expand All/Collapse All 本版不实现：disabled + tooltip 说明原因。
     property <[MenuEntry]> saved_session_blank_menu_entries: [
         { label: @tr("New Session"), shortcut: root.shortcut-new-session, enabled: true, checked: false, separator: false },
         {
@@ -1899,13 +1908,11 @@ export component MainWindow inherits Window {
         },
         {
             label: @tr("Expand All"),
-            shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Expand All is not available in this build.")
+            shortcut: "", enabled: true, checked: false, separator: false
         },
         {
             label: @tr("Collapse All"),
-            shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Collapse All is not available in this build.")
+            shortcut: "", enabled: true, checked: false, separator: false
         },
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
         { label: @tr("Refresh"), shortcut: "", enabled: true, checked: false, separator: false }
@@ -2132,7 +2139,10 @@ export component MainWindow inherits Window {
     /// 投影：`saved_session_tree_selected_id`（被选中行的 id，文件夹会话都在内）与
     /// `saved_folder_selected`（该选中行是否为文件夹）。未知 id 选中不变 → "none"。
     function begin_session_tree_inline_rename() {
-        if (!root.has_saved_selection || root.saved_folder_selected) {
+        if (root.saved_session_tree_selected_id == "") {
+            return;
+        }
+        if (root.saved_folder_selected && root.saved_session_tree_selected_id == "saved-sessions") {
             return;
         }
         root.session_tree_inline_rename_id = root.saved_session_tree_selected_id;
@@ -2164,6 +2174,15 @@ export component MainWindow inherits Window {
                     root.new_root_folder_name_text = "";
                     root.new_folder_dialog_visible = true;
                 }
+                else if (index == 2) {
+                    root.begin_session_tree_inline_rename();
+                }
+                else if (index == 3) {
+                    if (root.saved_session_tree_selected_id != "saved-sessions") {
+                        root.delete_session_confirmation_text = "";
+                        root.delete_session_dialog_visible = true;
+                    }
+                }
                 else if (index == 5) { root.edit_folder_defaults(); }
             } else {
                 if (index == 0) { root.open_selected_saved_session(); }
@@ -2185,6 +2204,8 @@ export component MainWindow inherits Window {
                 root.new_root_folder_name_text = "";
                 root.new_folder_dialog_visible = true;
             }
+            else if (index == 4) { root.expand_all_saved_folders(); }
+            else if (index == 5) { root.collapse_all_saved_folders(); }
             else if (index == 7) { root.refresh_saved_sessions(); }
         } else if (which == 2) {
             // 图标条菜单

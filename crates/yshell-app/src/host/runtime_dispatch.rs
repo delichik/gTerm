@@ -667,6 +667,23 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "rename_saved_folder" => {
+            let id = arg_str(&args, 0)?;
+            let name = arg_str(&args, 1)?;
+            runtime
+                .rename_saved_folder(&id, &name)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "delete_saved_folder" => {
+            let id = arg_str(&args, 0)?;
+            runtime
+                .delete_saved_folder(&id)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "expand_all_saved_folders" => Ok(projection_json(&runtime.expand_all_saved_folders())),
+        "collapse_all_saved_folders" => Ok(projection_json(&runtime.collapse_all_saved_folders())),
         "toggle_sftp" => Ok(projection_json(&runtime.toggle_sftp())),
         "toggle_sftp_hidden_files" => Ok(projection_json(&runtime.toggle_sftp_hidden_files())),
         "toggle_tunnels" => Ok(projection_json(&runtime.toggle_tunnels())),

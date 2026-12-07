@@ -352,7 +352,7 @@ export component SessionTree inherits Rectangle {
                     // （i-slint-core window.rs 在"光标下 item 变化"时 click_state.reset()），
                     // 双击就会退化成两次单击。
                     selected: entry.id == root.selected-id;
-                    renaming: entry.kind == "session" && entry.id == root.inline-rename-id;
+                    renaming: (entry.kind == "session" || (entry.kind == "folder" && entry.id != "saved-sessions")) && entry.id == root.inline-rename-id;
                     rename-text <=> root.inline-rename-text;
                     select() => {
                         tree_focus.focus();
