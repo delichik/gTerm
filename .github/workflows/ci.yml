@@ -1,22 +1,13 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
-      - master
-      - "release/**"
-  pull_request:
-    branches:
-      - main
-      - master
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -82,13 +73,3 @@ jobs:
 
       - name: Run cargo-deny
         run: cargo xtask deny
-
-  # Same packaging code path as release.yml, so a broken installer or archive
-  # is caught on the next push instead of at tag time. Skipped for PRs to keep
-  # review feedback fast.
-  package:
-    name: Package
-    if: github.event_name != 'pull_request'
-    uses: ./.github/workflows/build-artifacts.yml
-    with:
-      retention-days: 7

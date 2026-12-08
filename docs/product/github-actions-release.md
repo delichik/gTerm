@@ -2,10 +2,10 @@
 
 本文档说明仓库的 CI、打包和发布流程。实际配置以这些文件为准：
 
-- `.github/workflows/ci.yml`：CI 门禁 + 打包冒烟
-- `.github/workflows/build-artifacts.yml`：可复用的产物构建流程
-- `.github/workflows/release.yml`：打 tag 后发布 Release
-- `.github/workflows/dev-build.yml`：push `dev` 时构建并刷新 draft release（不发布、不打 tag）
+- `.github/workflows/ci.yml`：手动触发的 CI 门禁（`fmt` / `lint` / `deny`）
+- `.github/workflows/build-artifacts.yml`：可复用的产物构建流程（仅 `workflow_call`）
+- `.github/workflows/release.yml`：`main` 分支 `v*.*.*` tag 自动发布 Release
+- `.github/workflows/dev-build.yml`：`dev` 与 `dev/**` 手动触发的 draft 编译与草稿发布
 - `.github/actions/setup-build-env/action.yml`：统一的运行器环境准备
 - `xtask/`：构建工具（`cargo xtask ...`），本地与 CI 共用同一套逻辑
 - `deny.toml`、`packaging/`：依赖检查配置与安装包模板
@@ -46,8 +46,7 @@ cargo xtask doctor    # 当前机器有哪些工具、能出哪些格式
 
 ## 3. `ci.yml`
 
-触发：push 到 `main`/`master`/`release/**`、指向 `main`/`master` 的 pull request、
-手动 `workflow_dispatch`。同一分支的新推送会取消旧运行（`concurrency`）。
+触发：**仅手动 `workflow_dispatch`**（不再监听 `push` 或 `pull_request`）。同一引用的新运行会取消旧运行（`concurrency`）。
 
 任务：
 
@@ -56,7 +55,6 @@ cargo xtask doctor    # 当前机器有哪些工具、能出哪些格式
 | `fmt` | 校验 `Cargo.lock` 是否最新，然后 `cargo xtask fmt` |
 | `lint` | `cargo xtask lint`（clippy `-D warnings`，Linux 需要 X11/XCB 开发包） |
 | `deny` | `taiki-e/install-action` 安装 cargo-deny，`cargo xtask deny` |
-| `package` | 复用 `build-artifacts.yml` 在三种 runner 上完整打包（PR 不跑），确保安装包链路不腐化 |
 
 > 说明：`deny` 目前会因**既有依赖**的许可/公告告警失败（Slint 的
 > `GPL-3.0-only OR LicenseRef-Slint-*`、`clipboard-win`/`error-code` 的 BSL-1.0、
@@ -66,7 +64,7 @@ cargo xtask doctor    # 当前机器有哪些工具、能出哪些格式
 
 ## 4. `build-artifacts.yml`（可复用）
 
-输入：`version`（版本标签，留空则用 tag / commit 推导）、`retention-days`。
+仅支持 `workflow_call`（由 `release.yml` 与 `dev-build.yml` 调用）。输入：`retention-days`、`platforms`（目标平台 JSON 数组）。
 
 矩阵（4 个目标）分别执行：
 
@@ -104,31 +102,28 @@ cache thrashing）；缓存按分支隔离，只有当前分支和默认分支�
 
 ## 5. `release.yml`
 
-| 触发方式 | 行为 |
-|---|---|
-| push tag `vX.Y.Z` | 构建并发布正式 release（tag 名含 `-` 时自动标记为 prerelease） |
-| push tag `portable-*` | 构建并发布 prerelease |
-| GitHub UI → Actions → **Release** → **Run workflow** | 只构建，产物作为 Actions artifact（可选填 version），不发布 |
+触发：**仅 push `v*.*.*` tag**，且 `verify` 任务会校验该 tag 指向的提交必须位于 `origin/main` 分支上，否则直接失败退出。
 
-发布任务会把便携包、安装包和 `SHA256SUMS.txt` 一起附加到 Release。
+- tag 名含 `-`（如 `v0.2.0-rc.1`）时自动标记为 prerelease；
+- 发布任务会把全平台便携包、安装包和 `SHA256SUMS.txt` 一起附加到 Release。
 
 ## 6. `dev-build.yml`
 
-触发：push 到 `dev`（`cancel-in-progress: true`，新 push 会取消上一次仍在跑的构建）。
+触发：**仅手动 `workflow_dispatch`**，且限定只能在 `dev` 或 `dev/**` 分支运行（其他分支会在 `plan` 阶段直接报错退出）。可选参数 `platform`（`auto` / `all` / `windows` / `macos` / `linux`，默认 `auto` 会根据 `dev/<system>/...` 自动选择对应平台，`dev` 默认全平台）。
 
 任务：
 
 | 任务 | 内容 |
 |---|---|
-| `build` | 复用 `build-artifacts.yml`，构建全部目标平台的产物（`retention-days: 90`） |
-| `draft` | 汇总产物后刷新名为 `Dev build (draft)` 的 draft release |
+| `plan` | 校验分支为 `dev` 或 `dev/**`，计算目标平台与草稿名称 |
+| `build` | 复用 `build-artifacts.yml`，构建所选平台的产物（`retention-days: 90`） |
+| `draft` | 汇总产物后刷新该分支对应的 draft release（`dev` 用 `Dev build (draft)`，`dev/**` 用 `Dev build (<branch>, draft)`） |
 
 行为要点：
 
-- **不发布、不打 tag**：`dev` 只是「拟用 tag 名」，GitHub 只有在手动 Publish 该
-  draft 时才真正创建这个 tag，日常 push 不会产生任何 tag；
-- 每次 push 先删掉上一个 `dev` draft（连同其资产）再重建，所以草稿里始终只有最新
-  一次构建的产物，不会随提交累积；
+- **不发布、不打 tag**：`tag_name` 只是「拟用 tag 名」，GitHub 只有在手动 Publish 该
+  draft 时才真正创建这个 tag；
+- 每次运行先删掉同分支拟用 tag 的旧 draft（连同其资产）再重建，所以草稿不会随构建累积；
 - 产物同时保留为本次 Actions run 的 artifact，可直接在 Actions 页面下载；
 - 想转成正式发布：在 Releases 页面编辑该 draft、确认 tag 名与说明后手动 Publish。
 

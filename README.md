@@ -90,15 +90,14 @@ which packaging tools are available. See [packaging/README.md](packaging/README.
 The GitHub Actions pipeline does the same work on GitHub-hosted runners, so no
 local toolchain is required:
 
-- **CI** (`ci.yml`): rustfmt, clippy, cargo-deny, and a full packaging run on
-  pushes to `main` (so installers cannot rot between releases).
-- **Release** (`release.yml`): push a tag to publish. `vX.Y.Z` creates a
-  release, `portable-*` a prerelease, both with portable archives, installers
-  and `SHA256SUMS.txt`; `workflow_dispatch` builds the artifacts without
-  publishing.
-- **Dev build** (`dev-build.yml`): pushes to `dev` compile the same artifacts
-  but only refresh a draft release (no tag, nothing published), so `dev`
-  installers can be tested before tagging.
+- **CI** (`ci.yml`): manual (`workflow_dispatch`) rustfmt, clippy, and
+  cargo-deny checks.
+- **Release** (`release.yml`): automatic publish when pushing a `vX.Y.Z` tag
+  pointing to a commit on `main`, with portable archives, installers, and
+  `SHA256SUMS.txt`.
+- **Dev build** (`dev-build.yml`): manual (`workflow_dispatch`) draft build
+  restricted to `dev` and `dev/**`, compiling the selected platform artifacts
+  and refreshing a branch-scoped draft release (no tag, nothing published).
 
 See [docs/product/github-actions-release.md](docs/product/github-actions-release.md) for details.
 

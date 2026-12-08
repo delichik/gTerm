@@ -1,25 +1,29 @@
 name: Dev build
 
-# Push to `dev` compiles the same artifacts as a release, but never publishes
-# anything and never creates a tag: the packages land in the run's artifacts and
-# in a single draft release that a maintainer has to publish by hand.
-#
-# Feature branches select a single system family so packaging only builds that
-# platform; plain `dev` keeps the full matrix.
-#
-# The system segment is the second path segment of `dev/<system>/<topic>`; git
-# cannot have both `dev` and `dev/...` refs, so the same scheme is accepted
-# without the `dev/` prefix (`win/ui-opt` → first segment).
+# Manually triggered draft build for `dev` and `dev/**` branches only.
+# Compiles release artifacts and refreshes a branch-scoped draft release
+# (never publishes and never creates a tag automatically).
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Target platform set to build (auto infers from dev/<system>/...)
+        required: false
+        type: choice
+        default: auto
+        options:
+          - auto
+          - all
+          - windows
+          - macos
+          - linux
 
 permissions:
   contents: write
 
 concurrency:
   group: dev-build-${{ github.ref }}
-  # A newer push supersedes an in-flight build.
   cancel-in-progress: true
 
 jobs:
@@ -29,29 +33,55 @@ jobs:
     timeout-minutes: 10
     outputs:
       platforms: ${{ steps.select.outputs.platforms }}
-      is_dev: ${{ steps.select.outputs.is_dev }}
+      draft_tag: ${{ steps.select.outputs.draft_tag }}
+      draft_name: ${{ steps.select.outputs.draft_name }}
     steps:
-      - name: Select systems from the branch name
+      - name: Validate branch and select platforms
         id: select
+        shell: bash
         env:
+          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          PLATFORM_INPUT: ${{ inputs.platform || 'auto' }}
         run: |
           set -euo pipefail
-          echo "branch: $REF_NAME"
-          # `dev/<system>/<topic>` → second segment; `<system>/<topic>` → first.
-          first=$(printf '%s' "$REF_NAME" | cut -d/ -f1)
-          second=$(printf '%s' "$REF_NAME" | cut -d/ -f2)
-          if [ "$first" = "dev" ]; then system="$second"; else system="$first"; fi
+          echo "ref: ${REF_TYPE} ${REF_NAME}"
+
+          if [ "$REF_TYPE" != "branch" ] || { [ "$REF_NAME" != "dev" ] && [[ "$REF_NAME" != dev/* ]]; }; then
+            echo "::error::Dev build can only be run on branch 'dev' or 'dev/**' (got ${REF_TYPE} '${REF_NAME}')."
+            exit 1
+          fi
+
+          if [ "$PLATFORM_INPUT" = "auto" ]; then
+            system=""
+            if [[ "$REF_NAME" == dev/* ]]; then
+              system=$(printf '%s' "$REF_NAME" | cut -d/ -f2)
+            fi
+          else
+            system="$PLATFORM_INPUT"
+          fi
+
           case "$system" in
             win | windows) platforms='["windows-x86_64"]' ;;
             mac | macos) platforms='["macos-x86_64","macos-aarch64"]' ;;
             linux) platforms='["linux-x86_64"]' ;;
             *) platforms='["windows-x86_64","macos-x86_64","macos-aarch64","linux-x86_64"]' ;;
           esac
-          if [ "$REF_NAME" = "dev" ]; then is_dev=true; else is_dev=false; fi
-          echo "platforms: $platforms (is_dev=$is_dev)"
+
+          if [ "$REF_NAME" = "dev" ]; then
+            draft_tag="dev"
+            draft_name="Dev build (draft)"
+          else
+            draft_tag=$(printf '%s' "$REF_NAME" | tr '/' '-')
+            draft_name="Dev build (${REF_NAME}, draft)"
+          fi
+
+          echo "platforms: $platforms"
+          echo "draft_tag: $draft_tag"
+          echo "draft_name: $draft_name"
           echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
-          echo "is_dev=$is_dev" >> "$GITHUB_OUTPUT"
+          echo "draft_tag=$draft_tag" >> "$GITHUB_OUTPUT"
+          echo "draft_name=$draft_name" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build
@@ -67,8 +97,6 @@ jobs:
     needs:
       - plan
       - build
-    # Only the real `dev` branch maintains the rolling draft release.
-    if: needs.plan.outputs.is_dev == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -88,34 +116,38 @@ jobs:
             -exec cp {} upload/ \;
           ls -l upload
 
-      # Keep exactly one dev draft: drop the previous one (and its assets)
-      # before recreating it from this run, so old builds cannot pile up.
-      - name: Drop previous dev draft release
+      # Keep one rolling draft per branch: drop the previous draft with the same
+      # proposed tag before recreating it from this run.
+      - name: Drop previous draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          DRAFT_TAG: ${{ needs.plan.outputs.draft_tag }}
         run: |
           set -euo pipefail
-          previous_id=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
-            --jq '.[] | select(.draft and .tag_name == "dev") | .id' | sed -n '1p')
-          if [ -z "$previous_id" ]; then
-            echo "No previous dev draft release."
+          previous_ids=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            | jq -r --arg tag "$DRAFT_TAG" '.[] | select(.draft and .tag_name == $tag) | .id')
+          if [ -z "$previous_ids" ]; then
+            echo "No previous draft release for ${DRAFT_TAG}."
             exit 0
           fi
-          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${previous_id}"
-          echo "Deleted previous dev draft release ${previous_id}."
+          while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
+            echo "Deleted previous draft release ${id} (${DRAFT_TAG})."
+          done <<< "$previous_ids"
 
-      # `dev` is only a proposed tag name: GitHub creates that tag when the
-      # draft is published, which stays a manual decision.
-      - name: Create dev draft release
+      # Proposed tag name only: GitHub creates a tag only if a maintainer
+      # manually publishes the draft.
+      - name: Create draft release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: dev
-          name: Dev build (draft)
+          tag_name: ${{ needs.plan.outputs.draft_tag }}
+          name: ${{ needs.plan.outputs.draft_name }}
           target_commitish: ${{ github.sha }}
           draft: true
           body: |
-            Automatic build of `dev` at ${{ github.sha }}.
+            Manual draft build of `${{ github.ref_name }}` at ${{ github.sha }}.
 
             This release is a **draft**: no tag exists for it and nothing was
             published. Publishing it by hand is what turns it into a real
