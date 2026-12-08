@@ -1614,17 +1614,7 @@ export component MainWindow inherits Window {
             enabled: root.has_active_session, checked: false, separator: false,
             tooltip: root.has_active_session ? "" : @tr("Open a session first.")
         },
-        {
-            label: @tr("Find Regex..."), shortcut: "",
-            enabled: root.has_active_session, checked: false, separator: false,
-            tooltip: root.has_active_session ? "" : @tr("Open a session first.")
-        },
-        {
-            label: @tr("Find Across SSH"), shortcut: "",
-            enabled: root.has_active_session, checked: false, separator: false,
-            tooltip: root.has_active_session ? "" : @tr("Open a session first.")
-        },
-        // N6：终端日志（索引 13 Start / 14 Stop / 15 Open File / 16 Open Folder）。
+        // N6：终端日志（索引 11 Start / 12 Stop / 13 Open Folder）。
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
         {
             label: @tr("Start Logging..."), shortcut: "", enabled: root.terminal_logging_start_enabled,
@@ -1637,16 +1627,11 @@ export component MainWindow inherits Window {
             tooltip: root.terminal_logging_stop_enabled ? "" : @tr("This session is not logging.")
         },
         {
-            label: @tr("Open Log File"), shortcut: "", enabled: root.terminal_logging_open_file_enabled,
-            checked: false, separator: false,
-            tooltip: root.terminal_logging_open_file_enabled ? "" : @tr("No log file has been written yet.")
-        },
-        {
             label: @tr("Open Log Folder"), shortcut: "", enabled: root.terminal_logging_open_folder_enabled,
             checked: false, separator: false,
             tooltip: root.terminal_logging_open_folder_enabled ? "" : @tr("No log folder is available yet.")
         },
-        // N9：同步输入（索引 17 本会话开关 / 18 结束全部同步）。不做暂停。
+        // N9：同步输入（索引 15 本会话开关 / 16 结束全部同步）。不做暂停。
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
         {
             label: root.terminal_sync_visible_enabled
@@ -2240,29 +2225,14 @@ export component MainWindow inherits Window {
                     root.terminal_find_visible = true;
                 }
             }
-            else if (index == 10) {
-                if (root.has_active_session) {
-                    root.terminal_search_regex = true;
-                    root.set_terminal_search_regex(true);
-                    root.terminal_find_visible = true;
-                    root.set_terminal_search_across(false);
-                }
-            }
-            else if (index == 11) {
-                if (root.has_active_session) {
-                    root.terminal_find_visible = true;
-                    root.set_terminal_search_across(true);
-                }
-            }
-            // N6：日志项（Start/Stop/Open File/Open Folder）。
-            else if (index == 13) { root.terminal_logging_start(); }
-            else if (index == 14) { root.terminal_logging_stop(); }
-            else if (index == 15) { root.terminal_logging_open_file(); }
-            else if (index == 16) { root.terminal_logging_open_folder(); }
-            // N9：同步输入（18 本会话开关，19 结束全部同步）；21 = Switch to SFTP。
-            else if (index == 18) { root.send_key_input_to("toggle"); }
-            else if (index == 19) { root.stop_input_sync(); }
-            else if (index == 21) { root.switch_active_tab_to_sftp(); }
+            // N6：日志项（11 Start / 12 Stop / 13 Open Folder）。
+            else if (index == 11) { root.terminal_logging_start(); }
+            else if (index == 12) { root.terminal_logging_stop(); }
+            else if (index == 13) { root.terminal_logging_open_folder(); }
+            // N9：同步输入（15 本会话开关，16 结束全部同步）；18 = Switch to SFTP。
+            else if (index == 15) { root.send_key_input_to("toggle"); }
+            else if (index == 16) { root.stop_input_sync(); }
+            else if (index == 18) { root.switch_active_tab_to_sftp(); }
         } else if (which == 7) {
             // N6：状态栏日志菜单（与终端菜单同一组语义动作）。
             if (index == 0) { root.terminal_logging_start(); }

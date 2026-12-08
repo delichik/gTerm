@@ -302,55 +302,5 @@ export component StatusBar inherits Rectangle {
                 text: @markdown("\{sync-touch.accessible-label}");
             }
         }
-
-        // N6：日志入口（REC 指示 + 文案；点击 = 日志菜单，与终端右键菜单同一入口）。
-        if root.logging-usable : Rectangle {
-            // A10：命中区至少 32px 宽（§8）；pill 高度 22px 留出上下呼吸感。
-            min-width: 32px;
-            height: 22px;
-            cross-axis-self-alignment: center;
-            border-radius: Theme.radius-control;
-            background: logging-touch.pressed ? Theme.subtle-pressed : logging-touch.has-hover ? Theme.subtle-hover : transparent;
-            animate background { duration: Theme.duration-faster; easing: ease-out; }
-
-            HorizontalLayout {
-                padding-left: Theme.spacing-8;
-                padding-right: Theme.spacing-8;
-                spacing: Theme.spacing-4;
-                alignment: center;
-
-                // REC 圆点：仅在记录中显示（避免静态元素占位）。
-                // 文本等价物：`logging-text` 已渲染 "REC · 模式 · 文件"，下面的
-                // accessible-label 同时覆盖"正在记录"与入口语义。
-                if root.logging-active : Rectangle {
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: Theme.critical;
-                    // 写死 8px 的圆点 → 显式交叉轴居中（否则贴 chip 顶边）。
-                    cross-axis-self-alignment: center;
-                }
-
-                Text {
-                    text: root.logging-text;
-                    color: root.logging-active ? Theme.text-primary : Theme.text-secondary;
-                    font-size: Theme.font-caption;
-                    vertical-alignment: center;
-                    wrap: no-wrap;
-                }
-            }
-
-            logging-touch := TouchArea {
-                accessible-role: button;
-                accessible-label: root.logging-active
-                    ? @tr("StatusBar" => "Recording — open logging menu")
-                    : @tr("StatusBar" => "Logging — open logging menu");
-                clicked => { root.logging-clicked(); }
-            }
-
-            Tooltip {
-                text: @markdown("\{logging-touch.accessible-label}");
-            }
-        }
     }
 }
