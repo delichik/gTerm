@@ -50,7 +50,9 @@ struct RemoteWindow {
     applied_appearance: RefCell<Option<WireTerminalAppearance>>,
     /// True once a projection was applied at least once.
     projection_seen: Cell<bool>,
-    /// Tab count of the last applied projection. A non-main window whose last tab
+    /// True once a projection with at least one tab has been seen for this window.
+    had_tabs: Cell<bool>,
+    /// Tab count of the last applied projection. Any window whose last tab
     /// was closed closes itself (N7 `requested_window_close` behaviour).
     tab_count: Cell<usize>,
 }
@@ -188,6 +190,7 @@ fn create_remote_window(
         last_secondary_viewport: Cell::new((0, 0)),
         applied_appearance: RefCell::new(None),
         projection_seen: Cell::new(false),
+        had_tabs: Cell::new(false),
         tab_count: Cell::new(0),
     });
 
@@ -198,8 +201,12 @@ fn create_remote_window(
     }
     let initial_projection = client.get_projection(window_id).ok();
     if let Some(value) = &initial_projection {
+        let count = tab_count_of(value);
         entry.projection_seen.set(true);
-        entry.tab_count.set(tab_count_of(value));
+        entry.tab_count.set(count);
+        if count > 0 {
+            entry.had_tabs.set(true);
+        }
         apply_host_projection(&entry.window, value.clone());
         // Item B: project the session's frozen appearance before the first
         // bitmap so the remote renderer matches the in-process one from frame 0.
@@ -338,7 +345,7 @@ fn start_shell_timer(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellCl
                         }
                     }
                     // N7: closing the last tab of a non-main window closes the window.
-                    close_emptied_secondary_windows(&shell, &timer_client);
+                    close_emptied_windows(&shell, &timer_client);
                     sync_all_viewports(&shell, &timer_rt);
                     let count = shell.borrow().window_count.get();
                     let _ = timer_client.heartbeat(count);
@@ -474,8 +481,12 @@ fn refresh_remote_window(
     let Ok(value) = client.get_projection(entry.id) else {
         return;
     };
+    let count = tab_count_of(&value);
     entry.projection_seen.set(true);
-    entry.tab_count.set(tab_count_of(&value));
+    entry.tab_count.set(count);
+    if count > 0 {
+        entry.had_tabs.set(true);
+    }
     apply_host_projection(&entry.window, value.clone());
     // Item B: a tab switch can carry a different session (and therefore a
     // different frozen font/palette). Re-project the appearance before repaint.
@@ -696,20 +707,14 @@ fn close_window_if_empty(
 
 /// N7: closing the last tab of a window behaves like its close button. The Host
 /// records `requested_window_close`; the Shell detects the emptied projection.
-fn close_emptied_secondary_windows(
-    shell: &Rc<RefCell<ShellWindows>>,
-    client: &Arc<HostShellClient>,
-) {
+fn close_emptied_windows(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellClient>) {
     let candidates: Vec<u64> = {
         let state = shell.borrow();
-        let main_window_id = state.main_window_id();
         state
             .windows
             .iter()
             .filter(|entry| {
-                Some(entry.id) != main_window_id
-                    && entry.projection_seen.get()
-                    && entry.tab_count.get() == 0
+                entry.projection_seen.get() && entry.had_tabs.get() && entry.tab_count.get() == 0
             })
             .filter(|entry| !state.pending_close.contains(&entry.id))
             .map(|entry| entry.id)
@@ -718,14 +723,12 @@ fn close_emptied_secondary_windows(
     if candidates.is_empty() {
         return;
     }
-    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     for window_id in candidates {
-        tracing::info!(
-            window_id,
-            "closing a secondary window whose last tab was closed"
-        );
-        let _ = call_quiet(&rt, "request_close_window", json!([window_id]));
-        queue_window_close(shell, window_id);
+        tracing::info!(window_id, "closing window whose last tab was closed");
+        let _ = handle_window_close(shell, client, window_id);
+        if shell.borrow().window_count.get() == 0 {
+            break;
+        }
     }
 }
 
