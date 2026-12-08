@@ -412,7 +412,9 @@ impl AppRuntime {
         new_name: &str,
     ) -> AppResult<AppProjection> {
         if folder_id == SAVED_SESSIONS_FOLDER_ID {
-            return Err(AppError::new("the built-in Saved Sessions root cannot be renamed"));
+            return Err(AppError::new(
+                "the built-in Saved Sessions root cannot be renamed",
+            ));
         }
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
@@ -438,7 +440,9 @@ impl AppRuntime {
 
     pub fn delete_saved_folder(&mut self, folder_id: &str) -> AppResult<AppProjection> {
         if folder_id == SAVED_SESSIONS_FOLDER_ID {
-            return Err(AppError::new("the built-in Saved Sessions root cannot be deleted"));
+            return Err(AppError::new(
+                "the built-in Saved Sessions root cannot be deleted",
+            ));
         }
         let removed = self
             .config_store
@@ -450,7 +454,11 @@ impl AppRuntime {
             self.selected_saved_folder_id = None;
         }
         if let Some(selected_session) = self.selected_saved_session_id.as_deref() {
-            if self.config_document.find_session(selected_session).is_none() {
+            if self
+                .config_document
+                .find_session(selected_session)
+                .is_none()
+            {
                 self.selected_saved_session_id = None;
             }
         }

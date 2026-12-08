@@ -120,9 +120,7 @@ impl SearchQuery {
             .visible_lines()
             .into_iter()
             .enumerate()
-            .flat_map(|(row, line)| {
-                regex_matches_on_line(&pattern, &line, row as u16, whole_word)
-            })
+            .flat_map(|(row, line)| regex_matches_on_line(&pattern, &line, row as u16, whole_word))
             .collect())
     }
 }

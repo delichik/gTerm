@@ -16,12 +16,13 @@ use slint::{CloseRequestResponse, ComponentHandle, Model, SharedString, Weak};
 
 use crate::bootstrap::generated_ui::{
     AuthPromptWindow, FindWindow, FolderEditorWindow, HostKeyWindow, HostKeysWindow,
-    KnownHostAddWindow, KnownHostExportWindow, KnownHostImportWindow, LoggingWindow, LoginStepKeysWindow,
-    LoginStepWaitWindow, MainWindow, MasterPasswordUnlockWindow, MasterPasswordWindow,
-    NewFolderWindow, PasswordPromptWindow, PrivateKeyDeployWindow, PrivateKeyExportWindow,
-    PrivateKeyGenerateWindow, PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow,
-    SessionEditorWindow, SessionManagerWindow, SettingsWindow, SftpChmodWindow, SftpConflictWindow,
-    SftpEntryWindow, SftpPropertiesWindow, ThemeManagerWindow, TunnelEditorWindow,
+    KnownHostAddWindow, KnownHostExportWindow, KnownHostImportWindow, LoggingWindow,
+    LoginStepKeysWindow, LoginStepWaitWindow, MainWindow, MasterPasswordUnlockWindow,
+    MasterPasswordWindow, NewFolderWindow, PasswordPromptWindow, PrivateKeyDeployWindow,
+    PrivateKeyExportWindow, PrivateKeyGenerateWindow, PrivateKeyImportWindow, PrivateKeysWindow,
+    ProxiesWindow, SessionEditorWindow, SessionManagerWindow, SettingsWindow, SftpChmodWindow,
+    SftpConflictWindow, SftpEntryWindow, SftpPropertiesWindow, ThemeManagerWindow,
+    TunnelEditorWindow,
 };
 use crate::bootstrap::{
     apply_language, apply_reduce_motion, file_dialogs_available, spawn_open_path,
@@ -1836,7 +1837,11 @@ pub(crate) fn wire_session_manager(
                     .iter()
                     .any(|row| row.id == id && row.kind.as_str() == "folder")
             });
-            call(&rt, "activate_saved_session_tree_node", json!([id.as_str()]));
+            call(
+                &rt,
+                "activate_saved_session_tree_node",
+                json!([id.as_str()]),
+            );
             call(&rt, "mark_ui_dirty", json!([]));
             if !is_folder {
                 open.set(false);

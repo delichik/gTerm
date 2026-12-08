@@ -17,20 +17,20 @@ use copypasta::{ClipboardContext, ClipboardProvider};
 use crate::bootstrap::generated_ui::{
     AboutWindow, AuthKeyOption, AuthKeyboardPrompt, AuthPromptWindow, CompactConfirmWindow,
     ConfirmDetailRow, EditorTunnelRow, FindAcrossMatchRow, FindWindow, FolderEditorWindow,
-    HostKeyWindow, HostKeysWindow,
-    InheritSource, KnownHostAddWindow, KnownHostExportWindow, KnownHostImportWindow, LoggingWindow,
-    LoginStepKeysWindow, LoginStepRow, LoginStepWaitWindow, MainWindow, MasterPasswordUnlockWindow,
-    MasterPasswordWindow, NewFolderWindow, PasswordPromptWindow, PrivateKeyDeployWindow,
-    PrivateKeyExportWindow, PrivateKeyGenerateWindow, PrivateKeyImportWindow, PrivateKeysWindow,
-    ProxiesWindow, SessionEditorWindow, SessionManagerWindow, SettingsWindow, SftpChmodWindow,
-    SftpConflictWindow, SftpEntryWindow, SftpPropertiesWindow, Theme, ThemeManagerWindow,
-    TunnelEditorWindow,
+    HostKeyWindow, HostKeysWindow, InheritSource, KnownHostAddWindow, KnownHostExportWindow,
+    KnownHostImportWindow, LoggingWindow, LoginStepKeysWindow, LoginStepRow, LoginStepWaitWindow,
+    MainWindow, MasterPasswordUnlockWindow, MasterPasswordWindow, NewFolderWindow,
+    PasswordPromptWindow, PrivateKeyDeployWindow, PrivateKeyExportWindow, PrivateKeyGenerateWindow,
+    PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow, SessionEditorWindow,
+    SessionManagerWindow, SettingsWindow, SftpChmodWindow, SftpConflictWindow, SftpEntryWindow,
+    SftpPropertiesWindow, Theme, ThemeManagerWindow, TunnelEditorWindow,
 };
 use crate::bootstrap::{
-    frame_image, host_key_group_from, host_key_group_matches, private_key_row_from,
-    private_key_row_matches, proxy_row_from, proxy_row_matches, slint_color_from_hex,
-    slint_color_from_rgb, spawn_pick_manager_file, spawn_pick_manager_save_path,
-    theme_manager_row_from, theme_manager_row_matches, DialogKind, FileDialogOutcome,
+    apply_reduce_motion, apply_tool_window_theme, frame_image, host_key_group_from,
+    host_key_group_matches, private_key_row_from, private_key_row_matches, proxy_row_from,
+    proxy_row_matches, slint_color_from_hex, slint_color_from_rgb, spawn_pick_manager_file,
+    spawn_pick_manager_save_path, theme_manager_row_from, theme_manager_row_matches, DialogKind,
+    FileDialogOutcome,
 };
 use crate::error::{AppError, AppResult};
 use crate::runtime::{
@@ -873,8 +873,7 @@ impl DialogWindowManager {
                     window.set_search_text(projection.session_search_text.clone().into());
                 }
                 let current_rows = window.get_tree_rows();
-                let rows_unchanged = current_rows.row_count()
-                    == projection.session_tree_rows.len()
+                let rows_unchanged = current_rows.row_count() == projection.session_tree_rows.len()
                     && current_rows
                         .iter()
                         .zip(&projection.session_tree_rows)
@@ -3153,7 +3152,9 @@ fn wire_session_manager_window(
                     .iter()
                     .any(|row| row.id == id && row.kind.as_str() == "folder")
             });
-            let _ = rt.borrow_mut().activate_saved_session_tree_node(id.as_ref());
+            let _ = rt
+                .borrow_mut()
+                .activate_saved_session_tree_node(id.as_ref());
             if !is_folder {
                 if let Some(host) = host.upgrade() {
                     host.borrow_mut().dialogs.local.session_manager = false;

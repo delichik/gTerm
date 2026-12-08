@@ -66,9 +66,8 @@ impl AppRuntime {
             let password = self
                 .security_state
                 .read_encryption_password(&self.config_dir)?;
-            let plaintext =
-                yshell_secret::decrypt_secret_envelope(&password, secret_key, raw)
-                    .map_err(AppError::from_error)?;
+            let plaintext = yshell_secret::decrypt_secret_envelope(&password, secret_key, raw)
+                .map_err(AppError::from_error)?;
             if plaintext.is_empty() {
                 return Err(AppError::new(format!(
                     "the saved secret `{secret_key}` is empty; re-enter it in the session editor"
@@ -137,7 +136,7 @@ impl AppRuntime {
                 _ => {}
             }
         }
-        for proxy in self.config_document.proxies.values() {
+        for proxy in self.config_document.proxy_profiles.values() {
             if let Some(secret_key) = proxy
                 .password_secret_key
                 .as_deref()

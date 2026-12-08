@@ -33,6 +33,10 @@ use super::{AppProjection, AppResult, AppRuntime};
 /// File name of the master-password verifier inside the config directory.
 pub(crate) const MASTER_PASSWORD_FILE_NAME: &str = "master-password.json";
 
+/// File name of the config-stored random fallback password used to encrypt
+/// stored SSH keys and secrets when no master password is set.
+pub(crate) const FALLBACK_KEY_FILE_NAME: &str = "secret-fallback.json";
+
 /// Master password card status (Settings → Security).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum MasterPasswordStatus {
@@ -174,6 +178,10 @@ pub(crate) struct SecurityState {
     verifier: Option<MasterPasswordVerifier>,
     /// `true` after a successful unlock (also right after Set/Change).
     unlocked: bool,
+    /// In-memory active master password after unlock/set/change (never persisted).
+    active_master_password: Option<String>,
+    /// Config-stored random fallback password used when no master password is set.
+    fallback_password: Option<String>,
     /// Open master-password sub-dialog (None = closed).
     dialog: Option<MasterPasswordDraft>,
     /// Startup unlock window: password draft + inline error.
@@ -183,31 +191,16 @@ pub(crate) struct SecurityState {
 }
 
 impl SecurityState {
-    /// Loads the persisted verifier (missing/corrupt record = Not set).
+    /// Loads the persisted verifier (missing/corrupt record = Not set) and,
+    /// when no master password is configured, any existing fallback key.
     pub(crate) fn load(config_dir: &Path) -> Self {
         let verifier = read_verifier(config_dir).ok().flatten();
-        Self {
-            unlocked: verifier.is_none(),
-            verifier,
-            ..Self::default()
-        }
-    }
-
-    /// Card status.
-    pub(crate) fn status(&self) -> MasterPasswordStatus {
-        if self.verifier.is_some() {
-            MasterPasswordStatus::Set
+        let fallback_password = if verifier.is_none() {
+            read_fallback_password(config_dir).ok().flatten()
         } else {
-            MasterPasswordStatus::NotSet
-        }
-    }
-
-    /// `true` when a master password is configured.
-    pub(crate) fn is_set(&self) -> bool {
-        self.verifier.is_some()
-    }
-
-    ///    Self {
+            None
+        };
+        Self {
             unlocked: verifier.is_none(),
             verifier,
             fallback_password,
@@ -308,8 +301,8 @@ impl SecurityState {
         if let Ok(Some(loaded)) = read_fallback_password(config_dir) {
             return Ok(loaded);
         }
-        let generated = yshell_secret::generate_random_secret_password()
-            .map_err(AppError::from_error)?;
+        let generated =
+            yshell_secret::generate_random_secret_password().map_err(AppError::from_error)?;
         write_fallback_password(config_dir, &generated).map_err(AppError::from_error)?;
         Ok(generated)
     }
@@ -588,8 +581,10 @@ impl AppRuntime {
             ),
             None => (None, String::new(), String::new()),
         };
-        let status_kind = dialog_kind
-            .map_or("master-password-updated", MasterPasswordDialogKind::status_kind);
+        let status_kind = dialog_kind.map_or(
+            "master-password-updated",
+            MasterPasswordDialogKind::status_kind,
+        );
 
         match dialog_kind {
             Some(MasterPasswordDialogKind::Set) => {

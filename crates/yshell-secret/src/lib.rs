@@ -614,7 +614,9 @@ pub fn decrypt_secret_envelope(
 
     let rest = encoded
         .strip_prefix(ENCRYPTED_ENVELOPE_PREFIX)
-        .ok_or_else(|| SecretError::Backend("invalid encrypted secret envelope prefix".to_owned()))?;
+        .ok_or_else(|| {
+            SecretError::Backend("invalid encrypted secret envelope prefix".to_owned())
+        })?;
     let mut parts = rest.splitn(3, ':');
     let (Some(salt_b64), Some(nonce_b64), Some(ct_b64)) =
         (parts.next(), parts.next(), parts.next())
@@ -652,8 +654,9 @@ pub fn decrypt_secret_envelope(
             },
         )
         .map_err(|_| SecretError::InvalidMasterPassword)?;
-    String::from_utf8(plaintext)
-        .map_err(|error| SecretError::Backend(format!("decoded secret is not valid utf-8: {error}")))
+    String::from_utf8(plaintext).map_err(|error| {
+        SecretError::Backend(format!("decoded secret is not valid utf-8: {error}"))
+    })
 }
 
 fn derive_envelope_key(password: &str, salt: &[u8], context: &str) -> [u8; 32] {

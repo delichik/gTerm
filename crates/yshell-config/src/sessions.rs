@@ -254,7 +254,9 @@ impl SessionTreeStore {
             .unwrap_or_else(|| self.root.clone());
         let new_path = parent_dir.join(&validated);
         if old_path != new_path && new_path.exists() {
-            return Err(SessionTreeError::DuplicateName(validated));
+            return Err(SessionTreeError::Ambiguous(format!(
+                "a folder named `{validated}` already exists"
+            )));
         }
         if old_path != new_path && old_path.exists() {
             fs::rename(&old_path, &new_path)?;

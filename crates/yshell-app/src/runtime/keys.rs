@@ -781,7 +781,8 @@ impl AppRuntime {
             if runtime.is_sftp() {
                 continue;
             }
-            match runtime.find_visible_text_with_options(&query, case_sensitive, whole_word, regex) {
+            match runtime.find_visible_text_with_options(&query, case_sensitive, whole_word, regex)
+            {
                 Ok(matches) if !matches.is_empty() => {
                     let snippet = Self::terminal_search_snippet(runtime, &query, &matches[0]);
                     let title = self.tab_display_title(&tab.tab_id);

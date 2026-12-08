@@ -20,7 +20,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 use serde_json::json;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
 use crate::bootstrap::generated_ui::{
     AboutWindow, AuthPromptWindow, CompactConfirmWindow, FindAcrossMatchRow, FindWindow,
@@ -1102,8 +1102,7 @@ impl RemoteDialogHost {
                     window.set_search_text(projection.session_search_text.clone().into());
                 }
                 let current_rows = window.get_tree_rows();
-                let rows_unchanged = current_rows.row_count()
-                    == projection.session_tree_rows.len()
+                let rows_unchanged = current_rows.row_count() == projection.session_tree_rows.len()
                     && current_rows
                         .iter()
                         .zip(&projection.session_tree_rows)

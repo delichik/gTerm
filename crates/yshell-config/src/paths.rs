@@ -199,7 +199,9 @@ mod tests {
 
         assert_eq!(
             path,
-            PathBuf::from(r"C:\Users\me").join("Documents").join("gTerm")
+            PathBuf::from(r"C:\Users\me")
+                .join("Documents")
+                .join("gTerm")
         );
     }
 
