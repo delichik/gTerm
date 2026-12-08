@@ -102,43 +102,13 @@ export component WorkspaceTabItem inherits Rectangle {
                     : (root.tab-mode-text == "sftp" ? "upload"
                     : root.tab-mode-text == "new" ? "connect"
                     : "terminal");
-                icon-color: root.tab-active ? Theme.text-primary : Theme.text-secondary;
+                icon-color: root.connection-badge == "failed" ? Theme.critical
+                    : (root.tab-active ? Theme.text-primary : Theme.text-secondary);
+                opacity: root.connection-badge == "disconnected" ? 0.42 : 1.0;
                 icon-size: Theme.icon-size-small;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-            }
-
-            // 连接状态角标：图标**右下角**的小徽标。
-            //   connected    → 绿底 + 白勾
-            //   failed       → 红底 + 白叉
-            //   disconnected → 灰底 + 白横杠（中性"未连接"，不是错误）
-            // New Tab 没有会话，不画角标。
-            //
-            // §8：状态不能只靠颜色——三种态的底色 + 字形都不同。
-            //
-            // 角标锚在图标字形的右下角（不是标签的右下角）：标签底部 2px 是活动
-            // 标签的强调条，角标压在上面会把它挡住。
-            if root.connection-badge != "" : Rectangle {
-                x: parent.width - 9px;
-                y: parent.height / 2 + 3px;
-                width: 12px;
-                height: 12px;
-                border-radius: 6px;
-                background: root.connection-badge == "connected" ? Theme.success
-                    : root.connection-badge == "failed" ? Theme.critical
-                    : Theme.text-tertiary;
-                border-width: 1px;
-                border-color: Theme.window-background;
-
-                Icon {
-                    name: root.connection-badge == "connected" ? "check"
-                        : root.connection-badge == "failed" ? "close"
-                        : "minus";
-                    icon-color: Theme.window-background;
-                    icon-size: 9px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                }
+                animate opacity { duration: Theme.duration-faster; easing: ease-out; }
             }
         }
 
@@ -169,14 +139,16 @@ export component WorkspaceTabItem inherits Rectangle {
             title_text := Text {
                 visible: !root.renaming;
                 text: root.tab-mode-text == "new" ? @tr("New Tab") : root.tab-title;
-                color: root.tab-active ? Theme.text-primary : Theme.text-secondary;
+                color: root.connection-badge == "failed" ? Theme.critical
+                    : (root.tab-active ? Theme.text-primary : Theme.text-secondary);
+                opacity: root.connection-badge == "disconnected" ? 0.55 : 1.0;
                 font-size: Theme.font-body;
                 vertical-alignment: center;
                 wrap: no-wrap;
                 overflow: elide;
                 width: parent.width;
                 height: parent.height;
-                animate color { duration: Theme.duration-faster; easing: ease-out; }
+                animate color, opacity { duration: Theme.duration-faster; easing: ease-out; }
             }
         }
 
@@ -272,12 +244,9 @@ export component WorkspaceTabItem inherits Rectangle {
         }
 
         Rectangle {
-            // §5.6：标签关闭按钮 16px、圆角 4（控件圆角 token）；命中区仍是 32×32。
-            width: 16px;
-            height: 16px;
-            // 关闭钮是写死 16px 的固定尺寸子项 → 显式交叉轴居中。
-            // 注意：不能用手写 `y:`——本行一旦出现 cross-axis-* 对齐，
-            // 布局就会给每个子项绑定 y，手写 y 会与之冲突（编译报错）。
+            // 关闭按钮 22×22 视觉 + 顶层 28×32 命中区（保证容易点到且不被 DragArea 抢走）。
+            width: 22px;
+            height: 22px;
             cross-axis-self-alignment: center;
             border-radius: Theme.radius-control;
             background: close-touch.pressed ? Theme.subtle-pressed : close-touch.has-hover ? Theme.control-fill-hover : transparent;
@@ -285,28 +254,19 @@ export component WorkspaceTabItem inherits Rectangle {
 
             Icon {
                 name: "close";
-                icon-color: Theme.text-secondary;
+                icon-color: close-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
                 icon-size: 12px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
             }
-
-            close-touch := TouchArea {
-                // 命中区 24×32：不向左侧侵入徽标与标题尾部（避免误触关闭）。
-                width: 24px;
-                height: Theme.control-height;
-                x: parent.width + Theme.spacing-4 - self.width;
-                y: (parent.height - self.height) / 2;
-                clicked => { root.close-requested(); }
-            }
         }
     }
 
-    // 拖拽整标签（关闭钮除外）；点击/双击/右键仍由内层 TouchArea 处理。
+    // 拖拽整标签（关闭钮右 28px 除外）；点击/双击/右键仍由内层 TouchArea 处理。
     // 原地改名时必须禁用/隐藏，否则会盖在 rename_input 上方拦截鼠标点击与选字。
     DragArea {
         visible: !root.renaming;
-        width: parent.width - 24px;
+        width: max(0px, parent.width - 28px);
         height: parent.height;
         enabled: root.drag-enabled && !root.renaming;
         data: root.drag-payload;
@@ -314,8 +274,6 @@ export component WorkspaceTabItem inherits Rectangle {
         allow-copy: false;
 
         tab-hover := TouchArea {
-            // 关闭命中区（右 32px）让给 close-touch：整标签命中区声明在布局之后，
-            // 输入遍历会先命中它，否则关闭点击会被标签本体抢走。
             enabled: !root.renaming;
             width: 100%;
             height: 100%;
@@ -334,5 +292,14 @@ export component WorkspaceTabItem inherits Rectangle {
                 }
             }
         }
+    }
+
+    // 顶层关闭按钮命中区：覆盖标签右侧 28×32，永不被 DragArea / tab-hover 拦截。
+    close-touch := TouchArea {
+        x: parent.width - 28px;
+        y: 0px;
+        width: 28px;
+        height: parent.height;
+        clicked => { root.close-requested(); }
     }
 }
