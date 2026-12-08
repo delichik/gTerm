@@ -779,7 +779,8 @@ impl AppRuntime {
             sftp_selected_permissions_text: self.sftp_selected_permissions_text(),
             sftp_remote_edit_active: self.remote_edit_session.is_some(),
             // 远端文件下载中（加载指示器）：只投影文件名，句子在 Slint 侧拼（可翻译）。
-            sftp_remote_edit_loading: self.pending_remote_edit.is_some(),
+            sftp_remote_edit_loading: self.pending_remote_edit.is_some()
+                || self.is_sftp_listing_loading(),
             sftp_remote_edit_loading_text: self.pending_remote_edit.as_ref().map_or_else(
                 String::new,
                 |pending| {

@@ -1453,7 +1453,8 @@ impl AppRuntime {
                             // 远端文件下载中（加载指示器）：挂起态是全局的，
                             // 只在活动标签上显示。
                             if focused {
-                                pane.remote_edit_loading = self.pending_remote_edit.is_some();
+                                pane.remote_edit_loading = self.pending_remote_edit.is_some()
+                                    || self.is_sftp_listing_loading();
                                 pane.remote_edit_loading_text = self
                                     .pending_remote_edit
                                     .as_ref()

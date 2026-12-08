@@ -502,6 +502,11 @@ impl HostService {
                         if runtime.pump_login_script() {
                             dirty = true;
                         }
+                        if runtime.pending_remote_edit.is_some()
+                            || runtime.is_sftp_listing_loading()
+                        {
+                            dirty = true;
+                        }
                         if runtime.take_ui_dirty() {
                             dirty = true;
                         }

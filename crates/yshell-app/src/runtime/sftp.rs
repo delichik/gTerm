@@ -1253,11 +1253,30 @@ impl AppRuntime {
         self.mark_sftp_session_disconnected(session_key)
     }
 
+    /// True while the active SFTP tab is waiting for a directory listing to
+    /// finish (queued locally or in flight on the control worker).
+    pub(crate) fn is_sftp_listing_loading(&self) -> bool {
+        if self.sftp_listing_pending {
+            return true;
+        }
+        let Some(control) = self.sftp_control_handle() else {
+            return false;
+        };
+        let (Some(session_key), Some(tab_id)) = (
+            self.active_session_id.as_deref(),
+            self.active_tab_id.as_deref(),
+        ) else {
+            return false;
+        };
+        self.is_sftp_tab(tab_id)
+            && control.listing_in_flight_for(session_key, tab_id, &self.sftp_path)
+    }
+
     /// Applies one off-thread directory-listing result.
     ///
-    /// The result is dropped when the tab closed, points at another session, is
-    /// no longer focused, or the user already navigated to another path while
-    /// the request was in flight.
+    /// Results for a background SFTP tab update its parked snapshot so
+    /// switching back does not show an empty directory. Results are dropped
+    /// only when the tab closed, points at another session, or navigated away.
     fn apply_sftp_listing_message(
         &mut self,
         session_key: &str,
@@ -1268,16 +1287,28 @@ impl AppRuntime {
         if self.sftp_tab_session_key(tab_id).as_deref() != Some(session_key) {
             return false;
         }
-        if self.active_tab_id.as_deref() != Some(tab_id) {
-            return false;
-        }
-        if self.sftp_path != path {
-            return false;
-        }
         let still_connected = self.sessions.get(session_key).is_some_and(|runtime| {
             runtime.state == yshell_core::SessionState::Connected && !runtime.is_local()
         });
         if !still_connected {
+            return false;
+        }
+        if self.active_tab_id.as_deref() != Some(tab_id) {
+            if let (Ok(listing), Some(state)) = (result, self.sftp_tab_states.get_mut(tab_id)) {
+                if state.path == path {
+                    state.path = listing.path;
+                    state.entries = listing.entries;
+                    state.listing_pending = false;
+                    state.listing = if state.entries.is_empty() {
+                        SftpListingState::EmptyDirectory
+                    } else {
+                        SftpListingState::Rows(String::new())
+                    };
+                }
+            }
+            return false;
+        }
+        if self.sftp_path != path {
             return false;
         }
         let text = match result {
