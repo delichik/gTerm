@@ -7050,7 +7050,6 @@ dependencies = [
  "aes-gcm",
  "base64 0.22.1",
  "getrandom 0.2.17",
- "hmac",
  "keyring",
  "pbkdf2",
  "serde",
@@ -7093,13 +7092,7 @@ name = "yshell-test-support"
 version = "0.1.0"
 dependencies = [
  "tempfile",
- "yshell-config",
- "yshell-core",
- "yshell-logging",
- "yshell-secret",
- "yshell-sftp",
  "yshell-ssh",
- "yshell-terminal",
 ]
 
 [[package]]
