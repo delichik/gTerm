@@ -1616,6 +1616,7 @@ pub(crate) struct LoginScriptTokens {
 /// Login Script 执行状态：连接成功后按列表顺序推进。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoginScriptRun {
+    pub(crate) session_key: Option<String>,
     pub(crate) profile_id: String,
     pub(crate) steps: Vec<LoginStep>,
     pub(crate) next_index: usize,
@@ -2597,6 +2598,22 @@ impl AppRuntime {
     // --- Login Script 执行挂点（连接成功后自动起停；UI tick 推进）------------
     /// 连接成功后启动该会话的 Login Script（空列表 = 不启动）。
     pub fn start_login_script_for_session(&mut self, profile_id: &str) -> AppProjection {
+        self.start_login_script_inner(None, profile_id)
+    }
+
+    pub(crate) fn start_login_script_for_runtime_session(
+        &mut self,
+        session_key: &str,
+        profile_id: &str,
+    ) -> AppProjection {
+        self.start_login_script_inner(Some(session_key.to_owned()), profile_id)
+    }
+
+    fn start_login_script_inner(
+        &mut self,
+        session_key: Option<String>,
+        profile_id: &str,
+    ) -> AppProjection {
         let Some(resolved) = self.config_document.resolve_session(profile_id) else {
             return self.projection();
         };
@@ -2617,6 +2634,7 @@ impl AppRuntime {
             return self.projection();
         }
         self.editor_login_script_run = Some(LoginScriptRun {
+            session_key,
             profile_id: profile_id.to_owned(),
             steps,
             next_index: 0,
@@ -2666,6 +2684,7 @@ impl AppRuntime {
             };
             let step = run.steps[next_index].clone();
             let tokens = run.tokens.clone();
+            let session_key = run.session_key.clone();
             let profile_id = run.profile_id.clone();
             match &step.action {
                 LoginStepAction::Wait { millis } => {
@@ -2686,7 +2705,8 @@ impl AppRuntime {
                     tokens: expand,
                 } => {
                     let bytes = login_keys_to_bytes(keys, *expand, &tokens);
-                    let write_result = self.write_login_script_bytes(&profile_id, &bytes);
+                    let write_result =
+                        self.write_login_script_bytes(session_key.as_deref(), &profile_id, &bytes);
                     match write_result {
                         Ok(()) => {
                             if let Some(run) = self.editor_login_script_run.as_mut() {
@@ -2721,6 +2741,9 @@ impl AppRuntime {
         // 1) 当前已连接且有登录脚本的标签（每个标签每次连接只启动一次）。
         let mut newly_connected: Vec<(String, String)> = Vec::new(); // (tab_id, session_key)
         for tab in &self.tabs {
+            if tab.is_sftp() {
+                continue;
+            }
             let Some(session_key) = tab.session_id() else {
                 continue;
             };
@@ -2757,22 +2780,28 @@ impl AppRuntime {
                 .is_some_and(|script| script.steps.iter().any(login_step_has_effect));
             self.editor_login_script_tabs.insert(tab_id);
             if has_script {
-                let _ = self.start_login_script_for_session(&profile_id);
+                let _ = self.start_login_script_for_runtime_session(&session_key, &profile_id);
                 changed = true;
             }
         }
         // 2) 运行中的脚本：会话已断开 → 中止；否则推进。
-        if let Some(profile_id) = self
+        if let Some((session_key, profile_id)) = self
             .editor_login_script_run
             .as_ref()
-            .map(|run| run.profile_id.clone())
+            .map(|run| (run.session_key.clone(), run.profile_id.clone()))
         {
-            let still_connected = self.sessions.values().any(|runtime| {
-                matches!(
-                    &runtime.source,
-                    SessionSource::SavedSession { profile_id: current } if current == &profile_id
-                ) && runtime.state == SessionState::Connected
-            });
+            let still_connected = match session_key.as_deref() {
+                Some(key) => self
+                    .sessions
+                    .get(key)
+                    .is_some_and(|runtime| runtime.state == SessionState::Connected),
+                None => self.sessions.values().any(|runtime| {
+                    matches!(
+                        &runtime.source,
+                        SessionSource::SavedSession { profile_id: current } if current == &profile_id
+                    ) && runtime.state == SessionState::Connected
+                }),
+            };
             if still_connected {
                 changed |= self.tick_login_script();
             } else {
@@ -2788,21 +2817,29 @@ impl AppRuntime {
         self.editor_login_script_run = None;
     }
 
-    fn write_login_script_bytes(&mut self, profile_id: &str, bytes: &[u8]) -> AppResult<()> {
-        let session_key = self
-            .sessions
-            .iter()
-            .find(|(_, runtime)| {
-                matches!(
-                    &runtime.source,
-                    SessionSource::SavedSession { profile_id: current } if current == profile_id
-                )
-            })
-            .map(|(key, _)| key.clone())
-            .ok_or_else(|| AppError::new("the session is no longer connected"))?;
+    fn write_login_script_bytes(
+        &mut self,
+        session_key: Option<&str>,
+        profile_id: &str,
+        bytes: &[u8],
+    ) -> AppResult<()> {
+        let resolved_key = match session_key {
+            Some(key) => key.to_owned(),
+            None => self
+                .sessions
+                .iter()
+                .find(|(_, runtime)| {
+                    matches!(
+                        &runtime.source,
+                        SessionSource::SavedSession { profile_id: current } if current == profile_id
+                    ) && runtime.state == SessionState::Connected
+                })
+                .map(|(key, _)| key.clone())
+                .ok_or_else(|| AppError::new("the session is no longer connected"))?,
+        };
         let runtime = self
             .sessions
-            .get_mut(&session_key)
+            .get_mut(&resolved_key)
             .ok_or_else(|| AppError::new("the session is no longer connected"))?;
         runtime
             .write_terminal_input(bytes)
