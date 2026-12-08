@@ -106,6 +106,46 @@ export component TerminalView inherits Rectangle {
         );
     }
 
+    // 平滑滚动队列：滚轮一次滚动多行时按帧（16ms）缓出逐行推进，避免瞬间跳到目标位置。
+    // 开启 reduce-motion 时直接一步到位。
+    property <int> pending-scroll-lines: 0;
+    function enqueue-scroll(delta: int) {
+        if (delta == 0) { return; }
+        if (Theme.reduce-motion) {
+            root.scroll-lines(delta);
+            return;
+        }
+        // 反向滚动时立刻清掉旧惯性，响应更跟手。
+        if ((root.pending-scroll-lines > 0 && delta < 0) || (root.pending-scroll-lines < 0 && delta > 0)) {
+            root.pending-scroll-lines = delta;
+        } else {
+            root.pending-scroll-lines = Math.max(-120, Math.min(120, root.pending-scroll-lines + delta));
+        }
+    }
+
+    pure function scroll-step(pending: int) -> int {
+        if (pending > 0) {
+            return pending <= 4 ? 1 : (pending <= 12 ? 2 : Math.round(pending / 4.0));
+        }
+        if (pending < 0) {
+            return pending >= -4 ? -1 : (pending >= -12 ? -2 : -Math.round(-pending / 4.0));
+        }
+        return 0;
+    }
+
+    smooth_scroll_timer := Timer {
+        interval: 16ms;
+        running: root.interactive && root.pending-scroll-lines != 0;
+        triggered => {
+            if (root.pending-scroll-lines != 0) {
+                if (root.scroll-step(root.pending-scroll-lines) != 0) {
+                    root.scroll-lines(root.scroll-step(root.pending-scroll-lines));
+                    root.pending-scroll-lines -= root.scroll-step(root.pending-scroll-lines);
+                }
+            }
+        }
+    }
+
     // 根容器只做布局承载（§5.17 的唯一视觉容器是 terminal_surface）：
     // 这里保持透明、无边框，避免和 terminal_surface 形成两层圆角描边。
     background: transparent;
@@ -222,7 +262,7 @@ export component TerminalView inherits Rectangle {
                     }
                     scroll-event(event) => {
                         if (root.interactive && event.delta-y != 0) {
-                            root.scroll-lines(event.delta-y > 0 ? 3 : -3);
+                            root.enqueue-scroll(event.delta-y > 0 ? 3 : -3);
                             return accept;
                         }
                         reject
@@ -416,12 +456,13 @@ export component TerminalView inherits Rectangle {
                 jump_touch := TouchArea {
                     enabled: parent.shown;
                     clicked => {
+                        root.pending-scroll-lines = 0;
                         root.scroll-to-bottom();
                         terminal_focus.focus();
                     }
                     scroll-event(event) => {
                         if (event.delta-y != 0) {
-                            root.scroll-lines(event.delta-y > 0 ? 3 : -3);
+                            root.enqueue-scroll(event.delta-y > 0 ? 3 : -3);
                             return accept;
                         }
                         reject
@@ -492,7 +533,7 @@ export component TerminalView inherits Rectangle {
                         // 槽上的滚轮与终端内容一致（3 行/格），避免成为"滚轮死区"。
                         scroll-event(event) => {
                             if (event.delta-y != 0) {
-                                root.scroll-lines(event.delta-y > 0 ? 3 : -3);
+                                root.enqueue-scroll(event.delta-y > 0 ? 3 : -3);
                                 return accept;
                             }
                             reject
@@ -504,6 +545,7 @@ export component TerminalView inherits Rectangle {
                             if (event.kind == PointerEventKind.down) {
                                 if (event.button == PointerEventButton.left) {
                                     // 点滚动条也把键盘焦点留在终端（与点终端内容一致）。
+                                    root.pending-scroll-lines = 0;
                                     terminal_focus.focus();
                                     if (!root.scrollbar-enabled) {
                                         return;
