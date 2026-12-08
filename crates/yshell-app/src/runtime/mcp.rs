@@ -822,7 +822,7 @@ impl AppRuntime {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         let before: Vec<_> = self.tabs.iter().map(|t| t.tab_id.clone()).collect();
-        match self.open_saved_session(profile_id) {
+        match self.open_saved_session_in_new_tab(profile_id) {
             Ok(_) => {
                 let tab_id = self
                     .tabs
@@ -866,11 +866,21 @@ impl AppRuntime {
             .get("tab_id")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
+        let close_tab = request
+            .params
+            .get("close_tab")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         if let Err(error) = self.mcp_allow_control_tab(tab_id) {
             return IpcResponse::err(request.id, error.code, error.message);
         }
         match self.disconnect_tab_session(tab_id) {
-            Ok(_) => IpcResponse::ok(request.id, IpcResult::Ok),
+            Ok(_) => {
+                if close_tab {
+                    self.close_tab_immediate(tab_id);
+                }
+                IpcResponse::ok(request.id, IpcResult::Ok)
+            }
             Err(error) => IpcResponse::err(request.id, "disconnect_failed", error.to_string()),
         }
     }

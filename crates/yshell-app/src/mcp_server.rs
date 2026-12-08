@@ -272,6 +272,11 @@ fn dispatch_session_run(inbox: &McpInbox, request: IpcRequest) -> IpcResponse {
         .and_then(|v| v.as_str())
         .map(str::to_owned)
         .filter(|s| !s.is_empty());
+    let cancel_on_timeout = request
+        .params
+        .get("cancel_on_timeout")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     if !text.is_empty() {
         let write = IpcRequest {
@@ -368,6 +373,21 @@ fn dispatch_session_run(inbox: &McpInbox, request: IpcRequest) -> IpcResponse {
             break;
         }
         thread::sleep(Duration::from_millis(50));
+    }
+
+    if timed_out && cancel_on_timeout {
+        let cancel = IpcRequest {
+            id: poll_id,
+            method: yshell_mcp::METHOD_SESSION_SEND_KEY.to_owned(),
+            params: serde_json::json!({
+                "tab_id": tab_id,
+                "key": "ctrl+c",
+            }),
+            token: request.token.clone(),
+            client_id: request.client_id.clone(),
+        };
+        poll_id = poll_id.wrapping_add(1);
+        let _ = sync_handle(inbox, cancel);
     }
 
     let info = IpcRequest {

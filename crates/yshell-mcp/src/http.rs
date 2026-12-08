@@ -818,7 +818,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "session_run",
-            "Primary primitive: optionally send text (append newline by default), then wait until quiet, regex match, or timeout. Returns JSON text/timed_out/state/blocker. Requires control.",
+            "Primary primitive: optionally send text (append newline by default), then wait until quiet, regex match, or timeout. Set cancel_on_timeout=true to send Ctrl+C if timeout_ms is reached. Returns JSON text/timed_out/state/blocker. Requires control.",
             json!({
                 "type": "object",
                 "properties": {
@@ -827,7 +827,12 @@ pub fn tool_descriptors() -> Vec<Value> {
                     "append_newline": { "type": "boolean", "default": true },
                     "timeout_ms": { "type": "integer", "minimum": 100, "default": 15000 },
                     "until_quiet_ms": { "type": "integer", "minimum": 0, "default": 400 },
-                    "until_regex": { "type": "string" }
+                    "until_regex": { "type": "string" },
+                    "cancel_on_timeout": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Send Ctrl+C to abort the running remote command if timeout_ms is reached."
+                    }
                 },
                 "required": ["tab_id"]
             }),
@@ -884,10 +889,13 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "disconnect_session",
-            "Disconnect the session for a tab. Requires control.",
+            "Disconnect the session for a tab and close the tab by default (set close_tab=false to keep the disconnected tab open). Requires control.",
             json!({
                 "type": "object",
-                "properties": { "tab_id": { "type": "string" } },
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "close_tab": { "type": "boolean", "default": true }
+                },
                 "required": ["tab_id"]
             }),
         ),
