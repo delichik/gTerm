@@ -259,38 +259,46 @@ impl AppRuntime {
         self.projection()
     }
 
+    fn detach_editor_inherit_auth(&mut self) {
+        if self.editor.inherit_auth {
+            self.editor.inherit_auth = false;
+            self.editor_mirror_parent_auth();
+        }
+    }
+
     pub fn update_editor_username(&mut self, value: &str) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.username = value.to_owned();
         self.projection()
     }
 
     pub fn set_editor_auth_method_agent(&mut self) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.auth_method = EditorAuthMethod::Agent;
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
     pub fn set_editor_auth_method_password(&mut self) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.auth_method = EditorAuthMethod::Password;
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
     pub fn set_editor_auth_method_keyboard_interactive(&mut self) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.auth_method = EditorAuthMethod::KeyboardInteractive;
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
     pub fn set_editor_auth_method_private_key(&mut self) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.auth_method = EditorAuthMethod::PrivateKey;
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
     pub fn update_editor_password(&mut self, value: &str) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.password = value.to_owned();
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
@@ -305,10 +313,10 @@ impl AppRuntime {
         else {
             return self.projection();
         };
+        self.detach_editor_inherit_auth();
         self.editor.key_id = Some(entry.id.clone());
         self.editor.legacy_key_path.clear();
         self.editor.legacy_key_has_passphrase = false;
-        self.editor.inherit_auth = false;
         self.set_status_kind(
             "editor-key-selected",
             format!("Selected managed key `{}` for this session.", entry.label),
@@ -1942,8 +1950,8 @@ impl AppRuntime {
 
     // --- Authentication：Private Key 口令 ---------------------------------
     pub fn update_editor_passphrase(&mut self, value: &str) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.passphrase = value.to_owned();
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
