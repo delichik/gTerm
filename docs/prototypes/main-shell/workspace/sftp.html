@@ -358,9 +358,9 @@
   <label class="proto-theme-toggle"><input type="checkbox" id="theme-toggle" /> Dark theme</label>
 <div class="root" id="root">
     <p class="meta">
-      SFTP · 标签 <code>mode=sftp</code> 时的内容区（工作区标签，<strong>不是</strong> dock 面板）·
-      固定 <code>960×560</code> · Local | Remote 双栏。
-      与 Terminal 原位互切见 <a href="tab-bar.html">tab-bar</a>（Switch = 同标签改 mode）；分屏见 <a href="split.html">split</a>。
+      SFTP · <strong>ToolDock 面板</strong>（默认停靠 <code>BottomLeft</code>，通过终端右键「Transfer Files」或 <code>Ctrl+Shift+S</code> 展开，<strong>不是</strong>独立标签）·
+      固定 <code>960×560</code> · 面板显示即自动联动加载当前聚焦 SSH 终端（除非加载失败）。
+      停靠与 6 槽位拖拽见 <a href="../tool-dock.html">tool-dock</a>；终端右键入口见 <a href="terminal.html">terminal</a>。
       列表内<strong>就地</strong>新建/重命名（非对话框）。Stage <code>overflow-x: auto</code>。
     </p>
 
@@ -371,19 +371,21 @@
 
     <div class="tools" role="group" aria-label="Demo list states">
       <span style="align-self:center">Demo state:</span>
-      <label><input type="radio" name="demo" value="default" checked /> Default list · 默认列表</label>
+      <label><input type="radio" name="demo" value="default" checked /> Bottom dual-pane · 默认双栏</label>
       <label><input type="radio" name="demo" value="rename" /> Renaming · 重命名 <code>.env</code></label>
       <label><input type="radio" name="demo" value="new-folder" /> New folder · 新建文件夹</label>
-      <label><input type="radio" name="demo" value="local-collapsed" /> Local collapsed · 本地栏折叠</label>
+      <label><input type="radio" name="demo" value="local-collapsed" /> Side docked / Local collapsed · 侧栏单栏</label>
       <label><input type="radio" name="demo" value="drag-drop" /> Drag-drop hint · 拖放提示</label>
     </div>
 
     <div class="stage">
       <div class="frame">
-        <div class="board" id="board" role="region" aria-label="SFTP dual pane">
+        <div class="board" id="board" role="region" aria-label="SFTP dock panel">
           <div class="sftp">
             <div class="sftp-toolbar region">
               <span class="tag">A · toolbar</span>
+              <span class="lbl">SFTP · edge-01</span>
+              <span class="sep-v" aria-hidden="true"></span>
               <span class="lbl">Local</span>
               <div class="crumbs" aria-label="Local path crumbs">
                 <span class="trail">C:\Users\alice\proj</span>
@@ -394,9 +396,9 @@
                 <span>/</span><span>home</span><span>/</span><span>alice</span><span>/</span><span class="trail">proj</span>
               </div>
               <div class="toolbar-actions">
-                <span class="mute">Upload · Download</span>
                 <button type="button" class="btn btn-primary" id="newFolderBtn" title="New Folder">New Folder</button>
                 <button type="button" class="btn" id="moreBtn" aria-haspopup="true" title="More ▾">More ▾</button>
+                <button type="button" class="btn" id="closePanelBtn" title="Close SFTP panel (Ctrl+Shift+S)">×</button>
               </div>
             </div>
 
@@ -445,19 +447,19 @@
         <ul class="callouts" aria-label="Design annotations">
           <li class="callout callout-a">
             <strong>A · Toolbar 工具栏</strong>
-            Local / Remote 路径屑 · 传输 · New Folder（就地插入行）· More。无弹窗新建/重命名。
+            当前联动会话名 · Local / Remote 路径屑 · New Folder（就地插入行）· More（含 Move to 6 槽位）· <code>×</code> 关闭面板。
           </li>
           <li class="callout callout-b">
             <strong>B · Local 本地栏</strong>
-            路径条 + 列头；仅列表区域滚动，画板高度固定 560。
+            Bottom 停靠默认展开；移至 Left/Right 侧栏或窄宽时自动折叠为窄条，优先展示 Remote 栏。
           </li>
           <li class="callout callout-c">
             <strong>C · Remote 远程栏</strong>
-            演示态在 <code>..</code> 后插入新建行，或对 <code>.env</code> 行内 <code>inline-rename</code>。
+            面板显示即自动联动加载当前聚焦 SSH 终端；加载失败时面板内展示错误与 <code>Retry</code>，不强行关闭面板。
           </li>
           <li class="callout callout-d">
             <strong>Inline edit 就地编辑</strong>
-            徽章 <code>inline create</code> / <code>inline rename</code> · Enter / 点击其它处确认 · Esc 取消（新建取消则删行）；双击 = 打开/进入，不进改名。
+            徽章 <code>inline create</code> / <code>inline rename</code> · Enter / 点击其它处确认 · Esc 取消（不关闭 SFTP 面板）。
           </li>
         </ul>
       </div>
@@ -466,13 +468,13 @@
     <div class="legend">
       <strong>产品规则 · Legend</strong>
       <ul>
-        <li><strong>Rename / New Folder</strong>：列表行内输入框，<strong>不是</strong>对话框。</li>
-        <li><strong>Enter</strong> / 点击其它处确认 · <strong>Esc</strong> 取消（新建取消移除临时行）。交互式操作在「Default list」下失焦亦确认；上方 Demo 态为<strong>钉住</strong>（blur 不消失）。</li>
-        <li>右键行：Rename / New Folder / Delete / Properties · 双击行 → 打开文件 / 进入目录（不进改名）· 工具栏 New Folder。</li>
-        <li><strong>Local collapsed</strong>（status D9）：本地栏收成窄条 + 展开钮；远程栏占满剩余宽。</li>
-        <li><strong>Drag-drop</strong>：拖入远程时虚线叠层 “Drop to upload”。</li>
+        <li><strong>Dock 面板归属</strong>：默认停靠 <code>BottomLeft</code>（隐藏）；终端右键「Transfer Files」/ <code>Ctrl+Shift+S</code> / 左下图标条按钮打开或关闭（<code>×</code> 仅隐藏面板，不中断后台传输与会话目录状态）。</li>
+        <li><strong>联动加载</strong>：面板显示时自动跟随当前聚焦 SSH 终端加载；切换标签或分屏焦点自动切换内容；加载失败显示错误 + <code>Retry</code>；切到 New Tab / 本地终端显示轻量空态。</li>
+        <li><strong>Rename / New Folder</strong>：列表行内输入框，<strong>不是</strong>对话框。<strong>Enter</strong> 确认 · <strong>Esc</strong> 仅取消编辑（不关面板）。</li>
+        <li><strong>Local collapsed</strong>（status D9）：停在侧栏或手动折叠时收成窄条 + 展开钮；远程栏占满剩余宽。</li>
+        <li><strong>Drag-drop</strong>：拖入远程时虚线叠层 “Drop to upload”；全局传输队列在 <code>Transfers</code>（默认 <code>BottomRight</code>，与 SFTP 同开时左右并排）。</li>
         <li><strong>Permissions</strong>：独立 compact 窗 <a href="../../sftp-chmod/index.html">sftp-chmod</a>；八进制 + 勾选框。</li>
-        <li>Hub：<a href="../../index.html">prototypes index</a> · 整窗壳与导航见 <a href="../index.html">main-window</a>（本页仅 SFTP 内容区）。</li>
+        <li>Hub：<a href="../../index.html">prototypes index</a> · 停靠与拖拽见 <a href="../tool-dock.html">tool-dock</a> · 整壳见 <a href="../index.html">main-window</a>。</li>
       </ul>
     </div>
   </div>
