@@ -3627,8 +3627,12 @@ pub(crate) fn sync_login_step_keys(
     _m: Option<&MainWindow>,
 ) {
     w.set_edit_mode(p.editor_login_step_is_edit);
-    w.set_name_text(p.editor_login_step_name_text.clone().into());
-    w.set_keys_text(p.editor_login_step_keys_text.clone().into());
+    if w.get_name_text().as_str() != p.editor_login_step_name_text {
+        w.set_name_text(p.editor_login_step_name_text.clone().into());
+    }
+    if w.get_keys_text().as_str() != p.editor_login_step_keys_text {
+        w.set_keys_text(p.editor_login_step_keys_text.clone().into());
+    }
     w.set_tokens(p.editor_login_step_tokens);
 }
 
@@ -3638,7 +3642,9 @@ pub(crate) fn sync_login_step_wait(
     _m: Option<&MainWindow>,
 ) {
     w.set_edit_mode(p.editor_login_step_is_edit);
-    w.set_millis_text(p.editor_login_step_millis_text.clone().into());
+    if w.get_millis_text().as_str() != p.editor_login_step_millis_text {
+        w.set_millis_text(p.editor_login_step_millis_text.clone().into());
+    }
 }
 
 pub(crate) fn sync_tunnel_editor(

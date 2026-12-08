@@ -180,6 +180,7 @@ export component EditorTextArea inherits Rectangle {
         text: root.placeholder-text;
         color: Theme.text-tertiary;
         font-size: Theme.font-body;
+        font-family: root.monospace ? Theme.font-mono : Theme.font-ui;
         wrap: word-wrap;
     }
 }
@@ -1025,18 +1026,54 @@ export component SessionEditor inherits Rectangle {
                                         source-param: root.login-source-param;
                                     }
 
-                                    // 工具条固定在清单**上方**（区分 Keys / Wait 两种添加）。
+                                    // 工具条固定在清单**上方**（区分 Keys / Wait 两种添加，右侧提供选中项快捷操作）。
                                     // Inherit 下也可直接添加：第一次编辑会自动切成 Custom
                                     // （"已从父级拷贝；改动只留在本会话"）。
                                     HorizontalLayout {
                                         spacing: Theme.spacing-8;
                                         WinButton {
                                             text: @tr("Keys");
+                                            icon: "plus";
+                                            accent: true;
                                             clicked => { root.add-login-step("keys"); }
                                         }
                                         WinButton {
                                             text: @tr("Wait");
+                                            icon: "plus";
                                             clicked => { root.add-login-step("wait"); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                                        WinIconButton {
+                                            icon: "edit";
+                                            bordered: true;
+                                            enabled: root.selected-login-step >= 0 && root.selected-login-step < root.login-steps.length;
+                                            accessible-name: @tr("Edit");
+                                            tooltip-text: @tr("Edit");
+                                            clicked => { root.edit-login-step(root.selected-login-step); }
+                                        }
+                                        WinIconButton {
+                                            icon: "up";
+                                            bordered: true;
+                                            enabled: root.selected-login-step > 0 && root.selected-login-step < root.login-steps.length;
+                                            accessible-name: @tr("Move Up");
+                                            tooltip-text: @tr("Move Up");
+                                            clicked => { root.move-login-step(root.selected-login-step, root.selected-login-step - 1); }
+                                        }
+                                        WinIconButton {
+                                            icon: "chevron-down";
+                                            bordered: true;
+                                            enabled: root.selected-login-step >= 0 && root.selected-login-step < root.login-steps.length - 1;
+                                            accessible-name: @tr("Move Down");
+                                            tooltip-text: @tr("Move Down");
+                                            clicked => { root.move-login-step(root.selected-login-step, root.selected-login-step + 1); }
+                                        }
+                                        WinIconButton {
+                                            icon: "trash";
+                                            bordered: true;
+                                            enabled: root.selected-login-step >= 0 && root.selected-login-step < root.login-steps.length;
+                                            accessible-name: @tr("Delete");
+                                            tooltip-text: @tr("Delete");
+                                            clicked => { root.delete-login-step(root.selected-login-step); }
                                         }
                                     }
 
@@ -1072,20 +1109,38 @@ export component SessionEditor inherits Rectangle {
 
                                                 for step[i] in root.login-steps : Rectangle {
                                                     width: parent.width;
-                                                    // 原型 `.step` / `--row-h` = 2×ctrl-h
-                                                    height: Theme.control-height * 2;
-                                                    background: i == root.selected-login-step ? Theme.subtle-selected
+                                                    height: 48px;
+                                                    background: i == root.drag-over && root.drag-from >= 0 && root.drag-over != root.drag-from ? Theme.accent-soft
+                                                        : i == root.selected-login-step ? Theme.subtle-selected
                                                         : step_touch.pressed ? Theme.subtle-pressed
                                                         : step_touch.has-hover ? Theme.subtle-hover
-                                                        : i == root.drag-over && root.drag-from >= 0 ? Theme.accent-soft
                                                         : transparent;
                                                     animate background { duration: Theme.duration-faster; easing: ease-out; }
+
+                                                    // 底部分隔线
+                                                    Rectangle {
+                                                        x: 0px;
+                                                        y: parent.height - 1px;
+                                                        width: parent.width;
+                                                        height: 1px;
+                                                        background: Theme.layer-stroke;
+                                                    }
+
+                                                    // 拖拽落点指示线
+                                                    if i == root.drag-over && root.drag-from >= 0 && root.drag-over != root.drag-from : Rectangle {
+                                                        x: Theme.spacing-8;
+                                                        y: root.drag-over > root.drag-from ? parent.height - 2px : 0px;
+                                                        width: max(0px, parent.width - 2 * Theme.spacing-8);
+                                                        height: 2px;
+                                                        border-radius: 1px;
+                                                        background: Theme.accent;
+                                                    }
 
                                                     Rectangle {
                                                         x: 4px;
                                                         y: (parent.height - self.height) / 2;
                                                         width: 3px;
-                                                        height: i == root.selected-login-step ? 16px : 6px;
+                                                        height: i == root.selected-login-step ? 18px : 6px;
                                                         opacity: i == root.selected-login-step ? 1.0 : 0.0;
                                                         border-radius: 2px;
                                                         background: Theme.accent;
@@ -1118,16 +1173,17 @@ export component SessionEditor inherits Rectangle {
                                                         }
 
                                                         Rectangle {
-                                                            width: 48px;
-                                                            height: 20px;
+                                                            width: 56px;
+                                                            height: 22px;
+                                                            y: (parent.height - self.height) / 2;
                                                             border-radius: Theme.radius-control;
                                                             border-width: 1px;
-                                                            border-color: Theme.control-stroke;
-                                                            background: Theme.subtle-hover;
+                                                            border-color: step.kind == "wait" ? Theme.control-stroke : Theme.accent;
+                                                            background: step.kind == "wait" ? Theme.subtle-hover : Theme.accent-soft;
 
                                                             Text {
                                                                 text: root.kind-tag(step.kind);
-                                                                color: Theme.text-primary;
+                                                                color: step.kind == "wait" ? Theme.text-secondary : Theme.accent;
                                                                 font-size: Theme.font-caption;
                                                                 font-weight: Theme.weight-semibold;
                                                                 width: parent.width;
@@ -1137,21 +1193,35 @@ export component SessionEditor inherits Rectangle {
                                                             }
                                                         }
 
-                                                        Text {
-                                                            text: step.name != "" ? step.name : step.detail;
-                                                            color: step.name != "" ? Theme.text-primary : Theme.text-tertiary;
-                                                            font-size: Theme.font-body;
-                                                            font-family: step.name != "" ? Theme.font-ui : Theme.font-mono;
-                                                            vertical-alignment: center;
+                                                        VerticalLayout {
                                                             horizontal-stretch: 1;
-                                                            wrap: no-wrap;
-                                                            overflow: elide;
+                                                            alignment: center;
+                                                            spacing: 2px;
+
+                                                            if step.name != "" : Text {
+                                                                text: step.name;
+                                                                color: Theme.text-primary;
+                                                                font-size: Theme.font-body;
+                                                                font-weight: Theme.weight-semibold;
+                                                                wrap: no-wrap;
+                                                                overflow: elide;
+                                                            }
+
+                                                            Text {
+                                                                text: step.detail;
+                                                                color: step.name != "" ? Theme.text-tertiary : Theme.text-primary;
+                                                                font-size: step.name != "" ? Theme.font-caption : Theme.font-body;
+                                                                font-family: step.kind == "wait" ? Theme.font-ui : Theme.font-mono;
+                                                                wrap: no-wrap;
+                                                                overflow: elide;
+                                                            }
                                                         }
                                                     }
 
                                                     step_touch := TouchArea {
                                                         pointer-event(event) => {
                                                             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                                                                root.select-login-step(i);
                                                                 root.login-menu-index = i;
                                                                 root.menu-x = step_touch.absolute-position.x - root.absolute-position.x + step_touch.mouse-x;
                                                                 root.menu-y = step_touch.absolute-position.y - root.absolute-position.y + step_touch.mouse-y;
@@ -1162,9 +1232,9 @@ export component SessionEditor inherits Rectangle {
                                                                 root.drag-from = i;
                                                                 root.drag-over = i;
                                                             } else if (event.kind == PointerEventKind.move && root.drag-from >= 0) {
-                                                                // 拖动中被按下的行持续收到事件；按相对位移换算目标行（行高 2×ctrl-h）。
+                                                                // 拖动中被按下的行持续收到事件；按相对位移换算目标行（行高 48px）。
                                                                 root.drag-over = root.clamp-index(
-                                                                    root.drag-from + Math.floor((step_touch.mouse-y + Theme.control-height) / (Theme.control-height * 2)),
+                                                                    root.drag-from + Math.floor((step_touch.mouse-y + 24px) / 48px),
                                                                     root.login-steps.length,
                                                                 );
                                                             } else if (event.kind == PointerEventKind.up) {
@@ -1178,6 +1248,11 @@ export component SessionEditor inherits Rectangle {
                                                         clicked => {
                                                             root.select-login-step(i);
                                                             root.login-menu-open = false;
+                                                        }
+                                                        double-clicked => {
+                                                            root.select-login-step(i);
+                                                            root.login-menu-open = false;
+                                                            root.edit-login-step(i);
                                                         }
                                                     }
                                                 }
@@ -1522,6 +1597,15 @@ export component SessionEditor inherits Rectangle {
     }
 
     // --- 行右键菜单（页根层叠层，避免被清单裁剪）----------------------------
+    if root.login-menu-open || root.tunnel-menu-open : TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => {
+            root.login-menu-open = false;
+            root.tunnel-menu-open = false;
+        }
+    }
+
     if root.login-menu-open : LoginStepMenu {
         x: Math.min(root.menu-x, root.width - self.width - Theme.spacing-4);
         y: Math.min(root.menu-y, root.height - self.height - Theme.spacing-4);
