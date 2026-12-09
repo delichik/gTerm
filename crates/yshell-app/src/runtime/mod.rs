@@ -133,6 +133,7 @@ pub use panels::TunnelRowData;
 pub use projection::AppProjection;
 pub use projection::PanelFrameData;
 pub use projection::SplitHandleData;
+pub use projection::StripeButtonData;
 pub(crate) use proxies::is_legacy_proxy_profile_id;
 pub(crate) use proxies::proxy_protocol_display;
 pub(crate) use proxies::proxy_protocol_index;

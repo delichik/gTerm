@@ -57,10 +57,25 @@ pub(crate) struct SftpTabState {
 }
 
 impl AppRuntime {
-    /// Whether `tab_id` is currently a SFTP tab.
+    /// Whether `tab_id` is currently a legacy SFTP tab (D40 removes SFTP tabs).
     pub(crate) fn is_sftp_tab(&self, tab_id: &str) -> bool {
         self.tab_index(tab_id)
             .is_some_and(|index| self.tabs[index].is_sftp())
+    }
+
+    /// Whether `tab_id` is a remote SSH tab that can drive the SFTP Dock panel.
+    pub(crate) fn tab_supports_sftp(&self, tab_id: &str) -> bool {
+        let Some(session_key) = self.sftp_tab_session_key(tab_id) else {
+            return false;
+        };
+        self.sessions
+            .get(&session_key)
+            .is_some_and(|runtime| !runtime.is_local())
+    }
+
+    /// Whether the SFTP Dock panel is currently open and linked to `tab_id`.
+    pub(crate) fn sftp_dock_linked_for(&self, tab_id: &str) -> bool {
+        self.panel_visible(yshell_config::PanelId::Sftp) && self.tab_supports_sftp(tab_id)
     }
 
     fn sftp_tab_session_key(&self, tab_id: &str) -> Option<String> {
@@ -68,12 +83,12 @@ impl AppRuntime {
             .and_then(|index| self.tabs[index].session_id().map(str::to_owned))
     }
 
-    /// Settings → SFTP 的「显示隐藏文件」默认值；新 SFTP 标签继承它。
+    /// Settings → SFTP 的「显示隐藏文件」默认值；新 SFTP 会话状态继承它。
     pub(crate) fn default_sftp_show_hidden(&self) -> bool {
         self.config_document.sftp.show_hidden
     }
 
-    /// Creates the parked state for a new SFTP tab (local listing included).
+    /// Creates the parked state for a tab's SFTP view (local listing included).
     fn fresh_sftp_tab_state(&self, tab_id: &str) -> SftpTabState {
         let session_key = self.sftp_tab_session_key(tab_id);
         let session = match &session_key {
@@ -170,20 +185,19 @@ impl AppRuntime {
         self.local_pane = state.local.clone();
     }
 
-    /// Parks the focused SFTP tab's live mirrors into `sftp_tab_states`.
+    /// Parks the focused tab's live SFTP mirrors into `sftp_tab_states`.
     pub(crate) fn park_active_sftp_tab(&mut self) {
         let Some(tab_id) = self.active_tab_id.clone() else {
             return;
         };
-        if !self.is_sftp_tab(&tab_id) {
+        if !self.tab_supports_sftp(&tab_id) || !self.sftp_tab_states.contains_key(&tab_id) {
             return;
         }
         let state = self.capture_live_sftp_state();
         self.sftp_tab_states.insert(tab_id, state);
     }
 
-    /// Restores a parked SFTP tab into the live mirrors. Returns false when
-    /// the tab has no parked state.
+    /// Restores a parked tab's SFTP state into the live mirrors.
     pub(crate) fn restore_sftp_tab(&mut self, tab_id: &str) -> bool {
         let Some(state) = self.sftp_tab_states.get(tab_id).cloned() else {
             return false;
@@ -192,8 +206,24 @@ impl AppRuntime {
         true
     }
 
-    /// After `active_tab_id` changes, restore the active SFTP tab's mirrors or
-    /// clear them for New Tab / Terminal pages.
+    /// Called when the SFTP Dock panel transitions between visible and hidden.
+    pub(crate) fn on_sftp_dock_visibility_changed(&mut self, visible: bool) {
+        if visible {
+            self.refresh_active_view_mirrors();
+        } else {
+            self.park_active_sftp_tab();
+            self.sftp_listing_pending = false;
+        }
+    }
+
+    /// Terminal right-click "Transfer Files" / `Ctrl+Shift+S` / Session > File Transfer:
+    /// toggles the SFTP Dock panel (default `BottomLeft`), auto-linking to the active SSH tab.
+    pub fn toggle_sftp_panel(&mut self) -> AppResult<AppProjection> {
+        self.toggle_panel_visible(yshell_config::PanelId::Sftp)
+    }
+
+    /// After `active_tab_id` or SFTP Dock visibility changes, auto-link and load
+    /// the active SSH terminal's SFTP view when the SFTP Dock panel is visible.
     pub(crate) fn refresh_active_view_mirrors(&mut self) {
         let Some(tab_id) = self.active_tab_id.clone() else {
             self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
@@ -201,11 +231,16 @@ impl AppRuntime {
             self.sftp_listing_pending = false;
             return;
         };
-        if self.is_sftp_tab(&tab_id) {
+        if self.sftp_dock_linked_for(&tab_id) {
+            self.ensure_sftp_tab_state(&tab_id);
             self.restore_sftp_tab(&tab_id);
             if let Some(session_key) = self.sftp_tab_session_key(&tab_id) {
                 let _ = self.sync_sftp_lifecycle_for_session(&session_key, false);
-                if matches!(self.sftp_listing, SftpListingState::ConnectReal) {
+                let connected = self
+                    .sessions
+                    .get(&session_key)
+                    .is_some_and(|runtime| runtime.state == yshell_core::SessionState::Connected);
+                if connected && matches!(self.sftp_listing, SftpListingState::ConnectReal) {
                     self.sftp_listing_pending = true;
                 }
             }
@@ -216,7 +251,7 @@ impl AppRuntime {
         }
     }
 
-    /// Drops the parked state and live client when an SFTP tab closes.
+    /// Drops the parked state and live client when a tab closes.
     pub(crate) fn drop_sftp_tab_state(&mut self, tab_id: &str) {
         self.sftp_tab_states.remove(tab_id);
         if let Some(session_key) = self.sftp_tab_session_key(tab_id) {
@@ -236,10 +271,11 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// Marks an SFTP tab connected. The focused tab updates the live mirrors;
-    /// background tabs only update their parked state.
+    /// Marks a tab's SFTP state connected. When the SFTP Dock is visible on this
+    /// tab, immediately syncs and queues directory loading.
     pub(crate) fn mark_sftp_tab_connected(&mut self, tab_id: &str, session_key: &str) {
-        if self.active_tab_id.as_deref() == Some(tab_id) {
+        if self.active_tab_id.as_deref() == Some(tab_id) && self.sftp_dock_linked_for(tab_id) {
+            self.ensure_sftp_tab_state(tab_id);
             let _ = self.sync_sftp_lifecycle_for_session(session_key, true);
             self.park_active_sftp_tab();
             return;
@@ -263,7 +299,7 @@ impl AppRuntime {
     pub(crate) fn sftp_tab_id_for_session(&self, session_key: &str) -> Option<String> {
         self.tabs
             .iter()
-            .find(|tab| tab.is_sftp() && tab.session_id() == Some(session_key))
+            .find(|tab| tab.session_id() == Some(session_key))
             .map(|tab| tab.tab_id.clone())
     }
 
@@ -1094,7 +1130,7 @@ impl AppRuntime {
         let Some(tab_id) = self.active_tab_id.clone() else {
             return false;
         };
-        if !self.is_sftp_tab(&tab_id) {
+        if !self.sftp_dock_linked_for(&tab_id) {
             return false;
         }
         let Some(session_key) = self.sftp_tab_session_key(&tab_id) else {
@@ -1268,7 +1304,7 @@ impl AppRuntime {
         ) else {
             return false;
         };
-        self.is_sftp_tab(tab_id)
+        self.sftp_dock_linked_for(tab_id)
             && control.listing_in_flight_for(session_key, tab_id, &self.sftp_path)
     }
 
@@ -1334,7 +1370,7 @@ impl AppRuntime {
         let Some(tab_id) = self.active_tab_id.clone() else {
             return;
         };
-        if !self.is_sftp_tab(&tab_id) {
+        if !self.sftp_dock_linked_for(&tab_id) {
             return;
         }
         let Some(session_key) = self.sftp_tab_session_key(&tab_id) else {

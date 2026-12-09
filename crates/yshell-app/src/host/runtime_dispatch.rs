@@ -1519,6 +1519,25 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             let result = match action.as_str() {
                 "move-left" => runtime.move_panel(panel, yshell_config::PanelSide::Left, None),
                 "move-right" => runtime.move_panel(panel, yshell_config::PanelSide::Right, None),
+                "move-bottom" => runtime.move_panel(panel, yshell_config::PanelSide::Bottom, None),
+                "move-left-top" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::LeftTop)
+                }
+                "move-left-bottom" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::LeftBottom)
+                }
+                "move-bottom-left" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::BottomLeft)
+                }
+                "move-right-top" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::RightTop)
+                }
+                "move-right-bottom" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::RightBottom)
+                }
+                "move-bottom-right" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::BottomRight)
+                }
                 "collapse" => runtime.set_panel_collapsed(panel, true),
                 "expand" => runtime.set_panel_collapsed(panel, false),
                 "collapse-toggle" => runtime.toggle_panel_collapsed(panel),
@@ -1738,6 +1757,7 @@ fn panel_side_from_str(side: &str) -> Option<yshell_config::PanelSide> {
     match side {
         "left" => Some(yshell_config::PanelSide::Left),
         "right" => Some(yshell_config::PanelSide::Right),
+        "bottom" => Some(yshell_config::PanelSide::Bottom),
         _ => None,
     }
 }

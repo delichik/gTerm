@@ -15,16 +15,13 @@ use crate::session_runtime::SessionViewMode;
 use super::*;
 
 impl AppRuntime {
-    /// Terminal content/tab menu: convert the focused tab to SFTP.
+    /// Terminal context menu "Transfer Files" / Session > File Transfer / `Ctrl+Shift+S`:
+    /// D40 toggles the SFTP Dock panel (default `BottomLeft`) instead of replacing the terminal tab.
     pub fn switch_active_tab_to_sftp(&mut self) -> AppResult<AppProjection> {
-        let tab_id = self
-            .active_tab_id
-            .clone()
-            .ok_or_else(|| AppError::new("no active tab to convert"))?;
-        self.switch_tab_to_sftp(&tab_id)
+        self.toggle_sftp_panel()
     }
 
-    /// SFTP content/tab menu: convert the focused tab to Terminal.
+    /// Legacy SFTP-to-Terminal conversion (D40 removes SFTP tabs; kept for compatibility).
     pub fn switch_active_tab_to_terminal(&mut self) -> AppResult<AppProjection> {
         let tab_id = self
             .active_tab_id
