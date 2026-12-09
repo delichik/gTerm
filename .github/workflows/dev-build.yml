@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: dev-build-${{ github.ref }}
@@ -91,6 +92,8 @@ jobs:
     with:
       retention-days: 90
       platforms: ${{ needs.plan.outputs.platforms }}
+      save-cache: true
+      fast-dev-profile: true
 
   draft:
     name: Draft release
@@ -159,3 +162,42 @@ jobs:
             xattr -dr com.apple.quarantine /Applications/gTerm.app
             ```
           files: upload/*
+
+      # Keep only the newest cache per built platform on this branch so repeated
+      # Cargo.lock / toolchain changes do not accumulate toward the 10 GB quota.
+      - name: Prune superseded branch caches
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORMS: ${{ needs.plan.outputs.platforms }}
+        run: |
+          set -euo pipefail
+          caches=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" \
+            --jq '.actions_caches[]' | jq -s '.')
+          while IFS= read -r platform; do
+            [ -n "$platform" ] || continue
+            prefix="v0-rust-package-${platform}-"
+            stale_ids=$(printf '%s' "$caches" | jq -r \
+              --arg ref "$GITHUB_REF" \
+              --arg prefix "$prefix" '
+              [ .[]
+                | select(.ref == $ref and (.key | startswith($prefix)))
+              ]
+              | sort_by(.created_at)
+              | reverse
+              | .[1:][]
+              | "\(.id)\t\(.key)"
+            ')
+            if [ -z "$stale_ids" ]; then
+              echo "No superseded caches for ${prefix} on ${GITHUB_REF}."
+              continue
+            fi
+            while IFS=$'\t' read -r id key; do
+              [ -n "$id" ] || continue
+              if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${id}"; then
+                echo "Deleted superseded cache ${id} (${key})."
+              else
+                echo "::warning::Failed to delete cache ${id} (${key}); continuing."
+              fi
+            done <<< "$stale_ids"
+          done < <(printf '%s' "$PLATFORMS" | jq -r '.[]')

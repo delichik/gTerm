@@ -21,6 +21,18 @@ on:
         required: false
         type: string
         default: '["windows-x86_64","macos-x86_64","macos-aarch64","linux-x86_64"]'
+      save-cache:
+        description: Whether to save updated rust-cache entries after building.
+        required: false
+        type: boolean
+        default: true
+      fast-dev-profile:
+        description: >-
+          Override release profile to thin LTO and 16 codegen units for faster
+          dev builds (leaves fat LTO enabled for official releases).
+        required: false
+        type: boolean
+        default: false
     secrets:
       MACOS_CERT_P12_BASE64:
         required: false
@@ -81,11 +93,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Configure dev release profile
+        if: inputs.fast-dev-profile
+        shell: bash
+        run: |
+          echo "CARGO_PROFILE_RELEASE_LTO=thin" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+
       - name: Set up build environment
         uses: ./.github/actions/setup-build-env
         with:
           targets: ${{ matrix.target }}
           cache-key: package-${{ matrix.platform }}
+          cache-save-if: ${{ inputs.save-cache }}
           # rpmbuild for the rpm package; deb uses cargo-deb below.
           extra-linux-packages: ${{ runner.os == 'Linux' && 'rpm' || '' }}
 

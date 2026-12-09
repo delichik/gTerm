@@ -41,6 +41,7 @@ jobs:
     secrets: inherit
     with:
       retention-days: 90
+      save-cache: false
 
   publish:
     name: Publish GitHub release

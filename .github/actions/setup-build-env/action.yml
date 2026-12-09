@@ -5,6 +5,10 @@ description: >-
   `cargo xtask` runs against the same environment locally and in CI.
 
 inputs:
+  toolchain:
+    description: Rustup toolchain version to install (pinned to avoid cache churn on upstream releases).
+    required: false
+    default: "1.100.1"
   targets:
     description: Space or comma separated Rust target triples to install.
     required: false
@@ -17,16 +21,28 @@ inputs:
     description: Extra apt packages for this job, e.g. rpm for rpm packages.
     required: false
     default: ""
+  install-system-deps:
+    description: Whether to install OS-level build dependencies (Linux apt / Windows choco).
+    required: false
+    default: "true"
+  cache:
+    description: Whether to restore and/or save cargo and target directories with rust-cache.
+    required: false
+    default: "true"
   cache-key:
-    description: Extra cache key component, e.g. the job name.
+    description: Shared cache key passed to Swatinem/rust-cache (falls back to job id when empty).
     required: false
     default: ""
+  cache-save-if:
+    description: Whether Swatinem/rust-cache should save a new cache on success.
+    required: false
+    default: "true"
 
 runs:
   using: composite
   steps:
     - name: Install Linux system dependencies
-      if: runner.os == 'Linux'
+      if: runner.os == 'Linux' && inputs.install-system-deps == 'true'
       shell: bash
       run: |
         sudo apt-get update
@@ -37,7 +53,7 @@ runs:
           ${{ inputs.extra-linux-packages }}
 
     - name: Install Windows build prerequisites
-      if: runner.os == 'Windows'
+      if: runner.os == 'Windows' && inputs.install-system-deps == 'true'
       shell: pwsh
       run: |
         # ssh2 uses vendored OpenSSL, which needs Perl and NASM on Windows.
@@ -51,12 +67,15 @@ runs:
         }
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@master
       with:
+        toolchain: ${{ inputs.toolchain }}
         targets: ${{ inputs.targets }}
         components: ${{ inputs.components }}
 
     - name: Cache cargo and target directories
+      if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@v2
       with:
-        key: ${{ inputs.cache-key }}
+        shared-key: ${{ inputs.cache-key }}
+        save-if: ${{ inputs.cache-save-if }}

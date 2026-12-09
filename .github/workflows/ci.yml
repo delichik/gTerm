@@ -27,14 +27,15 @@ jobs:
         uses: ./.github/actions/setup-build-env
         with:
           components: rustfmt
-          cache-key: fmt
+          install-system-deps: "false"
+          cache: "false"
 
       - name: Verify Cargo.lock is up to date
         shell: bash
         run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Check formatting
-        run: cargo xtask fmt
+        run: cargo fmt --all --check
 
   lint:
     name: Clippy
@@ -64,7 +65,8 @@ jobs:
       - name: Set up build environment
         uses: ./.github/actions/setup-build-env
         with:
-          cache-key: deny
+          install-system-deps: "false"
+          cache: "false"
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
@@ -72,4 +74,4 @@ jobs:
           tool: cargo-deny
 
       - name: Run cargo-deny
-        run: cargo xtask deny
+        run: cargo deny check

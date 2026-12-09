@@ -52,9 +52,9 @@ cargo xtask doctor    # 当前机器有哪些工具、能出哪些格式
 
 | 任务 | 内容 |
 |---|---|
-| `fmt` | 校验 `Cargo.lock` 是否最新，然后 `cargo xtask fmt` |
-| `lint` | `cargo xtask lint`（clippy `-D warnings`，Linux 需要 X11/XCB 开发包） |
-| `deny` | `taiki-e/install-action` 安装 cargo-deny，`cargo xtask deny` |
+| `fmt` | 校验 `Cargo.lock` 是否最新，然后 `cargo fmt --all --check`（跳过系统构建依赖安装与 target 缓存） |
+| `lint` | `cargo xtask lint`（clippy `-D warnings`，Linux 需要 X11/XCB 开发包，使用 `shared-key: lint` 缓存） |
+| `deny` | `taiki-e/install-action` 安装 cargo-deny，`cargo deny check`（跳过系统构建依赖安装与 target 缓存） |
 
 > 说明：`deny` 目前会因**既有依赖**的许可/公告告警失败（Slint 的
 > `GPL-3.0-only OR LicenseRef-Slint-*`、`clipboard-win`/`error-code` 的 BSL-1.0、
@@ -64,7 +64,7 @@ cargo xtask doctor    # 当前机器有哪些工具、能出哪些格式
 
 ## 4. `build-artifacts.yml`（可复用）
 
-仅支持 `workflow_call`（由 `release.yml` 与 `dev-build.yml` 调用）。输入：`retention-days`、`platforms`（目标平台 JSON 数组）。
+仅支持 `workflow_call`（由 `release.yml` 与 `dev-build.yml` 调用）。输入：`retention-days`、`platforms`（目标平台 JSON 数组）、`save-cache`（是否在构建成功后保存新缓存，默认 `true`）、`fast-dev-profile`（是否将 release 配置覆盖为 `thin` LTO + 16 CGU 以加快 dev 构建，默认 `false`）。
 
 矩阵（4 个目标）分别执行：
 
@@ -86,15 +86,15 @@ cargo xtask dist --target <triple> --platform <slug> --formats <list>
 
 ### 缓存
 
-`setup-build-env` 用 `Swatinem/rust-cache` 缓存 `~/.cargo`（registry、git 依赖）和
-`target` 里的**第三方依赖**产物。key 由 rustc 版本、仓库内所有
-`Cargo.toml`/`Cargo.lock`/`.cargo/config.toml` 的哈希等组成，并用旧 `Cargo.lock` 的缓存
-做回退。
+`setup-build-env` 固定安装 `1.100.1` 工具链（避免 upstream 自动发版导致全平台缓存同时穿透），
+并用 `Swatinem/rust-cache@v2`（通过 `shared-key` 避免与 `github.job` 重复拼接）缓存
+`~/.cargo`（registry、git 依赖）和 `target` 里的**第三方依赖**产物。key 由 rustc 版本、
+相关构建环境变量（含 `CARGO_PROFILE_RELEASE_*`）以及仓库内所有
+`Cargo.toml`/`Cargo.lock`/`.cargo/config.toml` 的哈希等组成，并用前缀回退键恢复旧缓存。
 
 它**不缓存本仓库自己的 crate**（保存前会把非依赖产物删掉）：cargo 用源文件 mtime
 判断 workspace crate 是否需要重编，而 `actions/checkout` 给每个文件新的 mtime，所以每次
-构建都会重新编译本仓库的 crate（UI、终端等）。命中缓存省下的是第三方依赖那部分，实测
-Windows 打包从约 21 分钟降到约 9 分钟。
+构建都会重新编译本仓库的 crate（UI、终端等）。
 
 两个限制：GitHub 默认每仓库 10 GB 缓存上限（按最近使用淘汰，超了会触发
 cache thrashing）；缓存按分支隔离，只有当前分支和默认分支（`main`）的缓存能被恢复，
@@ -105,6 +105,7 @@ cache thrashing）；缓存按分支隔离，只有当前分支和默认分支�
 触发：**仅 push `v*.*.*` tag**，且 `verify` 任务会校验该 tag 指向的提交必须位于 `origin/main` 分支上，否则直接失败退出。
 
 - tag 名含 `-`（如 `v0.2.0-rc.1`）时自动标记为 prerelease；
+- 保持 `Cargo.toml` 的 `lto = "fat"` + `codegen-units = 1` 正式发布优化，并传入 `save-cache: false`（一次性 tag 缓存不可被其他分支或后续 tag 恢复，避免白占配额）；
 - 发布任务会把全平台便携包、安装包和 `SHA256SUMS.txt` 一起附加到 Release。
 
 ## 6. `dev-build.yml`
@@ -116,14 +117,15 @@ cache thrashing）；缓存按分支隔离，只有当前分支和默认分支�
 | 任务 | 内容 |
 |---|---|
 | `plan` | 校验分支为 `dev` 或 `dev/**`，计算目标平台与草稿名称 |
-| `build` | 复用 `build-artifacts.yml`，构建所选平台的产物（`retention-days: 90`） |
-| `draft` | 汇总产物后刷新该分支对应的 draft release（`dev` 用 `Dev build (draft)`，`dev/**` 用 `Dev build (<branch>, draft)`） |
+| `build` | 复用 `build-artifacts.yml`，开启 `save-cache: true` 与 `fast-dev-profile: true`（`CARGO_PROFILE_RELEASE_LTO=thin`、`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`），构建所选平台产物（`retention-days: 90`） |
+| `draft` | 汇总产物后刷新该分支对应的 draft release（`dev` 用 `Dev build (draft)`，`dev/**` 用 `Dev build (<branch>, draft)`），并在最后清理当前分支各已构建平台的旧缓存（每个平台仅保留最新一份） |
 
 行为要点：
 
 - **不发布、不打 tag**：`tag_name` 只是「拟用 tag 名」，GitHub 只有在手动 Publish 该
   draft 时才真正创建这个 tag；
 - 每次运行先删掉同分支拟用 tag 的旧 draft（连同其资产）再重建，所以草稿不会随构建累积；
+- `draft` 末尾清理旧缓存后，同一分支每个平台只保留最新一条缓存，避免 `Cargo.lock` 变更导致缓存逼近 10 GB 上限；
 - 产物同时保留为本次 Actions run 的 artifact，可直接在 Actions 页面下载；
 - 想转成正式发布：在 Releases 页面编辑该 draft、确认 tag 名与说明后手动 Publish。
 
