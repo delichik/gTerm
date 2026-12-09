@@ -30,8 +30,9 @@ use crate::error::{AppError, AppResult};
 use crate::runtime::{
     AppProjection, AppRuntime, AuthKeyOptionData, AuthPromptQuestionData, HostKeyGroupData,
     PanelFrameData as RuntimePanelFrameData, PrivateKeyRowData, ProxyProfileOptionData,
-    ProxyRowData, SftpCrumbData, SftpRowData, SplitHandleData as RuntimeSplitHandleData, TabData,
-    ThemeFieldAction, ThemeManagerRowData, TransferRowData, TriStateFieldData, TunnelRowData,
+    ProxyRowData, SftpCrumbData, SftpRowData, SplitHandleData as RuntimeSplitHandleData,
+    StripeButtonData as RuntimeStripeButtonData, TabData, ThemeFieldAction, ThemeManagerRowData,
+    TransferRowData, TriStateFieldData, TunnelRowData,
 };
 
 pub(crate) mod generated_ui {
@@ -43,8 +44,8 @@ use generated_ui::{
     AuthKeyOption, AuthKeyboardPrompt, FileCrumb, FileRow, FindAcrossMatchRow, HostKeyEntry,
     HostKeyGroup, MainWindow, Palette, PanelFrameData, PrivateKeyRow, ProxyProfileOption, ProxyRow,
     QuickConnectRow, SessionTreeRow, SftpPaneData, SftpTransferRow, SplitHandleData,
-    TerminalScrollInfo, Theme, ThemeManagerRow, TriStateField, TunnelRow, WorkspacePaneLeaf,
-    WorkspaceSplitter, WorkspaceTab,
+    StripeButtonData, TerminalScrollInfo, Theme, ThemeManagerRow, TriStateField, TunnelRow,
+    WorkspacePaneLeaf, WorkspaceSplitter, WorkspaceTab,
 };
 
 /// Keeps the pixel-rendered terminal surface in sync with the runtime.
@@ -3112,6 +3113,30 @@ pub(crate) fn wire_callbacks(
     let weak = window.as_weak();
     let runtime_ref = Rc::clone(&runtime);
     let surface = surface_source.clone();
+    window.on_expand_all_saved_folders(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let projection = runtime_ref.borrow_mut().expand_all_saved_folders();
+        apply_projection(&window, &projection);
+        surface.refresh(&window);
+    });
+
+    let weak = window.as_weak();
+    let runtime_ref = Rc::clone(&runtime);
+    let surface = surface_source.clone();
+    window.on_collapse_all_saved_folders(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let projection = runtime_ref.borrow_mut().collapse_all_saved_folders();
+        apply_projection(&window, &projection);
+        surface.refresh(&window);
+    });
+
+    let weak = window.as_weak();
+    let runtime_ref = Rc::clone(&runtime);
+    let surface = surface_source.clone();
     window.on_load_selected_saved_session_into_editor(move || {
         let Some(window) = weak.upgrade() else {
             return;
@@ -4253,6 +4278,25 @@ pub(crate) fn wire_callbacks(
                 Some(panel) => match action.as_ref() {
                     "move-left" => runtime.move_panel(panel, PanelSide::Left, None),
                     "move-right" => runtime.move_panel(panel, PanelSide::Right, None),
+                    "move-bottom" => runtime.move_panel(panel, PanelSide::Bottom, None),
+                    "move-left-top" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::LeftTop)
+                    }
+                    "move-left-bottom" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::LeftBottom)
+                    }
+                    "move-bottom-left" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::BottomLeft)
+                    }
+                    "move-right-top" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::RightTop)
+                    }
+                    "move-right-bottom" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::RightBottom)
+                    }
+                    "move-bottom-right" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::BottomRight)
+                    }
                     "collapse" => runtime.set_panel_collapsed(panel, true),
                     "expand" => runtime.set_panel_collapsed(panel, false),
                     "collapse-toggle" => runtime.toggle_panel_collapsed(panel),
@@ -5358,6 +5402,34 @@ pub(crate) fn frame_image(frame: &yshell_terminal::TerminalFrame) -> slint::Imag
     ))
 }
 
+/// Whether the window's current layout must **not** be reported as the PTY
+/// grid.
+///
+/// When a window is minimized (Windows reports a 0×0 / tiny client area), the
+/// Slint layout collapses and the terminal viewport degenerates to the minimum
+/// grid (20×4). Pushing that to the PTY makes the shell / TUI reflow into a tiny
+/// area that stays tiny after restore (existing output is not re-wrapped back).
+/// Keep the last good size until the window is restored instead.
+pub(crate) fn viewport_sync_suspended(window: &slint::Window) -> bool {
+    use slint::winit_030::WinitWindowAccessor;
+
+    if window.is_minimized() {
+        return true;
+    }
+    let size = window.size();
+    if size.width == 0 || size.height == 0 {
+        return true;
+    }
+    let mut winit_suspended = false;
+    let _ = window.with_winit_window(|winit_window| {
+        let inner = winit_window.inner_size();
+        if winit_window.is_minimized().unwrap_or(false) || inner.width == 0 || inner.height == 0 {
+            winit_suspended = true;
+        }
+    });
+    winit_suspended
+}
+
 /// Map a logical-pixel viewport onto terminal columns/rows.
 ///
 /// `cell_size` is in **physical** pixels (the renderer rasterizes at
@@ -6439,7 +6511,7 @@ fn set_auth_challenge_prompts_if_changed(window: &MainWindow, prompts: &[AuthPro
     )));
 }
 
-fn session_tree_row_from(row: &crate::runtime::SessionTreeRow) -> SessionTreeRow {
+pub(crate) fn session_tree_row_from(row: &crate::runtime::SessionTreeRow) -> SessionTreeRow {
     SessionTreeRow {
         kind: row.kind.clone().into(),
         depth: row.depth,
@@ -6461,7 +6533,7 @@ fn session_tree_row_from(row: &crate::runtime::SessionTreeRow) -> SessionTreeRow
 /// (`i-slint-core` `window.rs`: `click_state.reset()`), which turns a
 /// double-click into two single clicks — i.e. "double-click a session to open
 /// it" stops working.
-fn session_tree_row_matches(
+pub(crate) fn session_tree_row_matches(
     current: &SessionTreeRow,
     next: &crate::runtime::SessionTreeRow,
 ) -> bool {
@@ -6594,6 +6666,7 @@ fn panel_side_from_str(side: &str) -> Option<PanelSide> {
     match side {
         "left" => Some(PanelSide::Left),
         "right" => Some(PanelSide::Right),
+        "bottom" => Some(PanelSide::Bottom),
         _ => None,
     }
 }
@@ -6658,6 +6731,37 @@ fn set_split_handles_if_changed(window: &MainWindow, handles: &[RuntimeSplitHand
     }
     window.set_layout_split_handles(ModelRc::new(VecModel::from(
         handles.iter().map(split_handle_data).collect::<Vec<_>>(),
+    )));
+}
+
+fn stripe_button_data(button: &RuntimeStripeButtonData) -> StripeButtonData {
+    StripeButtonData {
+        panel_id: button.panel_id.clone().into(),
+        slot: button.slot.clone().into(),
+        icon: button.icon.clone().into(),
+        label: button.label.clone().into(),
+        active: button.active,
+    }
+}
+
+fn set_stripe_buttons_if_changed(window: &MainWindow, buttons: &[RuntimeStripeButtonData]) {
+    let current = window.get_layout_stripe_buttons();
+    if current.row_count() == buttons.len() {
+        let same = buttons.iter().enumerate().all(|(idx, next)| {
+            current.row_data(idx).is_some_and(|row| {
+                row.panel_id.as_str() == next.panel_id
+                    && row.slot.as_str() == next.slot
+                    && row.icon.as_str() == next.icon
+                    && row.label.as_str() == next.label
+                    && row.active == next.active
+            })
+        });
+        if same {
+            return;
+        }
+    }
+    window.set_layout_stripe_buttons(ModelRc::new(VecModel::from(
+        buttons.iter().map(stripe_button_data).collect::<Vec<_>>(),
     )));
 }
 
@@ -7254,10 +7358,14 @@ pub(crate) fn apply_projection(window: &MainWindow, projection: &AppProjection) 
     window.set_sessions_visible(projection.sessions_visible);
     window.set_local_visible(projection.local_visible);
     window.set_transfers_visible(projection.transfers_visible);
+    window.set_layout_stripe_width(projection.layout.stripe_width_px as f32);
     window.set_layout_left_effective_width(projection.layout.left_effective_width_px as f32);
     window.set_layout_right_effective_width(projection.layout.right_effective_width_px as f32);
+    window.set_layout_bottom_effective_height(projection.layout.bottom_effective_height_px as f32);
     window.set_layout_left_width(projection.layout.left_width_px as f32);
     window.set_layout_right_width(projection.layout.right_width_px as f32);
+    window.set_layout_bottom_height(projection.layout.bottom_height_px as f32);
+    window.set_layout_sftp_docked_bottom(projection.layout.sftp_docked_bottom);
     window.set_layout_rail_active(projection.layout.nav_rail_active);
     window.set_layout_rail_available(projection.layout.nav_rail_available);
     window.set_layout_dock_toggle_visible(projection.layout.dock_toggle_visible);
@@ -7270,12 +7378,14 @@ pub(crate) fn apply_projection(window: &MainWindow, projection: &AppProjection) 
     window
         .set_layout_quick_commands_frame(panel_frame_data(&projection.layout.quick_commands_frame));
     window.set_layout_transfers_frame(panel_frame_data(&projection.layout.transfers_frame));
+    set_stripe_buttons_if_changed(window, &projection.layout.stripe_buttons);
     set_split_handles_if_changed(window, &projection.layout.split_handles);
     window.set_layout_drag_indicator_visible(projection.layout.drag_indicator.is_some());
     if let Some(indicator) = &projection.layout.drag_indicator {
         window.set_layout_drag_indicator_x(indicator.x as f32);
         window.set_layout_drag_indicator_y(indicator.y as f32);
         window.set_layout_drag_indicator_width(indicator.width as f32);
+        window.set_layout_drag_indicator_height(indicator.height as f32);
     }
     window.set_app_version_text(projection.app_version_text.clone().into());
     // N4：私钥管理页（文本字段只在差异时写回，避免打断输入）。

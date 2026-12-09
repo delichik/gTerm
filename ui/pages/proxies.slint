@@ -553,16 +553,16 @@ export component ProxiesPage inherits Rectangle {
                 }
 
                 WinButton {
-                    text: @tr("Cancel");
-                    clicked => { root.cancel-proxy-editor(); }
-                }
-
-                WinButton {
                     text: @tr("Save");
                     icon: "check";
                     accent: true;
                     enabled: root.save-enabled;
                     clicked => { root.save-proxy-editor(); }
+                }
+
+                WinButton {
+                    text: @tr("Close");
+                    clicked => { root.close(); }
                 }
             }
         }

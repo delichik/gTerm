@@ -33,6 +33,10 @@ use super::{AppProjection, AppResult, AppRuntime};
 /// File name of the master-password verifier inside the config directory.
 pub(crate) const MASTER_PASSWORD_FILE_NAME: &str = "master-password.json";
 
+/// File name of the config-stored random fallback password used to encrypt
+/// stored SSH keys and secrets when no master password is set.
+pub(crate) const FALLBACK_KEY_FILE_NAME: &str = "secret-fallback.json";
+
 /// Master password card status (Settings → Security).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum MasterPasswordStatus {
@@ -174,6 +178,10 @@ pub(crate) struct SecurityState {
     verifier: Option<MasterPasswordVerifier>,
     /// `true` after a successful unlock (also right after Set/Change).
     unlocked: bool,
+    /// In-memory active master password after unlock/set/change (never persisted).
+    active_master_password: Option<String>,
+    /// Config-stored random fallback password used when no master password is set.
+    fallback_password: Option<String>,
     /// Open master-password sub-dialog (None = closed).
     dialog: Option<MasterPasswordDraft>,
     /// Startup unlock window: password draft + inline error.
@@ -183,12 +191,19 @@ pub(crate) struct SecurityState {
 }
 
 impl SecurityState {
-    /// Loads the persisted verifier (missing/corrupt record = Not set).
+    /// Loads the persisted verifier (missing/corrupt record = Not set) and,
+    /// when no master password is configured, any existing fallback key.
     pub(crate) fn load(config_dir: &Path) -> Self {
         let verifier = read_verifier(config_dir).ok().flatten();
+        let fallback_password = if verifier.is_none() {
+            read_fallback_password(config_dir).ok().flatten()
+        } else {
+            None
+        };
         Self {
             unlocked: verifier.is_none(),
             verifier,
+            fallback_password,
             ..Self::default()
         }
     }
@@ -258,11 +273,58 @@ impl SecurityState {
             self.unlock_error = Some(MasterPasswordError::WrongCurrent);
             return Err(MasterPasswordError::WrongCurrent);
         }
+        self.active_master_password = Some(self.unlock_password_text.clone());
         self.unlocked = true;
         self.unlock_visible = false;
         self.unlock_password_text.clear();
         self.unlock_error = None;
         Ok(())
+    }
+
+    /// Returns the encryption password to use for writing secrets:
+    /// - When a master password is set, returns the unlocked master password.
+    /// - Otherwise, returns (lazily generating and persisting) the random
+    ///   fallback password stored under `config_dir/secret-fallback.json`.
+    pub(crate) fn resolve_or_create_encryption_password(
+        &self,
+        config_dir: &Path,
+    ) -> AppResult<String> {
+        if self.verifier.is_some() {
+            return self
+                .active_master_password
+                .clone()
+                .ok_or_else(|| AppError::new("master password is locked; unlock first"));
+        }
+        if let Some(existing) = self.fallback_password.as_ref() {
+            return Ok(existing.clone());
+        }
+        if let Ok(Some(loaded)) = read_fallback_password(config_dir) {
+            return Ok(loaded);
+        }
+        let generated =
+            yshell_secret::generate_random_secret_password().map_err(AppError::from_error)?;
+        write_fallback_password(config_dir, &generated).map_err(AppError::from_error)?;
+        Ok(generated)
+    }
+
+    /// Returns the encryption password to use for reading encrypted secrets.
+    pub(crate) fn read_encryption_password(&self, config_dir: &Path) -> AppResult<String> {
+        if self.verifier.is_some() {
+            return self
+                .active_master_password
+                .clone()
+                .ok_or_else(|| AppError::new("master password is locked; unlock first"));
+        }
+        if let Some(existing) = self.fallback_password.as_ref() {
+            return Ok(existing.clone());
+        }
+        read_fallback_password(config_dir)
+            .map_err(AppError::from_error)?
+            .ok_or_else(|| {
+                AppError::new(
+                    "secret fallback key is missing from configuration; re-import the key",
+                )
+            })
     }
 
     /// Opens a master-password sub-dialog from the Settings card/links.
@@ -425,6 +487,55 @@ fn remove_verifier(config_dir: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
+fn fallback_password_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(FALLBACK_KEY_FILE_NAME)
+}
+
+fn read_fallback_password(config_dir: &Path) -> Result<Option<String>, std::io::Error> {
+    let path = fallback_password_path(config_dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let parsed: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+    let key = parsed
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(key)
+}
+
+fn write_fallback_password(config_dir: &Path, password: &str) -> Result<(), std::io::Error> {
+    std::fs::create_dir_all(config_dir)?;
+    let path = fallback_password_path(config_dir);
+    let payload = serde_json::json!({
+        "version": 1,
+        "key": password,
+    });
+    let text = serde_json::to_string_pretty(&payload)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    std::fs::write(&path, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn remove_fallback_password(config_dir: &Path) -> Result<(), std::io::Error> {
+    let path = fallback_password_path(config_dir);
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 impl AppRuntime {
     /// Opens a master-password sub-dialog from the Settings → Security card.
     pub fn open_master_password_dialog(&mut self, kind_id: &str) -> AppProjection {
@@ -449,7 +560,9 @@ impl AppRuntime {
     /// Validates and applies the open sub-dialog.
     ///
     /// Errors stay inline in the dialog (window size unchanged, D35); on success
-    /// the verifier record is persisted and the dialog closes.
+    /// stored secrets are re-encrypted under the new effective key (master
+    /// password, or a freshly generated config fallback key when removed), the
+    /// verifier record is persisted, and the dialog closes.
     pub fn submit_master_password_dialog(&mut self) -> AppResult<AppProjection> {
         let outcome = match self.security_state.validate_dialog() {
             Ok(outcome) => outcome,
@@ -460,10 +573,53 @@ impl AppRuntime {
                 return Ok(self.projection());
             }
         };
-        let status_kind = self
-            .security_state
-            .dialog()
-            .map_or("master-password-updated", |draft| draft.kind.status_kind());
+        let (dialog_kind, current_text, new_text) = match self.security_state.dialog() {
+            Some(draft) => (
+                Some(draft.kind),
+                draft.current_text.clone(),
+                draft.new_text.clone(),
+            ),
+            None => (None, String::new(), String::new()),
+        };
+        let status_kind = dialog_kind.map_or(
+            "master-password-updated",
+            MasterPasswordDialogKind::status_kind,
+        );
+
+        match dialog_kind {
+            Some(MasterPasswordDialogKind::Set) => {
+                let old_password = self
+                    .security_state
+                    .fallback_password
+                    .clone()
+                    .or_else(|| read_fallback_password(&self.config_dir).ok().flatten());
+                self.reencrypt_stored_secrets(old_password.as_deref(), &new_text)?;
+                self.security_state.active_master_password = Some(new_text);
+                self.security_state.fallback_password = None;
+                let _ = remove_fallback_password(&self.config_dir);
+            }
+            Some(MasterPasswordDialogKind::Change) => {
+                self.reencrypt_stored_secrets(Some(&current_text), &new_text)?;
+                self.security_state.active_master_password = Some(new_text);
+            }
+            Some(MasterPasswordDialogKind::Remove) => {
+                let new_fallback = yshell_secret::generate_random_secret_password()
+                    .map_err(AppError::from_error)?;
+                write_fallback_password(&self.config_dir, &new_fallback)
+                    .map_err(AppError::from_error)?;
+                self.reencrypt_stored_secrets(Some(&current_text), &new_fallback)?;
+                self.security_state.active_master_password = None;
+                self.security_state.fallback_password = Some(new_fallback);
+            }
+            Some(MasterPasswordDialogKind::Reset) => {
+                self.clear_all_stored_secrets();
+                self.security_state.active_master_password = None;
+                self.security_state.fallback_password = None;
+                let _ = remove_fallback_password(&self.config_dir);
+            }
+            None => {}
+        }
+
         self.security_state.apply_outcome(outcome);
         self.security_state
             .persist(&self.config_dir)

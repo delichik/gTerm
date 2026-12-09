@@ -1,0 +1,197 @@
+// Standalone Sessions Manager tool window for users who prefer not to keep the
+// Sessions sidebar open. Reuses the same SessionTree model and actions as the
+// sidebar.
+
+import { Theme } from "../theme.slint";
+import { WinButton, WinIconButton } from "../components/basic/controls.slint";
+import { WinTextInput } from "../components/basic/text_input.slint";
+import { SessionTree, SessionTreeRow } from "../components/session_tree.slint";
+import { ToolWindowChrome } from "../components/tool_window_chrome.slint";
+
+export component SessionManagerWindow inherits Window {
+    title: @tr("Sessions");
+    no-frame: true;
+    resize-border-width: 0px;
+    preferred-width: Theme.tool-window-width-standard;
+    min-width: Theme.tool-window-width-standard;
+    max-width: Theme.tool-window-width-standard;
+    preferred-height: Theme.tool-window-height-standard;
+    min-height: Theme.tool-window-height-standard;
+    max-height: Theme.tool-window-height-standard;
+    background: Theme.window-background;
+    default-font-size: Theme.font-body;
+    default-font-family: Theme.font-ui;
+
+    in-out property <string> search-text: "";
+    in property <[SessionTreeRow]> tree-rows: [];
+    in property <string> selected-id: "";
+    in property <bool> has-saved-selection: false;
+    in property <string> empty-text: @tr("No saved sessions yet.");
+    in-out property <string> inline-rename-id: "";
+    in-out property <string> inline-rename-text: "";
+    in-out property <bool> native_title_drag: false;
+
+    callback dismiss();
+    callback title_drag_requested();
+    callback update-search(string);
+    callback select-row(string);
+    callback activate-row(string);
+    callback toggle-folder(string);
+    callback clear-selection();
+    callback new-session();
+    callback new-folder();
+    callback refresh-sessions();
+    callback edit-selected();
+    callback duplicate-selected();
+    callback delete-selected();
+    callback open-sftp-selected();
+    callback connect-selected();
+    callback inline-rename-start(string);
+    callback inline-rename-commit(string);
+    callback inline-rename-cancel();
+
+    dialog_scope := FocusScope {
+        width: Theme.tool-window-width-standard;
+        height: Theme.tool-window-height-standard;
+
+        key-pressed(event) => {
+            if (event.text == "\u{001b}") {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+
+        ToolWindowChrome {
+            width: Theme.tool-window-width-standard;
+            height: Theme.tool-window-height-standard;
+            title-text: @tr("Sessions");
+            native-title-drag: root.native_title_drag;
+            close-requested => { root.dismiss(); }
+            title-drag-requested => { root.title_drag_requested(); }
+
+            VerticalLayout {
+                vertical-stretch: 1;
+                spacing: Theme.spacing-12;
+
+                // Top toolbar: search + quick create/refresh actions
+                HorizontalLayout {
+                    vertical-stretch: 0;
+                    spacing: Theme.spacing-8;
+
+                    search_input := WinTextInput {
+                        horizontal-stretch: 1;
+                        text <=> root.search-text;
+                        placeholder-text: @tr("Search sessions");
+                        edited => { root.update-search(self.text); }
+                    }
+
+                    WinButton {
+                        text: @tr("New Session");
+                        icon: "plus";
+                        clicked => { root.new-session(); }
+                    }
+
+                    WinButton {
+                        text: @tr("New Folder");
+                        icon: "folder";
+                        clicked => { root.new-folder(); }
+                    }
+
+                    WinIconButton {
+                        icon: "refresh";
+                        accessible-name: @tr("Refresh");
+                        tooltip-text: @tr("Refresh");
+                        clicked => { root.refresh-sessions(); }
+                    }
+                }
+
+                // Session tree card
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    background: Theme.card-fill;
+                    border-width: 1px;
+                    border-color: Theme.card-stroke;
+                    border-radius: Theme.radius-panel;
+                    clip: true;
+
+                    VerticalLayout {
+                        padding: Theme.spacing-4;
+
+                        SessionTree {
+                            vertical-stretch: 1;
+                            rows: root.tree-rows;
+                            selected-id: root.selected-id;
+                            empty-text: root.empty-text;
+                            select(id) => { root.select-row(id); }
+                            activate(id) => { root.activate-row(id); }
+                            toggle-folder(id) => { root.toggle-folder(id); }
+                            blank-clicked => { root.clear-selection(); }
+                            inline-rename-id <=> root.inline-rename-id;
+                            inline-rename-text <=> root.inline-rename-text;
+                            inline-rename-start(id) => { root.inline-rename-start(id); }
+                            inline-rename-commit(text) => { root.inline-rename-commit(text); }
+                            inline-rename-cancel() => { root.inline-rename-cancel(); }
+                        }
+                    }
+                }
+
+                // Footer divider + management & connect actions
+                Rectangle {
+                    height: 1px;
+                    vertical-stretch: 0;
+                    background: Theme.divider;
+                }
+
+                HorizontalLayout {
+                    vertical-stretch: 0;
+                    spacing: Theme.spacing-8;
+
+                    WinButton {
+                        text: @tr("Edit");
+                        enabled: root.has-saved-selection;
+                        clicked => { root.edit-selected(); }
+                    }
+
+                    WinButton {
+                        text: @tr("Duplicate");
+                        enabled: root.has-saved-selection;
+                        clicked => { root.duplicate-selected(); }
+                    }
+
+                    WinButton {
+                        text: @tr("Delete");
+                        critical: root.has-saved-selection;
+                        enabled: root.has-saved-selection;
+                        clicked => { root.delete-selected(); }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    WinButton {
+                        text: @tr("Close");
+                        clicked => { root.dismiss(); }
+                    }
+
+                    WinButton {
+                        text: @tr("SFTP");
+                        enabled: root.has-saved-selection;
+                        clicked => { root.open-sftp-selected(); }
+                    }
+
+                    WinButton {
+                        text: @tr("Connect");
+                        accent: true;
+                        enabled: root.has-saved-selection;
+                        clicked => { root.connect-selected(); }
+                    }
+                }
+            }
+        }
+    }
+
+    public function focus-search() {
+        search_input.focus-input();
+    }
+}

@@ -56,13 +56,27 @@ impl AppRuntime {
             .0
             .get(&SecretRef::new(secret_key))
             .map_err(AppError::from_error)?;
-        let value = secret.expose_secret();
-        if value.is_empty() {
+        let raw = secret.expose_secret();
+        if raw.is_empty() {
             return Err(AppError::new(format!(
                 "the saved secret `{secret_key}` is empty; re-enter it in the session editor"
             )));
         }
-        Ok(value.to_owned())
+        if yshell_secret::is_encrypted_envelope(raw) {
+            let password = self
+                .security_state
+                .read_encryption_password(&self.config_dir)?;
+            let plaintext = yshell_secret::decrypt_secret_envelope(&password, secret_key, raw)
+                .map_err(AppError::from_error)?;
+            if plaintext.is_empty() {
+                return Err(AppError::new(format!(
+                    "the saved secret `{secret_key}` is empty; re-enter it in the session editor"
+                )));
+            }
+            Ok(plaintext)
+        } else {
+            Ok(raw.to_owned())
+        }
     }
 
     pub(crate) fn resolve_secret_value_with_override(
@@ -82,10 +96,103 @@ impl AppRuntime {
                 "saving secret `{secret_key}` requires an enabled secret store"
             ))
         })?;
+        let password = self
+            .security_state
+            .resolve_or_create_encryption_password(&self.config_dir)?;
+        let encrypted = yshell_secret::encrypt_secret_envelope(&password, secret_key, value)
+            .map_err(AppError::from_error)?;
         keychain
             .0
-            .put(SecretRef::new(secret_key), value.into())
+            .put(SecretRef::new(secret_key), encrypted.into())
             .map_err(AppError::from_error)
+    }
+
+    /// Collects every secret reference owned by managed private keys, auth profiles, and saved sessions.
+    pub(crate) fn all_known_secret_refs(&self) -> Vec<String> {
+        let mut refs = Vec::new();
+        for key in &self.config_document.keys {
+            let material_ref = if key.secret_ref.trim().is_empty() {
+                key_secret_ref(&key.id, KeySecretKind::Material)
+            } else {
+                key.secret_ref.clone()
+            };
+            refs.push(material_ref);
+            refs.push(key_secret_ref(&key.id, KeySecretKind::Passphrase));
+        }
+        for profile in self.config_document.auth_profiles.values() {
+            match &profile.method {
+                yshell_config::AuthMethod::Password { secret_key }
+                | yshell_config::AuthMethod::KeyboardInteractive { secret_key }
+                    if !secret_key.trim().is_empty() =>
+                {
+                    refs.push(secret_key.clone());
+                }
+                yshell_config::AuthMethod::PrivateKey {
+                    passphrase_secret_key: Some(secret_key),
+                    ..
+                } if !secret_key.trim().is_empty() => {
+                    refs.push(secret_key.clone());
+                }
+                _ => {}
+            }
+        }
+        for proxy in self.config_document.proxy_profiles.values() {
+            if let Some(secret_key) = proxy
+                .password_secret_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+            {
+                refs.push(secret_key.to_owned());
+            }
+        }
+        refs.sort();
+        refs.dedup();
+        refs
+    }
+
+    /// Re-encrypts all existing stored secrets from `old_password` (if any) to `new_password`.
+    pub(crate) fn reencrypt_stored_secrets(
+        &self,
+        old_password: Option<&str>,
+        new_password: &str,
+    ) -> AppResult<()> {
+        let Some(keychain) = self.keychain.as_ref() else {
+            return Ok(());
+        };
+        for secret_key in self.all_known_secret_refs() {
+            let raw = match keychain.0.get(&SecretRef::new(&secret_key)) {
+                Ok(secret) => secret.expose_secret().to_owned(),
+                Err(yshell_secret::SecretError::NotFound(_)) => continue,
+                Err(error) => return Err(AppError::from_error(error)),
+            };
+            let plaintext = if yshell_secret::is_encrypted_envelope(&raw) {
+                let Some(old_pw) = old_password else {
+                    continue;
+                };
+                yshell_secret::decrypt_secret_envelope(old_pw, &secret_key, &raw)
+                    .map_err(AppError::from_error)?
+            } else {
+                raw
+            };
+            let encrypted =
+                yshell_secret::encrypt_secret_envelope(new_password, &secret_key, &plaintext)
+                    .map_err(AppError::from_error)?;
+            keychain
+                .0
+                .put(SecretRef::new(&secret_key), encrypted.into())
+                .map_err(AppError::from_error)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes all stored secrets on master password Reset.
+    pub(crate) fn clear_all_stored_secrets(&self) {
+        let Some(keychain) = self.keychain.as_ref() else {
+            return;
+        };
+        for secret_key in self.all_known_secret_refs() {
+            let _ = keychain.0.delete(&SecretRef::new(&secret_key));
+        }
     }
 
     pub(crate) fn delete_secret_value(&self, secret_key: &str) -> AppResult<()> {

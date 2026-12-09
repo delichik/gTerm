@@ -305,6 +305,23 @@ impl AppRuntime {
         Ok(self.projection())
     }
 
+    pub fn set_terminal_search_case_sensitive(
+        &mut self,
+        case_sensitive: bool,
+    ) -> AppResult<AppProjection> {
+        self.terminal_search_case_sensitive = case_sensitive;
+        self.refresh_terminal_search_for_active_session();
+        self.set_terminal_search_status();
+        Ok(self.projection())
+    }
+
+    pub fn set_terminal_search_whole_word(&mut self, whole_word: bool) -> AppResult<AppProjection> {
+        self.terminal_search_whole_word = whole_word;
+        self.refresh_terminal_search_for_active_session();
+        self.set_terminal_search_status();
+        Ok(self.projection())
+    }
+
     pub fn select_next_terminal_match(&mut self) -> AppResult<AppProjection> {
         self.rotate_terminal_match(true);
         self.set_terminal_search_status();
@@ -677,10 +694,14 @@ impl AppRuntime {
             self.terminal_search_current_index = None;
             return;
         }
+        let case_sensitive = self.terminal_search_case_sensitive;
+        let whole_word = self.terminal_search_whole_word;
         let regex = self.terminal_search_regex;
         let result = self
             .active_terminal_runtime()
-            .map(|runtime| runtime.find_visible_text(&query, false, regex))
+            .map(|runtime| {
+                runtime.find_visible_text_with_options(&query, case_sensitive, whole_word, regex)
+            })
             .transpose();
         match result {
             Ok(Some(matches)) => {
@@ -743,6 +764,8 @@ impl AppRuntime {
             self.terminal_search_across_selected = None;
             return;
         }
+        let case_sensitive = self.terminal_search_case_sensitive;
+        let whole_word = self.terminal_search_whole_word;
         let regex = self.terminal_search_regex;
         let mut invalid: Option<String> = None;
         for tab in &self.tabs {
@@ -758,7 +781,8 @@ impl AppRuntime {
             if runtime.is_sftp() {
                 continue;
             }
-            match runtime.find_visible_text(&query, false, regex) {
+            match runtime.find_visible_text_with_options(&query, case_sensitive, whole_word, regex)
+            {
                 Ok(matches) if !matches.is_empty() => {
                     let snippet = Self::terminal_search_snippet(runtime, &query, &matches[0]);
                     let title = self.tab_display_title(&tab.tab_id);

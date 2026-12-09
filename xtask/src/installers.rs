@@ -217,7 +217,6 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
     let version = msi_version(ctx.version);
     let binary_path = absolute_path(ctx.binary)?;
     let [shell_bin, worker_bin, daemon_bin] = ctx.role_binary_paths()?;
-    let readme = absolute_path(&ctx.root.join("README.md"))?;
     let license = absolute_path(&ctx.root.join("LICENSE"))?;
     let license_rtf = absolute_path(&license_rtf_path)?;
     let fonts = absolute_path(&fonts_dir)?;
@@ -231,7 +230,6 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
             ("@SHELL_BIN@", shell_bin.as_str()),
             ("@SESSION_WORKER_BIN@", worker_bin.as_str()),
             ("@MCP_DAEMON_BIN@", daemon_bin.as_str()),
-            ("@README@", readme.as_str()),
             ("@LICENSE@", license.as_str()),
             ("@LICENSE_RTF@", license_rtf.as_str()),
             ("@FONTS_DIR@", fonts.as_str()),
@@ -258,6 +256,8 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         "-nologo",
         "-ext",
         "WixUIExtension",
+        "-ext",
+        "WixUtilExtension",
         "-cultures:en-us",
         "-out",
     ])
@@ -726,12 +726,16 @@ mod tests {
         let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
             .expect("read packaging/windows/gterm.wxs");
         assert!(
-            wxs.contains("@FONTS_DIR@"),
-            "MSI template must take a staged fonts directory"
+            !wxs.contains("Directory Id=\"FontsFolder\""),
+            "MSI must not use reserved Windows Installer property FontsFolder (redirects to %SystemRoot%\\Fonts)"
         );
         assert!(
-            wxs.contains("Name=\"fonts\""),
-            "MSI must install fonts next to the exe (resolve_fonts_dir)"
+            wxs.contains("Directory Id=\"GTermFontsFolder\" Name=\"fonts\""),
+            "MSI must install fonts into INSTALLFOLDER\\fonts\\ (resolve_fonts_dir)"
+        );
+        assert!(
+            wxs.contains("@FONTS_DIR@"),
+            "MSI template must take a staged fonts directory"
         );
         assert!(
             wxs.contains("ComponentRef Id=\"GTermFonts\""),
@@ -740,6 +744,104 @@ mod tests {
         assert!(
             wxs.contains("DejaVuSansMono.ttf"),
             "MSI must package the primary DejaVu face"
+        );
+        assert!(
+            wxs.contains("NotoSansMonoCJKsc-GB2312-Subset.otf"),
+            "MSI must package the bundled CJK fallback face"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_excludes_repository_readme_and_keeps_license() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+        assert!(
+            !wxs.contains("@README@") && !wxs.contains("README.md") && !wxs.contains("GTermReadme"),
+            "MSI must not install the repository README.md into the application folder"
+        );
+        assert!(
+            wxs.contains("@LICENSE@") && wxs.contains("ComponentRef Id=\"GTermLicense\""),
+            "MSI must still ship the LICENSE file"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_supports_install_dir_and_basic_setup_options() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+        assert!(
+            !wxs.contains("WixUI_Minimal"),
+            "MSI must not use WixUI_Minimal, which hides install directory and option selection"
+        );
+        assert!(
+            wxs.contains("Property Id=\"WIXUI_INSTALLDIR\" Value=\"INSTALLFOLDER\""),
+            "MSI must allow selecting INSTALLFOLDER"
+        );
+        assert!(
+            wxs.contains("Dialog Id=\"GTermOptionsDlg\"")
+                && wxs.contains("DesktopShortcutCheckBox")
+                && wxs.contains("StartMenuShortcutCheckBox")
+                && wxs.contains("AddToPathCheckBox"),
+            "MSI must offer an options page for desktop/start-menu shortcuts and PATH"
+        );
+        for property in [
+            "INSTALLFOLDER",
+            "INSTALLDESKTOPSHORTCUT",
+            "INSTALLSTARTMENUSHORTCUT",
+            "ADDTOPATH",
+        ] {
+            let marker = format!("Property Id=\"{property}\"");
+            let line = wxs
+                .lines()
+                .find(|line| line.contains(&marker))
+                .unwrap_or_else(|| panic!("MSI must declare {property}"));
+            assert!(
+                line.contains("Secure=\"yes\""),
+                "{property} must be Secure=\"yes\" so UAC elevation preserves UI selections"
+            );
+        }
+        for component in ["GTermDesktopShortcut", "GTermShortcut", "GTermAddToPath"] {
+            assert!(
+                wxs.contains(&format!("Component Id=\"{component}\"")),
+                "MSI must define {component}"
+            );
+            assert!(
+                wxs.contains(&format!("ComponentRef Id=\"{component}\"")),
+                "MSI feature must reference {component}"
+            );
+        }
+        assert!(
+            wxs.contains("Directory Id=\"DesktopFolder\"")
+                && wxs.contains("Id=\"DesktopShortcut\""),
+            "MSI must support creating a Desktop shortcut"
+        );
+        assert!(
+            wxs.contains("WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT")
+                && wxs.contains("DllEntry=\"WixShellExec\""),
+            "MSI ExitDialog must offer launching gTerm on finish"
+        );
+
+        let rendered = render_template(
+            &root.join("packaging/windows/gterm.wxs"),
+            &[
+                ("@VERSION@", "0.1.0"),
+                ("@BINARY@", r"C:\build\gterm.exe"),
+                ("@SHELL_BIN@", r"C:\build\gterm-ui.exe"),
+                ("@SESSION_WORKER_BIN@", r"C:\build\gterm-session-worker.exe"),
+                ("@MCP_DAEMON_BIN@", r"C:\build\gterm-mcp-daemon.exe"),
+                ("@LICENSE@", r"C:\build\LICENSE"),
+                ("@LICENSE_RTF@", r"C:\build\license.rtf"),
+                ("@FONTS_DIR@", r"C:\build\fonts"),
+                ("@THEMES_DIR@", r"C:\build\themes"),
+                ("@ICON@", r"C:\build\gterm.ico"),
+            ],
+        )
+        .expect("render gterm.wxs template");
+        assert!(
+            !rendered.contains('@'),
+            "rendered gterm.wxs must not leave unresolved @PLACEHOLDER@ markers"
         );
     }
 

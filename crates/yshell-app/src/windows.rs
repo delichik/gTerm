@@ -629,6 +629,11 @@ impl WindowManager {
         let Some(index) = self.windows.iter().position(|entry| entry.id == window_id) else {
             return false;
         };
+        // 最小化时布局塌缩成最小网格（20×4）：不要同步进 PTY 或改 DPR，否则 shell/TUI 会按
+        // 极小区域重排且恢复后无法还原；保持上次的有效尺寸，等窗口恢复再同步。
+        if crate::bootstrap::viewport_sync_suspended(self.windows[index].window.window()) {
+            return false;
+        }
         let mut dirty = false;
         if self.windows[index]
             .surface
@@ -642,9 +647,14 @@ impl WindowManager {
         let scale_factor = self.windows[index].surface.scale_factor();
         let (columns, rows) = {
             let entry = &self.windows[index];
+            let width = entry.window.get_terminal_viewport_width_px();
+            let height = entry.window.get_terminal_viewport_height_px();
+            if width <= 0.0 || height <= 0.0 {
+                return dirty;
+            }
             terminal_size_from_viewport(
-                entry.window.get_terminal_viewport_width_px(),
-                entry.window.get_terminal_viewport_height_px(),
+                width,
+                height,
                 entry.surface.cell_size(),
                 entry.surface.scale_factor(),
             )
@@ -684,22 +694,28 @@ impl WindowManager {
                 self.windows[index].last_secondary_viewport = (0, 0);
                 false
             } else {
-                let (sec_cols, sec_rows) = terminal_size_from_viewport(
-                    entry.window.get_terminal_viewport_secondary_width_px(),
-                    entry.window.get_terminal_viewport_secondary_height_px(),
-                    entry.surface.cell_size(),
-                    entry.surface.scale_factor(),
-                );
-                if self.windows[index].last_secondary_viewport == (sec_cols, sec_rows) {
+                let sec_width = entry.window.get_terminal_viewport_secondary_width_px();
+                let sec_height = entry.window.get_terminal_viewport_secondary_height_px();
+                if sec_width <= 0.0 || sec_height <= 0.0 {
                     false
                 } else {
-                    self.windows[index].last_secondary_viewport = (sec_cols, sec_rows);
-                    let Ok(mut runtime) = self.runtime.try_borrow_mut() else {
-                        return dirty || changed;
-                    };
-                    runtime
-                        .sync_window_secondary_terminal_size(window_id, sec_cols, sec_rows)
-                        .unwrap_or(false)
+                    let (sec_cols, sec_rows) = terminal_size_from_viewport(
+                        sec_width,
+                        sec_height,
+                        entry.surface.cell_size(),
+                        entry.surface.scale_factor(),
+                    );
+                    if self.windows[index].last_secondary_viewport == (sec_cols, sec_rows) {
+                        false
+                    } else {
+                        self.windows[index].last_secondary_viewport = (sec_cols, sec_rows);
+                        let Ok(mut runtime) = self.runtime.try_borrow_mut() else {
+                            return dirty || changed;
+                        };
+                        runtime
+                            .sync_window_secondary_terminal_size(window_id, sec_cols, sec_rows)
+                            .unwrap_or(false)
+                    }
                 }
             }
         };
@@ -878,8 +894,8 @@ impl WindowManager {
             if runtime.quick_connect_relative_time_due() {
                 dirty = true;
             }
-            // N2：远端文件下载中：转圈相位按刷新推进（加载指示器）。
-            if runtime.pending_remote_edit.is_some() {
+            // N2：远端文件下载或目录加载中：转圈相位按刷新推进（加载指示器）。
+            if runtime.pending_remote_edit.is_some() || runtime.is_sftp_listing_loading() {
                 dirty = true;
             }
         }

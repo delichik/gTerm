@@ -686,6 +686,19 @@ fn dispatch_inner(runtime: &mut AppRuntime, method: &str, args: &Value) -> Resul
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "create_saved_folder_in_parent" => {
+            let parent = arg_str(args, 0)?;
+            let name = arg_str(args, 1)?;
+            let parent_opt = if parent.trim().is_empty() {
+                None
+            } else {
+                Some(parent.as_str())
+            };
+            runtime
+                .create_saved_folder_in_parent(parent_opt, &name)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
         "clear_active_terminal_scrollback" => runtime
             .clear_active_terminal_scrollback()
             .map(|p| projection_json(&p))

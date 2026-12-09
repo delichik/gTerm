@@ -4,7 +4,7 @@
 // 主列表只读；Keys 正文与 Tokens 速查在本窗编辑。页脚 Delete（编辑态）| Cancel | Save。
 
 import { Theme } from "../theme.slint";
-import { WinButton, WinIconButton, WinScrollIndicator } from "../components/basic/controls.slint";
+import { WinButton, WinCheckBox, WinIconButton, WinScrollIndicator } from "../components/basic/controls.slint";
 import { FormRow } from "../components/basic/forms.slint";
 import { WinTextInput } from "../components/basic/text_input.slint";
 import { ToolWindowChrome } from "../components/tool_window_chrome.slint";
@@ -105,8 +105,8 @@ export component LoginStepKeysWindow inherits Window {
 
                                 EditorTextArea {
                                     width: Theme.form-field-width;
-                                    // 7 × ctrl-h（行高必须是 control-height 整数倍）。
-                                    area-height: Theme.control-height * 7;
+                                    // 6 × ctrl-h（行高必须是 control-height 整数倍）。
+                                    area-height: Theme.control-height * 6;
                                     monospace: true;
                                     text <=> root.keys-text;
                                     placeholder-text: "cd /opt/app{Enter}\nsudo -i{Enter}";
@@ -114,20 +114,28 @@ export component LoginStepKeysWindow inherits Window {
                                 }
                             }
 
-                            // Tokens 速查（只读说明；宽度与表单列一致）。
+                            FormRow {
+                                label: "";
+                                WinCheckBox {
+                                    checked: root.tokens;
+                                    text: @tr("Expand session tokens ({{host}}, {{username}})");
+                                    toggled() => { root.set-tokens(self.checked); }
+                                }
+                            }
+
+                            // Tokens 速查（只读说明；自适应内容高度避免裁剪）。
                             FormRow {
                                 label: @tr("Tokens");
 
                                 Rectangle {
                                     width: Theme.form-field-width;
-                                    // 4 × ctrl-h。
-                                    height: Theme.control-height * 4;
+                                    height: max(Theme.control-height * 3, tokens_body.preferred-height);
                                     border-radius: Theme.radius-control;
                                     border-width: 1px;
                                     border-color: Theme.layer-stroke;
                                     background: Theme.subtle-hover;
 
-                                    VerticalLayout {
+                                    tokens_body := VerticalLayout {
                                         padding: Theme.spacing-12;
                                         spacing: Theme.spacing-4;
 
@@ -139,7 +147,15 @@ export component LoginStepKeysWindow inherits Window {
                                         }
 
                                         Text {
-                                            text: @tr("{{Enter}} / {{Return}} · {{Tab}} · {{Esc}} · {{Space}} · {{Backspace}} · {{Delete}} · {{Up}} {{Down}} {{Left}} {{Right}} · {{Home}} {{End}} · {{Ctrl+C}} {{Ctrl+D}} {{Ctrl+Z}} · {{Alt+…}} {{Shift+…}} · {{ {{ }} }}");
+                                            text: @tr("{{Enter}} / {{Return}} · {{Tab}} · {{Esc}} · {{Space}} · {{Backspace}} · {{Delete}}");
+                                            color: Theme.text-tertiary;
+                                            font-size: Theme.font-caption;
+                                            font-family: Theme.font-mono;
+                                            wrap: word-wrap;
+                                        }
+
+                                        Text {
+                                            text: @tr("{{Up}} {{Down}} {{Left}} {{Right}} · {{Home}} {{End}} · {{Ctrl+C}} {{Ctrl+D}} {{Ctrl+Z}} · {{Alt+…}} {{Shift+…}}");
                                             color: Theme.text-tertiary;
                                             font-size: Theme.font-caption;
                                             font-family: Theme.font-mono;

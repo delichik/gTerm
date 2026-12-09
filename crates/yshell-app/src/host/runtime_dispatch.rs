@@ -598,6 +598,20 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "set_terminal_search_case_sensitive" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_terminal_search_case_sensitive(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "set_terminal_search_whole_word" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_terminal_search_whole_word(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
         "set_ui_language" => {
             let a0 = arg_str(&args, 0)?;
             runtime
@@ -653,6 +667,23 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "rename_saved_folder" => {
+            let id = arg_str(&args, 0)?;
+            let name = arg_str(&args, 1)?;
+            runtime
+                .rename_saved_folder(&id, &name)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "delete_saved_folder" => {
+            let id = arg_str(&args, 0)?;
+            runtime
+                .delete_saved_folder(&id)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "expand_all_saved_folders" => Ok(projection_json(&runtime.expand_all_saved_folders())),
+        "collapse_all_saved_folders" => Ok(projection_json(&runtime.collapse_all_saved_folders())),
         "toggle_sftp" => Ok(projection_json(&runtime.toggle_sftp())),
         "toggle_sftp_hidden_files" => Ok(projection_json(&runtime.toggle_sftp_hidden_files())),
         "toggle_tunnels" => Ok(projection_json(&runtime.toggle_tunnels())),
@@ -1488,6 +1519,25 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             let result = match action.as_str() {
                 "move-left" => runtime.move_panel(panel, yshell_config::PanelSide::Left, None),
                 "move-right" => runtime.move_panel(panel, yshell_config::PanelSide::Right, None),
+                "move-bottom" => runtime.move_panel(panel, yshell_config::PanelSide::Bottom, None),
+                "move-left-top" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::LeftTop)
+                }
+                "move-left-bottom" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::LeftBottom)
+                }
+                "move-bottom-left" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::BottomLeft)
+                }
+                "move-right-top" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::RightTop)
+                }
+                "move-right-bottom" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::RightBottom)
+                }
+                "move-bottom-right" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::BottomRight)
+                }
                 "collapse" => runtime.set_panel_collapsed(panel, true),
                 "expand" => runtime.set_panel_collapsed(panel, false),
                 "collapse-toggle" => runtime.toggle_panel_collapsed(panel),
@@ -1707,6 +1757,7 @@ fn panel_side_from_str(side: &str) -> Option<yshell_config::PanelSide> {
     match side {
         "left" => Some(yshell_config::PanelSide::Left),
         "right" => Some(yshell_config::PanelSide::Right),
+        "bottom" => Some(yshell_config::PanelSide::Bottom),
         _ => None,
     }
 }

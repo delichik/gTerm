@@ -300,6 +300,7 @@ impl AppRuntime {
                 tab_ids: vec![tab_id.to_owned()],
                 single: true,
                 active_connections: 1,
+                reopen_new_tab_on_empty: false,
             });
             self.set_status_kind(
                 "tab-close-confirm",
@@ -324,6 +325,7 @@ impl AppRuntime {
     }
 
     pub fn request_close_tabs(&mut self, scope: &str) -> AppResult<AppProjection> {
+        let reopen_new_tab_on_empty = scope == CLOSE_SCOPE_ALL;
         let targets = self.close_scope_targets(scope)?;
         if targets.is_empty() {
             self.set_status_kind(
@@ -353,6 +355,7 @@ impl AppRuntime {
                 tab_ids: close_order,
                 single: false,
                 active_connections,
+                reopen_new_tab_on_empty,
             });
             self.set_status_kind(
                 "tabs-close-confirm",
@@ -364,11 +367,17 @@ impl AppRuntime {
             );
             return Ok(self.projection());
         }
+        let closed_window = close_order
+            .first()
+            .and_then(|tab_id| self.window_of_tab(tab_id));
         let mut stopped_log_path = None;
         for tab_id in &close_order {
             if let Some(path) = self.close_tab_immediate(tab_id) {
                 stopped_log_path = Some(path);
             }
+        }
+        if reopen_new_tab_on_empty {
+            self.reopen_new_tab_if_window_emptied(closed_window);
         }
         if active_connections > 0 {
             tracing::info!(
@@ -416,6 +425,10 @@ impl AppRuntime {
         } else {
             String::new()
         };
+        let closed_window = pending
+            .tab_ids
+            .first()
+            .and_then(|tab_id| self.window_of_tab(tab_id));
         let mut closed = 0usize;
         let mut stopped_log_path = None;
         for tab_id in &pending.tab_ids {
@@ -425,6 +438,9 @@ impl AppRuntime {
                 }
                 closed += 1;
             }
+        }
+        if pending.reopen_new_tab_on_empty {
+            self.reopen_new_tab_if_window_emptied(closed_window);
         }
         let base_status = if pending.single {
             format!("Closed tab `{single_title}`.")
@@ -448,6 +464,30 @@ impl AppRuntime {
             self.set_status_kind("tabs-closed", text, closed.to_string(), log_path);
         }
         Ok(self.projection())
+    }
+
+    /// Close All Tabs keeps the window open by opening a fresh New Tab when the
+    /// window becomes empty, instead of requesting window close.
+    fn reopen_new_tab_if_window_emptied(&mut self, window_id: Option<u64>) {
+        let emptied = match window_id {
+            Some(id) => self
+                .windows
+                .get(&id)
+                .is_some_and(|window| window.tabs.is_empty()),
+            None => self.tabs.is_empty(),
+        };
+        if !emptied {
+            return;
+        }
+        if window_id.is_some() && self.requested_window_close == window_id {
+            self.requested_window_close = None;
+        }
+        if let Some(id) = window_id {
+            self.focused_window = Some(id);
+        }
+        let ordinal = self.allocate_runtime_ordinal();
+        let tab_id = format!("tab-new-{ordinal}");
+        self.attach_new_tab(&tab_id);
     }
 
     pub fn cancel_close_tabs(&mut self) -> AppProjection {
@@ -1413,7 +1453,8 @@ impl AppRuntime {
                             // 远端文件下载中（加载指示器）：挂起态是全局的，
                             // 只在活动标签上显示。
                             if focused {
-                                pane.remote_edit_loading = self.pending_remote_edit.is_some();
+                                pane.remote_edit_loading = self.pending_remote_edit.is_some()
+                                    || self.is_sftp_listing_loading();
                                 pane.remote_edit_loading_text = self
                                     .pending_remote_edit
                                     .as_ref()
@@ -1985,12 +2026,22 @@ impl AppRuntime {
     pub(crate) fn bind_runtime_tab(&mut self, tab_id: &str, session_id: &str, sftp: bool) {
         if let Some(index) = self.tab_index(tab_id) {
             if self.tabs[index].is_new_tab() {
-                self.tabs[index].kind = TabKind::Terminal {
-                    session_id: session_id.to_owned(),
+                self.tabs[index].kind = if sftp {
+                    TabKind::Sftp {
+                        session_id: session_id.to_owned(),
+                    }
+                } else {
+                    TabKind::Terminal {
+                        session_id: session_id.to_owned(),
+                    }
                 };
                 self.tabs[index].quick_connect_input.clear();
                 self.tabs[index].quick_connect_error.clear();
                 self.tabs[index].unread = 0;
+                if sftp {
+                    self.ensure_sftp_tab_state(tab_id);
+                    self.restore_sftp_tab(tab_id);
+                }
                 self.register_tab_in_focused_window(tab_id);
                 self.active_tab_id = Some(tab_id.to_owned());
                 self.active_session_id = Some(session_id.to_owned());
@@ -2082,15 +2133,14 @@ impl AppRuntime {
 
     /// 标签是否可以就地承载新会话（不新开标签）。
     ///
-    /// 只有"已断开/未连接"的终端/SFTP 标签可以复用。**New Tab（快速连接页）
-    /// 不参与**：它是带输入框的工作区，被新会话顶掉的话用户正在输入的目标
-    /// （以及那个输入框）就没了。
+    /// 新标签（New Tab / 快速连接页）以及已断开/未连接/失败的终端或 SFTP 标签
+    /// 均可优先复用（位置不变），避免每次连接都多出一个空闲标签。
     pub(crate) fn tab_reusable_for_new_session(&self, tab_id: &str) -> bool {
         let Some(index) = self.tab_index(tab_id) else {
             return false;
         };
         if self.tabs[index].is_new_tab() {
-            return false;
+            return true;
         }
         let Some(session_id) = self.tabs[index].session_id() else {
             return false;
@@ -2641,6 +2691,8 @@ pub(crate) struct PendingCloseTabs {
     pub(crate) single: bool,
     /// 目标集合里处于 connected/connecting 的标签数。
     pub(crate) active_connections: usize,
+    /// 右键「关闭所有标签页」清空窗口后自动创建一个新标签页，而不是关闭窗口。
+    pub(crate) reopen_new_tab_on_empty: bool,
 }
 
 /// N0 轮询：一个会话在本次 tick 的结果（供活动/后台两条路径分别决定是否投影）。

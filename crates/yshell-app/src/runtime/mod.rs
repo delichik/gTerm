@@ -133,6 +133,7 @@ pub use panels::TunnelRowData;
 pub use projection::AppProjection;
 pub use projection::PanelFrameData;
 pub use projection::SplitHandleData;
+pub use projection::StripeButtonData;
 pub(crate) use proxies::is_legacy_proxy_profile_id;
 pub(crate) use proxies::proxy_protocol_display;
 pub(crate) use proxies::proxy_protocol_index;
@@ -283,6 +284,8 @@ impl AppRuntime {
             settings_terminal_auto_copy: ui_defaults.terminal_auto_copy,
             terminal_clipboard: String::new(),
             terminal_search_query: String::new(),
+            terminal_search_case_sensitive: false,
+            terminal_search_whole_word: false,
             terminal_search_regex: false,
             terminal_search_error: String::new(),
             terminal_search_matches: Vec::new(),
@@ -654,6 +657,8 @@ pub struct AppRuntime {
     pub(crate) settings_terminal_auto_copy: bool,
     pub(crate) terminal_clipboard: String,
     pub(crate) terminal_search_query: String,
+    pub(crate) terminal_search_case_sensitive: bool,
+    pub(crate) terminal_search_whole_word: bool,
     pub(crate) terminal_search_regex: bool,
     pub(crate) terminal_search_error: String,
     pub(crate) terminal_search_matches: Vec<SearchMatch>,

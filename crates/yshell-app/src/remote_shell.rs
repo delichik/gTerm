@@ -23,7 +23,7 @@ use crate::host::shell_ipc::{
     projection_from_json, HostShellClient, WireSelection, WireTerminalAppearance,
     WireTerminalSnapshot,
 };
-use crate::host::{connect_shell_client_attached, AppRuntimeClient};
+use crate::host::{connect_shell_client_attached, RemoteRuntimeClient};
 use crate::remote_dialog_wire::FileTx;
 use crate::remote_dialogs::{sync_from_value, RemoteDialogHost};
 use yshell_terminal::{TerminalCell, TerminalColor, TerminalRenderer, TerminalSnapshot};
@@ -50,7 +50,9 @@ struct RemoteWindow {
     applied_appearance: RefCell<Option<WireTerminalAppearance>>,
     /// True once a projection was applied at least once.
     projection_seen: Cell<bool>,
-    /// Tab count of the last applied projection. A non-main window whose last tab
+    /// True once a projection with at least one tab has been seen for this window.
+    had_tabs: Cell<bool>,
+    /// Tab count of the last applied projection. Any window whose last tab
     /// was closed closes itself (N7 `requested_window_close` behaviour).
     tab_count: Cell<usize>,
 }
@@ -118,7 +120,7 @@ pub fn run_remote_shell(config_dir: std::path::PathBuf) -> AppResult<()> {
     client.attach(1)?;
     tracing::info!("shell attached to host");
 
-    let rt = AppRuntimeClient::remote(Arc::clone(&client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(&client));
     let _ = rt.call_value("prepare_desktop_startup_projection", json!([]))?;
     let _ = rt.call_value("prepare_desktop_startup_workspace", json!([]))?;
     let _ = rt.call_value("request_master_password_unlock", json!([]))?;
@@ -188,6 +190,7 @@ fn create_remote_window(
         last_secondary_viewport: Cell::new((0, 0)),
         applied_appearance: RefCell::new(None),
         projection_seen: Cell::new(false),
+        had_tabs: Cell::new(false),
         tab_count: Cell::new(0),
     });
 
@@ -198,8 +201,12 @@ fn create_remote_window(
     }
     let initial_projection = client.get_projection(window_id).ok();
     if let Some(value) = &initial_projection {
+        let count = tab_count_of(value);
         entry.projection_seen.set(true);
-        entry.tab_count.set(tab_count_of(value));
+        entry.tab_count.set(count);
+        if count > 0 {
+            entry.had_tabs.set(true);
+        }
         apply_host_projection(&entry.window, value.clone());
         // Item B: project the session's frozen appearance before the first
         // bitmap so the remote renderer matches the in-process one from frame 0.
@@ -251,7 +258,7 @@ fn wire_window_lifecycle(
 ) {
     let window_id = entry.id;
     {
-        let rt = AppRuntimeClient::remote(Arc::clone(client));
+        let rt = RemoteRuntimeClient::new(Arc::clone(client));
         let shell_weak = Rc::downgrade(shell);
         entry.window.on_window_activated(move || {
             if let Some(shell) = shell_weak.upgrade() {
@@ -288,7 +295,7 @@ fn wire_window_lifecycle(
 /// viewport sync and the live window-count heartbeat.
 fn start_shell_timer(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellClient>) -> Timer {
     let timer_client = Arc::clone(client);
-    let timer_rt = AppRuntimeClient::remote(Arc::clone(client));
+    let timer_rt = RemoteRuntimeClient::new(Arc::clone(client));
     let shell_weak = Rc::downgrade(shell);
     let timer_failures = Rc::new(Cell::new(0u32));
     let timer = Timer::default();
@@ -338,7 +345,7 @@ fn start_shell_timer(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellCl
                         }
                     }
                     // N7: closing the last tab of a non-main window closes the window.
-                    close_emptied_secondary_windows(&shell, &timer_client);
+                    close_emptied_windows(&shell, &timer_client);
                     sync_all_viewports(&shell, &timer_rt);
                     let count = shell.borrow().window_count.get();
                     let _ = timer_client.heartbeat(count);
@@ -474,8 +481,12 @@ fn refresh_remote_window(
     let Ok(value) = client.get_projection(entry.id) else {
         return;
     };
+    let count = tab_count_of(&value);
     entry.projection_seen.set(true);
-    entry.tab_count.set(tab_count_of(&value));
+    entry.tab_count.set(count);
+    if count > 0 {
+        entry.had_tabs.set(true);
+    }
     apply_host_projection(&entry.window, value.clone());
     // Item B: a tab switch can carry a different session (and therefore a
     // different frozen font/palette). Re-project the appearance before repaint.
@@ -632,7 +643,7 @@ fn focus_window_by_id(
         return;
     };
     shell.borrow_mut().focused_window_id = window_id;
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let _ = call_quiet(&rt, "focus_window", json!([window_id]));
     let _ = entry.window.show();
     crate::win_chrome::focus_window(entry.window.window());
@@ -643,7 +654,7 @@ fn focus_window_by_id(
 /// Second-instance launch: ask the Host for a fresh window id and open another
 /// Slint window in this Shell process (the Shell owns the OS windows).
 fn open_new_shell_window(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellClient>) {
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let window_id = match rt.call_value("allocate_window", serde_json::json!([])) {
         Ok(value) => value.as_u64(),
         Err(error) => {
@@ -689,27 +700,21 @@ fn close_window_if_empty(
     if already_pending || !empty || main_window_id == Some(window_id) {
         return;
     }
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let _ = call_quiet(&rt, "request_close_window", json!([window_id]));
     queue_window_close(shell, window_id);
 }
 
 /// N7: closing the last tab of a window behaves like its close button. The Host
 /// records `requested_window_close`; the Shell detects the emptied projection.
-fn close_emptied_secondary_windows(
-    shell: &Rc<RefCell<ShellWindows>>,
-    client: &Arc<HostShellClient>,
-) {
+fn close_emptied_windows(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellClient>) {
     let candidates: Vec<u64> = {
         let state = shell.borrow();
-        let main_window_id = state.main_window_id();
         state
             .windows
             .iter()
             .filter(|entry| {
-                Some(entry.id) != main_window_id
-                    && entry.projection_seen.get()
-                    && entry.tab_count.get() == 0
+                entry.projection_seen.get() && entry.had_tabs.get() && entry.tab_count.get() == 0
             })
             .filter(|entry| !state.pending_close.contains(&entry.id))
             .map(|entry| entry.id)
@@ -718,14 +723,12 @@ fn close_emptied_secondary_windows(
     if candidates.is_empty() {
         return;
     }
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
     for window_id in candidates {
-        tracing::info!(
-            window_id,
-            "closing a secondary window whose last tab was closed"
-        );
-        let _ = call_quiet(&rt, "request_close_window", json!([window_id]));
-        queue_window_close(shell, window_id);
+        tracing::info!(window_id, "closing window whose last tab was closed");
+        let _ = handle_window_close(shell, client, window_id);
+        if shell.borrow().window_count.get() == 0 {
+            break;
+        }
     }
 }
 
@@ -735,7 +738,7 @@ fn handle_window_close(
     client: &Arc<HostShellClient>,
     window_id: u64,
 ) -> slint::CloseRequestResponse {
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let value = match rt.call_value("request_close_window", json!([window_id])) {
         Ok(value) => value,
         Err(error) => {
@@ -819,7 +822,7 @@ fn move_window_tabs_elsewhere(
             .min()
             .ok_or_else(|| AppError::new("no other window is open"))?
     };
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let tab_ids = rt
         .call_value("window_tab_ids", json!([window_id]))
         .map_err(|error| AppError::new(error.to_string()))?;
@@ -842,7 +845,7 @@ fn move_tab_to_new_window(
     source_window_id: u64,
     tab_id: &str,
 ) {
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let source = call_quiet(&rt, "window_of_tab", json!([tab_id]))
         .and_then(|value| value.as_u64())
         .unwrap_or(source_window_id);
@@ -893,7 +896,7 @@ fn move_tab_to_main_window(
     source_window_id: u64,
     tab_id: &str,
 ) {
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let host_main = call_quiet(&rt, "main_window_id", json!([])).and_then(|value| value.as_u64());
     let target_window_id = match host_main {
         Some(window_id) if window_by_id(shell, window_id).is_some() => window_id,
@@ -936,7 +939,7 @@ fn shutdown_shell(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellClien
         let dialogs = { Rc::clone(&shell.borrow().dialogs) };
         dialogs.borrow_mut().hide_all_windows();
     }
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let _ = call_quiet(&rt, "stop_all_session_logging", json!([]));
     shell.borrow().window_count.set(0);
     let _ = client.set_window_count(0);
@@ -944,7 +947,7 @@ fn shutdown_shell(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellClien
     let _ = slint::quit_event_loop();
 }
 
-fn sync_all_viewports(shell: &Rc<RefCell<ShellWindows>>, rt: &AppRuntimeClient) {
+fn sync_all_viewports(shell: &Rc<RefCell<ShellWindows>>, rt: &RemoteRuntimeClient) {
     let focused_window_id = shell.borrow().focused_window_id;
     for entry in shell.borrow().snapshot() {
         sync_window_viewport(&entry, rt, entry.id == focused_window_id);
@@ -956,9 +959,12 @@ fn sync_all_viewports(shell: &Rc<RefCell<ShellWindows>>, rt: &AppRuntimeClient) 
 /// Report the secondary (split) pane viewport to the Host so that pane's PTY is
 /// sized from the Shell window. Mirrors in-process
 /// `sync_window_secondary_terminal_size` (windows.rs). No split = `(0, 0)`.
-fn sync_window_secondary_viewport(entry: &RemoteWindow, rt: &AppRuntimeClient) {
+fn sync_window_secondary_viewport(entry: &RemoteWindow, rt: &RemoteRuntimeClient) {
     if !entry.window.get_workspace_split_active() {
         entry.last_secondary_viewport.set((0, 0));
+        return;
+    }
+    if crate::bootstrap::viewport_sync_suspended(entry.window.window()) {
         return;
     }
     let width = entry.window.get_terminal_viewport_secondary_width_px();
@@ -987,7 +993,12 @@ fn sync_window_secondary_viewport(entry: &RemoteWindow, rt: &AppRuntimeClient) {
 
 /// Throttled viewport / DPI reporting for one window. The Shell owns the window,
 /// the Host owns the PTY, so the grid must be pushed over the bridge.
-fn sync_window_viewport(entry: &RemoteWindow, rt: &AppRuntimeClient, focused: bool) {
+fn sync_window_viewport(entry: &RemoteWindow, rt: &RemoteRuntimeClient, focused: bool) {
+    // Minimized: the collapsed layout is not a real viewport; keep the PTY and
+    // renderer scale at their last good values until the window is restored.
+    if crate::bootstrap::viewport_sync_suspended(entry.window.window()) {
+        return;
+    }
     let tick = entry.viewport_ticks.get().wrapping_add(1);
     entry.viewport_ticks.set(tick);
     let scale = crate::bootstrap::sanitize_scale_factor(entry.window.window().scale_factor());
@@ -1041,7 +1052,7 @@ fn refresh_from_host(window: &MainWindow, client: &HostShellClient, window_id: u
 
 /// One Host `UiCall` without a projection refresh; failures are logged.
 fn call_quiet(
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     method: &str,
     args: serde_json::Value,
 ) -> Option<serde_json::Value> {
@@ -1057,7 +1068,7 @@ fn call_quiet(
 /// The established remote pattern: `UiCall` then re-apply the window's projection.
 fn call_and_refresh(
     window_id: u64,
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     client: &Arc<HostShellClient>,
     window_weak: &slint::Weak<MainWindow>,
     method: &str,
@@ -1114,7 +1125,7 @@ fn wire_main_callbacks(
     shell: Weak<RefCell<ShellWindows>>,
     file_tx: FileTx,
 ) {
-    let rt = AppRuntimeClient::remote(Arc::clone(&client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(&client));
 
     macro_rules! wire0 {
         ($on:ident, $method:literal) => {{
@@ -1288,6 +1299,8 @@ fn wire_main_callbacks(
     );
     wire0!(on_save_session, "save_active_session");
     wire0!(on_refresh_saved_sessions, "refresh_saved_sessions");
+    wire0!(on_expand_all_saved_folders, "expand_all_saved_folders");
+    wire0!(on_collapse_all_saved_folders, "collapse_all_saved_folders");
     wire0!(
         on_load_selected_saved_session_into_editor,
         "load_selected_saved_session_into_editor"
@@ -1408,7 +1421,7 @@ fn wire_terminal_callbacks(
     window: &MainWindow,
     window_id: u64,
     client: &Arc<HostShellClient>,
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     renderer: &Rc<RefCell<TerminalRenderer>>,
     clipboard: &Rc<RefCell<Option<ClipboardContext>>>,
 ) {
@@ -1654,7 +1667,7 @@ fn wire_terminal_callbacks(
     {
         let suppress_selection_end = Rc::new(Cell::new(false));
         let make = |window: &MainWindow,
-                    rt: &AppRuntimeClient,
+                    rt: &RemoteRuntimeClient,
                     client: &Arc<HostShellClient>,
                     renderer: &Rc<RefCell<TerminalRenderer>>,
                     method: &'static str| {
@@ -1885,7 +1898,7 @@ fn wire_sftp_callbacks(
     window: &MainWindow,
     window_id: u64,
     client: &Arc<HostShellClient>,
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     clipboard: &Rc<RefCell<Option<ClipboardContext>>>,
     file_tx: &FileTx,
 ) {
@@ -2395,7 +2408,7 @@ fn wire_native_picker_callbacks(
     // Logging folder: needs the current directory as the dialog start dir and a
     // status fallback when the platform picker is unavailable.
     {
-        let rt = AppRuntimeClient::remote(Arc::clone(client));
+        let rt = RemoteRuntimeClient::new(Arc::clone(client));
         let client = Arc::clone(client);
         let weak = window.as_weak();
         let tx = file_tx.clone();
@@ -2425,7 +2438,7 @@ fn wire_native_picker_callbacks(
     // Terminal appearance font files (Settings appearance draft lives on the
     // Host until Save; a rejected file degrades to the bundled faces).
     {
-        let rt = AppRuntimeClient::remote(Arc::clone(client));
+        let rt = RemoteRuntimeClient::new(Arc::clone(client));
         let client = Arc::clone(client);
         let weak = window.as_weak();
         let tx = file_tx.clone();
@@ -2454,7 +2467,7 @@ fn wire_native_picker_callbacks(
         });
     }
     {
-        let rt = AppRuntimeClient::remote(Arc::clone(client));
+        let rt = RemoteRuntimeClient::new(Arc::clone(client));
         let client = Arc::clone(client);
         let weak = window.as_weak();
         window.on_browse_settings_appearance_fallback_font(move || {
@@ -2499,7 +2512,7 @@ fn sftp_drag_payload(data: &slint::DataTransfer) -> Option<SftpDragPayload> {
         .map(|value| (*value).clone())
 }
 
-fn build_drag_transfer(rt: &AppRuntimeClient, side: &str) -> slint::DataTransfer {
+fn build_drag_transfer(rt: &RemoteRuntimeClient, side: &str) -> slint::DataTransfer {
     let value = call_quiet(rt, "sftp_drag_payload", json!([side]));
     let payload = SftpDragPayload {
         side: side.to_owned(),
@@ -2552,7 +2565,7 @@ fn wire_local_transfer_callbacks(
     window: &MainWindow,
     window_id: u64,
     client: &Arc<HostShellClient>,
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
 ) {
     wire_call0!(
         window_id,
@@ -2904,7 +2917,7 @@ fn wire_shell_window_callbacks(
     window: &MainWindow,
     window_id: u64,
     client: &Arc<HostShellClient>,
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     clipboard: &Rc<RefCell<Option<ClipboardContext>>>,
     shell: &Weak<RefCell<ShellWindows>>,
 ) {

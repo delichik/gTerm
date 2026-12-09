@@ -1,6 +1,6 @@
 //! Callback wiring for out-of-process tool windows.
 //!
-//! Most callbacks are an [`AppRuntimeClient::call_value`] into Host
+//! Most callbacks are an [`RemoteRuntimeClient::call_value`] into Host
 //! `runtime_dispatch`. Settings L-tier fields (appearance, terminal, SFTP
 //! defaults) stay on the window until Save. File picks stay in the Shell
 //! (rfd) and come back as `apply_file_dialog_picked`, except the Settings
@@ -15,13 +15,14 @@ use serde_json::{json, Value};
 use slint::{CloseRequestResponse, ComponentHandle, Model, SharedString, Weak};
 
 use crate::bootstrap::generated_ui::{
-    AuthPromptWindow, FolderEditorWindow, HostKeyWindow, HostKeysWindow, KnownHostAddWindow,
-    KnownHostExportWindow, KnownHostImportWindow, LoggingWindow, LoginStepKeysWindow,
-    LoginStepWaitWindow, MainWindow, MasterPasswordUnlockWindow, MasterPasswordWindow,
-    NewFolderWindow, PasswordPromptWindow, PrivateKeyDeployWindow, PrivateKeyExportWindow,
-    PrivateKeyGenerateWindow, PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow,
-    SessionEditorWindow, SettingsWindow, SftpChmodWindow, SftpConflictWindow, SftpEntryWindow,
-    SftpPropertiesWindow, ThemeManagerWindow, TunnelEditorWindow,
+    AuthPromptWindow, FindWindow, FolderEditorWindow, HostKeyWindow, HostKeysWindow,
+    KnownHostAddWindow, KnownHostExportWindow, KnownHostImportWindow, LoggingWindow,
+    LoginStepKeysWindow, LoginStepWaitWindow, MainWindow, MasterPasswordUnlockWindow,
+    MasterPasswordWindow, NewFolderWindow, PasswordPromptWindow, PrivateKeyDeployWindow,
+    PrivateKeyExportWindow, PrivateKeyGenerateWindow, PrivateKeyImportWindow, PrivateKeysWindow,
+    ProxiesWindow, SessionEditorWindow, SessionManagerWindow, SettingsWindow, SftpChmodWindow,
+    SftpConflictWindow, SftpEntryWindow, SftpPropertiesWindow, ThemeManagerWindow,
+    TunnelEditorWindow,
 };
 use crate::bootstrap::{
     apply_language, apply_reduce_motion, file_dialogs_available, spawn_open_path,
@@ -30,16 +31,16 @@ use crate::bootstrap::{
 };
 use crate::dialog_windows::write_clipboard;
 use crate::host::shell_ipc::HostShellClient;
-use crate::host::AppRuntimeClient;
+use crate::host::RemoteRuntimeClient;
 use crate::runtime::AppProjection;
 
 pub(crate) type FileTx = Sender<FileDialogOutcome>;
 
-fn rt_of(client: &Arc<HostShellClient>) -> AppRuntimeClient {
-    AppRuntimeClient::remote(Arc::clone(client))
+fn rt_of(client: &Arc<HostShellClient>) -> RemoteRuntimeClient {
+    RemoteRuntimeClient::new(Arc::clone(client))
 }
 
-fn call(rt: &AppRuntimeClient, method: &str, args: Value) {
+fn call(rt: &RemoteRuntimeClient, method: &str, args: Value) {
     if let Err(error) = rt.call_value(method, args) {
         tracing::warn!(method, error = %error, "remote dialog call failed");
     }
@@ -69,7 +70,7 @@ fn preview_settings_theme(
 /// baseline. That call does not receive the draft, so abandoned L-tier edits
 /// are not written. Paint the returned theme immediately.
 fn revert_settings_preview(
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     settings: &Weak<SettingsWindow>,
     main: &Option<Weak<MainWindow>>,
 ) {
@@ -127,7 +128,7 @@ fn reset_terminal_draft(window: &SettingsWindow) {
 }
 
 /// Push the Shell draft into Host, then the caller runs `save_settings_all`.
-fn push_settings_draft(rt: &AppRuntimeClient, window: &SettingsWindow) {
+fn push_settings_draft(rt: &RemoteRuntimeClient, window: &SettingsWindow) {
     call(
         rt,
         "update_settings_appearance_mode",
@@ -294,7 +295,7 @@ fn save_name(path: &str, fallback: &str) -> String {
     }
 }
 
-fn copy_public_key(rt: &AppRuntimeClient, method: &str) {
+fn copy_public_key(rt: &RemoteRuntimeClient, method: &str) {
     match rt.call_value(method, json!([])) {
         Ok(Value::String(text)) => {
             let copied = write_clipboard(&text);
@@ -1737,6 +1738,7 @@ pub(crate) fn wire_new_folder(
     window: &NewFolderWindow,
     client: Arc<HostShellClient>,
     open: Rc<Cell<bool>>,
+    parent_id: Rc<RefCell<String>>,
     refresh: Rc<Cell<bool>>,
 ) {
     let rt = rt_of(&client);
@@ -1760,13 +1762,310 @@ pub(crate) fn wire_new_folder(
     });
     window.on_confirmed({
         let open = Rc::clone(&open);
+        let parent_id = Rc::clone(&parent_id);
         let refresh = Rc::clone(&refresh);
         let rt = rt.clone();
         move |name: SharedString| {
             open.set(false);
             refresh.set(true);
-            call(&rt, "create_root_saved_folder", json!([name.as_str()]));
+            let parent = std::mem::take(&mut *parent_id.borrow_mut());
+            call(
+                &rt,
+                "create_saved_folder_in_parent",
+                json!([parent, name.as_str()]),
+            );
             call(&rt, "mark_ui_dirty", json!([]));
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wire_session_manager(
+    window: &SessionManagerWindow,
+    client: Arc<HostShellClient>,
+    open: Rc<Cell<bool>>,
+    new_folder_open: Rc<Cell<bool>>,
+    new_folder_parent_id: Rc<RefCell<String>>,
+    delete_session: Rc<Cell<bool>>,
+    refresh: Rc<Cell<bool>>,
+) {
+    let rt = rt_of(&client);
+    title_drag!(window);
+    window.on_dismiss({
+        let open = Rc::clone(&open);
+        let refresh = Rc::clone(&refresh);
+        move || {
+            open.set(false);
+            refresh.set(true);
+        }
+    });
+    window.window().on_close_requested({
+        let open = Rc::clone(&open);
+        let refresh = Rc::clone(&refresh);
+        move || {
+            open.set(false);
+            refresh.set(true);
+            CloseRequestResponse::HideWindow
+        }
+    });
+    window.on_update_search({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |q: SharedString| {
+            call(&rt, "update_session_search", json!([q.as_str()]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_select_row({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |id: SharedString| {
+            call(&rt, "select_saved_session_by_id", json!([id.as_str()]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_activate_row({
+        let rt = rt.clone();
+        let open = Rc::clone(&open);
+        let refresh = Rc::clone(&refresh);
+        let weak = window.as_weak();
+        move |id: SharedString| {
+            let is_folder = weak.upgrade().is_some_and(|w| {
+                w.get_tree_rows()
+                    .iter()
+                    .any(|row| row.id == id && row.kind.as_str() == "folder")
+            });
+            call(
+                &rt,
+                "activate_saved_session_tree_node",
+                json!([id.as_str()]),
+            );
+            call(&rt, "mark_ui_dirty", json!([]));
+            if !is_folder {
+                open.set(false);
+            }
+            refresh.set(true);
+        }
+    });
+    window.on_toggle_folder({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |id: SharedString| {
+            call(&rt, "toggle_saved_folder", json!([id.as_str()]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_clear_selection({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move || {
+            call(&rt, "clear_saved_selection", json!([]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_new_session({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move || {
+            call(&rt, "start_new_saved_session_editor", json!([]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_new_folder({
+        let new_folder_open = Rc::clone(&new_folder_open);
+        let new_folder_parent_id = Rc::clone(&new_folder_parent_id);
+        let refresh = Rc::clone(&refresh);
+        let weak = window.as_weak();
+        move || {
+            let parent = weak
+                .upgrade()
+                .and_then(|w| {
+                    let selected = w.get_selected_id();
+                    w.get_tree_rows()
+                        .iter()
+                        .find(|row| row.id == selected && row.kind.as_str() == "folder")
+                        .map(|row| row.id.to_string())
+                })
+                .unwrap_or_else(|| "saved-sessions".to_owned());
+            *new_folder_parent_id.borrow_mut() = parent;
+            new_folder_open.set(true);
+            refresh.set(true);
+        }
+    });
+    window.on_refresh_sessions({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move || {
+            call(&rt, "refresh_saved_sessions", json!([]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_edit_selected({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move || {
+            call(&rt, "load_selected_saved_session_into_editor", json!([]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_duplicate_selected({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move || {
+            call(&rt, "duplicate_selected_saved_session", json!([]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_delete_selected({
+        let delete_session = Rc::clone(&delete_session);
+        let refresh = Rc::clone(&refresh);
+        move || {
+            delete_session.set(true);
+            refresh.set(true);
+        }
+    });
+    window.on_open_sftp_selected({
+        let rt = rt.clone();
+        let open = Rc::clone(&open);
+        let refresh = Rc::clone(&refresh);
+        move || {
+            call(&rt, "open_selected_saved_session_sftp", json!([]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            open.set(false);
+            refresh.set(true);
+        }
+    });
+    window.on_connect_selected({
+        let rt = rt.clone();
+        let open = Rc::clone(&open);
+        let refresh = Rc::clone(&refresh);
+        move || {
+            call(&rt, "open_selected_saved_session", json!([]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            open.set(false);
+            refresh.set(true);
+        }
+    });
+    window.on_inline_rename_commit({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        let weak = window.as_weak();
+        move |name: SharedString| {
+            if let Some(w) = weak.upgrade() {
+                let id = w.get_inline_rename_id().to_string();
+                if !id.is_empty() {
+                    call(&rt, "rename_saved_session", json!([id, name.as_str()]));
+                    call(&rt, "mark_ui_dirty", json!([]));
+                    refresh.set(true);
+                }
+            }
+        }
+    });
+}
+
+pub(crate) fn wire_find(
+    window: &FindWindow,
+    client: Arc<HostShellClient>,
+    open: Rc<Cell<bool>>,
+    refresh: Rc<Cell<bool>>,
+) {
+    let rt = rt_of(&client);
+    title_drag!(window);
+    window.on_dismiss({
+        let open = Rc::clone(&open);
+        let refresh = Rc::clone(&refresh);
+        move || {
+            open.set(false);
+            refresh.set(true);
+        }
+    });
+    window.window().on_close_requested({
+        let open = Rc::clone(&open);
+        let refresh = Rc::clone(&refresh);
+        move || {
+            open.set(false);
+            refresh.set(true);
+            CloseRequestResponse::HideWindow
+        }
+    });
+    window.on_find_text({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |query: SharedString| {
+            call(&rt, "find_in_active_terminal", json!([query.as_str()]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_find_next({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move || {
+            call(&rt, "select_next_terminal_match", json!([]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_find_prev({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move || {
+            call(&rt, "select_previous_terminal_match", json!([]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_match_case_changed({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |enabled| {
+            call(&rt, "set_terminal_search_case_sensitive", json!([enabled]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_whole_word_changed({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |enabled| {
+            call(&rt, "set_terminal_search_whole_word", json!([enabled]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_regex_changed({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |enabled| {
+            call(&rt, "set_terminal_search_regex", json!([enabled]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_across_changed({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |enabled| {
+            call(&rt, "set_terminal_search_across", json!([enabled]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
+        }
+    });
+    window.on_activate_across_match({
+        let rt = rt.clone();
+        let refresh = Rc::clone(&refresh);
+        move |index| {
+            call(&rt, "activate_terminal_find_across_match", json!([index]));
+            call(&rt, "mark_ui_dirty", json!([]));
+            refresh.set(true);
         }
     });
 }

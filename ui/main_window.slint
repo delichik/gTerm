@@ -12,7 +12,7 @@ import { SessionSidebarPopups } from "components/session_sidebar.slint";
 import { TerminalWorkspace, TerminalWorkspacePopups, TabBarPopups, WorkspaceTab } from "components/terminal_workspace.slint";
 import { FindAcrossMatchRow } from "components/find_across_panel.slint";
 import { WorkspacePaneLeaf, WorkspaceSplitter } from "components/workspace_pane_model.slint";
-import { PanelFrameData, SplitHandleData, ToolDock, TunnelRow } from "components/tool_dock.slint";
+import { PanelFrameData, SplitHandleData, StripeButtonData, ToolDock, TunnelRow } from "components/tool_dock.slint";
 import { PanelMenuAction, PanelMenuPopup, PanelPlacement } from "components/panel_frame.slint";
 import { StatusBar } from "components/status_bar.slint";
 import { SftpContextMenu, SftpTransferRow } from "components/sftp_panel.slint";
@@ -33,6 +33,8 @@ export { SettingsWindow } from "windows/settings_window.slint";
 export { MasterPasswordWindow } from "windows/master_password_window.slint";
 export { MasterPasswordUnlockWindow } from "windows/master_password_unlock_window.slint";
 export { SessionEditorWindow } from "windows/session_editor_window.slint";
+export { SessionManagerWindow } from "windows/session_manager_window.slint";
+export { FindWindow } from "windows/find_window.slint";
 export { FolderEditorWindow } from "windows/folder_editor_window.slint";
 export { PrivateKeysWindow } from "windows/private_keys_window.slint";
 export { ProxiesWindow } from "windows/proxies_window.slint";
@@ -672,8 +674,10 @@ export component MainWindow inherits Window {
     in-out property <length> context_menu_x: 0px;
     in-out property <length> context_menu_y: 0px;
     in-out property <bool> new_folder_dialog_visible: false;
+    in-out property <string> new_folder_parent_id_text: "";
     in-out property <string> new_root_folder_name_text: "";
     in-out property <bool> about_dialog_visible: false;
+    in-out property <bool> session_manager_dialog_visible: false;
     in-out property <bool> settings_dialog_visible: false;
     in-out property <bool> delete_session_dialog_visible: false;
     in-out property <string> delete_session_confirmation_text: "";
@@ -685,11 +689,15 @@ export component MainWindow inherits Window {
 
     // --- N3：面板停靠布局（全部由 Rust 计算/下发；Slint 只做投影接收）----------
     // 面板框 px 几何（相对内容区左上角）+ 两侧有效栏宽 + 断点标志。
+    in-out property <length> layout_stripe_width: 36px;
     in-out property <length> layout_left_effective_width: 260px;
     in-out property <length> layout_right_effective_width: 280px;
+    in-out property <length> layout_bottom_effective_height: 0px;
     in-out property <length> layout_left_width: 260px;
     in-out property <length> layout_right_width: 280px;
-    /// View → Focus Mode：隐藏左右停靠栈，保留工作区 + 状态栏（会话内本地态，不写入布局配置）。
+    in-out property <length> layout_bottom_height: 260px;
+    in-out property <bool> layout_sftp_docked_bottom: true;
+    /// View → Focus Mode：隐藏停靠面板，保留工作区 + 状态栏（会话内本地态，不写入布局配置）。
     in-out property <bool> focus_mode: false;
     /// View → Full Screen / F11：由 Rust `Window::set_fullscreen` 驱动；本属性镜像勾选态。
     in-out property <bool> window_fullscreen: false;
@@ -705,11 +713,13 @@ export component MainWindow inherits Window {
     in-out property <PanelFrameData> layout_tunnels_frame;
     in-out property <PanelFrameData> layout_quick_commands_frame;
     in-out property <PanelFrameData> layout_transfers_frame;
+    in-out property <[StripeButtonData]> layout_stripe_buttons: [];
     in-out property <[SplitHandleData]> layout_split_handles: [];
     in-out property <bool> layout_drag_indicator_visible: false;
     in-out property <length> layout_drag_indicator_x: 0px;
     in-out property <length> layout_drag_indicator_y: 0px;
     in-out property <length> layout_drag_indicator_width: 0px;
+    in-out property <length> layout_drag_indicator_height: 8px;
     /// Transfers 面板可见性（默认隐藏；View/Panels 菜单显示）。
     in-out property <bool> transfers_visible: false;
     /// 面板 ⋯ 菜单（Slint-local：目标 id + 窗口绝对锚点）。
@@ -1054,6 +1064,8 @@ export component MainWindow inherits Window {
     // S1：会话树空白区菜单 —— 根目录建文件夹（一次性传入弹窗名称）与刷新会话树。
     callback create_root_saved_folder(string);
     callback refresh_saved_sessions();
+    callback expand_all_saved_folders();
+    callback collapse_all_saved_folders();
     /// A9：会话树/侧栏空白区左键 —— 清空已保存会话选中（需要 Rust 处理分支，
     /// 见 WS-A 报告的跨组请求；未接线前该点击不产生任何动作）。
     callback clear_saved_session_selection();
@@ -1298,9 +1310,9 @@ export component MainWindow inherits Window {
             return false;
         }
         if (shift) {
-            // Ctrl+Shift+S：打开活动会话 SFTP（与 Session > Open SFTP 同一门限）
+            // Ctrl+Shift+S：切换 SFTP 文件传输面板（D40）
             if (shortcut-key(text, "s", "S")) {
-                if (root.active_tab_can_switch_to_sftp) {
+                if (root.active_tab_can_switch_to_sftp || root.layout_sftp_frame.visible) {
                     root.switch_active_tab_to_sftp();
                 }
                 return true;
@@ -1310,6 +1322,11 @@ export component MainWindow inherits Window {
                 if (root.has_active_session) {
                     root.clear_terminal();
                 }
+                return true;
+            }
+            // Ctrl+Shift+O：独立弹窗版会话管理器（与 File > Sessions... 一致）
+            if (shortcut-key(text, "o", "O")) {
+                root.session_manager_dialog_visible = true;
                 return true;
             }
             return false;
@@ -1380,6 +1397,7 @@ export component MainWindow inherits Window {
     // --- Menu models ---------------------------------------------------------
     property <[MenuEntry]> file_menu_entries: [
         { label: @tr("New Session"), shortcut: root.shortcut-new-session, enabled: true, checked: false, separator: false },
+        { label: @tr("Sessions..."), shortcut: "Ctrl+Shift+O", enabled: true, checked: false, separator: false },
         { label: @tr("Quick Connect"), shortcut: root.shortcut-quick-connect, enabled: true, checked: false, separator: false },
         // W5-A3：没有活动会话时无处保存。
         {
@@ -1389,12 +1407,12 @@ export component MainWindow inherits Window {
             tooltip: root.has_active_session ? "" : @tr("Open a session before saving it.")
         },
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
-        // status §2：Import/Export 本版不做（原型菜单栏旁禁用占位 → File 菜单项）。
-        {
-            label: @tr("Import/Export"), shortcut: "",
-            enabled: false, checked: false, separator: false,
-            tooltip: @tr("Not in this version.")
-        },
+        // 尚未实现，暂隐藏：Import/Export 配置导入导出。
+        // {
+        //     label: @tr("Import/Export"), shortcut: "",
+        //     enabled: false, checked: false, separator: false,
+        //     tooltip: @tr("Not in this version.")
+        // },
         { label: @tr("Settings..."), shortcut: root.shortcut-settings, enabled: true, checked: false, separator: false },
         { label: @tr("Quit"), shortcut: root.shortcut-quit, enabled: true, checked: false, separator: false }
     ];
@@ -1473,11 +1491,12 @@ export component MainWindow inherits Window {
         },
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
         {
-            label: @tr("Open SFTP"), shortcut: root.shortcut-open-sftp,
-            enabled: root.active_tab_can_switch_to_sftp, checked: false, separator: false,
-            tooltip: root.active_tab_can_switch_to_sftp
+            label: @tr("File Transfer"), shortcut: root.shortcut-open-sftp,
+            enabled: root.active_tab_can_switch_to_sftp || root.layout_sftp_frame.visible,
+            checked: root.layout_sftp_frame.visible, separator: false,
+            tooltip: root.active_tab_can_switch_to_sftp || root.layout_sftp_frame.visible
                 ? ""
-                : @tr("Connect the terminal before switching to SFTP.")
+                : @tr("Connect an SSH terminal before opening File Transfer.")
         },
         {
             label: @tr("Tunnels"), shortcut: "", enabled: true, checked: root.tunnels_visible, separator: false,
@@ -1487,12 +1506,13 @@ export component MainWindow inherits Window {
     property <[MenuEntry]> view_menu_entries: [
         { label: @tr("Session Manager"), shortcut: root.shortcut-toggle-sidebar, enabled: true, checked: root.sessions_visible, separator: false },
         {
-            label: @tr("Tunnels"), shortcut: "", enabled: true, checked: root.tunnels_visible, separator: false,
-            tooltip: @tr("Configured tunnels for the active session.")
+            label: @tr("File Transfer (SFTP)"), shortcut: root.shortcut-open-sftp,
+            enabled: true, checked: root.layout_sftp_frame.visible, separator: false,
+            tooltip: @tr("Toggle the SFTP file transfer dock panel.")
         },
         {
-            label: @tr("Quick Commands"), shortcut: "", enabled: true, checked: root.commands_visible, separator: false,
-            tooltip: @tr("Command presets are not available in this build yet.")
+            label: @tr("Tunnels"), shortcut: "", enabled: true, checked: root.tunnels_visible, separator: false,
+            tooltip: @tr("Configured tunnels for the active session.")
         },
         {
             label: @tr("Transfers"), shortcut: "", enabled: true, checked: root.transfers_visible, separator: false,
@@ -1601,17 +1621,7 @@ export component MainWindow inherits Window {
             enabled: root.has_active_session, checked: false, separator: false,
             tooltip: root.has_active_session ? "" : @tr("Open a session first.")
         },
-        {
-            label: @tr("Find Regex..."), shortcut: "",
-            enabled: root.has_active_session, checked: false, separator: false,
-            tooltip: root.has_active_session ? "" : @tr("Open a session first.")
-        },
-        {
-            label: @tr("Find Across SSH"), shortcut: "",
-            enabled: root.has_active_session, checked: false, separator: false,
-            tooltip: root.has_active_session ? "" : @tr("Open a session first.")
-        },
-        // N6：终端日志（索引 13 Start / 14 Stop / 15 Open File / 16 Open Folder）。
+        // N6：终端日志（索引 11 Start / 12 Stop / 13 Open Folder）。
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
         {
             label: @tr("Start Logging..."), shortcut: "", enabled: root.terminal_logging_start_enabled,
@@ -1624,16 +1634,11 @@ export component MainWindow inherits Window {
             tooltip: root.terminal_logging_stop_enabled ? "" : @tr("This session is not logging.")
         },
         {
-            label: @tr("Open Log File"), shortcut: "", enabled: root.terminal_logging_open_file_enabled,
-            checked: false, separator: false,
-            tooltip: root.terminal_logging_open_file_enabled ? "" : @tr("No log file has been written yet.")
-        },
-        {
             label: @tr("Open Log Folder"), shortcut: "", enabled: root.terminal_logging_open_folder_enabled,
             checked: false, separator: false,
             tooltip: root.terminal_logging_open_folder_enabled ? "" : @tr("No log folder is available yet.")
         },
-        // N9：同步输入（索引 17 本会话开关 / 18 结束全部同步）。不做暂停。
+        // N9：同步输入（索引 15 本会话开关 / 16 结束全部同步）。不做暂停。
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
         {
             label: root.terminal_sync_visible_enabled
@@ -1655,12 +1660,13 @@ export component MainWindow inherits Window {
         { label: "", shortcut: "", enabled: false, checked: false, separator: true,
             hidden: root.active_tab_mode_text != "terminal" },
         {
-            label: @tr("Switch to SFTP"), shortcut: "",
-            enabled: root.active_tab_can_switch_to_sftp, checked: false, separator: false,
+            label: @tr("Transfer Files"), shortcut: root.shortcut-open-sftp,
+            enabled: root.active_tab_can_switch_to_sftp || root.layout_sftp_frame.visible,
+            checked: root.layout_sftp_frame.visible, separator: false,
             hidden: root.active_tab_mode_text != "terminal",
-            tooltip: root.active_tab_can_switch_to_sftp
+            tooltip: root.active_tab_can_switch_to_sftp || root.layout_sftp_frame.visible
                 ? ""
-                : @tr("Connect the terminal before switching to SFTP.")
+                : @tr("Connect an SSH terminal before transferring files.")
         }
     ];
     // N6：状态栏日志入口复用同一组日志项（无分隔符；索引 0..3）。
@@ -1779,17 +1785,6 @@ export component MainWindow inherits Window {
             tooltip: root.tab_menu_move_to_main_window_enabled
                 ? ""
                 : @tr("This tab is already in the main window.")
-        },
-        { label: "", shortcut: "", enabled: false, checked: false, separator: true,
-            hidden: root.tab_menu_mode_text == "new" },
-        {
-            label: root.tab_menu_mode_text == "sftp" ? @tr("Switch to Terminal") : @tr("Switch to SFTP"),
-            shortcut: "",
-            enabled: root.tab_menu_switch_mode_enabled, checked: false, separator: false,
-            hidden: root.tab_menu_mode_text == "new",
-            tooltip: root.tab_menu_switch_mode_enabled
-                ? ""
-                : @tr("Connect the session before switching modes.")
         }
     ];
     property <[MenuEntry]> saved_session_context_menu_entries: [
@@ -1802,11 +1797,6 @@ export component MainWindow inherits Window {
         },
         {
             label: @tr("Open in New Tab"), shortcut: "",
-            enabled: root.has_saved_selection, checked: false, separator: false,
-            tooltip: root.has_saved_selection ? "" : @tr("Select a saved session first.")
-        },
-        {
-            label: @tr("Open SFTP"), shortcut: root.shortcut-open-sftp,
             enabled: root.has_saved_selection, checked: false, separator: false,
             tooltip: root.has_saved_selection ? "" : @tr("Select a saved session first.")
         },
@@ -1826,14 +1816,15 @@ export component MainWindow inherits Window {
             enabled: root.has_saved_selection, checked: false, separator: false,
             tooltip: root.has_saved_selection ? "" : @tr("Select a saved session first.")
         },
-        {
-            label: @tr("Favorite"), shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Not available in this version.")
-        },
-        {
-            label: @tr("Export Session"), shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Exporting sessions is not available in this build.")
-        },
+        // 尚未实现，暂隐藏：Favorite / Export Session。
+        // {
+        //     label: @tr("Favorite"), shortcut: "", enabled: false, checked: false, separator: false,
+        //     tooltip: @tr("Not available in this version.")
+        // },
+        // {
+        //     label: @tr("Export Session"), shortcut: "", enabled: false, checked: false, separator: false,
+        //     tooltip: @tr("Exporting sessions is not available in this build.")
+        // },
         {
             label: @tr("Delete..."), shortcut: "",
             enabled: root.has_saved_selection, checked: false, separator: false,
@@ -1843,8 +1834,7 @@ export component MainWindow inherits Window {
     // A27（D12）：会话树"文件夹行"右键菜单。与 `saved_session_context_menu_entries`
     // 共用 `dispatch_context_menu(which = 0)`，由 `saved_tree_menu_kind_text` 分流。
     // 索引与 dispatch 对齐：0 New Session Here / 1 New Folder… / 2 Rename… /
-    // 3 Delete… / 4 Connect All / 5 Edit Folder Defaults…。
-    // 无 Rust 动作的项 disabled + tooltip 说明原因（不静默缺失）。
+    // 3 Delete… / 4 Edit Folder Defaults…。
     property <[MenuEntry]> saved_folder_context_menu_entries: [
         {
             label: @tr("New Session Here"), shortcut: "",
@@ -1852,21 +1842,31 @@ export component MainWindow inherits Window {
             tooltip: root.saved_tree_menu_kind_text == "folder" ? "" : @tr("Right-click a folder first.")
         },
         {
-            label: @tr("New Folder..."), shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Not available in this version.")
+            label: @tr("New Folder..."), shortcut: "",
+            enabled: root.saved_tree_menu_kind_text == "folder", checked: false, separator: false,
+            tooltip: root.saved_tree_menu_kind_text == "folder" ? "" : @tr("Right-click a folder first.")
         },
         {
-            label: @tr("Rename..."), shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Not available in this version.")
+            label: @tr("Rename..."), shortcut: "",
+            enabled: root.saved_tree_menu_kind_text == "folder" && root.saved_session_tree_selected_id != "saved-sessions",
+            checked: false, separator: false,
+            tooltip: root.saved_session_tree_selected_id == "saved-sessions"
+                ? @tr("Built-in root folder cannot be renamed.")
+                : ""
         },
         {
-            label: @tr("Delete..."), shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Not available in this version.")
+            label: @tr("Delete..."), shortcut: "",
+            enabled: root.saved_tree_menu_kind_text == "folder" && root.saved_session_tree_selected_id != "saved-sessions",
+            checked: false, separator: false,
+            tooltip: root.saved_session_tree_selected_id == "saved-sessions"
+                ? @tr("Built-in root folder cannot be deleted.")
+                : ""
         },
-        {
-            label: @tr("Connect All"), shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Not available in this version.")
-        },
+        // 尚未实现，暂隐藏：Connect All（一键连接文件夹下全部会话）。
+        // {
+        //     label: @tr("Connect All"), shortcut: "", enabled: false, checked: false, separator: false,
+        //     tooltip: @tr("Not available in this version.")
+        // },
         {
             label: @tr("Edit Folder Defaults…"), shortcut: "",
             enabled: root.saved_tree_menu_kind_text == "folder", checked: false, separator: false,
@@ -1874,28 +1874,25 @@ export component MainWindow inherits Window {
         }
     ];
     // S1（§14.1 / context-menu-design §5.3）：会话树空白区菜单。
-    // Import/Expand All/Collapse All 本版不实现：disabled + tooltip 说明原因。
     property <[MenuEntry]> saved_session_blank_menu_entries: [
         { label: @tr("New Session"), shortcut: root.shortcut-new-session, enabled: true, checked: false, separator: false },
         {
-            label: @tr("New Folder..."), shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Not available in this version.")
+            label: @tr("New Folder..."), shortcut: "", enabled: true, checked: false, separator: false
         },
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
-        {
-            label: @tr("Import Config..."),
-            shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Importing configuration files is not available in this build.")
-        },
+        // 尚未实现，暂隐藏：Import Config...。
+        // {
+        //     label: @tr("Import Config..."),
+        //     shortcut: "", enabled: false, checked: false, separator: false,
+        //     tooltip: @tr("Importing configuration files is not available in this build.")
+        // },
         {
             label: @tr("Expand All"),
-            shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Expand All is not available in this build.")
+            shortcut: "", enabled: true, checked: false, separator: false
         },
         {
             label: @tr("Collapse All"),
-            shortcut: "", enabled: false, checked: false, separator: false,
-            tooltip: @tr("Collapse All is not available in this build.")
+            shortcut: "", enabled: true, checked: false, separator: false
         },
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
         { label: @tr("Refresh"), shortcut: "", enabled: true, checked: false, separator: false }
@@ -2025,10 +2022,11 @@ export component MainWindow inherits Window {
     /// 一级菜单选中：menu 0..5 = File/Edit/Session/View/Tools/Help。
     function dispatch_menu(menu: int, index: int) {
         if (menu == 0) {
-            // File（4 = Import/Export 禁用占位，无动作）
+            // File（Import/Export 尚未实现已隐藏）
             if (index == 0) { root.start_new_saved_session_editor(); }
-            else if (index == 1) { root.focus-quick-connect(); }
-            else if (index == 2) { root.save_session(); }
+            else if (index == 1) { root.session_manager_dialog_visible = true; }
+            else if (index == 2) { root.focus-quick-connect(); }
+            else if (index == 3) { root.save_session(); }
             else if (index == 5) {
                 root.open_settings_appearance();
                 root.settings_dialog_visible = true;
@@ -2077,10 +2075,10 @@ export component MainWindow inherits Window {
             }
             else if (index == 8) { root.toggle_panel("tunnels"); }
         } else if (menu == 3) {
-            // View：面板可见性 + 分屏 + Full Screen / Focus Mode。
+            // View：面板可见性 + 分屏 + Full Screen / Focus Mode（D40 含 File Transfer）。
             if (index == 0) { root.toggle_panel("sessions"); }
-            else if (index == 1) { root.toggle_panel("tunnels"); }
-            else if (index == 2) { root.toggle_panel("quick_commands"); }
+            else if (index == 1) { root.toggle_panel("sftp"); }
+            else if (index == 2) { root.toggle_panel("tunnels"); }
             else if (index == 3) {
                 if (!root.transfers_visible) {
                     root.transfer_toggle_expanded();
@@ -2121,7 +2119,10 @@ export component MainWindow inherits Window {
     /// 投影：`saved_session_tree_selected_id`（被选中行的 id，文件夹会话都在内）与
     /// `saved_folder_selected`（该选中行是否为文件夹）。未知 id 选中不变 → "none"。
     function begin_session_tree_inline_rename() {
-        if (!root.has_saved_selection || root.saved_folder_selected) {
+        if (root.saved_session_tree_selected_id == "") {
+            return;
+        }
+        if (root.saved_folder_selected && root.saved_session_tree_selected_id == "saved-sessions") {
             return;
         }
         root.session_tree_inline_rename_id = root.saved_session_tree_selected_id;
@@ -2148,23 +2149,43 @@ export component MainWindow inherits Window {
                 if (index == 0) {
                     root.start_new_saved_session_editor_in_folder(root.saved_session_tree_selected_id);
                 }
-                else if (index == 5) { root.edit_folder_defaults(); }
+                else if (index == 1) {
+                    root.new_folder_parent_id_text = root.saved_session_tree_selected_id;
+                    root.new_root_folder_name_text = "";
+                    root.new_folder_dialog_visible = true;
+                }
+                else if (index == 2) {
+                    root.begin_session_tree_inline_rename();
+                }
+                else if (index == 3) {
+                    if (root.saved_session_tree_selected_id != "saved-sessions") {
+                        root.delete_session_confirmation_text = "";
+                        root.delete_session_dialog_visible = true;
+                    }
+                }
+                else if (index == 4) { root.edit_folder_defaults(); }
             } else {
                 if (index == 0) { root.open_selected_saved_session(); }
                 else if (index == 1) { root.open_selected_saved_session_in_new_tab(); }
-                else if (index == 2) { root.open_selected_saved_session_sftp(); }
-                else if (index == 3) { root.load_selected_saved_session_into_editor(); }
-                else if (index == 5) { root.begin_session_tree_inline_rename(); }
-                else if (index == 6) { root.duplicate_selected_saved_session(); }
-                else if (index == 9) {
+                else if (index == 2) { root.load_selected_saved_session_into_editor(); }
+                else if (index == 4) { root.begin_session_tree_inline_rename(); }
+                else if (index == 5) { root.duplicate_selected_saved_session(); }
+                else if (index == 6) {
                     root.delete_session_confirmation_text = "";
                     root.delete_session_dialog_visible = true;
                 }
             }
         } else if (which == 1) {
-            // 会话树空白区菜单
+            // 会话树空白区菜单（Import Config 尚未实现已隐藏）
             if (index == 0) { root.start_new_saved_session_editor(); }
-            else if (index == 7) { root.refresh_saved_sessions(); }
+            else if (index == 1) {
+                root.new_folder_parent_id_text = "";
+                root.new_root_folder_name_text = "";
+                root.new_folder_dialog_visible = true;
+            }
+            else if (index == 3) { root.expand_all_saved_folders(); }
+            else if (index == 4) { root.collapse_all_saved_folders(); }
+            else if (index == 6) { root.refresh_saved_sessions(); }
         } else if (which == 2) {
             // 图标条菜单
             if (index == 0) { root.start_new_saved_session_editor(); }
@@ -2196,29 +2217,14 @@ export component MainWindow inherits Window {
                     root.terminal_find_visible = true;
                 }
             }
-            else if (index == 10) {
-                if (root.has_active_session) {
-                    root.terminal_search_regex = true;
-                    root.set_terminal_search_regex(true);
-                    root.terminal_find_visible = true;
-                    root.set_terminal_search_across(false);
-                }
-            }
-            else if (index == 11) {
-                if (root.has_active_session) {
-                    root.terminal_find_visible = true;
-                    root.set_terminal_search_across(true);
-                }
-            }
-            // N6：日志项（Start/Stop/Open File/Open Folder）。
-            else if (index == 13) { root.terminal_logging_start(); }
-            else if (index == 14) { root.terminal_logging_stop(); }
-            else if (index == 15) { root.terminal_logging_open_file(); }
-            else if (index == 16) { root.terminal_logging_open_folder(); }
-            // N9：同步输入（18 本会话开关，19 结束全部同步）；21 = Switch to SFTP。
-            else if (index == 18) { root.send_key_input_to("toggle"); }
-            else if (index == 19) { root.stop_input_sync(); }
-            else if (index == 21) { root.switch_active_tab_to_sftp(); }
+            // N6：日志项（11 Start / 12 Stop / 13 Open Folder）。
+            else if (index == 11) { root.terminal_logging_start(); }
+            else if (index == 12) { root.terminal_logging_stop(); }
+            else if (index == 13) { root.terminal_logging_open_folder(); }
+            // N9：同步输入（15 本会话开关，16 结束全部同步）；18 = Switch to SFTP。
+            else if (index == 15) { root.send_key_input_to("toggle"); }
+            else if (index == 16) { root.stop_input_sync(); }
+            else if (index == 18) { root.switch_active_tab_to_sftp(); }
         } else if (which == 7) {
             // N6：状态栏日志菜单（与终端菜单同一组语义动作）。
             if (index == 0) { root.terminal_logging_start(); }
@@ -2285,6 +2291,12 @@ export component MainWindow inherits Window {
         if (root.panel_menu_id == "") { return; }
         if (action == PanelMenuAction.MoveLeft) { root.panel_action(root.panel_menu_id, "move-left"); }
         else if (action == PanelMenuAction.MoveRight) { root.panel_action(root.panel_menu_id, "move-right"); }
+        else if (action == PanelMenuAction.MoveLeftTop) { root.panel_action(root.panel_menu_id, "move-left-top"); }
+        else if (action == PanelMenuAction.MoveLeftBottom) { root.panel_action(root.panel_menu_id, "move-left-bottom"); }
+        else if (action == PanelMenuAction.MoveBottomLeft) { root.panel_action(root.panel_menu_id, "move-bottom-left"); }
+        else if (action == PanelMenuAction.MoveRightTop) { root.panel_action(root.panel_menu_id, "move-right-top"); }
+        else if (action == PanelMenuAction.MoveRightBottom) { root.panel_action(root.panel_menu_id, "move-right-bottom"); }
+        else if (action == PanelMenuAction.MoveBottomRight) { root.panel_action(root.panel_menu_id, "move-bottom-right"); }
         else if (action == PanelMenuAction.Collapse) { root.panel_action(root.panel_menu_id, "collapse"); }
         else if (action == PanelMenuAction.Expand) { root.panel_action(root.panel_menu_id, "expand"); }
         else { root.panel_action(root.panel_menu_id, "hide"); }
@@ -2422,11 +2434,15 @@ export component MainWindow inherits Window {
             // 面板框绝对定位、内容常驻；中间 `@children` 槽放 TerminalWorkspace。
             tool_dock := ToolDock {
                 vertical-stretch: 1;
-                // Focus Mode：本地隐藏左右栈（不改 Rust 布局记忆；再次切换即恢复）。
+                stripe-width: root.focus_mode ? 0px : root.layout_stripe_width;
+                // Focus Mode：本地隐藏停靠面板（不改 Rust 布局记忆；再次切换即恢复）。
                 left-effective-width: root.focus_mode ? 0px : root.layout_left_effective_width;
                 right-effective-width: root.focus_mode ? 0px : root.layout_right_effective_width;
+                bottom-effective-height: root.focus_mode ? 0px : root.layout_bottom_effective_height;
                 left-width: root.layout_left_width;
                 right-width: root.layout_right_width;
+                bottom-height: root.layout_bottom_height;
+                sftp-docked-bottom: root.layout_sftp_docked_bottom;
                 nav-rail-active: root.focus_mode ? false : root.layout_rail_active;
                 layout-drag-scale: root.layout_drag_scale;
                 sessions-frame: root.layout_sessions_frame;
@@ -2435,12 +2451,15 @@ export component MainWindow inherits Window {
                 tunnels-frame: root.layout_tunnels_frame;
                 quick-commands-frame: root.layout_quick_commands_frame;
                 transfers-frame: root.layout_transfers_frame;
+                stripe-buttons: root.layout_stripe_buttons;
                 split-handles: root.layout_split_handles;
                 drag-indicator-visible: root.layout_drag_indicator_visible;
                 drag-indicator-x: root.layout_drag_indicator_x;
                 drag-indicator-y: root.layout_drag_indicator_y;
                 drag-indicator-width: root.layout_drag_indicator_width;
+                drag-indicator-height: root.layout_drag_indicator_height;
                 area-resized(w, h) => { root.panel_area_resized(w, h); }
+                stripe-toggle-requested(id) => { root.toggle_panel(id); }
                 panel-menu-requested(id, x, y) => { root.open_panel_menu(id, x, y); }
                 panel-collapse-requested(id) => { root.panel_action(id, "collapse-toggle"); }
                 panel-hide-requested(id) => { root.panel_action(id, "hide"); }
@@ -2662,6 +2681,7 @@ export component MainWindow inherits Window {
                     connection-overlay-error: root.connection_overlay_error_text;
                     connection-overlay-failed: root.connection_overlay_failed;
                     connection-overlay-pending: root.connection_overlay_pending;
+                    ai-controlling: root.mcp_controlling;
                     connection-retry() => { root.retry_connection_overlay(); }
                     connection-cancel() => { root.cancel_connection_overlay(); }
                     connection-copy-error() => { root.copy_connection_overlay_error(); }
@@ -2987,6 +3007,7 @@ export component MainWindow inherits Window {
         placement: root.panel_menu_id == "" ? PanelPlacement.Hidden
             : root.panel_frame_for(root.panel_menu_id).placement == "left" ? PanelPlacement.Left
             : root.panel_frame_for(root.panel_menu_id).placement == "right" ? PanelPlacement.Right
+            : root.panel_frame_for(root.panel_menu_id).placement == "bottom" ? PanelPlacement.Bottom
             : PanelPlacement.Hidden;
         collapsed: root.panel_frame_for(root.panel_menu_id).collapsed;
         selected(action) => { root.dispatch_panel_menu(action); }

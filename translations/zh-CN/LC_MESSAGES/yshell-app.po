@@ -1789,9 +1789,9 @@ msgstr "复制错误信息"
 
 #: ui/components/terminal_view.slint:352
 msgctxt "TerminalView"
-msgid "scrolled back {n} line"
-msgid_plural "scrolled back {n} lines"
-msgstr[0] "已回滚 {n} 行"
+msgid "{n} line below"
+msgid_plural "{n} lines below"
+msgstr[0] "下方 {n} 行"
 
 #: ui/components/terminal_view.slint:360
 msgctxt "TerminalView"
@@ -7680,3 +7680,124 @@ msgstr "取消"
 msgctxt "TunnelEditorWindow"
 msgid "Save"
 msgstr "保存"
+
+#: ui/components/session_tree.slint:103
+msgctxt "SessionTreeRow"
+msgid "Saved Sessions"
+msgstr "已保存会话"
+
+msgctxt "MainWindow"
+msgid "Sessions..."
+msgstr "会话管理器..."
+
+msgctxt "SessionManagerWindow"
+msgid "Sessions"
+msgstr "会话管理器"
+
+msgctxt "SessionManagerWindow"
+msgid "No saved sessions yet."
+msgstr "暂无已保存会话。"
+
+msgctxt "SessionManagerWindow"
+msgid "Search sessions"
+msgstr "搜索会话"
+
+msgctxt "SessionManagerWindow"
+msgid "New Session"
+msgstr "新建会话"
+
+msgctxt "SessionManagerWindow"
+msgid "New Folder"
+msgstr "新建文件夹"
+
+msgctxt "SessionManagerWindow"
+msgid "Refresh"
+msgstr "刷新"
+
+msgctxt "SessionManagerWindow"
+msgid "Edit"
+msgstr "编辑"
+
+msgctxt "SessionManagerWindow"
+msgid "Duplicate"
+msgstr "复制"
+
+msgctxt "SessionManagerWindow"
+msgid "Delete"
+msgstr "删除"
+
+msgctxt "SessionManagerWindow"
+msgid "Close"
+msgstr "关闭"
+
+msgctxt "SessionManagerWindow"
+msgid "SFTP"
+msgstr "SFTP"
+
+msgctxt "SessionManagerWindow"
+msgid "Connect"
+msgstr "连接"
+
+msgctxt "FindWindow"
+msgid "Find"
+msgstr "查找"
+
+msgctxt "FindWindow"
+msgid "Find what:"
+msgstr "查找内容："
+
+msgctxt "FindWindow"
+msgid "Regex (Rust syntax)"
+msgstr "正则表达式（Rust 语法）"
+
+msgctxt "FindWindow"
+msgid "Search terminal text"
+msgstr "搜索终端文本"
+
+msgctxt "FindWindow"
+msgid "Match case"
+msgstr "区分大小写"
+
+msgctxt "FindWindow"
+msgid "Match whole word"
+msgstr "全词匹配"
+
+msgctxt "FindWindow"
+msgid "Regular expression"
+msgstr "正则表达式"
+
+msgctxt "FindWindow"
+msgid "Search across all tabs"
+msgstr "跨标签页搜索"
+
+msgctxt "FindWindow"
+msgid "Direction"
+msgstr "方向"
+
+msgctxt "FindWindow"
+msgid "Up"
+msgstr "向上"
+
+msgctxt "FindWindow"
+msgid "Down"
+msgstr "向下"
+
+msgctxt "FindWindow"
+msgid "Close"
+msgstr "关闭"
+
+msgctxt "FindWindow"
+msgid "Enter text to search across all open tabs."
+msgstr "输入关键字以跨所有打开的标签页搜索。"
+
+msgctxt "FindWindow"
+msgid "No matches in any open tab."
+msgstr "所有打开的标签页中均无匹配项。"
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be renamed."
+msgstr "内置根文件夹不可重命名。"
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be deleted."
+msgstr "内置根文件夹不可删除。"

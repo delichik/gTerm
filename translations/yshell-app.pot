@@ -1852,8 +1852,8 @@ msgstr ""
 
 #: ui/components/terminal_view.slint:352
 msgctxt "TerminalView"
-msgid "scrolled back {n} line"
-msgid_plural "scrolled back {n} lines"
+msgid "{n} line below"
+msgid_plural "{n} lines below"
 msgstr[0] ""
 msgstr[1] ""
 
@@ -7914,4 +7914,125 @@ msgstr ""
 #: ui/windows/tunnel_editor_window.slint:182
 msgctxt "TunnelEditorWindow"
 msgid "Save"
+msgstr ""
+
+#: ui/components/session_tree.slint:103
+msgctxt "SessionTreeRow"
+msgid "Saved Sessions"
+msgstr ""
+
+msgctxt "MainWindow"
+msgid "Sessions..."
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Sessions"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "No saved sessions yet."
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Search sessions"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "New Session"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "New Folder"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Refresh"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Edit"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Duplicate"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Delete"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Close"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "SFTP"
+msgstr ""
+
+msgctxt "SessionManagerWindow"
+msgid "Connect"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Find"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Find what:"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Regex (Rust syntax)"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Search terminal text"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Match case"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Match whole word"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Regular expression"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Search across all tabs"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Direction"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Up"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Down"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Close"
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "Enter text to search across all open tabs."
+msgstr ""
+
+msgctxt "FindWindow"
+msgid "No matches in any open tab."
+msgstr ""
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be renamed."
+msgstr ""
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be deleted."
 msgstr ""

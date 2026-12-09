@@ -359,7 +359,7 @@ impl AppRuntime {
     }
 
     /// Validates the form and creates/updates the managed profile.
-    /// On success, closes the proxies manager (Save = save and close).
+    /// Keeps the proxies manager open so the user can inspect or add more profiles.
     pub fn save_proxy_editor(&mut self) -> AppProjection {
         match self.persist_proxy_editor() {
             Ok((id, created)) => {
@@ -384,7 +384,6 @@ impl AppRuntime {
                     String::new(),
                 );
                 self.set_status_kind(kind, status_text, String::new(), String::new());
-                self.proxies_modal_visible = false;
                 self.proxies_remove_confirm_visible = false;
                 self.proxies_referencing_text.clear();
             }
@@ -948,7 +947,7 @@ impl AppRuntime {
         &self,
         profile: &ProxyProfile,
     ) -> AppResult<ProxyConfig> {
-        let address = format!("{}:{}", profile.host.trim(), profile.port);
+        let address = yshell_ssh::format_host_port(&profile.host, profile.port);
         let username = profile
             .username
             .as_deref()

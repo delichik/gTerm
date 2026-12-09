@@ -20,6 +20,7 @@
 // / `transfer_queue.slint` 的 PANEL-2 注释。本文件只负责把 Rust 下发的
 // 几何原样渲染，不再另算高度。
 import { Theme } from "../theme.slint";
+import { Icon } from "basic/icons.slint";
 import { MenuEntry, MenuPopup } from "menu_popup.slint";
 import { PanelFrame, PanelSplitHandle } from "panel_frame.slint";
 import { SessionSidebarContent, SessionSidebarHandle, SessionSidebarRail } from "session_sidebar.slint";
@@ -42,7 +43,16 @@ export struct PanelFrameData {
     height: length = 0px,
 }
 
-/// 一个分栏手柄（Rust 按当前栈序计算位置与边界序号）。
+/// D40：左右图标条上的按钮投影。
+export struct StripeButtonData {
+    panel-id: string = "",
+    slot: string = "left_top",
+    icon: string = "terminal",
+    label: string = "",
+    active: bool = false,
+}
+
+/// 一个分栏手柄（Rust 按当前区域计算位置与边界序号）。
 export struct SplitHandleData {
     side: string = "left",
     boundary: int = 0,
@@ -52,16 +62,119 @@ export struct SplitHandleData {
     height: length = 4px,
 }
 
-// 面板头部拖拽区（换边/换序）：右侧留出 `grip-inset` 给头部按钮
-// （默认 40px = ⋯ 菜单；带 header-action 的面板传 76px = ⋯ + 32px 动作 + 间距）。
-// 上报窗口绝对坐标，ToolDock 换算成内容区坐标后交给 Rust。
+/// D40：左右图标条上的单个面板按钮（左键切换/收起、右键 Move to 菜单、拖拽换槽）。
+component StripeIconButton inherits Rectangle {
+    in property <string> panel-id: "";
+    in property <string> icon-key: "terminal";
+    in property <string> label: "";
+    in property <bool> active: false;
+
+    callback toggle-requested(string);
+    callback menu-requested(string, length, length);
+    callback drag-start(string, length, length);
+    callback drag-move(string, length, length);
+    callback drag-drop(string, length, length);
+    callback drag-cancel();
+
+    width: 28px;
+    height: 28px;
+    border-radius: Theme.radius-control;
+    background: root.active
+        ? Theme.accent
+        : (touch.has-hover ? Theme.subtle-hover : transparent);
+    animate background { duration: Theme.duration-faster; easing: ease-out; }
+
+    property <bool> armed: false;
+    property <bool> dragging: false;
+    property <length> start-x: 0px;
+    property <length> start-y: 0px;
+    property <length> drag-threshold: 6px;
+
+    pure function abs-length(value: length) -> length {
+        value < 0px ? -value : value;
+    }
+
+    pure function resolved-icon() -> string {
+        root.icon-key == "sessions" ? "terminal"
+        : root.icon-key == "sftp" ? "folder"
+        : root.icon-key == "transfers" ? "download"
+        : root.icon-key == "tunnels" ? "globe"
+        : "code"
+    }
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.resolved-icon();
+        icon-size: Theme.icon-size;
+        icon-color: root.active ? Theme.accent-text : Theme.text-secondary;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: root.dragging ? MouseCursor.move : MouseCursor.pointer;
+
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                root.menu-requested(
+                    root.panel-id,
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y
+                );
+            } else if (event.button == PointerEventButton.left) {
+                if (event.kind == PointerEventKind.down) {
+                    root.armed = true;
+                    root.dragging = false;
+                    root.start-x = self.absolute-position.x + self.mouse-x;
+                    root.start-y = self.absolute-position.y + self.mouse-y;
+                } else if (event.kind == PointerEventKind.up) {
+                    if (root.dragging) {
+                        root.drag-drop(
+                            root.panel-id,
+                            self.absolute-position.x + self.mouse-x,
+                            self.absolute-position.y + self.mouse-y
+                        );
+                    } else if (root.armed) {
+                        root.toggle-requested(root.panel-id);
+                    }
+                    root.armed = false;
+                    root.dragging = false;
+                } else if (event.kind == PointerEventKind.cancel) {
+                    if (root.dragging) {
+                        root.drag-cancel();
+                    }
+                    root.armed = false;
+                    root.dragging = false;
+                }
+            }
+        }
+
+        moved => {
+            if (root.armed && !root.dragging
+                && (root.abs-length(self.absolute-position.x + self.mouse-x - root.start-x) >= root.drag-threshold
+                    || root.abs-length(self.absolute-position.y + self.mouse-y - root.start-y) >= root.drag-threshold)) {
+                root.dragging = true;
+                root.drag-start(root.panel-id, root.start-x, root.start-y);
+            }
+            if (root.dragging) {
+                root.drag-move(
+                    root.panel-id,
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y
+                );
+            }
+        }
+    }
+}
+
+// 面板头部拖拽区（换槽）：右侧留出 `grip-inset` 给头部按钮
+// （默认 72px = ⋯ + ×；带 header-action 的面板传 108px = + + ⋯ + ×）。
 component PanelDragRegion inherits TouchArea {
     in property <string> panel-id: "";
     in property <length> grip-x: 0px;
     in property <length> grip-y: 0px;
     in property <length> grip-width: 0px;
     in property <length> grip-height: 0px;
-    in property <length> grip-inset: 40px;
+    in property <length> grip-inset: 72px;
 
     callback drag-start(string, length, length);
     callback drag-move(string, length, length);
@@ -72,13 +185,11 @@ component PanelDragRegion inherits TouchArea {
     y: root.grip-y;
     width: max(0px, root.grip-width - root.grip-inset);
     height: root.grip-height;
-    /// 按下但未超过阈值：普通点击，不启动换边/换序。
     property <bool> armed: false;
     property <bool> dragging: false;
     property <length> start-x: 0px;
     property <length> start-y: 0px;
     property <length> drag-threshold: 6px;
-    // 拖拽中换成 move，让用户立刻知道已经抓住面板。
     mouse-cursor: root.dragging ? MouseCursor.move : MouseCursor.default;
 
     pure function abs-length(value: length) -> length {
@@ -130,12 +241,16 @@ component PanelDragRegion inherits TouchArea {
 }
 
 export component ToolDock inherits Rectangle {
-    // ---- N3：Rust 投影的内容区几何 -----------------------------------------
+    // ---- D40：Rust 投影的内容区几何 -----------------------------------------
+    in property <length> stripe-width: 36px;
     in property <length> left-effective-width: 0px;
     in property <length> right-effective-width: 0px;
-    /// 模型记忆的期望栏宽（拖拽起点快照用）。
+    in property <length> bottom-effective-height: 0px;
+    /// 模型记忆的期望尺寸（拖拽起点快照用）。
     in property <length> left-width: 260px;
     in property <length> right-width: 280px;
+    in property <length> bottom-height: 260px;
+    in property <bool> sftp-docked-bottom: true;
     in property <bool> nav-rail-active: false;
     in property <float> layout-drag-scale: 1.0;
     in property <PanelFrameData> sessions-frame;
@@ -144,27 +259,31 @@ export component ToolDock inherits Rectangle {
     in property <PanelFrameData> tunnels-frame;
     in property <PanelFrameData> quick-commands-frame;
     in property <PanelFrameData> transfers-frame;
+    in property <[StripeButtonData]> stripe-buttons: [];
     in property <[SplitHandleData]> split-handles: [];
     in property <bool> drag-indicator-visible: false;
     in property <length> drag-indicator-x: 0px;
     in property <length> drag-indicator-y: 0px;
     in property <length> drag-indicator-width: 0px;
+    in property <length> drag-indicator-height: 8px;
 
     /// 内容区尺寸变化（Rust 重新计算面板几何）。
     callback area-resized(length, length);
-    /// 面板 ⋯ 菜单（id + 窗口绝对锚点）。
+    /// 图标条点击切换/收起面板。
+    callback stripe-toggle-requested(string);
+    /// 面板 ⋯ 菜单 / 图标条右键菜单（id + 窗口绝对锚点）。
     callback panel-menu-requested(string, length, length);
     callback panel-collapse-requested(string);
     callback panel-hide-requested(string);
-    /// 面板头部拖拽（窗口绝对坐标）。
+    /// 图标条或面板头部拖拽（相对内容区坐标）。
     callback panel-drag-start(string, length, length);
     callback panel-drag-move(string, length, length);
     callback panel-drag-drop(string, length, length);
     callback panel-drag-cancel();
-    /// 分栏拖拽：pointer-y 相对内容区顶边。
+    /// 配对分栏拖拽：Left/Right 上报 y，Bottom 上报 x。
     callback panel-split-preview(string, int, length);
     callback panel-split-commit();
-    /// 栏宽拖拽（左右侧 id）。
+    /// 区域外框尺寸拖拽（"left" / "right" / "bottom"）。
     callback panel-width-preview(string, length);
     callback panel-width-commit();
     /// 图标条右键菜单 / 展开左栏。
@@ -293,12 +412,14 @@ export component ToolDock inherits Rectangle {
     callback drop-on-remote-blank(data-transfer, DragAction);
     callback drop-on-local(data-transfer, DragAction);
 
-    // 栏宽拖拽的本地锚点（指针绝对 x 与起始宽度）。
+    // 区域尺寸拖拽的本地锚点（指针绝对 x/y 与起始尺寸）。
     property <length> side-drag-anchor-x: 0px;
     property <length> side-drag-start-width: 0px;
+    property <length> bottom-drag-anchor-y: 0px;
+    property <length> bottom-drag-start-height: 0px;
     property <bool> left-side-dragging: false;
     property <bool> right-side-dragging: false;
-    /// 分栏拖拽中：只高亮当前 boundary，避免同侧其它把手一起变蓝。
+    property <bool> bottom-side-dragging: false;
     property <bool> split-dragging: false;
     property <string> split-drag-side: "";
     property <int> split-drag-boundary: -1;
@@ -309,27 +430,130 @@ export component ToolDock inherits Rectangle {
     changed width => { root.area-resized(self.width, self.height); }
     changed height => { root.area-resized(self.width, self.height); }
 
-    // --- 中部：三列占位（左栏占位 / @children 工作区 / 右栏占位）--------------
-    // 面板在下方绝对定位覆盖左右占位；占位撑出与旧版一致的几何
-    // （左 260 + 4px 把手 + 工作区 + 4px 把手 + 右 280 @1440×900）。
+    // --- D40 五列布局：左图标条 | 左栏 | (工作区 / 底栏) | 右栏 | 右图标条 ---
     HorizontalLayout {
         spacing: 0px;
 
-        // 左栏占位（完整左栏或 48px 图标条）
+        // 左侧 Tool Stripe（LT / ── / LB ··· BL）
+        Rectangle {
+            width: root.stripe-width;
+            horizontal-stretch: 0;
+            background: Theme.layer-fill;
+            border-width: 0px;
+
+            VerticalLayout {
+                padding-top: Theme.spacing-8;
+                padding-bottom: Theme.spacing-8;
+                spacing: Theme.spacing-4;
+                alignment: start;
+
+                // LeftTop 槽位按钮
+                VerticalLayout {
+                    spacing: Theme.spacing-4;
+                    alignment: center;
+                    for btn in root.stripe-buttons : Rectangle {
+                        visible: btn.slot == "left_top";
+                        height: btn.slot == "left_top" ? 28px : 0px;
+                        width: root.stripe-width;
+                        if btn.slot == "left_top" : StripeIconButton {
+                            x: (parent.width - self.width) / 2;
+                            panel-id: btn.panel-id;
+                            icon-key: btn.icon;
+                            label: btn.label;
+                            active: btn.active;
+                            toggle-requested(id) => { root.stripe-toggle-requested(id); }
+                            menu-requested(id, x, y) => { root.panel-menu-requested(id, x, y); }
+                            drag-start(id, x, y) => { root.panel-drag-start(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-move(id, x, y) => { root.panel-drag-move(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-drop(id, x, y) => { root.panel-drag-drop(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-cancel() => { root.panel-drag-cancel(); }
+                        }
+                    }
+                }
+
+                // 分隔线（LT 与 LB 之间）
+                Rectangle {
+                    height: 9px;
+                    width: root.stripe-width;
+                    Rectangle {
+                        x: (parent.width - 20px) / 2;
+                        y: 4px;
+                        width: 20px;
+                        height: 1px;
+                        background: Theme.card-stroke;
+                    }
+                }
+
+                // LeftBottom 槽位按钮
+                VerticalLayout {
+                    spacing: Theme.spacing-4;
+                    alignment: center;
+                    for btn in root.stripe-buttons : Rectangle {
+                        visible: btn.slot == "left_bottom";
+                        height: btn.slot == "left_bottom" ? 28px : 0px;
+                        width: root.stripe-width;
+                        if btn.slot == "left_bottom" : StripeIconButton {
+                            x: (parent.width - self.width) / 2;
+                            panel-id: btn.panel-id;
+                            icon-key: btn.icon;
+                            label: btn.label;
+                            active: btn.active;
+                            toggle-requested(id) => { root.stripe-toggle-requested(id); }
+                            menu-requested(id, x, y) => { root.panel-menu-requested(id, x, y); }
+                            drag-start(id, x, y) => { root.panel-drag-start(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-move(id, x, y) => { root.panel-drag-move(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-drop(id, x, y) => { root.panel-drag-drop(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-cancel() => { root.panel-drag-cancel(); }
+                        }
+                    }
+                }
+
+                // 弹性空白
+                Rectangle { vertical-stretch: 1; }
+
+                // BottomLeft 槽位按钮（左下角）
+                VerticalLayout {
+                    spacing: Theme.spacing-4;
+                    alignment: center;
+                    for btn in root.stripe-buttons : Rectangle {
+                        visible: btn.slot == "bottom_left";
+                        height: btn.slot == "bottom_left" ? 28px : 0px;
+                        width: root.stripe-width;
+                        if btn.slot == "bottom_left" : StripeIconButton {
+                            x: (parent.width - self.width) / 2;
+                            panel-id: btn.panel-id;
+                            icon-key: btn.icon;
+                            label: btn.label;
+                            active: btn.active;
+                            toggle-requested(id) => { root.stripe-toggle-requested(id); }
+                            menu-requested(id, x, y) => { root.panel-menu-requested(id, x, y); }
+                            drag-start(id, x, y) => { root.panel-drag-start(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-move(id, x, y) => { root.panel-drag-move(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-drop(id, x, y) => { root.panel-drag-drop(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-cancel() => { root.panel-drag-cancel(); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                x: parent.width - 1px;
+                y: 0px;
+                width: 1px;
+                height: parent.height;
+                background: Theme.layer-stroke;
+            }
+        }
+
+        // 左栏占位
         Rectangle {
             width: root.left-effective-width;
             horizontal-stretch: 0;
             background: transparent;
-
-            if root.nav-rail-active : SessionSidebarRail {
-                width: parent.width;
-                rail-menu-requested(x, y) => { root.rail-menu-requested(x, y); }
-                expand-navigation() => { root.rail-expand-requested(); }
-            }
         }
 
-        // 左栏宽度把手（仅完整左栏可拖）
-        if root.left-effective-width >= 200px : SessionSidebarHandle {
+        // 左栏宽度把手
+        if root.left-effective-width >= 160px : SessionSidebarHandle {
             dragging: root.left-side-dragging;
             drag-started(x) => {
                 root.left-side-dragging = true;
@@ -352,11 +576,50 @@ export component ToolDock inherits Rectangle {
             }
         }
 
-        // 中间工作区（宿主注入 TerminalWorkspace）
-        @children
+        // 中间列：Workspace（上）+ Bottom Dock（下，宽屏对齐）
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 0px;
 
-        // 右栏宽度把手（右栏展开时可用）
-        if root.right-effective-width >= 200px : SessionSidebarHandle {
+            // 中间工作区（宿主注入 TerminalWorkspace）
+            @children
+
+            // 底栏高度把手（Bottom Dock 展开时可见）
+            if root.bottom-effective-height > 0px : PanelSplitHandle {
+                height: 4px;
+                horizontal-split: false;
+                dragging: root.bottom-side-dragging;
+                drag-started(y) => {
+                    root.bottom-side-dragging = true;
+                    root.bottom-drag-anchor-y = y;
+                    root.bottom-drag-start-height = root.bottom-height;
+                }
+                drag-moved(y) => {
+                    root.panel-width-preview(
+                        "bottom",
+                        clamp(
+                            root.bottom-drag-start-height - (y - root.bottom-drag-anchor-y),
+                            140px,
+                            520px
+                        )
+                    );
+                }
+                drag-finished() => {
+                    root.bottom-side-dragging = false;
+                    root.panel-width-commit();
+                }
+            }
+
+            // 底栏占位
+            Rectangle {
+                height: root.bottom-effective-height;
+                vertical-stretch: 0;
+                background: transparent;
+            }
+        }
+
+        // 右栏宽度把手
+        if root.right-effective-width >= 160px : SessionSidebarHandle {
             dragging: root.right-side-dragging;
             drag-started(x) => {
                 root.right-side-dragging = true;
@@ -368,8 +631,8 @@ export component ToolDock inherits Rectangle {
                     "right",
                     clamp(
                         root.side-drag-start-width - (x - root.side-drag-anchor-x) / root.layout-drag-scale,
-                        280px,
-                        560px
+                        240px,
+                        480px
                     )
                 );
             }
@@ -385,25 +648,145 @@ export component ToolDock inherits Rectangle {
             horizontal-stretch: 0;
             background: transparent;
         }
+
+        // 右侧 Tool Stripe（RT / ── / RB ··· BR）
+        Rectangle {
+            width: root.stripe-width;
+            horizontal-stretch: 0;
+            background: Theme.layer-fill;
+            border-width: 0px;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 1px;
+                height: parent.height;
+                background: Theme.layer-stroke;
+            }
+
+            VerticalLayout {
+                padding-top: Theme.spacing-8;
+                padding-bottom: Theme.spacing-8;
+                spacing: Theme.spacing-4;
+                alignment: start;
+
+                // RightTop 槽位按钮
+                VerticalLayout {
+                    spacing: Theme.spacing-4;
+                    alignment: center;
+                    for btn in root.stripe-buttons : Rectangle {
+                        visible: btn.slot == "right_top";
+                        height: btn.slot == "right_top" ? 28px : 0px;
+                        width: root.stripe-width;
+                        if btn.slot == "right_top" : StripeIconButton {
+                            x: (parent.width - self.width) / 2;
+                            panel-id: btn.panel-id;
+                            icon-key: btn.icon;
+                            label: btn.label;
+                            active: btn.active;
+                            toggle-requested(id) => { root.stripe-toggle-requested(id); }
+                            menu-requested(id, x, y) => { root.panel-menu-requested(id, x, y); }
+                            drag-start(id, x, y) => { root.panel-drag-start(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-move(id, x, y) => { root.panel-drag-move(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-drop(id, x, y) => { root.panel-drag-drop(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-cancel() => { root.panel-drag-cancel(); }
+                        }
+                    }
+                }
+
+                // 分隔线（RT 与 RB 之间）
+                Rectangle {
+                    height: 9px;
+                    width: root.stripe-width;
+                    Rectangle {
+                        x: (parent.width - 20px) / 2;
+                        y: 4px;
+                        width: 20px;
+                        height: 1px;
+                        background: Theme.card-stroke;
+                    }
+                }
+
+                // RightBottom 槽位按钮
+                VerticalLayout {
+                    spacing: Theme.spacing-4;
+                    alignment: center;
+                    for btn in root.stripe-buttons : Rectangle {
+                        visible: btn.slot == "right_bottom";
+                        height: btn.slot == "right_bottom" ? 28px : 0px;
+                        width: root.stripe-width;
+                        if btn.slot == "right_bottom" : StripeIconButton {
+                            x: (parent.width - self.width) / 2;
+                            panel-id: btn.panel-id;
+                            icon-key: btn.icon;
+                            label: btn.label;
+                            active: btn.active;
+                            toggle-requested(id) => { root.stripe-toggle-requested(id); }
+                            menu-requested(id, x, y) => { root.panel-menu-requested(id, x, y); }
+                            drag-start(id, x, y) => { root.panel-drag-start(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-move(id, x, y) => { root.panel-drag-move(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-drop(id, x, y) => { root.panel-drag-drop(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-cancel() => { root.panel-drag-cancel(); }
+                        }
+                    }
+                }
+
+                // 弹性空白
+                Rectangle { vertical-stretch: 1; }
+
+                // BottomRight 槽位按钮（右下角）
+                VerticalLayout {
+                    spacing: Theme.spacing-4;
+                    alignment: center;
+                    for btn in root.stripe-buttons : Rectangle {
+                        visible: btn.slot == "bottom_right";
+                        height: btn.slot == "bottom_right" ? 28px : 0px;
+                        width: root.stripe-width;
+                        if btn.slot == "bottom_right" : StripeIconButton {
+                            x: (parent.width - self.width) / 2;
+                            panel-id: btn.panel-id;
+                            icon-key: btn.icon;
+                            label: btn.label;
+                            active: btn.active;
+                            toggle-requested(id) => { root.stripe-toggle-requested(id); }
+                            menu-requested(id, x, y) => { root.panel-menu-requested(id, x, y); }
+                            drag-start(id, x, y) => { root.panel-drag-start(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-move(id, x, y) => { root.panel-drag-move(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-drop(id, x, y) => { root.panel-drag-drop(id, x - root.absolute-position.x, y - root.absolute-position.y); }
+                            drag-cancel() => { root.panel-drag-cancel(); }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    // --- 分栏手柄（Rust 计算位置；拖动只上报指针 y）--------------------------
+    // --- 配对分栏手柄（Left/Right 竖向分栏上报 y；Bottom 横向分栏上报 x）----
     for handle in root.split-handles : PanelSplitHandle {
         x: handle.x;
         y: handle.y;
         width: handle.width;
         height: handle.height;
+        horizontal-split: handle.side == "bottom";
         dragging: root.split-dragging
             && root.split-drag-side == handle.side
             && root.split-drag-boundary == handle.boundary;
-        drag-started(y) => {
+        drag-started(pos) => {
             root.split-dragging = true;
             root.split-drag-side = handle.side;
             root.split-drag-boundary = handle.boundary;
-            root.panel-split-preview(handle.side, handle.boundary, y - root.absolute-position.y);
+            root.panel-split-preview(
+                handle.side,
+                handle.boundary,
+                handle.side == "bottom" ? (pos - root.absolute-position.x) : (pos - root.absolute-position.y)
+            );
         }
-        drag-moved(y) => {
-            root.panel-split-preview(handle.side, handle.boundary, y - root.absolute-position.y);
+        drag-moved(pos) => {
+            root.panel-split-preview(
+                handle.side,
+                handle.boundary,
+                handle.side == "bottom" ? (pos - root.absolute-position.x) : (pos - root.absolute-position.y)
+            );
         }
         drag-finished() => {
             root.split-dragging = false;
@@ -734,7 +1117,7 @@ export component ToolDock inherits Rectangle {
         grip-height: Theme.bar-height-panel-header;
         // Sessions 头部有 `+` 主操作：拖拽区要为「32px 按钮 + 8px 间距 + 36px ⋯」
         // 让位，否则点击 `+` 会被拖拽层吞掉。
-        grip-inset: frame.p == "sessions" || frame.p == "tunnels" ? 76px : 40px;
+        grip-inset: frame.p == "sessions" || frame.p == "tunnels" ? 108px : 72px;
         visible: frame.f.visible && !frame.f.collapsed;
         drag-start(id, x, y) => { root.panel-drag-start(id, x - root.absolute-position.x, y - root.absolute-position.y); }
         drag-move(id, x, y) => {
@@ -744,21 +1127,16 @@ export component ToolDock inherits Rectangle {
         drag-cancel() => { root.panel-drag-cancel(); }
     }
 
-    // 拖拽插入位置指示（Rust 算 y；视觉加粗 + 软底，拖动中一目了然）
+    // 拖拽目标槽位高亮框（D40：高亮目标图标条槽位区）
     if root.drag-indicator-visible : Rectangle {
         x: root.drag-indicator-x;
-        y: root.drag-indicator-y - 3px;
+        y: root.drag-indicator-y;
         width: root.drag-indicator-width;
-        height: 8px;
-        background: transparent;
-
-        Rectangle {
-            y: 2px;
-            width: parent.width;
-            height: 4px;
-            border-radius: 2px;
-            background: Theme.accent;
-        }
+        height: root.drag-indicator-height;
+        border-radius: Theme.radius-control;
+        border-width: 2px;
+        border-color: Theme.accent;
+        background: Theme.accent-soft;
     }
 }
 

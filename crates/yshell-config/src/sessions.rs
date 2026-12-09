@@ -239,6 +239,37 @@ impl SessionTreeStore {
         self.write_folder_meta(&path, folder)
     }
 
+    /// Renames a folder on disk and in memory (rejects duplicate sibling names).
+    pub fn rename_folder(
+        &self,
+        folders: &mut [FolderProfile],
+        folder_id: &str,
+        new_name: &str,
+    ) -> Result<PathBuf, SessionTreeError> {
+        let validated = validate_entry_name(new_name)?;
+        let old_path = self.path_for_folder(folders, folder_id)?;
+        let parent_dir = old_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.root.clone());
+        let new_path = parent_dir.join(&validated);
+        if old_path != new_path && new_path.exists() {
+            return Err(SessionTreeError::Ambiguous(format!(
+                "a folder named `{validated}` already exists"
+            )));
+        }
+        if old_path != new_path && old_path.exists() {
+            fs::rename(&old_path, &new_path)?;
+        } else {
+            fs::create_dir_all(&new_path)?;
+        }
+        let folder = find_folder_mut(folders, folder_id)
+            .ok_or_else(|| SessionTreeError::NotFound(folder_id.to_owned()))?;
+        folder.name = validated;
+        self.write_folder_meta(&new_path, folder)?;
+        Ok(new_path)
+    }
+
     /// Writes (or renames) a session file under its parent folder.
     ///
     /// `folders` must already contain the updated session profile. When the

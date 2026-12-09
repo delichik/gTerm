@@ -1,11 +1,10 @@
-//! Proxy configuration, state, and a lightweight connectivity probe.
+//! Proxy configuration, state, live tunnel establishment, and connectivity probe.
 //!
-//! The live SOCKS/HTTP CONNECT transports are still scaffold-only (see
-//! [`crate::real`]); the probe here is what the Proxy Manager "Test" action
-//! uses to validate a saved profile without opening an SSH target. It performs
-//! a bounded TCP connect and, for SOCKS5, the authentication negotiation that
-//! does not need a destination address. SOCKS4/SOCKS4a and HTTP CONNECT stay at
-//! the TCP level because their handshakes only start once a target is known.
+//! Supports SOCKS4, SOCKS4a, SOCKS5 (RFC 1928 / RFC 1929), and HTTP CONNECT
+//! (RFC 9110 §9.3.6). [`connect_via_proxy`] returns a connected [`TcpStream`]
+//! tunneled to the destination SSH/SFTP host, ready for `ssh2::Session`.
+//! [`probe_proxy_connectivity`] is used by the Proxy Manager "Test" action to
+//! validate a saved profile without opening a destination target.
 
 use std::{
     io::{self, Read, Write},
@@ -13,7 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::error::{SshError, SshErrorKind, SshResult};
+use crate::{
+    error::{SshError, SshErrorKind, SshResult},
+    proxy_http_connect::HttpConnectProxyConnector,
+    proxy_socks4::Socks4ProxyConnector,
+    proxy_socks5::Socks5ProxyConnector,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ProxyConfig {
@@ -87,6 +91,99 @@ pub struct ProxyProbeReport {
     pub detail: String,
 }
 
+/// Formats `host` and `port` into `host:port`, bracketing bare IPv6 literals.
+#[must_use]
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+/// Opens a TCP tunnel to `target_host:target_port` through the configured proxy.
+///
+/// The returned [`TcpStream`] has `TCP_NODELAY` enabled and its read/write
+/// timeouts cleared so `ssh2::Session` (or an SFTP client) can manage timeouts
+/// and non-blocking mode itself.
+pub fn connect_via_proxy(
+    config: &ProxyConfig,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> SshResult<TcpStream> {
+    let address = config
+        .address()
+        .ok_or_else(|| SshError::configuration("no proxy is configured"))?;
+    let (mut stream, remote) = connect_proxy(address, timeout)?;
+    tracing::debug!(
+        target: "yshell::ssh",
+        protocol = config.protocol_id(),
+        proxy = %address,
+        proxy_remote = %remote,
+        target = %format_host_port(target_host, target_port),
+        "connected to proxy server; starting tunnel handshake"
+    );
+
+    match config {
+        ProxyConfig::None => unreachable!("address() rejected None"),
+        ProxyConfig::Socks4 { username, .. } => Socks4ProxyConnector::handshake(
+            &mut stream,
+            target_host,
+            target_port,
+            username.as_deref(),
+            false,
+            timeout,
+        )?,
+        ProxyConfig::Socks4a { username, .. } => Socks4ProxyConnector::handshake(
+            &mut stream,
+            target_host,
+            target_port,
+            username.as_deref(),
+            true,
+            timeout,
+        )?,
+        ProxyConfig::Socks5 {
+            username,
+            password,
+            resolve_dns_by_proxy,
+            ..
+        } => Socks5ProxyConnector::handshake(
+            &mut stream,
+            target_host,
+            target_port,
+            username.as_deref(),
+            password.as_deref(),
+            *resolve_dns_by_proxy,
+            timeout,
+        )?,
+        ProxyConfig::HttpConnect {
+            username, password, ..
+        } => HttpConnectProxyConnector::handshake(
+            &mut stream,
+            target_host,
+            target_port,
+            username.as_deref(),
+            password.as_deref(),
+            timeout,
+        )?,
+    }
+
+    // Clear the handshake timeouts so subsequent SSH/SFTP layers own socket
+    // timeout and non-blocking configuration cleanly.
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
+    tracing::info!(
+        target: "yshell::ssh",
+        protocol = config.protocol_id(),
+        proxy = %address,
+        target = %format_host_port(target_host, target_port),
+        "proxy tunnel established"
+    );
+    Ok(stream)
+}
+
 /// Probes a proxy for reachability without connecting to a destination.
 ///
 /// * SOCKS5: TCP connect + method negotiation (+ RFC 1929 username/password
@@ -110,7 +207,7 @@ pub fn probe_proxy_connectivity(
         ProxyConfig::None => unreachable!("address() rejected None"),
         ProxyConfig::Socks5 {
             username, password, ..
-        } => negotiate_socks5(
+        } => Socks5ProxyConnector::negotiate_auth(
             &mut stream,
             username.as_deref(),
             password.as_deref(),
@@ -166,94 +263,7 @@ fn connect_proxy(address: &str, timeout: Duration) -> SshResult<(TcpStream, Sock
     .with_connection_stage("proxy-negotiation"))
 }
 
-/// SOCKS5 greeting + optional RFC 1929 authentication (no CONNECT request).
-fn negotiate_socks5(
-    stream: &mut TcpStream,
-    username: Option<&str>,
-    password: Option<&str>,
-    timeout: Duration,
-) -> SshResult<String> {
-    let username = username.filter(|value| !value.is_empty());
-    let mut methods: Vec<u8> = vec![0x00];
-    if username.is_some() {
-        methods.push(0x02);
-    }
-    let mut greeting = Vec::with_capacity(2 + methods.len());
-    greeting.push(0x05);
-    greeting.push(u8::try_from(methods.len()).unwrap_or(u8::MAX));
-    greeting.extend_from_slice(&methods);
-    write_proxy(stream, &greeting, "sending the SOCKS5 greeting", timeout)?;
-
-    let mut method_reply = [0u8; 2];
-    read_proxy(
-        stream,
-        &mut method_reply,
-        "reading the SOCKS5 method reply",
-        timeout,
-    )?;
-    if method_reply[0] != 0x05 {
-        return Err(proxy_protocol_error(format!(
-            "unexpected SOCKS5 version byte {:#04x}",
-            method_reply[0]
-        )));
-    }
-    match method_reply[1] {
-        0x00 => Ok("SOCKS5 negotiation succeeded (no authentication)".to_owned()),
-        0x02 => {
-            let username = username.ok_or_else(|| {
-                proxy_protocol_error(
-                    "the proxy requires username/password authentication but the profile has no username",
-                )
-            })?;
-            let password = password.unwrap_or_default();
-            let username_bytes = username.as_bytes();
-            if username_bytes.len() > usize::from(u8::MAX) {
-                return Err(proxy_protocol_error(
-                    "the proxy username is longer than 255 bytes",
-                ));
-            }
-            if password.len() > usize::from(u8::MAX) {
-                return Err(proxy_protocol_error(
-                    "the proxy password is longer than 255 bytes",
-                ));
-            }
-            let mut auth = Vec::with_capacity(3 + username_bytes.len() + password.len());
-            auth.push(0x01);
-            auth.push(u8::try_from(username_bytes.len()).unwrap_or(u8::MAX));
-            auth.extend_from_slice(username_bytes);
-            auth.push(u8::try_from(password.len()).unwrap_or(u8::MAX));
-            auth.extend_from_slice(password.as_bytes());
-            write_proxy(
-                stream,
-                &auth,
-                "sending the SOCKS5 username/password request",
-                timeout,
-            )?;
-            let mut auth_reply = [0u8; 2];
-            read_proxy(
-                stream,
-                &mut auth_reply,
-                "reading the SOCKS5 authentication reply",
-                timeout,
-            )?;
-            if auth_reply[1] != 0x00 {
-                return Err(proxy_protocol_error(format!(
-                    "the proxy rejected username/password authentication (status {:#04x})",
-                    auth_reply[1]
-                )));
-            }
-            Ok("SOCKS5 negotiation and username/password authentication succeeded".to_owned())
-        }
-        0xff => Err(proxy_protocol_error(
-            "the proxy accepted none of the offered SOCKS5 authentication methods",
-        )),
-        method => Err(proxy_protocol_error(format!(
-            "the proxy selected unsupported SOCKS5 authentication method {method:#04x}"
-        ))),
-    }
-}
-
-fn write_proxy(
+pub(crate) fn write_proxy(
     stream: &mut TcpStream,
     bytes: &[u8],
     action: &str,
@@ -264,7 +274,7 @@ fn write_proxy(
         .map_err(|error| probe_io_error(action, error, timeout))
 }
 
-fn read_proxy(
+pub(crate) fn read_proxy(
     stream: &mut TcpStream,
     buffer: &mut [u8],
     action: &str,
@@ -288,13 +298,14 @@ fn probe_io_error(action: &str, error: io::Error, timeout: Duration) -> SshError
     SshError::new(kind, message).with_connection_stage("proxy-negotiation")
 }
 
-fn proxy_protocol_error(message: impl Into<String>) -> SshError {
+pub(crate) fn proxy_protocol_error(message: impl Into<String>) -> SshError {
     SshError::new(SshErrorKind::Proxy, message).with_connection_stage("proxy-negotiation")
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
+        io::{BufRead, BufReader},
         net::TcpListener,
         thread::{self, JoinHandle},
     };
@@ -420,5 +431,269 @@ mod tests {
         let error = probe_proxy_connectivity(&ProxyConfig::None, Duration::from_millis(50))
             .expect_err("probe");
         assert_eq!(error.kind, SshErrorKind::Configuration);
+    }
+
+    #[test]
+    fn socks5_connect_tunnels_domain_with_auth_and_preserves_banner() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind socks5");
+        let address = listener.local_addr().expect("local addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            // Greeting
+            let mut hdr = [0u8; 2];
+            socket.read_exact(&mut hdr).expect("greeting hdr");
+            let mut methods = vec![0u8; usize::from(hdr[1])];
+            socket.read_exact(&mut methods).expect("methods");
+            assert_eq!(hdr[0], 0x05);
+            assert!(methods.contains(&0x02));
+            socket.write_all(&[0x05, 0x02]).expect("method reply");
+
+            // RFC 1929 auth
+            let mut auth_hdr = [0u8; 2];
+            socket.read_exact(&mut auth_hdr).expect("auth hdr");
+            let mut user = vec![0u8; usize::from(auth_hdr[1])];
+            socket.read_exact(&mut user).expect("user");
+            let mut plen = [0u8; 1];
+            socket.read_exact(&mut plen).expect("plen");
+            let mut pass = vec![0u8; usize::from(plen[0])];
+            socket.read_exact(&mut pass).expect("pass");
+            assert_eq!(user, b"alice");
+            assert_eq!(pass, b"secret");
+            socket.write_all(&[0x01, 0x00]).expect("auth ok");
+
+            // CONNECT request
+            let mut req_hdr = [0u8; 4];
+            socket.read_exact(&mut req_hdr).expect("connect hdr");
+            assert_eq!(req_hdr, [0x05, 0x01, 0x00, 0x03]);
+            let mut dlen = [0u8; 1];
+            socket.read_exact(&mut dlen).expect("dlen");
+            let mut domain = vec![0u8; usize::from(dlen[0])];
+            socket.read_exact(&mut domain).expect("domain");
+            let mut port = [0u8; 2];
+            socket.read_exact(&mut port).expect("port");
+            assert_eq!(domain, b"ssh.internal.test");
+            assert_eq!(u16::from_be_bytes(port), 2222);
+
+            // Reply + immediate SSH banner
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x08, 0xae])
+                .expect("connect reply");
+            socket
+                .write_all(b"SSH-2.0-OpenSSH_9.9\r\n")
+                .expect("ssh banner");
+        });
+
+        let config = ProxyConfig::Socks5 {
+            address,
+            username: Some("alice".to_owned()),
+            password: Some("secret".to_owned()),
+            resolve_dns_by_proxy: true,
+        };
+        let mut stream =
+            connect_via_proxy(&config, "ssh.internal.test", 2222, Duration::from_secs(2))
+                .expect("socks5 connect");
+        assert!(stream.read_timeout().expect("read timeout").is_none());
+        let mut banner = [0u8; 21];
+        stream.read_exact(&mut banner).expect("read ssh banner");
+        assert_eq!(&banner, b"SSH-2.0-OpenSSH_9.9\r\n");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn socks5_connect_resolves_locally_when_remote_dns_disabled() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind socks5");
+        let address = listener.local_addr().expect("local addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut hdr = [0u8; 2];
+            socket.read_exact(&mut hdr).expect("greeting hdr");
+            let mut methods = vec![0u8; usize::from(hdr[1])];
+            socket.read_exact(&mut methods).expect("methods");
+            socket.write_all(&[0x05, 0x00]).expect("method reply");
+
+            let mut req_hdr = [0u8; 4];
+            socket.read_exact(&mut req_hdr).expect("connect hdr");
+            assert_eq!(req_hdr[0..3], [0x05, 0x01, 0x00]);
+            // localhost resolves to IPv4 or IPv6, not ATYP 0x03 domain
+            assert!(req_hdr[3] == 0x01 || req_hdr[3] == 0x04);
+            let addr_len = if req_hdr[3] == 0x01 { 4 } else { 16 };
+            let mut rest = vec![0u8; addr_len + 2];
+            socket.read_exact(&mut rest).expect("addr+port");
+            assert_eq!(u16::from_be_bytes([rest[addr_len], rest[addr_len + 1]]), 22);
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 22])
+                .expect("connect reply");
+        });
+
+        let config = ProxyConfig::Socks5 {
+            address,
+            username: None,
+            password: None,
+            resolve_dns_by_proxy: false,
+        };
+        let _stream = connect_via_proxy(&config, "localhost", 22, Duration::from_secs(2))
+            .expect("socks5 local dns connect");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn socks5_connect_reports_server_rejection_reason() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind socks5");
+        let address = listener.local_addr().expect("local addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut hdr = [0u8; 2];
+            socket.read_exact(&mut hdr).expect("greeting hdr");
+            let mut methods = vec![0u8; usize::from(hdr[1])];
+            socket.read_exact(&mut methods).expect("methods");
+            socket.write_all(&[0x05, 0x00]).expect("method reply");
+
+            let mut req_hdr = [0u8; 4];
+            socket.read_exact(&mut req_hdr).expect("connect hdr");
+            let mut rest = [0u8; 6];
+            socket.read_exact(&mut rest).expect("ipv4+port");
+            socket
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .expect("reject reply");
+        });
+
+        let config = ProxyConfig::Socks5 {
+            address,
+            username: None,
+            password: None,
+            resolve_dns_by_proxy: true,
+        };
+        let error = connect_via_proxy(&config, "10.0.0.1", 22, Duration::from_secs(2))
+            .expect_err("socks5 rejected");
+        assert_eq!(error.kind, SshErrorKind::Proxy);
+        assert!(error.message.contains("connection refused"));
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn socks4_and_socks4a_connect_handshakes_succeed() {
+        // SOCKS4 with IPv4 + userid
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind socks4");
+        let address = listener.local_addr().expect("local addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 15]; // 8 + "alice\0" (6) + 1? actually 8 + 6 = 14
+            socket.read_exact(&mut buf[..14]).expect("socks4 req");
+            assert_eq!(&buf[..8], &[0x04, 0x01, 0x00, 0x16, 127, 0, 0, 1]);
+            assert_eq!(&buf[8..14], b"alice\0");
+            socket
+                .write_all(&[0x00, 0x5a, 0x00, 0x16, 127, 0, 0, 1])
+                .expect("socks4 reply");
+        });
+        let config = ProxyConfig::Socks4 {
+            address,
+            username: Some("alice".to_owned()),
+        };
+        connect_via_proxy(&config, "127.0.0.1", 22, Duration::from_secs(2)).expect("socks4");
+        server.join().expect("server");
+
+        // SOCKS4a with domain
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind socks4a");
+        let address = listener.local_addr().expect("local addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            // 8 bytes header + "\0" userid + "remote.test\0" (12) = 21 bytes
+            let mut buf = [0u8; 21];
+            socket.read_exact(&mut buf).expect("socks4a req");
+            assert_eq!(&buf[..8], &[0x04, 0x01, 0x08, 0xae, 0, 0, 0, 1]);
+            assert_eq!(buf[8], 0x00);
+            assert_eq!(&buf[9..21], b"remote.test\0");
+            socket
+                .write_all(&[0x00, 0x5a, 0x08, 0xae, 127, 0, 0, 1])
+                .expect("socks4a reply");
+        });
+        let config = ProxyConfig::Socks4a {
+            address,
+            username: None,
+        };
+        connect_via_proxy(&config, "remote.test", 2222, Duration::from_secs(2)).expect("socks4a");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn http_connect_sends_basic_auth_and_preserves_following_ssh_banner() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind http connect");
+        let address = listener.local_addr().expect("local addr").to_string();
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read header line");
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                lines.push(line);
+            }
+            assert_eq!(lines[0], "CONNECT ssh.corp.test:22 HTTP/1.1\r\n");
+            assert!(lines
+                .iter()
+                .any(|line| line == "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+            let mut writer = socket;
+            // Send HTTP 200 and immediately follow with SSH banner in one write
+            // to prove the HTTP header reader does not over-read into the SSH stream.
+            writer
+                .write_all(
+                    b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: test\r\n\r\nSSH-2.0-OpenSSH_10.0\r\n",
+                )
+                .expect("write response + banner");
+        });
+
+        let config = ProxyConfig::HttpConnect {
+            address,
+            username: Some("user".to_owned()),
+            password: Some("pass".to_owned()),
+        };
+        let mut stream = connect_via_proxy(&config, "ssh.corp.test", 22, Duration::from_secs(2))
+            .expect("http connect");
+        let mut banner = [0u8; 22];
+        stream.read_exact(&mut banner).expect("read ssh banner");
+        assert_eq!(&banner, b"SSH-2.0-OpenSSH_10.0\r\n");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn http_connect_reports_407_authentication_required() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind http 407");
+        let address = listener.local_addr().expect("local addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read header line");
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .expect("write 407");
+        });
+
+        let config = ProxyConfig::HttpConnect {
+            address,
+            username: None,
+            password: None,
+        };
+        let error = connect_via_proxy(&config, "ssh.corp.test", 22, Duration::from_secs(2))
+            .expect_err("407 rejected");
+        assert_eq!(error.kind, SshErrorKind::Proxy);
+        assert!(error.message.contains("407"));
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn format_host_port_brackets_bare_ipv6() {
+        assert_eq!(format_host_port("::1", 1080), "[::1]:1080");
+        assert_eq!(format_host_port("[::1]", 1080), "[::1]:1080");
+        assert_eq!(format_host_port("127.0.0.1", 1080), "127.0.0.1:1080");
+        assert_eq!(format_host_port("proxy.corp", 8080), "proxy.corp:8080");
     }
 }

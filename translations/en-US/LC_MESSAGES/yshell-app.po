@@ -1783,10 +1783,10 @@ msgstr "Copy error"
 
 #: ui/components/terminal_view.slint:352
 msgctxt "TerminalView"
-msgid "scrolled back {n} line"
-msgid_plural "scrolled back {n} lines"
-msgstr[0] "scrolled back {n} line"
-msgstr[1] "scrolled back {n} lines"
+msgid "{n} line below"
+msgid_plural "{n} lines below"
+msgstr[0] "{n} line below"
+msgstr[1] "{n} lines below"
 
 #: ui/components/terminal_view.slint:360
 msgctxt "TerminalView"
@@ -7721,3 +7721,124 @@ msgstr "Cancel"
 msgctxt "TunnelEditorWindow"
 msgid "Save"
 msgstr "Save"
+
+#: ui/components/session_tree.slint:103
+msgctxt "SessionTreeRow"
+msgid "Saved Sessions"
+msgstr "Saved Sessions"
+
+msgctxt "MainWindow"
+msgid "Sessions..."
+msgstr "Sessions..."
+
+msgctxt "SessionManagerWindow"
+msgid "Sessions"
+msgstr "Sessions"
+
+msgctxt "SessionManagerWindow"
+msgid "No saved sessions yet."
+msgstr "No saved sessions yet."
+
+msgctxt "SessionManagerWindow"
+msgid "Search sessions"
+msgstr "Search sessions"
+
+msgctxt "SessionManagerWindow"
+msgid "New Session"
+msgstr "New Session"
+
+msgctxt "SessionManagerWindow"
+msgid "New Folder"
+msgstr "New Folder"
+
+msgctxt "SessionManagerWindow"
+msgid "Refresh"
+msgstr "Refresh"
+
+msgctxt "SessionManagerWindow"
+msgid "Edit"
+msgstr "Edit"
+
+msgctxt "SessionManagerWindow"
+msgid "Duplicate"
+msgstr "Duplicate"
+
+msgctxt "SessionManagerWindow"
+msgid "Delete"
+msgstr "Delete"
+
+msgctxt "SessionManagerWindow"
+msgid "Close"
+msgstr "Close"
+
+msgctxt "SessionManagerWindow"
+msgid "SFTP"
+msgstr "SFTP"
+
+msgctxt "SessionManagerWindow"
+msgid "Connect"
+msgstr "Connect"
+
+msgctxt "FindWindow"
+msgid "Find"
+msgstr "Find"
+
+msgctxt "FindWindow"
+msgid "Find what:"
+msgstr "Find what:"
+
+msgctxt "FindWindow"
+msgid "Regex (Rust syntax)"
+msgstr "Regex (Rust syntax)"
+
+msgctxt "FindWindow"
+msgid "Search terminal text"
+msgstr "Search terminal text"
+
+msgctxt "FindWindow"
+msgid "Match case"
+msgstr "Match case"
+
+msgctxt "FindWindow"
+msgid "Match whole word"
+msgstr "Match whole word"
+
+msgctxt "FindWindow"
+msgid "Regular expression"
+msgstr "Regular expression"
+
+msgctxt "FindWindow"
+msgid "Search across all tabs"
+msgstr "Search across all tabs"
+
+msgctxt "FindWindow"
+msgid "Direction"
+msgstr "Direction"
+
+msgctxt "FindWindow"
+msgid "Up"
+msgstr "Up"
+
+msgctxt "FindWindow"
+msgid "Down"
+msgstr "Down"
+
+msgctxt "FindWindow"
+msgid "Close"
+msgstr "Close"
+
+msgctxt "FindWindow"
+msgid "Enter text to search across all open tabs."
+msgstr "Enter text to search across all open tabs."
+
+msgctxt "FindWindow"
+msgid "No matches in any open tab."
+msgstr "No matches in any open tab."
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be renamed."
+msgstr "Built-in root folder cannot be renamed."
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be deleted."
+msgstr "Built-in root folder cannot be deleted."

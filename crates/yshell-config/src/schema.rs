@@ -952,15 +952,108 @@ impl fmt::Display for PanelId {
     }
 }
 
-/// Side of the main window a panel stack lives on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Side of the main window a dock region lives on (Left / Right / Bottom; no Top per D40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelSide {
     Left,
     Right,
+    Bottom,
 }
 
-/// A panel placed in a left/right stack along with its collapsed state.
+impl PanelSide {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
+/// Six JetBrains-style anchor slots on the left and right tool stripes (D40).
+///
+/// * Left stripe: `LeftTop` — `LeftBottom` (top section), `BottomLeft` (bottom corner).
+/// * Right stripe: `RightTop` — `RightBottom` (top section), `BottomRight` (bottom corner).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockSlot {
+    LeftTop,
+    LeftBottom,
+    RightTop,
+    RightBottom,
+    BottomLeft,
+    BottomRight,
+}
+
+impl DockSlot {
+    /// All six slots in canonical stripe order.
+    pub const ALL: [Self; 6] = [
+        Self::LeftTop,
+        Self::LeftBottom,
+        Self::BottomLeft,
+        Self::RightTop,
+        Self::RightBottom,
+        Self::BottomRight,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LeftTop => "left_top",
+            Self::LeftBottom => "left_bottom",
+            Self::RightTop => "right_top",
+            Self::RightBottom => "right_bottom",
+            Self::BottomLeft => "bottom_left",
+            Self::BottomRight => "bottom_right",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "left_top" | "left-top" => Some(Self::LeftTop),
+            "left_bottom" | "left-bottom" => Some(Self::LeftBottom),
+            "right_top" | "right-top" => Some(Self::RightTop),
+            "right_bottom" | "right-bottom" => Some(Self::RightBottom),
+            "bottom_left" | "bottom-left" => Some(Self::BottomLeft),
+            "bottom_right" | "bottom-right" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    /// The dock region (`Left`, `Right`, or `Bottom`) this slot renders into.
+    #[must_use]
+    pub const fn side(self) -> PanelSide {
+        match self {
+            Self::LeftTop | Self::LeftBottom => PanelSide::Left,
+            Self::RightTop | Self::RightBottom => PanelSide::Right,
+            Self::BottomLeft | Self::BottomRight => PanelSide::Bottom,
+        }
+    }
+
+    /// Paired slot sharing the same dock region.
+    #[must_use]
+    pub const fn pair(self) -> Self {
+        match self {
+            Self::LeftTop => Self::LeftBottom,
+            Self::LeftBottom => Self::LeftTop,
+            Self::RightTop => Self::RightBottom,
+            Self::RightBottom => Self::RightTop,
+            Self::BottomLeft => Self::BottomRight,
+            Self::BottomRight => Self::BottomLeft,
+        }
+    }
+}
+
+impl fmt::Display for DockSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A panel placed in a left/right stack along with its collapsed state (legacy N3 shape).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelSlot {
     /// Which panel occupies this slot.
@@ -972,28 +1065,50 @@ pub struct PanelSlot {
 
 /// Persisted dock layout (`[ui.layout]`).
 ///
-/// `left_ratios`/`right_ratios` hold stack split fractions (one per boundary,
-/// i.e. `panels.len() - 1` entries); an empty list means "split evenly".
+/// D40 adopts the 6-slot Tool Stripe + Left/Right/Bottom layout:
+/// `panel_slots` assigns each dockable panel to one of the 6 [`DockSlot`]s;
+/// `active_slots` records which single panel (if any) is currently open in each
+/// slot. Region dimensions (`left_width`, `right_width`, `bottom_height`) and
+/// paired split ratios (`left_split_ratio`, `right_split_ratio`,
+/// `bottom_split_ratio`) persist independently of which panel is open.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayoutProfile {
-    /// Left stack, top to bottom.
+    /// Legacy left stack, kept for backward-compatible config deserialization.
     #[serde(default = "default_left_panels")]
     pub left: Vec<PanelSlot>,
-    /// Right stack, top to bottom.
+    /// Legacy right stack, kept for backward-compatible config deserialization.
     #[serde(default = "default_right_panels")]
     pub right: Vec<PanelSlot>,
-    /// Vertical split ratios for the left stack.
+    /// Legacy vertical split ratios for the left stack.
     #[serde(default)]
     pub left_ratios: Vec<f32>,
-    /// Vertical split ratios for the right stack.
+    /// Legacy vertical split ratios for the right stack.
     #[serde(default)]
     pub right_ratios: Vec<f32>,
-    /// Persisted width of the left stack in logical pixels.
+    /// Persisted width of the left dock in logical pixels.
     #[serde(default = "default_left_width")]
     pub left_width: u32,
-    /// Persisted width of the right stack in logical pixels.
+    /// Persisted width of the right dock in logical pixels.
     #[serde(default = "default_right_width")]
     pub right_width: u32,
+    /// Persisted height of the bottom dock in logical pixels.
+    #[serde(default = "default_bottom_height")]
+    pub bottom_height: u32,
+    /// Split ratio (`LeftTop` share, 0..1) when both `LeftTop` and `LeftBottom` are open.
+    #[serde(default = "default_split_ratio")]
+    pub left_split_ratio: f32,
+    /// Split ratio (`RightTop` share, 0..1) when both `RightTop` and `RightBottom` are open.
+    #[serde(default = "default_split_ratio")]
+    pub right_split_ratio: f32,
+    /// Split ratio (`BottomLeft` share, 0..1) when both `BottomLeft` and `BottomRight` are open.
+    #[serde(default = "default_bottom_split_ratio")]
+    pub bottom_split_ratio: f32,
+    /// Slot assignment for each dockable panel.
+    #[serde(default = "default_panel_slots")]
+    pub panel_slots: BTreeMap<PanelId, DockSlot>,
+    /// Active (visible) panel per slot; absent slot means hidden.
+    #[serde(default = "default_active_slots")]
+    pub active_slots: BTreeMap<DockSlot, PanelId>,
     /// Side collapsed automatically in narrow windows, when the user pinned one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrow_collapsed_side: Option<PanelSide>,
@@ -1008,6 +1123,12 @@ impl Default for LayoutProfile {
             right_ratios: Vec::new(),
             left_width: default_left_width(),
             right_width: default_right_width(),
+            bottom_height: default_bottom_height(),
+            left_split_ratio: default_split_ratio(),
+            right_split_ratio: default_split_ratio(),
+            bottom_split_ratio: default_bottom_split_ratio(),
+            panel_slots: default_panel_slots(),
+            active_slots: default_active_slots(),
             narrow_collapsed_side: None,
         }
     }
@@ -1825,6 +1946,32 @@ const fn default_right_width() -> u32 {
     280
 }
 
+const fn default_bottom_height() -> u32 {
+    260
+}
+
+const fn default_split_ratio() -> f32 {
+    0.5
+}
+
+const fn default_bottom_split_ratio() -> f32 {
+    0.62
+}
+
+fn default_panel_slots() -> BTreeMap<PanelId, DockSlot> {
+    BTreeMap::from([
+        (PanelId::Sessions, DockSlot::LeftTop),
+        (PanelId::Sftp, DockSlot::BottomLeft),
+        (PanelId::Transfers, DockSlot::BottomRight),
+        (PanelId::Tunnels, DockSlot::RightTop),
+        (PanelId::QuickCommands, DockSlot::RightBottom),
+    ])
+}
+
+fn default_active_slots() -> BTreeMap<DockSlot, PanelId> {
+    BTreeMap::from([(DockSlot::LeftTop, PanelId::Sessions)])
+}
+
 fn default_left_panels() -> Vec<PanelSlot> {
     vec![PanelSlot {
         panel: PanelId::Sessions,
@@ -1895,6 +2042,7 @@ mod tests {
                 left_width: 260,
                 right_width: 380,
                 narrow_collapsed_side: Some(PanelSide::Right),
+                ..LayoutProfile::default()
             },
             multi_window_enabled: false,
             reduce_motion: true,

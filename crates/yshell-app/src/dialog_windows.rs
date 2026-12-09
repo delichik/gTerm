@@ -16,19 +16,21 @@ use copypasta::{ClipboardContext, ClipboardProvider};
 
 use crate::bootstrap::generated_ui::{
     AboutWindow, AuthKeyOption, AuthKeyboardPrompt, AuthPromptWindow, CompactConfirmWindow,
-    ConfirmDetailRow, EditorTunnelRow, FolderEditorWindow, HostKeyWindow, HostKeysWindow,
-    InheritSource, KnownHostAddWindow, KnownHostExportWindow, KnownHostImportWindow, LoggingWindow,
-    LoginStepKeysWindow, LoginStepRow, LoginStepWaitWindow, MainWindow, MasterPasswordUnlockWindow,
-    MasterPasswordWindow, NewFolderWindow, PasswordPromptWindow, PrivateKeyDeployWindow,
-    PrivateKeyExportWindow, PrivateKeyGenerateWindow, PrivateKeyImportWindow, PrivateKeysWindow,
-    ProxiesWindow, SessionEditorWindow, SettingsWindow, SftpChmodWindow, SftpConflictWindow,
-    SftpEntryWindow, SftpPropertiesWindow, Theme, ThemeManagerWindow, TunnelEditorWindow,
+    ConfirmDetailRow, EditorTunnelRow, FindAcrossMatchRow, FindWindow, FolderEditorWindow,
+    HostKeyWindow, HostKeysWindow, InheritSource, KnownHostAddWindow, KnownHostExportWindow,
+    KnownHostImportWindow, LoggingWindow, LoginStepKeysWindow, LoginStepRow, LoginStepWaitWindow,
+    MainWindow, MasterPasswordUnlockWindow, MasterPasswordWindow, NewFolderWindow,
+    PasswordPromptWindow, PrivateKeyDeployWindow, PrivateKeyExportWindow, PrivateKeyGenerateWindow,
+    PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow, SessionEditorWindow,
+    SessionManagerWindow, SettingsWindow, SftpChmodWindow, SftpConflictWindow, SftpEntryWindow,
+    SftpPropertiesWindow, Theme, ThemeManagerWindow, TunnelEditorWindow,
 };
 use crate::bootstrap::{
-    frame_image, host_key_group_from, host_key_group_matches, private_key_row_from,
-    private_key_row_matches, proxy_row_from, proxy_row_matches, slint_color_from_hex,
-    slint_color_from_rgb, spawn_pick_manager_file, spawn_pick_manager_save_path,
-    theme_manager_row_from, theme_manager_row_matches, DialogKind, FileDialogOutcome,
+    apply_reduce_motion, apply_tool_window_theme, frame_image, host_key_group_from,
+    host_key_group_matches, private_key_row_from, private_key_row_matches, proxy_row_from,
+    proxy_row_matches, slint_color_from_hex, slint_color_from_rgb, spawn_pick_manager_file,
+    spawn_pick_manager_save_path, theme_manager_row_from, theme_manager_row_matches, DialogKind,
+    FileDialogOutcome,
 };
 use crate::error::{AppError, AppResult};
 use crate::runtime::{
@@ -135,11 +137,14 @@ fn confirm_spec(
 #[derive(Debug, Default)]
 struct LocalDialogFlags {
     about: bool,
+    session_manager: bool,
+    find: bool,
     settings: bool,
     clear_scrollback: bool,
     delete_session: bool,
     quit: bool,
     new_folder: bool,
+    new_folder_parent_id: String,
     host_keys_clear: bool,
     host_keys_remove: bool,
     /// Non-"none" opens the SFTP entry tool window.
@@ -167,6 +172,10 @@ pub(crate) struct DialogWindowManager {
     local: LocalDialogFlags,
     about: Option<AboutWindow>,
     about_shown: bool,
+    session_manager: Option<SessionManagerWindow>,
+    session_manager_shown: bool,
+    find: Option<FindWindow>,
+    find_shown: bool,
     confirm: Option<CompactConfirmWindow>,
     confirm_kind: Option<ConfirmKind>,
     settings: Option<SettingsWindow>,
@@ -257,6 +266,10 @@ impl DialogWindowManager {
                 },
                 about: None,
                 about_shown: false,
+                session_manager: None,
+                session_manager_shown: false,
+                find: None,
+                find_shown: false,
                 confirm: None,
                 confirm_kind: None,
                 settings: None,
@@ -335,6 +348,14 @@ impl DialogWindowManager {
             self.local.about = true;
             window.set_about_dialog_visible(false);
         }
+        if window.get_session_manager_dialog_visible() {
+            self.local.session_manager = true;
+            window.set_session_manager_dialog_visible(false);
+        }
+        if window.get_terminal_find_visible() {
+            self.local.find = true;
+            window.set_terminal_find_visible(false);
+        }
         if window.get_settings_dialog_visible() {
             self.local.settings = true;
             window.set_settings_dialog_visible(false);
@@ -353,6 +374,7 @@ impl DialogWindowManager {
         }
         if window.get_new_folder_dialog_visible() {
             self.local.new_folder = true;
+            self.local.new_folder_parent_id = window.get_new_folder_parent_id_text().to_string();
             window.set_new_folder_dialog_visible(false);
         }
         if window.get_host_keys_clear_dialog_visible() {
@@ -382,6 +404,8 @@ impl DialogWindowManager {
         // managers-dialogs：子窗的 rfd 入口复用应用的 dialog worker 通道。
         let file_dialog_tx = self.file_dialog_tx.clone();
         self.sync_about(projection, main, owner_id)?;
+        self.sync_session_manager(Rc::clone(&runtime), host.clone(), projection, main)?;
+        self.sync_find(Rc::clone(&runtime), host.clone(), projection, main)?;
         self.sync_confirm(projection, main, owner_id, window_runtime.clone())?;
         self.sync_settings(projection, main, owner_id, window_runtime.clone())?;
         // D35: startup unlock first, then the Set/Change/Remove/Reset sub-dialog,
@@ -823,6 +847,154 @@ impl DialogWindowManager {
         self.end_modal();
     }
 
+    fn sync_session_manager(
+        &mut self,
+        runtime: Rc<RefCell<crate::runtime::AppRuntime>>,
+        host: Weak<RefCell<DialogHost>>,
+        projection: &AppProjection,
+        main: Option<&MainWindow>,
+    ) -> AppResult<()> {
+        let want = self.local.session_manager;
+        if want {
+            if self.session_manager.is_none() {
+                let window = SessionManagerWindow::new().map_err(AppError::from_error)?;
+                wire_session_manager_window(&window, runtime, host);
+                self.session_manager = Some(window);
+            }
+            if let Some(window) = self.session_manager.as_ref() {
+                apply_tool_window_theme(&window.global::<Theme>(), projection);
+                if let Some(main) = main {
+                    apply_reduce_motion(
+                        &window.global::<Theme>(),
+                        main.global::<Theme>().get_reduce_motion(),
+                    );
+                }
+                if window.get_search_text().as_str() != projection.session_search_text {
+                    window.set_search_text(projection.session_search_text.clone().into());
+                }
+                let current_rows = window.get_tree_rows();
+                let rows_unchanged = current_rows.row_count() == projection.session_tree_rows.len()
+                    && current_rows
+                        .iter()
+                        .zip(&projection.session_tree_rows)
+                        .all(|(cur, next)| crate::bootstrap::session_tree_row_matches(&cur, next));
+                if !rows_unchanged {
+                    window.set_tree_rows(ModelRc::new(VecModel::from(
+                        projection
+                            .session_tree_rows
+                            .iter()
+                            .map(crate::bootstrap::session_tree_row_from)
+                            .collect::<Vec<_>>(),
+                    )));
+                }
+                let selected_id = projection
+                    .session_tree_rows
+                    .iter()
+                    .find(|row| row.selected)
+                    .map(|row| row.id.clone())
+                    .unwrap_or_default();
+                window.set_selected_id(selected_id.into());
+                window.set_has_saved_selection(projection.has_saved_selection);
+                if !self.session_manager_shown {
+                    window.show().map_err(AppError::from_error)?;
+                    crate::win_chrome::prepare_aux_window(window.window());
+                    if let Some(main) = main {
+                        crate::win_chrome::finish_owned_aux_window_when_ready(
+                            window.as_weak(),
+                            main.as_weak(),
+                            8,
+                        );
+                    }
+                    window.invoke_focus_search();
+                    self.session_manager_shown = true;
+                }
+            }
+        } else if self.session_manager_shown {
+            if let Some(window) = self.session_manager.as_ref() {
+                let _ = window.hide();
+            }
+            self.session_manager_shown = false;
+        }
+        Ok(())
+    }
+
+    fn sync_find(
+        &mut self,
+        runtime: Rc<RefCell<crate::runtime::AppRuntime>>,
+        host: Weak<RefCell<DialogHost>>,
+        projection: &AppProjection,
+        main: Option<&MainWindow>,
+    ) -> AppResult<()> {
+        let want = self.local.find;
+        if want {
+            if self.find.is_none() {
+                let window = FindWindow::new().map_err(AppError::from_error)?;
+                wire_find_window(&window, runtime, host);
+                self.find = Some(window);
+            }
+            if let Some(window) = self.find.as_ref() {
+                apply_tool_window_theme(&window.global::<Theme>(), projection);
+                if let Some(main) = main {
+                    apply_reduce_motion(
+                        &window.global::<Theme>(),
+                        main.global::<Theme>().get_reduce_motion(),
+                    );
+                }
+                if window.get_query_text().as_str() != projection.terminal_search_query_text {
+                    window.set_query_text(projection.terminal_search_query_text.clone().into());
+                }
+                window.set_match_case(projection.terminal_search_case_sensitive);
+                window.set_whole_word(projection.terminal_search_whole_word);
+                window.set_use_regex(projection.terminal_search_regex);
+                window.set_search_across(projection.terminal_search_across);
+                window.set_error_text(projection.terminal_search_error_text.clone().into());
+                let summary = if projection.terminal_search_query_text.trim().is_empty() {
+                    String::new()
+                } else if projection.terminal_search_match_count > 0 {
+                    format!(
+                        "{} / {}",
+                        projection.terminal_search_current_index.max(1),
+                        projection.terminal_search_match_count
+                    )
+                } else {
+                    "0 / 0".to_owned()
+                };
+                window.set_summary_text(summary.into());
+                let rows: Vec<FindAcrossMatchRow> = projection
+                    .terminal_find_across_rows
+                    .iter()
+                    .map(|row| FindAcrossMatchRow {
+                        tab_id: row.tab_id.clone().into(),
+                        title: row.title.clone().into(),
+                        snippet: row.snippet.clone().into(),
+                        match_count: row.match_count,
+                    })
+                    .collect();
+                window.set_across_rows(ModelRc::new(VecModel::from(rows)));
+                window.set_across_selected_index(projection.terminal_find_across_selected_index);
+                if !self.find_shown {
+                    window.show().map_err(AppError::from_error)?;
+                    crate::win_chrome::prepare_aux_window(window.window());
+                    if let Some(main) = main {
+                        crate::win_chrome::finish_owned_aux_window_when_ready(
+                            window.as_weak(),
+                            main.as_weak(),
+                            8,
+                        );
+                    }
+                    window.invoke_focus_query();
+                    self.find_shown = true;
+                }
+            }
+        } else if self.find_shown {
+            if let Some(window) = self.find.as_ref() {
+                let _ = window.hide();
+            }
+            self.find_shown = false;
+        }
+        Ok(())
+    }
+
     fn sync_confirm(
         &mut self,
         projection: &AppProjection,
@@ -1088,13 +1260,16 @@ impl DialogWindowManager {
         window.set_close_tabs_active_count(spec.close_tabs_active_count);
         window.set_destructive(spec.destructive);
         window.set_show_dont_ask_again(spec.show_dont_ask);
-        window.set_dont_ask_again(spec.dont_ask);
         let was_open = self.confirm_kind.is_some();
+        let kind_changed = self.confirm_kind != Some(spec.kind);
+        if !was_open || kind_changed {
+            window.set_dont_ask_again(spec.dont_ask);
+        }
         self.confirm_kind = Some(spec.kind);
         if !was_open {
             self.show_aux_modal(window, main, owner_id)?;
+            window.invoke_focus_dialog();
         }
-        window.invoke_focus_dialog();
         Ok(())
     }
 
@@ -2915,8 +3090,248 @@ fn wire_new_folder_window(
     let rt = Rc::clone(&runtime);
     window.on_confirmed(move |name| {
         if let Some(host) = host.upgrade() {
-            host.borrow_mut().dialogs.local.new_folder = false;
-            let _ = rt.borrow_mut().create_root_saved_folder(name.as_ref());
+            let parent_id = {
+                let mut h = host.borrow_mut();
+                h.dialogs.local.new_folder = false;
+                std::mem::take(&mut h.dialogs.local.new_folder_parent_id)
+            };
+            let parent = if parent_id.trim().is_empty() {
+                None
+            } else {
+                Some(parent_id.as_str())
+            };
+            let _ = rt
+                .borrow_mut()
+                .create_saved_folder_in_parent(parent, name.as_ref());
+        }
+    });
+}
+
+fn wire_session_manager_window(
+    window: &SessionManagerWindow,
+    runtime: Rc<RefCell<crate::runtime::AppRuntime>>,
+    host: Weak<RefCell<DialogHost>>,
+) {
+    wire_tool_title_drag!(window);
+    window.on_dismiss({
+        let host = host.clone();
+        move || {
+            if let Some(host) = host.upgrade() {
+                host.borrow_mut().dialogs.local.session_manager = false;
+            }
+        }
+    });
+    window.window().on_close_requested({
+        let host = host.clone();
+        move || {
+            if let Some(host) = host.upgrade() {
+                host.borrow_mut().dialogs.local.session_manager = false;
+            }
+            CloseRequestResponse::HideWindow
+        }
+    });
+    window.on_update_search({
+        let rt = Rc::clone(&runtime);
+        move |q| {
+            let _ = rt.borrow_mut().update_session_search(q.as_ref());
+        }
+    });
+    window.on_select_row({
+        let rt = Rc::clone(&runtime);
+        move |id| {
+            let _ = rt.borrow_mut().select_saved_session_by_id(id.as_ref());
+        }
+    });
+    window.on_activate_row({
+        let rt = Rc::clone(&runtime);
+        let host = host.clone();
+        let weak = window.as_weak();
+        move |id| {
+            let is_folder = weak.upgrade().is_some_and(|w| {
+                w.get_tree_rows()
+                    .iter()
+                    .any(|row| row.id == id && row.kind.as_str() == "folder")
+            });
+            let _ = rt
+                .borrow_mut()
+                .activate_saved_session_tree_node(id.as_ref());
+            if !is_folder {
+                if let Some(host) = host.upgrade() {
+                    host.borrow_mut().dialogs.local.session_manager = false;
+                }
+            }
+        }
+    });
+    window.on_toggle_folder({
+        let rt = Rc::clone(&runtime);
+        move |id| {
+            let _ = rt.borrow_mut().toggle_saved_folder(id.as_ref());
+        }
+    });
+    window.on_clear_selection({
+        let rt = Rc::clone(&runtime);
+        move || {
+            let _ = rt.borrow_mut().clear_saved_selection();
+        }
+    });
+    window.on_new_session({
+        let rt = Rc::clone(&runtime);
+        move || {
+            let _ = rt.borrow_mut().start_new_saved_session_editor();
+        }
+    });
+    window.on_new_folder({
+        let host = host.clone();
+        let weak = window.as_weak();
+        move || {
+            let parent = weak
+                .upgrade()
+                .and_then(|w| {
+                    let selected = w.get_selected_id();
+                    w.get_tree_rows()
+                        .iter()
+                        .find(|row| row.id == selected && row.kind.as_str() == "folder")
+                        .map(|row| row.id.to_string())
+                })
+                .unwrap_or_else(|| "saved-sessions".to_owned());
+            if let Some(host) = host.upgrade() {
+                let mut h = host.borrow_mut();
+                h.dialogs.local.new_folder_parent_id = parent;
+                h.dialogs.local.new_folder = true;
+            }
+        }
+    });
+    window.on_refresh_sessions({
+        let rt = Rc::clone(&runtime);
+        move || {
+            let _ = rt.borrow_mut().refresh_saved_sessions();
+        }
+    });
+    window.on_edit_selected({
+        let rt = Rc::clone(&runtime);
+        move || {
+            let _ = rt.borrow_mut().load_selected_saved_session_into_editor();
+        }
+    });
+    window.on_duplicate_selected({
+        let rt = Rc::clone(&runtime);
+        move || {
+            let _ = rt.borrow_mut().duplicate_selected_saved_session();
+        }
+    });
+    window.on_delete_selected({
+        let host = host.clone();
+        move || {
+            if let Some(host) = host.upgrade() {
+                host.borrow_mut().dialogs.local.delete_session = true;
+            }
+        }
+    });
+    window.on_open_sftp_selected({
+        let rt = Rc::clone(&runtime);
+        let host = host.clone();
+        move || {
+            let _ = rt.borrow_mut().open_selected_saved_session_sftp();
+            if let Some(host) = host.upgrade() {
+                host.borrow_mut().dialogs.local.session_manager = false;
+            }
+        }
+    });
+    window.on_connect_selected({
+        let rt = Rc::clone(&runtime);
+        let host = host.clone();
+        move || {
+            let _ = rt.borrow_mut().open_selected_saved_session();
+            if let Some(host) = host.upgrade() {
+                host.borrow_mut().dialogs.local.session_manager = false;
+            }
+        }
+    });
+    window.on_inline_rename_commit({
+        let rt = Rc::clone(&runtime);
+        let weak = window.as_weak();
+        move |name| {
+            if let Some(w) = weak.upgrade() {
+                let id = w.get_inline_rename_id().to_string();
+                if !id.is_empty() {
+                    let _ = rt.borrow_mut().rename_saved_session(&id, name.as_ref());
+                }
+            }
+        }
+    });
+}
+
+fn wire_find_window(
+    window: &FindWindow,
+    runtime: Rc<RefCell<crate::runtime::AppRuntime>>,
+    host: Weak<RefCell<DialogHost>>,
+) {
+    wire_tool_title_drag!(window);
+    window.on_dismiss({
+        let host = host.clone();
+        move || {
+            if let Some(host) = host.upgrade() {
+                host.borrow_mut().dialogs.local.find = false;
+            }
+        }
+    });
+    window.window().on_close_requested({
+        let host = host.clone();
+        move || {
+            if let Some(host) = host.upgrade() {
+                host.borrow_mut().dialogs.local.find = false;
+            }
+            CloseRequestResponse::HideWindow
+        }
+    });
+    window.on_find_text({
+        let rt = Rc::clone(&runtime);
+        move |q| {
+            let _ = rt.borrow_mut().find_in_active_terminal(q.as_ref());
+        }
+    });
+    window.on_find_next({
+        let rt = Rc::clone(&runtime);
+        move || {
+            let _ = rt.borrow_mut().select_next_terminal_match();
+        }
+    });
+    window.on_find_prev({
+        let rt = Rc::clone(&runtime);
+        move || {
+            let _ = rt.borrow_mut().select_previous_terminal_match();
+        }
+    });
+    window.on_match_case_changed({
+        let rt = Rc::clone(&runtime);
+        move |enabled| {
+            let _ = rt.borrow_mut().set_terminal_search_case_sensitive(enabled);
+        }
+    });
+    window.on_whole_word_changed({
+        let rt = Rc::clone(&runtime);
+        move |enabled| {
+            let _ = rt.borrow_mut().set_terminal_search_whole_word(enabled);
+        }
+    });
+    window.on_regex_changed({
+        let rt = Rc::clone(&runtime);
+        move |enabled| {
+            let _ = rt.borrow_mut().set_terminal_search_regex(enabled);
+        }
+    });
+    window.on_across_changed({
+        let rt = Rc::clone(&runtime);
+        move |enabled| {
+            let _ = rt.borrow_mut().set_terminal_search_across(enabled);
+        }
+    });
+    window.on_activate_across_match({
+        let rt = Rc::clone(&runtime);
+        move |index| {
+            if let Ok(idx) = usize::try_from(index) {
+                let _ = rt.borrow_mut().activate_terminal_find_across_match(idx);
+            }
         }
     });
 }
@@ -3212,8 +3627,12 @@ pub(crate) fn sync_login_step_keys(
     _m: Option<&MainWindow>,
 ) {
     w.set_edit_mode(p.editor_login_step_is_edit);
-    w.set_name_text(p.editor_login_step_name_text.clone().into());
-    w.set_keys_text(p.editor_login_step_keys_text.clone().into());
+    if w.get_name_text().as_str() != p.editor_login_step_name_text {
+        w.set_name_text(p.editor_login_step_name_text.clone().into());
+    }
+    if w.get_keys_text().as_str() != p.editor_login_step_keys_text {
+        w.set_keys_text(p.editor_login_step_keys_text.clone().into());
+    }
     w.set_tokens(p.editor_login_step_tokens);
 }
 
@@ -3223,7 +3642,9 @@ pub(crate) fn sync_login_step_wait(
     _m: Option<&MainWindow>,
 ) {
     w.set_edit_mode(p.editor_login_step_is_edit);
-    w.set_millis_text(p.editor_login_step_millis_text.clone().into());
+    if w.get_millis_text().as_str() != p.editor_login_step_millis_text {
+        w.set_millis_text(p.editor_login_step_millis_text.clone().into());
+    }
 }
 
 pub(crate) fn sync_tunnel_editor(
@@ -4482,8 +4903,9 @@ pub(crate) fn sync_sftp_chmod(w: &SftpChmodWindow, p: &AppProjection) {
     w.invoke_sync_mode();
 }
 
-/// 构建期嵌入的完整开源许可证清单（`cargo metadata` 生成）。
-const OPEN_SOURCE_LICENSES: &str = include_str!("../assets/open_source_licenses.txt");
+/// 构建期 zlib 压缩内嵌的完整开源许可证清单（原始 4.5 MB → ~300 KB，由 `build.rs` 生成）。
+const OPEN_SOURCE_LICENSES_ZLIB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/open_source_licenses.txt.zlib"));
 
 /// About 展开区预览上限：行数优先（ComplexText 量高成本随行数涨）。
 const ABOUT_LICENSES_PREVIEW_MAX_LINES: usize = 80;
@@ -4495,29 +4917,36 @@ pub(crate) struct AboutLicensesPreview {
 }
 
 pub(crate) fn about_licenses_preview() -> AboutLicensesPreview {
-    let mut end = OPEN_SOURCE_LICENSES.len();
+    use std::io::BufRead;
+
+    let decoder = flate2::read::ZlibDecoder::new(OPEN_SOURCE_LICENSES_ZLIB);
+    let mut reader = std::io::BufReader::new(decoder);
+    let mut preview = String::new();
+    let mut line_buf = String::new();
     let mut lines = 0usize;
     let mut truncated = false;
-    for (idx, ch) in OPEN_SOURCE_LICENSES.char_indices() {
-        if ch == '\n' {
-            lines += 1;
-            if lines >= ABOUT_LICENSES_PREVIEW_MAX_LINES {
-                end = idx;
-                truncated = true;
-                break;
+
+    loop {
+        line_buf.clear();
+        match reader.read_line(&mut line_buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let has_newline = line_buf.ends_with('\n');
+                if has_newline && lines + 1 >= ABOUT_LICENSES_PREVIEW_MAX_LINES {
+                    preview.push_str(line_buf.trim_end_matches('\n'));
+                    lines = ABOUT_LICENSES_PREVIEW_MAX_LINES + 3;
+                    truncated = true;
+                    break;
+                }
+                preview.push_str(&line_buf);
+                lines += 1;
             }
+            Err(_) => break,
         }
     }
-    if !truncated {
-        if !OPEN_SOURCE_LICENSES.is_empty() && !OPEN_SOURCE_LICENSES.ends_with('\n') {
-            lines += 1;
-        }
-    } else {
-        // 截断提示行也计入估高。
-        lines = ABOUT_LICENSES_PREVIEW_MAX_LINES + 3;
-    }
+
     AboutLicensesPreview {
-        text: OPEN_SOURCE_LICENSES[..end].into(),
+        text: preview.into(),
         truncated,
         lines: i32::try_from(lines).unwrap_or(i32::MAX),
     }
@@ -4530,9 +4959,35 @@ pub(crate) fn open_full_open_source_licenses() {
             return;
         }
         let path = dir.join("open_source_licenses.txt");
-        if std::fs::write(&path, OPEN_SOURCE_LICENSES).is_err() {
+        let Ok(mut file) = std::fs::File::create(&path) else {
+            return;
+        };
+        let mut decoder = flate2::read::ZlibDecoder::new(OPEN_SOURCE_LICENSES_ZLIB);
+        if std::io::copy(&mut decoder, &mut file).is_err() {
             return;
         }
         crate::bootstrap::spawn_open_path(path.display().to_string());
     });
+}
+
+#[cfg(test)]
+mod license_tests {
+    use std::io::Read;
+
+    use super::*;
+
+    #[test]
+    fn compressed_licenses_preview_and_full_stream_work() {
+        let preview = about_licenses_preview();
+        assert!(preview.truncated);
+        assert!(preview.text.contains("gTerm — Open source licenses"));
+        assert_eq!(preview.lines, (ABOUT_LICENSES_PREVIEW_MAX_LINES + 3) as i32);
+
+        let mut full = String::new();
+        flate2::read::ZlibDecoder::new(OPEN_SOURCE_LICENSES_ZLIB)
+            .read_to_string(&mut full)
+            .expect("decompress full open_source_licenses.txt");
+        assert!(full.len() > preview.text.len());
+        assert!(full.starts_with(preview.text.as_str()));
+    }
 }

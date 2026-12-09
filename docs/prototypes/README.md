@@ -66,19 +66,19 @@ main-shell/
     sync-input.html
 ```
 
-N3：Left stack | Workspace | Right stack。可停靠面板可换边。
+JetBrains 风格 6 槽位图标条 + Left / Bottom / Right 停靠（左右通高，Bottom 对齐 Workspace 下方；支持拖拽换槽与宽高/比例持久化）。
 
 | 路径 | 覆盖 |
 |---|---|
-| [`main-shell/index.html`](./main-shell/index.html) | 整壳 1440×900：菜单 / 快捷键 / 双栈示意 |
-| [`main-shell/tool-dock.html`](./main-shell/tool-dock.html) | 左右栈壳、分栏、折叠、⋯ Move L/R |
-| [`main-shell/panels/sessions.html`](./main-shell/panels/sessions.html) | Sessions；Session 原地改名；Folder New/Rename 本版禁用 |
-| [`main-shell/panels/transfers.html`](./main-shell/panels/transfers.html) | Transfers · Pause/Cancel |
-| [`main-shell/panels/tunnels.html`](./main-shell/panels/tunnels.html) | Tunnels · Add → tunnel-editor |
-| [`main-shell/panels/commands.html`](./main-shell/panels/commands.html) | Commands 空态 |
-| [`main-shell/workspace/tab-bar.html`](./main-shell/workspace/tab-bar.html) | 标签条；Rename Tab 原地输入 |
-| [`main-shell/workspace/terminal.html`](./main-shell/workspace/terminal.html) | 终端工作区 · 查找/REC |
-| [`main-shell/workspace/sftp.html`](./main-shell/workspace/sftp.html) | SFTP 双栏 · 拖放 |
+| [`main-shell/index.html`](./main-shell/index.html) | 整壳 1440×900：菜单 / 快捷键 / 6 槽位图标条 + Left/Bottom/Right 示意 |
+| [`main-shell/tool-dock.html`](./main-shell/tool-dock.html) | 左右图标条（LT/LB/BL · RT/RB/BR）、单开占满/同开分栏、拖拽换槽、宽高/比例持久化 |
+| [`main-shell/panels/sessions.html`](./main-shell/panels/sessions.html) | Sessions；Session 原地改名（已移除 Open SFTP）；Folder New/Rename 本版禁用 |
+| [`main-shell/panels/transfers.html`](./main-shell/panels/transfers.html) | Transfers（默认 BottomRight）· Pause/Cancel |
+| [`main-shell/panels/tunnels.html`](./main-shell/panels/tunnels.html) | Tunnels（默认 RightTop）· Add → tunnel-editor |
+| [`main-shell/panels/commands.html`](./main-shell/panels/commands.html) | Commands（默认 RightBottom）空态 |
+| [`main-shell/workspace/tab-bar.html`](./main-shell/workspace/tab-bar.html) | 标签条（仅 terminal / new；已移除 SFTP mode）；Rename Tab 原地输入 |
+| [`main-shell/workspace/terminal.html`](./main-shell/workspace/terminal.html) | 终端工作区 · 右键 Transfer Files / 查找 / REC |
+| [`main-shell/workspace/sftp.html`](./main-shell/workspace/sftp.html) | SFTP Dock 面板（默认 BottomLeft，自动联动聚焦 SSH 终端）· 双栏/侧栏单栏 · 拖放 |
 | [`main-shell/workspace/quick-connect.html`](./main-shell/workspace/quick-connect.html) | 快速连接 + Recent |
 | [`main-shell/workspace/split.html`](./main-shell/workspace/split.html) | 分屏 1/2/4 |
 | [`main-shell/workspace/sync-input.html`](./main-shell/workspace/sync-input.html) | N9 同步按键 |

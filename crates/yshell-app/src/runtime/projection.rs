@@ -3,7 +3,7 @@
 use crate::session_runtime::SessionRuntime;
 use crate::sftp_view::{format_sftp_size, sftp_kind_text};
 use std::env;
-use yshell_config::{PanelId, PanelSide};
+use yshell_config::PanelId;
 use yshell_core::SessionState;
 use yshell_sftp::FsEntryKind;
 
@@ -731,6 +731,8 @@ impl AppRuntime {
             terminal_has_screen_content: focus_terminal
                 .is_some_and(SessionRuntime::has_screen_content),
             terminal_search_query_text: self.terminal_search_query.clone(),
+            terminal_search_case_sensitive: self.terminal_search_case_sensitive,
+            terminal_search_whole_word: self.terminal_search_whole_word,
             terminal_search_regex: self.terminal_search_regex,
             terminal_search_error_text: self.terminal_search_error.clone(),
             terminal_search_kind_text: terminal_search_kind_text.to_owned(),
@@ -777,7 +779,8 @@ impl AppRuntime {
             sftp_selected_permissions_text: self.sftp_selected_permissions_text(),
             sftp_remote_edit_active: self.remote_edit_session.is_some(),
             // 远端文件下载中（加载指示器）：只投影文件名，句子在 Slint 侧拼（可翻译）。
-            sftp_remote_edit_loading: self.pending_remote_edit.is_some(),
+            sftp_remote_edit_loading: self.pending_remote_edit.is_some()
+                || self.is_sftp_listing_loading(),
             sftp_remote_edit_loading_text: self.pending_remote_edit.as_ref().map_or_else(
                 String::new,
                 |pending| {
@@ -1348,12 +1351,33 @@ impl AppRuntime {
                         profile_id.clone(),
                     )
                 }),
-            None => (
-                "none".to_owned(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
+            None => match &self.selected_saved_folder_id {
+                Some(folder_id) => self
+                    .config_document
+                    .find_folder(folder_id)
+                    .map(|folder| {
+                        (
+                            "folder".to_owned(),
+                            folder.name.clone(),
+                            String::new(),
+                            folder.id.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            "none".to_owned(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        )
+                    }),
+                None => (
+                    "none".to_owned(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            },
         }
     }
 
@@ -2355,6 +2379,10 @@ pub struct AppProjection {
     /// WP2：当前屏幕有可见内容（Select/Copy Screen 启用条件）。
     pub terminal_has_screen_content: bool,
     pub terminal_search_query_text: String,
+    #[serde(default)]
+    pub terminal_search_case_sensitive: bool,
+    #[serde(default)]
+    pub terminal_search_whole_word: bool,
     pub terminal_search_regex: bool,
     pub terminal_search_error_text: String,
     pub terminal_search_kind_text: String,
@@ -2779,7 +2807,7 @@ impl PanelFrameData {
 /// N3：分栏手柄投影（Slint 侧 `SplitHandleData` 的同构体）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SplitHandleData {
-    /// "left" / "right"
+    /// "left" / "right" / "bottom"
     pub side: String,
     pub boundary: i32,
     pub x: i32,
@@ -2788,7 +2816,17 @@ pub struct SplitHandleData {
     pub height: i32,
 }
 
-/// N3：面板拖拽插入位置指示线。
+/// D40：左右图标条上的按钮投影。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StripeButtonData {
+    pub panel_id: String,
+    pub slot: String,
+    pub icon: String,
+    pub label: String,
+    pub active: bool,
+}
+
+/// N3：面板拖拽目标槽位高亮指示框。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PanelDragIndicator {
     pub x: i32,
@@ -2797,13 +2835,17 @@ pub struct PanelDragIndicator {
     pub height: i32,
 }
 
-/// N3：内容区布局投影（断点标志 + 面板框 + 分栏手柄 + 拖拽指示）。
+/// D40：内容区布局投影（图标条 + Left/Right/Bottom 面板框 + 分栏手柄 + 拖拽指示）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LayoutProjection {
+    pub stripe_width_px: i32,
     pub left_width_px: i32,
     pub right_width_px: i32,
+    pub bottom_height_px: i32,
     pub left_effective_width_px: i32,
     pub right_effective_width_px: i32,
+    pub bottom_effective_height_px: i32,
+    pub sftp_docked_bottom: bool,
     pub nav_rail_active: bool,
     pub nav_rail_available: bool,
     pub dock_toggle_visible: bool,
@@ -2815,6 +2857,7 @@ pub struct LayoutProjection {
     pub tunnels_frame: PanelFrameData,
     pub quick_commands_frame: PanelFrameData,
     pub transfers_frame: PanelFrameData,
+    pub stripe_buttons: Vec<StripeButtonData>,
     pub split_handles: Vec<SplitHandleData>,
     pub drag_indicator: Option<PanelDragIndicator>,
 }
@@ -2829,10 +2872,14 @@ fn round_px(value: f32) -> i32 {
 
 fn layout_projection(view: &PanelLayoutView) -> LayoutProjection {
     LayoutProjection {
+        stripe_width_px: round_px(view.stripe_width),
         left_width_px: round_px(view.left_width),
         right_width_px: round_px(view.right_width),
+        bottom_height_px: round_px(view.bottom_height),
         left_effective_width_px: round_px(view.left_effective_width),
         right_effective_width_px: round_px(view.right_effective_width),
+        bottom_effective_height_px: round_px(view.bottom_effective_height),
+        sftp_docked_bottom: view.sftp_docked_bottom,
         nav_rail_active: view.rail_active,
         nav_rail_available: view.rail_available,
         dock_toggle_visible: view.dock_toggle_visible,
@@ -2862,14 +2909,25 @@ fn layout_projection(view: &PanelLayoutView) -> LayoutProjection {
             .frame(PanelId::Transfers)
             .map(PanelFrameData::from_view)
             .unwrap_or_else(PanelFrameData::hidden),
+        stripe_buttons: view
+            .stripe_buttons
+            .iter()
+            .map(|button| {
+                let (icon, label) = super::panels::panel_stripe_meta(button.panel);
+                StripeButtonData {
+                    panel_id: button.panel.as_str().to_owned(),
+                    slot: button.slot.as_str().to_owned(),
+                    icon: icon.to_owned(),
+                    label: label.to_owned(),
+                    active: button.active,
+                }
+            })
+            .collect(),
         split_handles: view
             .split_handles
             .iter()
             .map(|handle| SplitHandleData {
-                side: match handle.side {
-                    PanelSide::Left => "left".to_owned(),
-                    PanelSide::Right => "right".to_owned(),
-                },
+                side: handle.side.as_str().to_owned(),
                 boundary: i32::try_from(handle.boundary).unwrap_or(i32::MAX),
                 x: round_px(handle.x),
                 y: round_px(handle.y),
