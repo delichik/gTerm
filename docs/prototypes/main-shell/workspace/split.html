@@ -222,7 +222,7 @@
 
   <div class="stage">
     <div class="board">
-      <div class="board-label">WorkspaceSplit · leaf = TabBar + (Terminal | SFTP | New Tab)</div>
+      <div class="board-label">WorkspaceSplit · leaf = TabBar + (Terminal | New Tab)</div>
       <div class="toolbar-row">
         <span>View</span>
         <button type="button" class="btn-lite" disabled title="Balance Panes">Balance Panes</button>
@@ -251,9 +251,9 @@
           <div class="split-v" aria-hidden="true" title="Vertical splitter"></div>
           <div class="pane">
             <div class="leaf-tabbar">
-              <div class="leaf-tab active"><span class="ico custom">★</span><span class="nm">jump-host</span><span class="md">SFTP</span></div>
+              <div class="leaf-tab active"><span class="ico custom">★</span><span class="nm">jump-host</span><span class="md">TERM</span></div>
             </div>
-            <div class="leaf-body">SFTP leaf · Local | Remote dual pane<br>… · mode = sftp → <em>sftp.html</em>（与 Terminal 同为标签 mode，不是 dock）</div>
+            <div class="leaf-body">user@jump-host:~$ tail -f /var/log/auth.log<br>… · 点击此 pane 聚焦时，底部 SFTP Dock 自动联动切换到 jump-host</div>
           </div>
         </div>
       </div>
@@ -292,8 +292,8 @@
           <div class="split-h" aria-hidden="true"></div>
           <div class="split-row">
             <div class="pane">
-              <div class="leaf-tabbar"><div class="leaf-tab active"><span class="ico">S</span><span class="nm">staging</span><span class="md">SFTP</span></div></div>
-              <div class="leaf-body">pane C · SFTP</div>
+              <div class="leaf-tabbar"><div class="leaf-tab active"><span class="ico">S</span><span class="nm">staging</span><span class="md">TERM</span></div></div>
+              <div class="leaf-body">pane C · Terminal</div>
             </div>
             <div class="split-v" aria-hidden="true"></div>
             <div class="pane">
@@ -330,9 +330,8 @@
   <div class="legend">
     <strong>分屏与标签的关系</strong>
     <ul>
-      <li><strong>叶结构</strong>：每个 pane = 自己的 <a href="tab-bar.html">TabBar</a> + 活动标签内容（Terminal / SFTP / New Tab）。不要画「一条全局 TabBar + 下面多分屏内容」。</li>
-      <li><strong>mode</strong>：New Tab / Terminal / SFTP 都可进分屏；叶子数与 mode 无关。SFTP 是标签 mode，不是 dock 面板。</li>
-      <li><strong>Switch</strong>：某叶内 Terminal↔SFTP 仍是<strong>原标签改 mode</strong>（见 tab-bar），不会因为分屏变成两个标签。</li>
+      <li><strong>叶结构</strong>：每个 pane = 自己的 <a href="tab-bar.html">TabBar</a> + 活动标签内容（Terminal / New Tab）。不要画「一条全局 TabBar + 下面多分屏内容」。</li>
+      <li><strong>SFTP 联动</strong>：SFTP 不再作为标签 mode，而是位于 Workspace 下方/侧边的 <a href="../tool-dock.html">ToolDock</a> 面板；无论上面分几屏，底部 SFTP 保持完整工作区宽度并自动联动当前聚焦 pane 的 SSH 会话。</li>
       <li><strong>分屏操作</strong>：拖标签到 pane 边缘分屏；关叶内最后标签后合并相邻叶。产品<strong>不设</strong>「最多 N 叶」硬上限（契约旧文「第一版 4 pane」作废；实现可有运行时上限，不写进本设计）。</li>
       <li><strong>Balance Panes</strong>：同级 ratio → 50%。</li>
     </ul>

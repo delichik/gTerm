@@ -11,7 +11,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 use yshell_config::{
-    LayoutProfile, MiddleClickAction, MultiLinePastePolicy, PanelId, PanelSide, PanelSlot,
+    DockSlot, LayoutProfile, MiddleClickAction, MultiLinePastePolicy, PanelId, PanelSide,
     RightClickAction, TerminalProfile,
 };
 use yshell_core::SessionState;
@@ -690,27 +690,48 @@ pub(crate) const BREAKPOINT_FULL_LAYOUT: f32 = 1280.0;
 pub(crate) const BREAKPOINT_DOCK_COLLAPSE: f32 = 1120.0;
 /// 左栏图标条断点（§4.2：<960px）。
 pub(crate) const BREAKPOINT_NAV_RAIL: f32 = 960.0;
-/// 图标条宽度（`Theme.nav-rail-width` 的 Rust 侧镜像）。
+/// 图标条宽度（`Theme.nav-rail-width` 的 Rust 侧镜像，legacy）。
+#[allow(dead_code)]
 pub(crate) const NAV_RAIL_WIDTH: f32 = 48.0;
-/// 左栏宽度范围（§4.3：左 200–420）。
+/// D40 左右最外侧 Tool Stripe 图标按钮栏宽度（固定 36px）。
+pub(crate) const STRIPE_WIDTH: f32 = 36.0;
+/// 左栏宽度范围（左 200–420）。
 pub(crate) const LEFT_WIDTH_MIN: u32 = 200;
 pub(crate) const LEFT_WIDTH_MAX: u32 = 420;
-/// 右栏宽度范围（设计语言 §4.1：右 280–480）。
-pub(crate) const RIGHT_WIDTH_MIN: u32 = 280;
+/// 右栏宽度范围（右 240–480）。
+pub(crate) const RIGHT_WIDTH_MIN: u32 = 240;
 pub(crate) const RIGHT_WIDTH_MAX: u32 = 480;
-/// 默认栏宽（与原型 main-shell 及 `LayoutProfile` 默认一致：左 260 / 右 280）。
+/// 底栏高度范围（下 140–520）。
+pub(crate) const BOTTOM_HEIGHT_MIN: u32 = 140;
+pub(crate) const BOTTOM_HEIGHT_MAX: u32 = 520;
+/// 默认区域尺寸（左 260 / 右 280 / 下 260）。
 pub(crate) const DEFAULT_LEFT_WIDTH: u32 = 260;
 pub(crate) const DEFAULT_RIGHT_WIDTH: u32 = 280;
-/// 分栏边界比例范围与相邻边界最小间距（与 UI 的每面板最小高度配合）。
-pub(crate) const SPLIT_RATIO_MIN: f32 = 0.05;
-pub(crate) const SPLIT_RATIO_MAX: f32 = 0.95;
+pub(crate) const DEFAULT_BOTTOM_HEIGHT: u32 = 260;
+/// 中间工作区保留的最小宽高，避免底栏或侧栏把终端压没。
+pub(crate) const WORKSPACE_MIN_HEIGHT: f32 = 120.0;
+/// 分栏比例范围（0.20..0.80）。
+pub(crate) const SPLIT_RATIO_MIN: f32 = 0.20;
+pub(crate) const SPLIT_RATIO_MAX: f32 = 0.80;
+#[allow(dead_code)]
 pub(crate) const SPLIT_RATIO_GAP_MIN: f32 = 0.05;
 
-/// 面板的落位：左栏栈 / 右栏栈 / 隐藏（两侧都没有）。
+/// D40 五个可停靠面板的规范顺序（`PanelId::Local` 融合在 SFTP 内部，不再独立停靠）。
+pub(crate) const DOCKABLE_PANELS: [PanelId; 5] = [
+    PanelId::Sessions,
+    PanelId::Sftp,
+    PanelId::Transfers,
+    PanelId::Tunnels,
+    PanelId::QuickCommands,
+];
+
+/// 面板的当前显示区域：左 / 右 / 下 / 隐藏。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PanelPlacement {
     Left,
     Right,
+    Bottom,
+    #[allow(dead_code)]
     Hidden,
 }
 
@@ -720,6 +741,7 @@ impl PanelPlacement {
         match self {
             Self::Left => "left",
             Self::Right => "right",
+            Self::Bottom => "bottom",
             Self::Hidden => "hidden",
         }
     }
@@ -730,51 +752,54 @@ impl From<PanelSide> for PanelPlacement {
         match side {
             PanelSide::Left => Self::Left,
             PanelSide::Right => Self::Right,
+            PanelSide::Bottom => Self::Bottom,
         }
     }
 }
 
-/// 未配置时的默认落位：Sessions 在左，其余面板在右。
-pub(crate) const fn default_side(panel: PanelId) -> PanelSide {
+/// D40 默认槽位归属。
+pub(crate) const fn default_slot(panel: PanelId) -> DockSlot {
     match panel {
-        PanelId::Sessions => PanelSide::Left,
-        PanelId::Local
-        | PanelId::Sftp
-        | PanelId::Tunnels
-        | PanelId::QuickCommands
-        | PanelId::Transfers => PanelSide::Right,
+        PanelId::Sessions => DockSlot::LeftTop,
+        PanelId::Sftp | PanelId::Local => DockSlot::BottomLeft,
+        PanelId::Transfers => DockSlot::BottomRight,
+        PanelId::Tunnels => DockSlot::RightTop,
+        PanelId::QuickCommands => DockSlot::RightBottom,
+    }
+}
+
+/// 面板在图标条上的图标标识与标签。
+pub(crate) const fn panel_stripe_meta(panel: PanelId) -> (&'static str, &'static str) {
+    match panel {
+        PanelId::Sessions => ("sessions", "Sessions"),
+        PanelId::Sftp | PanelId::Local => ("sftp", "SFTP"),
+        PanelId::Transfers => ("transfers", "Transfers"),
+        PanelId::Tunnels => ("tunnels", "Tunnels"),
+        PanelId::QuickCommands => ("commands", "Quick Commands"),
     }
 }
 
 // ---------------------------------------------------------------- 断点纯函数
-// 这些判定全部由 Rust 计算后作为普通属性下发；Slint 侧不再从 `window.width`
-// 反推布局（Phase 2 的 `compute_panel_layout` 是唯一消费者）。
 
-/// <960px 且用户未手动展开时，左栏折叠为 48px 图标条。
+#[cfg(test)]
 pub(crate) fn nav_rail_active(window_width: f32, nav_user_expanded: bool) -> bool {
     window_width < BREAKPOINT_NAV_RAIL && !nav_user_expanded
 }
 
-/// <960px：左栏处于图标条断点区间。
 pub(crate) fn nav_rail_available(window_width: f32) -> bool {
     window_width < BREAKPOINT_NAV_RAIL
 }
 
-/// <1120px：命令栏显示栏展开/收起按钮。
 pub(crate) fn dock_toggle_visible(window_width: f32) -> bool {
     window_width < BREAKPOINT_DOCK_COLLAPSE
 }
 
-/// 1120–1280px 档的线性收缩系数（≤1120 为 0，≥1280 为 1）。
 pub(crate) fn layout_squeeze_ratio(window_width: f32) -> f32 {
     ((window_width - BREAKPOINT_DOCK_COLLAPSE)
         / (BREAKPOINT_FULL_LAYOUT - BREAKPOINT_DOCK_COLLAPSE))
         .clamp(0.0, 1.0)
 }
 
-/// 拖拽换算系数：收缩档内指针 1px 对应目标宽度 `1/ratio` px，保证把手跟手。
-/// 下限取 0.001（而不是 Slint 侧的 0.0001）：投影按千分比取整下发，0 会让
-/// Slint 侧出现除以 0。
 pub(crate) fn layout_drag_scale(window_width: f32) -> f32 {
     if window_width >= BREAKPOINT_FULL_LAYOUT || window_width < BREAKPOINT_DOCK_COLLAPSE {
         1.0
@@ -791,87 +816,59 @@ fn squeezed_side_width(window_width: f32, panel_width: f32, width_min: f32) -> f
     }
 }
 
-/// 窄窗下自动折叠的一侧：<1120px 生效，默认折叠右栏，否则用持久化的记忆值。
 pub(crate) fn auto_collapsed_side(
     window_width: f32,
     persisted: Option<PanelSide>,
 ) -> Option<PanelSide> {
     if window_width < BREAKPOINT_DOCK_COLLAPSE {
-        Some(persisted.unwrap_or(PanelSide::Right))
+        match persisted {
+            Some(PanelSide::Left) => Some(PanelSide::Left),
+            _ => Some(PanelSide::Right),
+        }
     } else {
         None
     }
 }
 
-/// 栏宽边界（左 200–420 / 右 280–480）。
+/// 区域外框尺寸边界（左宽 / 右宽 / 底高）。
 pub(crate) const fn side_width_bounds(side: PanelSide) -> (u32, u32) {
     match side {
         PanelSide::Left => (LEFT_WIDTH_MIN, LEFT_WIDTH_MAX),
         PanelSide::Right => (RIGHT_WIDTH_MIN, RIGHT_WIDTH_MAX),
+        PanelSide::Bottom => (BOTTOM_HEIGHT_MIN, BOTTOM_HEIGHT_MAX),
     }
 }
 
-/// 把拖拽/配置里的栏宽夹取到对应侧的范围（非有限值回退默认宽度）。
-pub(crate) fn clamp_side_width(side: PanelSide, width: f32) -> u32 {
+/// 把拖拽/配置里的区域尺寸夹取到对应范围（非有限值回退默认值）。
+pub(crate) fn clamp_side_width(side: PanelSide, size: f32) -> u32 {
     let (minimum, maximum) = side_width_bounds(side);
     let default = match side {
         PanelSide::Left => DEFAULT_LEFT_WIDTH,
         PanelSide::Right => DEFAULT_RIGHT_WIDTH,
+        PanelSide::Bottom => DEFAULT_BOTTOM_HEIGHT,
     };
-    let rounded = if width.is_finite() {
-        width.round()
+    let rounded = if size.is_finite() {
+        size.round()
     } else {
         default as f32
     };
     rounded.clamp(minimum as f32, maximum as f32) as u32
 }
 
-/// 均分边界：`count` 个边界把栈分成 `count + 1` 份。
-fn even_fractions(count: usize) -> Vec<f32> {
-    (1..=count)
-        .map(|index| index as f32 / (count + 1) as f32)
-        .collect()
+pub(crate) fn clamp_split_ratio(ratio: f32, default: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
+    } else {
+        default
+    }
 }
 
-/// 解析存储的分栏比例：长度/取值不可用时返回 `None`（调用方决定回退均分或清空）。
-fn resolve_fractions(stored: &[f32], count: usize) -> Option<Vec<f32>> {
-    if count == 0 {
-        return Some(Vec::new());
-    }
-    if stored.len() != count {
-        return None;
-    }
-    let mut resolved = Vec::with_capacity(count);
-    let mut previous = 0.0_f32;
-    for (index, raw) in stored.iter().enumerate() {
-        if !raw.is_finite() {
-            return None;
-        }
-        let tail = (count - index - 1) as f32;
-        let lower = if index == 0 {
-            SPLIT_RATIO_MIN
-        } else {
-            previous + SPLIT_RATIO_GAP_MIN
-        };
-        let upper = SPLIT_RATIO_MAX - tail * SPLIT_RATIO_GAP_MIN;
-        if lower > upper {
-            return None;
-        }
-        let value = raw.clamp(lower, upper);
-        resolved.push(value);
-        previous = value;
-    }
-    Some(resolved)
-}
-
-/// 面板布局模型：C0 `UiProfile.layout` 的内存镜像 + 变更操作。
+/// 面板布局模型（D40：6 槽位图标条 + Left/Right/Bottom 三向停靠）。
 ///
-/// 不变式（构造时清洗）：
-/// * 同一栈内不会出现重复面板，两侧不会同时拥有同一面板（保留先出现的那个）；
-/// * 比例列表为空 = 均分；非空时长度 = 栈长 - 1，取值递增且留最小间距；
-/// * 栏宽按侧夹取到 200–420 / 280–480。
-///
-/// 栈内改序保留比例（分栏几何不变、面板互换）；增删成员清空该侧比例（回到均分）。
+/// * 每个可停靠面板属于 6 个 [`DockSlot`] 之一；
+/// * 每个槽位最多激活 1 个面板（同槽位点击切换，再点已激活收起）；
+/// * 配对槽位（LT/LB、RT/RB、BL/BR）单开占满整边，同开按区域比例分栏；
+/// * 宽高与分栏比例按区域独立记忆，切换/隐藏/移动面板均不丢失比例。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PanelLayoutModel {
     layout: LayoutProfile,
@@ -890,140 +887,174 @@ impl PanelLayoutModel {
         &self.layout
     }
 
-    /// 面板当前落位。
+    /// 面板当前归属的槽位。
+    pub(crate) fn slot_of(&self, panel: PanelId) -> DockSlot {
+        self.layout
+            .panel_slots
+            .get(&panel)
+            .copied()
+            .unwrap_or_else(|| default_slot(panel))
+    }
+
+    /// 指定槽位当前激活的面板（无则 `None`）。
+    pub(crate) fn active_in_slot(&self, slot: DockSlot) -> Option<PanelId> {
+        self.layout.active_slots.get(&slot).copied()
+    }
+
+    /// 面板当前是否处于打开显示状态。
+    pub(crate) fn is_active(&self, panel: PanelId) -> bool {
+        let slot = self.slot_of(panel);
+        self.active_in_slot(slot) == Some(panel)
+    }
+
+    /// 面板当前显示落位（未激活时返回 `Hidden`）。
+    #[allow(dead_code)]
     pub(crate) fn placement(&self, panel: PanelId) -> PanelPlacement {
-        if self.layout.left.iter().any(|slot| slot.panel == panel) {
-            PanelPlacement::Left
-        } else if self.layout.right.iter().any(|slot| slot.panel == panel) {
-            PanelPlacement::Right
+        if self.is_active(panel) {
+            PanelPlacement::from(self.slot_of(panel).side())
         } else {
             PanelPlacement::Hidden
         }
     }
 
-    /// 折叠状态（隐藏面板视为未折叠）。
-    pub(crate) fn collapsed(&self, panel: PanelId) -> bool {
-        self.stack(PanelSide::Left)
-            .iter()
-            .chain(self.stack(PanelSide::Right))
-            .find(|slot| slot.panel == panel)
-            .is_some_and(|slot| slot.collapsed)
-    }
-
-    /// 一侧的面板栈（顺序 = 显示顺序）。
-    pub(crate) fn stack(&self, side: PanelSide) -> &[PanelSlot] {
-        match side {
-            PanelSide::Left => &self.layout.left,
-            PanelSide::Right => &self.layout.right,
-        }
-    }
-
-    /// 设置栏宽（按侧夹取）。
-    pub(crate) fn set_width(&mut self, side: PanelSide, width: f32) {
-        let clamped = clamp_side_width(side, width);
-        match side {
-            PanelSide::Left => self.layout.left_width = clamped,
-            PanelSide::Right => self.layout.right_width = clamped,
-        }
-    }
-
-    /// 设置折叠状态；面板不存在或状态未变时返回 `false`。
-    pub(crate) fn set_collapsed(&mut self, panel: PanelId, collapsed: bool) -> bool {
-        for slots in [&mut self.layout.left, &mut self.layout.right] {
-            if let Some(slot) = slots.iter_mut().find(|slot| slot.panel == panel) {
-                if slot.collapsed == collapsed {
-                    return false;
-                }
-                slot.collapsed = collapsed;
-                return true;
-            }
-        }
+    /// 兼容查询：6 槽位模型中折叠统一为收起（隐藏），始终返回 `false`。
+    #[allow(dead_code)]
+    pub(crate) fn collapsed(&self, _panel: PanelId) -> bool {
         false
     }
 
-    /// 折叠 ↔ 展开，返回切换后的状态（隐藏面板返回 `false` 且不变化）。
-    pub(crate) fn toggle_collapsed(&mut self, panel: PanelId) -> bool {
-        if self.placement(panel) == PanelPlacement::Hidden {
+    /// 设置区域外框尺寸（Left 宽 / Right 宽 / Bottom 高）。
+    pub(crate) fn set_width(&mut self, side: PanelSide, size: f32) {
+        let clamped = clamp_side_width(side, size);
+        match side {
+            PanelSide::Left => self.layout.left_width = clamped,
+            PanelSide::Right => self.layout.right_width = clamped,
+            PanelSide::Bottom => self.layout.bottom_height = clamped,
+        }
+    }
+
+    /// 读取区域内部分割比例（LT/RT/BL 占比）。
+    #[allow(dead_code)]
+    pub(crate) fn split_ratio(&self, side: PanelSide) -> f32 {
+        match side {
+            PanelSide::Left => self.layout.left_split_ratio,
+            PanelSide::Right => self.layout.right_split_ratio,
+            PanelSide::Bottom => self.layout.bottom_split_ratio,
+        }
+    }
+
+    /// 设置区域内部分割比例（0.20..0.80）。
+    pub(crate) fn set_split_ratio(&mut self, side: PanelSide, ratio: f32) -> bool {
+        let default = match side {
+            PanelSide::Bottom => 0.62,
+            PanelSide::Left | PanelSide::Right => 0.5,
+        };
+        let clamped = clamp_split_ratio(ratio, default);
+        let field = match side {
+            PanelSide::Left => &mut self.layout.left_split_ratio,
+            PanelSide::Right => &mut self.layout.right_split_ratio,
+            PanelSide::Bottom => &mut self.layout.bottom_split_ratio,
+        };
+        if (*field - clamped).abs() < 0.0005 {
             return false;
         }
-        let collapsed = !self.collapsed(panel);
-        self.set_collapsed(panel, collapsed);
-        collapsed
+        *field = clamped;
+        true
     }
 
-    /// 隐藏面板（从两侧栈移除）；返回是否发生变化。
+    /// 切换槽位中的面板：若已激活则收起，否则激活（同槽位其它面板自动切换出去）。
+    pub(crate) fn toggle_panel(&mut self, panel: PanelId) -> bool {
+        if !DOCKABLE_PANELS.contains(&panel) {
+            return false;
+        }
+        let slot = self.slot_of(panel);
+        if self.active_in_slot(slot) == Some(panel) {
+            self.layout.active_slots.remove(&slot);
+        } else {
+            self.layout.active_slots.insert(slot, panel);
+        }
+        true
+    }
+
+    /// 确保面板处于激活显示状态（在其归属槽位中打开）。
+    pub(crate) fn show_panel(&mut self, panel: PanelId) -> bool {
+        if !DOCKABLE_PANELS.contains(&panel) {
+            return false;
+        }
+        let slot = self.slot_of(panel);
+        if self.active_in_slot(slot) == Some(panel) {
+            return false;
+        }
+        self.layout.active_slots.insert(slot, panel);
+        true
+    }
+
+    /// 隐藏面板（若正在其槽位激活则移除激活态；保留槽位归属与区域比例）。
     pub(crate) fn hide(&mut self, panel: PanelId) -> bool {
-        let before = self.layout.clone();
-        let left_len = self.layout.left.len();
-        let right_len = self.layout.right.len();
-        self.layout.left.retain(|slot| slot.panel != panel);
-        self.layout.right.retain(|slot| slot.panel != panel);
-        self.clear_ratios_if_resized(PanelSide::Left, left_len);
-        self.clear_ratios_if_resized(PanelSide::Right, right_len);
-        self.layout != before
+        let slot = self.slot_of(panel);
+        if self.active_in_slot(slot) == Some(panel) {
+            self.layout.active_slots.remove(&slot);
+            true
+        } else {
+            false
+        }
     }
 
-    /// 把面板放到指定一侧的指定位置（`None` = 追加到栈尾）。
-    ///
-    /// 隐藏面板由本操作显示；同侧同位置重复调用是无副作用的 no-op。
+    /// 移动面板到目标槽位（若原槽位正激活此面板，则在新槽位保持激活；绝不重置任何宽高与比例）。
+    pub(crate) fn move_to_slot(&mut self, panel: PanelId, target: DockSlot) -> bool {
+        if !DOCKABLE_PANELS.contains(&panel) {
+            return false;
+        }
+        let prev = self.slot_of(panel);
+        if prev == target {
+            return false;
+        }
+        let was_active = self.active_in_slot(prev) == Some(panel);
+        if was_active {
+            self.layout.active_slots.remove(&prev);
+        }
+        self.layout.panel_slots.insert(panel, target);
+        if was_active {
+            self.layout.active_slots.insert(target, panel);
+        }
+        true
+    }
+
+    /// 兼容旧 `move_to(panel, side, index)`：按侧与索引映射到对应槽位并激活。
     pub(crate) fn move_to(
         &mut self,
         panel: PanelId,
         side: PanelSide,
         index: Option<usize>,
     ) -> bool {
-        let before = self.layout.clone();
-        let collapsed = self.collapsed(panel);
-        let left_len = self.layout.left.len();
-        let right_len = self.layout.right.len();
-        let mut left = std::mem::take(&mut self.layout.left);
-        let mut right = std::mem::take(&mut self.layout.right);
-        left.retain(|slot| slot.panel != panel);
-        right.retain(|slot| slot.panel != panel);
-        let target = match side {
-            PanelSide::Left => &mut left,
-            PanelSide::Right => &mut right,
+        let target = match (side, index) {
+            (PanelSide::Left, Some(i)) if i > 0 => DockSlot::LeftBottom,
+            (PanelSide::Left, _) => DockSlot::LeftTop,
+            (PanelSide::Right, Some(i)) if i > 0 => DockSlot::RightBottom,
+            (PanelSide::Right, _) => DockSlot::RightTop,
+            (PanelSide::Bottom, Some(i)) if i > 0 => DockSlot::BottomRight,
+            (PanelSide::Bottom, _) => DockSlot::BottomLeft,
         };
-        let position = index.map_or(target.len(), |value| value.min(target.len()));
-        target.insert(position, PanelSlot { panel, collapsed });
-        self.layout.left = left;
-        self.layout.right = right;
-        self.clear_ratios_if_resized(PanelSide::Left, left_len);
-        self.clear_ratios_if_resized(PanelSide::Right, right_len);
-        self.layout != before
+        let moved = self.move_to_slot(panel, target);
+        let shown = self.show_panel(panel);
+        moved || shown
     }
 
-    /// 一侧的分栏边界数量（= 栈长 - 1）。
-    pub(crate) fn boundary_count(&self, side: PanelSide) -> usize {
-        self.stack(side).len().saturating_sub(1)
-    }
-
-    /// 一侧的边界比例（始终可用：空/非法时回退均分）。
-    pub(crate) fn boundary_fractions(&self, side: PanelSide) -> Vec<f32> {
-        let count = self.boundary_count(side);
-        let stored = match side {
-            PanelSide::Left => &self.layout.left_ratios,
-            PanelSide::Right => &self.layout.right_ratios,
-        };
-        resolve_fractions(stored, count).unwrap_or_else(|| even_fractions(count))
-    }
-
-    /// 整体写入一侧的边界比例（拖拽用；清洗后落盘）。
-    pub(crate) fn set_boundary_fractions(&mut self, side: PanelSide, fractions: &[f32]) -> bool {
-        let count = self.boundary_count(side);
-        if count == 0 || fractions.len() != count {
-            return false;
+    /// 兼容折叠操作：折叠即收起该面板。
+    pub(crate) fn set_collapsed(&mut self, panel: PanelId, collapsed: bool) -> bool {
+        if collapsed {
+            self.hide(panel)
+        } else {
+            self.show_panel(panel)
         }
-        let values = resolve_fractions(fractions, count).unwrap_or_else(|| even_fractions(count));
-        let changed = values != self.boundary_fractions(side);
-        match side {
-            PanelSide::Left => self.layout.left_ratios = values,
-            PanelSide::Right => self.layout.right_ratios = values,
-        }
-        changed
     }
 
-    /// 记忆窄窗自动折叠的一侧（`None` = 恢复默认：右栏）。
+    pub(crate) fn toggle_collapsed(&mut self, panel: PanelId) -> bool {
+        self.toggle_panel(panel);
+        !self.is_active(panel)
+    }
+
+    /// 记忆窄窗自动折叠的一侧。
     pub(crate) fn set_auto_collapsed_side(&mut self, side: Option<PanelSide>) -> bool {
         if self.layout.narrow_collapsed_side == side {
             return false;
@@ -1031,54 +1062,58 @@ impl PanelLayoutModel {
         self.layout.narrow_collapsed_side = side;
         true
     }
-
-    fn clear_ratios_if_resized(&mut self, side: PanelSide, previous_len: usize) {
-        let resized = self.stack(side).len() != previous_len;
-        if resized {
-            match side {
-                PanelSide::Left => self.layout.left_ratios.clear(),
-                PanelSide::Right => self.layout.right_ratios.clear(),
-            }
-        }
-    }
 }
 
-/// 读取清洗：去重（保留先出现者）、夹取栏宽、丢弃与栈长不符或不可用的比例。
+/// 读取清洗：补全 5 个可停靠面板的默认槽位、校验激活态、夹取宽高与分栏比例。
 fn sanitize_layout(layout: &LayoutProfile) -> LayoutProfile {
+    let mut panel_slots = layout.panel_slots.clone();
+    panel_slots.remove(&PanelId::Local);
+    for panel in DOCKABLE_PANELS {
+        panel_slots
+            .entry(panel)
+            .or_insert_with(|| default_slot(panel));
+    }
+
+    let mut active_slots = std::collections::BTreeMap::new();
+    for (&slot, &panel) in &layout.active_slots {
+        if DOCKABLE_PANELS.contains(&panel) && panel_slots.get(&panel) == Some(&slot) {
+            active_slots.insert(slot, panel);
+        }
+    }
+
+    // Legacy left/right stacks kept sanitized for serialization stability.
     let mut seen = BTreeSet::new();
     let mut left = Vec::new();
     let mut right = Vec::new();
     for slot in &layout.left {
-        if matches!(slot.panel, PanelId::Local | PanelId::Sftp) {
-            continue;
-        }
-        if seen.insert(slot.panel) {
+        if DOCKABLE_PANELS.contains(&slot.panel) && seen.insert(slot.panel) {
             left.push(*slot);
         }
     }
     for slot in &layout.right {
-        if matches!(slot.panel, PanelId::Local | PanelId::Sftp) {
-            continue;
-        }
-        if seen.insert(slot.panel) {
+        if DOCKABLE_PANELS.contains(&slot.panel) && seen.insert(slot.panel) {
             right.push(*slot);
         }
     }
-    let left_count = left.len().saturating_sub(1);
-    let right_count = right.len().saturating_sub(1);
+
     LayoutProfile {
-        left_ratios: resolve_fractions(&layout.left_ratios, left_count).unwrap_or_default(),
-        right_ratios: resolve_fractions(&layout.right_ratios, right_count).unwrap_or_default(),
-        left_width: clamp_side_width(PanelSide::Left, layout.left_width as f32),
-        right_width: clamp_side_width(PanelSide::Right, layout.right_width as f32),
         left,
         right,
+        left_ratios: layout.left_ratios.clone(),
+        right_ratios: layout.right_ratios.clone(),
+        left_width: clamp_side_width(PanelSide::Left, layout.left_width as f32),
+        right_width: clamp_side_width(PanelSide::Right, layout.right_width as f32),
+        bottom_height: clamp_side_width(PanelSide::Bottom, layout.bottom_height as f32),
+        left_split_ratio: clamp_split_ratio(layout.left_split_ratio, 0.5),
+        right_split_ratio: clamp_split_ratio(layout.right_split_ratio, 0.5),
+        bottom_split_ratio: clamp_split_ratio(layout.bottom_split_ratio, 0.62),
+        panel_slots,
+        active_slots,
         narrow_collapsed_side: layout.narrow_collapsed_side,
     }
 }
 
 // --------------------------------------------------- AppRuntime 读写入口
-// Phase 2 由 bootstrap 的回调调用；配置写入失败向上抛 AppError。
 
 impl AppRuntime {
     /// 读取全局面板布局（`[ui.layout]`）。
@@ -1088,6 +1123,7 @@ impl AppRuntime {
 
     /// 布局有变化时落盘并返回新投影（无变化不写盘）。
     fn persist_panel_layout(&mut self, model: PanelLayoutModel) -> AppResult<AppProjection> {
+        let was_sftp_visible = self.panel_visible(PanelId::Sftp);
         let layout = model.layout().clone();
         if layout != self.config_document.ui.layout {
             self.config_document.ui.layout = layout;
@@ -1095,10 +1131,25 @@ impl AppRuntime {
                 .save(&self.config_document)
                 .map_err(AppError::from_error)?;
         }
+        let is_sftp_visible = self.panel_visible(PanelId::Sftp);
+        if was_sftp_visible != is_sftp_visible {
+            self.on_sftp_dock_visibility_changed(is_sftp_visible);
+        }
         Ok(self.projection())
     }
 
-    /// 面板菜单/拖拽：移动到指定一侧的指定位置（`None` = 栈尾）。
+    /// 移动面板到 6 个槽位之一（拖拽或 `Move to` 菜单）。
+    pub fn move_panel_to_slot(
+        &mut self,
+        panel: PanelId,
+        slot: DockSlot,
+    ) -> AppResult<AppProjection> {
+        let mut model = self.panel_layout();
+        model.move_to_slot(panel, slot);
+        self.persist_panel_layout(model)
+    }
+
+    /// 兼容旧回调：移动到指定侧。
     pub fn move_panel(
         &mut self,
         panel: PanelId,
@@ -1110,21 +1161,20 @@ impl AppRuntime {
         self.persist_panel_layout(model)
     }
 
-    /// 面板菜单 Hide：从两侧栈移除。
+    /// 面板关闭按钮 / Hide：收起该面板。
     pub fn hide_panel(&mut self, panel: PanelId) -> AppResult<AppProjection> {
         let mut model = self.panel_layout();
         model.hide(panel);
         self.persist_panel_layout(model)
     }
 
-    /// 面板菜单 Collapse/Expand。
+    /// 面板 Collapse/Expand（6 槽位模型中映射为收起/展开）。
     pub fn toggle_panel_collapsed(&mut self, panel: PanelId) -> AppResult<AppProjection> {
         let mut model = self.panel_layout();
         model.toggle_collapsed(panel);
         self.persist_panel_layout(model)
     }
 
-    /// 面板菜单 Collapse/Expand（显式状态，不依赖菜单里读到的旧值）。
     pub fn set_panel_collapsed(
         &mut self,
         panel: PanelId,
@@ -1136,54 +1186,24 @@ impl AppRuntime {
     }
 }
 
-// --- N3 Phase 2：内容区 px 布局（Rust 计算 → 投影下发）------------------------
-//
-// 面板层在 Slint 侧绝对定位：Rust 拿到内容区尺寸、面板栈顺序、折叠态与比例后直接
-// 算出每个面板框的 x/y/宽/高与断点标志。Slint 不再从 `window.width` 反推布局，
-// `nav_effective_width`/`dock_effective_width` 一类的绑定环随之消失。
+// --- D40 内容区 px 布局（Rust 计算 → 投影下发）--------------------------------
 
-/// 折叠面板高度（= `Theme.bar-height-panel-header`，折叠态就是一条标题条）。
-///
-/// 之前这里是 32px，但 Slint 侧 `PanelFrame.min-height` 在折叠态被钉到
-/// `header-height`（44px），min-height 会钳掉 height —— 折叠卡片实际渲染 44px，
-/// 每折叠一个面板整列就多溢出 12px，底部面板被推出内容区。这里与标题条对齐。
+#[allow(dead_code)]
 pub(crate) const PANEL_COLLAPSED_HEIGHT: f32 = 44.0;
-/// 同栏相邻面板之间的分栏把手高度。
-///
-/// 卡片间距（规范 §5.8「右侧面板的三段拆成独立卡片，间距 12」）。把手条本身
-/// 透明，间距就是两块卡片之间露出的窗口底色；12px 也让拖拽命中区更好抓。
-pub(crate) const PANEL_HANDLE_HEIGHT: f32 = 12.0;
-/// 卡片相对栏边缘的内缩（左右各 12px）。
-///
-/// 之前卡片左右零内缩、贴着窗口边，8px 圆角被窗口边界切掉一半；内缩后圆角
-/// 完整可见，且与上下 12px 留白、卡片间 12px 间距构成统一的 12px 节奏。
-pub(crate) const PANEL_CARD_INSET: f32 = 12.0;
-/// 展开面板最小高度（§4.3：每面板最小高度如 120px）。
+/// 同区域配对面板之间的分栏把手厚度（4px）。
+pub(crate) const PANEL_HANDLE_HEIGHT: f32 = 4.0;
+#[allow(dead_code)]
+pub(crate) const PANEL_CARD_INSET: f32 = 0.0;
+/// 展开面板最小尺寸（高/宽）。
 pub(crate) const PANEL_MIN_HEIGHT: f32 = 120.0;
-/// 右栏上下留白（与 W5-④ 的卡片留白一致）。
-pub(crate) const DOCK_TOP_PADDING: f32 = 12.0;
-pub(crate) const DOCK_BOTTOM_PADDING: f32 = 12.0;
-/// 内容区尺寸兜底（Slint 首次布局回调前；1440×900 减去菜单栏/命令栏/状态栏）。
+pub(crate) const PANEL_MIN_WIDTH: f32 = 160.0;
+/// 内容区尺寸兜底（Slint 首次布局回调前；1440×900 减去菜单栏/状态栏）。
 pub(crate) const DEFAULT_PANEL_AREA: (f32, f32) = (1440.0, 794.0);
 
-/// 窄窗策略的另一侧。
 const fn other_side(side: PanelSide) -> PanelSide {
     match side {
         PanelSide::Left => PanelSide::Right,
-        PanelSide::Right => PanelSide::Left,
-    }
-}
-
-/// 非「填充」面板在默认（无显式比例）布局下的内容高度；`None` = 吸收剩余高度。
-/// 与 N1 之前 WinCard 的内容高度对齐（Tunnels/Quick Commands ≈ 89px），保证
-/// 1440×900 默认布局下 SFTP 面板与其内部行位置与旧版一致（e2e 像素基线）。
-fn auto_panel_height(panel: PanelId) -> Option<f32> {
-    match panel {
-        PanelId::Sftp | PanelId::Sessions | PanelId::Local => None,
-        // WP3: Tunnels/Transfers need room for live rows + actions (was 89/120).
-        PanelId::Tunnels => Some(200.0),
-        PanelId::QuickCommands => Some(89.0),
-        PanelId::Transfers => Some(200.0),
+        PanelSide::Right | PanelSide::Bottom => PanelSide::Left,
     }
 }
 
@@ -1232,8 +1252,6 @@ fn tunnel_endpoint_summary(config: &TunnelConfig) -> String {
 fn tunnel_row_data(config: &TunnelConfig) -> TunnelRowData {
     let kind_id = tunnel_kind_id(config.kind);
     let kind_text = tunnel_kind_display(config.kind);
-    // No live TunnelState tracking yet: Start/Stop stay disabled until the SSH
-    // layer provisions forwards (see yshell-ssh real shell startup note).
     let status_id = "idle";
     let status_text = "Idle";
     let can_start = false;
@@ -1255,6 +1273,7 @@ fn tunnel_row_data(config: &TunnelConfig) -> TunnelRowData {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PanelFrameView {
     pub panel: PanelId,
+    pub slot: DockSlot,
     pub placement: PanelPlacement,
     pub collapsed: bool,
     pub visible: bool,
@@ -1262,6 +1281,14 @@ pub(crate) struct PanelFrameView {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+/// 图标条按钮视图（投影给左右 Tool Stripe）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StripeButtonView {
+    pub panel: PanelId,
+    pub slot: DockSlot,
+    pub active: bool,
 }
 
 /// 一个分栏手柄的 px 几何（相对内容区左上角）。
@@ -1275,7 +1302,7 @@ pub(crate) struct PanelSplitHandleView {
     pub height: f32,
 }
 
-/// 拖拽面板时的插入位置指示线。
+/// 拖拽面板时的目标槽位高亮框。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PanelDragIndicatorView {
     pub x: f32,
@@ -1288,19 +1315,24 @@ pub(crate) struct PanelDragIndicatorView {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PanelDragState {
     pub panel: PanelId,
-    pub target: Option<(PanelSide, usize)>,
+    pub target: Option<DockSlot>,
 }
 
 /// 内容区布局视图（投影给 Slint 的纯数据）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PanelLayoutView {
     pub frames: Vec<PanelFrameView>,
-    /// 模型记忆的栏宽（拖拽预览时也用于把手换算）。
+    pub stripe_buttons: Vec<StripeButtonView>,
+    pub stripe_width: f32,
+    /// 模型记忆的尺寸（拖拽预览时用于把手换算）。
     pub left_width: f32,
     pub right_width: f32,
-    /// 最终栏宽（含图标条/自动折叠/收缩档换算）。
+    pub bottom_height: f32,
+    /// 最终有效尺寸（隐藏时为 0）。
     pub left_effective_width: f32,
     pub right_effective_width: f32,
+    pub bottom_effective_height: f32,
+    pub sftp_docked_bottom: bool,
     pub rail_active: bool,
     pub rail_available: bool,
     pub dock_toggle_visible: bool,
@@ -1316,13 +1348,14 @@ impl PanelLayoutView {
     }
 }
 
-/// 计算内容区布局（纯函数；`user_expanded_side` 是窄窗手动展开的内存覆盖）。
+/// 计算 D40 6 槽位内容区布局（纯函数）。
 pub(crate) fn compute_panel_layout(
-    layout: &LayoutProfile,
+    raw_layout: &LayoutProfile,
     area_width: f32,
     area_height: f32,
     user_expanded_side: Option<PanelSide>,
 ) -> PanelLayoutView {
+    let layout = sanitize_layout(raw_layout);
     let area_width = if area_width.is_finite() {
         area_width.max(0.0)
     } else {
@@ -1334,39 +1367,28 @@ pub(crate) fn compute_panel_layout(
         DEFAULT_PANEL_AREA.1
     };
 
-    let sessions_in_left = layout
-        .left
-        .iter()
-        .any(|slot| slot.panel == PanelId::Sessions);
-    let left_nonempty = !layout.left.is_empty();
-    let right_nonempty = !layout.right.is_empty();
+    let left_top = layout.active_slots.get(&DockSlot::LeftTop).copied();
+    let left_bottom = layout.active_slots.get(&DockSlot::LeftBottom).copied();
+    let right_top = layout.active_slots.get(&DockSlot::RightTop).copied();
+    let right_bottom = layout.active_slots.get(&DockSlot::RightBottom).copied();
+    let bottom_left = layout.active_slots.get(&DockSlot::BottomLeft).copied();
+    let bottom_right = layout.active_slots.get(&DockSlot::BottomRight).copied();
+
+    let left_open = left_top.is_some() || left_bottom.is_some();
+    let right_open = right_top.is_some() || right_bottom.is_some();
+    let bottom_open = bottom_left.is_some() || bottom_right.is_some();
 
     let collapsed_side = auto_collapsed_side(area_width, layout.narrow_collapsed_side)
         .filter(|side| user_expanded_side != Some(*side));
-    let rail_available = nav_rail_available(area_width);
-    let left_user_expanded = user_expanded_side == Some(PanelSide::Left);
-    // 图标条：<960px（`nav_rail_active`），或窄窗策略把左栏定为自动折叠侧。
-    let rail_active = left_nonempty
-        && sessions_in_left
-        && (nav_rail_active(area_width, left_user_expanded)
-            || (collapsed_side == Some(PanelSide::Left) && !left_user_expanded));
-    let left_auto_collapsed =
-        left_nonempty && (rail_available || collapsed_side == Some(PanelSide::Left));
+    let left_collapsed = left_open && collapsed_side == Some(PanelSide::Left);
+    let right_collapsed = right_open && collapsed_side == Some(PanelSide::Right);
 
-    let left_effective_width = if !left_nonempty {
-        0.0
-    } else if left_auto_collapsed && !left_user_expanded {
-        if rail_active {
-            NAV_RAIL_WIDTH
-        } else {
-            0.0
-        }
-    } else {
+    let left_effective_width = if left_open && !left_collapsed {
         squeezed_side_width(area_width, layout.left_width as f32, LEFT_WIDTH_MIN as f32)
+    } else {
+        0.0
     };
-
-    let right_collapsed = right_nonempty && collapsed_side == Some(PanelSide::Right);
-    let right_effective_width = if right_nonempty && !right_collapsed {
+    let right_effective_width = if right_open && !right_collapsed {
         squeezed_side_width(
             area_width,
             layout.right_width as f32,
@@ -1376,35 +1398,229 @@ pub(crate) fn compute_panel_layout(
         0.0
     };
 
-    let mut frames = Vec::with_capacity(layout.left.len() + layout.right.len());
-    append_stack_frames(
-        &mut frames,
-        layout,
+    let center_x = STRIPE_WIDTH + left_effective_width;
+    let center_width =
+        (area_width - 2.0 * STRIPE_WIDTH - left_effective_width - right_effective_width).max(0.0);
+
+    let max_bottom_h = (area_height - WORKSPACE_MIN_HEIGHT).max(0.0);
+    let bottom_effective_height = if bottom_open {
+        (layout.bottom_height as f32).min(max_bottom_h)
+    } else {
+        0.0
+    };
+    let bottom_y = (area_height - bottom_effective_height).max(0.0);
+
+    let mut frames = Vec::with_capacity(DOCKABLE_PANELS.len());
+    let mut split_handles = Vec::new();
+
+    // Helper: append Left or Right paired vertical frames (full height).
+    let mut append_vertical_region = |side: PanelSide,
+                                      top_panel: Option<PanelId>,
+                                      btm_panel: Option<PanelId>,
+                                      x: f32,
+                                      width: f32,
+                                      ratio: f32| {
+        if width <= 0.0 {
+            return;
+        }
+        let (top_slot, btm_slot) = match side {
+            PanelSide::Left => (DockSlot::LeftTop, DockSlot::LeftBottom),
+            PanelSide::Right => (DockSlot::RightTop, DockSlot::RightBottom),
+            PanelSide::Bottom => return,
+        };
+        match (top_panel, btm_panel) {
+            (Some(tp), Some(bp)) => {
+                let avail = (area_height - PANEL_HANDLE_HEIGHT).max(0.0);
+                let top_h = (avail * ratio).clamp(
+                    PANEL_MIN_HEIGHT.min(avail * 0.5),
+                    (avail - PANEL_MIN_HEIGHT.min(avail * 0.5)).max(0.0),
+                );
+                let btm_h = (avail - top_h).max(0.0);
+                frames.push(PanelFrameView {
+                    panel: tp,
+                    slot: top_slot,
+                    placement: PanelPlacement::from(side),
+                    collapsed: false,
+                    visible: true,
+                    x,
+                    y: 0.0,
+                    width,
+                    height: top_h,
+                });
+                split_handles.push(PanelSplitHandleView {
+                    side,
+                    boundary: 0,
+                    x,
+                    y: top_h,
+                    width,
+                    height: PANEL_HANDLE_HEIGHT,
+                });
+                frames.push(PanelFrameView {
+                    panel: bp,
+                    slot: btm_slot,
+                    placement: PanelPlacement::from(side),
+                    collapsed: false,
+                    visible: true,
+                    x,
+                    y: top_h + PANEL_HANDLE_HEIGHT,
+                    width,
+                    height: btm_h,
+                });
+            }
+            (Some(tp), None) => {
+                frames.push(PanelFrameView {
+                    panel: tp,
+                    slot: top_slot,
+                    placement: PanelPlacement::from(side),
+                    collapsed: false,
+                    visible: true,
+                    x,
+                    y: 0.0,
+                    width,
+                    height: area_height,
+                });
+            }
+            (None, Some(bp)) => {
+                frames.push(PanelFrameView {
+                    panel: bp,
+                    slot: btm_slot,
+                    placement: PanelPlacement::from(side),
+                    collapsed: false,
+                    visible: true,
+                    x,
+                    y: 0.0,
+                    width,
+                    height: area_height,
+                });
+            }
+            (None, None) => {}
+        }
+    };
+
+    append_vertical_region(
         PanelSide::Left,
-        area_width,
-        area_height,
+        left_top,
+        left_bottom,
+        STRIPE_WIDTH,
         left_effective_width,
-        left_effective_width > 0.0 && !rail_active,
+        layout.left_split_ratio,
     );
-    append_stack_frames(
-        &mut frames,
-        layout,
+    append_vertical_region(
         PanelSide::Right,
-        area_width,
-        area_height,
+        right_top,
+        right_bottom,
+        (area_width - STRIPE_WIDTH - right_effective_width).max(0.0),
         right_effective_width,
-        right_effective_width > 0.0,
+        layout.right_split_ratio,
     );
 
-    let split_handles = split_handle_views(&frames);
+    // Bottom region (between Left & Right docks, aligned under Workspace).
+    if bottom_effective_height > 0.0 && center_width > 0.0 {
+        match (bottom_left, bottom_right) {
+            (Some(lp), Some(rp)) => {
+                let avail = (center_width - PANEL_HANDLE_HEIGHT).max(0.0);
+                let left_w = (avail * layout.bottom_split_ratio).clamp(
+                    PANEL_MIN_WIDTH.min(avail * 0.5),
+                    (avail - PANEL_MIN_WIDTH.min(avail * 0.5)).max(0.0),
+                );
+                let right_w = (avail - left_w).max(0.0);
+                frames.push(PanelFrameView {
+                    panel: lp,
+                    slot: DockSlot::BottomLeft,
+                    placement: PanelPlacement::Bottom,
+                    collapsed: false,
+                    visible: true,
+                    x: center_x,
+                    y: bottom_y,
+                    width: left_w,
+                    height: bottom_effective_height,
+                });
+                split_handles.push(PanelSplitHandleView {
+                    side: PanelSide::Bottom,
+                    boundary: 0,
+                    x: center_x + left_w,
+                    y: bottom_y,
+                    width: PANEL_HANDLE_HEIGHT,
+                    height: bottom_effective_height,
+                });
+                frames.push(PanelFrameView {
+                    panel: rp,
+                    slot: DockSlot::BottomRight,
+                    placement: PanelPlacement::Bottom,
+                    collapsed: false,
+                    visible: true,
+                    x: center_x + left_w + PANEL_HANDLE_HEIGHT,
+                    y: bottom_y,
+                    width: right_w,
+                    height: bottom_effective_height,
+                });
+            }
+            (Some(lp), None) => {
+                frames.push(PanelFrameView {
+                    panel: lp,
+                    slot: DockSlot::BottomLeft,
+                    placement: PanelPlacement::Bottom,
+                    collapsed: false,
+                    visible: true,
+                    x: center_x,
+                    y: bottom_y,
+                    width: center_width,
+                    height: bottom_effective_height,
+                });
+            }
+            (None, Some(rp)) => {
+                frames.push(PanelFrameView {
+                    panel: rp,
+                    slot: DockSlot::BottomRight,
+                    placement: PanelPlacement::Bottom,
+                    collapsed: false,
+                    visible: true,
+                    x: center_x,
+                    y: bottom_y,
+                    width: center_width,
+                    height: bottom_effective_height,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    let stripe_buttons: Vec<StripeButtonView> = DOCKABLE_PANELS
+        .iter()
+        .map(|&panel| {
+            let slot = layout
+                .panel_slots
+                .get(&panel)
+                .copied()
+                .unwrap_or_else(|| default_slot(panel));
+            let active = layout.active_slots.get(&slot) == Some(&panel);
+            StripeButtonView {
+                panel,
+                slot,
+                active,
+            }
+        })
+        .collect();
+
+    let sftp_slot = layout
+        .panel_slots
+        .get(&PanelId::Sftp)
+        .copied()
+        .unwrap_or(DockSlot::BottomLeft);
+
     PanelLayoutView {
         frames,
+        stripe_buttons,
+        stripe_width: STRIPE_WIDTH,
         left_width: layout.left_width as f32,
         right_width: layout.right_width as f32,
+        bottom_height: layout.bottom_height as f32,
         left_effective_width,
         right_effective_width,
-        rail_active,
-        rail_available,
+        bottom_effective_height,
+        sftp_docked_bottom: sftp_slot.side() == PanelSide::Bottom,
+        rail_active: false,
+        rail_available: nav_rail_available(area_width),
         dock_toggle_visible: dock_toggle_visible(area_width),
         right_collapsed,
         drag_scale: layout_drag_scale(area_width),
@@ -1412,255 +1628,6 @@ pub(crate) fn compute_panel_layout(
         drag_indicator: None,
     }
 }
-
-/// 相邻面板之间生成 4px 分栏手柄（位置由面板框决定）。
-fn split_handle_views(frames: &[PanelFrameView]) -> Vec<PanelSplitHandleView> {
-    let mut handles = Vec::new();
-    for side in [PanelSide::Left, PanelSide::Right] {
-        let side_frames: Vec<&PanelFrameView> = frames
-            .iter()
-            .filter(|frame| frame.placement == PanelPlacement::from(side))
-            .collect();
-        for (boundary, pair) in side_frames.windows(2).enumerate() {
-            let top = pair[0];
-            if !top.visible {
-                continue;
-            }
-            handles.push(PanelSplitHandleView {
-                side,
-                boundary,
-                x: top.x,
-                y: top.y + top.height,
-                width: top.width,
-                height: PANEL_HANDLE_HEIGHT,
-            });
-        }
-    }
-    handles
-}
-
-fn append_stack_frames(
-    frames: &mut Vec<PanelFrameView>,
-    layout: &LayoutProfile,
-    side: PanelSide,
-    area_width: f32,
-    area_height: f32,
-    effective_width: f32,
-    column_visible: bool,
-) {
-    // 栈顶/底与内容区边缘之间保留固定留白；同侧相邻 panel 之间只靠分栏把手相连。
-    let (slots, ratios, top_padding, bottom_padding) = match side {
-        PanelSide::Left => (
-            &layout.left,
-            &layout.left_ratios,
-            DOCK_TOP_PADDING,
-            DOCK_BOTTOM_PADDING,
-        ),
-        PanelSide::Right => (
-            &layout.right,
-            &layout.right_ratios,
-            DOCK_TOP_PADDING,
-            DOCK_BOTTOM_PADDING,
-        ),
-    };
-    if slots.is_empty() {
-        return;
-    }
-    let heights = stack_heights(slots, ratios, area_height, top_padding, bottom_padding);
-    // 卡片左右内缩 12px：圆角不再被窗口边切掉，整栏是统一的 12px 节奏。
-    let card_width = (effective_width - 2.0 * PANEL_CARD_INSET).max(0.0);
-    let x = match side {
-        PanelSide::Left => PANEL_CARD_INSET,
-        PanelSide::Right => (area_width - effective_width).max(0.0) + PANEL_CARD_INSET,
-    };
-    let mut y = top_padding;
-    for (slot, height) in slots.iter().zip(heights) {
-        frames.push(PanelFrameView {
-            panel: slot.panel,
-            placement: PanelPlacement::from(side),
-            collapsed: slot.collapsed,
-            visible: column_visible,
-            x,
-            y,
-            width: card_width,
-            height,
-        });
-        y += height + PANEL_HANDLE_HEIGHT;
-    }
-}
-
-/// 一侧栈内的高度分配：折叠面板钉 32px；显式比例按权重分摊；否则填充面板吸收剩余。
-fn stack_heights(
-    slots: &[PanelSlot],
-    ratios: &[f32],
-    area_height: f32,
-    top_padding: f32,
-    bottom_padding: f32,
-) -> Vec<f32> {
-    let count = slots.len();
-    let handle_total = PANEL_HANDLE_HEIGHT * count.saturating_sub(1) as f32;
-    let available = (area_height - top_padding - bottom_padding - handle_total).max(0.0);
-    let collapsed_total =
-        slots.iter().filter(|slot| slot.collapsed).count() as f32 * PANEL_COLLAPSED_HEIGHT;
-    let flex = (available - collapsed_total).max(0.0);
-
-    let expanded: Vec<usize> = slots
-        .iter()
-        .enumerate()
-        .filter(|(_, slot)| !slot.collapsed)
-        .map(|(index, _)| index)
-        .collect();
-    let mut heights = vec![0.0_f32; count];
-    for (index, slot) in slots.iter().enumerate() {
-        if slot.collapsed {
-            heights[index] = PANEL_COLLAPSED_HEIGHT;
-        }
-    }
-    if expanded.is_empty() {
-        return heights;
-    }
-
-    let ratios_allocated =
-        if let Some(fractions) = resolve_fractions(ratios, count.saturating_sub(1)) {
-            let weights: Vec<f32> = slots
-                .iter()
-                .enumerate()
-                .map(|(index, _)| {
-                    let lower = if index == 0 {
-                        0.0
-                    } else {
-                        fractions[index - 1]
-                    };
-                    let upper = if index + 1 == count {
-                        1.0
-                    } else {
-                        fractions[index]
-                    };
-                    (upper - lower).max(0.0)
-                })
-                .collect();
-            let total: f32 = expanded.iter().map(|&index| weights[index]).sum();
-            for &index in &expanded {
-                heights[index] = if total > 0.0 {
-                    flex * weights[index] / total
-                } else {
-                    flex / expanded.len() as f32
-                };
-            }
-            true
-        } else {
-            let fills: Vec<usize> = expanded
-                .iter()
-                .copied()
-                .filter(|&index| auto_panel_height(slots[index].panel).is_none())
-                .collect();
-            if fills.is_empty() {
-                // 没有「填充」面板（例如 SFTP 被折叠/移走）：展开面板等分剩余高度。
-                let share = flex / expanded.len() as f32;
-                for &index in &expanded {
-                    heights[index] = share;
-                }
-            } else {
-                let fixed: f32 = expanded
-                    .iter()
-                    .filter_map(|&index| auto_panel_height(slots[index].panel))
-                    .sum();
-                let share = ((flex - fixed).max(0.0)) / fills.len() as f32;
-                for &index in &expanded {
-                    heights[index] = auto_panel_height(slots[index].panel).unwrap_or(share);
-                }
-                // 默认布局下内容尺寸面板（Tunnels/Quick Commands）不套 120px 下限，
-                // 保持与旧 WinCard 相同的内容高度；「填充」面板仍受最小高度约束。
-                enforce_min_heights(&mut heights, &fills);
-            }
-            false
-        };
-    // 显式比例布局沿用「所有展开面板 >= 120px」的既有契约；默认布局只抬填充
-    // 面板（Tunnels/Quick Commands 保持 preferred，避免改变 1440×900 基线）。
-    if ratios_allocated {
-        enforce_min_heights(&mut heights, &expanded);
-    }
-    // PANEL-2：最小高度只会把面板抬到 120px，空间连所有下限都放不下时（例如
-    // 880×600 下右栏 4 个展开面板），旧实现会让栈总高超出内容区，末尾面板被
-    // 状态栏遮住且无法点到。这里在分配后统一做一次「绝不越界」校正：
-    //   1) 先从高于各自下限的面板里按余量比例回收（优先牺牲可压缩的 Tunnels）；
-    //   2) 仍然放不下（总下限 > 可用高度）时，所有展开面板等比缩小，进入各组件的
-    //      小高度降级布局，而不是让底部溢出。
-    fit_stack_to_height(&mut heights, slots, &expanded, flex);
-    heights
-}
-
-/// 面板在「正常」布局下的期望下限：填充面板 = 120px；内容尺寸面板取自身
-/// preferred（Quick Commands 89px）与 120px 的较小值（保持既有 89px 紧凑高度）。
-fn panel_height_floor(panel: PanelId) -> f32 {
-    auto_panel_height(panel).map_or(PANEL_MIN_HEIGHT, |height| height.min(PANEL_MIN_HEIGHT))
-}
-
-/// 把展开面板总高钳到 `budget`（= 内容区可用高度）；不改变折叠面板的 32px。
-fn fit_stack_to_height(heights: &mut [f32], slots: &[PanelSlot], expanded: &[usize], budget: f32) {
-    if expanded.is_empty() {
-        return;
-    }
-    let budget = budget.max(0.0);
-    let total: f32 = expanded.iter().map(|&index| heights[index]).sum();
-    if total <= budget + 0.01 {
-        return;
-    }
-    let mut overflow = total - budget;
-
-    // 1) 先回收「高于下限」的余量，按余量比例分摊（填充面板通常已在下限，不动）。
-    let slack: Vec<f32> = expanded
-        .iter()
-        .map(|&index| (heights[index] - panel_height_floor(slots[index].panel)).max(0.0))
-        .collect();
-    let slack_total: f32 = slack.iter().sum();
-    if slack_total > 0.0 {
-        for (position, &index) in expanded.iter().enumerate() {
-            let take = (overflow * slack[position] / slack_total).min(slack[position]);
-            heights[index] -= take;
-        }
-        overflow = expanded.iter().map(|&index| heights[index]).sum::<f32>() - budget;
-    }
-
-    // 2) 连下限都放不下：等比缩小（退化布局由各 pane 的 shows-* 阈值承接）。
-    if overflow > 0.01 {
-        let current: f32 = expanded.iter().map(|&index| heights[index]).sum();
-        if current > 0.0 {
-            let scale = (budget / current).clamp(0.0, 1.0);
-            for &index in expanded {
-                heights[index] *= scale;
-            }
-        }
-    }
-}
-
-/// 把低于最小高度的展开面板抬到 120px，并从有富余的面板按比例扣减。
-fn enforce_min_heights(heights: &mut [f32], expanded: &[usize]) {
-    let deficit: f32 = expanded
-        .iter()
-        .map(|&index| (PANEL_MIN_HEIGHT - heights[index]).max(0.0))
-        .sum();
-    if deficit <= 0.0 {
-        return;
-    }
-    let slack_total: f32 = expanded
-        .iter()
-        .map(|&index| (heights[index] - PANEL_MIN_HEIGHT).max(0.0))
-        .sum();
-    for &index in expanded {
-        if heights[index] < PANEL_MIN_HEIGHT {
-            heights[index] = PANEL_MIN_HEIGHT;
-        } else if slack_total > 0.0 {
-            let slack = heights[index] - PANEL_MIN_HEIGHT;
-            heights[index] -= (deficit * slack / slack_total).min(slack);
-        }
-    }
-}
-
-// C0 默认布局不含 Transfers（N1 起转移队列并入 SFTP 面板的队列抽屉；N3 起
-// Transfers 是可停靠的独立面板，默认隐藏、经 Panels/View 菜单按需显示）。
-// 因此「不在左右栈中」= 隐藏，不做启动期迁移：否则"用户隐藏 Transfers"会与
-// 旧默认布局不可区分，导致重启后被自动塞回右栏。
 
 impl AppRuntime {
     /// Slint 内容区尺寸回调（内存态，不落盘）。
@@ -1690,31 +1657,36 @@ impl AppRuntime {
         view
     }
 
-    /// 面板是否可见（在左/右任一栈中）。
+    /// 面板是否可见（在其槽位中处于激活态）。
     pub(crate) fn panel_visible(&self, panel: PanelId) -> bool {
-        self.panel_layout().placement(panel) != PanelPlacement::Hidden
+        self.panel_layout().is_active(panel)
     }
 
-    /// View/Panels 菜单：隐藏的面板按默认侧恢复显示，已显示的隐藏。
+    /// 图标条 / View 菜单 / 终端右键：切换面板显隐（在归属槽位内互斥切换或收起）。
     pub fn toggle_panel_visible(&mut self, panel: PanelId) -> AppResult<AppProjection> {
         let mut model = self.panel_layout();
-        if model.placement(panel) == PanelPlacement::Hidden {
-            model.move_to(panel, default_side(panel), None);
-            // Showing Transfers also expands the SFTP drawer so both surfaces
-            // stay on the same actionable queue model.
-            if panel == PanelId::Transfers {
-                self.transfer_drawer_expanded = true;
-            }
-        } else {
-            model.hide(panel);
+        let will_show = !model.is_active(panel);
+        model.toggle_panel(panel);
+        if will_show && panel == PanelId::Transfers {
+            self.transfer_drawer_expanded = true;
         }
         self.persist_panel_layout(model)
     }
 
-    /// 栏宽拖拽预览：只改内存布局，不落盘。
-    pub fn preview_panel_side_width(&mut self, side: PanelSide, width: f32) -> AppProjection {
+    /// 打开指定面板（如果已打开则为 no-op）。
+    pub fn show_panel(&mut self, panel: PanelId) -> AppResult<AppProjection> {
         let mut model = self.panel_layout();
-        model.set_width(side, width);
+        model.show_panel(panel);
+        if panel == PanelId::Transfers {
+            self.transfer_drawer_expanded = true;
+        }
+        self.persist_panel_layout(model)
+    }
+
+    /// 区域外框尺寸拖拽预览：Left 宽 / Right 宽 / Bottom 高（只改内存，不落盘）。
+    pub fn preview_panel_side_width(&mut self, side: PanelSide, size: f32) -> AppProjection {
+        let mut model = self.panel_layout();
+        model.set_width(side, size);
         self.config_document.ui.layout = model.layout().clone();
         self.projection()
     }
@@ -1727,113 +1699,69 @@ impl AppRuntime {
         Ok(self.projection())
     }
 
-    /// 分栏拖拽（px）：把指针 y（相对内容区顶边）换算成相邻两面板的新高度，
-    /// 再还原为整侧的边界比例。只改内存，拖拽结束由 `commit_panel_layout` 落盘。
+    /// 配对分栏拖拽（px）：
+    /// * Left/Right：`pointer_pos` 为相对内容区顶边的 y；
+    /// * Bottom：`pointer_pos` 为相对内容区左边的 x。
     pub fn preview_panel_split_pixels(
         &mut self,
         side: PanelSide,
-        boundary: usize,
-        pointer_y: f32,
+        _boundary: usize,
+        pointer_pos: f32,
     ) -> AppProjection {
         let view = self.panel_layout_view();
-        let frames: Vec<PanelFrameView> = view
-            .frames
-            .iter()
-            .filter(|frame| frame.placement == PanelPlacement::from(side))
-            .copied()
-            .collect();
-        if boundary + 1 >= frames.len() {
-            return self.projection();
-        }
-        let top = frames[boundary];
-        let bottom = frames[boundary + 1];
-        if !top.visible || !bottom.visible {
-            return self.projection();
-        }
-        let min_top = if top.collapsed {
-            PANEL_COLLAPSED_HEIGHT
-        } else {
-            PANEL_MIN_HEIGHT
+        let ratio = match side {
+            PanelSide::Left | PanelSide::Right => {
+                let total = (self.panel_area_height - PANEL_HANDLE_HEIGHT).max(1.0);
+                (pointer_pos / total).clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
+            }
+            PanelSide::Bottom => {
+                let center_x = STRIPE_WIDTH + view.left_effective_width;
+                let center_w = (self.panel_area_width
+                    - 2.0 * STRIPE_WIDTH
+                    - view.left_effective_width
+                    - view.right_effective_width
+                    - PANEL_HANDLE_HEIGHT)
+                    .max(1.0);
+                ((pointer_pos - center_x) / center_w).clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
+            }
         };
-        let min_bottom = if bottom.collapsed {
-            PANEL_COLLAPSED_HEIGHT
-        } else {
-            PANEL_MIN_HEIGHT
-        };
-        let mut heights: Vec<f32> = frames.iter().map(|frame| frame.height).collect();
-        let total: f32 = heights[boundary] + heights[boundary + 1];
-        // 分割线 = 上面板的底边（= 把手缝隙的上沿），跟随指针。
-        //
-        // 此前用 `delta = pointer_y - bottom.y`，而 bottom.y = 分割线 + 把手宽度，
-        // 等价于「面板边缘落在 pointer_y − 把手宽度」；把手加宽到 12px 后这个偏移
-        // 让面板边缘明显跟不上指针。现在直接以分割线为锚点。
-        match (top.collapsed, bottom.collapsed) {
-            (false, false) => {
-                let new_top = (pointer_y - top.y).clamp(min_top, (total - min_bottom).max(min_top));
-                heights[boundary] = new_top;
-                heights[boundary + 1] = (total - new_top).max(min_bottom);
-            }
-            (false, true) => {
-                heights[boundary] = (pointer_y - top.y).max(min_top);
-            }
-            (true, false) => {
-                // 上面板已折叠（高度固定），指针改为指下面板的上沿。
-                heights[boundary + 1] =
-                    (bottom.y + heights[boundary + 1] - pointer_y).max(min_bottom);
-            }
-            (true, true) => return self.projection(),
-        }
-        let count = frames.len();
-        let total: f32 = heights.iter().sum();
-        if count < 2 || total <= 0.0 {
-            return self.projection();
-        }
-        let mut cumulative = 0.0_f32;
-        let mut fractions = Vec::with_capacity(count - 1);
-        for height in heights.iter().take(count - 1) {
-            cumulative += height;
-            fractions.push((cumulative / total).clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX));
-        }
         let mut model = self.panel_layout();
-        model.set_boundary_fractions(side, &fractions);
+        model.set_split_ratio(side, ratio);
         self.config_document.ui.layout = model.layout().clone();
         self.projection()
     }
 
-    /// 面板头部开始拖拽（换边/换序）：记录拖拽面板，并立刻算落点以便显示插入预览。
+    /// 图标条或面板头部开始拖拽换槽。
     pub fn panel_drag_start(&mut self, panel: PanelId, x: f32, y: f32) -> AppProjection {
-        let view = self.panel_layout_view();
-        let target = self.panel_drop_target(&view, x, y);
+        let target = self.panel_drop_target(x, y);
         self.panel_drag = Some(PanelDragState { panel, target });
         self.projection()
     }
 
-    /// 拖拽中：计算落点（用于插入指示线）。
+    /// 拖拽中：计算目标槽位。
     pub fn panel_drag_move(&mut self, panel: PanelId, x: f32, y: f32) -> AppProjection {
-        let view = self.panel_layout_view();
-        let target = self.panel_drop_target(&view, x, y);
+        let target = self.panel_drop_target(x, y);
         self.panel_drag = Some(PanelDragState { panel, target });
         self.projection()
     }
 
-    /// 拖拽落下：合法落点则移动面板（落盘），否则保持原样。
+    /// 拖拽落下：移动到目标槽位并落盘。
     pub fn panel_drag_drop(&mut self, panel: PanelId, x: f32, y: f32) -> AppResult<AppProjection> {
-        let view = self.panel_layout_view();
-        let target = self.panel_drop_target(&view, x, y);
+        let target = self.panel_drop_target(x, y);
         self.panel_drag = None;
         match target {
-            Some((side, index)) => self.move_panel(panel, side, Some(index)),
+            Some(slot) => self.move_panel_to_slot(panel, slot),
             None => Ok(self.projection()),
         }
     }
 
-    /// 拖拽取消（指针取消事件）。
+    /// 拖拽取消。
     pub fn panel_drag_cancel(&mut self) -> AppProjection {
         self.panel_drag = None;
         self.projection()
     }
 
-    /// 窄窗图标条/菜单：显式展开一侧（内存覆盖 + 记忆另一侧折叠）。
+    /// 窄窗显式展开一侧。
     pub fn expand_panel_side(&mut self, side: PanelSide) -> AppResult<AppProjection> {
         self.panel_user_expanded_side = Some(side);
         let mut model = self.panel_layout();
@@ -1841,70 +1769,75 @@ impl AppRuntime {
         self.persist_panel_layout(model)
     }
 
-    /// 拖拽落点：x 决定栏，y 决定插入序号（相对内容区坐标）。
-    fn panel_drop_target(
-        &self,
-        view: &PanelLayoutView,
-        x: f32,
-        y: f32,
-    ) -> Option<(PanelSide, usize)> {
-        let side = if view.left_effective_width > 0.0 && x < view.left_effective_width {
-            PanelSide::Left
-        } else if view.right_effective_width > 0.0
-            && x > (self.panel_area_width - view.right_effective_width).max(0.0)
-        {
-            PanelSide::Right
-        } else {
-            return None;
-        };
-        let frames: Vec<&PanelFrameView> = view
-            .frames
-            .iter()
-            .filter(|frame| frame.placement == PanelPlacement::from(side))
-            .collect();
-        if frames.is_empty() {
-            return None;
-        }
-        let mut index = frames.len();
-        for (position, frame) in frames.iter().enumerate() {
-            if y < frame.y + frame.height / 2.0 {
-                index = position;
-                break;
+    /// 拖拽落点：命中最左/最右图标条的 6 个槽位区，或直接拖到工作区底边左右半区。
+    fn panel_drop_target(&self, x: f32, y: f32) -> Option<DockSlot> {
+        let w = self.panel_area_width.max(1.0);
+        let h = self.panel_area_height.max(1.0);
+        let edge_band = STRIPE_WIDTH + 64.0;
+        if x < edge_band {
+            if y < h * 0.38 {
+                Some(DockSlot::LeftTop)
+            } else if y < h * 0.72 {
+                Some(DockSlot::LeftBottom)
+            } else {
+                Some(DockSlot::BottomLeft)
             }
+        } else if x > (w - edge_band).max(edge_band) {
+            if y < h * 0.38 {
+                Some(DockSlot::RightTop)
+            } else if y < h * 0.72 {
+                Some(DockSlot::RightBottom)
+            } else {
+                Some(DockSlot::BottomRight)
+            }
+        } else if y > (h - 140.0).max(h * 0.65) {
+            if x < w * 0.5 {
+                Some(DockSlot::BottomLeft)
+            } else {
+                Some(DockSlot::BottomRight)
+            }
+        } else {
+            None
         }
-        Some((side, index))
     }
 
-    fn drag_indicator_view(&self, view: &PanelLayoutView) -> Option<PanelDragIndicatorView> {
-        let (side, index) = self.panel_drag.as_ref()?.target?;
-        let frames: Vec<&PanelFrameView> = view
-            .frames
-            .iter()
-            .filter(|frame| frame.placement == PanelPlacement::from(side))
-            .collect();
-        let first = frames.first()?;
-        let last = frames.last()?;
-        let y = if index >= frames.len() {
-            (last.y + last.height + 2.0).max(0.0)
-        } else {
-            (frames[index].y - 2.0).max(0.0)
+    fn drag_indicator_view(&self, _view: &PanelLayoutView) -> Option<PanelDragIndicatorView> {
+        let slot = self.panel_drag.as_ref()?.target?;
+        let w = self.panel_area_width.max(STRIPE_WIDTH * 2.0);
+        let h = self.panel_area_height.max(120.0);
+        let (x, y, width, height) = match slot {
+            DockSlot::LeftTop => (2.0, 4.0, STRIPE_WIDTH - 4.0, h * 0.34),
+            DockSlot::LeftBottom => (2.0, h * 0.38, STRIPE_WIDTH - 4.0, h * 0.30),
+            DockSlot::BottomLeft => (2.0, h * 0.72, STRIPE_WIDTH - 4.0, h * 0.26),
+            DockSlot::RightTop => (w - STRIPE_WIDTH + 2.0, 4.0, STRIPE_WIDTH - 4.0, h * 0.34),
+            DockSlot::RightBottom => (
+                w - STRIPE_WIDTH + 2.0,
+                h * 0.38,
+                STRIPE_WIDTH - 4.0,
+                h * 0.30,
+            ),
+            DockSlot::BottomRight => (
+                w - STRIPE_WIDTH + 2.0,
+                h * 0.72,
+                STRIPE_WIDTH - 4.0,
+                h * 0.26,
+            ),
         };
         Some(PanelDragIndicatorView {
-            x: first.x,
+            x,
             y,
-            width: first.width,
-            // 高度仅作投影占位；Slint 侧用加粗指示条绘制。
-            height: 4.0,
+            width,
+            height,
         })
     }
 
-    /// 窄窗栏展开/收起（命令栏 chevron / 图标条菜单）：
-    /// 展开被自动折叠的一侧 → 记忆"另一侧折叠"；收起 → 记忆本侧折叠。
+    /// 窄窗栏展开/收起。
     pub fn toggle_panel_side_expanded(&mut self, side: PanelSide) -> AppResult<AppProjection> {
         let view = self.panel_layout_view();
         let collapsed = match side {
             PanelSide::Left => view.left_effective_width < LEFT_WIDTH_MIN as f32,
             PanelSide::Right => view.right_collapsed,
+            PanelSide::Bottom => view.bottom_effective_height <= 0.0,
         };
         let expanding = collapsed && self.panel_user_expanded_side != Some(side);
         self.panel_user_expanded_side = if expanding { Some(side) } else { None };
@@ -1922,729 +1855,136 @@ impl AppRuntime {
 mod tests {
     use super::*;
     use crate::runtime::AppRuntime;
-    use yshell_config::{ConfigDocument, LayoutProfile, PanelId, PanelSide, PanelSlot, UiProfile};
+    use yshell_config::{DockSlot, LayoutProfile, PanelId, PanelSide};
 
-    fn slot(panel: PanelId, collapsed: bool) -> PanelSlot {
-        PanelSlot { panel, collapsed }
-    }
+    #[test]
+    fn default_six_slot_assignments_and_initial_visibility() {
+        let model = PanelLayoutModel::from_layout(&LayoutProfile::default());
+        assert_eq!(model.slot_of(PanelId::Sessions), DockSlot::LeftTop);
+        assert_eq!(model.slot_of(PanelId::Sftp), DockSlot::BottomLeft);
+        assert_eq!(model.slot_of(PanelId::Transfers), DockSlot::BottomRight);
+        assert_eq!(model.slot_of(PanelId::Tunnels), DockSlot::RightTop);
+        assert_eq!(model.slot_of(PanelId::QuickCommands), DockSlot::RightBottom);
 
-    fn sample_layout() -> LayoutProfile {
-        LayoutProfile {
-            left: vec![
-                slot(PanelId::Sessions, false),
-                slot(PanelId::Tunnels, false),
-            ],
-            right: vec![
-                slot(PanelId::Transfers, false),
-                slot(PanelId::QuickCommands, true),
-            ],
-            left_ratios: vec![0.4],
-            right_ratios: Vec::new(),
-            left_width: 260,
-            right_width: 380,
-            narrow_collapsed_side: Some(PanelSide::Right),
-        }
-    }
-
-    fn panels_of(model: &PanelLayoutModel, side: PanelSide) -> Vec<PanelId> {
-        model.stack(side).iter().map(|slot| slot.panel).collect()
-    }
-
-    fn width_of(model: &PanelLayoutModel, side: PanelSide) -> u32 {
-        match side {
-            PanelSide::Left => model.layout().left_width,
-            PanelSide::Right => model.layout().right_width,
-        }
+        assert!(model.is_active(PanelId::Sessions));
+        assert!(!model.is_active(PanelId::Sftp));
+        assert!(!model.is_active(PanelId::Transfers));
+        assert!(!model.is_active(PanelId::Tunnels));
+        assert!(!model.is_active(PanelId::QuickCommands));
     }
 
     #[test]
-    fn breakpoint_boundaries_match_the_slint_formulas() {
-        // 960 / 1120 / 1280 三个断点的两侧取值。
+    fn same_slot_switches_exclusively_and_reclicking_hides() {
+        let mut model = PanelLayoutModel::from_layout(&LayoutProfile::default());
+        assert!(model.move_to_slot(PanelId::Tunnels, DockSlot::LeftTop));
+        assert!(model.is_active(PanelId::Sessions));
+        assert!(!model.is_active(PanelId::Tunnels));
+
+        assert!(model.toggle_panel(PanelId::Tunnels));
+        assert!(!model.is_active(PanelId::Sessions));
+        assert!(model.is_active(PanelId::Tunnels));
+        assert_eq!(
+            model.active_in_slot(DockSlot::LeftTop),
+            Some(PanelId::Tunnels)
+        );
+
+        assert!(model.toggle_panel(PanelId::Tunnels));
+        assert!(!model.is_active(PanelId::Tunnels));
+        assert_eq!(model.active_in_slot(DockSlot::LeftTop), None);
+    }
+
+    #[test]
+    fn single_active_fills_region_and_paired_active_splits() {
+        let mut model = PanelLayoutModel::from_layout(&LayoutProfile::default());
+        model.show_panel(PanelId::Sftp);
+        let single_view = compute_panel_layout(model.layout(), 1440.0, 800.0, None);
+        let center_x = STRIPE_WIDTH + single_view.left_effective_width;
+        let center_w = 1440.0 - 2.0 * STRIPE_WIDTH - single_view.left_effective_width;
+        let sftp_single = single_view.frame(PanelId::Sftp).expect("sftp frame");
+        assert_eq!(sftp_single.x, center_x);
+        assert_eq!(sftp_single.width, center_w);
+        assert!(single_view.split_handles.is_empty());
+        assert!(single_view.sftp_docked_bottom);
+
+        model.show_panel(PanelId::Transfers);
+        let split_view = compute_panel_layout(model.layout(), 1440.0, 800.0, None);
+        let sftp_split = split_view.frame(PanelId::Sftp).expect("sftp split frame");
+        let xfer_split = split_view
+            .frame(PanelId::Transfers)
+            .expect("transfers split frame");
+        assert!(sftp_split.width < center_w);
+        assert!(xfer_split.width > 0.0);
+        assert!((sftp_split.width + PANEL_HANDLE_HEIGHT + xfer_split.width - center_w).abs() < 1.0);
+        assert_eq!(split_view.split_handles.len(), 1);
+        assert_eq!(split_view.split_handles[0].side, PanelSide::Bottom);
+    }
+
+    #[test]
+    fn region_sizes_and_split_ratios_persist_across_panel_changes() {
+        let mut model = PanelLayoutModel::from_layout(&LayoutProfile::default());
+        model.set_width(PanelSide::Left, 320.0);
+        model.set_width(PanelSide::Bottom, 310.0);
+        model.set_split_ratio(PanelSide::Left, 0.35);
+        model.set_split_ratio(PanelSide::Bottom, 0.70);
+
+        model.show_panel(PanelId::Sftp);
+        model.show_panel(PanelId::Transfers);
+        model.hide(PanelId::Sftp);
+        model.move_to_slot(PanelId::Tunnels, DockSlot::LeftBottom);
+        model.show_panel(PanelId::Tunnels);
+        model.hide(PanelId::Sessions);
+        model.show_panel(PanelId::Sessions);
+
+        assert_eq!(model.layout().left_width, 320);
+        assert_eq!(model.layout().bottom_height, 310);
+        assert!((model.split_ratio(PanelSide::Left) - 0.35).abs() < 0.001);
+        assert!((model.split_ratio(PanelSide::Bottom) - 0.70).abs() < 0.001);
+    }
+
+    #[test]
+    fn moving_sftp_to_right_clears_sftp_docked_bottom_flag() {
+        let mut model = PanelLayoutModel::from_layout(&LayoutProfile::default());
+        model.show_panel(PanelId::Sftp);
+        assert!(compute_panel_layout(model.layout(), 1440.0, 800.0, None).sftp_docked_bottom);
+
+        model.move_to_slot(PanelId::Sftp, DockSlot::RightTop);
+        let view = compute_panel_layout(model.layout(), 1440.0, 800.0, None);
+        assert!(!view.sftp_docked_bottom);
+        assert_eq!(
+            view.frame(PanelId::Sftp).map(|f| f.placement),
+            Some(PanelPlacement::Right)
+        );
+    }
+
+    #[test]
+    fn runtime_drag_drop_moves_panel_to_slot_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runtime =
+            AppRuntime::new_with_keychain(dir.path().to_path_buf(), None).expect("runtime");
+        runtime.set_panel_area_size(1440.0, 800.0);
+
+        runtime.panel_drag_start(PanelId::Sftp, 18.0, 760.0);
+        runtime.panel_drag_move(PanelId::Sftp, 1425.0, 450.0);
+        runtime
+            .panel_drag_drop(PanelId::Sftp, 1425.0, 450.0)
+            .expect("drop");
+
+        let reloaded =
+            AppRuntime::new_with_keychain(dir.path().to_path_buf(), None).expect("reload");
+        assert_eq!(
+            reloaded.panel_layout().slot_of(PanelId::Sftp),
+            DockSlot::RightBottom
+        );
+    }
+
+    #[test]
+    fn breakpoint_boundaries_match_formulas() {
         assert!(nav_rail_active(959.0, false));
         assert!(!nav_rail_active(960.0, false));
-        assert!(!nav_rail_active(400.0, true));
-        assert!(nav_rail_available(959.0));
-        assert!(!nav_rail_available(960.0));
         assert!(dock_toggle_visible(1119.0));
         assert!(!dock_toggle_visible(1120.0));
-
         assert_eq!(layout_squeeze_ratio(1119.0), 0.0);
-        assert_eq!(layout_squeeze_ratio(1120.0), 0.0);
-        assert_eq!(layout_squeeze_ratio(1200.0), 0.5);
         assert_eq!(layout_squeeze_ratio(1280.0), 1.0);
-        assert_eq!(layout_squeeze_ratio(2000.0), 1.0);
-        assert_eq!(layout_drag_scale(1000.0), 1.0);
-        assert!(layout_drag_scale(1200.0) > 0.0);
-
-        // 断点语义经由唯一消费者（布局视图）验证：
-        // 940px → 图标条 48；960px 起恢复完整左栏。
-        let rail = compute_panel_layout(&LayoutProfile::default(), 940.0, 600.0, None);
-        assert!(rail.rail_active);
-        assert_eq!(rail.left_effective_width, NAV_RAIL_WIDTH);
-        assert!(rail.rail_available);
-        let full = compute_panel_layout(&LayoutProfile::default(), 960.0, 600.0, None);
-        assert!(!full.rail_active);
-        assert!(!full.rail_available);
-        assert_eq!(full.left_effective_width, DEFAULT_LEFT_WIDTH as f32);
-        // 用户在 940px 手动展开左栏 → 完整左栏。
-        let expanded = compute_panel_layout(
-            &LayoutProfile::default(),
-            940.0,
-            600.0,
-            Some(PanelSide::Left),
-        );
-        assert!(!expanded.rail_active);
-        assert_eq!(expanded.left_effective_width, DEFAULT_LEFT_WIDTH as f32);
-
-        // 1120px 是右栏自动折叠边界（默认折叠侧 Right）；恰好 1120 时进入收缩档下限 280。
-        let collapsed = compute_panel_layout(&LayoutProfile::default(), 1119.0, 600.0, None);
-        assert!(collapsed.right_collapsed);
-        assert_eq!(collapsed.right_effective_width, 0.0);
-        let visible = compute_panel_layout(&LayoutProfile::default(), 1120.0, 600.0, None);
-        assert!(!visible.right_collapsed);
-        assert_eq!(visible.right_effective_width, RIGHT_WIDTH_MIN as f32);
-
-        // 1120–1280 收缩档：左 300 → 250，右 340 → 287.5。
-        let squeeze = LayoutProfile {
-            left_width: 300,
-            right_width: 340,
-            narrow_collapsed_side: None,
-            ..LayoutProfile::default()
-        };
-        let mid = compute_panel_layout(&squeeze, 1200.0, 600.0, None);
-        assert_eq!(mid.left_effective_width, 250.0);
-        assert_eq!(mid.right_effective_width, 310.0);
-        let wide = compute_panel_layout(&squeeze, 1300.0, 600.0, None);
-        assert_eq!(wide.left_effective_width, 300.0);
-        assert_eq!(wide.right_effective_width, 340.0);
-    }
-
-    #[test]
-    fn side_widths_clamp_to_their_ranges() {
-        assert_eq!(clamp_side_width(PanelSide::Left, 199.4), LEFT_WIDTH_MIN);
-        assert_eq!(clamp_side_width(PanelSide::Left, 420.6), LEFT_WIDTH_MAX);
-        assert_eq!(clamp_side_width(PanelSide::Right, 10.0), RIGHT_WIDTH_MIN);
-        assert_eq!(clamp_side_width(PanelSide::Right, 700.0), RIGHT_WIDTH_MAX);
-        assert_eq!(
-            clamp_side_width(PanelSide::Left, f32::NAN),
-            DEFAULT_LEFT_WIDTH
-        );
-        assert_eq!(
-            clamp_side_width(PanelSide::Right, f32::INFINITY),
-            DEFAULT_RIGHT_WIDTH
-        );
-        assert_eq!(side_width_bounds(PanelSide::Left), (200, 420));
-        assert_eq!(side_width_bounds(PanelSide::Right), (280, 480));
-    }
-
-    #[test]
-    fn layout_reading_dedupes_and_sanitizes() {
-        let dirty = LayoutProfile {
-            left: vec![
-                slot(PanelId::QuickCommands, true),
-                slot(PanelId::QuickCommands, false),
-            ],
-            right: vec![
-                slot(PanelId::Tunnels, false),
-                slot(PanelId::Transfers, false),
-                slot(PanelId::Tunnels, true),
-            ],
-            left_ratios: vec![0.9, 0.1],
-            right_ratios: vec![0.99],
-            left_width: 999,
-            right_width: 10,
-            narrow_collapsed_side: Some(PanelSide::Left),
-        };
-        let model = PanelLayoutModel::from_layout(&dirty);
-        assert_eq!(
-            panels_of(&model, PanelSide::Left),
-            vec![PanelId::QuickCommands]
-        );
-        assert_eq!(
-            panels_of(&model, PanelSide::Right),
-            vec![PanelId::Tunnels, PanelId::Transfers]
-        );
-        // 左栈只剩 1 个面板（0 个边界）→ 比例被清空；右栈 1 个边界 → 夹取到上限。
-        assert!(model.layout().left_ratios.is_empty());
-        assert_eq!(model.layout().right_ratios, vec![SPLIT_RATIO_MAX]);
-        assert_eq!(width_of(&model, PanelSide::Left), LEFT_WIDTH_MAX);
-        assert_eq!(width_of(&model, PanelSide::Right), RIGHT_WIDTH_MIN);
-        assert_eq!(model.layout().narrow_collapsed_side, Some(PanelSide::Left));
-        assert!(model.collapsed(PanelId::QuickCommands));
-        assert!(!model.collapsed(PanelId::Tunnels));
-        assert_eq!(
-            model.placement(PanelId::QuickCommands),
-            PanelPlacement::Left
-        );
-        assert_eq!(model.placement(PanelId::Tunnels), PanelPlacement::Right);
-    }
-
-    #[test]
-    fn move_between_sides_clears_ratios_and_keeps_collapse() {
-        let mut model = PanelLayoutModel::from_layout(&sample_layout());
-        assert!(model.set_collapsed(PanelId::Sessions, true));
-        assert!(model.move_to(PanelId::Sessions, PanelSide::Right, Some(0)));
-        assert_eq!(
-            panels_of(&model, PanelSide::Right),
-            vec![
-                PanelId::Sessions,
-                PanelId::Transfers,
-                PanelId::QuickCommands
-            ]
-        );
-        assert_eq!(panels_of(&model, PanelSide::Left), vec![PanelId::Tunnels]);
-        assert!(model.collapsed(PanelId::Sessions));
-        assert!(model.layout().right_ratios.is_empty());
-        assert!(model.boundary_fractions(PanelSide::Left).is_empty());
-
-        // 移回左栏栈尾并保留折叠态。
-        assert!(model.move_to(PanelId::Sessions, PanelSide::Left, None));
-        assert_eq!(model.placement(PanelId::Sessions), PanelPlacement::Left);
-        assert!(model.collapsed(PanelId::Sessions));
-        assert_eq!(
-            panels_of(&model, PanelSide::Left),
-            vec![PanelId::Tunnels, PanelId::Sessions]
-        );
-    }
-
-    #[test]
-    fn reorder_within_side_keeps_split_ratios() {
-        let mut model = PanelLayoutModel::from_layout(&sample_layout());
-        let before = model.boundary_fractions(PanelSide::Left);
-        assert!(model.move_to(PanelId::Sessions, PanelSide::Left, Some(1)));
-        assert_eq!(
-            panels_of(&model, PanelSide::Left),
-            vec![PanelId::Tunnels, PanelId::Sessions]
-        );
-        assert_eq!(model.layout().left_ratios, vec![0.4]);
-        assert_eq!(model.boundary_fractions(PanelSide::Left), before);
-        // 同位置重复移动：无变化。
-        assert!(!model.move_to(PanelId::Sessions, PanelSide::Left, None));
-    }
-
-    #[test]
-    fn hide_and_show_roundtrip() {
-        let mut model = PanelLayoutModel::from_layout(&sample_layout());
-        assert!(model.hide(PanelId::Transfers));
-        assert_eq!(model.placement(PanelId::Transfers), PanelPlacement::Hidden);
-        assert!(!model.collapsed(PanelId::Transfers));
-        assert!(!model.hide(PanelId::Transfers));
-        assert!(model.layout().right_ratios.is_empty());
-        // 显式显示：追加到指定栈尾。
-        assert!(model.move_to(PanelId::Transfers, PanelSide::Left, None));
-        assert_eq!(
-            panels_of(&model, PanelSide::Left),
-            vec![PanelId::Sessions, PanelId::Tunnels, PanelId::Transfers]
-        );
-        assert_eq!(model.placement(PanelId::Transfers), PanelPlacement::Left);
-    }
-
-    #[test]
-    fn boundary_fractions_clamp_and_stay_monotonic() {
-        let layout = LayoutProfile {
-            left: vec![
-                slot(PanelId::Sessions, false),
-                slot(PanelId::Transfers, false),
-                slot(PanelId::Tunnels, false),
-            ],
-            right: vec![slot(PanelId::QuickCommands, false)],
-            left_ratios: vec![0.0, 1.0],
-            ..LayoutProfile::default()
-        };
-        let mut model = PanelLayoutModel::from_layout(&layout);
-        assert_eq!(model.boundary_count(PanelSide::Left), 2);
-        assert_eq!(
-            model.boundary_fractions(PanelSide::Left),
-            vec![SPLIT_RATIO_MIN, SPLIT_RATIO_MAX]
-        );
-        // 向下拖第一个边界：被第二个边界（含间距）压住（整侧写入，逐值夹取）。
-        assert!(model.set_boundary_fractions(PanelSide::Left, &[0.8, SPLIT_RATIO_MAX]));
-        assert_eq!(model.layout().left_ratios, vec![0.8, SPLIT_RATIO_MAX]);
-        assert!(model.set_boundary_fractions(PanelSide::Left, &[0.8, 0.8 + SPLIT_RATIO_GAP_MIN]));
-        assert_eq!(
-            model.layout().left_ratios,
-            vec![0.8, 0.8 + SPLIT_RATIO_GAP_MIN]
-        );
-        // 长度不符（越界边界）拒绝写入。
-        assert!(!model.set_boundary_fractions(PanelSide::Left, &[0.1, 0.2, 0.3]));
-        // 单面板（0 个边界）无比例可设。
-        assert_eq!(model.boundary_count(PanelSide::Right), 0);
-        assert!(!model.set_boundary_fractions(PanelSide::Right, &[-1.0]));
-        assert!(model.boundary_fractions(PanelSide::Right).is_empty());
-        assert!(model.layout().right_ratios.is_empty());
-    }
-
-    #[test]
-    fn boundary_fractions_fall_back_to_even() {
-        let layout = LayoutProfile {
-            left: vec![
-                slot(PanelId::Sessions, false),
-                slot(PanelId::Transfers, false),
-                slot(PanelId::Tunnels, false),
-            ],
-            left_ratios: vec![0.4],
-            ..LayoutProfile::default()
-        };
-        let model = PanelLayoutModel::from_layout(&layout);
-        let even = model.boundary_fractions(PanelSide::Left);
-        assert_eq!(even.len(), 2);
-        assert!((even[0] - 1.0 / 3.0).abs() < f32::EPSILON);
-        assert!((even[1] - 2.0 / 3.0).abs() < f32::EPSILON);
-        assert!(model.layout().left_ratios.is_empty());
-
-        let nan = LayoutProfile {
-            left: vec![
-                slot(PanelId::Sessions, false),
-                slot(PanelId::Transfers, false),
-                slot(PanelId::Tunnels, false),
-            ],
-            left_ratios: vec![f32::NAN, 0.6],
-            ..LayoutProfile::default()
-        };
-        let model = PanelLayoutModel::from_layout(&nan);
-        assert_eq!(model.boundary_fractions(PanelSide::Left), even);
-        assert!(model.layout().left_ratios.is_empty());
-    }
-
-    #[test]
-    fn widths_and_collapse_toggle_roundtrip() {
-        let mut model = PanelLayoutModel::from_layout(&sample_layout());
-        model.set_width(PanelSide::Right, 1000.0);
-        assert_eq!(width_of(&model, PanelSide::Right), RIGHT_WIDTH_MAX);
-        model.set_width(PanelSide::Left, 250.0);
-        assert_eq!(width_of(&model, PanelSide::Left), 250);
-        assert!(model.set_collapsed(PanelId::Transfers, true));
-        assert!(!model.set_collapsed(PanelId::Transfers, true));
-        assert!(!model.toggle_collapsed(PanelId::Transfers));
-        assert!(!model.collapsed(PanelId::Transfers));
-        assert!(model.toggle_collapsed(PanelId::Transfers));
-        assert!(model.collapsed(PanelId::Transfers));
-        // 隐藏面板不可折叠。
-        model.hide(PanelId::QuickCommands);
-        assert!(!model.toggle_collapsed(PanelId::QuickCommands));
-        assert!(!model.collapsed(PanelId::QuickCommands));
-    }
-
-    #[test]
-    fn every_panel_can_move_to_every_side() {
-        let panels = [
-            PanelId::Sessions,
-            PanelId::Tunnels,
-            PanelId::QuickCommands,
-            PanelId::Transfers,
-        ];
-        for panel in panels {
-            for side in [PanelSide::Left, PanelSide::Right] {
-                let mut model = PanelLayoutModel::from_layout(&LayoutProfile::default());
-                model.move_to(panel, side, None);
-                assert_eq!(model.placement(panel), PanelPlacement::from(side));
-                assert!(panels_of(&model, side).contains(&panel));
-            }
-        }
-        assert_eq!(default_side(PanelId::Sessions), PanelSide::Left);
-        for panel in [PanelId::Tunnels, PanelId::QuickCommands, PanelId::Transfers] {
-            assert_eq!(default_side(panel), PanelSide::Right);
-        }
-    }
-
-    #[test]
-    fn narrow_window_auto_collapse_side_uses_memory_then_default() {
-        assert_eq!(auto_collapsed_side(1200.0, None), None);
-        assert_eq!(auto_collapsed_side(1000.0, None), Some(PanelSide::Right));
-        assert_eq!(
-            auto_collapsed_side(1000.0, Some(PanelSide::Left)),
-            Some(PanelSide::Left)
-        );
-        assert_eq!(PanelPlacement::Right.id(), "right");
-        assert_eq!(PanelPlacement::Hidden.id(), "hidden");
-    }
-
-    #[test]
-    fn layout_round_trips_through_toml() {
-        let document = ConfigDocument {
-            ui: UiProfile {
-                layout: sample_layout(),
-                ..UiProfile::default()
-            },
-            ..ConfigDocument::default()
-        };
-        let toml = document.to_toml_string().expect("serialize");
-        assert!(toml.contains("narrow_collapsed_side = \"right\""));
-        let reparsed = ConfigDocument::from_toml_str(&toml).expect("parse");
-        assert_eq!(reparsed.ui.layout, document.ui.layout);
-        assert_eq!(
-            PanelLayoutModel::from_layout(&reparsed.ui.layout),
-            PanelLayoutModel::from_layout(&document.ui.layout)
-        );
-    }
-
-    #[test]
-    fn panel_layout_mutators_persist_to_config() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut runtime =
-            AppRuntime::new_with_keychain(dir.path().to_path_buf(), None).expect("runtime");
-        runtime
-            .move_panel(PanelId::Tunnels, PanelSide::Left, Some(1))
-            .expect("move");
-        runtime
-            .toggle_panel_collapsed(PanelId::Tunnels)
-            .expect("collapse");
-        runtime.set_panel_area_size(1440.0, 794.0);
-        // 栏宽拖拽预览 + 分栏拖拽预览，结束时一起落盘（Phase 2 的拖拽路径）。
-        runtime.preview_panel_side_width(PanelSide::Left, 260.0);
-        // 左栈 = [Sessions, Tunnels(折叠 32px)]；把边界拖到 Sessions 高 ≈ 400px 处。
-        runtime.preview_panel_split_pixels(PanelSide::Left, 0, 400.0);
-        runtime.commit_panel_layout().expect("commit");
-        runtime
-            .expand_panel_side(PanelSide::Left)
-            .expect("pin left expanded");
-
-        let reloaded =
-            AppRuntime::new_with_keychain(dir.path().to_path_buf(), None).expect("reload");
-        let model = reloaded.panel_layout();
-        assert_eq!(model.placement(PanelId::Tunnels), PanelPlacement::Left);
-        assert!(model.collapsed(PanelId::Tunnels));
-        assert_eq!(width_of(&model, PanelSide::Left), 260);
-        // 边界比例被夹取在 [MIN, MAX] 且显式落盘。
-        let fractions = model.boundary_fractions(PanelSide::Left);
-        assert_eq!(fractions.len(), 1);
-        assert!((SPLIT_RATIO_MIN..=SPLIT_RATIO_MAX).contains(&fractions[0]));
-        assert!(!model.layout().left_ratios.is_empty());
-        assert_eq!(model.layout().narrow_collapsed_side, Some(PanelSide::Right));
-        assert_eq!(
-            panels_of(&model, PanelSide::Left),
-            vec![PanelId::Sessions, PanelId::Tunnels]
-        );
-    }
-
-    // --- N3 Phase 2：px 布局引擎 ---------------------------------------------
-
-    fn approx(left: f32, right: f32) -> bool {
-        (left - right).abs() < 0.01
-    }
-
-    #[test]
-    fn default_dock_widths_match_prototype() {
-        assert_eq!(DEFAULT_LEFT_WIDTH, 260);
-        assert_eq!(DEFAULT_RIGHT_WIDTH, 280);
-        let layout = LayoutProfile::default();
-        assert_eq!(layout.left_width, DEFAULT_LEFT_WIDTH);
-        assert_eq!(layout.right_width, DEFAULT_RIGHT_WIDTH);
-    }
-
-    #[test]
-    fn layout_view_keeps_sessions_and_the_remaining_docks() {
-        let layout = LayoutProfile::default();
-        let view = compute_panel_layout(&layout, 1440.0, 794.0, None);
-        assert_eq!(view.left_width, 260.0);
-        assert_eq!(view.right_width, 280.0);
-        assert_eq!(view.left_effective_width, 260.0);
-        assert_eq!(view.right_effective_width, 280.0);
-        assert!(!view.rail_active);
-        assert!(!view.dock_toggle_visible);
-        assert!(!view.right_collapsed);
-
-        let sessions = *view.frame(PanelId::Sessions).expect("sessions");
-        assert_eq!(sessions.placement, PanelPlacement::Left);
-        assert!(sessions.visible);
-        // 卡片左右内缩 PANEL_CARD_INSET（圆角不再被窗口边切）。
-        assert_eq!(
-            (sessions.x, sessions.y, sessions.width, sessions.height),
-            (
-                PANEL_CARD_INSET,
-                12.0,
-                260.0 - 2.0 * PANEL_CARD_INSET,
-                770.0
-            )
-        );
-
-        // Local/SFTP are no longer dock panels; the remaining panels keep the
-        // default right dock geometry.
-        assert!(view.frame(PanelId::Local).is_none());
-        assert!(view.frame(PanelId::Sftp).is_none());
-        let tunnels = *view.frame(PanelId::Tunnels).expect("tunnels");
-        assert_eq!(
-            (tunnels.x, tunnels.y, tunnels.width),
-            (
-                1160.0 + PANEL_CARD_INSET,
-                12.0,
-                280.0 - 2.0 * PANEL_CARD_INSET
-            )
-        );
-        assert!(tunnels.visible);
-        let commands = *view.frame(PanelId::QuickCommands).expect("commands");
-        assert_eq!(commands.x, 1160.0 + PANEL_CARD_INSET);
-        assert!(commands.y > tunnels.y);
-        assert!(commands.visible);
-        assert!(view.frame(PanelId::Transfers).is_none());
-    }
-
-    #[test]
-    fn narrow_window_collapses_side_and_rails_left() {
-        let layout = LayoutProfile::default();
-        // 1120 以下：默认折叠右栏。
-        let view = compute_panel_layout(&layout, 1000.0, 600.0, None);
-        assert!(view.dock_toggle_visible);
-        assert!(view.right_collapsed);
-        assert_eq!(view.right_effective_width, 0.0);
-        assert!(!view.frame(PanelId::Tunnels).expect("tunnels").visible);
-        assert!(view.frame(PanelId::Sessions).expect("sessions").visible);
-        assert_eq!(view.left_effective_width, 260.0);
-
-        // 960 以下：左栏收成 48px 图标条。
-        let view = compute_panel_layout(&layout, 900.0, 600.0, None);
-        assert!(view.rail_available);
-        assert!(view.rail_active);
-        assert_eq!(view.left_effective_width, NAV_RAIL_WIDTH);
-        assert!(!view.frame(PanelId::Sessions).expect("sessions").visible);
-
-        // 用户在 900px 手动展开左栏：图标条让位给完整左栏。
-        let view = compute_panel_layout(&layout, 900.0, 600.0, Some(PanelSide::Left));
-        assert!(!view.rail_active);
-        assert_eq!(view.left_effective_width, 260.0);
-        assert!(view.frame(PanelId::Sessions).expect("sessions").visible);
-
-        // 用户在 1000px 手动展开右栏：右栏恢复。
-        let view = compute_panel_layout(&layout, 1000.0, 600.0, Some(PanelSide::Right));
-        assert!(!view.right_collapsed);
-        assert_eq!(view.right_effective_width, 280.0);
-        assert!(view.frame(PanelId::Tunnels).expect("tunnels").visible);
-    }
-
-    #[test]
-    fn explicit_ratios_drive_stack_heights() {
-        let layout = LayoutProfile {
-            left: vec![slot(PanelId::Sessions, false)],
-            right: vec![
-                slot(PanelId::Transfers, false),
-                slot(PanelId::Tunnels, false),
-            ],
-            right_ratios: vec![0.5],
-            ..LayoutProfile::default()
-        };
-        let view = compute_panel_layout(&layout, 1200.0, 500.0, None);
-        let transfers = *view.frame(PanelId::Transfers).expect("transfers");
-        let tunnels = *view.frame(PanelId::Tunnels).expect("tunnels");
-        // available = 500 − 24 留白 − PANEL_HANDLE_HEIGHT 把手，对半分。
-        let half = (500.0 - 24.0 - PANEL_HANDLE_HEIGHT) / 2.0;
-        assert!(
-            approx(transfers.height, half),
-            "transfers = {}",
-            transfers.height
-        );
-        assert!(approx(tunnels.height, half), "tunnels = {}", tunnels.height);
-        assert!(approx(tunnels.y, 12.0 + half + PANEL_HANDLE_HEIGHT));
-    }
-
-    #[test]
-    fn min_height_is_enforced_by_rebalancing() {
-        let layout = LayoutProfile {
-            left: vec![slot(PanelId::Sessions, false)],
-            right: vec![
-                slot(PanelId::Transfers, false),
-                slot(PanelId::Tunnels, false),
-            ],
-            right_ratios: vec![0.05],
-            ..LayoutProfile::default()
-        };
-        let view = compute_panel_layout(&layout, 1200.0, 500.0, None);
-        let transfers = *view.frame(PanelId::Transfers).expect("transfers");
-        let tunnels = *view.frame(PanelId::Tunnels).expect("tunnels");
-        assert!(approx(transfers.height, PANEL_MIN_HEIGHT));
-        assert!(approx(
-            tunnels.height,
-            500.0 - 24.0 - PANEL_HANDLE_HEIGHT - PANEL_MIN_HEIGHT
-        ));
-    }
-
-    #[test]
-    fn short_content_area_keeps_panel_stack_inside_bounds() {
-        // 880×600 最小窗口：菜单栏 40 + 状态栏 26 → 内容区 534。右栏默认在
-        // <1120px 自动折叠，这里模拟用户手动展开（+ 左栏图标条）。
-        let area_height = 600.0 - 40.0 - 26.0;
-        let view = compute_panel_layout(
-            &LayoutProfile::default(),
-            880.0,
-            area_height,
-            Some(PanelSide::Right),
-        );
-        let right: Vec<PanelFrameView> = view
-            .frames
-            .iter()
-            .filter(|frame| frame.placement == PanelPlacement::Right && frame.visible)
-            .copied()
-            .collect();
-        assert_eq!(right.len(), 2, "默认右栏 Tunnels/QuickCommands");
-        // 不越界：最后一个面板底边最多到内容区底部留白之上。
-        for frame in &right {
-            assert!(
-                frame.y + frame.height <= area_height - 12.0 + 0.01,
-                "{} 越界: y={} h={}",
-                frame.panel,
-                frame.y,
-                frame.height
-            );
-            // 120px 是填充面板的下限；Quick Commands 保持 89px 紧凑高度。
-            assert!(
-                frame.height >= 89.0 - 0.01,
-                "{} 被压到不可用高度: {}",
-                frame.panel,
-                frame.height
-            );
-        }
-        let tunnels = *view.frame(PanelId::Tunnels).expect("tunnels");
-        assert!(tunnels.height > 0.0, "tunnels = {}", tunnels.height);
-
-        // 极短内容区：总下限也放不下时等比压缩，仍然不得越过内容区底边。
-        let tiny = compute_panel_layout(
-            &LayoutProfile::default(),
-            880.0,
-            300.0,
-            Some(PanelSide::Right),
-        );
-        for frame in tiny
-            .frames
-            .iter()
-            .filter(|frame| frame.placement == PanelPlacement::Right && frame.visible)
-        {
-            assert!(
-                frame.height > 0.0 && frame.y + frame.height <= 300.0 - 12.0 + 0.01,
-                "{} 越界: y={} h={}",
-                frame.panel,
-                frame.y,
-                frame.height
-            );
-        }
-    }
-
-    #[test]
-    fn collapsed_panel_pins_to_header_height() {
-        let layout = LayoutProfile {
-            left: vec![slot(PanelId::Sessions, false)],
-            right: vec![
-                slot(PanelId::Transfers, true),
-                slot(PanelId::Tunnels, false),
-            ],
-            ..LayoutProfile::default()
-        };
-        let view = compute_panel_layout(&layout, 1200.0, 500.0, None);
-        let transfers = *view.frame(PanelId::Transfers).expect("transfers");
-        let tunnels = *view.frame(PanelId::Tunnels).expect("tunnels");
-        assert!(transfers.collapsed);
-        assert!(approx(transfers.height, PANEL_COLLAPSED_HEIGHT));
-        assert!(approx(
-            tunnels.y,
-            12.0 + PANEL_COLLAPSED_HEIGHT + PANEL_HANDLE_HEIGHT
-        ));
-        // 唯一展开的面板吸收全部剩余高度（没有填充面板时等分）。
-        assert!(approx(
-            tunnels.height,
-            500.0 - 12.0 - 12.0 - PANEL_HANDLE_HEIGHT - PANEL_COLLAPSED_HEIGHT
-        ));
-    }
-
-    #[test]
-    fn runtime_view_and_panel_visibility() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut runtime =
-            AppRuntime::new_with_keychain(dir.path().to_path_buf(), None).expect("runtime");
-        runtime.set_panel_area_size(1440.0, 794.0);
-        let view = runtime.panel_layout_view();
-        // 默认布局：左 Sessions + 右 Tunnels/QuickCommands 共 3 个；
-        // Transfers 不在栈中（默认隐藏）。
-        assert_eq!(view.frames.len(), 3);
-        assert!(view.frames.iter().all(|frame| frame.visible));
-        assert!(runtime.panel_visible(PanelId::Tunnels));
-        assert!(!runtime.panel_visible(PanelId::Transfers));
-        let projection = runtime.projection();
-        assert!(projection.sessions_visible);
-        assert!(projection.tunnels_visible);
-        assert!(projection.commands_visible);
-        assert!(!projection.transfers_visible);
-
-        // Panels 菜单显示 / 隐藏（Transfers 按默认侧追加到右栏栈尾）。
-        let shown = runtime
-            .toggle_panel_visible(PanelId::Transfers)
-            .expect("show");
-        assert!(shown.transfers_visible);
-        assert_eq!(
-            runtime.panel_layout().placement(PanelId::Transfers),
-            PanelPlacement::Right
-        );
-        assert!(
-            runtime
-                .panel_layout_view()
-                .frame(PanelId::Transfers)
-                .expect("frame")
-                .visible
-        );
-        let hidden = runtime
-            .toggle_panel_visible(PanelId::Transfers)
-            .expect("hide");
-        assert!(!hidden.transfers_visible);
-        assert!(!runtime.panel_visible(PanelId::Transfers));
-    }
-
-    #[test]
-    fn preview_split_is_memory_only_until_commit() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut runtime =
-            AppRuntime::new_with_keychain(dir.path().to_path_buf(), None).expect("runtime");
-        runtime
-            .move_panel(PanelId::QuickCommands, PanelSide::Left, None)
-            .expect("move");
-        let config_path = dir.path().join("config.toml");
-        let before = std::fs::read_to_string(&config_path).expect("config before");
-
-        runtime.set_panel_area_size(1200.0, 500.0);
-        // 左栈 = [Sessions, QuickCommands]；把分割线（上卡片底边）拖到等高
-        // （232/232）处：分割线 y = top.y + 上面板高度 = 12 + 232 = 244。
-        runtime.preview_panel_split_pixels(PanelSide::Left, 0, 244.0);
-        let after_preview = std::fs::read_to_string(&config_path).expect("config after preview");
-        assert_eq!(before, after_preview, "preview 不应落盘");
-        let view = runtime.panel_layout_view();
-        let sessions = *view.frame(PanelId::Sessions).expect("sessions");
-        let commands = *view.frame(PanelId::QuickCommands).expect("commands");
-        assert!(
-            approx(sessions.height, commands.height),
-            "sessions={} commands={}",
-            sessions.height,
-            commands.height
-        );
-
-        runtime.commit_panel_layout().expect("commit");
-        let reloaded =
-            AppRuntime::new_with_keychain(dir.path().to_path_buf(), None).expect("reload");
-        let fractions = reloaded.panel_layout().layout().left_ratios.clone();
-        assert_eq!(fractions.len(), 1);
-        assert!(approx(fractions[0], 0.5), "fraction = {}", fractions[0]);
-    }
-
-    #[test]
-    fn toggle_side_expanded_updates_memory_and_persisted_side() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut runtime =
-            AppRuntime::new_with_keychain(dir.path().to_path_buf(), None).expect("runtime");
-        runtime.set_panel_area_size(1000.0, 600.0);
-        assert!(runtime.panel_layout_view().right_collapsed);
-
-        runtime
-            .toggle_panel_side_expanded(PanelSide::Right)
-            .expect("expand");
-        assert!(!runtime.panel_layout_view().right_collapsed);
-        assert_eq!(
-            runtime.panel_layout().layout().narrow_collapsed_side,
-            Some(PanelSide::Left)
-        );
-
-        runtime
-            .toggle_panel_side_expanded(PanelSide::Right)
-            .expect("collapse");
-        assert!(runtime.panel_layout_view().right_collapsed);
-        assert_eq!(
-            runtime.panel_layout().layout().narrow_collapsed_side,
-            Some(PanelSide::Right)
-        );
     }
 
     #[test]

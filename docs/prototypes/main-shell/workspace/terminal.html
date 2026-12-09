@@ -381,12 +381,13 @@
 </head>
 <body>
   <p class="meta">
-    <strong>Terminal</strong> · 标签 <code>mode=terminal</code> 时的内容区（不是独立于 TabBar 的页面）。
+    <strong>Terminal</strong> · 标签 <code>mode=terminal</code> 时的内容区（Tab 只保留 <code>terminal</code> 与 <code>new</code>，无独立 SFTP 标签）。
     board <code>960×560</code> · SSH vs local shell.
     <a href="../../index.html">prototypes index</a> ·
-    <a href="tab-bar.html">tab-bar</a>（Switch→SFTP 改 mode）·
-    <a href="sftp.html">sftp</a> ·
+    <a href="tab-bar.html">tab-bar</a> ·
+    <a href="sftp.html">sftp (dock panel)</a> ·
     <a href="split.html">split</a> ·
+    <a href="../tool-dock.html">tool-dock</a> ·
     <a href="../index.html">main-shell</a>
   </p>
 
@@ -471,6 +472,7 @@
           </div>
         </div>
         <div class="ctx-item" data-action="logging"><a href="../../logging/index.html" style="color:inherit;text-decoration:none;display:contents">Start Logging</a></div>
+        <div class="ctx-item" id="ctxTransferFiles" data-action="transfer-files" title="Toggle SFTP file transfer panel in Bottom Dock">Transfer Files <span class="shortcut">Ctrl+Shift+S</span></div>
       </nav>
 
       <div class="scrim" id="clearScrim" aria-hidden="true">
@@ -489,7 +491,8 @@
   <div class="legend">
     <strong>Paths &amp; shortcuts</strong>
     <ul>
-      <li>Right-click terminal (or state <em>Context menu open</em>) — pin flyout on <strong>Input Sync</strong>：本会话开关 · <strong>End All Sync</strong>（无 Pause / 无 All·Visible 预设；见 <a href="sync-input.html">sync-input</a>）。</li>
+      <li>Right-click terminal (or state <em>Context menu open</em>) — <strong>Transfer Files</strong>（<code>Ctrl+Shift+S</code>）直接打开/聚焦 <a href="../tool-dock.html">Bottom Dock</a> 的 <a href="sftp.html">SFTP</a> 面板并自动联动当前 SSH 会话；本地终端或未连接时禁用。</li>
+      <li><strong>Input Sync</strong>：本会话开关 · <strong>End All Sync</strong>（无 Pause / 无 All·Visible 预设；见 <a href="sync-input.html">sync-input</a>）。</li>
       <li><strong>Sync chip</strong> — status bar shows <code>SYNC → n targets</code> while the group is non-empty；banner 已随主壳落地（见 <a href="sync-input.html">sync-input</a>）。</li>
       <li><strong>Clear Scrollback</strong> → in-board confirm (no typed confirm word) · full pattern → <a href="../../compact-confirm/index.html">compact-confirm</a>.</li>
       <li><strong>Start Logging</strong> → <a href="../../logging/index.html">logging</a> · <strong>REC</strong> state shows chip + note at bottom.</li>
@@ -556,6 +559,11 @@
         var isLocal = state === "local";
         termSurface.classList.toggle("local", isLocal);
         termSurface.innerHTML = isLocal ? localHtml : sshHtml;
+        var ctxXfer = document.getElementById("ctxTransferFiles");
+        if (ctxXfer) {
+          ctxXfer.classList.toggle("disabled", isLocal);
+          ctxXfer.title = isLocal ? "Only available for connected SSH sessions" : "Toggle SFTP file transfer panel in Bottom Dock";
+        }
 
         findBar.classList.toggle("open", state === "find" || state === "find-across");
         findAcross.classList.toggle("open", state === "find-across");

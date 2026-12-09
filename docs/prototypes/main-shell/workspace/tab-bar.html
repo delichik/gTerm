@@ -264,16 +264,15 @@
     <span>State:</span>
     <button type="button" data-state="default" aria-pressed="true" title="Default">Default</button>
     <button type="button" data-state="renaming" aria-pressed="false" title="Renaming tab">Renaming tab</button>
-    <button type="button" data-state="switched-sftp" aria-pressed="false" title="After Switch→SFTP">After Switch→SFTP</button>
   </div>
 
   <div class="stage">
     <div class="board" id="board">
-      <div class="board-label">TabBar · modes: new | terminal | sftp（同一标签切换模式，不是另开标签）</div>
+      <div class="board-label">TabBar · modes: terminal | new（已移除独立 SFTP 标签；文件传输走底部 SFTP Dock 面板）</div>
       <div class="tabbar" role="tablist" aria-label="TabBar" id="tabbar">
         <button type="button" class="tab" data-id="t1" data-mode="terminal" data-origin="user" data-icon="default" data-ctx="tab" aria-pressed="true" title="edge-01"><span class="sess-ico" data-icon="default" title="session.icon · Default">S</span><span class="name">edge-01</span><span class="mode-chip" title="tab mode">TERM</span></button>
         <button type="button" class="tab" data-id="t2" data-mode="terminal" data-origin="ai" data-icon="default" data-ctx="tab" aria-pressed="false" title="ai-probe (AI)"><span class="sess-ico" data-icon="default" title="session.icon · Default">S</span><span class="name">ai-probe</span><span class="ai-chip" title="Created by AI">AI</span><span class="mode-chip" title="tab mode">TERM</span></button>
-        <button type="button" class="tab" data-id="t3" data-mode="sftp" data-origin="user" data-icon="custom" data-ctx="tab" aria-pressed="false" title="jump-host"><span class="sess-ico" data-icon="custom" title="session.icon · Custom">★</span><span class="name">jump-host</span><span class="mode-chip" title="tab mode">SFTP</span></button>
+        <button type="button" class="tab" data-id="t3" data-mode="terminal" data-origin="user" data-icon="custom" data-ctx="tab" aria-pressed="false" title="jump-host"><span class="sess-ico" data-icon="custom" title="session.icon · Custom">★</span><span class="name">jump-host</span><span class="mode-chip" title="tab mode">TERM</span></button>
         <button type="button" class="tab" data-id="t4" data-mode="new" data-origin="user" data-icon="qc" data-ctx="tab" aria-pressed="false" title="New Tab"><span class="sess-ico" data-icon="qc" title="New Tab">+</span><span class="name">New Tab</span><span class="mode-chip" title="tab mode">NEW</span></button>
         <span class="tab-spacer" aria-hidden="true"></span>
       </div>
@@ -282,16 +281,13 @@
 
   <p class="anno-ref" id="ctxAnno" aria-live="polite">
     Active tab mode drives content: <a href="terminal.html">terminal</a> /
-    <a href="sftp.html">sftp</a> /
     <a href="quick-connect.html">quick-connect</a>.
-    <strong>Switch to SFTP / Terminal</strong> = <em>原标签改 mode</em>（同 id，不新开标签）。
-    Open SFTP（Session 菜单）才可能新建独立 SFTP 标签。分屏见 <a href="split.html">split</a>（每叶各自 TabBar）。
+    <strong>SFTP 已改为 ToolDock 面板</strong>（默认 <code>BottomLeft</code>，通过终端右键「Transfer Files」或 <code>Ctrl+Shift+S</code> 打开，见 <a href="../tool-dock.html">tool-dock</a> 与 <a href="sftp.html">sftp</a>）。分屏见 <a href="split.html">split</a>（每叶各自 TabBar）。
   </p>
 
   <div class="legend">
-    <strong>三种 mode</strong> — <code>new</code>（New Tab / QC）· <code>terminal</code> · <code>sftp</code>；共享同一套标签条、关闭、拖拽、分屏。<br>
-    <strong>Switch</strong> — Terminal↔SFTP 是<strong>同一标签</strong>改 mode（保留 SSH transport）；不要画成两个并列标签互切。<br>
-    <strong>session.icon</strong> — Terminal / SFTP 标签显示会话图标（与 <a href="../panels/sessions.html">panels/sessions</a> 同套）；New Tab 用 <code>+</code>。mode chip（TERM/SFTP/NEW）仅本原型标明状态。<br>
+    <strong>两种 mode</strong> — <code>terminal</code> · <code>new</code>（New Tab / QC）；共享同一套标签条、关闭、拖拽、分屏。已移除 <code>mode=sftp</code> 与 <code>Switch to SFTP / Terminal</code>。<br>
+    <strong>session.icon</strong> — Terminal 标签显示会话图标（与 <a href="../panels/sessions.html">panels/sessions</a> 同套）；New Tab 用 <code>+</code>。mode chip（TERM/NEW）仅本原型标明状态。<br>
     <strong>AI origin</strong> — MCP/AI 创建的连接在名称旁显示实心 <code>AI</code> 标志（用户创建的不显示）。见 Settings → <a href="../../settings/sections/mcp.html">MCP</a>。<br>
     <strong>Inline rename</strong> — 右键 Rename Tab → 原地改名（图标与 mode / AI 标志保留）。Demo 态钉住输入；产品路径 Enter/blur 提交、Esc 取消。
   </div>
@@ -338,19 +334,12 @@
       }
 
       function modeLabel(mode) {
-        return mode === "sftp" ? "SFTP" : mode === "new" ? "NEW" : "TERM";
+        return mode === "new" ? "NEW" : "TERM";
       }
 
       function syncModeChip(tab) {
         var chip = tab.querySelector(".mode-chip");
         if (chip) chip.textContent = modeLabel(tab.getAttribute("data-mode"));
-      }
-
-      function setTabMode(tab, mode) {
-        if (!tab || mode === "new") return;
-        tab.setAttribute("data-mode", mode);
-        syncModeChip(tab);
-        updateAnno(tab);
       }
 
       function updateAnno(tab) {
@@ -359,13 +348,12 @@
         var mode = tab.getAttribute("data-mode");
         var name = (tab.querySelector(".name") || {}).textContent || "";
         var content =
-          mode === "sftp" ? '<a href="sftp.html">sftp.html</a>' :
           mode === "new" ? '<a href="quick-connect.html">quick-connect.html</a>' :
           '<a href="terminal.html">terminal.html</a>';
         anno.innerHTML =
           'Active: <strong>' + name + '</strong> · mode=<code>' + mode + '</code> → content ' + content + '. ' +
-          '<strong>Switch to SFTP / Terminal</strong> = 原标签改 mode（同 id）。' +
-          ' Open SFTP（Session 菜单）可另建 SFTP 标签。分屏：<a href="split.html">split.html</a>（每叶自有 TabBar）。';
+          '<strong>SFTP 为 ToolDock 面板</strong>（默认 BottomLeft，终端右键 Transfer Files 打开，见 <a href="../tool-dock.html">tool-dock.html</a>）。' +
+          ' 分屏：<a href="split.html">split.html</a>（每叶自有 TabBar）。';
       }
 
       function tabCtxHtml(tab) {
@@ -378,21 +366,14 @@
           menuBtn("Close Right", "close-right") +
           menuBtn("Close All", "close-all") +
           '<hr class="sep">';
-        if (mode === "terminal" || mode === "sftp") {
+        if (mode === "terminal") {
           html += menuBtn("Reconnect", "reconnect") +
             menuBtn("Disconnect", "disconnect") +
-            '<hr class="sep">';
-          if (mode === "terminal") {
-            html += menuBtn("Sync Input for This Tab", "sync-input") +
-              menuBtn("Switch to SFTP", "switch-sftp");
-          } else {
-            html += menuBtn("Switch to Terminal", "switch-term");
-          }
+            '<hr class="sep">' +
+            menuBtn("Sync Input for This Tab", "sync-input");
         } else {
           html += menuBtn("Reconnect", "reconnect", true) +
-            menuBtn("Disconnect", "disconnect", true) +
-            menuBtn("Switch to SFTP", "switch-sftp", true) +
-            menuBtn("Switch to Terminal", "switch-term", true);
+            menuBtn("Disconnect", "disconnect", true);
         }
         html += '<hr class="sep">' +
           menuBtn("Split Right", "split-right") +
@@ -492,19 +473,7 @@
         var edge = document.querySelector('.tab[data-id="t1"]');
         if (state === "default") {
           if (renameState) endInlineRename(false);
-          if (edge) {
-            setTabMode(edge, "terminal");
-            setActiveTab(edge);
-          }
-          return;
-        }
-        if (state === "switched-sftp") {
-          if (renameState) endInlineRename(false);
-          if (edge) {
-            setTabMode(edge, "sftp");
-            setActiveTab(edge);
-            showToast("edge-01 · mode → sftp（同一标签）");
-          }
+          if (edge) setActiveTab(edge);
           return;
         }
         if (state === "renaming") {
@@ -563,18 +532,6 @@
         if (act === "rename") {
           beginInlineRename(ctxTarget, { sticky: false });
           showToast("Rename Tab — inline input");
-          return;
-        }
-        if (act === "switch-sftp") {
-          setTabMode(ctxTarget, "sftp");
-          setActiveTab(ctxTarget);
-          showToast("Switch to SFTP · 同一标签改 mode");
-          return;
-        }
-        if (act === "switch-term") {
-          setTabMode(ctxTarget, "terminal");
-          setActiveTab(ctxTarget);
-          showToast("Switch to Terminal · 同一标签改 mode");
           return;
         }
         if (act === "split-right" || act === "split-down") {
