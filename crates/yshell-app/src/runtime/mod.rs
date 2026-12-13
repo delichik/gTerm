@@ -310,6 +310,7 @@ impl AppRuntime {
             sftp_session: SftpSessionLifecycle::Disconnected { session_key: None },
             sftp_live: BTreeMap::new(),
             sftp_tab_states: BTreeMap::new(),
+            sftp_live_tab_id: None,
             default_local_dir: default_local_dir.clone(),
             sftp_listing_pending: false,
             remote_edit_session: None,
@@ -700,6 +701,8 @@ pub struct AppRuntime {
     /// switching focus parks the current tab and restores the next one. Split
     /// panes render non-focused SFTP tabs from these parked snapshots.
     pub(crate) sftp_tab_states: BTreeMap<String, sftp::SftpTabState>,
+    /// Tab id currently owning the live `sftp_*` mirror fields (`None` when unlinked or hidden).
+    pub(crate) sftp_live_tab_id: Option<String>,
     /// Default directory for a freshly created SFTP tab's local column.
     pub(crate) default_local_dir: PathBuf,
     /// Tab activate deferred the first listing for a session; drain on tick.
@@ -1069,6 +1072,7 @@ impl fmt::Debug for AppRuntime {
                 &self.sftp_live.keys().cloned().collect::<Vec<_>>(),
             )
             .field("sftp_listing_pending", &self.sftp_listing_pending)
+            .field("sftp_live_tab_id", &self.sftp_live_tab_id)
             .field("remote_edit_session", &self.remote_edit_session)
             .field("transfer_queue", &self.transfer_queue)
             .field("next_transfer_ordinal", &self.next_transfer_ordinal)

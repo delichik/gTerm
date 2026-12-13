@@ -1420,9 +1420,24 @@ pub(crate) fn compute_panel_layout(
         0.0
     };
 
-    let center_x = STRIPE_WIDTH + left_effective_width;
-    let center_width =
-        (area_width - 2.0 * STRIPE_WIDTH - left_effective_width - right_effective_width).max(0.0);
+    let left_handle = if left_effective_width >= 160.0 {
+        PANEL_HANDLE_HEIGHT
+    } else {
+        0.0
+    };
+    let right_handle = if right_effective_width >= 160.0 {
+        PANEL_HANDLE_HEIGHT
+    } else {
+        0.0
+    };
+    let center_x = STRIPE_WIDTH + left_effective_width + left_handle;
+    let center_width = (area_width
+        - 2.0 * STRIPE_WIDTH
+        - left_effective_width
+        - left_handle
+        - right_effective_width
+        - right_handle)
+        .max(0.0);
 
     let max_bottom_h = (area_height - WORKSPACE_MIN_HEIGHT).max(0.0);
     let bottom_effective_height = if bottom_open {
@@ -1737,11 +1752,23 @@ impl AppRuntime {
                 (pointer_pos / total).clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
             }
             PanelSide::Bottom => {
-                let center_x = STRIPE_WIDTH + view.left_effective_width;
+                let left_handle = if view.left_effective_width >= 160.0 {
+                    PANEL_HANDLE_HEIGHT
+                } else {
+                    0.0
+                };
+                let right_handle = if view.right_effective_width >= 160.0 {
+                    PANEL_HANDLE_HEIGHT
+                } else {
+                    0.0
+                };
+                let center_x = STRIPE_WIDTH + view.left_effective_width + left_handle;
                 let center_w = (self.panel_area_width
                     - 2.0 * STRIPE_WIDTH
                     - view.left_effective_width
+                    - left_handle
                     - view.right_effective_width
+                    - right_handle
                     - PANEL_HANDLE_HEIGHT)
                     .max(1.0);
                 ((pointer_pos - center_x) / center_w).clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
@@ -1920,8 +1947,9 @@ mod tests {
         let mut model = PanelLayoutModel::from_layout(&LayoutProfile::default());
         model.show_panel(PanelId::Sftp);
         let single_view = compute_panel_layout(model.layout(), 1440.0, 800.0, None);
-        let center_x = STRIPE_WIDTH + single_view.left_effective_width;
-        let center_w = 1440.0 - 2.0 * STRIPE_WIDTH - single_view.left_effective_width;
+        let center_x = STRIPE_WIDTH + single_view.left_effective_width + PANEL_HANDLE_HEIGHT;
+        let center_w =
+            1440.0 - 2.0 * STRIPE_WIDTH - single_view.left_effective_width - PANEL_HANDLE_HEIGHT;
         let sftp_single = single_view.frame(PanelId::Sftp).expect("sftp frame");
         assert_eq!(sftp_single.x, center_x);
         assert_eq!(sftp_single.width, center_w);

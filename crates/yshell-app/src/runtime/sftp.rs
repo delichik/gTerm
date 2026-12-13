@@ -73,9 +73,10 @@ impl AppRuntime {
             .is_some_and(|runtime| !runtime.is_local())
     }
 
-    /// Whether the SFTP Dock panel is currently open and linked to `tab_id`.
+    /// Whether `tab_id` owns a live SFTP view right now (either legacy SFTP tab or D40 SFTP Dock open on an SSH tab).
     pub(crate) fn sftp_dock_linked_for(&self, tab_id: &str) -> bool {
-        self.panel_visible(yshell_config::PanelId::Sftp) && self.tab_supports_sftp(tab_id)
+        self.is_sftp_tab(tab_id)
+            || (self.panel_visible(yshell_config::PanelId::Sftp) && self.tab_supports_sftp(tab_id))
     }
 
     fn sftp_tab_session_key(&self, tab_id: &str) -> Option<String> {
@@ -185,12 +186,18 @@ impl AppRuntime {
         self.local_pane = state.local.clone();
     }
 
-    /// Parks the focused tab's live SFTP mirrors into `sftp_tab_states`.
+    /// Parks the currently-live tab's SFTP mirrors into `sftp_tab_states`.
+    ///
+    /// Uses `sftp_live_tab_id` instead of `active_tab_id` so unlinked/hidden
+    /// mirrors can never overwrite another tab's parked SFTP state.
     pub(crate) fn park_active_sftp_tab(&mut self) {
-        let Some(tab_id) = self.active_tab_id.clone() else {
+        let Some(tab_id) = self.sftp_live_tab_id.clone() else {
             return;
         };
-        if !self.tab_supports_sftp(&tab_id) || !self.sftp_tab_states.contains_key(&tab_id) {
+        if !self.sftp_tab_states.contains_key(&tab_id) {
+            return;
+        }
+        if !self.is_sftp_tab(&tab_id) && !self.tab_supports_sftp(&tab_id) {
             return;
         }
         let state = self.capture_live_sftp_state();
@@ -203,7 +210,19 @@ impl AppRuntime {
             return false;
         };
         self.apply_sftp_tab_state(&state);
+        self.sftp_live_tab_id = Some(tab_id.to_owned());
         true
+    }
+
+    fn clear_unlinked_sftp_mirrors(&mut self) {
+        self.sftp_live_tab_id = None;
+        self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
+        self.sftp_listing = SftpListingState::RefreshNeedsSession;
+        self.sftp_entries.clear();
+        self.sftp_selected_index = None;
+        self.sftp_selection.clear();
+        self.sftp_selection_anchor = None;
+        self.sftp_listing_pending = false;
     }
 
     /// Called when the SFTP Dock panel transitions between visible and hidden.
@@ -212,6 +231,7 @@ impl AppRuntime {
             self.refresh_active_view_mirrors();
         } else {
             self.park_active_sftp_tab();
+            self.sftp_live_tab_id = None;
             self.sftp_listing_pending = false;
         }
     }
@@ -226,34 +246,54 @@ impl AppRuntime {
     /// the active SSH terminal's SFTP view when the SFTP Dock panel is visible.
     pub(crate) fn refresh_active_view_mirrors(&mut self) {
         let Some(tab_id) = self.active_tab_id.clone() else {
-            self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
-            self.sftp_listing = SftpListingState::RefreshNeedsSession;
-            self.sftp_listing_pending = false;
+            self.park_active_sftp_tab();
+            self.clear_unlinked_sftp_mirrors();
             return;
         };
         if self.sftp_dock_linked_for(&tab_id) {
-            self.ensure_sftp_tab_state(&tab_id);
-            self.restore_sftp_tab(&tab_id);
+            if self.sftp_live_tab_id.as_deref() != Some(tab_id.as_str()) {
+                self.park_active_sftp_tab();
+                self.ensure_sftp_tab_state(&tab_id);
+                self.restore_sftp_tab(&tab_id);
+            }
             if let Some(session_key) = self.sftp_tab_session_key(&tab_id) {
                 let _ = self.sync_sftp_lifecycle_for_session(&session_key, false);
                 let connected = self
                     .sessions
                     .get(&session_key)
                     .is_some_and(|runtime| runtime.state == yshell_core::SessionState::Connected);
-                if connected && matches!(self.sftp_listing, SftpListingState::ConnectReal) {
+                if connected
+                    && matches!(
+                        self.sftp_listing,
+                        SftpListingState::ConnectReal
+                            | SftpListingState::SyncDisconnected
+                            | SftpListingState::RefreshNeedsSession
+                    )
+                {
+                    self.sftp_listing = SftpListingState::ConnectReal;
                     self.sftp_listing_pending = true;
+                    if self.sftp_control_handle().is_some() {
+                        self.submit_pending_sftp_listing();
+                    }
                 }
             }
         } else {
-            self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
-            self.sftp_listing = SftpListingState::RefreshNeedsSession;
-            self.sftp_listing_pending = false;
+            self.park_active_sftp_tab();
+            self.clear_unlinked_sftp_mirrors();
+            if self.tab_supports_sftp(&tab_id) {
+                if let Some(session_key) = self.sftp_tab_session_key(&tab_id) {
+                    let _ = self.sync_sftp_lifecycle_for_session(&session_key, false);
+                }
+            }
         }
     }
 
     /// Drops the parked state and live client when a tab closes.
     pub(crate) fn drop_sftp_tab_state(&mut self, tab_id: &str) {
         self.sftp_tab_states.remove(tab_id);
+        if self.sftp_live_tab_id.as_deref() == Some(tab_id) {
+            self.sftp_live_tab_id = None;
+        }
         if let Some(session_key) = self.sftp_tab_session_key(tab_id) {
             self.drop_sftp_live_client_for(&session_key);
         }
@@ -276,9 +316,29 @@ impl AppRuntime {
     pub(crate) fn mark_sftp_tab_connected(&mut self, tab_id: &str, session_key: &str) {
         if self.active_tab_id.as_deref() == Some(tab_id) && self.sftp_dock_linked_for(tab_id) {
             self.ensure_sftp_tab_state(tab_id);
-            let _ = self.sync_sftp_lifecycle_for_session(session_key, true);
+            if self.sftp_live_tab_id.as_deref() != Some(tab_id) {
+                self.restore_sftp_tab(tab_id);
+            }
+            if matches!(
+                self.sftp_listing,
+                SftpListingState::SyncDisconnected
+                    | SftpListingState::RefreshNeedsSession
+                    | SftpListingState::ConnectReal
+            ) {
+                self.sftp_listing = SftpListingState::ConnectReal;
+            }
+            if self.sftp_control_handle().is_some() {
+                let _ = self.sync_sftp_lifecycle_for_session(session_key, false);
+                self.sftp_listing_pending = true;
+                self.submit_pending_sftp_listing();
+            } else {
+                let _ = self.sync_sftp_lifecycle_for_session(session_key, true);
+            }
             self.park_active_sftp_tab();
             return;
+        }
+        if self.active_tab_id.as_deref() == Some(tab_id) {
+            let _ = self.sync_sftp_lifecycle_for_session(session_key, false);
         }
         if let Some(state) = self.sftp_tab_states.get_mut(tab_id) {
             state.session = SftpSessionLifecycle::Ready {
@@ -1051,13 +1111,14 @@ impl AppRuntime {
         if !refresh_listing {
             return SftpListingPlan::Resolved(self.sftp_session.legacy_status_text());
         }
-        // Unit tests use a fake shell and have no app-owned SSH transport; do
-        // not attempt a real TCP/SSH connection to the fixture host.
+        // Unit tests without an SFTP control worker use a fake shell and have
+        // no app-owned SSH transport; do not attempt a real TCP/SSH connection.
         #[cfg(test)]
-        if self
-            .sessions
-            .get(session_key)
-            .is_some_and(|runtime| runtime.is_sftp() && runtime.transport.is_none())
+        if self.sftp_control_handle().is_none()
+            && self
+                .sessions
+                .get(session_key)
+                .is_some_and(|runtime| runtime.transport.is_none())
         {
             self.sftp_listing = SftpListingState::EmptyDirectory;
             self.sftp_listing_pending = false;
@@ -1351,6 +1412,7 @@ impl AppRuntime {
             Ok(listing) => self.apply_sftp_listing_load(listing),
             Err(error) => self.apply_sftp_listing_failure(session_key, error),
         };
+        self.park_active_sftp_tab();
         self.record_sftp_refresh_status(text);
         true
     }
@@ -1423,7 +1485,11 @@ impl AppRuntime {
             self.sftp_listing_pending = false;
             return;
         };
-        let Some(session_key) = self.active_session_id.clone() else {
+        let Some(session_key) = self
+            .active_session_id
+            .clone()
+            .or_else(|| self.sftp_tab_session_key(&active_tab_id))
+        else {
             self.sftp_listing_pending = false;
             self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
             self.sftp_listing = SftpListingState::RefreshNeedsSession;
@@ -2151,5 +2217,52 @@ mod tests {
             runtime.sftp_listing,
             SftpListingState::RefreshNeedsSession
         ));
+    }
+
+    #[test]
+    fn sftp_dock_auto_links_on_show_and_preserves_state_while_hidden() {
+        use yshell_config::{FolderProfile, PanelId, SessionProfile};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+        let mut root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+        root.sessions
+            .push(SessionProfile::new("saved-0", "Server 0", "example.com"));
+        runtime.config_document.folders.push(root);
+        let first_proj = runtime.open_saved_session("saved-0").expect("open saved 0");
+        let tab0 = first_proj.active_tab_id.clone();
+
+        // Connected D38 terminal (transport is None on Host) allows Transfer Files.
+        assert!(runtime.tab_supports_sftp(&tab0));
+        assert!(first_proj.active_tab_can_switch_to_sftp);
+        assert!(first_proj.sftp_available);
+        assert!(runtime.tab_can_switch_to_sftp(&tab0));
+        assert!(!runtime.panel_visible(PanelId::Sftp));
+        assert_eq!(runtime.sftp_live_tab_id, None);
+
+        // Toggling SFTP dock visible auto-links tab0 and prepares SFTP.
+        runtime.toggle_sftp_panel().expect("show sftp dock");
+        assert!(runtime.panel_visible(PanelId::Sftp));
+        assert_eq!(runtime.sftp_live_tab_id.as_deref(), Some(tab0.as_str()));
+        assert!(runtime.sftp_ready_session_key().is_some());
+
+        // Simulate a loaded directory on tab0, then hide SFTP dock.
+        runtime.apply_sftp_listing(&DirectoryListing {
+            path: "/var/log".to_owned(),
+            entries: vec![FsEntry::file("/var/log/syslog", 128)],
+        });
+        runtime.toggle_sftp_panel().expect("hide sftp dock");
+        assert!(!runtime.panel_visible(PanelId::Sftp));
+        assert_eq!(runtime.sftp_live_tab_id, None);
+
+        // Switching to a New Tab while SFTP dock is hidden must NOT clobber tab0's parked state.
+        let new_proj = runtime.open_new_tab();
+        let tab1 = new_proj.active_tab_id.clone();
+        assert_ne!(tab0, tab1);
+        runtime.activate_tab(&tab0).expect("reactivate tab0");
+        runtime.toggle_sftp_panel().expect("reopen sftp dock");
+        assert_eq!(runtime.sftp_live_tab_id.as_deref(), Some(tab0.as_str()));
+        assert_eq!(runtime.sftp_path, "/var/log");
+        assert_eq!(runtime.sftp_entries.len(), 1);
     }
 }

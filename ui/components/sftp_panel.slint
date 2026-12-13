@@ -549,10 +549,11 @@ export component SftpPanel inherits Rectangle {
     private property <int> stacked-remote-rows: clamp(
         round(floor((root.stacked-space - root.drawer-reserve-height - root.local-preferred-block - 124px) / Theme.row-height-list)),
         0, 24);
-    /// 叠放时远端栏高度（无内嵌本地栏时吃满剩余空间，并扣掉与抽屉之间的间隔；
-    /// 旧实现漏扣这个 4px，抽屉底边会被 SftpPanel 的 clip 裁掉一条）。
+    /// 叠放时远端栏高度（无内嵌本地栏时吃满剩余空间；仅显示抽屉时扣掉 4px 间隔）。
     private property <length> stacked-remote-height: !root.show-local
-        ? max(0px, root.content-space - root.drawer-reserve-height - Theme.spacing-4)
+        ? (root.show-transfers
+            ? max(0px, root.content-space - root.drawer-reserve-height - Theme.spacing-4)
+            : root.content-space)
         : 124px + Theme.row-height-list * root.stacked-remote-rows;
     /// 本地栏高度 = 剩余高度（紧凑态下限 48px；放不下时归零，见 stacked-remote-fits）。
     /// PANEL-2：不再用 `max(local-min-block, …)` 强行抬高——低高度下让本地栏
@@ -723,6 +724,7 @@ export component SftpPanel inherits Rectangle {
                     path-text <=> root.path-text;
                     focus-requested => { pane_scope.focus(); }
                     refresh => { root.refresh(); }
+                    retry => { root.refresh(); }
                     open-path(path) => { root.open-path(path); }
                     open-crumb(index) => { root.open-crumb(index); }
                     sort-by(column) => { root.sort-by(column); }
@@ -782,6 +784,7 @@ export component SftpPanel inherits Rectangle {
                 path-text <=> root.path-text;
                 focus-requested => { pane_scope.focus(); }
                 refresh => { root.refresh(); }
+                retry => { root.refresh(); }
                 open-path(path) => { root.open-path(path); }
                 open-crumb(index) => { root.open-crumb(index); }
                 sort-by(column) => { root.sort-by(column); }

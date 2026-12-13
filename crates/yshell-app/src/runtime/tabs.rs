@@ -240,9 +240,8 @@ impl AppRuntime {
         }
         self.refresh_terminal_search_for_active_session();
         let title = self.tab_display_title(tab_id);
-        let Some(session_id) = session_id else {
-            self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
-            self.sftp_listing = SftpListingState::RefreshNeedsSession;
+        let Some(_session_id) = session_id else {
+            self.refresh_active_view_mirrors();
             self.set_status_kind(
                 "tab-activated-new",
                 format!("Activated tab `{title}`."),
@@ -251,38 +250,23 @@ impl AppRuntime {
             );
             return Ok(self.projection());
         };
-        if self.tabs[index].is_sftp() {
-            self.restore_sftp_tab(tab_id);
-            let sftp_status = self.sync_sftp_lifecycle_for_session(&session_id, false);
-            if matches!(self.sftp_listing, SftpListingState::ConnectReal) {
-                // First activation of this SFTP tab: defer the listing to the
-                // next UI tick so tab switching stays instant.
-                self.sftp_listing_pending = true;
-                self.set_status_kind(
-                    "tab-activated-loading-sftp",
-                    format!("Activated tab `{title}`. {sftp_status} Loading SFTP listing…"),
-                    title,
-                    String::new(),
-                );
-            } else {
-                self.set_status_kind(
-                    "tab-activated",
-                    format!("Activated tab `{title}`. {sftp_status}"),
-                    title,
-                    String::new(),
-                );
-            }
-            return Ok(self.projection());
+        self.refresh_active_view_mirrors();
+        if self.is_sftp_listing_loading() {
+            let sftp_status = self.sftp_session.legacy_status_text();
+            self.set_status_kind(
+                "tab-activated-loading-sftp",
+                format!("Activated tab `{title}`. {sftp_status} Loading SFTP listing…"),
+                title,
+                String::new(),
+            );
+        } else {
+            self.set_status_kind(
+                "tab-activated",
+                format!("Activated tab `{title}`."),
+                title,
+                String::new(),
+            );
         }
-        // Terminal/New Tab pages no longer show the docked SFTP panel.
-        self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
-        self.sftp_listing = SftpListingState::RefreshNeedsSession;
-        self.set_status_kind(
-            "tab-activated",
-            format!("Activated tab `{title}`."),
-            title,
-            String::new(),
-        );
         Ok(self.projection())
     }
 
@@ -861,6 +845,7 @@ impl AppRuntime {
             self.active_session_id = self
                 .tab_index(tab_id)
                 .and_then(|index| self.tabs[index].session_id().map(str::to_owned));
+            self.refresh_active_view_mirrors();
         }
         for id in [tab_id, neighbor.as_str()] {
             if let Some(index) = self.tab_index(id) {
@@ -1153,6 +1138,7 @@ impl AppRuntime {
             self.active_session_id = self
                 .tab_index(&active_tab)
                 .and_then(|index| self.tabs[index].session_id().map(str::to_owned));
+            self.refresh_active_view_mirrors();
         }
         for tab_id in [&active_tab, &neighbor] {
             if let Some(index) = self.tab_index(tab_id) {
@@ -1280,19 +1266,7 @@ impl AppRuntime {
                 self.active_session_id = self
                     .tab_index(tab_id)
                     .and_then(|index| self.tabs[index].session_id().map(str::to_owned));
-                if self.is_sftp_tab(tab_id) {
-                    self.restore_sftp_tab(tab_id);
-                    if let Some(session_key) = self.active_session_id.clone() {
-                        let _ = self.sync_sftp_lifecycle_for_session(&session_key, false);
-                        if matches!(self.sftp_listing, SftpListingState::ConnectReal) {
-                            self.sftp_listing_pending = true;
-                        }
-                    }
-                } else {
-                    self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
-                    self.sftp_listing = SftpListingState::RefreshNeedsSession;
-                    self.sftp_listing_pending = false;
-                }
+                self.refresh_active_view_mirrors();
             }
             self.refresh_terminal_search_for_active_session();
         }
@@ -2047,11 +2021,13 @@ impl AppRuntime {
                 self.active_session_id = Some(session_id.to_owned());
                 self.assign_tab_to_focused_pane(tab_id);
                 self.tab_menu_tab_id = None;
+                self.refresh_active_view_mirrors();
                 return;
             }
             if self.tabs[index].session_id() == Some(session_id) {
                 self.active_tab_id = Some(tab_id.to_owned());
                 self.active_session_id = Some(session_id.to_owned());
+                self.refresh_active_view_mirrors();
                 return;
             }
             // 已有的终端/SFTP 标签：旧会话回收后原地换绑（标签数量与位置不变）。

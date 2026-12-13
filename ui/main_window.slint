@@ -2785,6 +2785,7 @@ export component MainWindow inherits Window {
                     sftp-remote-edit-loading-text: root.sftp_remote_edit_loading_text;
                     sftp-spinner-phase: root.sftp_spinner_phase;
                     sftp-path-text <=> root.sftp_path_text;
+                    sftp-column-ratio: root.sftp_column_ratio;
                     local-rows: root.local_rows;
                     local-path-text: root.local_path_text;
                     local-path-separator: root.local_path_separator;
@@ -2802,6 +2803,10 @@ export component MainWindow inherits Window {
                     local-selected-name-text: root.local_selected_name_text;
                     local-selection-key: root.local_selection_key_text;
                     sftp-selection-key: root.sftp_selection_key_text;
+                    sftp-remote-inline-new-folder-visible <=> root.sftp_remote_inline_new_folder_visible;
+                    sftp-remote-inline-new-folder-text <=> root.sftp_remote_inline_new_folder_text;
+                    sftp-remote-inline-rename-index: root.sftp_remote_inline_rename_index;
+                    sftp-remote-inline-rename-text <=> root.sftp_remote_inline_rename_text;
                     transfer-rows: root.transfer_rows;
                     transfer-expanded: root.transfer_drawer_expanded;
                     transfer-total-count: root.transfer_total_count;
@@ -2827,6 +2832,25 @@ export component MainWindow inherits Window {
                     }
                     save-sftp-remote-edit() => { root.save_sftp_remote_edit(); }
                     cancel-sftp-remote-edit() => { root.cancel_sftp_remote_edit(); }
+                    sftp-remote-inline-new-folder-commit(text) => {
+                        root.create_sftp_folder(text);
+                        root.sftp_remote_inline_new_folder_visible = false;
+                        root.sftp_remote_inline_new_folder_text = "";
+                    }
+                    sftp-remote-inline-new-folder-cancel() => {
+                        root.sftp_remote_inline_new_folder_visible = false;
+                        root.sftp_remote_inline_new_folder_text = "";
+                    }
+                    sftp-remote-inline-rename-commit(text) => {
+                        root.rename_sftp_selected(text);
+                        root.sftp_remote_inline_rename_index = -1;
+                        root.sftp_remote_inline_rename_text = "";
+                    }
+                    sftp-remote-inline-rename-cancel() => {
+                        root.sftp_remote_inline_rename_index = -1;
+                        root.sftp_remote_inline_rename_text = "";
+                    }
+                    sftp-column-ratio-changed(ratio) => { root.sftp_column_ratio_changed(ratio); }
                     local-toggle-collapsed() => { root.local_toggle_collapsed(); }
                     local-up() => { root.local_up(); }
                     local-home() => { root.local_home(); }

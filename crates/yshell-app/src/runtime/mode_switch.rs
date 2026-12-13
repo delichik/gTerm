@@ -46,7 +46,7 @@ impl AppRuntime {
         }
         self.sessions
             .get(session_key)
-            .is_some_and(|runtime| !runtime.is_local() && runtime.transport.is_some())
+            .is_some_and(|runtime| !runtime.is_local())
     }
 
     /// Whether a tab can switch to Terminal right now.

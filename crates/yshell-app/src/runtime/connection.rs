@@ -493,7 +493,14 @@ impl AppRuntime {
         // Do not eagerly list SFTP on (re)connect: the synchronous test shell has no
         // SSH/SFTP backend, and a real list can block the UI thread. Mark the
         // lifecycle ready and let the SFTP panel request its listing on demand.
-        let sftp_status = self.sync_sftp_lifecycle_for_session(session_key, false);
+        let sftp_status = if shell_connected {
+            if let Some(tab_id) = self.sftp_tab_id_for_session(session_key) {
+                self.mark_sftp_tab_connected(&tab_id, session_key);
+            }
+            self.sftp_session.legacy_status_text()
+        } else {
+            self.sync_sftp_lifecycle_for_session(session_key, false)
+        };
         let host_text = self
             .sessions
             .get(session_key)
@@ -617,11 +624,15 @@ impl AppRuntime {
                 self.pending_auth_prompt = None;
             }
         }
-        let sftp_status = if sftp_mode {
+        let sftp_status = if sftp_mode || shell_connected {
             if let Some(tab_id) = self.sftp_tab_id_for_session(session_key) {
                 self.mark_sftp_tab_connected(&tab_id, session_key);
             }
-            self.sftp_session.legacy_status_text()
+            if sftp_mode {
+                self.sftp_session.legacy_status_text()
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
@@ -1613,7 +1624,14 @@ impl AppRuntime {
         let logging_notice = runtime.take_logging_notice();
         self.sessions.insert(session_key.clone(), runtime);
         self.attach_or_bind_runtime_tab(reuse_tab_id.as_deref(), &tab_id_text, &session_key, false);
-        let sftp_status = self.sync_sftp_lifecycle_for_session(&session_key, false);
+        let sftp_status = if connected_now {
+            if let Some(tab_id) = self.sftp_tab_id_for_session(&session_key) {
+                self.mark_sftp_tab_connected(&tab_id, &session_key);
+            }
+            self.sftp_session.legacy_status_text()
+        } else {
+            self.sync_sftp_lifecycle_for_session(&session_key, false)
+        };
         // D15：用户向的连接状态文案（kind 供 Slint 侧 @tr 模板映射）。
         let (kind, base_text) = if shell_open_error.is_some() {
             if password_retry {
