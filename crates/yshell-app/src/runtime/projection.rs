@@ -1044,6 +1044,9 @@ impl AppRuntime {
                 self.settings_terminal_multi_line_paste,
             ),
             settings_terminal_auto_copy: self.settings_terminal_auto_copy,
+            settings_terminal_wide_line_mode_index: settings::wide_line_mode_index(
+                self.settings_terminal_wide_line_mode,
+            ),
             settings_sftp_show_hidden: self.settings_sftp_draft.show_hidden,
             settings_sftp_conflict_index: self.settings_sftp_draft.conflict_index(),
             settings_sftp_editor_options,
@@ -2689,6 +2692,7 @@ pub struct AppProjection {
     pub settings_terminal_right_click_index: i32,
     pub settings_terminal_multi_line_paste_index: i32,
     pub settings_terminal_auto_copy: bool,
+    pub settings_terminal_wide_line_mode_index: i32,
     /// D33 SFTP defaults draft.
     pub settings_sftp_show_hidden: bool,
     pub settings_sftp_conflict_index: i32,

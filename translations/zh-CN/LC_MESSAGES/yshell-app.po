@@ -3160,6 +3160,26 @@ msgctxt "SettingsDialog"
 msgid "Max cells"
 msgstr "最大单元格数"
 
+#: ui/pages/settings.slint:644
+msgctxt "SettingsDialog"
+msgid "Wide lines"
+msgstr "超宽行"
+
+#: ui/pages/settings.slint:648
+msgctxt "SettingsDialog"
+msgid "Truncate"
+msgstr "截断显示"
+
+#: ui/pages/settings.slint:648
+msgctxt "SettingsDialog"
+msgid "Wrap"
+msgstr "自动换行"
+
+#: ui/pages/settings.slint:657
+msgctxt "SettingsDialog"
+msgid "Choose whether wider historical output truncates or wraps to fit."
+msgstr "选择比当前窗口更宽的历史输出是截断显示还是自动换行。"
+
 #: ui/pages/settings.slint:645 ui/pages/settings.slint:646
 msgctxt "SettingsDialog"
 msgid "Reset defaults"

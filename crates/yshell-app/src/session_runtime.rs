@@ -14,8 +14,8 @@ use yshell_ssh::{
     AuthMethod, HostKeyPolicy, PtySize, ShellSession, SshConnectionConfig, SshTransport,
 };
 use yshell_terminal::{
-    GridPoint, SearchMatch, SearchQuery, SelectionRange, TerminalGrid, TerminalParser,
-    TerminalSnapshot, DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS,
+    GridPoint, SearchMatch, SearchQuery, SelectionRange, TerminalCell, TerminalGrid,
+    TerminalParser, TerminalSnapshot, DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS,
 };
 
 use crate::runtime::{config_host_key_policy_to_runtime, TerminalAppearance};
@@ -150,6 +150,8 @@ pub struct SessionRuntime {
     pty_force_resync: bool,
     /// Absolute grid line at the last terminal input (MCP `since_input` start).
     pub(crate) mcp_output_watermark: Option<usize>,
+    /// Mirror `[ui] terminal_wide_line_mode == Wrap` for grid resizes and resets.
+    wrap_wide_lines: bool,
 }
 
 impl SessionRuntime {
@@ -196,6 +198,7 @@ impl SessionRuntime {
             connection_in_flight: false,
             pty_force_resync: false,
             mcp_output_watermark: None,
+            wrap_wide_lines: false,
         };
         runtime.log_runtime_event("Quick Connect accepted. Preparing runtime session.");
         runtime
@@ -253,6 +256,7 @@ impl SessionRuntime {
             connection_in_flight: false,
             pty_force_resync: false,
             mcp_output_watermark: None,
+            wrap_wide_lines: false,
         };
         runtime.log_runtime_event("Saved session loaded into runtime inventory.");
         runtime
@@ -309,6 +313,7 @@ impl SessionRuntime {
             connection_in_flight: false,
             pty_force_resync: false,
             mcp_output_watermark: None,
+            wrap_wide_lines: false,
         };
         // 本地 shell 已由调用方 spawn 并确认连接；`attach_shell_session` 同时置位
         // `pty_force_resync`，让下一次视口同步把真实窗口尺寸推给 PTY。
@@ -359,6 +364,7 @@ impl SessionRuntime {
             connection_in_flight: false,
             pty_force_resync: false,
             mcp_output_watermark: None,
+            wrap_wide_lines: false,
         };
         runtime.log_runtime_event("Draft session created. Waiting for connection details.");
         runtime
@@ -588,6 +594,7 @@ impl SessionRuntime {
         let (line_limit, cell_limit) = self.terminal_limits;
         self.terminal_parser = TerminalParser::new();
         self.terminal_grid = TerminalGrid::with_limits(columns, rows, line_limit, cell_limit);
+        self.terminal_grid.set_wrap_on_resize(self.wrap_wide_lines);
         self.viewport_offset = 0;
         self.selection = None;
         self.selection_anchor = None;
@@ -752,8 +759,9 @@ impl SessionRuntime {
     /// scrollback are expanded into owned buffers.
     #[must_use]
     pub fn terminal_render_snapshot(&self) -> Option<TerminalSnapshot<'_>> {
+        let columns = usize::from(self.terminal_grid.columns);
         let rows = usize::from(self.terminal_grid.rows);
-        if rows == 0 || self.terminal_grid.columns == 0 {
+        if rows == 0 || columns == 0 {
             return None;
         }
         let scrollback = self.terminal_grid.scrollback_len();
@@ -762,14 +770,19 @@ impl SessionRuntime {
         for row in 0..rows {
             let absolute = top + row;
             if absolute < scrollback {
-                lines.push(Cow::Owned(
-                    self.terminal_grid.line_cells(absolute).unwrap_or_default(),
-                ));
+                let mut cells = self.terminal_grid.line_cells(absolute).unwrap_or_default();
+                yshell_terminal::normalize_line_width(&mut cells, columns);
+                lines.push(Cow::Owned(cells));
             } else {
                 let visible_row = u16::try_from(absolute - scrollback).unwrap_or(u16::MAX);
                 lines.push(match self.terminal_grid.visible_cells(visible_row) {
-                    Some(cells) => Cow::Borrowed(cells),
-                    None => Cow::Owned(Vec::new()),
+                    Some(cells) if cells.len() == columns => Cow::Borrowed(cells),
+                    Some(cells) => {
+                        let mut normalized = cells.to_vec();
+                        yshell_terminal::normalize_line_width(&mut normalized, columns);
+                        Cow::Owned(normalized)
+                    }
+                    None => Cow::Owned(vec![TerminalCell::default(); columns]),
                 });
             }
         }
@@ -897,6 +910,16 @@ impl SessionRuntime {
         self.terminal_limits = (terminal.scrollback_lines, terminal.scrollback_max_cells);
         self.terminal_grid
             .set_scrollback_limits(terminal.scrollback_lines, terminal.scrollback_max_cells);
+        self.clamp_view_state();
+        self.frame_id = self.frame_id.wrapping_add(1);
+    }
+
+    pub fn set_wide_line_mode(&mut self, wrap: bool) {
+        if self.wrap_wide_lines == wrap {
+            return;
+        }
+        self.wrap_wide_lines = wrap;
+        self.terminal_grid.set_wrap_on_resize(wrap);
         self.clamp_view_state();
         self.frame_id = self.frame_id.wrapping_add(1);
     }
@@ -1502,5 +1525,63 @@ mod tests {
         let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
         assert_eq!(cells_text(&snapshot.lines[0]), "two");
         assert_eq!(cells_text(&snapshot.lines[1]), "three");
+    }
+
+    #[test]
+    fn render_snapshot_normalizes_mixed_width_scrollback_without_truncating_narrow_rows() {
+        let mut runtime = runtime_with_output(4, 2, "hi\na1\na2");
+        runtime.resize_shell_pty(12, 2).expect("widen grid");
+        runtime.terminal_parser.advance(
+            &mut runtime.terminal_grid,
+            b"\r\n1234567890AB\r\nnext\r\ntail",
+        );
+        runtime.resize_shell_pty(6, 2).expect("narrow grid");
+
+        runtime.scroll_terminal(10);
+        let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
+        assert!(snapshot.lines.iter().all(|line| line.len() == 6));
+        assert_eq!(snapshot.lines[0][0].grapheme, "h");
+        assert_eq!(cells_text(&snapshot.lines[0]), "hi");
+
+        // Scroll down to where the 12-col scrollback row ("1234567890AB") is visible
+        // and confirm every row is normalized to 6 cols with the wide row truncated.
+        let mut saw_truncated_wide = false;
+        for offset in 0..=runtime.terminal_grid.scrollback_len() {
+            runtime.viewport_offset = offset;
+            let snap = runtime.terminal_render_snapshot().expect("snapshot");
+            assert!(snap.lines.iter().all(|line| line.len() == 6));
+            if snap.lines.iter().any(|line| cells_text(line) == "123456") {
+                saw_truncated_wide = true;
+            }
+        }
+        assert!(
+            saw_truncated_wide,
+            "expected 12-col scrollback row truncated to 6 cols"
+        );
+    }
+
+    #[test]
+    fn set_wide_line_mode_wraps_and_unwraps_mixed_width_scrollback() {
+        let mut runtime = runtime_with_output(8, 2, "12345678\nAB\nCD");
+        runtime.resize_shell_pty(4, 2).expect("narrow grid");
+        assert_eq!(runtime.terminal_grid.scrollback_len(), 1);
+
+        runtime.scroll_terminal(5);
+        let truncated = runtime.terminal_render_snapshot().expect("truncated");
+        assert_eq!(cells_text(&truncated.lines[0]), "1234");
+        assert_eq!(truncated.lines[0].len(), 4);
+
+        runtime.set_wide_line_mode(true);
+        assert!(runtime.terminal_grid.scrollback_len() >= 2);
+        runtime.scroll_terminal(5);
+        let wrapped = runtime.terminal_render_snapshot().expect("wrapped");
+        assert_eq!(cells_text(&wrapped.lines[0]), "1234");
+        assert_eq!(cells_text(&wrapped.lines[1]), "5678");
+
+        runtime.set_wide_line_mode(false);
+        assert_eq!(runtime.terminal_grid.scrollback_len(), 1);
+        runtime.scroll_terminal(5);
+        let restored = runtime.terminal_render_snapshot().expect("restored");
+        assert_eq!(cells_text(&restored.lines[0]), "1234");
     }
 }

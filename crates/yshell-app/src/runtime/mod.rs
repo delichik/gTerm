@@ -154,7 +154,7 @@ use std::{
 };
 use yshell_config::{
     ConfigDocument, ConfigStore, KeyCatalog, LoadOutcome, MiddleClickAction, MultiLinePastePolicy,
-    PanelSide, RightClickAction, ThemeCatalog,
+    PanelSide, RightClickAction, ThemeCatalog, WideLineMode,
 };
 use yshell_core::CommandDispatcher;
 use yshell_core::CoreCommandDispatcher;
@@ -282,6 +282,7 @@ impl AppRuntime {
             settings_terminal_right_click: ui_defaults.terminal_right_click,
             settings_terminal_multi_line_paste: ui_defaults.terminal_multi_line_paste,
             settings_terminal_auto_copy: ui_defaults.terminal_auto_copy,
+            settings_terminal_wide_line_mode: ui_defaults.terminal_wide_line_mode,
             terminal_clipboard: String::new(),
             terminal_search_query: String::new(),
             terminal_search_case_sensitive: false,
@@ -658,6 +659,7 @@ pub struct AppRuntime {
     pub(crate) settings_terminal_right_click: RightClickAction,
     pub(crate) settings_terminal_multi_line_paste: MultiLinePastePolicy,
     pub(crate) settings_terminal_auto_copy: bool,
+    pub(crate) settings_terminal_wide_line_mode: WideLineMode,
     pub(crate) terminal_clipboard: String,
     pub(crate) terminal_search_query: String,
     pub(crate) terminal_search_case_sensitive: bool,

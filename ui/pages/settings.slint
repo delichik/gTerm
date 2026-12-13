@@ -244,6 +244,7 @@ export component SettingsDialog inherits Rectangle {
     in-out property <int> settings-terminal-right-click-index: 0;
     in-out property <int> settings-terminal-multi-line-paste-index: 0;
     in-out property <bool> settings-terminal-auto-copy: false;
+    in-out property <int> settings-terminal-wide-line-mode-index: 0;
     in property <string> settings-terminal-status-kind-text: "";
     in property <string> settings-terminal-status-field-text: "";
     in property <string> settings-terminal-status-value-text: "";
@@ -323,6 +324,7 @@ export component SettingsDialog inherits Rectangle {
     callback update-settings-terminal-right-click(int);
     callback update-settings-terminal-multi-line-paste(int);
     callback update-settings-terminal-auto-copy(bool);
+    callback update-settings-terminal-wide-line-mode(int);
     callback update-settings-sftp-show-hidden(bool);
     callback update-settings-sftp-conflict-action(int);
     callback update-settings-sftp-external-editor(int);
@@ -638,6 +640,23 @@ export component SettingsDialog inherits Rectangle {
                                         hint-color: (root.settings-terminal-status-kind-text == "hint"
                                             || root.settings-terminal-status-kind-text == "saved")
                                             ? Theme.text-tertiary : Theme.critical;
+                                    }
+
+                                    FormRow {
+                                        label: @tr("Wide lines");
+                                        WinComboBox {
+                                            max-width: Theme.form-field-width;
+                                            horizontal-stretch: 1;
+                                            model: [@tr("Truncate"), @tr("Wrap")];
+                                            current-index: root.settings-terminal-wide-line-mode-index;
+                                            selected(index) => {
+                                                root.settings-terminal-wide-line-mode-index = index;
+                                                root.update-settings-terminal-wide-line-mode(index);
+                                            }
+                                        }
+                                    }
+                                    FormHint {
+                                        text: @tr("Choose whether wider historical output truncates or wraps to fit.");
                                     }
 
                                     FormRow {

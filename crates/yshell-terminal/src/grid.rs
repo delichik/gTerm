@@ -30,6 +30,8 @@ struct StyleSpan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScrollbackLine {
     columns: u16,
+    wrapped_from_prev: bool,
+    trailing_wrap_pad: bool,
     text: String,
     glyph_lens: Vec<u8>,
     glyph_widths: Vec<u8>,
@@ -38,8 +40,18 @@ struct ScrollbackLine {
 
 impl ScrollbackLine {
     fn compress(cells: &[TerminalCell]) -> Self {
+        Self::compress_wrapped(cells, false, false)
+    }
+
+    fn compress_wrapped(
+        cells: &[TerminalCell],
+        wrapped_from_prev: bool,
+        trailing_wrap_pad: bool,
+    ) -> Self {
         let mut line = Self {
             columns: u16::try_from(cells.len()).unwrap_or(u16::MAX),
+            wrapped_from_prev,
+            trailing_wrap_pad,
             text: String::new(),
             glyph_lens: Vec::new(),
             glyph_widths: Vec::new(),
@@ -187,6 +199,84 @@ fn glyph_is_wide(cell: &TerminalCell) -> bool {
         .unwrap_or(false)
 }
 
+/// Normalizes one row of cells to `target_columns`.
+///
+/// Narrower rows keep their existing left-aligned cells and are padded with
+/// default blanks on the right. Wider rows are truncated to `target_columns`
+/// without leaving a split wide glyph at the right boundary.
+pub fn normalize_line_width(cells: &mut Vec<TerminalCell>, target_columns: usize) {
+    if target_columns == 0 {
+        cells.clear();
+        return;
+    }
+    if cells.len() > target_columns {
+        let split_wide = cells
+            .get(target_columns)
+            .is_some_and(|next| next.wide_continuation);
+        cells.truncate(target_columns);
+        if split_wide {
+            let style = cell_style(&cells[target_columns - 1]);
+            cells[target_columns - 1] = TerminalCell::blank_with_style(&style);
+        }
+    } else if cells.len() < target_columns {
+        cells.resize(target_columns, TerminalCell::default());
+    }
+}
+
+fn content_end(cells: &[TerminalCell]) -> usize {
+    let mut end = cells.len();
+    while end > 0 {
+        let cell = &cells[end - 1];
+        if cell.wide_continuation || cell.grapheme != " " {
+            break;
+        }
+        end -= 1;
+    }
+    end
+}
+
+fn wrap_cells_with_ranges(
+    cells: &[TerminalCell],
+    width: usize,
+    active_end: usize,
+) -> Vec<(Vec<TerminalCell>, bool, usize, usize)> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let end = active_end.min(cells.len());
+    if end <= width {
+        let mut single = cells.to_vec();
+        if single.len() > width {
+            normalize_line_width(&mut single, width);
+        }
+        let taken = single.len();
+        return vec![(single, false, 0, taken)];
+    }
+
+    let mut chunks = Vec::new();
+    let mut offset = 0usize;
+    while offset < end {
+        let remaining = end - offset;
+        let mut take = remaining.min(width);
+        let trailing_pad = offset + take < end
+            && cells
+                .get(offset + take)
+                .is_some_and(|next| next.wide_continuation)
+            && take > 1;
+        if trailing_pad {
+            take -= 1;
+        }
+        let mut chunk = cells[offset..offset + take].to_vec();
+        if trailing_pad {
+            let style = cell_style(chunk.last().unwrap_or(&cells[offset]));
+            chunk.push(TerminalCell::blank_with_style(&style));
+        }
+        chunks.push((chunk, trailing_pad, offset, take));
+        offset += take;
+    }
+    chunks
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalGrid {
     pub columns: u16,
@@ -198,6 +288,7 @@ pub struct TerminalGrid {
     scrollback_cells: usize,
     scrollback_line_limit: usize,
     scrollback_cell_limit: usize,
+    wrap_on_resize: bool,
 }
 
 impl TerminalGrid {
@@ -231,6 +322,7 @@ impl TerminalGrid {
             scrollback_cells: 0,
             scrollback_line_limit: line_limit,
             scrollback_cell_limit: cell_limit,
+            wrap_on_resize: false,
         }
     }
 
@@ -245,6 +337,98 @@ impl TerminalGrid {
     #[must_use]
     pub const fn scrollback_limits(&self) -> (usize, usize) {
         (self.scrollback_line_limit, self.scrollback_cell_limit)
+    }
+
+    /// Whether wide lines wrap to fit the current viewport width on resize.
+    #[must_use]
+    pub const fn wrap_on_resize(&self) -> bool {
+        self.wrap_on_resize
+    }
+
+    /// Toggle whether wide lines wrap or stay truncated at historical capture width.
+    pub fn set_wrap_on_resize(&mut self, enabled: bool) {
+        if self.wrap_on_resize == enabled {
+            return;
+        }
+        self.wrap_on_resize = enabled;
+        if enabled {
+            self.reflow_scrollback_to_width(usize::from(self.columns));
+        } else {
+            self.unwrap_scrollback();
+        }
+    }
+
+    fn reflow_scrollback_to_width(&mut self, width: usize) {
+        if width == 0 || self.scrollback.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.scrollback);
+        self.scrollback_cells = 0;
+
+        let mut logical_lines: Vec<(Vec<TerminalCell>, bool)> = Vec::with_capacity(old.len());
+        for line in old {
+            let cells = line.materialize();
+            if line.wrapped_from_prev {
+                if let Some((prev_cells, prev_trailing_pad)) = logical_lines.last_mut() {
+                    if *prev_trailing_pad {
+                        prev_cells.pop();
+                    }
+                    prev_cells.extend(cells);
+                    *prev_trailing_pad = line.trailing_wrap_pad;
+                    continue;
+                }
+            }
+            logical_lines.push((cells, line.trailing_wrap_pad));
+        }
+
+        for (cells, _) in logical_lines {
+            let active_end = content_end(&cells);
+            let chunks = wrap_cells_with_ranges(&cells, width, active_end);
+            for (index, (chunk, trailing_pad, _, _)) in chunks.into_iter().enumerate() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let compressed = ScrollbackLine::compress_wrapped(&chunk, index > 0, trailing_pad);
+                self.scrollback_cells = self
+                    .scrollback_cells
+                    .saturating_add(usize::from(compressed.columns));
+                self.scrollback.push_back(compressed);
+            }
+        }
+        self.evict_scrollback();
+    }
+
+    fn unwrap_scrollback(&mut self) {
+        if !self.scrollback.iter().any(|line| line.wrapped_from_prev) {
+            return;
+        }
+        let old = std::mem::take(&mut self.scrollback);
+        self.scrollback_cells = 0;
+
+        let mut logical_lines: Vec<(Vec<TerminalCell>, bool)> = Vec::with_capacity(old.len());
+        for line in old {
+            let cells = line.materialize();
+            if line.wrapped_from_prev {
+                if let Some((prev_cells, prev_trailing_pad)) = logical_lines.last_mut() {
+                    if *prev_trailing_pad {
+                        prev_cells.pop();
+                    }
+                    prev_cells.extend(cells);
+                    *prev_trailing_pad = line.trailing_wrap_pad;
+                    continue;
+                }
+            }
+            logical_lines.push((cells, line.trailing_wrap_pad));
+        }
+
+        for (cells, _) in logical_lines {
+            let compressed = ScrollbackLine::compress(&cells);
+            self.scrollback_cells = self
+                .scrollback_cells
+                .saturating_add(usize::from(compressed.columns));
+            self.scrollback.push_back(compressed);
+        }
+        self.evict_scrollback();
     }
 
     #[must_use]
@@ -454,10 +638,10 @@ impl TerminalGrid {
 
     /// Resize the screen while keeping the visible content and scrollback.
     ///
-    /// Visible lines reflow to the new column count. Scrollback lines keep
-    /// their captured width. Growing pulls lines back from the scrollback tail
-    /// to fill the taller screen; shrinking pushes rows above the cursor into
-    /// the scrollback (compressed) and drops remaining rows from the bottom.
+    /// When `wrap_on_resize` is enabled and `columns > 0`, historical scrollback
+    /// and visible rows reflow to the new width without splitting wide glyphs.
+    /// Otherwise scrollback lines keep their captured width and visible rows
+    /// pad or truncate at the column boundary.
     pub fn resize(&mut self, columns: u16, rows: u16) {
         if columns == self.columns && rows == self.rows {
             return;
@@ -467,10 +651,117 @@ impl TerminalGrid {
         let new_rows = usize::from(rows);
         let new_columns = usize::from(columns);
         let cursor_row = usize::from(self.cursor_row).min(old_rows.saturating_sub(1));
-        let mut cursor_row_after = cursor_row;
 
         let mut visible = self.visible_line_buffers();
         visible.resize_with(old_rows, Vec::new);
+
+        if self.wrap_on_resize && new_columns > 0 {
+            if columns != self.columns {
+                self.reflow_scrollback_to_width(new_columns);
+            }
+
+            let cursor_col = usize::from(self.cursor_column);
+            let mut wrapped_visible: Vec<(Vec<TerminalCell>, bool, bool)> =
+                Vec::with_capacity(visible.len());
+            let mut cursor_row_after = 0usize;
+            let mut cursor_col_after = cursor_col.min(new_columns.saturating_sub(1));
+            let mut cursor_placed = false;
+
+            for (row_idx, row_cells) in visible.into_iter().enumerate() {
+                let active_end = if row_idx == cursor_row {
+                    content_end(&row_cells).max(cursor_col.min(row_cells.len()))
+                } else {
+                    content_end(&row_cells)
+                };
+                let chunks = wrap_cells_with_ranges(&row_cells, new_columns, active_end);
+                let last_chunk_idx = chunks.len().saturating_sub(1);
+                for (chunk_idx, (mut chunk, trailing_pad, offset, take)) in
+                    chunks.into_iter().enumerate()
+                {
+                    if row_idx == cursor_row
+                        && !cursor_placed
+                        && (chunk_idx == last_chunk_idx || cursor_col < offset + take)
+                    {
+                        cursor_row_after = wrapped_visible.len();
+                        cursor_col_after = cursor_col
+                            .saturating_sub(offset)
+                            .min(new_columns.saturating_sub(1));
+                        cursor_placed = true;
+                    }
+                    normalize_line_width(&mut chunk, new_columns);
+                    wrapped_visible.push((chunk, chunk_idx > 0, trailing_pad));
+                }
+            }
+
+            while wrapped_visible.len() > new_rows
+                && wrapped_visible.len().saturating_sub(1) > cursor_row_after
+                && wrapped_visible
+                    .last()
+                    .is_some_and(|(line, _, _)| content_end(line) == 0)
+            {
+                wrapped_visible.pop();
+            }
+
+            let current_rows = wrapped_visible.len();
+            if new_rows >= current_rows {
+                let growth = new_rows - current_rows;
+                let pulled = growth.min(self.scrollback.len());
+                if pulled > 0 {
+                    let mut restored = Vec::with_capacity(pulled + wrapped_visible.len());
+                    for _ in 0..pulled {
+                        let Some(line) = self.scrollback.pop_back() else {
+                            break;
+                        };
+                        self.scrollback_cells = self
+                            .scrollback_cells
+                            .saturating_sub(usize::from(line.columns));
+                        let mut cells = line.materialize();
+                        normalize_line_width(&mut cells, new_columns);
+                        restored.push((cells, line.wrapped_from_prev, line.trailing_wrap_pad));
+                    }
+                    restored.reverse();
+                    restored.extend(wrapped_visible);
+                    wrapped_visible = restored;
+                }
+                cursor_row_after += pulled;
+            } else {
+                let remove = current_rows - new_rows;
+                let remove_top = remove.min(cursor_row_after);
+                for _ in 0..remove_top {
+                    if wrapped_visible.is_empty() {
+                        break;
+                    }
+                    let (line, wrapped_from_prev, trailing_wrap_pad) = wrapped_visible.remove(0);
+                    self.push_scrollback_line_with_wrap(line, wrapped_from_prev, trailing_wrap_pad);
+                    cursor_row_after = cursor_row_after.saturating_sub(1);
+                }
+                wrapped_visible.truncate(new_rows);
+            }
+
+            wrapped_visible.resize_with(new_rows, || {
+                (vec![TerminalCell::default(); new_columns], false, false)
+            });
+
+            self.columns = columns;
+            self.rows = rows;
+            self.cells = wrapped_visible
+                .into_iter()
+                .flat_map(|(mut line, _, _)| {
+                    normalize_line_width(&mut line, new_columns);
+                    line
+                })
+                .collect();
+            self.cursor_row = u16::try_from(cursor_row_after)
+                .unwrap_or(u16::MAX)
+                .min(rows.saturating_sub(1));
+            self.cursor_column = u16::try_from(cursor_col_after)
+                .unwrap_or(u16::MAX)
+                .min(columns.saturating_sub(1));
+            self.debug_assert_shape();
+            return;
+        }
+
+        let mut cursor_row_after = cursor_row;
 
         if new_rows >= old_rows {
             let growth = new_rows - old_rows;
@@ -515,8 +806,7 @@ impl TerminalGrid {
         // `resize_growth_with_empty_scrollback_keeps_shape_invariant`).
         visible.resize_with(new_rows, || vec![TerminalCell::default(); new_columns]);
         for line in &mut visible {
-            line.resize(new_columns, TerminalCell::default());
-            line.truncate(new_columns);
+            normalize_line_width(line, new_columns);
         }
 
         self.columns = columns;
@@ -578,10 +868,19 @@ impl TerminalGrid {
     }
 
     fn push_scrollback_line(&mut self, cells: Vec<TerminalCell>) {
+        self.push_scrollback_line_with_wrap(cells, false, false);
+    }
+
+    fn push_scrollback_line_with_wrap(
+        &mut self,
+        cells: Vec<TerminalCell>,
+        wrapped_from_prev: bool,
+        trailing_wrap_pad: bool,
+    ) {
         if cells.is_empty() {
             return;
         }
-        let line = ScrollbackLine::compress(&cells);
+        let line = ScrollbackLine::compress_wrapped(&cells, wrapped_from_prev, trailing_wrap_pad);
         self.scrollback_cells = self
             .scrollback_cells
             .saturating_add(usize::from(line.columns));
@@ -599,6 +898,9 @@ impl TerminalGrid {
             self.scrollback_cells = self
                 .scrollback_cells
                 .saturating_sub(usize::from(line.columns));
+        }
+        if let Some(front) = self.scrollback.front_mut() {
+            front.wrapped_from_prev = false;
         }
     }
 
@@ -1131,5 +1433,150 @@ mod tests {
                 "{line} is missing from the grown screen"
             );
         }
+    }
+
+    #[test]
+    fn normalize_line_width_pads_shorter_and_truncates_wider_without_splitting_wide_chars() {
+        let mut short = vec![
+            styled_cell("a", &CellStyle::default()),
+            styled_cell("b", &CellStyle::default()),
+        ];
+        normalize_line_width(&mut short, 5);
+        assert_eq!(short.len(), 5);
+        assert_eq!(cells_text(&short), "ab");
+        assert_eq!(short[4].grapheme, " ");
+
+        let cjk_style = CellStyle {
+            foreground: TerminalColor::rgb(12, 34, 56),
+            ..CellStyle::default()
+        };
+        let wide_lead = styled_cell("你", &cjk_style);
+        let mut wide_cont = TerminalCell::blank_with_style(&cjk_style);
+        wide_cont.wide_continuation = true;
+        let row = vec![
+            styled_cell("a", &CellStyle::default()),
+            wide_lead,
+            wide_cont,
+            styled_cell("b", &CellStyle::default()),
+        ];
+
+        let mut cut_inside_wide = row.clone();
+        normalize_line_width(&mut cut_inside_wide, 2);
+        assert_eq!(cut_inside_wide.len(), 2);
+        assert_eq!(cut_inside_wide[0].grapheme, "a");
+        assert_eq!(cut_inside_wide[1].grapheme, " ");
+        assert!(!cut_inside_wide[1].wide_continuation);
+        assert_eq!(cut_inside_wide[1].foreground, cjk_style.foreground);
+
+        let mut keep_wide = row.clone();
+        normalize_line_width(&mut keep_wide, 3);
+        assert_eq!(keep_wide.len(), 3);
+        assert_eq!(cells_text(&keep_wide), "a你");
+
+        let mut zero = row;
+        normalize_line_width(&mut zero, 0);
+        assert!(zero.is_empty());
+    }
+
+    #[test]
+    fn wrap_mode_resize_wraps_and_reflows_scrollback_across_shrink_and_widen() {
+        let mut grid = TerminalGrid::with_scrollback_limit(8, 2, 32);
+        grid.set_wrap_on_resize(true);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"12345678\r\nABCDEF\r\nbottom");
+        assert_eq!(grid.scrollback_len(), 1);
+
+        grid.resize(4, 2);
+        assert_shape(&grid);
+        let wrapped_scrollback = (0..grid.scrollback_len())
+            .filter_map(|line| grid.line_cells(line))
+            .map(|cells| cells_text(&cells))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            wrapped_scrollback.get(0..2),
+            Some(["1234".to_owned(), "5678".to_owned()].as_slice())
+        );
+
+        grid.resize(8, 2);
+        assert_shape(&grid);
+        let widened_first = grid.line_cells(0).map(|cells| cells_text(&cells));
+        assert_eq!(widened_first.as_deref(), Some("12345678"));
+    }
+
+    #[test]
+    fn wrap_mode_cjk_wide_glyph_does_not_split_across_wrapped_rows_and_round_trips() {
+        let mut grid = TerminalGrid::with_scrollback_limit(6, 2, 32);
+        grid.set_wrap_on_resize(true);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, "a你好b\r\nrow2\r\nrow3".as_bytes());
+        assert_eq!(grid.scrollback_len(), 1);
+
+        grid.resize(4, 2);
+        assert_shape(&grid);
+        assert_eq!(
+            grid.line_cells(0).map(|cells| cells_text(&cells)),
+            Some("a你".to_owned())
+        );
+        assert_eq!(
+            grid.line_cells(1).map(|cells| cells_text(&cells)),
+            Some("好b".to_owned())
+        );
+
+        grid.resize(6, 2);
+        assert_shape(&grid);
+        assert_eq!(
+            grid.line_cells(0).map(|cells| cells_text(&cells)),
+            Some("a你好b".to_owned())
+        );
+    }
+
+    #[test]
+    fn toggling_wrap_on_resize_round_trips_scrollback() {
+        let mut grid = TerminalGrid::with_scrollback_limit(8, 2, 32);
+        assert!(!grid.wrap_on_resize());
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"abcdefgh\r\nxy\r\nzz");
+        assert_eq!(grid.scrollback_len(), 1);
+
+        grid.resize(4, 2);
+        assert_shape(&grid);
+        assert_eq!(grid.scrollback_len(), 1);
+        assert_eq!(grid.line_cells(0).map(|c| c.len()), Some(8));
+
+        grid.set_wrap_on_resize(true);
+        assert_eq!(grid.scrollback_len(), 2);
+        assert_eq!(
+            grid.line_cells(0).map(|cells| cells_text(&cells)),
+            Some("abcd".to_owned())
+        );
+        assert_eq!(
+            grid.line_cells(1).map(|cells| cells_text(&cells)),
+            Some("efgh".to_owned())
+        );
+
+        grid.set_wrap_on_resize(false);
+        assert_eq!(grid.scrollback_len(), 1);
+        assert_eq!(
+            grid.line_cells(0).map(|cells| cells_text(&cells)),
+            Some("abcdefgh".to_owned())
+        );
+    }
+
+    #[test]
+    fn wrap_mode_visible_cursor_tracks_wrapped_row_and_column() {
+        let mut grid = TerminalGrid::with_scrollback_limit(8, 3, 32);
+        grid.set_wrap_on_resize(true);
+        put_line(&mut grid, 0, "abcdefgh");
+        put_line(&mut grid, 1, "ijklmn");
+        grid.set_cursor(5, 1);
+
+        grid.resize(4, 3);
+        assert_shape(&grid);
+        assert_eq!(grid.cursor_column, 1);
+        assert_eq!(
+            grid.cell(grid.cursor_column, grid.cursor_row)
+                .map(|cell| cell.grapheme.as_str()),
+            Some("n")
+        );
     }
 }

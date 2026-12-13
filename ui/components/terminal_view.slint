@@ -212,6 +212,8 @@ export component TerminalView inherits Rectangle {
                 // `image-rendering: pixelated`：禁止默认的 smooth 线性插值——在
                 // 非整数 DPI / 亚像素对齐时，smooth 会把整幅终端字糊成发虚。
                 terminal_image := Image {
+                    x: 0px;
+                    y: 0px;
                     source: root.terminal-image;
                     width: root.terminal-image.width * 1phx;
                     height: root.terminal-image.height * 1phx;

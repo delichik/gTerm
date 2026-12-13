@@ -3155,6 +3155,26 @@ msgctxt "SettingsDialog"
 msgid "Max cells"
 msgstr "Max cells"
 
+#: ui/pages/settings.slint:644
+msgctxt "SettingsDialog"
+msgid "Wide lines"
+msgstr "Wide lines"
+
+#: ui/pages/settings.slint:648
+msgctxt "SettingsDialog"
+msgid "Truncate"
+msgstr "Truncate"
+
+#: ui/pages/settings.slint:648
+msgctxt "SettingsDialog"
+msgid "Wrap"
+msgstr "Wrap"
+
+#: ui/pages/settings.slint:657
+msgctxt "SettingsDialog"
+msgid "Choose whether wider historical output truncates or wraps to fit."
+msgstr "Choose whether wider historical output truncates or wraps to fit."
+
 #: ui/pages/settings.slint:645 ui/pages/settings.slint:646
 msgctxt "SettingsDialog"
 msgid "Reset defaults"

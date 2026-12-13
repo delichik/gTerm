@@ -12,7 +12,7 @@ use crate::{
 use std::collections::BTreeSet;
 use yshell_config::{
     DockSlot, LayoutProfile, MiddleClickAction, MultiLinePastePolicy, PanelId, PanelSide,
-    RightClickAction, TerminalProfile,
+    RightClickAction, TerminalProfile, WideLineMode,
 };
 use yshell_core::SessionState;
 use yshell_ssh::{ForwardingKind, TunnelConfig};
@@ -229,6 +229,13 @@ impl AppRuntime {
         self.projection()
     }
 
+    /// Settings → Terminal：超宽行显示模式（0 = 截断，1 = 自动换行）。
+    pub fn update_settings_terminal_wide_line_mode(&mut self, index: i32) -> AppProjection {
+        self.settings_terminal_wide_line_mode = wide_line_mode_from_index(index);
+        self.settings_terminal_status = SettingsTerminalStatus::Hint;
+        self.projection()
+    }
+
     /// Saves the "max parallel SFTP transfers" setting and applies it to the
     /// running transfer worker.
     pub fn save_settings_sftp(&mut self) -> AppResult<AppProjection> {
@@ -283,11 +290,12 @@ impl AppRuntime {
     pub fn reset_settings_terminal_defaults(&mut self) -> AppProjection {
         self.settings_scrollback_lines_text = DEFAULT_SCROLLBACK_LINES.to_string();
         self.settings_scrollback_max_cells_text = DEFAULT_SCROLLBACK_MAX_CELLS.to_string();
-        // D37：Reset defaults 一并重置终端交互四项。
+        // D37：Reset defaults 一并重置终端交互项。
         self.settings_terminal_middle_click = MiddleClickAction::default();
         self.settings_terminal_right_click = RightClickAction::default();
         self.settings_terminal_multi_line_paste = MultiLinePastePolicy::default();
         self.settings_terminal_auto_copy = false;
+        self.settings_terminal_wide_line_mode = WideLineMode::default();
         self.settings_terminal_status = SettingsTerminalStatus::DefaultsLoaded;
         self.projection()
     }
@@ -325,16 +333,19 @@ impl AppRuntime {
             ..self.config_document.terminal.clone()
         };
         self.config_document.terminal = terminal.clone();
-        // D37：终端交互四项保存在 `[ui]`，且对新旧终端立即生效（读取方直接看配置）。
+        // D37：终端交互项保存在 `[ui]`，且对新旧终端立即生效。
         self.config_document.ui.terminal_middle_click = self.settings_terminal_middle_click;
         self.config_document.ui.terminal_right_click = self.settings_terminal_right_click;
         self.config_document.ui.terminal_multi_line_paste = self.settings_terminal_multi_line_paste;
         self.config_document.ui.terminal_auto_copy = self.settings_terminal_auto_copy;
+        self.config_document.ui.terminal_wide_line_mode = self.settings_terminal_wide_line_mode;
         self.config_store
             .save(&self.config_document)
             .map_err(AppError::from_error)?;
+        let wrap_wide_lines = self.settings_terminal_wide_line_mode == WideLineMode::Wrap;
         for runtime in self.sessions.values_mut() {
             runtime.configure_terminal_limits(&terminal);
+            runtime.set_wide_line_mode(wrap_wide_lines);
         }
         self.settings_scrollback_lines_text = scrollback_lines.to_string();
         self.settings_scrollback_max_cells_text = scrollback_max_cells.to_string();
@@ -500,6 +511,9 @@ impl AppRuntime {
     pub(crate) fn configure_runtime_terminal_limits(&self, runtime: &mut SessionRuntime) {
         let terminal = self.resolved_terminal_profile_for_runtime(runtime);
         runtime.configure_terminal_limits(&terminal);
+        runtime.set_wide_line_mode(
+            self.config_document.ui.terminal_wide_line_mode == WideLineMode::Wrap,
+        );
     }
 }
 
@@ -549,6 +563,14 @@ fn multi_line_paste_from_index(index: i32) -> MultiLinePastePolicy {
         1 => MultiLinePastePolicy::Paste,
         2 => MultiLinePastePolicy::Block,
         _ => MultiLinePastePolicy::Ask,
+    }
+}
+
+/// Settings → Terminal 超宽行模式下拉索引 → 策略。
+fn wide_line_mode_from_index(index: i32) -> WideLineMode {
+    match index {
+        1 => WideLineMode::Wrap,
+        _ => WideLineMode::Truncate,
     }
 }
 

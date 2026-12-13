@@ -15,7 +15,9 @@ pub mod selection;
 
 pub use cell::{CellStyle, TerminalCell};
 pub use color::TerminalColor;
-pub use grid::{TerminalGrid, DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS};
+pub use grid::{
+    normalize_line_width, TerminalGrid, DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS,
+};
 pub use input::{ControlKey, TerminalInputEvent};
 pub use keys::encode_key;
 pub use palette::TerminalPalette;

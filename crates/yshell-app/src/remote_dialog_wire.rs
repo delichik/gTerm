@@ -121,6 +121,7 @@ fn reset_terminal_draft(window: &SettingsWindow) {
     window.set_settings_terminal_right_click_index(0);
     window.set_settings_terminal_multi_line_paste_index(0);
     window.set_settings_terminal_auto_copy(false);
+    window.set_settings_terminal_wide_line_mode_index(0);
     window.set_settings_terminal_status_kind_text("defaults-loaded".into());
     window.set_settings_terminal_status_field_text("".into());
     window.set_settings_terminal_status_value_text("".into());
@@ -163,6 +164,11 @@ fn push_settings_draft(rt: &RemoteRuntimeClient, window: &SettingsWindow) {
         rt,
         "update_settings_terminal_auto_copy",
         json!([window.get_settings_terminal_auto_copy()]),
+    );
+    call(
+        rt,
+        "update_settings_terminal_wide_line_mode",
+        json!([window.get_settings_terminal_wide_line_mode_index()]),
     );
     call(
         rt,
@@ -693,6 +699,12 @@ pub(crate) fn wire_settings(
     window.on_update_settings_terminal_auto_copy(move |enabled| {
         if let Some(window) = weak_copy.upgrade() {
             window.set_settings_terminal_auto_copy(enabled);
+        }
+    });
+    let weak_wide = window.as_weak();
+    window.on_update_settings_terminal_wide_line_mode(move |index| {
+        if let Some(window) = weak_wide.upgrade() {
+            window.set_settings_terminal_wide_line_mode_index(index);
         }
     });
     let weak_lines = window.as_weak();

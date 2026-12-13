@@ -709,24 +709,24 @@ pub fn capture_terminal_snapshot(
             .to_owned()
     };
     let rows = u16::try_from(snap.lines.len()).unwrap_or(u16::MAX);
-    let columns = snap
-        .lines
-        .first()
-        .map(|line| u16::try_from(line.len()).unwrap_or(u16::MAX))
-        .unwrap_or(0);
+    let max_columns = snap.lines.iter().map(|line| line.len()).max().unwrap_or(0);
+    let columns = u16::try_from(max_columns).unwrap_or(u16::MAX);
+    let target_columns = usize::from(columns);
     let appearance = if secondary {
         runtime.window_secondary_terminal_appearance(window_id)
     } else {
         runtime.window_terminal_appearance(window_id)
     }
     .map(|appearance| Box::new(WireTerminalAppearance::from_runtime(&appearance)));
-    let mut cells = Vec::with_capacity(snap.lines.iter().map(|l| l.len()).sum());
+    let mut cells = Vec::with_capacity(usize::from(rows).saturating_mul(target_columns));
     for line in &snap.lines {
-        for cell in line.iter() {
+        let mut normalized = line.as_ref().to_vec();
+        yshell_terminal::normalize_line_width(&mut normalized, target_columns);
+        for cell in normalized {
             let TerminalColor { red, green, blue } = cell.foreground;
             let bg = cell.background;
             cells.push(WireTerminalCell {
-                grapheme: cell.grapheme.clone(),
+                grapheme: cell.grapheme,
                 fg: [red, green, blue],
                 bg: [bg.red, bg.green, bg.blue],
                 bold: cell.bold,

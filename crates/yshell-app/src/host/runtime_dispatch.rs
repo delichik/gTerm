@@ -774,6 +774,12 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 &runtime.update_settings_terminal_auto_copy(a0),
             ))
         }
+        "update_settings_terminal_wide_line_mode" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.update_settings_terminal_wide_line_mode(a0),
+            ))
+        }
         "update_settings_scrollback_lines" => {
             let a0 = arg_str(&args, 0)?;
             Ok(projection_json(

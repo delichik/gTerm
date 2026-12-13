@@ -25,8 +25,8 @@ pub use schema::{
     PanelSide, PanelSlot, PrivateKeySource, ProxyProfile, ProxyProtocol, QuickConnectEntry,
     QuickConnectProfile, ResolvedSessionProfile, RightClickAction, SessionBasicEdit,
     SessionProfile, SftpConflictAction, SftpProfile, TerminalProfile, TunnelForward,
-    TunnelForwardKind, TunnelProfile, UiProfile, LOGIN_STEP_MAX_WAIT_MILLIS, SCHEMA_VERSION,
-    SFTP_MAX_PARALLEL_TRANSFERS_MAX, SFTP_MAX_PARALLEL_TRANSFERS_MIN,
+    TunnelForwardKind, TunnelProfile, UiProfile, WideLineMode, LOGIN_STEP_MAX_WAIT_MILLIS,
+    SCHEMA_VERSION, SFTP_MAX_PARALLEL_TRANSFERS_MAX, SFTP_MAX_PARALLEL_TRANSFERS_MIN,
 };
 pub use sessions::{SessionTreeError, SessionTreeStore, FOLDER_META_FILE_NAME, SESSIONS_DIR_NAME};
 pub use store::{ConfigStore, ConfigStoreError, LoadOutcome};

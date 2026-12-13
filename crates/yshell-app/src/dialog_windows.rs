@@ -3962,6 +3962,14 @@ fn wire_settings_actions(
         }
     });
     let wr = window_runtime.clone();
+    window.on_update_settings_terminal_wide_line_mode(move |index| {
+        if let Some(wr) = wr.as_ref() {
+            let _ = wr
+                .borrow_mut()
+                .update_settings_terminal_wide_line_mode(index);
+        }
+    });
+    let wr = window_runtime.clone();
     window.on_update_scrollback_lines(move |value: SharedString| {
         if let Some(wr) = wr.as_ref() {
             let _ = wr
@@ -4220,6 +4228,9 @@ pub(crate) fn sync_settings_from(
         projection.settings_terminal_multi_line_paste_index,
     );
     settings.set_settings_terminal_auto_copy(projection.settings_terminal_auto_copy);
+    settings.set_settings_terminal_wide_line_mode_index(
+        projection.settings_terminal_wide_line_mode_index,
+    );
     settings.set_settings_terminal_status_kind_text(
         projection.settings_terminal_status_kind_text.clone().into(),
     );

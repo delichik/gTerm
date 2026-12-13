@@ -542,6 +542,17 @@ pub enum MultiLinePastePolicy {
     Block,
 }
 
+/// How terminal lines wider than the current viewport are displayed on resize / scrollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WideLineMode {
+    /// Keep narrower historical lines as-is and truncate wider lines at the right edge.
+    #[default]
+    Truncate,
+    /// Wrap lines wider than the current window into multiple display rows.
+    Wrap,
+}
+
 /// Application color mode (Settings → Appearance → App theme).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -806,6 +817,9 @@ pub struct UiProfile {
     /// Copy a terminal selection to the clipboard as soon as it is made.
     #[serde(default)]
     pub terminal_auto_copy: bool,
+    /// How terminal lines wider than the viewport are handled on resize / scrollback.
+    #[serde(default)]
+    pub terminal_wide_line_mode: WideLineMode,
     /// Last directory shown in the Local files panel (absolute path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_directory: Option<String>,
@@ -867,6 +881,7 @@ impl Default for UiProfile {
             terminal_right_click: RightClickAction::default(),
             terminal_multi_line_paste: MultiLinePastePolicy::default(),
             terminal_auto_copy: false,
+            terminal_wide_line_mode: WideLineMode::default(),
             local_directory: None,
             debug_logging: false,
             confirm_close_session: true,
@@ -2739,6 +2754,7 @@ host = "example.test"
             MultiLinePastePolicy::Ask
         );
         assert!(!document.ui.terminal_auto_copy);
+        assert_eq!(document.ui.terminal_wide_line_mode, WideLineMode::Truncate);
         assert_eq!(document.sftp.conflict_action, SftpConflictAction::Ask);
         assert!(document.sftp.show_hidden);
         assert!(document.sftp.external_editor.is_none());
@@ -2754,6 +2770,7 @@ terminal_middle_click = "do_nothing"
 terminal_right_click = "paste"
 terminal_multi_line_paste = "block"
 terminal_auto_copy = true
+terminal_wide_line_mode = "wrap"
 
 [sftp]
 show_hidden = false
@@ -2774,6 +2791,7 @@ external_editor = "code"
             MultiLinePastePolicy::Block
         );
         assert!(document.ui.terminal_auto_copy);
+        assert_eq!(document.ui.terminal_wide_line_mode, WideLineMode::Wrap);
         assert!(!document.sftp.show_hidden);
         assert_eq!(document.sftp.conflict_action, SftpConflictAction::Replace);
         assert_eq!(document.sftp.external_editor.as_deref(), Some("code"));
