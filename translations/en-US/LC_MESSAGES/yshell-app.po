@@ -7842,3 +7842,111 @@ msgstr "Built-in root folder cannot be renamed."
 msgctxt "MainWindow"
 msgid "Built-in root folder cannot be deleted."
 msgstr "Built-in root folder cannot be deleted."
+
+msgctxt "ProxiesPage"
+msgid "Edit"
+msgstr "Edit"
+
+msgctxt "ProxiesPage"
+msgid "Address"
+msgstr "Address"
+
+msgctxt "ProxiesPage"
+msgid "No proxy selected."
+msgstr "No proxy selected."
+
+msgctxt "ProxiesPage"
+msgid "Select a proxy to see details."
+msgstr "Select a proxy to see details."
+
+msgctxt "ProxiesPage"
+msgid "Create a proxy first."
+msgstr "Create a proxy first."
+
+msgctxt "ProxiesPage"
+msgid "Saved"
+msgstr "Saved"
+
+msgctxt "ProxiesPage"
+msgid "None"
+msgstr "None"
+
+msgctxt "ProxiesPage"
+msgid "Close"
+msgstr "Close"
+
+msgctxt "ProxiesPage"
+msgid "Used by"
+msgstr "Used by"
+
+msgctxt "ProxiesPage"
+msgid "Testing…"
+msgstr "Testing…"
+
+msgctxt "ProxyEditorWindow"
+msgid "New Proxy"
+msgstr "New Proxy"
+
+msgctxt "ProxyEditorWindow"
+msgid "Edit Proxy"
+msgstr "Edit Proxy"
+
+msgctxt "ProxyEditorWindow"
+msgid "Name"
+msgstr "Name"
+
+msgctxt "ProxyEditorWindow"
+msgid "e.g. Corp SOCKS"
+msgstr "e.g. Corp SOCKS"
+
+msgctxt "ProxyEditorWindow"
+msgid "Protocol"
+msgstr "Protocol"
+
+msgctxt "ProxyEditorWindow"
+msgid "Host"
+msgstr "Host"
+
+msgctxt "ProxyEditorWindow"
+msgid "Port"
+msgstr "Port"
+
+msgctxt "ProxyEditorWindow"
+msgid "Username"
+msgstr "Username"
+
+msgctxt "ProxyEditorWindow"
+msgid "Optional"
+msgstr "Optional"
+
+msgctxt "ProxyEditorWindow"
+msgid "Password"
+msgstr "Password"
+
+msgctxt "ProxyEditorWindow"
+msgid "Leave empty to keep saved password"
+msgstr "Leave empty to keep saved password"
+
+msgctxt "ProxyEditorWindow"
+msgid "DNS via proxy"
+msgstr "DNS via proxy"
+
+msgctxt "ProxyEditorWindow"
+msgid "On"
+msgstr "On"
+
+msgctxt "ProxyEditorWindow"
+msgid "Off"
+msgstr "Off"
+
+msgctxt "ProxyEditorWindow"
+msgid "Cancel"
+msgstr "Cancel"
+
+msgctxt "ProxyEditorWindow"
+msgid "Create"
+msgstr "Create"
+
+msgctxt "ProxyEditorWindow"
+msgid "Save"
+msgstr "Save"

@@ -53,9 +53,11 @@ fn proxy_manager_create_edit_duplicate_delete() {
 
     let opened = runtime.open_proxies_manager();
     assert!(opened.proxies_modal_visible);
+    assert!(!opened.proxies_editor_visible);
     assert!(opened.proxies_editor_is_new);
 
-    let _ = runtime.start_new_proxy();
+    let new_draft = runtime.start_new_proxy();
+    assert!(new_draft.proxies_editor_visible);
     let _ = runtime.update_proxy_editor_name("Corp SOCKS");
     let _ = runtime.update_proxy_editor_host("127.0.0.1");
     let _ = runtime.update_proxy_editor_port("1080");
@@ -63,8 +65,12 @@ fn proxy_manager_create_edit_duplicate_delete() {
     let _ = runtime.update_proxy_editor_password("proxy-secret");
     let projection = runtime.save_proxy_editor();
     assert!(
-        !projection.proxies_modal_visible,
-        "Save closes the proxies dialog"
+        projection.proxies_modal_visible,
+        "Save keeps the Proxies Manager open"
+    );
+    assert!(
+        !projection.proxies_editor_visible,
+        "Save closes only the ProxyEditorWindow sub-dialog"
     );
     assert_eq!(runtime.config_document.proxy_profiles.len(), 1);
     assert_eq!(projection.proxies_selected_index, 0);
@@ -72,6 +78,7 @@ fn proxy_manager_create_edit_duplicate_delete() {
     assert_eq!(projection.proxies_rows[0].name, "Corp SOCKS");
     assert_eq!(projection.proxies_rows[0].address, "127.0.0.1:1080");
     assert!(projection.proxies_rows[0].password_stored);
+    assert!(projection.proxies_rows[0].dns_by_proxy);
     assert_eq!(projection.proxies_editor_id_text, "proxy-1");
     let secret_key = runtime
         .config_document
@@ -89,22 +96,25 @@ fn proxy_manager_create_edit_duplicate_delete() {
         std::fs::read_to_string(temp.path().join("secret-store.toml")).expect("read store");
     assert!(!store_contents.contains("proxy-secret"));
 
-    // 编辑同一条：重新打开管理器，id 不变，引用会话立刻看到新值。
+    // 编辑同一条：打开编辑子窗，保存后子窗关闭、管理器仍打开，id 不变。
     let _ = runtime.open_proxies_manager();
-    let _ = runtime.begin_edit_proxy();
+    let editing = runtime.begin_edit_proxy();
+    assert!(editing.proxies_editor_visible);
     let _ = runtime.update_proxy_editor_name("Corp SOCKS (edited)");
     let _ = runtime.update_proxy_editor_host("10.0.0.5");
     let _ = runtime.update_proxy_editor_port("1081");
     let projection = runtime.save_proxy_editor();
-    assert!(!projection.proxies_modal_visible);
+    assert!(projection.proxies_modal_visible);
+    assert!(!projection.proxies_editor_visible);
     assert_eq!(runtime.config_document.proxy_profiles.len(), 1);
     assert_eq!(projection.proxies_rows[0].name, "Corp SOCKS (edited)");
     assert_eq!(projection.proxies_rows[0].address, "10.0.0.5:1081");
     assert_eq!(projection.proxies_editor_id_text, "proxy-1");
 
-    // 复制：新 id + 复制口令。
+    // 复制：新 id + 复制口令，且不弹出编辑子窗。
     let _ = runtime.open_proxies_manager();
     let projection = runtime.duplicate_selected_proxy();
+    assert!(!projection.proxies_editor_visible);
     assert_eq!(runtime.config_document.proxy_profiles.len(), 2);
     assert_eq!(projection.proxies_rows.len(), 2);
     let copy = runtime
@@ -277,13 +287,18 @@ fn proxy_manager_open_close_and_password_input_hygiene() {
     runtime.keychain = Some(RuntimeKeychain(keychain));
     let opened = runtime.open_proxies_manager();
     assert!(opened.proxies_modal_visible);
+    assert!(!opened.proxies_editor_visible);
     assert_eq!(opened.proxies_selected_index, 0);
-    assert!(!opened.proxies_editor_is_new);
-    assert_eq!(opened.proxies_editor_name_text, "SOCKS");
+
+    let editing = runtime.begin_edit_proxy();
+    assert!(editing.proxies_editor_visible);
+    assert!(!editing.proxies_editor_is_new);
+    assert_eq!(editing.proxies_editor_name_text, "SOCKS");
 
     let _ = runtime.update_proxy_editor_password("typed-but-not-saved");
     let closed = runtime.close_proxies_manager();
     assert!(!closed.proxies_modal_visible);
+    assert!(!closed.proxies_editor_visible);
     assert!(runtime.proxies_editor_password.is_empty());
 }
 
@@ -300,11 +315,34 @@ fn cancel_proxy_editor_discards_and_closes_like_chrome_x() {
     runtime.keychain = Some(RuntimeKeychain(keychain));
     let opened = runtime.open_proxies_manager();
     assert!(opened.proxies_modal_visible);
+    assert!(!opened.proxies_editor_visible);
+
+    let editing = runtime.begin_edit_proxy();
+    assert!(editing.proxies_editor_visible);
     let _ = runtime.update_proxy_editor_name("unsaved-rename");
+    let _ = runtime.update_proxy_editor_password("unsaved-password");
+    let _ = runtime.update_proxy_editor_port("invalid");
+    let errored = runtime.save_proxy_editor();
+    assert!(errored.proxies_editor_visible);
+    assert!(!errored.proxies_editor_error_text.is_empty());
+
     let canceled = runtime.cancel_proxy_editor();
     assert!(
-        !canceled.proxies_modal_visible,
-        "Cancel must close the manager (same path as ×)"
+        !canceled.proxies_editor_visible,
+        "Cancel must close the ProxyEditorWindow sub-dialog"
     );
+    assert!(
+        canceled.proxies_modal_visible,
+        "Cancel must keep the Proxies Manager open"
+    );
+    assert!(canceled.proxies_editor_error_text.is_empty());
     assert!(runtime.proxies_editor_password.is_empty());
+    assert_eq!(
+        runtime
+            .config_document
+            .proxy_profiles
+            .get("proxy-1")
+            .map(|profile| profile.name.as_str()),
+        Some("SOCKS")
+    );
 }

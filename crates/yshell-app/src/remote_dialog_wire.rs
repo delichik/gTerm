@@ -20,8 +20,8 @@ use crate::bootstrap::generated_ui::{
     LoginStepKeysWindow, LoginStepWaitWindow, MainWindow, MasterPasswordUnlockWindow,
     MasterPasswordWindow, NewFolderWindow, PasswordPromptWindow, PrivateKeyDeployWindow,
     PrivateKeyExportWindow, PrivateKeyGenerateWindow, PrivateKeyImportWindow, PrivateKeysWindow,
-    ProxiesWindow, SessionEditorWindow, SessionManagerWindow, SettingsWindow, SftpChmodWindow,
-    SftpConflictWindow, SftpEntryWindow, SftpPropertiesWindow, ThemeManagerWindow,
+    ProxiesWindow, ProxyEditorWindow, SessionEditorWindow, SessionManagerWindow, SettingsWindow,
+    SftpChmodWindow, SftpConflictWindow, SftpEntryWindow, SftpPropertiesWindow, ThemeManagerWindow,
     TunnelEditorWindow,
 };
 use crate::bootstrap::{
@@ -1181,38 +1181,9 @@ pub(crate) fn wire_proxies(window: &ProxiesWindow, client: Arc<HostShellClient>)
     title_drag!(window);
     cb0!(window, rt, on_dismiss, "close_proxies_manager");
     on_close!(window, rt, "close_proxies_manager");
-    window.on_select_proxy({
-        let rt = rt.clone();
-        move |index| {
-            call(&rt, "select_proxy", json!([index]));
-            call(&rt, "begin_edit_proxy", json!([]));
-        }
-    });
+    cb_i32!(window, rt, on_select_proxy, "select_proxy");
     cb0!(window, rt, on_start_new_proxy, "start_new_proxy");
-    cb0!(window, rt, on_save_proxy_editor, "save_proxy_editor");
-    cb0!(window, rt, on_cancel_proxy_editor, "cancel_proxy_editor");
-    cb_str!(window, rt, on_update_proxy_name, "update_proxy_editor_name");
-    cb_str!(window, rt, on_update_proxy_host, "update_proxy_editor_host");
-    cb_str!(window, rt, on_update_proxy_port, "update_proxy_editor_port");
-    cb_str!(
-        window,
-        rt,
-        on_update_proxy_username,
-        "update_proxy_editor_username"
-    );
-    cb_str!(
-        window,
-        rt,
-        on_update_proxy_password,
-        "update_proxy_editor_password"
-    );
-    cb_i32!(
-        window,
-        rt,
-        on_select_proxy_protocol,
-        "select_proxy_editor_protocol"
-    );
-    cb0!(window, rt, on_toggle_proxy_dns, "toggle_proxy_editor_dns");
+    cb0!(window, rt, on_begin_edit_proxy, "begin_edit_proxy");
     cb0!(window, rt, on_test_proxy, "test_selected_proxy");
     cb0!(
         window,
@@ -1232,6 +1203,7 @@ pub(crate) fn wire_proxies(window: &ProxiesWindow, client: Arc<HostShellClient>)
         on_prepare_context_menu,
         "prepare_proxy_context_menu"
     );
+    cb0!(window, rt, on_edit_from_menu, "edit_proxy_from_menu");
     cb0!(
         window,
         rt,
@@ -1240,6 +1212,36 @@ pub(crate) fn wire_proxies(window: &ProxiesWindow, client: Arc<HostShellClient>)
     );
     cb0!(window, rt, on_test_from_menu, "test_proxy_from_menu");
     cb0!(window, rt, on_remove_from_menu, "remove_proxy_from_menu");
+}
+
+pub(crate) fn wire_proxy_editor(window: &ProxyEditorWindow, client: Arc<HostShellClient>) {
+    let rt = rt_of(&client);
+    title_drag!(window);
+    cb0!(window, rt, on_dismiss, "cancel_proxy_editor");
+    on_close!(window, rt, "cancel_proxy_editor");
+    cb0!(window, rt, on_save, "save_proxy_editor");
+    cb_str!(window, rt, on_update_name, "update_proxy_editor_name");
+    cb_i32!(
+        window,
+        rt,
+        on_select_protocol,
+        "select_proxy_editor_protocol"
+    );
+    cb_str!(window, rt, on_update_host, "update_proxy_editor_host");
+    cb_str!(window, rt, on_update_port, "update_proxy_editor_port");
+    cb_str!(
+        window,
+        rt,
+        on_update_username,
+        "update_proxy_editor_username"
+    );
+    cb_str!(
+        window,
+        rt,
+        on_update_password,
+        "update_proxy_editor_password"
+    );
+    cb0!(window, rt, on_toggle_dns, "toggle_proxy_editor_dns");
 }
 
 pub(crate) fn wire_theme_manager(

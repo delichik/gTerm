@@ -243,6 +243,7 @@ fn dispatch_inner(runtime: &mut AppRuntime, method: &str, args: &Value) -> Resul
             let a0 = arg_i32(args, 0)?;
             Ok(projection_json(&runtime.prepare_proxy_context_menu(a0)))
         }
+        "edit_proxy_from_menu" => Ok(projection_json(&runtime.edit_proxy_from_menu())),
         "duplicate_proxy_from_menu" => Ok(projection_json(&runtime.duplicate_proxy_from_menu())),
         "test_proxy_from_menu" => Ok(projection_json(&runtime.test_proxy_from_menu())),
         "remove_proxy_from_menu" => Ok(projection_json(&runtime.remove_proxy_from_menu())),

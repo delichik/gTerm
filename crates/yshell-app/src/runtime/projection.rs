@@ -928,6 +928,9 @@ impl AppRuntime {
             private_keys_passphrase_stored: private_keys.passphrase_stored,
             private_keys_passphrase_manage_enabled: private_keys.passphrase_manage_enabled,
             proxies_modal_visible: proxies.visible,
+            proxies_editor_visible: proxies.editor_visible,
+            proxies_editor_error_text: proxies.editor_error_text,
+            proxies_editor_session_seq: proxies.editor_session_seq,
             proxies_rows: proxies.rows,
             proxies_selected_index: proxies.selected_index,
             proxies_summary_text: proxies.summary_text,
@@ -1604,6 +1607,9 @@ struct PrivateKeysProjectionParts {
 /// NET-1：代理管理器页投影
 struct ProxiesProjectionParts {
     visible: bool,
+    editor_visible: bool,
+    editor_error_text: String,
+    editor_session_seq: i32,
     rows: Vec<ProxyRowData>,
     selected_index: i32,
     summary_text: String,
@@ -1841,6 +1847,9 @@ impl AppRuntime {
             .and_then(|id| self.config_document.proxy_profiles.get(id));
         ProxiesProjectionParts {
             visible: self.proxies_modal_visible,
+            editor_visible: self.proxies_editor_visible,
+            editor_error_text: self.proxies_editor_error_text.clone(),
+            editor_session_seq: self.proxies_editor_session_seq,
             rows,
             selected_index,
             summary_text,
@@ -2559,6 +2568,9 @@ pub struct AppProjection {
     pub private_keys_passphrase_manage_enabled: bool,
     // --- NET-1：代理管理器页 ---------------------------------------------------
     pub proxies_modal_visible: bool,
+    pub proxies_editor_visible: bool,
+    pub proxies_editor_error_text: String,
+    pub proxies_editor_session_seq: i32,
     pub proxies_rows: Vec<ProxyRowData>,
     pub proxies_selected_index: i32,
     pub proxies_summary_text: String,

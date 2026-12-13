@@ -87,6 +87,7 @@ pub(crate) struct ProxyRowData {
     pub(crate) address: String,
     pub(crate) username: String,
     pub(crate) password_stored: bool,
+    pub(crate) dns_by_proxy: bool,
     pub(crate) used_by: String,
     pub(crate) selected: bool,
 }
@@ -130,17 +131,14 @@ impl AppRuntime {
 
     pub fn open_proxies_manager(&mut self) -> AppProjection {
         self.proxies_modal_visible = true;
+        self.proxies_editor_visible = false;
+        self.proxies_editor_error_text.clear();
         self.proxies_remove_confirm_visible = false;
         self.proxies_remove_blocked = false;
         self.proxies_referencing_text.clear();
         self.proxies_test_result_text.clear();
         self.proxies_menu_id = None;
         self.ensure_proxy_selection();
-        if self.proxies_selected_id.is_some() {
-            self.begin_edit_proxy();
-        } else {
-            self.start_new_proxy();
-        }
         let count = self.config_document.proxy_profiles.len();
         let status_text = format!(
             "Proxy manager opened with {count} managed profile{}.",
@@ -159,6 +157,8 @@ impl AppRuntime {
 
     pub fn close_proxies_manager(&mut self) -> AppProjection {
         self.proxies_modal_visible = false;
+        self.proxies_editor_visible = false;
+        self.proxies_editor_error_text.clear();
         // Write-only password input and confirmation state must not survive close.
         self.proxies_editor_password.clear();
         self.proxies_remove_confirm_visible = false;
@@ -174,7 +174,7 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// Selects a list row (does not overwrite the edit form; use Edit for that).
+    /// Selects a list row (does not open the editor sub-dialog; use Edit or double-click).
     pub fn select_proxy(&mut self, index: i32) -> AppProjection {
         let rows = self.proxy_row_data();
         let Some(row) = usize::try_from(index)
@@ -204,8 +204,11 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// Clears the form so Save creates a new profile.
+    /// Opens the ProxyEditorWindow sub-dialog for a new profile draft.
     pub fn start_new_proxy(&mut self) -> AppProjection {
+        self.proxies_editor_visible = true;
+        self.proxies_editor_error_text.clear();
+        self.proxies_editor_session_seq = self.proxies_editor_session_seq.wrapping_add(1);
         self.proxies_editor_id = None;
         self.proxies_editor_name.clear();
         self.proxies_editor_protocol = ProxyProtocol::Socks5;
@@ -224,7 +227,7 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// Loads the selected profile into the edit form.
+    /// Loads the selected profile into the ProxyEditorWindow sub-dialog.
     pub fn begin_edit_proxy(&mut self) -> AppProjection {
         let Some(profile) = self.selected_proxy_profile() else {
             self.set_proxies_status_kind(
@@ -235,6 +238,9 @@ impl AppRuntime {
             );
             return self.projection();
         };
+        self.proxies_editor_visible = true;
+        self.proxies_editor_error_text.clear();
+        self.proxies_editor_session_seq = self.proxies_editor_session_seq.wrapping_add(1);
         self.proxies_editor_id = Some(profile.id.clone());
         self.proxies_editor_name = profile.name.clone();
         self.proxies_editor_protocol = profile.protocol;
@@ -304,7 +310,6 @@ impl AppRuntime {
             return self.projection();
         }
         self.proxies_selected_id = Some(new_id);
-        self.begin_edit_proxy();
         let status_text = format!("Duplicated proxy profile as `{name}`.");
         self.set_proxies_status_kind(
             "proxies-duplicated",
@@ -320,52 +325,64 @@ impl AppRuntime {
 
     pub fn update_proxy_editor_name(&mut self, value: &str) -> AppProjection {
         self.proxies_editor_name = value.to_owned();
+        self.proxies_editor_error_text.clear();
         self.projection()
     }
 
     pub fn select_proxy_editor_protocol(&mut self, index: i32) -> AppProjection {
         self.proxies_editor_protocol = proxy_protocol_at(index);
+        self.proxies_editor_error_text.clear();
         self.projection()
     }
 
     pub fn update_proxy_editor_host(&mut self, value: &str) -> AppProjection {
         self.proxies_editor_host = value.to_owned();
+        self.proxies_editor_error_text.clear();
         self.projection()
     }
 
     pub fn update_proxy_editor_port(&mut self, value: &str) -> AppProjection {
         self.proxies_editor_port_text = value.to_owned();
+        self.proxies_editor_error_text.clear();
         self.projection()
     }
 
     pub fn update_proxy_editor_username(&mut self, value: &str) -> AppProjection {
         self.proxies_editor_username = value.to_owned();
+        self.proxies_editor_error_text.clear();
         self.projection()
     }
 
     pub fn update_proxy_editor_password(&mut self, value: &str) -> AppProjection {
         self.proxies_editor_password = value.to_owned();
+        self.proxies_editor_error_text.clear();
         self.projection()
     }
 
     pub fn toggle_proxy_editor_dns(&mut self) -> AppProjection {
         self.proxies_editor_dns_by_proxy = !self.proxies_editor_dns_by_proxy;
+        self.proxies_editor_error_text.clear();
         self.projection()
     }
 
-    /// Cancel = discard unsaved form fields and close (same path as × / Esc).
+    /// Cancel = discard unsaved form fields and close ONLY the editor sub-dialog.
     pub fn cancel_proxy_editor(&mut self) -> AppProjection {
-        self.close_proxies_manager()
+        self.proxies_editor_visible = false;
+        self.proxies_editor_password.clear();
+        self.proxies_editor_error_text.clear();
+        self.projection()
     }
 
     /// Validates the form and creates/updates the managed profile.
-    /// Keeps the proxies manager open so the user can inspect or add more profiles.
+    /// Closes only the editor sub-dialog on success while keeping the Proxies Manager open.
     pub fn save_proxy_editor(&mut self) -> AppProjection {
         match self.persist_proxy_editor() {
             Ok((id, created)) => {
                 self.proxies_selected_id = Some(id.clone());
                 self.proxies_editor_id = Some(id);
+                self.proxies_editor_visible = false;
                 self.proxies_editor_password.clear();
+                self.proxies_editor_error_text.clear();
                 self.proxies_remove_blocked = false;
                 let status_text = if created {
                     "Saved the new proxy profile.".to_owned()
@@ -388,9 +405,11 @@ impl AppRuntime {
                 self.proxies_referencing_text.clear();
             }
             Err(error) => {
+                let message = format!("Cannot save proxy profile: {error}");
+                self.proxies_editor_error_text = message.clone();
                 self.set_proxies_status_kind(
                     "proxies-save-failed",
-                    format!("Cannot save proxy profile: {error}"),
+                    message,
                     error.to_string(),
                     String::new(),
                 );
@@ -567,16 +586,15 @@ impl AppRuntime {
             Ok(removed) => {
                 if self.proxies_editor_id.as_deref() == Some(removed.id.as_str()) {
                     self.proxies_editor_id = None;
-                    self.start_new_proxy();
+                    self.proxies_editor_visible = false;
+                    self.proxies_editor_password.clear();
+                    self.proxies_editor_error_text.clear();
                 }
                 if self.editor.proxy_profile_id.as_deref() == Some(removed.id.as_str()) {
                     self.editor.proxy_mode = EditorProxyMode::None;
                     self.editor.proxy_profile_id = None;
                 }
                 self.ensure_proxy_selection();
-                if self.proxies_selected_id.is_some() {
-                    self.begin_edit_proxy();
-                }
                 let status_text = format!("Deleted proxy profile `{}`.", removed.name);
                 self.set_proxies_status_kind(
                     "proxies-deleted",
@@ -849,6 +867,7 @@ impl AppRuntime {
                 address: format!("{}:{}", profile.host.trim(), profile.port),
                 username: profile.username.clone().unwrap_or_default(),
                 password_stored: profile.password_secret_key.is_some(),
+                dns_by_proxy: profile.resolve_dns_by_proxy,
                 used_by: used_by
                     .get(&profile.id)
                     .map(|names| names.join(", "))
@@ -1069,6 +1088,12 @@ impl AppRuntime {
         );
         self.set_status_kind("proxies-selected", text, name, String::new());
         self.projection()
+    }
+
+    /// 行右键 Edit：按菜单目标打开 ProxyEditorWindow 子窗。
+    pub fn edit_proxy_from_menu(&mut self) -> AppProjection {
+        self.apply_proxy_menu_selection();
+        self.begin_edit_proxy()
     }
 
     /// 行右键 Duplicate：按菜单目标复制（无菜单目标时用当前选中行）。

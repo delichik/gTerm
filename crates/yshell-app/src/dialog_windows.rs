@@ -21,9 +21,9 @@ use crate::bootstrap::generated_ui::{
     KnownHostImportWindow, LoggingWindow, LoginStepKeysWindow, LoginStepRow, LoginStepWaitWindow,
     MainWindow, MasterPasswordUnlockWindow, MasterPasswordWindow, NewFolderWindow,
     PasswordPromptWindow, PrivateKeyDeployWindow, PrivateKeyExportWindow, PrivateKeyGenerateWindow,
-    PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow, SessionEditorWindow,
-    SessionManagerWindow, SettingsWindow, SftpChmodWindow, SftpConflictWindow, SftpEntryWindow,
-    SftpPropertiesWindow, Theme, ThemeManagerWindow, TunnelEditorWindow,
+    PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow, ProxyEditorWindow,
+    SessionEditorWindow, SessionManagerWindow, SettingsWindow, SftpChmodWindow, SftpConflictWindow,
+    SftpEntryWindow, SftpPropertiesWindow, Theme, ThemeManagerWindow, TunnelEditorWindow,
 };
 use crate::bootstrap::{
     apply_reduce_motion, apply_tool_window_theme, frame_image, host_key_group_from,
@@ -202,6 +202,8 @@ pub(crate) struct DialogWindowManager {
     private_keys_shown: bool,
     proxies: Option<ProxiesWindow>,
     proxies_shown: bool,
+    proxy_editor: Option<ProxyEditorWindow>,
+    proxy_editor_shown: bool,
     theme_manager: Option<ThemeManagerWindow>,
     theme_manager_shown: bool,
     host_keys: Option<HostKeysWindow>,
@@ -292,6 +294,8 @@ impl DialogWindowManager {
                 private_keys_shown: false,
                 proxies: None,
                 proxies_shown: false,
+                proxy_editor: None,
+                proxy_editor_shown: false,
                 theme_manager: None,
                 theme_manager_shown: false,
                 host_keys: None,
@@ -527,6 +531,20 @@ impl DialogWindowManager {
                 main,
             )?,
             proxies
+        );
+        apply_modal!(
+            sync_projection_tool(
+                projection.proxies_editor_visible,
+                &mut self.proxy_editor_shown,
+                &mut self.proxy_editor,
+                || ProxyEditorWindow::new().map_err(AppError::from_error),
+                |w| prep_tool_window!(w),
+                |w| wire_proxy_editor_window(w, Rc::clone(&runtime)),
+                sync_proxy_editor,
+                projection,
+                main,
+            )?,
+            proxy_editor
         );
         apply_modal!(
             sync_projection_tool(
@@ -2250,54 +2268,19 @@ fn wire_private_keys_window(
 fn wire_proxies_window(window: &ProxiesWindow, runtime: Rc<RefCell<crate::runtime::AppRuntime>>) {
     wire_tool_title_drag!(window);
     wire_tool_on_close!(window, runtime, |r| r.close_proxies_manager());
-    // 行点击：选中并载入右栏编辑表单（工具条已无 Edit 钮）。
     let rt = Rc::clone(&runtime);
     window.on_select_proxy(move |index| {
-        let mut rt = rt.borrow_mut();
-        let _ = rt.select_proxy(index);
-        let _ = rt.begin_edit_proxy();
+        let _ = rt.borrow_mut().select_proxy(index);
     });
     let rt = Rc::clone(&runtime);
     window.on_start_new_proxy(move || {
         let _ = rt.borrow_mut().start_new_proxy();
     });
     let rt = Rc::clone(&runtime);
-    window.on_save_proxy_editor(move || {
-        let _ = rt.borrow_mut().save_proxy_editor();
+    window.on_begin_edit_proxy(move || {
+        let _ = rt.borrow_mut().begin_edit_proxy();
     });
-    let rt = Rc::clone(&runtime);
-    window.on_cancel_proxy_editor(move || {
-        let _ = rt.borrow_mut().cancel_proxy_editor();
-    });
-    let rt = Rc::clone(&runtime);
-    window.on_update_proxy_name(move |value: SharedString| {
-        let _ = rt.borrow_mut().update_proxy_editor_name(value.as_ref());
-    });
-    let rt = Rc::clone(&runtime);
-    window.on_update_proxy_host(move |value: SharedString| {
-        let _ = rt.borrow_mut().update_proxy_editor_host(value.as_ref());
-    });
-    let rt = Rc::clone(&runtime);
-    window.on_update_proxy_port(move |value: SharedString| {
-        let _ = rt.borrow_mut().update_proxy_editor_port(value.as_ref());
-    });
-    let rt = Rc::clone(&runtime);
-    window.on_update_proxy_username(move |value: SharedString| {
-        let _ = rt.borrow_mut().update_proxy_editor_username(value.as_ref());
-    });
-    let rt = Rc::clone(&runtime);
-    window.on_update_proxy_password(move |value: SharedString| {
-        let _ = rt.borrow_mut().update_proxy_editor_password(value.as_ref());
-    });
-    let rt = Rc::clone(&runtime);
-    window.on_select_proxy_protocol(move |index| {
-        let _ = rt.borrow_mut().select_proxy_editor_protocol(index);
-    });
-    let rt = Rc::clone(&runtime);
-    window.on_toggle_proxy_dns(move || {
-        let _ = rt.borrow_mut().toggle_proxy_editor_dns();
-    });
-    // 表单末行的 Test（与行右键 Test 同一 runtime 动作）。
+    // 详情区的 Test（与行右键 Test 同一 runtime 动作）。
     let rt = Rc::clone(&runtime);
     window.on_test_proxy(move || {
         let _ = rt.borrow_mut().test_selected_proxy();
@@ -2311,10 +2294,14 @@ fn wire_proxies_window(window: &ProxiesWindow, runtime: Rc<RefCell<crate::runtim
     window.on_dismiss_proxy_warning(move || {
         let _ = rt.borrow_mut().dismiss_proxy_remove_warning();
     });
-    // 行右键：Duplicate / Test / Delete。
+    // 行右键：Edit / Duplicate / Test / Delete。
     let rt = Rc::clone(&runtime);
     window.on_prepare_context_menu(move |index| {
         let _ = rt.borrow_mut().prepare_proxy_context_menu(index);
+    });
+    let rt = Rc::clone(&runtime);
+    window.on_edit_from_menu(move || {
+        let _ = rt.borrow_mut().edit_proxy_from_menu();
     });
     let rt = Rc::clone(&runtime);
     window.on_duplicate_from_menu(move || {
@@ -2328,6 +2315,46 @@ fn wire_proxies_window(window: &ProxiesWindow, runtime: Rc<RefCell<crate::runtim
     window.on_remove_from_menu(move || {
         // 走宿主 ConfirmDialog（D8：被引用时阻止删除并说明）。
         let _ = rt.borrow_mut().remove_proxy_from_menu();
+    });
+}
+
+fn wire_proxy_editor_window(
+    window: &ProxyEditorWindow,
+    runtime: Rc<RefCell<crate::runtime::AppRuntime>>,
+) {
+    wire_tool_title_drag!(window);
+    wire_tool_on_close!(window, runtime, |r| r.cancel_proxy_editor());
+    let rt = Rc::clone(&runtime);
+    window.on_save(move || {
+        let _ = rt.borrow_mut().save_proxy_editor();
+    });
+    let rt = Rc::clone(&runtime);
+    window.on_update_name(move |value: SharedString| {
+        let _ = rt.borrow_mut().update_proxy_editor_name(value.as_ref());
+    });
+    let rt = Rc::clone(&runtime);
+    window.on_select_protocol(move |index| {
+        let _ = rt.borrow_mut().select_proxy_editor_protocol(index);
+    });
+    let rt = Rc::clone(&runtime);
+    window.on_update_host(move |value: SharedString| {
+        let _ = rt.borrow_mut().update_proxy_editor_host(value.as_ref());
+    });
+    let rt = Rc::clone(&runtime);
+    window.on_update_port(move |value: SharedString| {
+        let _ = rt.borrow_mut().update_proxy_editor_port(value.as_ref());
+    });
+    let rt = Rc::clone(&runtime);
+    window.on_update_username(move |value: SharedString| {
+        let _ = rt.borrow_mut().update_proxy_editor_username(value.as_ref());
+    });
+    let rt = Rc::clone(&runtime);
+    window.on_update_password(move |value: SharedString| {
+        let _ = rt.borrow_mut().update_proxy_editor_password(value.as_ref());
+    });
+    let rt = Rc::clone(&runtime);
+    window.on_toggle_dns(move || {
+        let _ = rt.borrow_mut().toggle_proxy_editor_dns();
     });
 }
 
@@ -4400,20 +4427,32 @@ pub(crate) fn sync_proxies(w: &ProxiesWindow, p: &AppProjection, _m: Option<&Mai
     w.set_selected_index(p.proxies_selected_index);
     w.set_remove_blocked(p.proxies_remove_blocked);
     w.set_referencing_text(p.proxies_referencing_text.clone().into());
-    w.set_editor_is_new(p.proxies_editor_is_new);
-    let previous_proxy_id = w.get_editor_id_text();
-    w.set_editor_id_text(p.proxies_editor_id_text.clone().into());
-    if previous_proxy_id.as_str() != p.proxies_editor_id_text {
-        w.set_editor_password_text("".into());
+}
+
+pub(crate) fn sync_proxy_editor(w: &ProxyEditorWindow, p: &AppProjection, _m: Option<&MainWindow>) {
+    let seq_changed = w.get_session_seq() != p.proxies_editor_session_seq;
+    if seq_changed {
+        w.set_session_seq(p.proxies_editor_session_seq);
+        w.set_password_text("".into());
     }
-    w.set_editor_name_text(p.proxies_editor_name_text.clone().into());
-    w.set_editor_host_text(p.proxies_editor_host_text.clone().into());
-    w.set_editor_port_text(p.proxies_editor_port_text.clone().into());
-    w.set_editor_username_text(p.proxies_editor_username_text.clone().into());
-    w.set_editor_password_stored(p.proxies_editor_password_stored);
-    w.set_editor_dns_by_proxy(p.proxies_editor_dns_by_proxy);
-    w.set_editor_protocol_index(p.proxies_editor_protocol_index);
-    w.set_editor_save_enabled(p.proxies_editor_save_enabled);
+    w.set_edit_mode(!p.proxies_editor_is_new);
+    if seq_changed || w.get_name_text().as_str() != p.proxies_editor_name_text {
+        w.set_name_text(p.proxies_editor_name_text.clone().into());
+    }
+    w.set_protocol_index(p.proxies_editor_protocol_index);
+    if seq_changed || w.get_host_text().as_str() != p.proxies_editor_host_text {
+        w.set_host_text(p.proxies_editor_host_text.clone().into());
+    }
+    if seq_changed || w.get_port_text().as_str() != p.proxies_editor_port_text {
+        w.set_port_text(p.proxies_editor_port_text.clone().into());
+    }
+    if seq_changed || w.get_username_text().as_str() != p.proxies_editor_username_text {
+        w.set_username_text(p.proxies_editor_username_text.clone().into());
+    }
+    w.set_password_stored(p.proxies_editor_password_stored);
+    w.set_dns_by_proxy(p.proxies_editor_dns_by_proxy);
+    w.set_save_enabled(p.proxies_editor_save_enabled);
+    w.set_error_text(p.proxies_editor_error_text.clone().into());
 }
 
 pub(crate) fn sync_theme_manager(

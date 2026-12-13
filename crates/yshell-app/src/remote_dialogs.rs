@@ -28,9 +28,9 @@ use crate::bootstrap::generated_ui::{
     KnownHostImportWindow, LoggingWindow, LoginStepKeysWindow, LoginStepWaitWindow, MainWindow,
     MasterPasswordUnlockWindow, MasterPasswordWindow, NewFolderWindow, PasswordPromptWindow,
     PrivateKeyDeployWindow, PrivateKeyExportWindow, PrivateKeyGenerateWindow,
-    PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow, SessionEditorWindow,
-    SessionManagerWindow, SettingsWindow, SftpChmodWindow, SftpConflictWindow, SftpEntryWindow,
-    SftpPropertiesWindow, Theme, ThemeManagerWindow, TunnelEditorWindow,
+    PrivateKeyImportWindow, PrivateKeysWindow, ProxiesWindow, ProxyEditorWindow,
+    SessionEditorWindow, SessionManagerWindow, SettingsWindow, SftpChmodWindow, SftpConflictWindow,
+    SftpEntryWindow, SftpPropertiesWindow, Theme, ThemeManagerWindow, TunnelEditorWindow,
 };
 use crate::bootstrap::{
     apply_app_theme_indices, apply_reduce_motion, apply_tool_window_theme, dialog_kind_name,
@@ -42,9 +42,9 @@ use crate::dialog_windows::{
     sync_known_host_export, sync_known_host_import, sync_logging, sync_login_step_keys,
     sync_login_step_wait, sync_master_password_props, sync_master_password_unlock_props,
     sync_password, sync_private_key_deploy, sync_private_key_export, sync_private_key_generate,
-    sync_private_key_import, sync_private_keys, sync_proxies, sync_session_editor,
-    sync_settings_from, sync_sftp_chmod, sync_sftp_conflict, sync_sftp_properties,
-    sync_theme_manager, sync_tunnel_editor,
+    sync_private_key_import, sync_private_keys, sync_proxies, sync_proxy_editor,
+    sync_session_editor, sync_settings_from, sync_sftp_chmod, sync_sftp_conflict,
+    sync_sftp_properties, sync_theme_manager, sync_tunnel_editor,
 };
 use crate::error::{AppError, AppResult};
 use crate::host::shell_ipc::{projection_from_json, HostShellClient};
@@ -98,6 +98,7 @@ pub struct RemoteDialogHost {
     key_export: Slot<PrivateKeyExportWindow>,
     key_deploy: Slot<PrivateKeyDeployWindow>,
     proxies: Slot<ProxiesWindow>,
+    proxy_editor: Slot<ProxyEditorWindow>,
     theme_manager: Slot<ThemeManagerWindow>,
     host_keys: Slot<HostKeysWindow>,
     known_host_add: Slot<KnownHostAddWindow>,
@@ -166,6 +167,7 @@ impl RemoteDialogHost {
             key_export: Slot::default(),
             key_deploy: Slot::default(),
             proxies: Slot::default(),
+            proxy_editor: Slot::default(),
             theme_manager: Slot::default(),
             host_keys: Slot::default(),
             known_host_add: Slot::default(),
@@ -245,6 +247,7 @@ impl RemoteDialogHost {
         hide(&mut self.key_export);
         hide(&mut self.key_deploy);
         hide(&mut self.proxies);
+        hide(&mut self.proxy_editor);
         hide(&mut self.theme_manager);
         hide(&mut self.host_keys);
         hide(&mut self.known_host_add);
@@ -840,7 +843,7 @@ impl RemoteDialogHost {
         projection: &AppProjection,
         main: Option<&MainWindow>,
     ) -> AppResult<()> {
-        let client = Arc::clone(client);
+        let client_main = Arc::clone(client);
         Self::sync_tool(
             projection.proxies_modal_visible,
             &mut self.proxies,
@@ -848,8 +851,19 @@ impl RemoteDialogHost {
             main,
             &self.modal_depth,
             || ProxiesWindow::new().map_err(AppError::from_error),
-            move |w| remote_dialog_wire::wire_proxies(w, client),
+            move |w| remote_dialog_wire::wire_proxies(w, client_main),
             |w, p| sync_proxies(w, p, None),
+        )?;
+        let client_editor = Arc::clone(client);
+        Self::sync_tool(
+            projection.proxies_editor_visible,
+            &mut self.proxy_editor,
+            projection,
+            main,
+            &self.modal_depth,
+            || ProxyEditorWindow::new().map_err(AppError::from_error),
+            move |w| remote_dialog_wire::wire_proxy_editor(w, client_editor),
+            |w, p| sync_proxy_editor(w, p, None),
         )
     }
 

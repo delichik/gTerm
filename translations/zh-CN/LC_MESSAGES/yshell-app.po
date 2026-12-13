@@ -7801,3 +7801,111 @@ msgstr "内置根文件夹不可重命名。"
 msgctxt "MainWindow"
 msgid "Built-in root folder cannot be deleted."
 msgstr "内置根文件夹不可删除。"
+
+msgctxt "ProxiesPage"
+msgid "Edit"
+msgstr "编辑"
+
+msgctxt "ProxiesPage"
+msgid "Address"
+msgstr "地址"
+
+msgctxt "ProxiesPage"
+msgid "No proxy selected."
+msgstr "未选择代理。"
+
+msgctxt "ProxiesPage"
+msgid "Select a proxy to see details."
+msgstr "选择一个代理以查看详情。"
+
+msgctxt "ProxiesPage"
+msgid "Create a proxy first."
+msgstr "请先创建一个代理。"
+
+msgctxt "ProxiesPage"
+msgid "Saved"
+msgstr "已保存"
+
+msgctxt "ProxiesPage"
+msgid "None"
+msgstr "无"
+
+msgctxt "ProxiesPage"
+msgid "Close"
+msgstr "关闭"
+
+msgctxt "ProxiesPage"
+msgid "Used by"
+msgstr "被引用会话"
+
+msgctxt "ProxiesPage"
+msgid "Testing…"
+msgstr "测试中…"
+
+msgctxt "ProxyEditorWindow"
+msgid "New Proxy"
+msgstr "新建代理"
+
+msgctxt "ProxyEditorWindow"
+msgid "Edit Proxy"
+msgstr "编辑代理"
+
+msgctxt "ProxyEditorWindow"
+msgid "Name"
+msgstr "名称"
+
+msgctxt "ProxyEditorWindow"
+msgid "e.g. Corp SOCKS"
+msgstr "例如 Corp SOCKS"
+
+msgctxt "ProxyEditorWindow"
+msgid "Protocol"
+msgstr "协议"
+
+msgctxt "ProxyEditorWindow"
+msgid "Host"
+msgstr "主机"
+
+msgctxt "ProxyEditorWindow"
+msgid "Port"
+msgstr "端口"
+
+msgctxt "ProxyEditorWindow"
+msgid "Username"
+msgstr "用户名"
+
+msgctxt "ProxyEditorWindow"
+msgid "Optional"
+msgstr "可选"
+
+msgctxt "ProxyEditorWindow"
+msgid "Password"
+msgstr "密码"
+
+msgctxt "ProxyEditorWindow"
+msgid "Leave empty to keep saved password"
+msgstr "留空以保留已保存的密码"
+
+msgctxt "ProxyEditorWindow"
+msgid "DNS via proxy"
+msgstr "通过代理解析 DNS"
+
+msgctxt "ProxyEditorWindow"
+msgid "On"
+msgstr "开"
+
+msgctxt "ProxyEditorWindow"
+msgid "Off"
+msgstr "关"
+
+msgctxt "ProxyEditorWindow"
+msgid "Cancel"
+msgstr "取消"
+
+msgctxt "ProxyEditorWindow"
+msgid "Create"
+msgstr "创建"
+
+msgctxt "ProxyEditorWindow"
+msgid "Save"
+msgstr "保存"

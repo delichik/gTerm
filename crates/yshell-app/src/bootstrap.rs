@@ -6320,6 +6320,7 @@ pub(crate) fn proxy_row_from(row: &ProxyRowData) -> ProxyRow {
         address: row.address.clone().into(),
         username: row.username.clone().into(),
         password_stored: row.password_stored,
+        dns_by_proxy: row.dns_by_proxy,
         used_by: row.used_by.clone().into(),
         selected: row.selected,
     }
@@ -6332,6 +6333,7 @@ pub(crate) fn proxy_row_matches(current: &ProxyRow, next: &ProxyRowData) -> bool
         && current.address == next.address.as_str()
         && current.username == next.username.as_str()
         && current.password_stored == next.password_stored
+        && current.dns_by_proxy == next.dns_by_proxy
         && current.used_by == next.used_by.as_str()
         && current.selected == next.selected
 }

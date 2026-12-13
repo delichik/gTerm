@@ -373,6 +373,9 @@ impl AppRuntime {
             private_keys_status_param_2: String::new(),
             private_keys_test_result_text: String::new(),
             proxies_modal_visible: false,
+            proxies_editor_visible: false,
+            proxies_editor_error_text: String::new(),
+            proxies_editor_session_seq: 0,
             proxies_selected_id: None,
             proxies_editor_id: None,
             proxies_editor_name: String::new(),
@@ -794,6 +797,12 @@ pub struct AppRuntime {
     // --- NET-1：代理管理器页 -------------------------------------------------
     /// Proxy manager modal visibility.
     pub(crate) proxies_modal_visible: bool,
+    /// Proxy editor sub-dialog visibility.
+    pub(crate) proxies_editor_visible: bool,
+    /// Inline validation/save error shown inside ProxyEditorWindow.
+    pub(crate) proxies_editor_error_text: String,
+    /// Monotonic sequence bumped whenever the editor sub-dialog opens.
+    pub(crate) proxies_editor_session_seq: i32,
     /// Selected profile id in the list.
     pub(crate) proxies_selected_id: Option<String>,
     /// Profile currently loaded into the edit form (`None` = new draft).
@@ -1078,6 +1087,7 @@ impl fmt::Debug for AppRuntime {
             )
             .field("private_keys_selected_id", &self.private_keys_selected_id)
             .field("proxies_modal_visible", &self.proxies_modal_visible)
+            .field("proxies_editor_visible", &self.proxies_editor_visible)
             .field("proxies_selected_id", &self.proxies_selected_id)
             .field("proxies_editor_id", &self.proxies_editor_id)
             .field("host_keys_modal_visible", &self.host_keys_modal_visible)
