@@ -23,7 +23,7 @@ enum SiblingSplitSource {
 }
 
 impl AppRuntime {
-    pub fn poll_all_terminal_outputs(&mut self) -> AppResult<Option<AppProjection>> {
+    pub(crate) fn poll_all_terminal_outputs_dirty(&mut self) -> AppResult<bool> {
         let active_session = self.active_session_id.clone();
         let mut active_changed = false;
         let mut background_state_changed = false;
@@ -70,7 +70,11 @@ impl AppRuntime {
         // N9：掉线/关闭的源或目标在这里自动收敛（标签级状态机只读标签与会话表）。
         let sync_changed = self.reconcile_input_sync();
 
-        if active_changed || background_state_changed || sync_changed {
+        Ok(active_changed || background_state_changed || sync_changed)
+    }
+
+    pub fn poll_all_terminal_outputs(&mut self) -> AppResult<Option<AppProjection>> {
+        if self.poll_all_terminal_outputs_dirty()? {
             Ok(Some(self.projection()))
         } else {
             Ok(None)
@@ -93,10 +97,10 @@ impl AppRuntime {
         {
             return Ok(SessionPollOutcome::default());
         }
-        let Some((previous_terminal, previous_state)) = self
+        let Some((previous_frame_id, previous_state)) = self
             .sessions
             .get(session_key)
-            .map(|runtime| (runtime.visible_text(), runtime.state))
+            .map(|runtime| (runtime.frame_id(), runtime.state))
         else {
             return Ok(SessionPollOutcome::default());
         };
@@ -161,7 +165,7 @@ impl AppRuntime {
             };
             (
                 chunks.is_empty(),
-                runtime.visible_text() != previous_terminal,
+                runtime.frame_id() != previous_frame_id,
                 runtime.state != previous_state,
                 shell_closed,
                 failure_reason,

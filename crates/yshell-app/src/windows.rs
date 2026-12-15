@@ -924,8 +924,7 @@ impl WindowManager {
         if dirty {
             self.refresh_all();
         }
-        for index in 0..self.windows.len() {
-            let entry = &self.windows[index];
+        for entry in &self.windows {
             entry.surface.refresh(&entry.window);
         }
         self.sync_dialog_windows();

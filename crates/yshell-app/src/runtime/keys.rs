@@ -23,7 +23,13 @@ impl AppRuntime {
         shift: bool,
         meta: bool,
     ) -> AppResult<AppProjection> {
-        let bytes = yshell_terminal::encode_key(text, ctrl, alt, shift, meta);
+        let mode = self
+            .active_session_id
+            .as_ref()
+            .and_then(|key| self.sessions.get(key))
+            .map(SessionRuntime::key_mode)
+            .unwrap_or_default();
+        let bytes = yshell_terminal::encode_key_with_mode(text, ctrl, alt, shift, meta, mode);
         let projection = self.send_active_terminal_bytes(&bytes)?;
         // N9：控制键（Ctrl+C 等）广播后给状态栏 chip 一次非阻塞提示（不弹窗）。
         // IME 组合在提交前不会到达这里，因此只有提交后的文本才会触发。
@@ -33,9 +39,31 @@ impl AppRuntime {
         Ok(projection)
     }
 
-    pub fn send_active_terminal_bytes(&mut self, bytes: &[u8]) -> AppResult<AppProjection> {
+    pub fn send_active_terminal_key_fast(
+        &mut self,
+        text: &str,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    ) -> AppResult<serde_json::Value> {
+        let mode = self
+            .active_session_id
+            .as_ref()
+            .and_then(|key| self.sessions.get(key))
+            .map(SessionRuntime::key_mode)
+            .unwrap_or_default();
+        let bytes = yshell_terminal::encode_key_with_mode(text, ctrl, alt, shift, meta, mode);
+        self.send_active_terminal_bytes_inner(&bytes)?;
+        if self.note_input_sync_control_broadcast(text, ctrl, alt, shift, meta, &bytes) {
+            self.mark_ui_dirty();
+        }
+        Ok(self.active_terminal_fast_state())
+    }
+
+    fn send_active_terminal_bytes_inner(&mut self, bytes: &[u8]) -> AppResult<()> {
         if bytes.is_empty() {
-            return Ok(self.projection());
+            return Ok(());
         }
         let session_key = self.active_session_key()?;
         let session_id = self
@@ -61,6 +89,11 @@ impl AppRuntime {
         self.broadcast_synced_input(bytes);
         // D4：正常按键/输入不写状态栏（此前每个字符都刷成 "Sent N bytes…"）。
         self.fold_logging_notice_from_session(&session_key);
+        Ok(())
+    }
+
+    pub fn send_active_terminal_bytes(&mut self, bytes: &[u8]) -> AppResult<AppProjection> {
+        self.send_active_terminal_bytes_inner(bytes)?;
         Ok(self.projection())
     }
 
@@ -395,7 +428,7 @@ impl AppRuntime {
             .and_then(SessionRuntime::terminal_render_snapshot)
     }
 
-    pub fn scroll_active_terminal(&mut self, delta: i32) -> AppResult<AppProjection> {
+    fn scroll_active_terminal_inner(&mut self, delta: i32) -> AppResult<()> {
         let Some(session_key) = self.active_session_id.clone() else {
             self.set_status_kind(
                 "terminal-scroll-none",
@@ -403,7 +436,7 @@ impl AppRuntime {
                 String::new(),
                 String::new(),
             );
-            return Ok(self.projection());
+            return Ok(());
         };
         let (offset, changed) = {
             let runtime = self
@@ -435,13 +468,20 @@ impl AppRuntime {
                 String::new(),
             );
         }
+        Ok(())
+    }
+
+    pub fn scroll_active_terminal(&mut self, delta: i32) -> AppResult<AppProjection> {
+        self.scroll_active_terminal_inner(delta)?;
         Ok(self.projection())
     }
 
-    pub fn scroll_active_terminal_to_line(
-        &mut self,
-        line_from_top: i32,
-    ) -> AppResult<AppProjection> {
+    pub fn scroll_active_terminal_fast(&mut self, delta: i32) -> AppResult<serde_json::Value> {
+        self.scroll_active_terminal_inner(delta)?;
+        Ok(self.active_terminal_fast_state())
+    }
+
+    fn scroll_active_terminal_to_line_inner(&mut self, line_from_top: i32) -> AppResult<()> {
         let Some(current_top) = self
             .active_terminal_viewport_metrics()
             .map(|metrics| metrics.top_absolute_row)
@@ -452,21 +492,34 @@ impl AppRuntime {
                 String::new(),
                 String::new(),
             );
-            return Ok(self.projection());
+            return Ok(());
         };
         let target = usize::try_from(line_from_top.max(0)).unwrap_or(usize::MAX);
-        // The viewport top is `scrollback_len - viewport_offset`, so the required
-        // delta is simply the distance to the requested absolute line; the
-        // session runtime clamps the resulting offset to `[0, scrollback_len]`.
         let delta = if target >= current_top {
             -i32::try_from(target - current_top).unwrap_or(i32::MAX)
         } else {
             i32::try_from(current_top - target).unwrap_or(i32::MAX)
         };
-        self.scroll_active_terminal(delta)
+        self.scroll_active_terminal_inner(delta)
     }
 
-    pub fn scroll_active_terminal_to_bottom(&mut self) -> AppResult<AppProjection> {
+    pub fn scroll_active_terminal_to_line(
+        &mut self,
+        line_from_top: i32,
+    ) -> AppResult<AppProjection> {
+        self.scroll_active_terminal_to_line_inner(line_from_top)?;
+        Ok(self.projection())
+    }
+
+    pub fn scroll_active_terminal_to_line_fast(
+        &mut self,
+        line_from_top: i32,
+    ) -> AppResult<serde_json::Value> {
+        self.scroll_active_terminal_to_line_inner(line_from_top)?;
+        Ok(self.active_terminal_fast_state())
+    }
+
+    fn scroll_active_terminal_to_bottom_inner(&mut self) -> AppResult<()> {
         let Some(session_key) = self.active_session_id.clone() else {
             self.set_status_kind(
                 "terminal-scroll-none",
@@ -474,7 +527,7 @@ impl AppRuntime {
                 String::new(),
                 String::new(),
             );
-            return Ok(self.projection());
+            return Ok(());
         };
         let scrolled = self
             .sessions
@@ -489,7 +542,17 @@ impl AppRuntime {
                 String::new(),
             );
         }
+        Ok(())
+    }
+
+    pub fn scroll_active_terminal_to_bottom(&mut self) -> AppResult<AppProjection> {
+        self.scroll_active_terminal_to_bottom_inner()?;
         Ok(self.projection())
+    }
+
+    pub fn scroll_active_terminal_to_bottom_fast(&mut self) -> AppResult<serde_json::Value> {
+        self.scroll_active_terminal_to_bottom_inner()?;
+        Ok(self.active_terminal_fast_state())
     }
 
     pub fn begin_active_terminal_selection(
@@ -593,8 +656,18 @@ impl AppRuntime {
         absolute_row: u16,
         update: impl FnOnce(&mut SessionRuntime, GridPoint) -> bool,
     ) -> AppResult<AppProjection> {
+        self.update_active_terminal_selection_inner(column, absolute_row, update)?;
+        Ok(self.projection())
+    }
+
+    pub(crate) fn update_active_terminal_selection_inner(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+        update: impl FnOnce(&mut SessionRuntime, GridPoint) -> bool,
+    ) -> AppResult<()> {
         let Some(session_key) = self.active_session_id.clone() else {
-            return Ok(self.projection());
+            return Ok(());
         };
         let runtime = self
             .sessions
@@ -607,7 +680,80 @@ impl AppRuntime {
                 row: absolute_row,
             },
         );
-        Ok(self.projection())
+        Ok(())
+    }
+
+    pub(crate) fn active_terminal_fast_state(&self) -> serde_json::Value {
+        let runtime = self.active_terminal_runtime();
+        let frame_id = runtime.map_or(0, SessionRuntime::frame_id);
+        let scroll_offset =
+            i32::try_from(runtime.map_or(0, SessionRuntime::viewport_offset)).unwrap_or(i32::MAX);
+        let (scrollback_lines, viewport_rows) = runtime
+            .map(|rt| {
+                let metrics = rt.terminal_viewport_metrics();
+                let total = metrics
+                    .top_absolute_row
+                    .saturating_add(metrics.viewport_offset)
+                    .saturating_add(usize::from(metrics.rows));
+                (
+                    i32::try_from(total).unwrap_or(i32::MAX),
+                    i32::from(metrics.rows),
+                )
+            })
+            .unwrap_or((0, 0));
+        let selection_active = runtime.is_some_and(SessionRuntime::terminal_selection_active);
+        serde_json::json!({
+            "frame_id": frame_id,
+            "scroll_offset": scroll_offset,
+            "scrollback_lines": scrollback_lines,
+            "viewport_rows": viewport_rows,
+            "selection_active": selection_active,
+            "has_selection": selection_active,
+        })
+    }
+
+    pub fn begin_active_terminal_selection_fast(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+    ) -> AppResult<serde_json::Value> {
+        self.update_active_terminal_selection_inner(column, absolute_row, |runtime, point| {
+            runtime.begin_terminal_selection(point)
+        })?;
+        Ok(self.active_terminal_fast_state())
+    }
+
+    pub fn update_active_terminal_selection_fast(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+    ) -> AppResult<serde_json::Value> {
+        self.update_active_terminal_selection_inner(column, absolute_row, |runtime, point| {
+            runtime.update_terminal_selection(point)
+        })?;
+        Ok(self.active_terminal_fast_state())
+    }
+
+    pub fn finish_active_terminal_selection_fast(&mut self) -> AppResult<serde_json::Value> {
+        if let Some(session_key) = self.active_session_id.clone() {
+            let runtime = self
+                .sessions
+                .get_mut(&session_key)
+                .ok_or_else(|| AppError::new("active runtime session is missing"))?;
+            let _ = runtime.finish_terminal_selection();
+        }
+        Ok(self.active_terminal_fast_state())
+    }
+
+    pub fn select_word_in_active_terminal_fast(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+    ) -> AppResult<serde_json::Value> {
+        self.update_active_terminal_selection_inner(column, absolute_row, |runtime, point| {
+            runtime.select_word_at(point)
+        })?;
+        Ok(self.active_terminal_fast_state())
     }
 
     pub(crate) fn active_terminal_runtime(&self) -> Option<&SessionRuntime> {

@@ -1106,6 +1106,55 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "send_active_terminal_key_fast" => {
+            let text = arg_str(&args, 0)?;
+            let ctrl = arg_bool(&args, 1)?;
+            let alt = arg_bool(&args, 2)?;
+            let shift = arg_bool(&args, 3)?;
+            let meta = arg_bool(&args, 4)?;
+            runtime
+                .send_active_terminal_key_fast(&text, ctrl, alt, shift, meta)
+                .map_err(|e| e.to_string())
+        }
+        "scroll_active_terminal_fast" => {
+            let delta = arg_i32(&args, 0)?;
+            runtime
+                .scroll_active_terminal_fast(delta)
+                .map_err(|e| e.to_string())
+        }
+        "scroll_active_terminal_to_bottom_fast" => runtime
+            .scroll_active_terminal_to_bottom_fast()
+            .map_err(|e| e.to_string()),
+        "scroll_active_terminal_to_line_fast" => {
+            let line = arg_i32(&args, 0)?;
+            runtime
+                .scroll_active_terminal_to_line_fast(line)
+                .map_err(|e| e.to_string())
+        }
+        "begin_active_terminal_selection_at_fast" => {
+            let column = u16::try_from(arg_i32(&args, 0)?.max(0)).unwrap_or(u16::MAX);
+            let row = terminal_absolute_row(runtime, arg_i32(&args, 1)?)?;
+            runtime
+                .begin_active_terminal_selection_fast(column, row)
+                .map_err(|e| e.to_string())
+        }
+        "update_active_terminal_selection_at_fast" => {
+            let column = u16::try_from(arg_i32(&args, 0)?.max(0)).unwrap_or(u16::MAX);
+            let row = terminal_absolute_row(runtime, arg_i32(&args, 1)?)?;
+            runtime
+                .update_active_terminal_selection_fast(column, row)
+                .map_err(|e| e.to_string())
+        }
+        "finish_active_terminal_selection_fast" => runtime
+            .finish_active_terminal_selection_fast()
+            .map_err(|e| e.to_string()),
+        "select_word_in_active_terminal_at_fast" => {
+            let column = u16::try_from(arg_i32(&args, 0)?.max(0)).unwrap_or(u16::MAX);
+            let row = terminal_absolute_row(runtime, arg_i32(&args, 1)?)?;
+            runtime
+                .select_word_in_active_terminal_fast(column, row)
+                .map_err(|e| e.to_string())
+        }
         "start_input_sync_mode" => {
             let a0 = arg_str(&args, 0)?;
             runtime

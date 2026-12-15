@@ -4,9 +4,9 @@
 //! [`McpInbox`]; the Host / UI tick drains them on the main thread.
 
 use std::collections::VecDeque;
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +16,7 @@ use yshell_mcp::{
 };
 
 use crate::error::{AppError, AppResult};
+use crate::host::HostWakeup;
 use crate::runtime::AppRuntime;
 
 /// Job waiting for the UI thread.
@@ -34,10 +35,11 @@ pub enum McpJob {
     },
 }
 
-/// Shared inbox drained from the window timer tick.
+/// Shared inbox drained from the window timer tick or daemon loop.
 #[derive(Clone, Default)]
 pub struct McpInbox {
-    inner: Arc<Mutex<VecDeque<McpJob>>>,
+    inner: Arc<(Mutex<VecDeque<McpJob>>, Condvar)>,
+    wakeup: Option<HostWakeup>,
 }
 
 impl McpInbox {
@@ -46,16 +48,28 @@ impl McpInbox {
         Self::default()
     }
 
+    #[must_use]
+    pub fn with_wakeup(wakeup: HostWakeup) -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(VecDeque::new()), Condvar::new())),
+            wakeup: Some(wakeup),
+        }
+    }
+
     pub fn push(&self, job: McpJob) {
-        if let Ok(mut queue) = self.inner.lock() {
+        if let Ok(mut queue) = self.inner.0.lock() {
             queue.push_back(job);
+            self.inner.1.notify_all();
+        }
+        if let Some(wakeup) = &self.wakeup {
+            wakeup.notify();
         }
     }
 
     /// Process all pending jobs on the UI thread.
     pub fn drain(&self, runtime: &mut AppRuntime) {
         let jobs: Vec<McpJob> = {
-            let Ok(mut queue) = self.inner.lock() else {
+            let Ok(mut queue) = self.inner.0.lock() else {
                 return;
             };
             queue.drain(..).collect()
@@ -95,6 +109,7 @@ impl McpInbox {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.inner
+            .0
             .lock()
             .map(|queue| queue.is_empty())
             .unwrap_or(true)
@@ -102,19 +117,36 @@ impl McpInbox {
 
     /// Pop one pending job (used by the standalone `--mcp-daemon` drain loop).
     pub fn try_pop(&self) -> Option<McpJob> {
-        self.inner.lock().ok()?.pop_front()
+        self.inner.0.lock().ok()?.pop_front()
+    }
+
+    /// Block until a job arrives or `timeout` elapses, then pop one job.
+    pub fn wait_pop(&self, timeout: Duration) -> Option<McpJob> {
+        let Ok(mut queue) = self.inner.0.lock() else {
+            return None;
+        };
+        if queue.is_empty() {
+            if let Ok((guard, _)) = self.inner.1.wait_timeout(queue, timeout) {
+                queue = guard;
+            } else {
+                return None;
+            }
+        }
+        queue.pop_front()
     }
 }
 
 /// Stops the HTTP/SSE accept loop.
 pub struct McpServerHandle {
     shutdown: Arc<AtomicBool>,
+    wake_addr: SocketAddr,
     pub port: u16,
 }
 
 impl McpServerHandle {
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.wake_addr, Duration::from_millis(100));
     }
 }
 
@@ -133,7 +165,14 @@ pub fn start_mcp_server(
     inbox: McpInbox,
 ) -> AppResult<McpServerHandle> {
     let listener = TcpListener::bind((bind_host, port)).map_err(AppError::from_error)?;
-    let bound_port = listener.local_addr().map_err(AppError::from_error)?.port();
+    let local_addr = listener.local_addr().map_err(AppError::from_error)?;
+    let bound_port = local_addr.port();
+    let wake_ip = match local_addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        other => other,
+    };
+    let wake_addr = SocketAddr::new(wake_ip, bound_port);
 
     let inbox_for_req = inbox.clone();
     let inbox_for_disc = inbox;
@@ -153,6 +192,7 @@ pub fn start_mcp_server(
 
     Ok(McpServerHandle {
         shutdown,
+        wake_addr,
         port: bound_port,
     })
 }
@@ -170,13 +210,13 @@ pub fn new_endpoint_token() -> String {
 }
 
 fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, state: McpHttpState) {
-    if let Err(error) = listener.set_nonblocking(true) {
-        tracing::warn!(error = %error, "mcp listener nonblocking failed");
-        return;
-    }
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_nodelay(true);
                 let state = state.clone();
                 let conn_shutdown = Arc::clone(&shutdown);
                 let _ = thread::Builder::new()
@@ -186,9 +226,6 @@ fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, state: McpHttpS
                             tracing::debug!(error = %error, "mcp HTTP connection closed");
                         }
                     });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => {
@@ -317,7 +354,7 @@ fn dispatch_session_run(inbox: &McpInbox, request: IpcRequest) -> IpcResponse {
 
     // Brief settle after write so the first poll is not empty-by-race.
     if !text.is_empty() {
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(15));
     }
 
     loop {
@@ -358,10 +395,11 @@ fn dispatch_session_run(inbox: &McpInbox, request: IpcRequest) -> IpcResponse {
             if re.is_match(&last_text) {
                 break;
             }
-        } else if until_quiet_ms > 0
-            && (saw_output || text.is_empty())
-            && last_change.elapsed() >= quiet
-        {
+        } else if until_quiet_ms == 0 {
+            if saw_output || text.is_empty() {
+                break;
+            }
+        } else if (saw_output || text.is_empty()) && last_change.elapsed() >= quiet {
             // Quiet after change, or (no input) after one settle window.
             if saw_output || start.elapsed() >= quiet {
                 break;
@@ -372,7 +410,7 @@ fn dispatch_session_run(inbox: &McpInbox, request: IpcRequest) -> IpcResponse {
             timed_out = true;
             break;
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(10));
     }
 
     if timed_out && cancel_on_timeout {
@@ -412,4 +450,112 @@ fn dispatch_session_run(inbox: &McpInbox, request: IpcRequest) -> IpcResponse {
             tab_id,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use yshell_mcp::{
+        ConnectedSessionInfo, IpcRequest, IpcResponse, IpcResult, METHOD_GET_SESSION,
+        METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_RUN,
+    };
+
+    use super::{dispatch_session_run, McpInbox, McpJob};
+
+    #[test]
+    fn session_run_until_quiet_zero_returns_immediately_without_timing_out() {
+        let inbox = McpInbox::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_inbox = inbox.clone();
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            while !worker_stop.load(Ordering::SeqCst) {
+                let Some(job) = worker_inbox.wait_pop(Duration::from_millis(50)) else {
+                    continue;
+                };
+                if let McpJob::Handle { request, reply } = job {
+                    let resp = match request.method.as_str() {
+                        METHOD_SESSION_INPUT => IpcResponse::ok(request.id, IpcResult::Ok),
+                        METHOD_SESSION_OUTPUT => IpcResponse::ok(
+                            request.id,
+                            IpcResult::SessionOutput {
+                                text: "done\n".to_owned(),
+                                mode: "since_input".to_owned(),
+                            },
+                        ),
+                        METHOD_GET_SESSION => IpcResponse::ok(
+                            request.id,
+                            IpcResult::SessionInfo {
+                                session: ConnectedSessionInfo {
+                                    tab_id: "t1".to_owned(),
+                                    session_id: "s1".to_owned(),
+                                    title: "demo".to_owned(),
+                                    state: "connected".to_owned(),
+                                    connected: true,
+                                    kind: "ssh".to_owned(),
+                                    blocker: "none".to_owned(),
+                                    columns: 80,
+                                    rows: 24,
+                                    cursor_column: 0,
+                                    cursor_row: 0,
+                                    cursor_visible: true,
+                                    top_line: 0,
+                                    viewport_offset: 0,
+                                    scrollback_lines: 0,
+                                    total_lines: 24,
+                                    alternate_screen: false,
+                                    application_cursor: false,
+                                },
+                            },
+                        ),
+                        other => IpcResponse::err(request.id, "unexpected", other),
+                    };
+                    let _ = reply.send(resp);
+                }
+            }
+        });
+
+        let req = IpcRequest {
+            id: 1,
+            method: METHOD_SESSION_RUN.to_owned(),
+            params: serde_json::json!({
+                "tab_id": "t1",
+                "text": "echo hi",
+                "until_quiet_ms": 0,
+                "timeout_ms": 5000,
+            }),
+            token: "tok".to_owned(),
+            client_id: "c1".to_owned(),
+        };
+
+        let started = Instant::now();
+        let response = dispatch_session_run(&inbox, req);
+        let elapsed = started.elapsed();
+
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker");
+
+        assert!(
+            response.error.is_none(),
+            "unexpected error: {:?}",
+            response.error
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "until_quiet_ms=0 should return immediately, took {elapsed:?}"
+        );
+        match response.result {
+            Some(IpcResult::SessionRun {
+                text, timed_out, ..
+            }) => {
+                assert!(!timed_out);
+                assert_eq!(text, "done\n");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
 }

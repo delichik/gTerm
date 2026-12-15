@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 
 use super::shell_ipc::WireTerminalSnapshot;
+use super::HostWakeup;
 
 pub enum ShellJob {
     Attach {
@@ -47,6 +48,7 @@ pub enum ShellJob {
 #[derive(Clone, Default)]
 pub struct ShellJobInbox {
     inner: Arc<Mutex<VecDeque<ShellJob>>>,
+    wakeup: Option<HostWakeup>,
 }
 
 impl ShellJobInbox {
@@ -55,9 +57,20 @@ impl ShellJobInbox {
         Self::default()
     }
 
+    #[must_use]
+    pub fn with_wakeup(wakeup: HostWakeup) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(VecDeque::new())),
+            wakeup: Some(wakeup),
+        }
+    }
+
     pub fn push(&self, job: ShellJob) {
         if let Ok(mut queue) = self.inner.lock() {
             queue.push_back(job);
+        }
+        if let Some(wakeup) = &self.wakeup {
+            wakeup.notify();
         }
     }
 

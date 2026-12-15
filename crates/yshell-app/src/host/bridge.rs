@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -54,7 +54,7 @@ enum BridgeRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::enum_variant_names)]
 enum BridgeResponse {
-    McpHandle { response: IpcResponse },
+    McpHandle { response: Box<IpcResponse> },
     McpBeginControl { ok: bool, error: Option<String> },
     McpReleaseClient { ok: bool },
     OpenWindow { ok: bool },
@@ -142,10 +142,13 @@ struct BridgeConnShared {
 }
 
 fn accept_loop(listener: TcpListener, shared: BridgeConnShared) {
-    let _ = listener.set_nonblocking(true);
     while !shared.shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if shared.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_nodelay(true);
                 let shared = shared.clone();
                 let _ = thread::Builder::new()
                     .name("yshell-host-bridge-conn".into())
@@ -157,20 +160,16 @@ fn accept_loop(listener: TcpListener, shared: BridgeConnShared) {
                         }
                     });
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => {
                 tracing::warn!(error = %error, "host bridge accept failed");
-                thread::sleep(Duration::from_millis(50));
+                break;
             }
         }
     }
 }
 
 fn handle_bridge_conn(stream: TcpStream, shared: &BridgeConnShared) -> AppResult<()> {
-    // The listener is non-blocking; accepted sockets inherit that on Windows,
-    // which would make the NDJSON reader spin on WouldBlock forever.
     let _ = stream.set_nonblocking(false);
     let expected_token = shared.expected_token.as_str();
     let inbox = &shared.inbox;
@@ -240,7 +239,9 @@ fn handle_bridge_conn(stream: TcpStream, shared: &BridgeConnShared) -> AppResult
                 let (tx, rx) = mpsc::channel();
                 inbox.push(McpJob::Handle { request, reply: tx });
                 match rx.recv_timeout(Duration::from_secs(600)) {
-                    Ok(response) => BridgeResponse::McpHandle { response },
+                    Ok(response) => BridgeResponse::McpHandle {
+                        response: Box::new(response),
+                    },
                     Err(_) => BridgeResponse::Err {
                         message: "timed out waiting for Host MCP handler".to_owned(),
                     },
@@ -320,15 +321,21 @@ pub fn clear_host_bridge(config_dir: &Path) -> std::io::Result<()> {
 }
 
 /// Client used by `--mcp-daemon` to forward jobs into the Host.
+type BridgeConn = (BufReader<TcpStream>, TcpStream);
+
 #[derive(Clone)]
 pub struct HostBridgeClient {
     info: HostBridgeInfo,
+    conn: Arc<Mutex<Option<BridgeConn>>>,
 }
 
 impl HostBridgeClient {
     pub fn connect(config_dir: &Path) -> AppResult<Self> {
         let info = load_host_bridge(config_dir).map_err(AppError::from_error)?;
-        Ok(Self { info })
+        Ok(Self {
+            info,
+            conn: Arc::new(Mutex::new(None)),
+        })
     }
 
     #[must_use]
@@ -336,7 +343,7 @@ impl HostBridgeClient {
         &self.info
     }
 
-    fn open(&self) -> AppResult<(BufReader<TcpStream>, TcpStream)> {
+    fn open(&self) -> AppResult<BridgeConn> {
         let stream = TcpStream::connect((self.info.host.as_str(), self.info.port))
             .map_err(AppError::from_error)?;
         stream.set_nodelay(true).map_err(AppError::from_error)?;
@@ -346,18 +353,56 @@ impl HostBridgeClient {
         Ok((BufReader::new(stream), writer))
     }
 
+    fn exchange_persistent(&self, req: &BridgeRequest) -> AppResult<BridgeResponse> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::new("host bridge connection lock poisoned"))?;
+        for attempt in 0..2 {
+            if guard.is_none() {
+                *guard = Some(self.open()?);
+            }
+            let (reader, writer) = guard.as_mut().expect("opened above");
+            let write_res = serde_json::to_writer(&mut *writer, req)
+                .map_err(|error| AppError::new(format!("bridge encode: {error}")))
+                .and_then(|()| writer.write_all(b"\n").map_err(AppError::from_error))
+                .and_then(|()| writer.flush().map_err(AppError::from_error));
+            if let Err(err) = write_res {
+                *guard = None;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(err);
+            }
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    *guard = None;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(AppError::new("host bridge closed connection"));
+                }
+                Ok(_) => {
+                    return serde_json::from_str(line.trim_end())
+                        .map_err(|error| AppError::new(format!("bridge decode: {error}")));
+                }
+                Err(err) => {
+                    *guard = None;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(AppError::from_error(err));
+                }
+            }
+        }
+        Err(AppError::new("host bridge exchange failed"))
+    }
+
     pub fn mcp_handle(&self, request: IpcRequest) -> AppResult<IpcResponse> {
-        let (mut reader, mut writer) = self.open()?;
-        serde_json::to_writer(&mut writer, &BridgeRequest::McpHandle { request })
-            .map_err(|error| AppError::new(format!("bridge encode: {error}")))?;
-        writer.write_all(b"\n").map_err(AppError::from_error)?;
-        writer.flush().map_err(AppError::from_error)?;
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(AppError::from_error)?;
-        let response: BridgeResponse = serde_json::from_str(line.trim_end())
-            .map_err(|error| AppError::new(format!("bridge decode: {error}")))?;
+        let response = self.exchange_persistent(&BridgeRequest::McpHandle { request })?;
         match response {
-            BridgeResponse::McpHandle { response } => Ok(response),
+            BridgeResponse::McpHandle { response } => Ok(*response),
             BridgeResponse::Err { message } => Err(AppError::new(message)),
             other => Err(AppError::new(format!(
                 "unexpected bridge response: {other:?}"
@@ -399,16 +444,14 @@ impl HostBridgeClient {
     }
 
     pub fn mcp_release_client(&self, client_id: String) -> AppResult<()> {
-        let (mut reader, mut writer) = self.open()?;
-        serde_json::to_writer(&mut writer, &BridgeRequest::McpReleaseClient { client_id })
-            .map_err(|error| AppError::new(format!("bridge encode: {error}")))?;
-        writer.write_all(b"\n").map_err(AppError::from_error)?;
-        writer.flush().map_err(AppError::from_error)?;
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(AppError::from_error)?;
-        let _response: BridgeResponse = serde_json::from_str(line.trim_end())
-            .map_err(|error| AppError::new(format!("bridge decode: {error}")))?;
-        Ok(())
+        let response = self.exchange_persistent(&BridgeRequest::McpReleaseClient { client_id })?;
+        match response {
+            BridgeResponse::McpReleaseClient { .. } => Ok(()),
+            BridgeResponse::Err { message } => Err(AppError::new(message)),
+            other => Err(AppError::new(format!(
+                "unexpected bridge response: {other:?}"
+            ))),
+        }
     }
 
     pub fn open_window(&self) -> AppResult<()> {
@@ -452,5 +495,70 @@ pub fn try_notify_existing_instance(config_dir: &Path) -> AppResult<bool> {
             );
             Ok(false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    use tempfile::tempdir;
+    use yshell_mcp::{IpcRequest, IpcResponse, IpcResult, METHOD_GET_MCP_INFO};
+
+    use super::{start_host_bridge, HostBridgeClient};
+    use crate::host::shell_inbox::ShellInbox;
+    use crate::host::shell_jobs::ShellJobInbox;
+    use crate::mcp_server::{McpInbox, McpJob};
+
+    #[test]
+    fn host_bridge_client_handles_sequential_requests_over_persistent_connection() {
+        let temp = tempdir().expect("tempdir");
+        let inbox = McpInbox::new();
+        let shell_inbox = ShellInbox::new();
+        let shell_jobs = ShellJobInbox::new();
+        let bridge = start_host_bridge(
+            temp.path().to_path_buf(),
+            1,
+            inbox.clone(),
+            shell_inbox,
+            shell_jobs,
+        )
+        .expect("start host bridge");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_inbox = inbox.clone();
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            while !worker_stop.load(Ordering::SeqCst) {
+                let Some(job) = worker_inbox.wait_pop(Duration::from_millis(50)) else {
+                    continue;
+                };
+                if let McpJob::Handle { request, reply } = job {
+                    let _ = reply.send(IpcResponse::ok(request.id, IpcResult::Ok));
+                }
+            }
+        });
+
+        let client = HostBridgeClient::connect(temp.path()).expect("connect");
+        for id in 1..=3 {
+            let response = client
+                .mcp_handle(IpcRequest {
+                    id,
+                    method: METHOD_GET_MCP_INFO.to_owned(),
+                    params: serde_json::Value::Null,
+                    token: "tok".to_owned(),
+                    client_id: "c1".to_owned(),
+                })
+                .expect("mcp_handle");
+            assert_eq!(response.id, id);
+            assert!(matches!(response.result, Some(IpcResult::Ok)));
+        }
+
+        drop(bridge);
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker join");
     }
 }

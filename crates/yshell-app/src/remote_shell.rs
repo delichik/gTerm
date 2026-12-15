@@ -298,6 +298,7 @@ fn start_shell_timer(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellCl
     let timer_rt = RemoteRuntimeClient::new(Arc::clone(client));
     let shell_weak = Rc::downgrade(shell);
     let timer_failures = Rc::new(Cell::new(0u32));
+    let heartbeat_tick = Cell::new(0u32);
     let timer = Timer::default();
     timer.start(
         TimerMode::Repeated,
@@ -347,8 +348,12 @@ fn start_shell_timer(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellCl
                     // N7: closing the last tab of a non-main window closes the window.
                     close_emptied_windows(&shell, &timer_client);
                     sync_all_viewports(&shell, &timer_rt);
-                    let count = shell.borrow().window_count.get();
-                    let _ = timer_client.heartbeat(count);
+                    let tick = heartbeat_tick.get().wrapping_add(1);
+                    heartbeat_tick.set(tick);
+                    if tick % 125 == 1 {
+                        let count = shell.borrow().window_count.get();
+                        let _ = timer_client.heartbeat(count);
+                    }
                 }
                 Err(error) => {
                     let failures = timer_failures.get().saturating_add(1);
@@ -1081,6 +1086,61 @@ fn call_and_refresh(
     value
 }
 
+fn call_terminal_fast(
+    window_id: u64,
+    shell_weak: &Weak<RefCell<ShellWindows>>,
+    rt: &RemoteRuntimeClient,
+    client: &Arc<HostShellClient>,
+    method: &str,
+    args: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let value = call_quiet(rt, method, args);
+    if let (Some(state), Some(shell)) = (&value, shell_weak.upgrade()) {
+        if let Some(entry) = window_by_id(&shell, window_id) {
+            if let Some(offset) = state
+                .get("scroll_offset")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+            {
+                entry.window.set_terminal_scroll_offset(offset);
+            }
+            if let (Some(scrollback_lines), Some(viewport_rows)) = (
+                state
+                    .get("scrollback_lines")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok()),
+                state
+                    .get("viewport_rows")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok()),
+            ) {
+                let scroll_info = entry.window.global::<TerminalScrollInfo>();
+                scroll_info.set_scrollback_lines(scrollback_lines);
+                scroll_info.set_viewport_rows(viewport_rows);
+            }
+            if let Some(selection_active) = state.get("selection_active").and_then(Value::as_bool) {
+                entry.window.set_terminal_selection_active(selection_active);
+            }
+            if let Some(has_selection) = state.get("has_selection").and_then(Value::as_bool) {
+                entry.window.set_terminal_has_selection(has_selection);
+            }
+            let next_frame = state.get("frame_id").and_then(Value::as_u64);
+            if next_frame.is_some() && entry.last_frame.get() != next_frame {
+                if let Ok(Some(snapshot)) = client.get_terminal_snapshot(entry.id, false) {
+                    if let Some(appearance) = snapshot.appearance.as_ref() {
+                        let _ = apply_wire_appearance(&entry, appearance);
+                    }
+                    if let Some(image) = render_wire_snapshot(&entry.renderer, &snapshot) {
+                        entry.window.set_terminal_image(image);
+                    }
+                    entry.last_frame.set(Some(snapshot.frame_id));
+                }
+            }
+        }
+    }
+    value
+}
+
 fn read_clipboard(clipboard: &Rc<RefCell<Option<ClipboardContext>>>) -> Option<String> {
     clipboard
         .borrow_mut()
@@ -1183,11 +1243,36 @@ fn wire_main_callbacks(
     wire0!(on_cancel_close_tabs, "cancel_close_tabs");
     wire1!(on_reconnect_tab, "reconnect_tab_session");
     wire1!(on_disconnect_tab, "disconnect_tab_session");
-    wire1!(on_terminal_scroll, "scroll_active_terminal");
-    wire0!(
-        on_terminal_scroll_to_bottom,
-        "scroll_active_terminal_to_bottom"
-    );
+    {
+        let rt = RemoteRuntimeClient::new(Arc::clone(&client));
+        let client = Arc::clone(&client);
+        let shell_weak = Weak::clone(&shell);
+        window.on_terminal_scroll(move |delta| {
+            let _ = call_terminal_fast(
+                window_id,
+                &shell_weak,
+                &rt,
+                &client,
+                "scroll_active_terminal_fast",
+                json!([delta]),
+            );
+        });
+    }
+    {
+        let rt = RemoteRuntimeClient::new(Arc::clone(&client));
+        let client = Arc::clone(&client);
+        let shell_weak = Weak::clone(&shell);
+        window.on_terminal_scroll_to_bottom(move || {
+            let _ = call_terminal_fast(
+                window_id,
+                &shell_weak,
+                &rt,
+                &client,
+                "scroll_active_terminal_to_bottom_fast",
+                json!([]),
+            );
+        });
+    }
     wire0!(on_retry_connection_overlay, "retry_connection_overlay");
     wire0!(on_cancel_connection_overlay, "cancel_connection_overlay");
     wire1!(on_submit_password, "submit_password");
@@ -1323,7 +1408,9 @@ fn wire_main_callbacks(
     // Groups mirror the in-process wiring in `bootstrap::wire_callbacks`; each
     // callback calls the Host `UiCall` method and re-applies the projection.
     let clipboard = Rc::new(RefCell::new(ClipboardContext::new().ok()));
-    wire_terminal_callbacks(window, window_id, &client, &rt, &renderer, &clipboard);
+    wire_terminal_callbacks(
+        window, window_id, &client, &rt, &renderer, &clipboard, &shell,
+    );
     wire_sftp_callbacks(window, window_id, &client, &rt, &clipboard, &file_tx);
     wire_local_transfer_callbacks(window, window_id, &client, &rt);
     wire_shell_window_callbacks(window, window_id, &client, &rt, &clipboard, &shell);
@@ -1424,6 +1511,7 @@ fn wire_terminal_callbacks(
     rt: &RemoteRuntimeClient,
     renderer: &Rc<RefCell<TerminalRenderer>>,
     clipboard: &Rc<RefCell<Option<ClipboardContext>>>,
+    shell: &Weak<RefCell<ShellWindows>>,
 ) {
     // Copy entries: run the Host copy, then mirror the copied text into the
     // Shell's OS clipboard.
@@ -1670,11 +1758,13 @@ fn wire_terminal_callbacks(
                     rt: &RemoteRuntimeClient,
                     client: &Arc<HostShellClient>,
                     renderer: &Rc<RefCell<TerminalRenderer>>,
+                    shell_weak: &Weak<RefCell<ShellWindows>>,
                     method: &'static str| {
             let rt = rt.clone();
             let client = Arc::clone(client);
             let weak = window.as_weak();
             let renderer = Rc::clone(renderer);
+            let shell_weak = shell_weak.clone();
             move |x: f32, y: f32| {
                 let Some(window) = weak.upgrade() else {
                     return;
@@ -1682,7 +1772,14 @@ fn wire_terminal_callbacks(
                 let Some((column, row)) = terminal_cell_at(&window, &renderer, x, y) else {
                     return;
                 };
-                call_and_refresh(window_id, &rt, &client, &weak, method, json!([column, row]));
+                call_terminal_fast(
+                    window_id,
+                    &shell_weak,
+                    &rt,
+                    &client,
+                    method,
+                    json!([column, row]),
+                );
             }
         };
         window.on_terminal_selection_begin(make(
@@ -1690,14 +1787,16 @@ fn wire_terminal_callbacks(
             rt,
             client,
             renderer,
-            "begin_active_terminal_selection_at",
+            shell,
+            "begin_active_terminal_selection_at_fast",
         ));
         window.on_terminal_selection_update(make(
             window,
             rt,
             client,
             renderer,
-            "update_active_terminal_selection_at",
+            shell,
+            "update_active_terminal_selection_at_fast",
         ));
         {
             let rt = rt.clone();
@@ -1706,6 +1805,7 @@ fn wire_terminal_callbacks(
             let renderer = Rc::clone(renderer);
             let clipboard = Rc::clone(clipboard);
             let suppress = Rc::clone(&suppress_selection_end);
+            let shell_weak = shell.clone();
             window.on_terminal_selection_end(move |x, y| {
                 if suppress.replace(false) {
                     return;
@@ -1716,16 +1816,16 @@ fn wire_terminal_callbacks(
                 if let Some((column, row)) = terminal_cell_at(&window, &renderer, x, y) {
                     let _ = call_quiet(
                         &rt,
-                        "update_active_terminal_selection_at",
+                        "update_active_terminal_selection_at_fast",
                         json!([column, row]),
                     );
                 }
-                call_and_refresh(
+                call_terminal_fast(
                     window_id,
+                    &shell_weak,
                     &rt,
                     &client,
-                    &weak,
-                    "finish_active_terminal_selection",
+                    "finish_active_terminal_selection_fast",
                     json!([]),
                 );
                 if let Some(text) = call_quiet(&rt, "auto_copy_terminal_selection", json!([]))
@@ -1741,6 +1841,7 @@ fn wire_terminal_callbacks(
             let weak = window.as_weak();
             let renderer = Rc::clone(renderer);
             let suppress = Rc::clone(&suppress_selection_end);
+            let shell_weak = shell.clone();
             window.on_terminal_select_word_at(move |x, y| {
                 let Some(window) = weak.upgrade() else {
                     return;
@@ -1751,12 +1852,12 @@ fn wire_terminal_callbacks(
                 // The release event that follows a double click must not
                 // override the word selection with an empty drag range.
                 suppress.set(true);
-                call_and_refresh(
+                call_terminal_fast(
                     window_id,
+                    &shell_weak,
                     &rt,
                     &client,
-                    &weak,
-                    "select_word_in_active_terminal_at",
+                    "select_word_in_active_terminal_at_fast",
                     json!([column, row]),
                 );
             });
@@ -1771,6 +1872,7 @@ fn wire_terminal_callbacks(
         let client = Arc::clone(client);
         let weak = window.as_weak();
         let clipboard = Rc::clone(clipboard);
+        let shell_weak = shell.clone();
         window.on_terminal_key(move |text, ctrl, alt, shift, meta| {
             let lowered = text.to_lowercase();
             let selection_active = weak
@@ -1822,12 +1924,12 @@ fn wire_terminal_callbacks(
                 }
                 return;
             }
-            call_and_refresh(
+            call_terminal_fast(
                 window_id,
+                &shell_weak,
                 &rt,
                 &client,
-                &weak,
-                "send_active_terminal_key",
+                "send_active_terminal_key_fast",
                 json!([text.as_str(), ctrl, alt, shift, meta]),
             );
         });
@@ -1877,16 +1979,16 @@ fn wire_terminal_callbacks(
     {
         let rt = rt.clone();
         let client = Arc::clone(client);
-        let weak = window.as_weak();
+        let shell_weak = shell.clone();
         window
             .global::<TerminalScrollInfo>()
             .on_scroll_to_line(move |line| {
-                call_and_refresh(
+                call_terminal_fast(
                     window_id,
+                    &shell_weak,
                     &rt,
                     &client,
-                    &weak,
-                    "scroll_active_terminal_to_line",
+                    "scroll_active_terminal_to_line_fast",
                     json!([line]),
                 );
             });

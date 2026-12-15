@@ -1542,7 +1542,7 @@ pub fn run_session_worker_ipc(
             }
         }
         if !did_work {
-            thread::sleep(Duration::from_millis(4));
+            thread::sleep(Duration::from_millis(2));
         }
     }
 
