@@ -663,6 +663,7 @@ impl AppRuntime {
             cursor_column: session.terminal_grid.cursor_column,
             cursor_row: session.terminal_grid.cursor_row,
             cursor_visible: modes.cursor_visible,
+            cursor_in_viewport: session.cursor_in_viewport(),
             top_line: metrics.top_absolute_row,
             viewport_offset: metrics.viewport_offset,
             scrollback_lines: session.terminal_grid.scrollback_len(),
@@ -894,6 +895,7 @@ impl AppRuntime {
                     "terminal viewport has zero dimensions",
                 );
             };
+            let cursor_in_viewport = snapshot.cursor.is_some();
             if format == "ansi" {
                 let text = yshell_terminal::snapshot_to_ansi(&snapshot);
                 IpcResponse::ok(
@@ -907,6 +909,7 @@ impl AppRuntime {
                         cursor_column,
                         cursor_row,
                         cursor_visible,
+                        cursor_in_viewport,
                         alternate_screen,
                     },
                 )
@@ -932,6 +935,7 @@ impl AppRuntime {
                         cursor_column,
                         cursor_row,
                         cursor_visible,
+                        cursor_in_viewport,
                         alternate_screen,
                     },
                 )
@@ -1769,6 +1773,8 @@ mod tests {
                 assert_eq!(session.columns, 20);
                 assert_eq!(session.rows, 2);
                 assert!(session.scrollback_lines >= 2);
+                assert!(session.cursor_visible);
+                assert!(session.cursor_in_viewport);
                 assert!(session.application_cursor);
             }
             other => panic!(
@@ -1794,6 +1800,24 @@ mod tests {
             ),
         }
 
+        let scrolled_status_resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 20,
+            method: METHOD_SESSION_STATUS.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-tools" }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        match scrolled_status_resp.result {
+            Some(IpcResult::SessionInfo { session }) => {
+                assert!(session.cursor_visible);
+                assert!(!session.cursor_in_viewport);
+            }
+            other => panic!(
+                "unexpected scrolled status response: {other:?} (error: {:?})",
+                scrolled_status_resp.error
+            ),
+        }
+
         let viewport = runtime
             .mcp_read_terminal_output("tab-tools", OutputMode::Viewport, None)
             .expect("viewport");
@@ -1807,9 +1831,17 @@ mod tests {
             client_id: "client-a".to_owned(),
         });
         match ansi_resp.result {
-            Some(IpcResult::SessionScreenshotText { format, text, .. }) => {
+            Some(IpcResult::SessionScreenshotText {
+                format,
+                text,
+                cursor_visible,
+                cursor_in_viewport,
+                ..
+            }) => {
                 assert_eq!(format, "ansi");
                 assert!(!text.is_empty());
+                assert!(cursor_visible);
+                assert!(!cursor_in_viewport);
             }
             other => panic!(
                 "unexpected ansi screenshot response: {other:?} (error: {:?})",
@@ -1830,10 +1862,14 @@ mod tests {
                 data_base64,
                 width,
                 height,
+                cursor_visible,
+                cursor_in_viewport,
                 ..
             }) => {
                 assert_eq!(mime_type, "image/png");
                 assert!(width > 0 && height > 0);
+                assert!(cursor_visible);
+                assert!(!cursor_in_viewport);
                 let png = base64::engine::general_purpose::STANDARD
                     .decode(data_base64)
                     .expect("valid base64");
@@ -1843,6 +1879,49 @@ mod tests {
                 "unexpected png screenshot response: {other:?} (error: {:?})",
                 png_resp.error
             ),
+        }
+
+        // Scroll back to bottom, then hide DECTCEM cursor (`?25l`): both flags false.
+        let to_bottom_resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 21,
+            method: METHOD_SESSION_SCROLL.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-tools", "to_bottom": true }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        assert!(matches!(
+            to_bottom_resp.result,
+            Some(IpcResult::SessionScroll {
+                viewport_offset: 0,
+                ..
+            })
+        ));
+        {
+            let sess = runtime.sessions.get_mut(&key).expect("session");
+            sess.terminal_parser
+                .advance(&mut sess.terminal_grid, b"\x1b[?25l");
+        }
+        let hidden_status_resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 22,
+            method: METHOD_SESSION_STATUS.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-tools" }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        match hidden_status_resp.result {
+            Some(IpcResult::SessionInfo { session }) => {
+                assert!(!session.cursor_visible);
+                assert!(!session.cursor_in_viewport);
+            }
+            other => panic!(
+                "unexpected hidden cursor status response: {other:?} (error: {:?})",
+                hidden_status_resp.error
+            ),
+        }
+        {
+            let sess = runtime.sessions.get_mut(&key).expect("session");
+            sess.terminal_parser
+                .advance(&mut sess.terminal_grid, b"\x1b[?25h");
         }
 
         // Application cursor mode (`?1h`) encodes "up" as SS3 `\x1bOA`.

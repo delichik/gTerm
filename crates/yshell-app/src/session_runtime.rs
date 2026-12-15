@@ -794,6 +794,31 @@ impl SessionRuntime {
             .unwrap_or_default()
     }
 
+    /// Viewport coordinates of the cursor when it actually appears in the
+    /// current viewport (`viewport_offset == 0`, terminal DECTCEM cursor
+    /// display enabled, and cursor within non-empty grid bounds).
+    #[must_use]
+    pub fn viewport_cursor(&self) -> Option<(u16, u16)> {
+        if self.viewport_offset == 0
+            && self.terminal_grid.modes().cursor_visible
+            && self.terminal_grid.cursor_column < self.terminal_grid.columns
+            && self.terminal_grid.cursor_row < self.terminal_grid.rows
+        {
+            Some((
+                self.terminal_grid.cursor_column,
+                self.terminal_grid.cursor_row,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the cursor actually appears in the current viewport.
+    #[must_use]
+    pub fn cursor_in_viewport(&self) -> bool {
+        self.viewport_cursor().is_some()
+    }
+
     /// Slice the grid for the renderer: viewport lines plus cursor/selection
     /// in viewport coordinates.
     ///
@@ -828,14 +853,7 @@ impl SessionRuntime {
                 });
             }
         }
-        let cursor = if self.viewport_offset == 0 && self.terminal_grid.modes().cursor_visible {
-            Some((
-                self.terminal_grid.cursor_column,
-                self.terminal_grid.cursor_row,
-            ))
-        } else {
-            None
-        };
+        let cursor = self.viewport_cursor();
         Some(TerminalSnapshot {
             lines,
             cursor,
@@ -1416,14 +1434,18 @@ mod tests {
         let mut runtime = runtime_with_output(10, 2, "one\ntwo\nthree\nfour");
 
         assert_eq!(runtime.terminal_grid.scrollback_len(), 2);
+        assert!(runtime.cursor_in_viewport());
         assert!(runtime.scroll_terminal(1));
         assert_eq!(runtime.viewport_offset(), 1);
+        assert!(runtime.terminal_grid.modes().cursor_visible);
+        assert!(!runtime.cursor_in_viewport());
         let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
         assert_eq!(cells_text(&snapshot.lines[0]), "two");
         assert_eq!(cells_text(&snapshot.lines[1]), "three");
         assert_eq!(snapshot.cursor, None);
         assert!(runtime.scroll_terminal(-5), "scrolls back to the bottom");
         assert_eq!(runtime.viewport_offset(), 0);
+        assert!(runtime.cursor_in_viewport());
         assert!(!runtime.scroll_terminal(-1), "already at the bottom");
         assert!(runtime.scroll_terminal(99));
         assert_eq!(runtime.viewport_offset(), 2);
@@ -1431,6 +1453,15 @@ mod tests {
         assert!(runtime.scroll_terminal_to_bottom());
         let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
         assert_eq!(snapshot.cursor, Some((4, 1)));
+        runtime
+            .terminal_parser
+            .advance(&mut runtime.terminal_grid, b"\x1b[?25l");
+        assert!(!runtime.terminal_grid.modes().cursor_visible);
+        assert!(!runtime.cursor_in_viewport());
+        assert_eq!(
+            runtime.terminal_render_snapshot().expect("snapshot").cursor,
+            None
+        );
     }
 
     #[test]

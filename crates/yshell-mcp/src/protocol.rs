@@ -132,6 +132,8 @@ pub enum IpcResult {
         cursor_column: u16,
         cursor_row: u16,
         cursor_visible: bool,
+        #[serde(default)]
+        cursor_in_viewport: bool,
         alternate_screen: bool,
     },
     SessionScreenshotImage {
@@ -145,6 +147,8 @@ pub enum IpcResult {
         cursor_column: u16,
         cursor_row: u16,
         cursor_visible: bool,
+        #[serde(default)]
+        cursor_in_viewport: bool,
         alternate_screen: bool,
     },
 }
@@ -185,6 +189,8 @@ pub struct ConnectedSessionInfo {
     pub cursor_row: u16,
     #[serde(default)]
     pub cursor_visible: bool,
+    #[serde(default)]
+    pub cursor_in_viewport: bool,
     #[serde(default)]
     pub top_line: usize,
     #[serde(default)]

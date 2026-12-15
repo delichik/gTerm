@@ -507,6 +507,7 @@ mod tests {
                                     cursor_column: 0,
                                     cursor_row: 0,
                                     cursor_visible: true,
+                                    cursor_in_viewport: true,
                                     top_line: 0,
                                     viewport_offset: 0,
                                     scrollback_lines: 0,

@@ -942,23 +942,28 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "session_output",
-            "One-shot terminal read (advanced; no wait). Modes: since_input, last_line, last_n, visible, viewport. Prefer session_run. Requires control.",
+            "One-shot terminal read (advanced; no wait). Prefer session_run for running commands. Modes: visible = always the live bottom screen (ignores session_scroll offset); viewport = currently displayed scrolled viewport at viewport_offset (matches session_scroll and session_screenshot; equals visible only when viewport_offset is 0); since_input = lines since last input watermark; last_line = last buffer line; last_n = trailing n buffer lines (default 20). Requires control.",
             json!({
                 "type": "object",
                 "properties": {
                     "tab_id": { "type": "string" },
                     "mode": {
                         "type": "string",
-                        "enum": ["since_input", "last_line", "last_n", "visible", "viewport"]
+                        "enum": ["since_input", "last_line", "last_n", "visible", "viewport"],
+                        "description": "visible: live bottom screen (ignores scrollback offset); viewport: currently scrolled viewport (use after session_scroll to read scrolled history); since_input: lines since last input; last_line: final buffer line; last_n: trailing n buffer lines."
                     },
-                    "n": { "type": "integer", "minimum": 1 }
+                    "n": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Number of trailing lines to read when mode=\"last_n\" (default 20)."
+                    }
                 },
                 "required": ["tab_id", "mode"]
             }),
         ),
         tool(
             "session_status",
-            "Inspect live terminal dimensions, cursor position/visibility, viewport/scrollback metrics, alternate screen, and application cursor mode without mutating state.",
+            "Inspect live terminal dimensions, cursor position/visibility (cursor_visible = terminal DECTCEM cursor display mode; cursor_in_viewport = whether the cursor actually appears in the current viewport, false when scrolled up or hidden), viewport/scrollback metrics, alternate screen, and application cursor mode without mutating state.",
             json!({
                 "type": "object",
                 "properties": { "tab_id": { "type": "string" } },
@@ -967,7 +972,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "session_scroll",
-            "Scroll the local terminal scrollback viewport without sending keys to the remote shell (positive delta scrolls up into scrollback; or pass to_line / to_bottom).",
+            "Scroll the local terminal scrollback viewport without sending keys to the remote shell (positive delta scrolls up into scrollback; or pass to_line / to_bottom). Read the scrolled view with session_output(mode=\"viewport\") or session_screenshot (note: session_output(mode=\"visible\") ignores scroll offset).",
             json!({
                 "type": "object",
                 "properties": {
@@ -981,7 +986,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "session_screenshot",
-            "Capture a terminal viewport screenshot as ANSI SGR text (format=\"ansi\", default) or base64-encoded PNG image (format=\"png\").",
+            "Capture the current terminal viewport (respecting session_scroll / viewport_offset, matching session_output(mode=\"viewport\")) as ANSI SGR text (format=\"ansi\", default) or base64-encoded PNG image (format=\"png\"). Metadata reports both cursor_visible (terminal mode) and cursor_in_viewport (whether the cursor is actually drawn in this viewport).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1061,6 +1066,7 @@ fn result_content(result: &IpcResult) -> Vec<Value> {
             cursor_column,
             cursor_row,
             cursor_visible,
+            cursor_in_viewport,
             alternate_screen,
         } => {
             let meta = json!({
@@ -1073,6 +1079,7 @@ fn result_content(result: &IpcResult) -> Vec<Value> {
                 "cursor_column": cursor_column,
                 "cursor_row": cursor_row,
                 "cursor_visible": cursor_visible,
+                "cursor_in_viewport": cursor_in_viewport,
                 "alternate_screen": alternate_screen,
             });
             vec![
@@ -1163,6 +1170,7 @@ fn result_json(result: &IpcResult) -> Value {
             cursor_column,
             cursor_row,
             cursor_visible,
+            cursor_in_viewport,
             alternate_screen,
         } => json!({
             "tab_id": tab_id,
@@ -1173,6 +1181,7 @@ fn result_json(result: &IpcResult) -> Value {
             "cursor_column": cursor_column,
             "cursor_row": cursor_row,
             "cursor_visible": cursor_visible,
+            "cursor_in_viewport": cursor_in_viewport,
             "alternate_screen": alternate_screen,
         }),
         IpcResult::SessionScreenshotImage {
@@ -1185,6 +1194,7 @@ fn result_json(result: &IpcResult) -> Value {
             cursor_column,
             cursor_row,
             cursor_visible,
+            cursor_in_viewport,
             alternate_screen,
             ..
         } => json!({
@@ -1197,6 +1207,7 @@ fn result_json(result: &IpcResult) -> Value {
             "cursor_column": cursor_column,
             "cursor_row": cursor_row,
             "cursor_visible": cursor_visible,
+            "cursor_in_viewport": cursor_in_viewport,
             "alternate_screen": alternate_screen,
         }),
     }
@@ -1274,6 +1285,7 @@ mod tests {
                                 cursor_column: 5,
                                 cursor_row: 3,
                                 cursor_visible: true,
+                                cursor_in_viewport: false,
                                 top_line: 10,
                                 viewport_offset: 4,
                                 scrollback_lines: 14,
@@ -1309,6 +1321,7 @@ mod tests {
                                     cursor_column: 5,
                                     cursor_row: 3,
                                     cursor_visible: true,
+                                    cursor_in_viewport: false,
                                     alternate_screen: false,
                                 },
                             )
@@ -1324,6 +1337,7 @@ mod tests {
                                     cursor_column: 5,
                                     cursor_row: 3,
                                     cursor_visible: true,
+                                    cursor_in_viewport: false,
                                     alternate_screen: false,
                                 },
                             )
@@ -1653,6 +1667,8 @@ mod tests {
         )
         .expect("payload");
         assert_eq!(status_payload["session"]["columns"], 80);
+        assert_eq!(status_payload["session"]["cursor_visible"], true);
+        assert_eq!(status_payload["session"]["cursor_in_viewport"], false);
         assert_eq!(status_payload["session"]["application_cursor"], true);
 
         let (status, _, body) = http_exchange(
@@ -1706,6 +1722,8 @@ mod tests {
         .expect("payload");
         assert_eq!(ansi_payload["format"], "ansi");
         assert_eq!(ansi_payload["text"], "\x1b[31mhi\x1b[0m");
+        assert_eq!(ansi_payload["cursor_visible"], true);
+        assert_eq!(ansi_payload["cursor_in_viewport"], false);
 
         let (status, _, body) = http_exchange(
             port,
@@ -1731,9 +1749,45 @@ mod tests {
         assert_eq!(meta["height"], 384);
         assert_eq!(meta["columns"], 80);
         assert_eq!(meta["rows"], 24);
+        assert_eq!(meta["cursor_visible"], true);
+        assert_eq!(meta["cursor_in_viewport"], false);
 
         shutdown.store(true, Ordering::SeqCst);
         server.join().expect("server");
+    }
+
+    #[test]
+    fn tool_descriptors_clarify_visible_vs_viewport_and_cursor_visibility() {
+        let tools = tool_descriptors();
+        let find_tool = |name: &str| -> &Value {
+            tools
+                .iter()
+                .find(|entry| entry["name"].as_str() == Some(name))
+                .expect("tool descriptor")
+        };
+
+        let output_tool = find_tool("session_output");
+        let output_desc = output_tool["description"].as_str().expect("description");
+        assert!(output_desc.contains("visible"));
+        assert!(output_desc.contains("viewport"));
+        assert!(output_desc.contains("ignores session_scroll"));
+        let mode_desc = output_tool["inputSchema"]["properties"]["mode"]["description"]
+            .as_str()
+            .expect("mode description");
+        assert!(mode_desc.contains("ignores scrollback offset"));
+        assert!(mode_desc.contains("scrolled viewport"));
+
+        let status_desc = find_tool("session_status")["description"]
+            .as_str()
+            .expect("status desc");
+        assert!(status_desc.contains("cursor_visible"));
+        assert!(status_desc.contains("cursor_in_viewport"));
+
+        let screenshot_desc = find_tool("session_screenshot")["description"]
+            .as_str()
+            .expect("screenshot desc");
+        assert!(screenshot_desc.contains("cursor_visible"));
+        assert!(screenshot_desc.contains("cursor_in_viewport"));
     }
 
     #[test]
