@@ -259,14 +259,25 @@ impl AppRuntime {
             .get_mut(session_key)
             .ok_or_else(|| AppError::new("active runtime session is missing"))?;
         Self::apply_session_events(&session_id, runtime, events);
-        let sftp_status = self.sync_sftp_lifecycle_for_session(session_key, false);
-        if self
-            .sessions
-            .get(session_key)
-            .is_some_and(|runtime| runtime.is_sftp())
-        {
+        let is_active = self.active_session_id.as_deref() == Some(session_key);
+        let sftp_status = if is_active {
+            let status = self.sync_sftp_lifecycle_for_session(session_key, false);
+            if self
+                .sessions
+                .get(session_key)
+                .is_some_and(|runtime| runtime.is_sftp())
+            {
+                self.mark_sftp_tab_disconnected(session_key);
+            }
+            status
+        } else {
+            self.drop_sftp_live_client_for(session_key);
             self.mark_sftp_tab_disconnected(session_key);
-        }
+            SftpSessionLifecycle::Disconnected {
+                session_key: Some(session_key.to_owned()),
+            }
+            .legacy_status_text()
+        };
         tracing::debug!(
             target: "yshell::runtime",
             session = %session_key,

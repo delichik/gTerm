@@ -939,6 +939,11 @@ export component ToolDock inherits Rectangle {
             selected-name-text: root.local-selected-name-text;
             refresh() => { root.local-refresh(); }
             open-path(path) => { root.local-open-path(path); }
+            open-crumb(index) => {
+                if (index >= 0 && index < root.local-crumbs.length) {
+                    root.local-open-path(root.local-crumbs[index].path);
+                }
+            }
             sort-by(column) => { root.local-sort-by(column); }
             toggle-hidden() => { root.local-toggle-hidden(); }
             select-row(index, ctrl, shift) => { root.local-select-row(index, ctrl, shift); }

@@ -66,14 +66,17 @@ impl McpInbox {
         }
     }
 
-    /// Process all pending jobs on the UI thread.
-    pub fn drain(&self, runtime: &mut AppRuntime) {
+    /// Process all pending jobs on the UI thread. Returns `true` if any job ran.
+    pub fn drain(&self, runtime: &mut AppRuntime) -> bool {
         let jobs: Vec<McpJob> = {
             let Ok(mut queue) = self.inner.0.lock() else {
-                return;
+                return false;
             };
             queue.drain(..).collect()
         };
+        if jobs.is_empty() {
+            return false;
+        }
         for job in jobs {
             match job {
                 McpJob::Handle { request, reply } => {
@@ -104,6 +107,7 @@ impl McpInbox {
                 }
             }
         }
+        true
     }
 
     #[must_use]

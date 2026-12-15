@@ -855,8 +855,7 @@ impl WindowManager {
             }
             let pending_workers = std::mem::take(&mut runtime.pending_session_workers);
             // MCP：IPC worker 入队的控制/读写请求（含授权弹窗发起）。
-            if !self.mcp_inbox.is_empty() {
-                self.mcp_inbox.drain(&mut runtime);
+            if self.mcp_inbox.drain(&mut runtime) {
                 dirty = true;
             }
             drop(runtime);

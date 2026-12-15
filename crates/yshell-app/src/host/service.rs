@@ -227,22 +227,31 @@ impl HostService {
         self.drain_shell_inbox()?;
         {
             let mut runtime = self.runtime.borrow_mut();
-            self.mcp_inbox.drain(&mut runtime);
+            let mut dirty = self.mcp_inbox.drain(&mut runtime);
             if let Some(rx) = self.connect_job_rx.as_ref() {
                 while let Ok(message) = rx.try_recv() {
                     let _ = runtime.apply_connect_job_message(message);
+                    dirty = true;
                 }
             }
             // 兜底：卡死的后台连接任务不能把会话永远留在 "Connecting"。
-            let _ = runtime.expire_stalled_connect_jobs();
+            if runtime.expire_stalled_connect_jobs() {
+                dirty = true;
+            }
             if let Some(rx) = self.sftp_job_rx.as_ref() {
                 while let Ok(message) = rx.try_recv() {
                     let _ = runtime.apply_sftp_job_message(message);
+                    dirty = true;
                 }
             }
             // Probe/listing work is submitted to the off-thread SFTP worker;
             // this tick only drains and applies what came back.
-            let _ = runtime.pump_sftp_control();
+            if runtime.pump_sftp_control() {
+                dirty = true;
+            }
+            if dirty {
+                runtime.mark_ui_dirty();
+            }
             let pending = std::mem::take(&mut runtime.pending_session_workers);
             drop(runtime);
             for worker in pending {

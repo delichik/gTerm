@@ -17,6 +17,7 @@ pub enum SftpErrorKind {
     PermissionDenied,
     InvalidPath,
     TransferCancelled,
+    LocalIo,
     Backend,
 }
 

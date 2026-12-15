@@ -182,7 +182,12 @@ component ColumnResizeHandle inherits Rectangle {
     width: 7px;
     background: transparent;
 
-    private property <length> drag-start-x: 0px;
+    private property <length> last-x: 0px;
+
+    function commit-move(pointer-x: length) {
+        root.resized(pointer-x - root.last-x);
+        root.last-x = pointer-x;
+    }
 
     handle := TouchArea {
         x: 0;
@@ -192,12 +197,12 @@ component ColumnResizeHandle inherits Rectangle {
         mouse-cursor: MouseCursor.col-resize;
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
-                root.drag-start-x = self.absolute-position.x + self.mouse-x;
+                root.last-x = self.absolute-position.x + self.mouse-x;
             }
         }
         moved => {
             if (self.pressed) {
-                root.resized((self.absolute-position.x + self.mouse-x) - root.drag-start-x);
+                root.commit-move(self.absolute-position.x + self.mouse-x);
             }
         }
     }
@@ -654,7 +659,7 @@ export component FilePane inherits Rectangle {
                     padding-right: Theme.spacing-4;
                     spacing: 0;
 
-                    if root.compact-crumbs : Text {
+                    if root.compact-crumbs && root.crumbs.length > 2 : Text {
                         text: @tr("…");
                         color: Theme.text-tertiary;
                         font-size: Theme.font-caption;
@@ -662,10 +667,9 @@ export component FilePane inherits Rectangle {
                     }
 
                     for crumb[i] in root.crumbs : HorizontalLayout {
-                        visible: root.crumb-visible(i);
                         spacing: 0;
 
-                        if root.shows-crumb-separator(i) && root.crumb-visible(i) : Text {
+                        if root.crumb-visible(i) && root.shows-crumb-separator(i) : Text {
                             text: root.path-separator;
                             color: Theme.text-tertiary;
                             font-size: Theme.font-caption;
@@ -673,7 +677,7 @@ export component FilePane inherits Rectangle {
                         }
 
                         // 单个面包屑段（布局占位，无需 id）
-                        Rectangle {
+                        if root.crumb-visible(i) : Rectangle {
                             border-radius: Theme.radius-control;
                             background: crumb_hit.pressed ? Theme.subtle-pressed : crumb_hit.has-hover ? Theme.subtle-hover : transparent;
                             animate background { duration: Theme.duration-faster; easing: ease-out; }
@@ -935,11 +939,14 @@ export component FilePane inherits Rectangle {
 
                             Text {
                                 horizontal-stretch: 0;
+                                max-width: parent.width * 0.55;
+                                min-width: 0px;
                                 text: row.name-tail;
                                 color: row.is-parent ? Theme.text-secondary : Theme.text-primary;
                                 font-size: Theme.font-body;
                                 vertical-alignment: center;
                                 wrap: no-wrap;
+                                overflow: elide;
                             }
                         }
                     }
@@ -1251,7 +1258,7 @@ export component FilePane inherits Rectangle {
                     height: parent.height;
                     resized(delta) => {
                         root.size-column-width = clamp(
-                            root.size-column-width + delta,
+                            root.size-column-width - delta,
                             32px,
                             320px
                         );
@@ -1262,7 +1269,7 @@ export component FilePane inherits Rectangle {
                     height: parent.height;
                     resized(delta) => {
                         root.modified-column-width = clamp(
-                            root.modified-column-width + delta,
+                            root.modified-column-width - delta,
                             64px,
                             320px
                         );
@@ -1274,7 +1281,7 @@ export component FilePane inherits Rectangle {
                     height: parent.height;
                     resized(delta) => {
                         root.permissions-column-width = clamp(
-                            root.permissions-column-width + delta,
+                            root.permissions-column-width - delta,
                             32px,
                             160px
                         );

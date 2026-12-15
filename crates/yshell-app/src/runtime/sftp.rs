@@ -967,10 +967,6 @@ impl AppRuntime {
         self.sftp_entries = listing.entries.clone();
         self.prune_sftp_selection();
         self.reconcile_sftp_selection(selected.as_deref());
-        if listing.entries.is_empty() {
-            self.sftp_listing = SftpListingState::EmptyDirectory;
-            return;
-        }
         if self.sftp_remote_target.trim().is_empty() {
             if let Some(first_file) = listing
                 .entries
@@ -980,9 +976,15 @@ impl AppRuntime {
                 self.sftp_remote_target = first_file.path.clone();
             }
         }
-        self.sftp_listing = SftpListingState::Rows(
-            listing
-                .entries
+        self.sftp_listing = Self::format_sftp_listing_state(&listing.entries);
+    }
+
+    fn format_sftp_listing_state(entries: &[FsEntry]) -> SftpListingState {
+        if entries.is_empty() {
+            return SftpListingState::EmptyDirectory;
+        }
+        SftpListingState::Rows(
+            entries
                 .iter()
                 .map(|entry| {
                     let prefix = match entry.kind {
@@ -999,7 +1001,7 @@ impl AppRuntime {
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
-        );
+        )
     }
 
     pub(crate) fn prepare_active_sftp_operation(
@@ -1151,6 +1153,7 @@ impl AppRuntime {
     /// Applies a failed `list_dir` result (shared by the synchronous and the
     /// off-thread listing paths) and returns the legacy status text.
     fn apply_sftp_listing_failure(&mut self, session_key: &str, error: String) -> String {
+        self.sftp_listing_pending = false;
         // Force the next refresh to open a new SSH/SFTP channel for this session.
         self.drop_sftp_live_client_for(session_key);
         self.sftp_session = SftpSessionLifecycle::Failed {
@@ -1391,17 +1394,39 @@ impl AppRuntime {
             return false;
         }
         if self.active_tab_id.as_deref() != Some(tab_id) {
-            if let (Ok(listing), Some(state)) = (result, self.sftp_tab_states.get_mut(tab_id)) {
+            let mut drop_live_client = false;
+            if let Some(state) = self.sftp_tab_states.get_mut(tab_id) {
                 if state.path == path {
-                    state.path = listing.path;
-                    state.entries = listing.entries;
                     state.listing_pending = false;
-                    state.listing = if state.entries.is_empty() {
-                        SftpListingState::EmptyDirectory
-                    } else {
-                        SftpListingState::Rows(String::new())
-                    };
+                    match result {
+                        Ok(listing) => {
+                            state.path = listing.path;
+                            state.entries = listing.entries;
+                            state.selection.clear();
+                            state.selection_anchor = None;
+                            state.selected_index = (!state.entries.is_empty()).then_some(0);
+                            state.session = SftpSessionLifecycle::Ready {
+                                session_key: session_key.to_owned(),
+                            };
+                            state.listing = Self::format_sftp_listing_state(&state.entries);
+                        }
+                        Err(error) => {
+                            state.session = SftpSessionLifecycle::Failed {
+                                session_key: Some(session_key.to_owned()),
+                                reason: error.clone(),
+                            };
+                            state.listing = SftpListingState::SyncFailed {
+                                session_key: session_key.to_owned(),
+                                path: state.path.clone(),
+                                error,
+                            };
+                            drop_live_client = true;
+                        }
+                    }
                 }
+            }
+            if drop_live_client {
+                self.drop_sftp_live_client_for(session_key);
             }
             return false;
         }

@@ -181,8 +181,8 @@ impl AppRuntime {
             } else {
                 let _ = self.mark_session_disconnected_after_connect(session_key);
             }
-            let sftp_status = self.sync_sftp_lifecycle_for_session(session_key, false);
             if is_active {
+                let sftp_status = self.sync_sftp_lifecycle_for_session(session_key, false);
                 if let Some(reason) = failure_reason {
                     tracing::info!(
                         target: "yshell::app",
@@ -209,6 +209,9 @@ impl AppRuntime {
                         String::new(),
                     );
                 }
+            } else {
+                self.drop_sftp_live_client_for(session_key);
+                self.mark_sftp_tab_disconnected(session_key);
             }
         }
         self.fold_logging_notice_from_session(session_key);

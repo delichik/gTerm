@@ -166,6 +166,10 @@ component SftpTransferDrawer inherits Rectangle {
             }
 
             transfer_list := ListView {
+                x: 0;
+                y: 0;
+                width: parent.width - (transfer_list.content-height > transfer_list.visible-height ? 12px : 0px);
+                height: parent.height;
                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
@@ -182,7 +186,7 @@ component SftpTransferDrawer inherits Rectangle {
                     Text {
                         x: Theme.spacing-8;
                         y: 0;
-                        width: 90px;
+                        width: root.direction-column-width;
                         height: parent.height;
                         text: row.direction-text;
                         color: Theme.text-secondary;
@@ -194,10 +198,10 @@ component SftpTransferDrawer inherits Rectangle {
 
                     // 文件名盒的右边界 = 进度列左边界 - 间距，两盒不再相交（B1）。
                     Text {
-                        x: 98px;
+                        x: root.direction-column-width + Theme.spacing-8;
                         y: 0;
-                        width: max(0px, parent.width - 98px - root.action-width(row)
-                            - root.progress-column-width - 2 * Theme.spacing-8);
+                        width: max(48px, parent.width - root.direction-column-width - root.action-width(row)
+                            - root.progress-column-width - 3 * Theme.spacing-8);
                         height: parent.height;
                         text: row.file-name-text;
                         color: row.is-failed ? Theme.banner-error-text : Theme.text-primary;
@@ -312,8 +316,9 @@ component SftpTransferDrawer inherits Rectangle {
         }
     }
 
+    private property <length> direction-column-width: root.width < 320px ? 56px : 84px;
     /// P3：进度条 + 状态文案列。
-    private property <length> progress-column-width: 76px;
+    private property <length> progress-column-width: root.width < 320px ? 60px : 76px;
 
     // 行内动作按钮的无障碍名 / Tooltip 文案（§5.7：图标化操作必须带提示）。
     private property <string> pause-text: @tr("Pause transfer");
@@ -637,6 +642,11 @@ export component SftpPanel inherits Rectangle {
                     toggle-collapsed => { root.local-toggle-collapsed(); }
                     refresh => { root.local-refresh(); }
                     open-path(path) => { root.local-open-path(path); }
+                    open-crumb(index) => {
+                        if (index >= 0 && index < root.local-crumbs.length) {
+                            root.local-open-path(root.local-crumbs[index].path);
+                        }
+                    }
                     sort-by(column) => { root.local-sort-by(column); }
                     toggle-hidden => { root.local-toggle-hidden(); }
                     select-row(index, ctrl, shift) => {
@@ -860,6 +870,11 @@ export component SftpPanel inherits Rectangle {
                 toggle-collapsed => { root.local-toggle-collapsed(); }
                 refresh => { root.local-refresh(); }
                 open-path(path) => { root.local-open-path(path); }
+                open-crumb(index) => {
+                    if (index >= 0 && index < root.local-crumbs.length) {
+                        root.local-open-path(root.local-crumbs[index].path);
+                    }
+                }
                 sort-by(column) => { root.local-sort-by(column); }
                 toggle-hidden => { root.local-toggle-hidden(); }
                 select-row(index, ctrl, shift) => {

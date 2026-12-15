@@ -3,7 +3,7 @@
 use std::{
     cell::RefCell,
     fs,
-    io::{self, Write},
+    io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
@@ -274,10 +274,19 @@ impl SftpBackend for RealSftpBackend {
     }
 
     fn upload_file(&mut self, local_path: &Path, remote_path: &str) -> SftpResult<()> {
+        drop(fs::File::open(local_path).map_err(|error| {
+            SftpError::new(
+                SftpErrorKind::LocalIo,
+                format!(
+                    "failed to open local upload source `{}`: {error}",
+                    local_path.display()
+                ),
+            )
+        })?);
         self.with_sftp_client("upload_file", |sftp| {
             let mut local = fs::File::open(local_path).map_err(|error| {
                 SftpError::new(
-                    SftpErrorKind::Backend,
+                    SftpErrorKind::LocalIo,
                     format!(
                         "failed to open local upload source `{}`: {error}",
                         local_path.display()
@@ -292,15 +301,30 @@ impl SftpBackend for RealSftpBackend {
                     OpenType::File,
                 )
                 .map_err(|error| map_sftp_error(remote_path, error, "open upload target"))?;
-            io::copy(&mut local, &mut remote).map_err(|error| {
-                SftpError::new(
-                    SftpErrorKind::Backend,
-                    format!(
-                        "failed to upload `{}` to `{remote_path}`: {error}",
-                        local_path.display()
-                    ),
-                )
-            })?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let read = local.read(&mut buf).map_err(|error| {
+                    SftpError::new(
+                        SftpErrorKind::LocalIo,
+                        format!(
+                            "failed to read local upload source `{}`: {error}",
+                            local_path.display()
+                        ),
+                    )
+                })?;
+                if read == 0 {
+                    break;
+                }
+                remote.write_all(&buf[..read]).map_err(|error| {
+                    SftpError::new(
+                        SftpErrorKind::Backend,
+                        format!(
+                            "failed to upload `{}` to `{remote_path}`: {error}",
+                            local_path.display()
+                        ),
+                    )
+                })?;
+            }
             remote.flush().map_err(|error| {
                 SftpError::new(
                     SftpErrorKind::Backend,
@@ -312,42 +336,60 @@ impl SftpBackend for RealSftpBackend {
     }
 
     fn download_file(&self, remote_path: &str, local_path: &Path) -> SftpResult<()> {
+        if let Some(parent) = local_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|error| {
+                SftpError::new(
+                    SftpErrorKind::LocalIo,
+                    format!(
+                        "failed to create local download directory `{}`: {error}",
+                        parent.display()
+                    ),
+                )
+            })?;
+        }
         self.with_sftp_client("download_file", |sftp| {
-            if let Some(parent) = local_path.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    SftpError::new(
-                        SftpErrorKind::Backend,
-                        format!(
-                            "failed to create local download directory `{}`: {error}",
-                            parent.display()
-                        ),
-                    )
-                })?;
-            }
             let mut remote = sftp
                 .open(Path::new(remote_path))
                 .map_err(|error| map_sftp_error(remote_path, error, "open download source"))?;
             let mut local = fs::File::create(local_path).map_err(|error| {
                 SftpError::new(
-                    SftpErrorKind::Backend,
+                    SftpErrorKind::LocalIo,
                     format!(
                         "failed to open local download target `{}`: {error}",
                         local_path.display()
                     ),
                 )
             })?;
-            io::copy(&mut remote, &mut local).map_err(|error| {
-                SftpError::new(
-                    SftpErrorKind::Backend,
-                    format!(
-                        "failed to download `{remote_path}` to `{}`: {error}",
-                        local_path.display()
-                    ),
-                )
-            })?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let read = remote.read(&mut buf).map_err(|error| {
+                    SftpError::new(
+                        SftpErrorKind::Backend,
+                        format!(
+                            "failed to download `{remote_path}` to `{}`: {error}",
+                            local_path.display()
+                        ),
+                    )
+                })?;
+                if read == 0 {
+                    break;
+                }
+                local.write_all(&buf[..read]).map_err(|error| {
+                    SftpError::new(
+                        SftpErrorKind::LocalIo,
+                        format!(
+                            "failed to write local download target `{}`: {error}",
+                            local_path.display()
+                        ),
+                    )
+                })?;
+            }
             local.flush().map_err(|error| {
                 SftpError::new(
-                    SftpErrorKind::Backend,
+                    SftpErrorKind::LocalIo,
                     format!(
                         "failed to flush local download target `{}`: {error}",
                         local_path.display()
@@ -883,5 +925,55 @@ mod tests {
             error.message
         );
         server.join().expect("socks5 stub");
+    }
+
+    #[test]
+    fn upload_missing_local_file_returns_local_io() {
+        let mut backend = RealSftpBackend::new(SshConnectionConfig::new(
+            "127.0.0.1",
+            22,
+            AuthMethod::Agent {
+                username: "alice".to_owned(),
+            },
+        ));
+        let unique = format!(
+            "yshell-sftp-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let missing = std::env::temp_dir().join(unique);
+        let error = backend
+            .upload_file(&missing, "/remote.txt")
+            .expect_err("missing local file should fail before SSH");
+        assert_eq!(error.kind, crate::SftpErrorKind::LocalIo);
+    }
+
+    #[test]
+    fn download_with_invalid_local_parent_returns_local_io() {
+        let backend = RealSftpBackend::new(SshConnectionConfig::new(
+            "127.0.0.1",
+            22,
+            AuthMethod::Agent {
+                username: "alice".to_owned(),
+            },
+        ));
+        let unique = format!(
+            "yshell-sftp-parent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let file_parent = std::env::temp_dir().join(unique);
+        fs::write(&file_parent, b"not a directory").expect("create regular file");
+        let error = backend
+            .download_file("/remote.txt", &file_parent.join("child.txt"))
+            .expect_err("regular file parent should fail create_dir_all");
+        let _ = fs::remove_file(&file_parent);
+        assert_eq!(error.kind, crate::SftpErrorKind::LocalIo);
     }
 }
