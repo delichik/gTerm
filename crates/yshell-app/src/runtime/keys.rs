@@ -797,6 +797,7 @@ impl AppRuntime {
                 String::new(),
             );
         }
+        self.refresh_terminal_search_for_active_session();
         Ok(self.projection())
     }
 
@@ -965,26 +966,7 @@ impl AppRuntime {
         let lines = runtime.visible_lines();
         let row = first_match.start.row as usize;
         let line = lines.get(row).map(String::as_str).unwrap_or("");
-        let q = query.trim();
-        if q.is_empty() || line.is_empty() {
-            return line.chars().take(72).collect();
-        }
-        let lower_line = line.to_lowercase();
-        let lower_q = q.to_lowercase();
-        let Some(pos) = lower_line.find(&lower_q) else {
-            return line.chars().take(72).collect();
-        };
-        let start = pos.saturating_sub(24);
-        let end = (pos + q.len() + 24).min(line.len());
-        let mut snippet = String::new();
-        if start > 0 {
-            snippet.push('…');
-        }
-        snippet.push_str(&line[start..end]);
-        if end < line.len() {
-            snippet.push('…');
-        }
-        snippet
+        terminal_search_snippet_from_line(line, query)
     }
 
     pub(crate) fn rotate_terminal_match(&mut self, forward: bool) {
@@ -1084,5 +1066,68 @@ impl AppRuntime {
                 self.set_status_kind("terminal-search-found", text, query, count.to_string());
             }
         }
+    }
+}
+
+fn terminal_search_snippet_from_line(line: &str, query: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let q = query.trim();
+    if q.is_empty() || chars.is_empty() {
+        return chars.into_iter().take(72).collect();
+    }
+    let mut lower_line = String::with_capacity(line.len());
+    let mut lower_byte_to_char = Vec::with_capacity(line.len());
+    let mut buf = [0u8; 4];
+    for (char_idx, &ch) in chars.iter().enumerate() {
+        for lower in ch.to_lowercase() {
+            let encoded = lower.encode_utf8(&mut buf);
+            lower_line.push_str(encoded);
+            for _ in 0..encoded.len() {
+                lower_byte_to_char.push(char_idx);
+            }
+        }
+    }
+    let lower_q = q.to_lowercase();
+    let Some(pos) = lower_line.find(&lower_q) else {
+        return chars.into_iter().take(72).collect();
+    };
+    let end_pos = pos + lower_q.len();
+    let match_char_start = lower_byte_to_char.get(pos).copied().unwrap_or(0);
+    let match_char_end = end_pos
+        .checked_sub(1)
+        .and_then(|idx| lower_byte_to_char.get(idx).copied())
+        .map(|idx| idx + 1)
+        .unwrap_or(match_char_start)
+        .min(chars.len());
+    let start = match_char_start.saturating_sub(24);
+    let end = (match_char_end + 24).min(chars.len());
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    snippet.extend(&chars[start..end]);
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminal_search_snippet_from_line;
+
+    #[test]
+    fn terminal_search_snippet_handles_mixed_cjk_and_expanding_unicode() {
+        let prefix = "中文前缀测试".repeat(6);
+        let suffix = "更多汉字内容".repeat(6);
+        let line = format!("{prefix}Target关键字{suffix}");
+        let snippet = terminal_search_snippet_from_line(&line, "target");
+        assert!(snippet.contains("Target关键字"));
+        assert!(snippet.starts_with('…'));
+        assert!(snippet.ends_with('…'));
+
+        let expanding = format!("{}Secret{}", "İ".repeat(30), "İ".repeat(30));
+        let unicode_snippet = terminal_search_snippet_from_line(&expanding, "secret");
+        assert!(unicode_snippet.contains("Secret"));
     }
 }

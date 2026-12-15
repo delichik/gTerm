@@ -2,10 +2,22 @@
 
 use crate::grid::TerminalGrid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridPoint {
     pub column: u16,
     pub row: u16,
+}
+
+impl Ord for GridPoint {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.row, self.column).cmp(&(other.row, other.column))
+    }
+}
+
+impl PartialOrd for GridPoint {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,11 +64,18 @@ impl SelectionRange {
         let range = self.normalized();
         let mut lines = Vec::new();
         for row in range.start.row..=range.end.row {
-            let start_column = if row == range.start.row {
+            let mut start_column = if row == range.start.row {
                 range.start.column
             } else {
                 0
             };
+            if start_column > 0
+                && grid
+                    .cell(start_column, row)
+                    .is_some_and(|cell| cell.wide_continuation)
+            {
+                start_column -= 1;
+            }
             let end_column = if row == range.end.row {
                 range.end.column
             } else {
@@ -83,11 +102,18 @@ impl SelectionRange {
             let Some(cells) = grid.line_cells(usize::from(row)) else {
                 break;
             };
-            let start_column = if row == range.start.row {
+            let mut start_column = if row == range.start.row {
                 usize::from(range.start.column)
             } else {
                 0
             };
+            if start_column > 0
+                && cells
+                    .get(start_column)
+                    .is_some_and(|cell| cell.wide_continuation)
+            {
+                start_column -= 1;
+            }
             let end_column = if row == range.end.row {
                 usize::from(range.end.column)
             } else {
@@ -130,6 +156,9 @@ impl SelectionRange {
     #[must_use]
     pub fn word_at(grid: &TerminalGrid, point: GridPoint) -> Option<Self> {
         let cells = grid.line_cells(usize::from(point.row))?;
+        if usize::from(point.column) >= cells.len() {
+            return None;
+        }
         let characters = cells
             .iter()
             .enumerate()
@@ -153,13 +182,20 @@ impl SelectionRange {
         while end + 1 < characters.len() && is_word_character(characters[end + 1].1) {
             end += 1;
         }
+        let mut end_column = characters[end].0;
+        if cells
+            .get(usize::from(end_column) + 1)
+            .is_some_and(|next| next.wide_continuation)
+        {
+            end_column = end_column.saturating_add(1);
+        }
         Some(Self {
             start: GridPoint {
                 column: characters[start].0,
                 row: point.row,
             },
             end: GridPoint {
-                column: characters[end].0,
+                column: end_column,
                 row: point.row,
             },
         })
@@ -270,5 +306,63 @@ mod tests {
         assert_eq!(word.start, GridPoint { column: 4, row: 0 });
         assert_eq!(word.end, GridPoint { column: 9, row: 0 });
         assert_eq!(word.copy_text_absolute(&grid), "commit");
+    }
+
+    #[test]
+    fn normalizes_downward_left_and_upward_right_multiline_selections() {
+        let mut grid = TerminalGrid::new(8, 3);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"abcdefgh\r\nijklmnop\r\nqrstuvwx");
+
+        // Downward-left: row 0 col 5 -> row 1 col 2
+        let down_left = SelectionRange {
+            start: GridPoint { column: 5, row: 0 },
+            end: GridPoint { column: 2, row: 1 },
+        };
+        let norm_dl = down_left.normalized();
+        assert_eq!(norm_dl.start, GridPoint { column: 5, row: 0 });
+        assert_eq!(norm_dl.end, GridPoint { column: 2, row: 1 });
+        assert_eq!(down_left.copy_text(&grid), "fgh\nijk");
+
+        // Upward-right: row 2 col 1 -> row 0 col 6
+        let up_right = SelectionRange {
+            start: GridPoint { column: 1, row: 2 },
+            end: GridPoint { column: 6, row: 0 },
+        };
+        let norm_ur = up_right.normalized();
+        assert_eq!(norm_ur.start, GridPoint { column: 6, row: 0 });
+        assert_eq!(norm_ur.end, GridPoint { column: 1, row: 2 });
+        assert_eq!(up_right.copy_text(&grid), "gh\nijklmnop\nqr");
+    }
+
+    #[test]
+    fn word_at_wide_char_includes_continuation_and_ignores_past_row_end() {
+        let mut grid = TerminalGrid::new(10, 1);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, "你好世界".as_bytes());
+
+        // Past row end should return None instead of picking the last cell
+        assert!(SelectionRange::word_at(&grid, GridPoint { column: 25, row: 0 }).is_none());
+
+        let word = SelectionRange::word_at(&grid, GridPoint { column: 3, row: 0 })
+            .expect("word at wide continuation");
+        assert_eq!(word.start, GridPoint { column: 0, row: 0 });
+        assert_eq!(word.end, GridPoint { column: 7, row: 0 });
+        assert_eq!(word.copy_text_absolute(&grid), "你好世界");
+    }
+
+    #[test]
+    fn copy_text_from_wide_continuation_includes_wide_char() {
+        let mut grid = TerminalGrid::new(10, 1);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, "a你好b".as_bytes());
+
+        // '你' occupies columns 1..=2, '好' occupies 3..=4, 'b' occupies 5.
+        let range = SelectionRange {
+            start: GridPoint { column: 2, row: 0 },
+            end: GridPoint { column: 5, row: 0 },
+        };
+        assert_eq!(range.copy_text(&grid), "你好b");
+        assert_eq!(range.copy_text_absolute(&grid), "你好b");
     }
 }

@@ -1135,6 +1135,28 @@ impl TerminalRenderer {
         }
 
         let default_cell = TerminalCell::default();
+        let cell_has_cursor = |line: &[TerminalCell], column: usize, row_u16: u16| -> bool {
+            let Some((cursor_col, cursor_row)) = snapshot.cursor else {
+                return false;
+            };
+            if cursor_row != row_u16 {
+                return false;
+            }
+            let column_u16 = u16::try_from(column).unwrap_or(u16::MAX);
+            if cursor_col == column_u16 {
+                return true;
+            }
+            if cursor_col == column_u16.saturating_add(1)
+                && line
+                    .get(column + 1)
+                    .is_some_and(|next| next.wide_continuation)
+            {
+                return true;
+            }
+            column > 0
+                && cursor_col == column_u16 - 1
+                && line.get(column).is_some_and(|cell| cell.wide_continuation)
+        };
         for (row, line) in snapshot.lines.iter().enumerate() {
             let row_u16 = u16::try_from(row).unwrap_or(u16::MAX);
             for column in 0..columns {
@@ -1143,7 +1165,7 @@ impl TerminalRenderer {
                 let selected = selection
                     .map(|range| range.contains(column_u16, row_u16))
                     .unwrap_or(false);
-                let cursor = snapshot.cursor == Some((column_u16, row_u16));
+                let cursor = cell_has_cursor(line, column, row_u16);
                 let (_, background) =
                     cell_colors(cell, selected, cursor, synthesize_bold, self.palette);
                 if background == self.palette.background {
@@ -1170,7 +1192,7 @@ impl TerminalRenderer {
             let selected = selection
                 .map(|range| range.contains(column_u16, row_u16))
                 .unwrap_or(false);
-            let cursor = snapshot.cursor == Some((column_u16, row_u16));
+            let cursor = cell_has_cursor(&snapshot.lines[row], column, row_u16);
             if cell.hidden {
                 continue;
             }
@@ -1213,7 +1235,7 @@ impl TerminalRenderer {
                 let selected = selection
                     .map(|range| range.contains(column_u16, row_u16))
                     .unwrap_or(false);
-                let cursor = snapshot.cursor == Some((column_u16, row_u16));
+                let cursor = cell_has_cursor(line, column, row_u16);
                 if cell.hidden && !cursor {
                     continue;
                 }
@@ -3381,5 +3403,25 @@ mod tests {
         assert_eq!(resolve_fonts_dir_from_exe(Some(&gterm_exe)), beside_fonts);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wide_char_cursor_colors_both_columns() {
+        let mut renderer = TerminalRenderer::new();
+        let cursor_rgba = rgba_of(renderer.palette.cursor);
+        let bg_rgba = rgba_of(renderer.palette.background);
+
+        for cursor_col in [0_u16, 1_u16] {
+            let lines = vec![wide_text_line("你a")];
+            let frame = render_lines(&mut renderer, lines, Some((cursor_col, 0)), None);
+
+            assert_eq!(pixel(&frame, 0, 0), cursor_rgba);
+            assert_eq!(pixel(&frame, frame.cell_width, 0), cursor_rgba);
+            assert_eq!(
+                pixel(&frame, frame.cell_width * 2 - 1, frame.cell_height - 1),
+                cursor_rgba
+            );
+            assert_eq!(pixel(&frame, frame.cell_width * 2, 0), bg_rgba);
+        }
     }
 }

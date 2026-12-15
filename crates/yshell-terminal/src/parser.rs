@@ -79,8 +79,7 @@ impl TerminalParser {
             },
             TerminalInputEvent::Paste { bytes, .. } => self.advance(grid, bytes),
             TerminalInputEvent::Resize { columns, rows } => {
-                let (line_limit, cell_limit) = grid.scrollback_limits();
-                *grid = TerminalGrid::with_limits(*columns, *rows, line_limit, cell_limit)
+                grid.resize(*columns, *rows);
             }
             TerminalInputEvent::NavigationKey { .. }
             | TerminalInputEvent::FunctionKey { .. }
@@ -780,5 +779,27 @@ mod tests {
         assert_eq!(grid.cell(0, 1).expect("left").grapheme, "x");
         assert_eq!(grid.cell(1, 1).expect("right cleared").grapheme, " ");
         assert!(!grid.cell(1, 1).expect("not cont").wide_continuation);
+    }
+
+    #[test]
+    fn apply_input_resize_preserves_content_and_wrap_on_resize() {
+        let mut grid = TerminalGrid::new(16, 3);
+        grid.set_wrap_on_resize(true);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"hello world\r\nsecond");
+
+        parser.apply_input(
+            &mut grid,
+            &TerminalInputEvent::Resize {
+                columns: 20,
+                rows: 4,
+            },
+        );
+
+        assert!(grid.wrap_on_resize());
+        assert_eq!(grid.columns, 20);
+        assert_eq!(grid.rows, 4);
+        assert_eq!(grid.line_text(0), "hello world");
+        assert_eq!(grid.line_text(1), "second");
     }
 }

@@ -338,6 +338,8 @@ impl AppRuntime {
         self.config_document.ui.terminal_right_click = self.settings_terminal_right_click;
         self.config_document.ui.terminal_multi_line_paste = self.settings_terminal_multi_line_paste;
         self.config_document.ui.terminal_auto_copy = self.settings_terminal_auto_copy;
+        let wide_line_mode_changed = self.config_document.ui.terminal_wide_line_mode
+            != self.settings_terminal_wide_line_mode;
         self.config_document.ui.terminal_wide_line_mode = self.settings_terminal_wide_line_mode;
         self.config_store
             .save(&self.config_document)
@@ -346,6 +348,9 @@ impl AppRuntime {
         for runtime in self.sessions.values_mut() {
             runtime.configure_terminal_limits(&terminal);
             runtime.set_wide_line_mode(wrap_wide_lines);
+        }
+        if wide_line_mode_changed {
+            self.refresh_terminal_search_for_active_session();
         }
         self.settings_scrollback_lines_text = scrollback_lines.to_string();
         self.settings_scrollback_max_cells_text = scrollback_max_cells.to_string();

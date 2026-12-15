@@ -71,36 +71,40 @@ impl SearchQuery {
         } else {
             self.text.to_lowercase()
         };
+        if needle.is_empty() {
+            return Vec::new();
+        }
         let whole_word = self.whole_word;
 
-        grid.visible_lines()
-            .into_iter()
-            .enumerate()
-            .flat_map(|(row, line)| {
-                let haystack = if self.case_sensitive {
-                    line.clone()
+        (0..grid.rows)
+            .flat_map(|row_index| {
+                let row = SearchRow::from_grid(grid, row_index);
+                let (haystack, byte_cols) = if self.case_sensitive {
+                    (row.text, row.byte_cols)
                 } else {
-                    line.to_lowercase()
+                    row.into_lowercased()
                 };
-                let needle = needle.clone();
                 let mut offset = 0;
                 let mut matches = Vec::new();
                 while let Some(found) = haystack[offset..].find(&needle) {
                     let start_byte = offset + found;
                     let end_byte = start_byte + needle.len();
                     if !whole_word || is_whole_word_boundary(&haystack, start_byte, end_byte) {
-                        let start_col = line[..start_byte].chars().count() as u16;
-                        let end_col = line[..end_byte].chars().count().saturating_sub(1) as u16;
-                        matches.push(SearchMatch {
-                            start: GridPoint {
-                                column: start_col,
-                                row: row as u16,
-                            },
-                            end: GridPoint {
-                                column: end_col,
-                                row: row as u16,
-                            },
-                        });
+                        if let (Some(&(start_col, _)), Some(&(_, end_col))) = (
+                            byte_cols.get(start_byte),
+                            end_byte.checked_sub(1).and_then(|idx| byte_cols.get(idx)),
+                        ) {
+                            matches.push(SearchMatch {
+                                start: GridPoint {
+                                    column: start_col,
+                                    row: row_index,
+                                },
+                                end: GridPoint {
+                                    column: end_col,
+                                    row: row_index,
+                                },
+                            });
+                        }
                     }
                     offset = end_byte;
                 }
@@ -116,12 +120,70 @@ impl SearchQuery {
             .map_err(|error| format!("Invalid regex: {error}"))?;
         let whole_word = self.whole_word;
 
-        Ok(grid
-            .visible_lines()
-            .into_iter()
-            .enumerate()
-            .flat_map(|(row, line)| regex_matches_on_line(&pattern, &line, row as u16, whole_word))
+        Ok((0..grid.rows)
+            .flat_map(|row_index| {
+                let row = SearchRow::from_grid(grid, row_index);
+                regex_matches_on_line(&pattern, &row, row_index, whole_word)
+            })
             .collect())
+    }
+}
+
+struct SearchRow {
+    text: String,
+    byte_cols: Vec<(u16, u16)>,
+}
+
+impl SearchRow {
+    fn from_grid(grid: &TerminalGrid, row: u16) -> Self {
+        let Some(cells) = grid.visible_cells(row) else {
+            return Self {
+                text: String::new(),
+                byte_cols: Vec::new(),
+            };
+        };
+        let mut text = String::new();
+        let mut byte_cols = Vec::new();
+        for (column, cell) in cells.iter().enumerate() {
+            if cell.wide_continuation {
+                continue;
+            }
+            let lead_col = column as u16;
+            let end_col = if cells
+                .get(column + 1)
+                .is_some_and(|next| next.wide_continuation)
+            {
+                lead_col.saturating_add(1)
+            } else {
+                lead_col
+            };
+            let grapheme = cell.grapheme.as_str();
+            text.push_str(grapheme);
+            for _ in 0..grapheme.len() {
+                byte_cols.push((lead_col, end_col));
+            }
+        }
+        let trimmed_len = text.trim_end().len();
+        text.truncate(trimmed_len);
+        byte_cols.truncate(trimmed_len);
+        Self { text, byte_cols }
+    }
+
+    fn into_lowercased(self) -> (String, Vec<(u16, u16)>) {
+        let mut text = String::with_capacity(self.text.len());
+        let mut byte_cols = Vec::with_capacity(self.byte_cols.len());
+        let mut buf = [0u8; 4];
+        for (byte_index, ch) in self.text.char_indices() {
+            let cols = self.byte_cols[byte_index];
+            for lower in ch.to_lowercase() {
+                let encoded = lower.encode_utf8(&mut buf);
+                text.push_str(encoded);
+                for _ in 0..encoded.len() {
+                    byte_cols.push(cols);
+                }
+            }
+        }
+        (text, byte_cols)
     }
 }
 
@@ -143,10 +205,11 @@ fn is_whole_word_boundary(line: &str, start_byte: usize, end_byte: usize) -> boo
 
 fn regex_matches_on_line(
     pattern: &Regex,
-    line: &str,
+    row_data: &SearchRow,
     row: u16,
     whole_word: bool,
 ) -> Vec<SearchMatch> {
+    let line = row_data.text.as_str();
     pattern
         .find_iter(line)
         .filter_map(|found| {
@@ -158,8 +221,8 @@ fn regex_matches_on_line(
             if whole_word && !is_whole_word_boundary(line, start_byte, end_byte) {
                 return None;
             }
-            let start_col = line[..start_byte].chars().count() as u16;
-            let end_col = line[..end_byte].chars().count().saturating_sub(1) as u16;
+            let &(start_col, _) = row_data.byte_cols.get(start_byte)?;
+            let &(_, end_col) = row_data.byte_cols.get(end_byte.checked_sub(1)?)?;
             Some(SearchMatch {
                 start: GridPoint {
                     column: start_col,
@@ -217,5 +280,50 @@ mod tests {
             .try_find_in_grid(&grid)
             .expect_err("invalid regex");
         assert!(error.contains("Invalid regex"));
+    }
+
+    #[test]
+    fn case_insensitive_search_handles_expanding_unicode_without_panicking() {
+        let mut grid = TerminalGrid::new(16, 1);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, "İa".as_bytes());
+
+        let matches = SearchQuery::new("a").find_in_grid(&grid);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].start, GridPoint { column: 1, row: 0 });
+        assert_eq!(matches[0].end, GridPoint { column: 1, row: 0 });
+    }
+
+    #[test]
+    fn search_columns_account_for_wide_cjk_glyphs() {
+        let mut grid = TerminalGrid::new(16, 1);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, "你好secret".as_bytes());
+
+        let cjk = SearchQuery::new("你好").find_in_grid(&grid);
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(cjk[0].start, GridPoint { column: 0, row: 0 });
+        assert_eq!(cjk[0].end, GridPoint { column: 3, row: 0 });
+
+        let literal = SearchQuery::new("secret").find_in_grid(&grid);
+        assert_eq!(literal.len(), 1);
+        assert_eq!(literal[0].start, GridPoint { column: 4, row: 0 });
+        assert_eq!(literal[0].end, GridPoint { column: 9, row: 0 });
+
+        let regex = SearchQuery::new("你好secret")
+            .regex(true)
+            .try_find_in_grid(&grid)
+            .expect("valid regex");
+        assert_eq!(regex.len(), 1);
+        assert_eq!(regex[0].start, GridPoint { column: 0, row: 0 });
+        assert_eq!(regex[0].end, GridPoint { column: 9, row: 0 });
+
+        let regex_ascii = SearchQuery::new("secret")
+            .regex(true)
+            .try_find_in_grid(&grid)
+            .expect("valid regex");
+        assert_eq!(regex_ascii.len(), 1);
+        assert_eq!(regex_ascii[0].start, GridPoint { column: 4, row: 0 });
+        assert_eq!(regex_ascii[0].end, GridPoint { column: 9, row: 0 });
     }
 }
