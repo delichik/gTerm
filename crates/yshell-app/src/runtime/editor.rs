@@ -507,7 +507,7 @@ impl AppRuntime {
                 .find_session(&session_id)
                 .and_then(|profile| self.config_document.resolve_session_own_auth(profile))
                 .map(|auth| auth.id.clone())
-                .unwrap_or_else(|| format!("{session_id}-auth"));
+                .unwrap_or_else(|| yshell_config::generate_opaque_id("auth"));
             self.editor.auth_profile_id = Some(own_id.clone());
             let mut auth_profile = self.build_auth_profile_for_editor(&own_id)?;
             // Private Key 口令：填写即保存（无 Remember）；留空 = 需要时再问。
@@ -653,7 +653,18 @@ impl AppRuntime {
         {
             return Ok(());
         }
-        let secret_key = format!("local://yshell/{}/key-passphrase", auth_profile.id);
+        let existing_key = match &auth_profile.method {
+            ConfigAuthMethod::PrivateKey {
+                passphrase_secret_key,
+                ..
+            } => passphrase_secret_key
+                .as_ref()
+                .filter(|key| !key.trim().is_empty())
+                .cloned(),
+            _ => None,
+        };
+        let secret_key =
+            existing_key.unwrap_or_else(|| yshell_config::generate_opaque_id("secret"));
         self.store_secret_value(&secret_key, &self.editor.passphrase)?;
         if let ConfigAuthMethod::PrivateKey {
             passphrase_secret_key,

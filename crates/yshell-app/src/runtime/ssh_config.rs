@@ -524,26 +524,27 @@ impl AppRuntime {
         keyboard_interactive: bool,
         existing: Option<&yshell_config::AuthProfile>,
     ) -> AppResult<String> {
+        let existing_secret_key = existing.and_then(|profile| match &profile.method {
+            ConfigAuthMethod::Password { secret_key } if !keyboard_interactive => {
+                Some(secret_key.clone())
+            }
+            ConfigAuthMethod::KeyboardInteractive { secret_key } if keyboard_interactive => {
+                Some(secret_key.clone())
+            }
+            _ => None,
+        });
         if !self.editor.password.is_empty() {
-            let secret_key = format!("local://yshell/{auth_profile_id}/{key_suffix}");
+            let secret_key = existing_secret_key
+                .filter(|key| !key.trim().is_empty())
+                .unwrap_or_else(|| yshell_config::generate_opaque_id("secret"));
             self.store_secret_value(&secret_key, &self.editor.password)?;
             return Ok(secret_key);
         }
         if self.editor.has_stored_password {
-            if let Some(profile) = existing {
-                match &profile.method {
-                    ConfigAuthMethod::Password { secret_key } if !keyboard_interactive => {
-                        return Ok(secret_key.clone());
-                    }
-                    ConfigAuthMethod::KeyboardInteractive { secret_key }
-                        if keyboard_interactive =>
-                    {
-                        return Ok(secret_key.clone());
-                    }
-                    _ => {}
-                }
+            if let Some(secret_key) = existing_secret_key {
+                return Ok(secret_key);
             }
-            // Stable key when the profile id is unchanged but method metadata drifted.
+            // Legacy fallback when the profile id is unchanged but method metadata drifted.
             // Never return a reference that resolves to nothing: a dangling secret
             // key makes the session look "configured" while every connect ends in a
             // password prompt (or, worse, an empty password attempt).

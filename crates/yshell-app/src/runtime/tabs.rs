@@ -476,8 +476,7 @@ impl AppRuntime {
         if let Some(id) = window_id {
             self.focused_window = Some(id);
         }
-        let ordinal = self.allocate_runtime_ordinal();
-        let tab_id = format!("tab-new-{ordinal}");
+        let tab_id = self.allocate_tab_id();
         self.attach_new_tab(&tab_id);
     }
 
@@ -2190,10 +2189,18 @@ impl AppRuntime {
         self.attach_tab_entry(TabEntry::new_tab(tab_id.to_owned()), None);
     }
 
+    pub(crate) fn allocate_tab_id(&self) -> String {
+        loop {
+            let candidate = yshell_config::generate_opaque_id("tab");
+            if !self.tabs.iter().any(|tab| tab.tab_id == candidate) {
+                return candidate;
+            }
+        }
+    }
+
     /// `+` / Ctrl+O / startup: open a fresh New Tab page.
     pub fn open_new_tab(&mut self) -> AppProjection {
-        let ordinal = self.allocate_runtime_ordinal();
-        let tab_id = format!("tab-new-{ordinal}");
+        let tab_id = self.allocate_tab_id();
         self.attach_new_tab(&tab_id);
         self.set_status_kind(
             "tab-new",

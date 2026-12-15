@@ -757,6 +757,7 @@ secret_ref = "local://yshell/keys/key-1/material"
             fingerprint: String::new(),
             public_key: String::new(),
             secret_ref: String::new(),
+            passphrase_secret_ref: None,
             comment: None,
         };
     }

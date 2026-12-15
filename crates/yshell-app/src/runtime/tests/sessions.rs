@@ -368,7 +368,12 @@ fn selected_saved_session_can_be_updated_and_deleted() {
         .expect("quick connect");
     let saved = runtime.save_active_session().expect("save active session");
     assert_eq!(saved.status_kind, "session-saved");
-    assert!(saved.status_param_1.contains("one-example-test"));
+    assert!(
+        saved.status_param_1.starts_with("saved-session-"),
+        "unexpected saved session id: {}",
+        saved.status_param_1
+    );
+    let first_id = saved.status_param_1.clone();
     assert_eq!(saved.status_param_2, "1");
     runtime
         .handle_quick_connect("ops@two.example.test:2223")
@@ -394,7 +399,7 @@ fn selected_saved_session_can_be_updated_and_deleted() {
         .expect("delete selected saved");
     assert!(deleted.status_text.contains("Deleted saved session"));
     assert_eq!(deleted.status_kind, "session-deleted");
-    assert!(deleted.status_param_1.contains("one-example-test"));
+    assert_eq!(deleted.status_param_1, first_id);
     assert_eq!(runtime.saved_session_profiles().len(), 1);
 }
 

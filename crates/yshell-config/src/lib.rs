@@ -3,6 +3,7 @@
 //! The crate owns versioned TOML configuration, profile inheritance, saved
 //! session-tree editing, Quick Connect parsing, and file-store recovery.
 
+pub mod ids;
 pub mod keys;
 pub mod names;
 pub mod paths;
@@ -13,6 +14,7 @@ pub mod sessions;
 pub mod store;
 pub mod themes;
 
+pub use ids::generate_opaque_id;
 pub use keys::{KeyCatalog, KeyCatalogError, KEYS_DIR_NAME};
 pub use names::{sanitize_entry_name, validate_entry_name, NameError};
 pub use paths::{discover_config_dir, ConfigPathError, ConfigPathResolver, OperatingSystem};

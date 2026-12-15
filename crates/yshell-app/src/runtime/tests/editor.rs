@@ -1161,7 +1161,7 @@ fn editor_key_auth_lists_managed_keys_and_saves_key_id() {
             ..
         } => {
             assert!(
-                key_path.ends_with("key-1.key"),
+                key_path.ends_with(&format!("{}.key", entry.id)),
                 "unexpected materialized key path {key_path}"
             );
             assert!(std::path::Path::new(key_path).is_file());

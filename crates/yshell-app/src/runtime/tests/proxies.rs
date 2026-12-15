@@ -79,11 +79,19 @@ fn proxy_manager_create_edit_duplicate_delete() {
     assert_eq!(projection.proxies_rows[0].address, "127.0.0.1:1080");
     assert!(projection.proxies_rows[0].password_stored);
     assert!(projection.proxies_rows[0].dns_by_proxy);
-    assert_eq!(projection.proxies_editor_id_text, "proxy-1");
+    let proxy_id = projection.proxies_editor_id_text.clone();
+    assert!(
+        proxy_id.starts_with("proxy-")
+            && proxy_id["proxy-".len()..].len() == 8
+            && proxy_id["proxy-".len()..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit()),
+        "unexpected proxy id {proxy_id}"
+    );
     let secret_key = runtime
         .config_document
         .proxy_profiles
-        .get("proxy-1")
+        .get(&proxy_id)
         .and_then(|profile| profile.password_secret_key.clone())
         .expect("password secret ref");
     assert_eq!(
@@ -109,7 +117,7 @@ fn proxy_manager_create_edit_duplicate_delete() {
     assert_eq!(runtime.config_document.proxy_profiles.len(), 1);
     assert_eq!(projection.proxies_rows[0].name, "Corp SOCKS (edited)");
     assert_eq!(projection.proxies_rows[0].address, "10.0.0.5:1081");
-    assert_eq!(projection.proxies_editor_id_text, "proxy-1");
+    assert_eq!(projection.proxies_editor_id_text, proxy_id);
     assert!(temp
         .path()
         .join("proxies/Corp SOCKS (edited).toml")
@@ -128,7 +136,7 @@ fn proxy_manager_create_edit_duplicate_delete() {
         .config_document
         .proxy_profiles
         .values()
-        .find(|profile| profile.id != "proxy-1")
+        .find(|profile| profile.id != proxy_id)
         .expect("duplicated profile")
         .clone();
     assert_eq!(copy.name, "Corp SOCKS (edited) copy");

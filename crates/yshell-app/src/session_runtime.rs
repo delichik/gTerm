@@ -155,7 +155,7 @@ pub struct SessionRuntime {
 }
 
 impl SessionRuntime {
-    pub fn from_quick_connect(target: QuickConnectTarget, ordinal: usize) -> Self {
+    pub fn from_quick_connect(target: QuickConnectTarget, _ordinal: usize) -> Self {
         let username = target.username.clone().unwrap_or_else(|| "user".to_owned());
         let display_name = format!(
             "{}@{}:{}",
@@ -169,8 +169,8 @@ impl SessionRuntime {
             AuthMethod::Agent { username },
         );
         let runtime = Self {
-            session_id: SessionId::new(format!("quick-connect-{ordinal}")),
-            tab_id: TabId::new(format!("tab-quick-connect-{ordinal}")),
+            session_id: SessionId::new(yshell_config::generate_opaque_id("session")),
+            tab_id: TabId::new(yshell_config::generate_opaque_id("tab")),
             display_name,
             source: SessionSource::QuickConnect,
             view_mode: SessionViewMode::Terminal,
@@ -204,7 +204,7 @@ impl SessionRuntime {
         runtime
     }
 
-    pub fn from_profile(profile: &SessionProfile, ordinal: usize) -> Self {
+    pub fn from_profile(profile: &SessionProfile, _ordinal: usize) -> Self {
         let username = profile
             .username
             .clone()
@@ -225,8 +225,8 @@ impl SessionRuntime {
             // N0：同一 saved session 允许重复打开（重复连接），因此每个运行时实例
             // 都必须有唯一 session id（日志目录、dispatcher、SFTP 状态都按 id 归属）；
             // profile id 仍保存在 `SessionSource::SavedSession` 里。
-            session_id: SessionId::new(format!("{}-{ordinal}", profile.id)),
-            tab_id: TabId::new(format!("tab-saved-{ordinal}")),
+            session_id: SessionId::new(yshell_config::generate_opaque_id("session")),
+            tab_id: TabId::new(yshell_config::generate_opaque_id("tab")),
             display_name: profile.name.clone(),
             source: SessionSource::SavedSession {
                 profile_id: profile.id.clone(),
@@ -269,7 +269,7 @@ impl SessionRuntime {
     /// 任何误入 SSH 路径的代码都会在 `SshConnectionConfig::validate` 处失败。
     #[allow(dead_code)]
     pub fn from_local(
-        ordinal: usize,
+        _ordinal: usize,
         display_name: String,
         shell_session: Box<dyn ShellSession>,
     ) -> Self {
@@ -284,8 +284,8 @@ impl SessionRuntime {
         // `open_local_terminal` 在 attach 时用 spawn 配置覆盖。
         ssh_config.pty.size = PtySize::default();
         let mut runtime = Self {
-            session_id: SessionId::new(format!("local-{ordinal}")),
-            tab_id: TabId::new(format!("tab-local-{ordinal}")),
+            session_id: SessionId::new(yshell_config::generate_opaque_id("session")),
+            tab_id: TabId::new(yshell_config::generate_opaque_id("tab")),
             display_name,
             source: SessionSource::Local,
             view_mode: SessionViewMode::Terminal,
@@ -327,10 +327,10 @@ impl SessionRuntime {
     /// TAB-4 起 `+` 走 [`SessionRuntime::from_local`]（本地 PTY 终端），草稿标签暂
     /// 无可达 UI 入口；保留实现与测试覆盖，便于后续恢复"临时会话"入口。
     #[allow(dead_code)]
-    pub fn draft(ordinal: usize) -> Self {
+    pub fn draft(_ordinal: usize) -> Self {
         let runtime = Self {
-            session_id: SessionId::new(format!("draft-{ordinal}")),
-            tab_id: TabId::new(format!("tab-draft-{ordinal}")),
+            session_id: SessionId::new(yshell_config::generate_opaque_id("session")),
+            tab_id: TabId::new(yshell_config::generate_opaque_id("tab")),
             display_name: "New Session".to_owned(),
             source: SessionSource::Draft,
             view_mode: SessionViewMode::Terminal,

@@ -350,20 +350,11 @@ impl AppRuntime {
             .resolve_session_own_auth(&source)
             .cloned()
             .map(|mut auth| {
-                let new_auth_id = format!("{new_id}-auth");
-                auth.id = new_auth_id.clone();
+                auth.id = yshell_config::generate_opaque_id("auth");
                 match &mut auth.method {
-                    yshell_config::AuthMethod::Password { secret_key } => {
-                        let new_secret_key = format!("local://yshell/{new_auth_id}/password");
-                        if let Ok(secret) = self.resolve_secret_value(secret_key) {
-                            if self.store_secret_value(&new_secret_key, &secret).is_ok() {
-                                *secret_key = new_secret_key;
-                            }
-                        }
-                    }
-                    yshell_config::AuthMethod::KeyboardInteractive { secret_key } => {
-                        let new_secret_key =
-                            format!("local://yshell/{new_auth_id}/keyboard-interactive");
+                    yshell_config::AuthMethod::Password { secret_key }
+                    | yshell_config::AuthMethod::KeyboardInteractive { secret_key } => {
+                        let new_secret_key = yshell_config::generate_opaque_id("secret");
                         if let Ok(secret) = self.resolve_secret_value(secret_key) {
                             if self.store_secret_value(&new_secret_key, &secret).is_ok() {
                                 *secret_key = new_secret_key;
@@ -375,7 +366,7 @@ impl AppRuntime {
                         passphrase_secret_key: Some(secret_key),
                         ..
                     } => {
-                        let new_secret_key = format!("local://yshell/{new_auth_id}/key-passphrase");
+                        let new_secret_key = yshell_config::generate_opaque_id("secret");
                         if let Ok(secret) = self.resolve_secret_value(secret_key) {
                             if self.store_secret_value(&new_secret_key, &secret).is_ok() {
                                 *secret_key = new_secret_key;
@@ -897,33 +888,12 @@ impl AppRuntime {
         self.recent_session_ids.truncate(8);
     }
 
-    pub(crate) fn next_saved_profile_id(&self, host: &str) -> String {
-        let mut stem = host
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() {
-                    ch.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_owned();
-        if stem.is_empty() {
-            stem = "session".to_owned();
-        }
-        let base = format!("saved-{stem}");
-        if self.config_document.find_session(&base).is_none() {
-            return base;
-        }
-        let mut ordinal = 2usize;
+    pub(crate) fn next_saved_profile_id(&self, _host: &str) -> String {
         loop {
-            let candidate = format!("{base}-{ordinal}");
+            let candidate = yshell_config::generate_opaque_id("saved-session");
             if self.config_document.find_session(&candidate).is_none() {
                 return candidate;
             }
-            ordinal += 1;
         }
     }
 
@@ -960,33 +930,12 @@ impl AppRuntime {
         }
     }
 
-    pub(crate) fn next_folder_id(&self, name: &str) -> String {
-        let mut stem = name
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() {
-                    ch.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_owned();
-        if stem.is_empty() {
-            stem = "folder".to_owned();
-        }
-        let base = format!("folder-{stem}");
-        if self.config_document.find_folder(&base).is_none() {
-            return base;
-        }
-        let mut ordinal = 2usize;
+    pub(crate) fn next_folder_id(&self, _name: &str) -> String {
         loop {
-            let candidate = format!("{base}-{ordinal}");
+            let candidate = yshell_config::generate_opaque_id("folder");
             if self.config_document.find_folder(&candidate).is_none() {
                 return candidate;
             }
-            ordinal += 1;
         }
     }
 

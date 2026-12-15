@@ -1222,6 +1222,9 @@ pub struct KeyProfile {
     /// Secret store reference holding the private key material.
     #[serde(default)]
     pub secret_ref: String,
+    /// Secret store reference holding an optional remembered passphrase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_secret_ref: Option<String>,
     /// Optional user comment (defaults to the key's own comment when absent).
     #[serde(default)]
     pub comment: Option<String>,
@@ -2125,6 +2128,7 @@ mod tests {
             fingerprint: "SHA256:abc".to_owned(),
             public_key: "ssh-ed25519 AAAA work".to_owned(),
             secret_ref: "local://yshell/keys/key-1/material".to_owned(),
+            passphrase_secret_ref: None,
             comment: Some("work key".to_owned()),
         }];
         document.folders[0].terminal = Some(TerminalProfile {
@@ -3147,6 +3151,7 @@ ansi = ["#000000", "#111111", "#222222", "#333333", "#444444", "#555555", "#6666
                 fingerprint: "SHA256:xyz".to_owned(),
                 public_key: "ssh-ed25519 AAAA ops".to_owned(),
                 secret_ref: "local://yshell/keys/key-1/material".to_owned(),
+                passphrase_secret_ref: None,
                 comment: None,
             }],
             auth_profiles: BTreeMap::from([("auth-1".to_owned(), auth)]),
@@ -3245,6 +3250,7 @@ key_id = "key-1"
                 fingerprint: "SHA256:x".to_owned(),
                 public_key: "ssh-ed25519 AAAA".to_owned(),
                 secret_ref: "local://yshell/keys/key-1/material".to_owned(),
+                passphrase_secret_ref: None,
                 comment: None,
             }],
             ..ConfigDocument::default()

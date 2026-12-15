@@ -13,7 +13,6 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -620,42 +619,12 @@ fn load_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     toml::from_str(&input).map_err(|error| format!("failed to parse {}: {error}", path.display()))
 }
 
-fn synthesize_folder_id(name: &str) -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let stem = sanitize_id_stem(name);
-    format!("folder-{stem}-{millis}")
+fn synthesize_folder_id(_name: &str) -> String {
+    crate::ids::generate_opaque_id("folder")
 }
 
-fn synthesize_session_id(name: &str) -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let stem = sanitize_id_stem(name);
-    format!("saved-{stem}-{millis}")
-}
-
-fn sanitize_id_stem(name: &str) -> String {
-    let stem = name
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_owned();
-    if stem.is_empty() {
-        "item".to_owned()
-    } else {
-        stem
-    }
+fn synthesize_session_id(_name: &str) -> String {
+    crate::ids::generate_opaque_id("saved-session")
 }
 
 fn folder_name_segments(folders: &[FolderProfile], folder_id: &str) -> Option<Vec<String>> {
