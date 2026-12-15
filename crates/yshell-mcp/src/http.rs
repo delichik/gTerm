@@ -670,9 +670,16 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
         if size == 0 {
-            // Drain trailing CRLF / optional trailers.
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            // Drain optional trailer headers and the terminating blank CRLF line.
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer)? == 0 {
+                    break;
+                }
+                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
             break;
         }
         if out.len().saturating_add(size) > MAX_BODY_BYTES {
@@ -1789,6 +1796,48 @@ mod tests {
         assert_eq!(headers.get("connection").map(String::as_str), Some("close"));
         let mut eof_check = [0u8; 1];
         assert_eq!(reader.read(&mut eof_check).expect("eof read"), 0);
+
+        shutdown.store(true, Ordering::SeqCst);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn chunked_request_with_trailers_keeps_keepalive_stream_aligned() {
+        let (port, shutdown, _holder, server) = spawn_test_server("secret-key");
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut reader = BufReader::new(stream);
+
+        let init_body = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}).to_string();
+        {
+            let w = reader.get_mut();
+            write!(
+                w,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer secret-key\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{init_body}\r\n0\r\nX-Trailer-One: a\r\nX-Trailer-Two: b\r\n\r\n",
+                init_body.len()
+            )
+            .expect("write chunked with trailers");
+            w.flush().expect("flush");
+        }
+        let (status, _, body) = read_framed_http_response(&mut reader);
+        assert_eq!(status, 200);
+        let init_json: Value = serde_json::from_str(&body).expect("init json");
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+
+        {
+            let w = reader.get_mut();
+            write!(
+                w,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .expect("write follow-up health");
+            w.flush().expect("flush");
+        }
+        let (status, _, health_body) = read_framed_http_response(&mut reader);
+        assert_eq!(status, 200);
+        assert!(health_body.contains("\"status\":\"ok\""));
 
         shutdown.store(true, Ordering::SeqCst);
         server.join().expect("server");

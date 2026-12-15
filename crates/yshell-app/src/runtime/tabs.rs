@@ -459,7 +459,7 @@ impl AppRuntime {
 
     /// Close All Tabs keeps the window open by opening a fresh New Tab when the
     /// window becomes empty, instead of requesting window close.
-    fn reopen_new_tab_if_window_emptied(&mut self, window_id: Option<u64>) {
+    pub(crate) fn reopen_new_tab_if_window_emptied(&mut self, window_id: Option<u64>) {
         let emptied = match window_id {
             Some(id) => self
                 .windows

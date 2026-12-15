@@ -1102,10 +1102,12 @@ impl AppRuntime {
         if let Err(error) = self.mcp_allow_control_tab(tab_id) {
             return IpcResponse::err(request.id, error.code, error.message);
         }
+        let closed_window = self.window_of_tab(tab_id);
         match self.disconnect_tab_session(tab_id) {
             Ok(_) => {
                 if close_tab {
                     self.close_tab_immediate(tab_id);
+                    self.reopen_new_tab_if_window_emptied(closed_window);
                 }
                 IpcResponse::ok(request.id, IpcResult::Ok)
             }
@@ -1278,40 +1280,60 @@ impl SessionRuntime {
         self.mcp_output_watermark = Some(self.absolute_cursor_line());
     }
 
+    fn active_content_line_end(&self) -> usize {
+        let total = self.terminal_grid.total_lines();
+        (0..total)
+            .rev()
+            .find(|&idx| {
+                self.terminal_grid
+                    .line_text_absolute(idx)
+                    .is_some_and(|line| !line.is_empty())
+            })
+            .map_or(0, |idx| idx + 1)
+    }
+
     #[must_use]
     pub fn mcp_output_text(&self, mode: OutputMode, n: Option<usize>) -> String {
         match mode {
-            OutputMode::Visible => self.visible_text(),
-            OutputMode::Viewport => self.viewport_text(),
+            OutputMode::Visible => trim_trailing_empty_lines(self.visible_text()),
+            OutputMode::Viewport => trim_trailing_empty_lines(self.viewport_text()),
             OutputMode::LastLine => {
-                let total = self.terminal_grid.total_lines();
-                if total == 0 {
+                let active_end = self.active_content_line_end();
+                if active_end == 0 {
                     String::new()
                 } else {
                     self.terminal_grid
-                        .line_text_absolute(total - 1)
+                        .line_text_absolute(active_end - 1)
                         .unwrap_or_default()
                 }
             }
             OutputMode::LastN => {
                 let count = n.unwrap_or(20).max(1);
-                let total = self.terminal_grid.total_lines();
-                let start = total.saturating_sub(count);
-                (start..total)
+                let active_end = self.active_content_line_end();
+                let start = active_end.saturating_sub(count);
+                (start..active_end)
                     .filter_map(|idx| self.terminal_grid.line_text_absolute(idx))
                     .collect::<Vec<_>>()
                     .join("\n")
             }
             OutputMode::SinceInput => {
-                let total = self.terminal_grid.total_lines();
-                let start = self.mcp_output_watermark.unwrap_or(0).min(total);
-                (start..total)
+                let active_end = self.active_content_line_end();
+                let start = self.mcp_output_watermark.unwrap_or(0).min(active_end);
+                (start..active_end)
                     .filter_map(|idx| self.terminal_grid.line_text_absolute(idx))
                     .collect::<Vec<_>>()
                     .join("\n")
             }
         }
     }
+}
+
+fn trim_trailing_empty_lines(text: String) -> String {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 fn session_state_id(state: SessionState) -> &'static str {
@@ -1839,5 +1861,128 @@ mod tests {
             text.contains("test-shell received input: A"),
             "expected SS3 DECCKM echo in visible text, got: {text:?}"
         );
+    }
+
+    #[test]
+    fn output_modes_omit_trailing_blank_screen_rows() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        let key = "sess-blank-rows".to_owned();
+        let mut session = SessionRuntime::from_quick_connect(
+            yshell_config::QuickConnectTarget {
+                username: Some("u".into()),
+                host: "example.test".into(),
+                port: 22,
+            },
+            1,
+        );
+        session.terminal_grid.resize(40, 24);
+        for (row, text) in ["one", "two", "three"].into_iter().enumerate() {
+            for (col, ch) in text.chars().enumerate() {
+                if let Some(cell) = session.terminal_grid.cells.get_mut(row * 40 + col) {
+                    cell.grapheme = ch.to_string();
+                }
+            }
+        }
+        session.mcp_output_watermark = Some(1);
+        runtime.sessions.insert(key.clone(), session);
+        runtime
+            .tabs
+            .push(tabs::TabEntry::terminal("tab-blank".into(), key.clone()));
+
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::Visible, None)
+                .expect("visible"),
+            "one\ntwo\nthree"
+        );
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::Viewport, None)
+                .expect("viewport"),
+            "one\ntwo\nthree"
+        );
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::LastLine, None)
+                .expect("last_line"),
+            "three"
+        );
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::LastN, Some(2))
+                .expect("last_n"),
+            "two\nthree"
+        );
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::SinceInput, None)
+                .expect("since_input"),
+            "two\nthree"
+        );
+
+        runtime
+            .sessions
+            .get_mut(&key)
+            .expect("session")
+            .mcp_output_watermark = Some(10);
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::SinceInput, None)
+                .expect("since_input after content"),
+            ""
+        );
+    }
+
+    #[test]
+    fn mcp_disconnect_last_tab_reopens_new_tab_instead_of_closing_window() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        runtime.set_mcp_auto_approve_control(true).expect("auto");
+        runtime
+            .set_mcp_view_user_connections(true)
+            .expect("view user connections");
+        runtime
+            .set_mcp_control_user_connections(true)
+            .expect("control user connections");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+        rx.recv().expect("reply").expect("granted");
+
+        runtime.register_window(1);
+        runtime.focused_window = Some(1);
+        let key = "sess-last".to_owned();
+        let mut session = SessionRuntime::from_quick_connect(
+            yshell_config::QuickConnectTarget {
+                username: Some("u".into()),
+                host: "example.test".into(),
+                port: 22,
+            },
+            1,
+        );
+        session.state = SessionState::Connected;
+        runtime.sessions.insert(key.clone(), session);
+        runtime
+            .tabs
+            .push(tabs::TabEntry::terminal("tab-only".into(), key));
+        if let Some(window) = runtime.windows.get_mut(&1) {
+            window.tabs.push("tab-only".to_owned());
+            window.active_tab = Some("tab-only".to_owned());
+        }
+        runtime.active_tab_id = Some("tab-only".to_owned());
+
+        let resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 99,
+            method: METHOD_DISCONNECT_SESSION.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-only", "close_tab": true }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+        assert!(runtime.requested_window_close.is_none());
+        assert_eq!(runtime.windows[&1].tabs.len(), 1);
+        assert_ne!(runtime.windows[&1].tabs[0], "tab-only");
     }
 }
