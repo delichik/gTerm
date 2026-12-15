@@ -858,6 +858,7 @@ impl SessionRuntime {
             lines,
             cursor,
             selection: self.viewport_selection(top),
+            default_background: self.terminal_grid.default_background(),
         })
     }
 

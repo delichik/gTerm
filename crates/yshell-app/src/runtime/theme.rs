@@ -2165,6 +2165,7 @@ impl LivePreviewRenderer {
                 .collect(),
             cursor: content.cursor,
             selection: content.selection,
+            default_background: None,
         };
         renderer.render(&snapshot)
     }

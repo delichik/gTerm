@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use unicode_width::UnicodeWidthChar;
 
 use crate::cell::{CellStyle, TerminalCell};
+use crate::color::TerminalColor;
 
 /// Default scrollback line limit used by [`TerminalGrid::new`].
 pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
@@ -347,6 +348,7 @@ pub struct TerminalGrid {
     scroll_bottom: u16,
     saved_cursor: Option<SavedCursor>,
     alt_saved_main: Option<MainScreenBackup>,
+    default_background: Option<TerminalColor>,
 }
 
 impl TerminalGrid {
@@ -387,7 +389,17 @@ impl TerminalGrid {
             scroll_bottom: rows.saturating_sub(1),
             saved_cursor: None,
             alt_saved_main: None,
+            default_background: None,
         }
+    }
+
+    #[must_use]
+    pub const fn default_background(&self) -> Option<TerminalColor> {
+        self.default_background
+    }
+
+    pub fn set_default_background(&mut self, color: Option<TerminalColor>) {
+        self.default_background = color;
     }
 
     #[must_use]
@@ -1086,6 +1098,7 @@ impl TerminalGrid {
         self.scroll_top = 0;
         self.scroll_bottom = self.rows.saturating_sub(1);
         self.saved_cursor = None;
+        self.default_background = None;
         self.debug_assert_shape();
     }
 

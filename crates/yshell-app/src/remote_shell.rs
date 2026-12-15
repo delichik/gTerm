@@ -530,7 +530,14 @@ fn render_terminal_frame(entry: &RemoteWindow, client: &HostShellClient, project
         if let Some(appearance) = snapshot.appearance.as_ref() {
             let _ = apply_wire_appearance(entry, appearance);
         }
-        if let Some(image) = render_wire_snapshot(&entry.renderer, &snapshot) {
+        if let Some((image, surface_bg)) = render_wire_snapshot(&entry.renderer, &snapshot) {
+            entry
+                .window
+                .set_terminal_surface_background(slint::Color::from_rgb_u8(
+                    surface_bg.red,
+                    surface_bg.green,
+                    surface_bg.blue,
+                ));
             entry.window.set_terminal_image(image);
         }
         entry.last_frame.set(Some(frame_id));
@@ -1133,7 +1140,16 @@ fn call_terminal_fast(
                     if let Some(appearance) = snapshot.appearance.as_ref() {
                         let _ = apply_wire_appearance(&entry, appearance);
                     }
-                    if let Some(image) = render_wire_snapshot(&entry.renderer, &snapshot) {
+                    if let Some((image, surface_bg)) =
+                        render_wire_snapshot(&entry.renderer, &snapshot)
+                    {
+                        entry
+                            .window
+                            .set_terminal_surface_background(slint::Color::from_rgb_u8(
+                                surface_bg.red,
+                                surface_bg.green,
+                                surface_bg.blue,
+                            ));
                         entry.window.set_terminal_image(image);
                     }
                     entry.last_frame.set(Some(snapshot.frame_id));
@@ -3349,7 +3365,7 @@ impl ArgToJson for bool {
 fn render_wire_snapshot(
     renderer: &Rc<RefCell<TerminalRenderer>>,
     snap: &WireTerminalSnapshot,
-) -> Option<slint::Image> {
+) -> Option<(slint::Image, yshell_terminal::TerminalColor)> {
     let cols = snap.columns as usize;
     if cols == 0 || snap.rows == 0 {
         return None;
@@ -3389,9 +3405,15 @@ fn render_wire_snapshot(
         // is exactly what the renderer paints (selection highlight only — copy /
         // select-all / drag stay Host-side).
         selection: snap.selection.map(WireSelection::to_selection_range),
+        default_background: snap
+            .default_background
+            .map(|[r, g, b]| yshell_terminal::TerminalColor::rgb(r, g, b)),
     };
     let frame = renderer.borrow_mut().render(&snapshot);
-    Some(slint::Image::from_rgba8(
-        SharedPixelBuffer::clone_from_slice(&frame.rgba, frame.width, frame.height),
-    ))
+    let image = slint::Image::from_rgba8(SharedPixelBuffer::clone_from_slice(
+        &frame.rgba,
+        frame.width,
+        frame.height,
+    ));
+    Some((image, frame.surface_background))
 }

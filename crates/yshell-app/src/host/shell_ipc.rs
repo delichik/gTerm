@@ -196,6 +196,9 @@ pub struct WireTerminalSnapshot {
     /// `HostToShell` enum.
     #[serde(default)]
     pub appearance: Option<Box<WireTerminalAppearance>>,
+    /// Runtime-overridden default background color (e.g. OSC 11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_background: Option<[u8; 3]>,
 }
 
 /// Serializable color palette for a Shell-side [`yshell_terminal::TerminalRenderer`].
@@ -782,6 +785,7 @@ pub fn capture_terminal_snapshot(
             )
         }),
         appearance,
+        default_background: snap.default_background.map(wire_color),
     })
 }
 
@@ -1329,6 +1333,7 @@ mod tests {
         let snapshot: WireTerminalSnapshot =
             serde_json::from_value(legacy).expect("legacy snapshot decodes");
         assert_eq!(snapshot.selection, None);
+        assert_eq!(snapshot.default_background, None);
         assert_eq!(snapshot.columns, 2);
     }
 
@@ -1343,11 +1348,17 @@ mod tests {
             cells: Vec::new(),
             selection: Some(WireSelection::new((1, 0), (3, 1))),
             appearance: None,
+            default_background: Some([0x1e, 0x1e, 0x2e]),
         };
         let encoded = serde_json::to_value(&snapshot).expect("snapshot encodes");
         assert_eq!(encoded["selection"]["start"], serde_json::json!([1, 0]));
+        assert_eq!(
+            encoded["default_background"],
+            serde_json::json!([0x1e, 0x1e, 0x2e])
+        );
         let decoded: WireTerminalSnapshot = serde_json::from_value(encoded).expect("decodes");
         assert_eq!(decoded.selection, snapshot.selection);
+        assert_eq!(decoded.default_background, Some([0x1e, 0x1e, 0x2e]));
         let range = decoded
             .selection
             .expect("selection present")
@@ -1378,6 +1389,7 @@ mod tests {
             cells: Vec::new(),
             selection: None,
             appearance: Some(Box::new(appearance.clone())),
+            default_background: None,
         };
         let encoded = serde_json::to_value(&snapshot).expect("snapshot encodes");
         let decoded: WireTerminalSnapshot = serde_json::from_value(encoded).expect("decodes");

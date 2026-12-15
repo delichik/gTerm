@@ -49,6 +49,10 @@ pub const DEFAULT_CURSOR: TerminalColor = DEFAULT_FOREGROUND;
 /// Selection highlight (`#264f78`).
 pub const SELECTION_BACKGROUND: TerminalColor = TerminalColor::rgb(0x26, 0x4f, 0x78);
 
+fn default_frame_surface_background() -> TerminalColor {
+    DEFAULT_BACKGROUND
+}
+
 /// A rasterized terminal frame ready to be uploaded as a texture.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TerminalFrame {
@@ -57,6 +61,8 @@ pub struct TerminalFrame {
     pub cell_width: u32,
     pub cell_height: u32,
     pub rgba: Vec<u8>,
+    #[serde(default = "default_frame_surface_background")]
+    pub surface_background: TerminalColor,
 }
 
 /// What the renderer needs to know about the current viewport.
@@ -70,6 +76,8 @@ pub struct TerminalSnapshot<'a> {
     pub cursor: Option<(u16, u16)>,
     /// Viewport coordinates (row `0` is the top visible row).
     pub selection: Option<SelectionRange>,
+    /// Runtime-overridden default background color (e.g. OSC 11).
+    pub default_background: Option<TerminalColor>,
 }
 
 /// Style flags that pick the face used to rasterize a glyph.
@@ -1087,6 +1095,12 @@ impl TerminalRenderer {
 
     /// Rasterize one snapshot into an RGBA frame.
     pub fn render(&mut self, snapshot: &TerminalSnapshot) -> TerminalFrame {
+        let mut effective_palette = self.palette;
+        if let Some(bg) = snapshot.default_background {
+            effective_palette.background = bg;
+        }
+        let surface_background = detect_surface_background(snapshot, effective_palette);
+
         let columns = snapshot
             .lines
             .iter()
@@ -1104,7 +1118,7 @@ impl TerminalRenderer {
             0,
             width,
             height,
-            rgba_of(self.palette.background),
+            rgba_of(effective_palette.background),
         );
 
         let selection = snapshot.selection.map(SelectionRange::normalized);
@@ -1167,8 +1181,8 @@ impl TerminalRenderer {
                     .unwrap_or(false);
                 let cursor = cell_has_cursor(line, column, row_u16);
                 let (_, background) =
-                    cell_colors(cell, selected, cursor, synthesize_bold, self.palette);
-                if background == self.palette.background {
+                    cell_colors(cell, selected, cursor, synthesize_bold, effective_palette);
+                if background == effective_palette.background {
                     continue;
                 }
                 let cell_x = column as u32 * self.cell_width;
@@ -1197,7 +1211,7 @@ impl TerminalRenderer {
                 continue;
             }
             let (foreground, _) =
-                cell_colors(cell, selected, cursor, synthesize_bold, self.palette);
+                cell_colors(cell, selected, cursor, synthesize_bold, effective_palette);
             if let Some(glyph) = self.glyph_cache.get(&(character, bold, italic)) {
                 // Wide (two-cell) glyphs are centred in their box: CJK shapes are
                 // designed for a one-em box, which is narrower than the two
@@ -1240,7 +1254,7 @@ impl TerminalRenderer {
                     continue;
                 }
                 let (foreground, _) =
-                    cell_colors(cell, selected, cursor, synthesize_bold, self.palette);
+                    cell_colors(cell, selected, cursor, synthesize_bold, effective_palette);
                 let cell_span = if line
                     .get(column + 1)
                     .is_some_and(|next| next.wide_continuation)
@@ -1282,6 +1296,7 @@ impl TerminalRenderer {
             cell_width: self.cell_width,
             cell_height: self.cell_height,
             rgba,
+            surface_background,
         }
     }
 
@@ -1375,6 +1390,70 @@ fn cell_colors(
         background = palette.cursor;
     }
     (foreground, background)
+}
+
+fn cell_base_background(cell: &TerminalCell, palette: TerminalPalette) -> TerminalColor {
+    if cell.reverse {
+        cell.foreground.resolve_fg(palette)
+    } else {
+        cell.background.resolve_bg(palette)
+    }
+}
+
+fn detect_surface_background(
+    snapshot: &TerminalSnapshot<'_>,
+    effective_palette: TerminalPalette,
+) -> TerminalColor {
+    if snapshot.lines.is_empty() {
+        return effective_palette.background;
+    }
+
+    let mut edge_counts: HashMap<(u8, u8, u8), usize> = HashMap::new();
+    let mut edge_total = 0usize;
+    for line in &snapshot.lines {
+        if let Some(first) = line.first() {
+            let color = cell_base_background(first, effective_palette);
+            *edge_counts
+                .entry((color.red, color.green, color.blue))
+                .or_insert(0) += 1;
+            edge_total += 1;
+        }
+        if let Some(last) = line.last() {
+            let color = cell_base_background(last, effective_palette);
+            *edge_counts
+                .entry((color.red, color.green, color.blue))
+                .or_insert(0) += 1;
+            edge_total += 1;
+        }
+    }
+    if edge_total > 0 {
+        if let Some((&(red, green, blue), &count)) = edge_counts.iter().max_by_key(|(_, &c)| c) {
+            if count * 5 >= edge_total * 3 {
+                return TerminalColor::rgb(red, green, blue);
+            }
+        }
+    }
+
+    let mut all_counts: HashMap<(u8, u8, u8), usize> = HashMap::new();
+    let mut all_total = 0usize;
+    for line in &snapshot.lines {
+        for cell in line.iter() {
+            let color = cell_base_background(cell, effective_palette);
+            *all_counts
+                .entry((color.red, color.green, color.blue))
+                .or_insert(0) += 1;
+            all_total += 1;
+        }
+    }
+    if all_total > 0 {
+        if let Some((&(red, green, blue), &count)) = all_counts.iter().max_by_key(|(_, &c)| c) {
+            if count * 10 >= all_total * 7 {
+                return TerminalColor::rgb(red, green, blue);
+            }
+        }
+    }
+
+    effective_palette.background
 }
 
 fn dim_toward_background(fg: TerminalColor, bg: TerminalColor) -> TerminalColor {
@@ -1724,6 +1803,7 @@ mod tests {
                 .collect(),
             cursor,
             selection,
+            default_background: None,
         }
     }
 
@@ -3423,5 +3503,88 @@ mod tests {
             );
             assert_eq!(pixel(&frame, frame.cell_width * 2, 0), bg_rgba);
         }
+    }
+
+    #[test]
+    fn surface_background_syncs_with_osc11_and_dominant_program_background() {
+        let mut renderer = TerminalRenderer::new();
+        let palette = renderer.palette();
+        let default_bg = palette.background;
+        let custom_bg = CellColor::rgb(0x1e, 0x22, 0x2a);
+        let custom_rgb = TerminalColor::rgb(0x1e, 0x22, 0x2a);
+        let status_bg = CellColor::rgb(0x2c, 0x32, 0x3c);
+
+        // 1. OSC 11 override repaints default cells and updates surface_background.
+        let osc_snapshot = TerminalSnapshot {
+            lines: vec![
+                Cow::Owned(vec![cell_of(" "); 10]),
+                Cow::Owned(vec![cell_of("a"); 10]),
+            ],
+            cursor: Some((0, 0)),
+            selection: None,
+            default_background: Some(TerminalColor::rgb(0x11, 0x22, 0x33)),
+        };
+        let osc_frame = renderer.render(&osc_snapshot);
+        assert_eq!(
+            osc_frame.surface_background,
+            TerminalColor::rgb(0x11, 0x22, 0x33)
+        );
+        let (cw, _) = renderer.cell_size();
+        assert_eq!(pixel(&osc_frame, cw * 2, 0), [0x11, 0x22, 0x33, 0xff]);
+
+        // 2. Full-screen SGR custom background with contrasting bottom status bar syncs surface_background.
+        let mut fullscreen = vec![vec![styled(" ", CellColor::Default, custom_bg); 10]; 9];
+        fullscreen.push(vec![styled(" ", CellColor::Default, status_bg); 10]);
+        let fullscreen_frame = render_lines(&mut renderer, fullscreen.clone(), Some((0, 0)), None);
+        assert_eq!(fullscreen_frame.surface_background, custom_rgb);
+
+        // 3. Cursor at column 0 and Select-All selection do not affect surface_background.
+        let selected_frame = render_lines(
+            &mut renderer,
+            fullscreen,
+            Some((0, 0)),
+            Some(SelectionRange {
+                start: crate::GridPoint { column: 0, row: 0 },
+                end: crate::GridPoint { column: 9, row: 9 },
+            }),
+        );
+        assert_eq!(selected_frame.surface_background, custom_rgb);
+
+        // 4. Normal shell with partial colored lines & status bar preserves palette background.
+        let mut normal = vec![vec![cell_of(" "); 10]; 9];
+        normal[0][0] = styled(" ", CellColor::Default, custom_bg);
+        normal.push(vec![styled(" ", CellColor::Default, status_bg); 10]);
+        let normal_frame = render_lines(&mut renderer, normal, Some((1, 1)), None);
+        assert_eq!(normal_frame.surface_background, default_bg);
+
+        // 5. 50/50 vertical split with two different colors falls back to palette default.
+        let mut split_half = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let mut row = Vec::with_capacity(10);
+            for col in 0..10 {
+                let bg = if col < 5 { custom_bg } else { status_bg };
+                row.push(styled(" ", CellColor::Default, bg));
+            }
+            split_half.push(row);
+        }
+        let split_frame = render_lines(&mut renderer, split_half, None, None);
+        assert_eq!(split_frame.surface_background, default_bg);
+
+        // 6. Narrow sidebar (20%) + wide editor (80%) adopts editor background via whole-screen fallback.
+        let mut sidebar_editor = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let mut row = Vec::with_capacity(10);
+            for col in 0..10 {
+                let bg = if col < 2 { status_bg } else { custom_bg };
+                row.push(styled(" ", CellColor::Default, bg));
+            }
+            sidebar_editor.push(row);
+        }
+        let sidebar_frame = render_lines(&mut renderer, sidebar_editor, None, None);
+        assert_eq!(sidebar_frame.surface_background, custom_rgb);
+
+        // 7. Returning to default grid restores palette background.
+        let plain_frame = render_lines(&mut renderer, vec![vec![cell_of(" "); 10]; 4], None, None);
+        assert_eq!(plain_frame.surface_background, default_bg);
     }
 }

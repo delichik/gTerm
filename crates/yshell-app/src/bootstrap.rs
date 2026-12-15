@@ -119,6 +119,10 @@ impl TerminalSurface {
     /// Returns `true` when the renderer appearance changed: the cached frame is
     /// invalidated so the next `refresh` repaints with the new palette/font.
     fn sync_appearance(&self, window: &MainWindow) -> bool {
+        self.sync_appearance_inner(window, true)
+    }
+
+    fn sync_appearance_inner(&self, window: &MainWindow, update_surface: bool) -> bool {
         let appearance = {
             let Ok(runtime) = self.runtime.try_borrow() else {
                 return false;
@@ -128,9 +132,6 @@ impl TerminalSurface {
         let Some(appearance) = appearance else {
             return false;
         };
-        // 表面底色跟随会话配色：换配色方案后位图四周不再露出主题黑底（黑边）。
-        window
-            .set_terminal_surface_background(terminal_surface_color(appearance.palette.background));
         {
             let renderer = self.renderer.borrow();
             if renderer.palette() == appearance.palette
@@ -139,6 +140,12 @@ impl TerminalSurface {
             {
                 return false;
             }
+        }
+        // 表面底色跟随会话配色：换配色方案后位图四周不再露出主题黑底（黑边）。
+        if update_surface {
+            window.set_terminal_surface_background(terminal_surface_color(
+                appearance.palette.background,
+            ));
         }
         let mut renderer = self.renderer.borrow_mut();
         renderer.set_font_size(appearance.font_size);
@@ -180,6 +187,9 @@ impl TerminalSurface {
                     &frame.rgba,
                     frame.width,
                     frame.height,
+                ));
+                window.set_terminal_surface_background(terminal_surface_color(
+                    frame.surface_background,
                 ));
                 window.set_terminal_image(image);
                 *self.last_frame.borrow_mut() = Some((session, frame_id));
@@ -236,10 +246,13 @@ impl TerminalSurface {
             frame.width,
             frame.height,
         ));
+        window.set_terminal_surface_background_secondary(terminal_surface_color(
+            frame.surface_background,
+        ));
         window.set_terminal_image_secondary(image);
         *self.last_secondary_frame.borrow_mut() = Some((session_key, frame_id));
-        // 次 pane 渲染可能覆盖了渲染器外观；下一帧主 pane 通过 sync_appearance 恢复。
-        let _ = self.sync_appearance(window);
+        // 次 pane 渲染可能覆盖了渲染器外观；仅恢复渲染器外观，不覆盖主 pane 当前帧底色。
+        let _ = self.sync_appearance_inner(window, false);
     }
 }
 

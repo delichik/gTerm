@@ -5,7 +5,7 @@ use vte::{Params, Perform};
 
 use crate::{
     cell::CellStyle,
-    color::CellColor,
+    color::{CellColor, TerminalColor},
     grid::TerminalGrid,
     input::{ControlKey, TerminalInputEvent},
 };
@@ -120,6 +120,28 @@ impl Perform for Performer<'_> {
             0x09 => self.grid.tab_forward(1),
             0x0a..=0x0c => self.grid.linefeed(self.style),
             0x0d => self.grid.carriage_return(),
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        let Some(code_bytes) = params.first() else {
+            return;
+        };
+        let Ok(code) = std::str::from_utf8(code_bytes) else {
+            return;
+        };
+        match code.trim() {
+            "11" => {
+                if let Some(spec_bytes) = params.get(1) {
+                    if let Ok(spec) = std::str::from_utf8(spec_bytes) {
+                        if let Some(color) = parse_osc_color(spec) {
+                            self.grid.set_default_background(Some(color));
+                        }
+                    }
+                }
+            }
+            "111" => self.grid.set_default_background(None),
             _ => {}
         }
     }
@@ -437,6 +459,51 @@ fn csi_param_raw(items: &[&[u16]], idx: usize, default: u16) -> u16 {
         .get(idx)
         .and_then(|sub| sub.first().copied())
         .unwrap_or(default)
+}
+
+fn scale_osc_hex_channel(hex: &str) -> Option<u8> {
+    if hex.is_empty() || hex.len() > 4 {
+        return None;
+    }
+    let val = u16::from_str_radix(hex, 16).ok()?;
+    Some(match hex.len() {
+        1 => (val * 0x11) as u8,
+        2 => val as u8,
+        3 => (val >> 4) as u8,
+        4 => (val >> 8) as u8,
+        _ => return None,
+    })
+}
+
+fn parse_osc_color(spec: &str) -> Option<TerminalColor> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "?" || !trimmed.is_ascii() {
+        return None;
+    }
+    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("rgb:") {
+        let mut parts = trimmed[4..].split('/');
+        let r = scale_osc_hex_channel(parts.next()?)?;
+        let g = scale_osc_hex_channel(parts.next()?)?;
+        let b = scale_osc_hex_channel(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some(TerminalColor::rgb(r, g, b));
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        let step = match hex.len() {
+            3 => 1,
+            6 => 2,
+            9 => 3,
+            12 => 4,
+            _ => return None,
+        };
+        let r = scale_osc_hex_channel(&hex[..step])?;
+        let g = scale_osc_hex_channel(&hex[step..2 * step])?;
+        let b = scale_osc_hex_channel(&hex[2 * step..3 * step])?;
+        return Some(TerminalColor::rgb(r, g, b));
+    }
+    None
 }
 
 fn parse_colon_color(sub: &[u16]) -> Option<CellColor> {
@@ -801,5 +868,52 @@ mod tests {
         assert_eq!(grid.rows, 4);
         assert_eq!(grid.line_text(0), "hello world");
         assert_eq!(grid.line_text(1), "second");
+    }
+
+    #[test]
+    fn osc_11_and_111_manage_default_background() {
+        let mut grid = TerminalGrid::new(10, 2);
+        let mut parser = TerminalParser::new();
+
+        assert_eq!(grid.default_background(), None);
+
+        parser.advance(&mut grid, b"\x1b]11;rgb:1e/2e/3e\x07");
+        assert_eq!(
+            grid.default_background(),
+            Some(TerminalColor::rgb(0x1e, 0x2e, 0x3e))
+        );
+
+        parser.advance(&mut grid, b"\x1b]11;rgb:1a2b/3c4d/5e6f\x1b\\");
+        assert_eq!(
+            grid.default_background(),
+            Some(TerminalColor::rgb(0x1a, 0x3c, 0x5e))
+        );
+
+        parser.advance(&mut grid, b"\x1b]11;#112233\x07");
+        assert_eq!(
+            grid.default_background(),
+            Some(TerminalColor::rgb(0x11, 0x22, 0x33))
+        );
+
+        parser.advance(&mut grid, b"\x1b]11;#abc\x07");
+        assert_eq!(
+            grid.default_background(),
+            Some(TerminalColor::rgb(0xaa, 0xbb, 0xcc))
+        );
+
+        // Query `?` or malformed spec preserves existing background.
+        parser.advance(&mut grid, b"\x1b]11;?\x07\x1b]11;not-a-color\x07");
+        assert_eq!(
+            grid.default_background(),
+            Some(TerminalColor::rgb(0xaa, 0xbb, 0xcc))
+        );
+
+        // OSC 111 resets default background.
+        parser.advance(&mut grid, b"\x1b]111\x07");
+        assert_eq!(grid.default_background(), None);
+
+        // Full reset (RIS) also clears default background.
+        parser.advance(&mut grid, b"\x1b]11;#445566\x07\x1bc");
+        assert_eq!(grid.default_background(), None);
     }
 }
