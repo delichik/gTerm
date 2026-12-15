@@ -425,6 +425,7 @@ impl AppRuntime {
             mcp: mcp::McpControlState::default(),
             mcp_endpoint_token: None,
             mcp_listener_status: mcp::McpListenerStatus::Disabled,
+            mcp_screenshot_renderer: None,
             // --- managers-dialogs ---
             hosts_add_visible: false,
             hosts_add_text: String::new(),
@@ -885,6 +886,8 @@ pub struct AppRuntime {
     pub(crate) mcp_endpoint_token: Option<String>,
     /// Loopback listener status shown in Settings → AI / MCP.
     pub(crate) mcp_listener_status: mcp::McpListenerStatus,
+    /// Reusable offscreen renderer for MCP PNG screenshots.
+    pub(crate) mcp_screenshot_renderer: Option<yshell_terminal::TerminalRenderer>,
     // --- managers-dialogs：波2-C 管理器子窗与行级动作状态 -----------------------
     /// Known Hosts：Add / Edit 单字段窗（`hosts_add_edit_target` 非空 = Edit）。
     pub(crate) hosts_add_visible: bool,
