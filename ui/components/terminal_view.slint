@@ -133,15 +133,23 @@ export component TerminalView inherits Rectangle {
         return 0;
     }
 
+    function step-smooth-scroll(step: int) {
+        if (step == 0) {
+            return;
+        }
+        root.pending-scroll-lines -= step;
+        root.scroll-lines(step);
+    }
+
     smooth_scroll_timer := Timer {
         interval: 16ms;
         running: root.interactive && root.pending-scroll-lines != 0;
         triggered => {
-            if (root.pending-scroll-lines != 0) {
-                if (root.scroll-step(root.pending-scroll-lines) != 0) {
-                    root.scroll-lines(root.scroll-step(root.pending-scroll-lines));
-                    root.pending-scroll-lines -= root.scroll-step(root.pending-scroll-lines);
-                }
+            if ((root.pending-scroll-lines > 0 && root.scroll-offset >= root.scroll-max-offset)
+                || (root.pending-scroll-lines < 0 && root.scroll-offset <= 0)) {
+                root.pending-scroll-lines = 0;
+            } else if (root.pending-scroll-lines != 0) {
+                root.step-smooth-scroll(root.scroll-step(root.pending-scroll-lines));
             }
         }
     }
@@ -195,6 +203,7 @@ export component TerminalView inherits Rectangle {
                             return accept;
                         }
                     }
+                    root.pending-scroll-lines = 0;
                     root.key-pressed(
                         event.text,
                         event.modifiers.control,
@@ -422,7 +431,10 @@ export component TerminalView inherits Rectangle {
                 drop-shadow-offset-y: 2px;
                 accessible-role: button;
                 accessible-label: @tr("Bottom");
-                accessible-action-default => { root.scroll-to-bottom(); }
+                accessible-action-default => {
+                    root.pending-scroll-lines = 0;
+                    root.scroll-to-bottom();
+                }
 
                 // 悬停 / 按下叠色（底色保持不透明，避免终端文字透出）。
                 Rectangle {

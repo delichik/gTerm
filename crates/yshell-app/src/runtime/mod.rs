@@ -348,7 +348,7 @@ impl AppRuntime {
             editor_tunnel_dialog: None,
             editor_selected_login_step: None,
             editor_selected_tunnel: None,
-            editor_login_script_run: None,
+            editor_login_script_runs: Vec::new(),
             editor_login_script_tabs: BTreeSet::new(),
             editor_icon_browse_requested: false,
             host_key_policy_override: None,
@@ -760,8 +760,8 @@ pub struct AppRuntime {
     /// Login Script / Tunnel 清单的选中行（行右键菜单目标）。
     pub(crate) editor_selected_login_step: Option<usize>,
     pub(crate) editor_selected_tunnel: Option<usize>,
-    /// 正在执行的 Login Script（连接成功后的 Keys/Wait 推进）。
-    pub(crate) editor_login_script_run: Option<LoginScriptRun>,
+    /// 正在执行的 Login Script 列表（连接成功后的 Keys/Wait 推进，按会话并发运行）。
+    pub(crate) editor_login_script_runs: Vec<LoginScriptRun>,
     /// 已经为哪几个标签启动过 Login Script（断开/关闭即移除，重连后会再跑一次）。
     pub(crate) editor_login_script_tabs: BTreeSet<String>,
     /// Session Editor 的 Icon Browse 请求（`windows.rs` tick 消费 → 拉起 rfd）。

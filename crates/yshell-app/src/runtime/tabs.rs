@@ -1936,6 +1936,7 @@ impl AppRuntime {
         if self.tab_menu_tab_id.as_deref() == Some(tab_id) {
             self.tab_menu_tab_id = None;
         }
+        self.editor_login_script_tabs.remove(tab_id);
         if sync_closed_title.is_some() {
             self.reconcile_input_sync_with(sync_closed_title);
         }
@@ -1949,6 +1950,7 @@ impl AppRuntime {
             };
             return stopped_log_path;
         };
+        self.abort_login_script_for_session(&session_id);
         if let Some(core_tab_id) = self
             .sessions
             .get(&session_id)

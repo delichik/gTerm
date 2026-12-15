@@ -722,7 +722,10 @@ fn close_emptied_windows(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShe
                 entry.projection_seen.get() && entry.had_tabs.get() && entry.tab_count.get() == 0
             })
             .filter(|entry| !state.pending_close.contains(&entry.id))
-            .map(|entry| entry.id)
+            .map(|entry| {
+                entry.had_tabs.set(false);
+                entry.id
+            })
             .collect()
     };
     if candidates.is_empty() {

@@ -2519,7 +2519,7 @@ fn login_key_token(
         base = rest.trim();
     }
     if !modifiers.is_empty() {
-        return Some(modified_key_bytes(&modifiers, base));
+        return modified_key_bytes(&modifiers, base);
     }
     simple_key_bytes(&lower)
 }
@@ -2546,24 +2546,35 @@ fn simple_key_bytes(key: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn modified_key_bytes(modifiers: &[String], base: &str) -> Vec<u8> {
+fn modified_key_bytes(modifiers: &[String], base: &str) -> Option<Vec<u8>> {
+    if !modifiers
+        .iter()
+        .all(|modifier| matches!(modifier.as_str(), "ctrl" | "alt" | "shift"))
+    {
+        return None;
+    }
     let has = |name: &str| modifiers.iter().any(|modifier| modifier == name);
+    if has("shift") && base == "tab" {
+        return Some(if has("alt") {
+            b"\x1b\x1b[Z".to_vec()
+        } else {
+            b"\x1b[Z".to_vec()
+        });
+    }
     // 命名基键（Enter / Tab / 方向键…）带修饰符时按基键发送。
     if let Some(mut bytes) = simple_key_bytes(base) {
         if has("alt") {
             let mut prefixed = vec![0x1b];
             prefixed.append(&mut bytes);
-            return prefixed;
+            return Some(prefixed);
         }
-        return bytes;
+        return Some(bytes);
     }
     let mut chars = base.chars();
-    let Some(ch) = chars.next() else {
-        return Vec::new();
-    };
+    let ch = chars.next()?;
     if chars.next().is_some() {
-        // 多字符串基键（未知）原样返回。
-        return base.as_bytes().to_vec();
+        // 多字符串基键（未知）保留原 token。
+        return None;
     }
     if has("ctrl") {
         // Ctrl+<char>：ASCII 控制码（a-z、@[\]^_ 与空格）。
@@ -2572,9 +2583,9 @@ fn modified_key_bytes(modifiers: &[String], base: &str) -> Vec<u8> {
         if (0x40..0x80).contains(&code) {
             let control = (code & 0x1f) as u8;
             if has("alt") {
-                return vec![0x1b, control];
+                return Some(vec![0x1b, control]);
             }
-            return vec![control];
+            return Some(vec![control]);
         }
     }
     if has("shift") {
@@ -2584,14 +2595,14 @@ fn modified_key_bytes(modifiers: &[String], base: &str) -> Vec<u8> {
         }
         let upper = ch.to_uppercase().collect::<String>();
         out.extend_from_slice(upper.as_bytes());
-        return out;
+        return Some(out);
     }
-    let mut out: Vec<u8> = Vec::new();
     if has("alt") {
-        out.push(0x1b);
+        let mut out = vec![0x1b];
+        out.extend_from_slice(ch.to_string().as_bytes());
+        return Some(out);
     }
-    out.extend_from_slice(ch.to_string().as_bytes());
-    out
+    None
 }
 
 impl AppRuntime {
@@ -2629,11 +2640,12 @@ impl AppRuntime {
                     .collect()
             })
             .unwrap_or_default();
+        self.editor_login_script_runs
+            .retain(|run| !login_script_run_matches(run, session_key.as_deref(), profile_id));
         if steps.is_empty() {
-            self.editor_login_script_run = None;
             return self.projection();
         }
-        self.editor_login_script_run = Some(LoginScriptRun {
+        self.editor_login_script_runs.push(LoginScriptRun {
             session_key,
             profile_id: profile_id.to_owned(),
             steps,
@@ -2658,37 +2670,30 @@ impl AppRuntime {
     /// 返回 `true` 表示状态有变化（调用方据此重投影 / 重绘）。
     pub(crate) fn tick_login_script(&mut self) -> bool {
         let mut changed = false;
-        while let Some((next_index, wait_until, total)) = self
-            .editor_login_script_run
-            .as_ref()
-            .map(|run| (run.next_index, run.wait_until, run.steps.len()))
-        {
-            if let Some(deadline) = wait_until {
-                if std::time::Instant::now() < deadline {
+        let runs = std::mem::take(&mut self.editor_login_script_runs);
+        let mut remaining = Vec::with_capacity(runs.len());
+        for mut run in runs {
+            let mut keep = true;
+            while run.next_index <= run.steps.len() {
+                if let Some(deadline) = run.wait_until {
+                    if std::time::Instant::now() < deadline {
+                        break;
+                    }
+                }
+                if run.next_index >= run.steps.len() {
+                    self.set_status_kind(
+                        "editor-login-script-finished",
+                        "Login script finished.".to_owned(),
+                        String::new(),
+                        String::new(),
+                    );
+                    changed = true;
+                    keep = false;
                     break;
                 }
-            }
-            if next_index >= total {
-                self.editor_login_script_run = None;
-                self.set_status_kind(
-                    "editor-login-script-finished",
-                    "Login script finished.".to_owned(),
-                    String::new(),
-                    String::new(),
-                );
-                changed = true;
-                break;
-            }
-            let Some(run) = self.editor_login_script_run.as_ref() else {
-                break;
-            };
-            let step = run.steps[next_index].clone();
-            let tokens = run.tokens.clone();
-            let session_key = run.session_key.clone();
-            let profile_id = run.profile_id.clone();
-            match &step.action {
-                LoginStepAction::Wait { millis } => {
-                    if let Some(run) = self.editor_login_script_run.as_mut() {
+                let step = &run.steps[run.next_index];
+                match &step.action {
+                    LoginStepAction::Wait { millis } => {
                         run.next_index += 1;
                         run.wait_until = if *millis == 0 {
                             None
@@ -2699,35 +2704,42 @@ impl AppRuntime {
                             )
                         };
                     }
-                }
-                LoginStepAction::Keys {
-                    keys,
-                    tokens: expand,
-                } => {
-                    let bytes = login_keys_to_bytes(keys, *expand, &tokens);
-                    let write_result =
-                        self.write_login_script_bytes(session_key.as_deref(), &profile_id, &bytes);
-                    match write_result {
-                        Ok(()) => {
-                            if let Some(run) = self.editor_login_script_run.as_mut() {
+                    LoginStepAction::Keys {
+                        keys,
+                        tokens: expand,
+                    } => {
+                        let bytes = login_keys_to_bytes(keys, *expand, &run.tokens);
+                        match self.write_login_script_bytes(
+                            run.session_key.as_deref(),
+                            &run.profile_id,
+                            &bytes,
+                        ) {
+                            Ok(()) => {
                                 run.next_index += 1;
                                 run.wait_until = None;
+                                changed = true;
                             }
-                        }
-                        Err(error) => {
-                            self.editor_login_script_run = None;
-                            self.set_status_kind(
-                                "editor-login-script-failed",
-                                format!("Login script stopped: {error}"),
-                                error.to_string(),
-                                String::new(),
-                            );
-                            changed = true;
-                            break;
+                            Err(error) => {
+                                self.set_status_kind(
+                                    "editor-login-script-failed",
+                                    format!("Login script stopped: {error}"),
+                                    error.to_string(),
+                                    String::new(),
+                                );
+                                changed = true;
+                                keep = false;
+                                break;
+                            }
                         }
                     }
                 }
             }
+            if keep {
+                remaining.push(run);
+            }
+        }
+        if !remaining.is_empty() {
+            self.editor_login_script_runs.splice(0..0, remaining);
         }
         changed
     }
@@ -2747,11 +2759,11 @@ impl AppRuntime {
             let Some(session_key) = tab.session_id() else {
                 continue;
             };
-            if self
-                .sessions
-                .get(session_key)
-                .is_some_and(|runtime| runtime.state == SessionState::Connected)
-            {
+            if self.sessions.get(session_key).is_some_and(|runtime| {
+                runtime.state == SessionState::Connected
+                    && !runtime.is_sftp()
+                    && !runtime.is_local()
+            }) {
                 newly_connected.push((tab.tab_id.clone(), session_key.to_owned()));
             }
         }
@@ -2785,36 +2797,48 @@ impl AppRuntime {
             }
         }
         // 2) 运行中的脚本：会话已断开 → 中止；否则推进。
-        if let Some((session_key, profile_id)) = self
-            .editor_login_script_run
-            .as_ref()
-            .map(|run| (run.session_key.clone(), run.profile_id.clone()))
-        {
-            let still_connected = match session_key.as_deref() {
-                Some(key) => self
-                    .sessions
-                    .get(key)
-                    .is_some_and(|runtime| runtime.state == SessionState::Connected),
-                None => self.sessions.values().any(|runtime| {
-                    matches!(
-                        &runtime.source,
-                        SessionSource::SavedSession { profile_id: current } if current == &profile_id
-                    ) && runtime.state == SessionState::Connected
-                }),
-            };
-            if still_connected {
-                changed |= self.tick_login_script();
-            } else {
-                self.abort_login_script();
-                changed = true;
-            }
+        let before_len = self.editor_login_script_runs.len();
+        let sessions = &self.sessions;
+        self.editor_login_script_runs.retain(|run| match run.session_key.as_deref() {
+            Some(key) => sessions.get(key).is_some_and(|runtime| {
+                runtime.state == SessionState::Connected && !runtime.is_sftp() && !runtime.is_local()
+            }),
+            None => sessions.values().any(|runtime| {
+                matches!(
+                    &runtime.source,
+                    SessionSource::SavedSession { profile_id: current } if current == &run.profile_id
+                ) && runtime.state == SessionState::Connected
+                    && !runtime.is_sftp()
+                    && !runtime.is_local()
+            }),
+        });
+        if self.editor_login_script_runs.len() != before_len {
+            changed = true;
+        }
+        if !self.editor_login_script_runs.is_empty() {
+            changed |= self.tick_login_script();
         }
         changed
     }
 
     /// 中止正在执行的 Login Script（断开 / 关标签时调用）。
     pub fn abort_login_script(&mut self) {
-        self.editor_login_script_run = None;
+        self.editor_login_script_runs.clear();
+    }
+
+    /// 中止指定会话的 Login Script，并清理其重连触发护栏。
+    pub(crate) fn abort_login_script_for_session(&mut self, session_key: &str) {
+        self.editor_login_script_runs
+            .retain(|run| run.session_key.as_deref() != Some(session_key));
+        let tabs_for_session: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.session_id() == Some(session_key))
+            .map(|tab| tab.tab_id.clone())
+            .collect();
+        for tab_id in tabs_for_session {
+            self.editor_login_script_tabs.remove(&tab_id);
+        }
     }
 
     fn write_login_script_bytes(
@@ -2833,6 +2857,8 @@ impl AppRuntime {
                         &runtime.source,
                         SessionSource::SavedSession { profile_id: current } if current == profile_id
                     ) && runtime.state == SessionState::Connected
+                        && !runtime.is_sftp()
+                        && !runtime.is_local()
                 })
                 .map(|(key, _)| key.clone())
                 .ok_or_else(|| AppError::new("the session is no longer connected"))?,
@@ -2845,6 +2871,17 @@ impl AppRuntime {
             .write_terminal_input(bytes)
             .map(|_| ())
             .map_err(AppError::from_error)
+    }
+}
+
+fn login_script_run_matches(
+    run: &LoginScriptRun,
+    session_key: Option<&str>,
+    profile_id: &str,
+) -> bool {
+    match session_key {
+        Some(key) => run.session_key.as_deref() == Some(key),
+        None => run.session_key.is_none() && run.profile_id == profile_id,
     }
 }
 

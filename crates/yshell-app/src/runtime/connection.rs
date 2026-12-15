@@ -259,6 +259,7 @@ impl AppRuntime {
             .get_mut(session_key)
             .ok_or_else(|| AppError::new("active runtime session is missing"))?;
         Self::apply_session_events(&session_id, runtime, events);
+        self.abort_login_script_for_session(session_key);
         let is_active = self.active_session_id.as_deref() == Some(session_key);
         let sftp_status = if is_active {
             let status = self.sync_sftp_lifecycle_for_session(session_key, false);
@@ -859,6 +860,9 @@ impl AppRuntime {
         session_key: &str,
         state: yshell_core::SessionState,
     ) -> AppResult<()> {
+        if state != yshell_core::SessionState::Connected {
+            self.abort_login_script_for_session(session_key);
+        }
         let session_id = self
             .sessions
             .get(session_key)
