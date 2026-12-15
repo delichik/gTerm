@@ -23,10 +23,10 @@ use crate::host::shell_ipc::{
     projection_from_json, HostShellClient, WireSelection, WireTerminalAppearance,
     WireTerminalSnapshot,
 };
-use crate::host::{connect_shell_client_attached, AppRuntimeClient};
+use crate::host::{connect_shell_client_attached, RemoteRuntimeClient};
 use crate::remote_dialog_wire::FileTx;
 use crate::remote_dialogs::{sync_from_value, RemoteDialogHost};
-use yshell_terminal::{TerminalCell, TerminalColor, TerminalRenderer, TerminalSnapshot};
+use yshell_terminal::{TerminalCell, TerminalRenderer, TerminalSnapshot};
 
 /// One Shell window bound to a Host window id.
 struct RemoteWindow {
@@ -50,7 +50,9 @@ struct RemoteWindow {
     applied_appearance: RefCell<Option<WireTerminalAppearance>>,
     /// True once a projection was applied at least once.
     projection_seen: Cell<bool>,
-    /// Tab count of the last applied projection. A non-main window whose last tab
+    /// True once a projection with at least one tab has been seen for this window.
+    had_tabs: Cell<bool>,
+    /// Tab count of the last applied projection. Any window whose last tab
     /// was closed closes itself (N7 `requested_window_close` behaviour).
     tab_count: Cell<usize>,
 }
@@ -118,7 +120,7 @@ pub fn run_remote_shell(config_dir: std::path::PathBuf) -> AppResult<()> {
     client.attach(1)?;
     tracing::info!("shell attached to host");
 
-    let rt = AppRuntimeClient::remote(Arc::clone(&client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(&client));
     let _ = rt.call_value("prepare_desktop_startup_projection", json!([]))?;
     let _ = rt.call_value("prepare_desktop_startup_workspace", json!([]))?;
     let _ = rt.call_value("request_master_password_unlock", json!([]))?;
@@ -188,6 +190,7 @@ fn create_remote_window(
         last_secondary_viewport: Cell::new((0, 0)),
         applied_appearance: RefCell::new(None),
         projection_seen: Cell::new(false),
+        had_tabs: Cell::new(false),
         tab_count: Cell::new(0),
     });
 
@@ -198,8 +201,12 @@ fn create_remote_window(
     }
     let initial_projection = client.get_projection(window_id).ok();
     if let Some(value) = &initial_projection {
+        let count = tab_count_of(value);
         entry.projection_seen.set(true);
-        entry.tab_count.set(tab_count_of(value));
+        entry.tab_count.set(count);
+        if count > 0 {
+            entry.had_tabs.set(true);
+        }
         apply_host_projection(&entry.window, value.clone());
         // Item B: project the session's frozen appearance before the first
         // bitmap so the remote renderer matches the in-process one from frame 0.
@@ -251,7 +258,7 @@ fn wire_window_lifecycle(
 ) {
     let window_id = entry.id;
     {
-        let rt = AppRuntimeClient::remote(Arc::clone(client));
+        let rt = RemoteRuntimeClient::new(Arc::clone(client));
         let shell_weak = Rc::downgrade(shell);
         entry.window.on_window_activated(move || {
             if let Some(shell) = shell_weak.upgrade() {
@@ -288,9 +295,10 @@ fn wire_window_lifecycle(
 /// viewport sync and the live window-count heartbeat.
 fn start_shell_timer(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellClient>) -> Timer {
     let timer_client = Arc::clone(client);
-    let timer_rt = AppRuntimeClient::remote(Arc::clone(client));
+    let timer_rt = RemoteRuntimeClient::new(Arc::clone(client));
     let shell_weak = Rc::downgrade(shell);
     let timer_failures = Rc::new(Cell::new(0u32));
+    let heartbeat_tick = Cell::new(0u32);
     let timer = Timer::default();
     timer.start(
         TimerMode::Repeated,
@@ -338,10 +346,14 @@ fn start_shell_timer(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellCl
                         }
                     }
                     // N7: closing the last tab of a non-main window closes the window.
-                    close_emptied_secondary_windows(&shell, &timer_client);
+                    close_emptied_windows(&shell, &timer_client);
                     sync_all_viewports(&shell, &timer_rt);
-                    let count = shell.borrow().window_count.get();
-                    let _ = timer_client.heartbeat(count);
+                    let tick = heartbeat_tick.get().wrapping_add(1);
+                    heartbeat_tick.set(tick);
+                    if tick % 125 == 1 {
+                        let count = shell.borrow().window_count.get();
+                        let _ = timer_client.heartbeat(count);
+                    }
                 }
                 Err(error) => {
                     let failures = timer_failures.get().saturating_add(1);
@@ -474,8 +486,12 @@ fn refresh_remote_window(
     let Ok(value) = client.get_projection(entry.id) else {
         return;
     };
+    let count = tab_count_of(&value);
     entry.projection_seen.set(true);
-    entry.tab_count.set(tab_count_of(&value));
+    entry.tab_count.set(count);
+    if count > 0 {
+        entry.had_tabs.set(true);
+    }
     apply_host_projection(&entry.window, value.clone());
     // Item B: a tab switch can carry a different session (and therefore a
     // different frozen font/palette). Re-project the appearance before repaint.
@@ -514,7 +530,14 @@ fn render_terminal_frame(entry: &RemoteWindow, client: &HostShellClient, project
         if let Some(appearance) = snapshot.appearance.as_ref() {
             let _ = apply_wire_appearance(entry, appearance);
         }
-        if let Some(image) = render_wire_snapshot(&entry.renderer, &snapshot) {
+        if let Some((image, surface_bg)) = render_wire_snapshot(&entry.renderer, &snapshot) {
+            entry
+                .window
+                .set_terminal_surface_background(slint::Color::from_rgb_u8(
+                    surface_bg.red,
+                    surface_bg.green,
+                    surface_bg.blue,
+                ));
             entry.window.set_terminal_image(image);
         }
         entry.last_frame.set(Some(frame_id));
@@ -632,7 +655,7 @@ fn focus_window_by_id(
         return;
     };
     shell.borrow_mut().focused_window_id = window_id;
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let _ = call_quiet(&rt, "focus_window", json!([window_id]));
     let _ = entry.window.show();
     crate::win_chrome::focus_window(entry.window.window());
@@ -643,7 +666,7 @@ fn focus_window_by_id(
 /// Second-instance launch: ask the Host for a fresh window id and open another
 /// Slint window in this Shell process (the Shell owns the OS windows).
 fn open_new_shell_window(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellClient>) {
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let window_id = match rt.call_value("allocate_window", serde_json::json!([])) {
         Ok(value) => value.as_u64(),
         Err(error) => {
@@ -689,43 +712,38 @@ fn close_window_if_empty(
     if already_pending || !empty || main_window_id == Some(window_id) {
         return;
     }
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let _ = call_quiet(&rt, "request_close_window", json!([window_id]));
     queue_window_close(shell, window_id);
 }
 
 /// N7: closing the last tab of a window behaves like its close button. The Host
 /// records `requested_window_close`; the Shell detects the emptied projection.
-fn close_emptied_secondary_windows(
-    shell: &Rc<RefCell<ShellWindows>>,
-    client: &Arc<HostShellClient>,
-) {
+fn close_emptied_windows(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellClient>) {
     let candidates: Vec<u64> = {
         let state = shell.borrow();
-        let main_window_id = state.main_window_id();
         state
             .windows
             .iter()
             .filter(|entry| {
-                Some(entry.id) != main_window_id
-                    && entry.projection_seen.get()
-                    && entry.tab_count.get() == 0
+                entry.projection_seen.get() && entry.had_tabs.get() && entry.tab_count.get() == 0
             })
             .filter(|entry| !state.pending_close.contains(&entry.id))
-            .map(|entry| entry.id)
+            .map(|entry| {
+                entry.had_tabs.set(false);
+                entry.id
+            })
             .collect()
     };
     if candidates.is_empty() {
         return;
     }
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
     for window_id in candidates {
-        tracing::info!(
-            window_id,
-            "closing a secondary window whose last tab was closed"
-        );
-        let _ = call_quiet(&rt, "request_close_window", json!([window_id]));
-        queue_window_close(shell, window_id);
+        tracing::info!(window_id, "closing window whose last tab was closed");
+        let _ = handle_window_close(shell, client, window_id);
+        if shell.borrow().window_count.get() == 0 {
+            break;
+        }
     }
 }
 
@@ -735,7 +753,7 @@ fn handle_window_close(
     client: &Arc<HostShellClient>,
     window_id: u64,
 ) -> slint::CloseRequestResponse {
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let value = match rt.call_value("request_close_window", json!([window_id])) {
         Ok(value) => value,
         Err(error) => {
@@ -819,7 +837,7 @@ fn move_window_tabs_elsewhere(
             .min()
             .ok_or_else(|| AppError::new("no other window is open"))?
     };
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let tab_ids = rt
         .call_value("window_tab_ids", json!([window_id]))
         .map_err(|error| AppError::new(error.to_string()))?;
@@ -842,7 +860,7 @@ fn move_tab_to_new_window(
     source_window_id: u64,
     tab_id: &str,
 ) {
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let source = call_quiet(&rt, "window_of_tab", json!([tab_id]))
         .and_then(|value| value.as_u64())
         .unwrap_or(source_window_id);
@@ -893,7 +911,7 @@ fn move_tab_to_main_window(
     source_window_id: u64,
     tab_id: &str,
 ) {
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let host_main = call_quiet(&rt, "main_window_id", json!([])).and_then(|value| value.as_u64());
     let target_window_id = match host_main {
         Some(window_id) if window_by_id(shell, window_id).is_some() => window_id,
@@ -936,7 +954,7 @@ fn shutdown_shell(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellClien
         let dialogs = { Rc::clone(&shell.borrow().dialogs) };
         dialogs.borrow_mut().hide_all_windows();
     }
-    let rt = AppRuntimeClient::remote(Arc::clone(client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(client));
     let _ = call_quiet(&rt, "stop_all_session_logging", json!([]));
     shell.borrow().window_count.set(0);
     let _ = client.set_window_count(0);
@@ -944,7 +962,7 @@ fn shutdown_shell(shell: &Rc<RefCell<ShellWindows>>, client: &Arc<HostShellClien
     let _ = slint::quit_event_loop();
 }
 
-fn sync_all_viewports(shell: &Rc<RefCell<ShellWindows>>, rt: &AppRuntimeClient) {
+fn sync_all_viewports(shell: &Rc<RefCell<ShellWindows>>, rt: &RemoteRuntimeClient) {
     let focused_window_id = shell.borrow().focused_window_id;
     for entry in shell.borrow().snapshot() {
         sync_window_viewport(&entry, rt, entry.id == focused_window_id);
@@ -956,9 +974,12 @@ fn sync_all_viewports(shell: &Rc<RefCell<ShellWindows>>, rt: &AppRuntimeClient) 
 /// Report the secondary (split) pane viewport to the Host so that pane's PTY is
 /// sized from the Shell window. Mirrors in-process
 /// `sync_window_secondary_terminal_size` (windows.rs). No split = `(0, 0)`.
-fn sync_window_secondary_viewport(entry: &RemoteWindow, rt: &AppRuntimeClient) {
+fn sync_window_secondary_viewport(entry: &RemoteWindow, rt: &RemoteRuntimeClient) {
     if !entry.window.get_workspace_split_active() {
         entry.last_secondary_viewport.set((0, 0));
+        return;
+    }
+    if crate::bootstrap::viewport_sync_suspended(entry.window.window()) {
         return;
     }
     let width = entry.window.get_terminal_viewport_secondary_width_px();
@@ -987,7 +1008,12 @@ fn sync_window_secondary_viewport(entry: &RemoteWindow, rt: &AppRuntimeClient) {
 
 /// Throttled viewport / DPI reporting for one window. The Shell owns the window,
 /// the Host owns the PTY, so the grid must be pushed over the bridge.
-fn sync_window_viewport(entry: &RemoteWindow, rt: &AppRuntimeClient, focused: bool) {
+fn sync_window_viewport(entry: &RemoteWindow, rt: &RemoteRuntimeClient, focused: bool) {
+    // Minimized: the collapsed layout is not a real viewport; keep the PTY and
+    // renderer scale at their last good values until the window is restored.
+    if crate::bootstrap::viewport_sync_suspended(entry.window.window()) {
+        return;
+    }
     let tick = entry.viewport_ticks.get().wrapping_add(1);
     entry.viewport_ticks.set(tick);
     let scale = crate::bootstrap::sanitize_scale_factor(entry.window.window().scale_factor());
@@ -1041,7 +1067,7 @@ fn refresh_from_host(window: &MainWindow, client: &HostShellClient, window_id: u
 
 /// One Host `UiCall` without a projection refresh; failures are logged.
 fn call_quiet(
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     method: &str,
     args: serde_json::Value,
 ) -> Option<serde_json::Value> {
@@ -1057,7 +1083,7 @@ fn call_quiet(
 /// The established remote pattern: `UiCall` then re-apply the window's projection.
 fn call_and_refresh(
     window_id: u64,
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     client: &Arc<HostShellClient>,
     window_weak: &slint::Weak<MainWindow>,
     method: &str,
@@ -1066,6 +1092,70 @@ fn call_and_refresh(
     let value = call_quiet(rt, method, args);
     if let Some(window) = window_weak.upgrade() {
         refresh_from_host(&window, client, window_id);
+    }
+    value
+}
+
+fn call_terminal_fast(
+    window_id: u64,
+    shell_weak: &Weak<RefCell<ShellWindows>>,
+    rt: &RemoteRuntimeClient,
+    client: &Arc<HostShellClient>,
+    method: &str,
+    args: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let value = call_quiet(rt, method, args);
+    if let (Some(state), Some(shell)) = (&value, shell_weak.upgrade()) {
+        if let Some(entry) = window_by_id(&shell, window_id) {
+            if let Some(offset) = state
+                .get("scroll_offset")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+            {
+                entry.window.set_terminal_scroll_offset(offset);
+            }
+            if let (Some(scrollback_lines), Some(viewport_rows)) = (
+                state
+                    .get("scrollback_lines")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok()),
+                state
+                    .get("viewport_rows")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok()),
+            ) {
+                let scroll_info = entry.window.global::<TerminalScrollInfo>();
+                scroll_info.set_scrollback_lines(scrollback_lines);
+                scroll_info.set_viewport_rows(viewport_rows);
+            }
+            if let Some(selection_active) = state.get("selection_active").and_then(Value::as_bool) {
+                entry.window.set_terminal_selection_active(selection_active);
+            }
+            if let Some(has_selection) = state.get("has_selection").and_then(Value::as_bool) {
+                entry.window.set_terminal_has_selection(has_selection);
+            }
+            let next_frame = state.get("frame_id").and_then(Value::as_u64);
+            if next_frame.is_some() && entry.last_frame.get() != next_frame {
+                if let Ok(Some(snapshot)) = client.get_terminal_snapshot(entry.id, false) {
+                    if let Some(appearance) = snapshot.appearance.as_ref() {
+                        let _ = apply_wire_appearance(&entry, appearance);
+                    }
+                    if let Some((image, surface_bg)) =
+                        render_wire_snapshot(&entry.renderer, &snapshot)
+                    {
+                        entry
+                            .window
+                            .set_terminal_surface_background(slint::Color::from_rgb_u8(
+                                surface_bg.red,
+                                surface_bg.green,
+                                surface_bg.blue,
+                            ));
+                        entry.window.set_terminal_image(image);
+                    }
+                    entry.last_frame.set(Some(snapshot.frame_id));
+                }
+            }
+        }
     }
     value
 }
@@ -1114,7 +1204,7 @@ fn wire_main_callbacks(
     shell: Weak<RefCell<ShellWindows>>,
     file_tx: FileTx,
 ) {
-    let rt = AppRuntimeClient::remote(Arc::clone(&client));
+    let rt = RemoteRuntimeClient::new(Arc::clone(&client));
 
     macro_rules! wire0 {
         ($on:ident, $method:literal) => {{
@@ -1172,11 +1262,36 @@ fn wire_main_callbacks(
     wire0!(on_cancel_close_tabs, "cancel_close_tabs");
     wire1!(on_reconnect_tab, "reconnect_tab_session");
     wire1!(on_disconnect_tab, "disconnect_tab_session");
-    wire1!(on_terminal_scroll, "scroll_active_terminal");
-    wire0!(
-        on_terminal_scroll_to_bottom,
-        "scroll_active_terminal_to_bottom"
-    );
+    {
+        let rt = RemoteRuntimeClient::new(Arc::clone(&client));
+        let client = Arc::clone(&client);
+        let shell_weak = Weak::clone(&shell);
+        window.on_terminal_scroll(move |delta| {
+            let _ = call_terminal_fast(
+                window_id,
+                &shell_weak,
+                &rt,
+                &client,
+                "scroll_active_terminal_fast",
+                json!([delta]),
+            );
+        });
+    }
+    {
+        let rt = RemoteRuntimeClient::new(Arc::clone(&client));
+        let client = Arc::clone(&client);
+        let shell_weak = Weak::clone(&shell);
+        window.on_terminal_scroll_to_bottom(move || {
+            let _ = call_terminal_fast(
+                window_id,
+                &shell_weak,
+                &rt,
+                &client,
+                "scroll_active_terminal_to_bottom_fast",
+                json!([]),
+            );
+        });
+    }
     wire0!(on_retry_connection_overlay, "retry_connection_overlay");
     wire0!(on_cancel_connection_overlay, "cancel_connection_overlay");
     wire1!(on_submit_password, "submit_password");
@@ -1288,6 +1403,8 @@ fn wire_main_callbacks(
     );
     wire0!(on_save_session, "save_active_session");
     wire0!(on_refresh_saved_sessions, "refresh_saved_sessions");
+    wire0!(on_expand_all_saved_folders, "expand_all_saved_folders");
+    wire0!(on_collapse_all_saved_folders, "collapse_all_saved_folders");
     wire0!(
         on_load_selected_saved_session_into_editor,
         "load_selected_saved_session_into_editor"
@@ -1310,7 +1427,9 @@ fn wire_main_callbacks(
     // Groups mirror the in-process wiring in `bootstrap::wire_callbacks`; each
     // callback calls the Host `UiCall` method and re-applies the projection.
     let clipboard = Rc::new(RefCell::new(ClipboardContext::new().ok()));
-    wire_terminal_callbacks(window, window_id, &client, &rt, &renderer, &clipboard);
+    wire_terminal_callbacks(
+        window, window_id, &client, &rt, &renderer, &clipboard, &shell,
+    );
     wire_sftp_callbacks(window, window_id, &client, &rt, &clipboard, &file_tx);
     wire_local_transfer_callbacks(window, window_id, &client, &rt);
     wire_shell_window_callbacks(window, window_id, &client, &rt, &clipboard, &shell);
@@ -1408,9 +1527,10 @@ fn wire_terminal_callbacks(
     window: &MainWindow,
     window_id: u64,
     client: &Arc<HostShellClient>,
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     renderer: &Rc<RefCell<TerminalRenderer>>,
     clipboard: &Rc<RefCell<Option<ClipboardContext>>>,
+    shell: &Weak<RefCell<ShellWindows>>,
 ) {
     // Copy entries: run the Host copy, then mirror the copied text into the
     // Shell's OS clipboard.
@@ -1654,14 +1774,16 @@ fn wire_terminal_callbacks(
     {
         let suppress_selection_end = Rc::new(Cell::new(false));
         let make = |window: &MainWindow,
-                    rt: &AppRuntimeClient,
+                    rt: &RemoteRuntimeClient,
                     client: &Arc<HostShellClient>,
                     renderer: &Rc<RefCell<TerminalRenderer>>,
+                    shell_weak: &Weak<RefCell<ShellWindows>>,
                     method: &'static str| {
             let rt = rt.clone();
             let client = Arc::clone(client);
             let weak = window.as_weak();
             let renderer = Rc::clone(renderer);
+            let shell_weak = shell_weak.clone();
             move |x: f32, y: f32| {
                 let Some(window) = weak.upgrade() else {
                     return;
@@ -1669,7 +1791,14 @@ fn wire_terminal_callbacks(
                 let Some((column, row)) = terminal_cell_at(&window, &renderer, x, y) else {
                     return;
                 };
-                call_and_refresh(window_id, &rt, &client, &weak, method, json!([column, row]));
+                call_terminal_fast(
+                    window_id,
+                    &shell_weak,
+                    &rt,
+                    &client,
+                    method,
+                    json!([column, row]),
+                );
             }
         };
         window.on_terminal_selection_begin(make(
@@ -1677,14 +1806,16 @@ fn wire_terminal_callbacks(
             rt,
             client,
             renderer,
-            "begin_active_terminal_selection_at",
+            shell,
+            "begin_active_terminal_selection_at_fast",
         ));
         window.on_terminal_selection_update(make(
             window,
             rt,
             client,
             renderer,
-            "update_active_terminal_selection_at",
+            shell,
+            "update_active_terminal_selection_at_fast",
         ));
         {
             let rt = rt.clone();
@@ -1693,6 +1824,7 @@ fn wire_terminal_callbacks(
             let renderer = Rc::clone(renderer);
             let clipboard = Rc::clone(clipboard);
             let suppress = Rc::clone(&suppress_selection_end);
+            let shell_weak = shell.clone();
             window.on_terminal_selection_end(move |x, y| {
                 if suppress.replace(false) {
                     return;
@@ -1703,16 +1835,16 @@ fn wire_terminal_callbacks(
                 if let Some((column, row)) = terminal_cell_at(&window, &renderer, x, y) {
                     let _ = call_quiet(
                         &rt,
-                        "update_active_terminal_selection_at",
+                        "update_active_terminal_selection_at_fast",
                         json!([column, row]),
                     );
                 }
-                call_and_refresh(
+                call_terminal_fast(
                     window_id,
+                    &shell_weak,
                     &rt,
                     &client,
-                    &weak,
-                    "finish_active_terminal_selection",
+                    "finish_active_terminal_selection_fast",
                     json!([]),
                 );
                 if let Some(text) = call_quiet(&rt, "auto_copy_terminal_selection", json!([]))
@@ -1728,6 +1860,7 @@ fn wire_terminal_callbacks(
             let weak = window.as_weak();
             let renderer = Rc::clone(renderer);
             let suppress = Rc::clone(&suppress_selection_end);
+            let shell_weak = shell.clone();
             window.on_terminal_select_word_at(move |x, y| {
                 let Some(window) = weak.upgrade() else {
                     return;
@@ -1738,12 +1871,12 @@ fn wire_terminal_callbacks(
                 // The release event that follows a double click must not
                 // override the word selection with an empty drag range.
                 suppress.set(true);
-                call_and_refresh(
+                call_terminal_fast(
                     window_id,
+                    &shell_weak,
                     &rt,
                     &client,
-                    &weak,
-                    "select_word_in_active_terminal_at",
+                    "select_word_in_active_terminal_at_fast",
                     json!([column, row]),
                 );
             });
@@ -1758,6 +1891,7 @@ fn wire_terminal_callbacks(
         let client = Arc::clone(client);
         let weak = window.as_weak();
         let clipboard = Rc::clone(clipboard);
+        let shell_weak = shell.clone();
         window.on_terminal_key(move |text, ctrl, alt, shift, meta| {
             let lowered = text.to_lowercase();
             let selection_active = weak
@@ -1809,12 +1943,12 @@ fn wire_terminal_callbacks(
                 }
                 return;
             }
-            call_and_refresh(
+            call_terminal_fast(
                 window_id,
+                &shell_weak,
                 &rt,
                 &client,
-                &weak,
-                "send_active_terminal_key",
+                "send_active_terminal_key_fast",
                 json!([text.as_str(), ctrl, alt, shift, meta]),
             );
         });
@@ -1864,16 +1998,16 @@ fn wire_terminal_callbacks(
     {
         let rt = rt.clone();
         let client = Arc::clone(client);
-        let weak = window.as_weak();
+        let shell_weak = shell.clone();
         window
             .global::<TerminalScrollInfo>()
             .on_scroll_to_line(move |line| {
-                call_and_refresh(
+                call_terminal_fast(
                     window_id,
+                    &shell_weak,
                     &rt,
                     &client,
-                    &weak,
-                    "scroll_active_terminal_to_line",
+                    "scroll_active_terminal_to_line_fast",
                     json!([line]),
                 );
             });
@@ -1885,7 +2019,7 @@ fn wire_sftp_callbacks(
     window: &MainWindow,
     window_id: u64,
     client: &Arc<HostShellClient>,
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     clipboard: &Rc<RefCell<Option<ClipboardContext>>>,
     file_tx: &FileTx,
 ) {
@@ -2395,7 +2529,7 @@ fn wire_native_picker_callbacks(
     // Logging folder: needs the current directory as the dialog start dir and a
     // status fallback when the platform picker is unavailable.
     {
-        let rt = AppRuntimeClient::remote(Arc::clone(client));
+        let rt = RemoteRuntimeClient::new(Arc::clone(client));
         let client = Arc::clone(client);
         let weak = window.as_weak();
         let tx = file_tx.clone();
@@ -2425,7 +2559,7 @@ fn wire_native_picker_callbacks(
     // Terminal appearance font files (Settings appearance draft lives on the
     // Host until Save; a rejected file degrades to the bundled faces).
     {
-        let rt = AppRuntimeClient::remote(Arc::clone(client));
+        let rt = RemoteRuntimeClient::new(Arc::clone(client));
         let client = Arc::clone(client);
         let weak = window.as_weak();
         let tx = file_tx.clone();
@@ -2454,7 +2588,7 @@ fn wire_native_picker_callbacks(
         });
     }
     {
-        let rt = AppRuntimeClient::remote(Arc::clone(client));
+        let rt = RemoteRuntimeClient::new(Arc::clone(client));
         let client = Arc::clone(client);
         let weak = window.as_weak();
         window.on_browse_settings_appearance_fallback_font(move || {
@@ -2499,7 +2633,7 @@ fn sftp_drag_payload(data: &slint::DataTransfer) -> Option<SftpDragPayload> {
         .map(|value| (*value).clone())
 }
 
-fn build_drag_transfer(rt: &AppRuntimeClient, side: &str) -> slint::DataTransfer {
+fn build_drag_transfer(rt: &RemoteRuntimeClient, side: &str) -> slint::DataTransfer {
     let value = call_quiet(rt, "sftp_drag_payload", json!([side]));
     let payload = SftpDragPayload {
         side: side.to_owned(),
@@ -2552,7 +2686,7 @@ fn wire_local_transfer_callbacks(
     window: &MainWindow,
     window_id: u64,
     client: &Arc<HostShellClient>,
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
 ) {
     wire_call0!(
         window_id,
@@ -2904,7 +3038,7 @@ fn wire_shell_window_callbacks(
     window: &MainWindow,
     window_id: u64,
     client: &Arc<HostShellClient>,
-    rt: &AppRuntimeClient,
+    rt: &RemoteRuntimeClient,
     clipboard: &Rc<RefCell<Option<ClipboardContext>>>,
     shell: &Weak<RefCell<ShellWindows>>,
 ) {
@@ -3231,7 +3365,7 @@ impl ArgToJson for bool {
 fn render_wire_snapshot(
     renderer: &Rc<RefCell<TerminalRenderer>>,
     snap: &WireTerminalSnapshot,
-) -> Option<slint::Image> {
+) -> Option<(slint::Image, yshell_terminal::TerminalColor)> {
     let cols = snap.columns as usize;
     if cols == 0 || snap.rows == 0 {
         return None;
@@ -3247,11 +3381,15 @@ fn render_wire_snapshot(
         for wire in &snap.cells[start..end] {
             cells.push(TerminalCell {
                 grapheme: wire.grapheme.clone(),
-                foreground: TerminalColor::rgb(wire.fg[0], wire.fg[1], wire.fg[2]),
-                background: TerminalColor::rgb(wire.bg[0], wire.bg[1], wire.bg[2]),
+                foreground: wire.fg,
+                background: wire.bg,
                 bold: wire.bold,
+                dim: wire.dim,
                 italic: wire.italic,
                 underline: wire.underline,
+                reverse: wire.reverse,
+                hidden: wire.hidden,
+                strikethrough: wire.strikethrough,
                 wide_continuation: wire.wide_continuation,
             });
         }
@@ -3267,9 +3405,15 @@ fn render_wire_snapshot(
         // is exactly what the renderer paints (selection highlight only — copy /
         // select-all / drag stay Host-side).
         selection: snap.selection.map(WireSelection::to_selection_range),
+        default_background: snap
+            .default_background
+            .map(|[r, g, b]| yshell_terminal::TerminalColor::rgb(r, g, b)),
     };
     let frame = renderer.borrow_mut().render(&snapshot);
-    Some(slint::Image::from_rgba8(
-        SharedPixelBuffer::clone_from_slice(&frame.rgba, frame.width, frame.height),
-    ))
+    let image = slint::Image::from_rgba8(SharedPixelBuffer::clone_from_slice(
+        &frame.rgba,
+        frame.width,
+        frame.height,
+    ));
+    Some((image, frame.surface_background))
 }

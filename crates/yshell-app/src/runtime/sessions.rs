@@ -84,6 +84,47 @@ impl AppRuntime {
         Ok(self.projection())
     }
 
+    pub fn create_saved_folder_in_parent(
+        &mut self,
+        parent_folder_id: Option<&str>,
+        name: &str,
+    ) -> AppResult<AppProjection> {
+        let parent_id = parent_folder_id.map(str::trim).filter(|id| !id.is_empty());
+        let Some(parent_id) = parent_id else {
+            return self.create_root_saved_folder(name);
+        };
+        let folder_name = name.trim().to_owned();
+        if folder_name.is_empty() {
+            return Err(AppError::new("new folder name must not be empty"));
+        }
+        if folder_name.contains('/') || folder_name.contains('\0') {
+            return Err(AppError::new(
+                "new folder name must not contain `/` or null characters",
+            ));
+        }
+        let parent_label = self
+            .target_saved_sessions_folder_mut(parent_id)?
+            .name
+            .clone();
+        let new_folder_id = self.next_folder_id(&folder_name);
+        self.config_store
+            .session_tree()
+            .create_folder(
+                &mut self.config_document.folders,
+                Some(parent_id),
+                FolderProfile::new(new_folder_id, folder_name.clone()),
+            )
+            .map_err(AppError::from_error)?;
+        self.collapsed_saved_folders.remove(parent_id);
+        self.set_status_kind(
+            "session-folder-created",
+            format!("Created folder `{folder_name}` under `{parent_label}`."),
+            folder_name,
+            parent_label,
+        );
+        Ok(self.projection())
+    }
+
     /// D12：在指定文件夹下打开"新建会话"编辑器（文件夹右键菜单 New Session Here）。
     pub fn start_new_saved_session_editor_in_folder(
         &mut self,
@@ -304,8 +345,42 @@ impl AppRuntime {
             .saved_session_parent_folder_id(&profile_id)
             .unwrap_or_else(|| SAVED_SESSIONS_FOLDER_ID.to_owned());
         let new_id = self.next_saved_profile_id(&source.host);
+        let cloned_own_auth = self
+            .config_document
+            .resolve_session_own_auth(&source)
+            .cloned()
+            .map(|mut auth| {
+                auth.id = yshell_config::generate_opaque_id("auth");
+                match &mut auth.method {
+                    yshell_config::AuthMethod::Password { secret_key }
+                    | yshell_config::AuthMethod::KeyboardInteractive { secret_key } => {
+                        let new_secret_key = yshell_config::generate_opaque_id("secret");
+                        if let Ok(secret) = self.resolve_secret_value(secret_key) {
+                            if self.store_secret_value(&new_secret_key, &secret).is_ok() {
+                                *secret_key = new_secret_key;
+                            }
+                        }
+                    }
+                    yshell_config::AuthMethod::PrivateKey {
+                        key_id: None,
+                        passphrase_secret_key: Some(secret_key),
+                        ..
+                    } => {
+                        let new_secret_key = yshell_config::generate_opaque_id("secret");
+                        if let Ok(secret) = self.resolve_secret_value(secret_key) {
+                            if self.store_secret_value(&new_secret_key, &secret).is_ok() {
+                                *secret_key = new_secret_key;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                auth
+            });
         let mut duplicate = source;
         duplicate.id = new_id.clone();
+        duplicate.auth = cloned_own_auth;
+        duplicate.auth_profile_id = None;
         duplicate.name = self.allocate_unique_session_name(
             &folder_id,
             &format!("{} Copy", duplicate.name),
@@ -331,6 +406,9 @@ impl AppRuntime {
         session_id: &str,
         new_name: &str,
     ) -> AppResult<AppProjection> {
+        if self.config_document.find_folder(session_id).is_some() {
+            return self.rename_saved_folder(session_id, new_name);
+        }
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
             return Err(AppError::new("session name cannot be empty"));
@@ -360,6 +438,100 @@ impl AppRuntime {
             String::new(),
         );
         Ok(self.projection())
+    }
+
+    pub fn rename_saved_folder(
+        &mut self,
+        folder_id: &str,
+        new_name: &str,
+    ) -> AppResult<AppProjection> {
+        if folder_id == SAVED_SESSIONS_FOLDER_ID {
+            return Err(AppError::new(
+                "the built-in Saved Sessions root cannot be renamed",
+            ));
+        }
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::new("folder name cannot be empty"));
+        }
+        if trimmed.contains('/') || trimmed.contains('\0') {
+            return Err(AppError::new(
+                "folder name must not contain `/` or null characters",
+            ));
+        }
+        self.config_store
+            .session_tree()
+            .rename_folder(&mut self.config_document.folders, folder_id, trimmed)
+            .map_err(AppError::from_error)?;
+        self.set_status_kind(
+            "session-renamed",
+            format!("Renamed folder to `{trimmed}`."),
+            trimmed.to_owned(),
+            String::new(),
+        );
+        Ok(self.projection())
+    }
+
+    pub fn delete_saved_folder(&mut self, folder_id: &str) -> AppResult<AppProjection> {
+        if folder_id == SAVED_SESSIONS_FOLDER_ID {
+            return Err(AppError::new(
+                "the built-in Saved Sessions root cannot be deleted",
+            ));
+        }
+        let removed = self
+            .config_store
+            .session_tree()
+            .delete_folder(&mut self.config_document.folders, folder_id)
+            .map_err(AppError::from_error)?;
+        let mut candidate_refs = Vec::new();
+        super::auth::collect_folder_secret_refs(&removed, &mut candidate_refs);
+        if !candidate_refs.is_empty() {
+            let still_used = self.all_known_secret_refs();
+            for secret_key in candidate_refs {
+                if !still_used.contains(&secret_key) {
+                    let _ = self.delete_secret_value(&secret_key);
+                }
+            }
+        }
+        self.collapsed_saved_folders.remove(folder_id);
+        if self.selected_saved_folder_id.as_deref() == Some(folder_id) {
+            self.selected_saved_folder_id = None;
+        }
+        if let Some(selected_session) = self.selected_saved_session_id.as_deref() {
+            if self
+                .config_document
+                .find_session(selected_session)
+                .is_none()
+            {
+                self.selected_saved_session_id = None;
+            }
+        }
+        self.set_status_kind(
+            "session-deleted",
+            format!("Deleted folder `{}`.", removed.name),
+            removed.name,
+            String::new(),
+        );
+        Ok(self.projection())
+    }
+
+    pub fn expand_all_saved_folders(&mut self) -> AppProjection {
+        self.collapsed_saved_folders.clear();
+        self.projection()
+    }
+
+    pub fn collapse_all_saved_folders(&mut self) -> AppProjection {
+        fn collect_ids(folders: &[FolderProfile], out: &mut BTreeSet<String>) {
+            for folder in folders {
+                out.insert(folder.id.clone());
+                collect_ids(&folder.folders, out);
+            }
+        }
+        collect_ids(
+            &self.config_document.folders,
+            &mut self.collapsed_saved_folders,
+        );
+        self.projection()
     }
 
     /// 已保存会话所在目录的 id（用于同目录内的名称清洗与去重）。
@@ -429,6 +601,11 @@ impl AppRuntime {
     }
 
     pub fn delete_selected_saved_session(&mut self) -> AppResult<AppProjection> {
+        if self.selected_saved_session_id.is_none() {
+            if let Some(folder_id) = self.selected_saved_folder_id.clone() {
+                return self.delete_saved_folder(&folder_id);
+            }
+        }
         let profile_id = self
             .selected_saved_session_id
             .clone()
@@ -469,6 +646,18 @@ impl AppRuntime {
         }
         self.pending_close_tabs = None;
         self.selected_saved_session_id = self.first_saved_session_id();
+        let mut candidate_refs = Vec::new();
+        if let Some(auth) = self.config_document.resolve_session_own_auth(&removed) {
+            super::auth::collect_auth_secret_refs(auth, &mut candidate_refs);
+        }
+        if !candidate_refs.is_empty() {
+            let still_used = self.all_known_secret_refs();
+            for secret_key in candidate_refs {
+                if !still_used.contains(&secret_key) {
+                    let _ = self.delete_secret_value(&secret_key);
+                }
+            }
+        }
         let removed_id = removed.id;
         self.set_status_kind(
             "session-deleted",
@@ -699,33 +888,12 @@ impl AppRuntime {
         self.recent_session_ids.truncate(8);
     }
 
-    pub(crate) fn next_saved_profile_id(&self, host: &str) -> String {
-        let mut stem = host
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() {
-                    ch.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_owned();
-        if stem.is_empty() {
-            stem = "session".to_owned();
-        }
-        let base = format!("saved-{stem}");
-        if self.config_document.find_session(&base).is_none() {
-            return base;
-        }
-        let mut ordinal = 2usize;
+    pub(crate) fn next_saved_profile_id(&self, _host: &str) -> String {
         loop {
-            let candidate = format!("{base}-{ordinal}");
+            let candidate = yshell_config::generate_opaque_id("saved-session");
             if self.config_document.find_session(&candidate).is_none() {
                 return candidate;
             }
-            ordinal += 1;
         }
     }
 
@@ -762,33 +930,12 @@ impl AppRuntime {
         }
     }
 
-    pub(crate) fn next_folder_id(&self, name: &str) -> String {
-        let mut stem = name
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() {
-                    ch.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_owned();
-        if stem.is_empty() {
-            stem = "folder".to_owned();
-        }
-        let base = format!("folder-{stem}");
-        if self.config_document.find_folder(&base).is_none() {
-            return base;
-        }
-        let mut ordinal = 2usize;
+    pub(crate) fn next_folder_id(&self, _name: &str) -> String {
         loop {
-            let candidate = format!("{base}-{ordinal}");
+            let candidate = yshell_config::generate_opaque_id("folder");
             if self.config_document.find_folder(&candidate).is_none() {
                 return candidate;
             }
-            ordinal += 1;
         }
     }
 

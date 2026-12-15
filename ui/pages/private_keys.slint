@@ -482,13 +482,23 @@ export component PrivateKeysPage inherits Rectangle {
                                     label: @tr("Passphrase");
 
                                     WinTextInput {
-                                        width: Theme.form-field-width;
+                                        width: Theme.form-field-width - Theme.control-height - Theme.spacing-8;
                                         text <=> root.passphrase-text;
                                         placeholder-text: @tr("New or replace");
                                         input-type: password;
                                         enabled: root.passphrase-manage-enabled;
                                         edited => { root.update-passphrase(self.text); }
                                         accepted => { root.save-passphrase(); }
+                                    }
+
+                                    WinIconButton {
+                                        icon: "check";
+                                        bordered: true;
+                                        accessible-name: @tr("Save passphrase");
+                                        tooltip-text: @tr("Save passphrase");
+                                        enabled: root.passphrase-manage-enabled
+                                            && root.passphrase-text != "" && !root.busy;
+                                        clicked => { root.save-passphrase(); }
                                     }
 
                                     WinIconButton {

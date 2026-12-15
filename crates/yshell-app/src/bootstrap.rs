@@ -30,8 +30,9 @@ use crate::error::{AppError, AppResult};
 use crate::runtime::{
     AppProjection, AppRuntime, AuthKeyOptionData, AuthPromptQuestionData, HostKeyGroupData,
     PanelFrameData as RuntimePanelFrameData, PrivateKeyRowData, ProxyProfileOptionData,
-    ProxyRowData, SftpCrumbData, SftpRowData, SplitHandleData as RuntimeSplitHandleData, TabData,
-    ThemeFieldAction, ThemeManagerRowData, TransferRowData, TriStateFieldData, TunnelRowData,
+    ProxyRowData, SftpCrumbData, SftpRowData, SplitHandleData as RuntimeSplitHandleData,
+    StripeButtonData as RuntimeStripeButtonData, TabData, ThemeFieldAction, ThemeManagerRowData,
+    TransferRowData, TriStateFieldData, TunnelRowData,
 };
 
 pub(crate) mod generated_ui {
@@ -43,8 +44,8 @@ use generated_ui::{
     AuthKeyOption, AuthKeyboardPrompt, FileCrumb, FileRow, FindAcrossMatchRow, HostKeyEntry,
     HostKeyGroup, MainWindow, Palette, PanelFrameData, PrivateKeyRow, ProxyProfileOption, ProxyRow,
     QuickConnectRow, SessionTreeRow, SftpPaneData, SftpTransferRow, SplitHandleData,
-    TerminalScrollInfo, Theme, ThemeManagerRow, TriStateField, TunnelRow, WorkspacePaneLeaf,
-    WorkspaceSplitter, WorkspaceTab,
+    StripeButtonData, TerminalScrollInfo, Theme, ThemeManagerRow, TriStateField, TunnelRow,
+    WorkspacePaneLeaf, WorkspaceSplitter, WorkspaceTab,
 };
 
 /// Keeps the pixel-rendered terminal surface in sync with the runtime.
@@ -118,6 +119,10 @@ impl TerminalSurface {
     /// Returns `true` when the renderer appearance changed: the cached frame is
     /// invalidated so the next `refresh` repaints with the new palette/font.
     fn sync_appearance(&self, window: &MainWindow) -> bool {
+        self.sync_appearance_inner(window, true)
+    }
+
+    fn sync_appearance_inner(&self, window: &MainWindow, update_surface: bool) -> bool {
         let appearance = {
             let Ok(runtime) = self.runtime.try_borrow() else {
                 return false;
@@ -127,9 +132,6 @@ impl TerminalSurface {
         let Some(appearance) = appearance else {
             return false;
         };
-        // 表面底色跟随会话配色：换配色方案后位图四周不再露出主题黑底（黑边）。
-        window
-            .set_terminal_surface_background(terminal_surface_color(appearance.palette.background));
         {
             let renderer = self.renderer.borrow();
             if renderer.palette() == appearance.palette
@@ -138,6 +140,12 @@ impl TerminalSurface {
             {
                 return false;
             }
+        }
+        // 表面底色跟随会话配色：换配色方案后位图四周不再露出主题黑底（黑边）。
+        if update_surface {
+            window.set_terminal_surface_background(terminal_surface_color(
+                appearance.palette.background,
+            ));
         }
         let mut renderer = self.renderer.borrow_mut();
         renderer.set_font_size(appearance.font_size);
@@ -179,6 +187,9 @@ impl TerminalSurface {
                     &frame.rgba,
                     frame.width,
                     frame.height,
+                ));
+                window.set_terminal_surface_background(terminal_surface_color(
+                    frame.surface_background,
                 ));
                 window.set_terminal_image(image);
                 *self.last_frame.borrow_mut() = Some((session, frame_id));
@@ -235,10 +246,13 @@ impl TerminalSurface {
             frame.width,
             frame.height,
         ));
+        window.set_terminal_surface_background_secondary(terminal_surface_color(
+            frame.surface_background,
+        ));
         window.set_terminal_image_secondary(image);
         *self.last_secondary_frame.borrow_mut() = Some((session_key, frame_id));
-        // 次 pane 渲染可能覆盖了渲染器外观；下一帧主 pane 通过 sync_appearance 恢复。
-        let _ = self.sync_appearance(window);
+        // 次 pane 渲染可能覆盖了渲染器外观；仅恢复渲染器外观，不覆盖主 pane 当前帧底色。
+        let _ = self.sync_appearance_inner(window, false);
     }
 }
 
@@ -3112,6 +3126,30 @@ pub(crate) fn wire_callbacks(
     let weak = window.as_weak();
     let runtime_ref = Rc::clone(&runtime);
     let surface = surface_source.clone();
+    window.on_expand_all_saved_folders(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let projection = runtime_ref.borrow_mut().expand_all_saved_folders();
+        apply_projection(&window, &projection);
+        surface.refresh(&window);
+    });
+
+    let weak = window.as_weak();
+    let runtime_ref = Rc::clone(&runtime);
+    let surface = surface_source.clone();
+    window.on_collapse_all_saved_folders(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let projection = runtime_ref.borrow_mut().collapse_all_saved_folders();
+        apply_projection(&window, &projection);
+        surface.refresh(&window);
+    });
+
+    let weak = window.as_weak();
+    let runtime_ref = Rc::clone(&runtime);
+    let surface = surface_source.clone();
     window.on_load_selected_saved_session_into_editor(move || {
         let Some(window) = weak.upgrade() else {
             return;
@@ -4253,6 +4291,25 @@ pub(crate) fn wire_callbacks(
                 Some(panel) => match action.as_ref() {
                     "move-left" => runtime.move_panel(panel, PanelSide::Left, None),
                     "move-right" => runtime.move_panel(panel, PanelSide::Right, None),
+                    "move-bottom" => runtime.move_panel(panel, PanelSide::Bottom, None),
+                    "move-left-top" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::LeftTop)
+                    }
+                    "move-left-bottom" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::LeftBottom)
+                    }
+                    "move-bottom-left" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::BottomLeft)
+                    }
+                    "move-right-top" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::RightTop)
+                    }
+                    "move-right-bottom" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::RightBottom)
+                    }
+                    "move-bottom-right" => {
+                        runtime.move_panel_to_slot(panel, yshell_config::DockSlot::BottomRight)
+                    }
                     "collapse" => runtime.set_panel_collapsed(panel, true),
                     "expand" => runtime.set_panel_collapsed(panel, false),
                     "collapse-toggle" => runtime.toggle_panel_collapsed(panel),
@@ -5358,6 +5415,34 @@ pub(crate) fn frame_image(frame: &yshell_terminal::TerminalFrame) -> slint::Imag
     ))
 }
 
+/// Whether the window's current layout must **not** be reported as the PTY
+/// grid.
+///
+/// When a window is minimized (Windows reports a 0×0 / tiny client area), the
+/// Slint layout collapses and the terminal viewport degenerates to the minimum
+/// grid (20×4). Pushing that to the PTY makes the shell / TUI reflow into a tiny
+/// area that stays tiny after restore (existing output is not re-wrapped back).
+/// Keep the last good size until the window is restored instead.
+pub(crate) fn viewport_sync_suspended(window: &slint::Window) -> bool {
+    use slint::winit_030::WinitWindowAccessor;
+
+    if window.is_minimized() {
+        return true;
+    }
+    let size = window.size();
+    if size.width == 0 || size.height == 0 {
+        return true;
+    }
+    let mut winit_suspended = false;
+    let _ = window.with_winit_window(|winit_window| {
+        let inner = winit_window.inner_size();
+        if winit_window.is_minimized().unwrap_or(false) || inner.width == 0 || inner.height == 0 {
+            winit_suspended = true;
+        }
+    });
+    winit_suspended
+}
+
 /// Map a logical-pixel viewport onto terminal columns/rows.
 ///
 /// `cell_size` is in **physical** pixels (the renderer rasterizes at
@@ -6248,6 +6333,7 @@ pub(crate) fn proxy_row_from(row: &ProxyRowData) -> ProxyRow {
         address: row.address.clone().into(),
         username: row.username.clone().into(),
         password_stored: row.password_stored,
+        dns_by_proxy: row.dns_by_proxy,
         used_by: row.used_by.clone().into(),
         selected: row.selected,
     }
@@ -6260,6 +6346,7 @@ pub(crate) fn proxy_row_matches(current: &ProxyRow, next: &ProxyRowData) -> bool
         && current.address == next.address.as_str()
         && current.username == next.username.as_str()
         && current.password_stored == next.password_stored
+        && current.dns_by_proxy == next.dns_by_proxy
         && current.used_by == next.used_by.as_str()
         && current.selected == next.selected
 }
@@ -6439,7 +6526,7 @@ fn set_auth_challenge_prompts_if_changed(window: &MainWindow, prompts: &[AuthPro
     )));
 }
 
-fn session_tree_row_from(row: &crate::runtime::SessionTreeRow) -> SessionTreeRow {
+pub(crate) fn session_tree_row_from(row: &crate::runtime::SessionTreeRow) -> SessionTreeRow {
     SessionTreeRow {
         kind: row.kind.clone().into(),
         depth: row.depth,
@@ -6461,7 +6548,7 @@ fn session_tree_row_from(row: &crate::runtime::SessionTreeRow) -> SessionTreeRow
 /// (`i-slint-core` `window.rs`: `click_state.reset()`), which turns a
 /// double-click into two single clicks — i.e. "double-click a session to open
 /// it" stops working.
-fn session_tree_row_matches(
+pub(crate) fn session_tree_row_matches(
     current: &SessionTreeRow,
     next: &crate::runtime::SessionTreeRow,
 ) -> bool {
@@ -6594,6 +6681,7 @@ fn panel_side_from_str(side: &str) -> Option<PanelSide> {
     match side {
         "left" => Some(PanelSide::Left),
         "right" => Some(PanelSide::Right),
+        "bottom" => Some(PanelSide::Bottom),
         _ => None,
     }
 }
@@ -6658,6 +6746,37 @@ fn set_split_handles_if_changed(window: &MainWindow, handles: &[RuntimeSplitHand
     }
     window.set_layout_split_handles(ModelRc::new(VecModel::from(
         handles.iter().map(split_handle_data).collect::<Vec<_>>(),
+    )));
+}
+
+fn stripe_button_data(button: &RuntimeStripeButtonData) -> StripeButtonData {
+    StripeButtonData {
+        panel_id: button.panel_id.clone().into(),
+        slot: button.slot.clone().into(),
+        icon: button.icon.clone().into(),
+        label: button.label.clone().into(),
+        active: button.active,
+    }
+}
+
+fn set_stripe_buttons_if_changed(window: &MainWindow, buttons: &[RuntimeStripeButtonData]) {
+    let current = window.get_layout_stripe_buttons();
+    if current.row_count() == buttons.len() {
+        let same = buttons.iter().enumerate().all(|(idx, next)| {
+            current.row_data(idx).is_some_and(|row| {
+                row.panel_id.as_str() == next.panel_id
+                    && row.slot.as_str() == next.slot
+                    && row.icon.as_str() == next.icon
+                    && row.label.as_str() == next.label
+                    && row.active == next.active
+            })
+        });
+        if same {
+            return;
+        }
+    }
+    window.set_layout_stripe_buttons(ModelRc::new(VecModel::from(
+        buttons.iter().map(stripe_button_data).collect::<Vec<_>>(),
     )));
 }
 
@@ -7254,10 +7373,14 @@ pub(crate) fn apply_projection(window: &MainWindow, projection: &AppProjection) 
     window.set_sessions_visible(projection.sessions_visible);
     window.set_local_visible(projection.local_visible);
     window.set_transfers_visible(projection.transfers_visible);
+    window.set_layout_stripe_width(projection.layout.stripe_width_px as f32);
     window.set_layout_left_effective_width(projection.layout.left_effective_width_px as f32);
     window.set_layout_right_effective_width(projection.layout.right_effective_width_px as f32);
+    window.set_layout_bottom_effective_height(projection.layout.bottom_effective_height_px as f32);
     window.set_layout_left_width(projection.layout.left_width_px as f32);
     window.set_layout_right_width(projection.layout.right_width_px as f32);
+    window.set_layout_bottom_height(projection.layout.bottom_height_px as f32);
+    window.set_layout_sftp_docked_bottom(projection.layout.sftp_docked_bottom);
     window.set_layout_rail_active(projection.layout.nav_rail_active);
     window.set_layout_rail_available(projection.layout.nav_rail_available);
     window.set_layout_dock_toggle_visible(projection.layout.dock_toggle_visible);
@@ -7270,12 +7393,14 @@ pub(crate) fn apply_projection(window: &MainWindow, projection: &AppProjection) 
     window
         .set_layout_quick_commands_frame(panel_frame_data(&projection.layout.quick_commands_frame));
     window.set_layout_transfers_frame(panel_frame_data(&projection.layout.transfers_frame));
+    set_stripe_buttons_if_changed(window, &projection.layout.stripe_buttons);
     set_split_handles_if_changed(window, &projection.layout.split_handles);
     window.set_layout_drag_indicator_visible(projection.layout.drag_indicator.is_some());
     if let Some(indicator) = &projection.layout.drag_indicator {
         window.set_layout_drag_indicator_x(indicator.x as f32);
         window.set_layout_drag_indicator_y(indicator.y as f32);
         window.set_layout_drag_indicator_width(indicator.width as f32);
+        window.set_layout_drag_indicator_height(indicator.height as f32);
     }
     window.set_app_version_text(projection.app_version_text.clone().into());
     // N4：私钥管理页（文本字段只在差异时写回，避免打断输入）。

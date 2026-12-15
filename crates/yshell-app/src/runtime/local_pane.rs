@@ -238,11 +238,15 @@ impl AppRuntime {
         };
         let path = entry.path.clone();
         if shift {
+            if !ctrl {
+                self.local_pane.selected.clear();
+            }
             if let Some(anchor) = self.local_pane.anchor.clone() {
                 let range = local_entry_range(&listing, &anchor, &path);
                 self.local_pane.selected.extend(range);
             } else {
                 self.local_pane.selected.insert(path.clone());
+                self.local_pane.anchor = Some(path);
             }
         } else if ctrl {
             if !self.local_pane.selected.remove(&path) {

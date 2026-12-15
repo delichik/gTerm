@@ -243,6 +243,7 @@ fn dispatch_inner(runtime: &mut AppRuntime, method: &str, args: &Value) -> Resul
             let a0 = arg_i32(args, 0)?;
             Ok(projection_json(&runtime.prepare_proxy_context_menu(a0)))
         }
+        "edit_proxy_from_menu" => Ok(projection_json(&runtime.edit_proxy_from_menu())),
         "duplicate_proxy_from_menu" => Ok(projection_json(&runtime.duplicate_proxy_from_menu())),
         "test_proxy_from_menu" => Ok(projection_json(&runtime.test_proxy_from_menu())),
         "remove_proxy_from_menu" => Ok(projection_json(&runtime.remove_proxy_from_menu())),
@@ -683,6 +684,19 @@ fn dispatch_inner(runtime: &mut AppRuntime, method: &str, args: &Value) -> Resul
             let a0 = arg_str(args, 0)?;
             runtime
                 .create_root_saved_folder(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "create_saved_folder_in_parent" => {
+            let parent = arg_str(args, 0)?;
+            let name = arg_str(args, 1)?;
+            let parent_opt = if parent.trim().is_empty() {
+                None
+            } else {
+                Some(parent.as_str())
+            };
+            runtime
+                .create_saved_folder_in_parent(parent_opt, &name)
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }

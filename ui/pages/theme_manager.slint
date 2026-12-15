@@ -395,6 +395,7 @@ export component ThemeManagerPage inherits Rectangle {
                                         WinComboBox {
                                             horizontal-stretch: 1;
                                             model: root.font-options;
+                                            controlled: true;
                                             current-index: root.font-index;
                                             enabled: root.fonts-enabled;
                                             selected(index) => {

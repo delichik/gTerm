@@ -23,7 +23,7 @@ enum SiblingSplitSource {
 }
 
 impl AppRuntime {
-    pub fn poll_all_terminal_outputs(&mut self) -> AppResult<Option<AppProjection>> {
+    pub(crate) fn poll_all_terminal_outputs_dirty(&mut self) -> AppResult<bool> {
         let active_session = self.active_session_id.clone();
         let mut active_changed = false;
         let mut background_state_changed = false;
@@ -70,7 +70,11 @@ impl AppRuntime {
         // N9：掉线/关闭的源或目标在这里自动收敛（标签级状态机只读标签与会话表）。
         let sync_changed = self.reconcile_input_sync();
 
-        if active_changed || background_state_changed || sync_changed {
+        Ok(active_changed || background_state_changed || sync_changed)
+    }
+
+    pub fn poll_all_terminal_outputs(&mut self) -> AppResult<Option<AppProjection>> {
+        if self.poll_all_terminal_outputs_dirty()? {
             Ok(Some(self.projection()))
         } else {
             Ok(None)
@@ -93,10 +97,10 @@ impl AppRuntime {
         {
             return Ok(SessionPollOutcome::default());
         }
-        let Some((previous_terminal, previous_state)) = self
+        let Some((previous_frame_id, previous_state)) = self
             .sessions
             .get(session_key)
-            .map(|runtime| (runtime.visible_text(), runtime.state))
+            .map(|runtime| (runtime.frame_id(), runtime.state))
         else {
             return Ok(SessionPollOutcome::default());
         };
@@ -161,7 +165,7 @@ impl AppRuntime {
             };
             (
                 chunks.is_empty(),
-                runtime.visible_text() != previous_terminal,
+                runtime.frame_id() != previous_frame_id,
                 runtime.state != previous_state,
                 shell_closed,
                 failure_reason,
@@ -177,8 +181,8 @@ impl AppRuntime {
             } else {
                 let _ = self.mark_session_disconnected_after_connect(session_key);
             }
-            let sftp_status = self.sync_sftp_lifecycle_for_session(session_key, false);
             if is_active {
+                let sftp_status = self.sync_sftp_lifecycle_for_session(session_key, false);
                 if let Some(reason) = failure_reason {
                     tracing::info!(
                         target: "yshell::app",
@@ -205,6 +209,9 @@ impl AppRuntime {
                         String::new(),
                     );
                 }
+            } else {
+                self.drop_sftp_live_client_for(session_key);
+                self.mark_sftp_tab_disconnected(session_key);
             }
         }
         self.fold_logging_notice_from_session(session_key);
@@ -240,9 +247,8 @@ impl AppRuntime {
         }
         self.refresh_terminal_search_for_active_session();
         let title = self.tab_display_title(tab_id);
-        let Some(session_id) = session_id else {
-            self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
-            self.sftp_listing = SftpListingState::RefreshNeedsSession;
+        let Some(_session_id) = session_id else {
+            self.refresh_active_view_mirrors();
             self.set_status_kind(
                 "tab-activated-new",
                 format!("Activated tab `{title}`."),
@@ -251,38 +257,23 @@ impl AppRuntime {
             );
             return Ok(self.projection());
         };
-        if self.tabs[index].is_sftp() {
-            self.restore_sftp_tab(tab_id);
-            let sftp_status = self.sync_sftp_lifecycle_for_session(&session_id, false);
-            if matches!(self.sftp_listing, SftpListingState::ConnectReal) {
-                // First activation of this SFTP tab: defer the listing to the
-                // next UI tick so tab switching stays instant.
-                self.sftp_listing_pending = true;
-                self.set_status_kind(
-                    "tab-activated-loading-sftp",
-                    format!("Activated tab `{title}`. {sftp_status} Loading SFTP listing…"),
-                    title,
-                    String::new(),
-                );
-            } else {
-                self.set_status_kind(
-                    "tab-activated",
-                    format!("Activated tab `{title}`. {sftp_status}"),
-                    title,
-                    String::new(),
-                );
-            }
-            return Ok(self.projection());
+        self.refresh_active_view_mirrors();
+        if self.is_sftp_listing_loading() {
+            let sftp_status = self.sftp_session.legacy_status_text();
+            self.set_status_kind(
+                "tab-activated-loading-sftp",
+                format!("Activated tab `{title}`. {sftp_status} Loading SFTP listing…"),
+                title,
+                String::new(),
+            );
+        } else {
+            self.set_status_kind(
+                "tab-activated",
+                format!("Activated tab `{title}`."),
+                title,
+                String::new(),
+            );
         }
-        // Terminal/New Tab pages no longer show the docked SFTP panel.
-        self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
-        self.sftp_listing = SftpListingState::RefreshNeedsSession;
-        self.set_status_kind(
-            "tab-activated",
-            format!("Activated tab `{title}`."),
-            title,
-            String::new(),
-        );
         Ok(self.projection())
     }
 
@@ -300,6 +291,7 @@ impl AppRuntime {
                 tab_ids: vec![tab_id.to_owned()],
                 single: true,
                 active_connections: 1,
+                reopen_new_tab_on_empty: false,
             });
             self.set_status_kind(
                 "tab-close-confirm",
@@ -324,6 +316,7 @@ impl AppRuntime {
     }
 
     pub fn request_close_tabs(&mut self, scope: &str) -> AppResult<AppProjection> {
+        let reopen_new_tab_on_empty = scope == CLOSE_SCOPE_ALL;
         let targets = self.close_scope_targets(scope)?;
         if targets.is_empty() {
             self.set_status_kind(
@@ -353,6 +346,7 @@ impl AppRuntime {
                 tab_ids: close_order,
                 single: false,
                 active_connections,
+                reopen_new_tab_on_empty,
             });
             self.set_status_kind(
                 "tabs-close-confirm",
@@ -364,11 +358,17 @@ impl AppRuntime {
             );
             return Ok(self.projection());
         }
+        let closed_window = close_order
+            .first()
+            .and_then(|tab_id| self.window_of_tab(tab_id));
         let mut stopped_log_path = None;
         for tab_id in &close_order {
             if let Some(path) = self.close_tab_immediate(tab_id) {
                 stopped_log_path = Some(path);
             }
+        }
+        if reopen_new_tab_on_empty {
+            self.reopen_new_tab_if_window_emptied(closed_window);
         }
         if active_connections > 0 {
             tracing::info!(
@@ -416,6 +416,10 @@ impl AppRuntime {
         } else {
             String::new()
         };
+        let closed_window = pending
+            .tab_ids
+            .first()
+            .and_then(|tab_id| self.window_of_tab(tab_id));
         let mut closed = 0usize;
         let mut stopped_log_path = None;
         for tab_id in &pending.tab_ids {
@@ -425,6 +429,9 @@ impl AppRuntime {
                 }
                 closed += 1;
             }
+        }
+        if pending.reopen_new_tab_on_empty {
+            self.reopen_new_tab_if_window_emptied(closed_window);
         }
         let base_status = if pending.single {
             format!("Closed tab `{single_title}`.")
@@ -448,6 +455,29 @@ impl AppRuntime {
             self.set_status_kind("tabs-closed", text, closed.to_string(), log_path);
         }
         Ok(self.projection())
+    }
+
+    /// Close All Tabs keeps the window open by opening a fresh New Tab when the
+    /// window becomes empty, instead of requesting window close.
+    pub(crate) fn reopen_new_tab_if_window_emptied(&mut self, window_id: Option<u64>) {
+        let emptied = match window_id {
+            Some(id) => self
+                .windows
+                .get(&id)
+                .is_some_and(|window| window.tabs.is_empty()),
+            None => self.tabs.is_empty(),
+        };
+        if !emptied {
+            return;
+        }
+        if window_id.is_some() && self.requested_window_close == window_id {
+            self.requested_window_close = None;
+        }
+        if let Some(id) = window_id {
+            self.focused_window = Some(id);
+        }
+        let tab_id = self.allocate_tab_id();
+        self.attach_new_tab(&tab_id);
     }
 
     pub fn cancel_close_tabs(&mut self) -> AppProjection {
@@ -821,6 +851,7 @@ impl AppRuntime {
             self.active_session_id = self
                 .tab_index(tab_id)
                 .and_then(|index| self.tabs[index].session_id().map(str::to_owned));
+            self.refresh_active_view_mirrors();
         }
         for id in [tab_id, neighbor.as_str()] {
             if let Some(index) = self.tab_index(id) {
@@ -1113,6 +1144,7 @@ impl AppRuntime {
             self.active_session_id = self
                 .tab_index(&active_tab)
                 .and_then(|index| self.tabs[index].session_id().map(str::to_owned));
+            self.refresh_active_view_mirrors();
         }
         for tab_id in [&active_tab, &neighbor] {
             if let Some(index) = self.tab_index(tab_id) {
@@ -1240,19 +1272,7 @@ impl AppRuntime {
                 self.active_session_id = self
                     .tab_index(tab_id)
                     .and_then(|index| self.tabs[index].session_id().map(str::to_owned));
-                if self.is_sftp_tab(tab_id) {
-                    self.restore_sftp_tab(tab_id);
-                    if let Some(session_key) = self.active_session_id.clone() {
-                        let _ = self.sync_sftp_lifecycle_for_session(&session_key, false);
-                        if matches!(self.sftp_listing, SftpListingState::ConnectReal) {
-                            self.sftp_listing_pending = true;
-                        }
-                    }
-                } else {
-                    self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
-                    self.sftp_listing = SftpListingState::RefreshNeedsSession;
-                    self.sftp_listing_pending = false;
-                }
+                self.refresh_active_view_mirrors();
             }
             self.refresh_terminal_search_for_active_session();
         }
@@ -1413,7 +1433,8 @@ impl AppRuntime {
                             // 远端文件下载中（加载指示器）：挂起态是全局的，
                             // 只在活动标签上显示。
                             if focused {
-                                pane.remote_edit_loading = self.pending_remote_edit.is_some();
+                                pane.remote_edit_loading = self.pending_remote_edit.is_some()
+                                    || self.is_sftp_listing_loading();
                                 pane.remote_edit_loading_text = self
                                     .pending_remote_edit
                                     .as_ref()
@@ -1914,6 +1935,7 @@ impl AppRuntime {
         if self.tab_menu_tab_id.as_deref() == Some(tab_id) {
             self.tab_menu_tab_id = None;
         }
+        self.editor_login_script_tabs.remove(tab_id);
         if sync_closed_title.is_some() {
             self.reconcile_input_sync_with(sync_closed_title);
         }
@@ -1927,6 +1949,7 @@ impl AppRuntime {
             };
             return stopped_log_path;
         };
+        self.abort_login_script_for_session(&session_id);
         if let Some(core_tab_id) = self
             .sessions
             .get(&session_id)
@@ -1985,22 +2008,34 @@ impl AppRuntime {
     pub(crate) fn bind_runtime_tab(&mut self, tab_id: &str, session_id: &str, sftp: bool) {
         if let Some(index) = self.tab_index(tab_id) {
             if self.tabs[index].is_new_tab() {
-                self.tabs[index].kind = TabKind::Terminal {
-                    session_id: session_id.to_owned(),
+                self.tabs[index].kind = if sftp {
+                    TabKind::Sftp {
+                        session_id: session_id.to_owned(),
+                    }
+                } else {
+                    TabKind::Terminal {
+                        session_id: session_id.to_owned(),
+                    }
                 };
                 self.tabs[index].quick_connect_input.clear();
                 self.tabs[index].quick_connect_error.clear();
                 self.tabs[index].unread = 0;
+                if sftp {
+                    self.ensure_sftp_tab_state(tab_id);
+                    self.restore_sftp_tab(tab_id);
+                }
                 self.register_tab_in_focused_window(tab_id);
                 self.active_tab_id = Some(tab_id.to_owned());
                 self.active_session_id = Some(session_id.to_owned());
                 self.assign_tab_to_focused_pane(tab_id);
                 self.tab_menu_tab_id = None;
+                self.refresh_active_view_mirrors();
                 return;
             }
             if self.tabs[index].session_id() == Some(session_id) {
                 self.active_tab_id = Some(tab_id.to_owned());
                 self.active_session_id = Some(session_id.to_owned());
+                self.refresh_active_view_mirrors();
                 return;
             }
             // 已有的终端/SFTP 标签：旧会话回收后原地换绑（标签数量与位置不变）。
@@ -2082,15 +2117,14 @@ impl AppRuntime {
 
     /// 标签是否可以就地承载新会话（不新开标签）。
     ///
-    /// 只有"已断开/未连接"的终端/SFTP 标签可以复用。**New Tab（快速连接页）
-    /// 不参与**：它是带输入框的工作区，被新会话顶掉的话用户正在输入的目标
-    /// （以及那个输入框）就没了。
+    /// 新标签（New Tab / 快速连接页）以及已断开/未连接/失败的终端或 SFTP 标签
+    /// 均可优先复用（位置不变），避免每次连接都多出一个空闲标签。
     pub(crate) fn tab_reusable_for_new_session(&self, tab_id: &str) -> bool {
         let Some(index) = self.tab_index(tab_id) else {
             return false;
         };
         if self.tabs[index].is_new_tab() {
-            return false;
+            return true;
         }
         let Some(session_id) = self.tabs[index].session_id() else {
             return false;
@@ -2155,10 +2189,18 @@ impl AppRuntime {
         self.attach_tab_entry(TabEntry::new_tab(tab_id.to_owned()), None);
     }
 
+    pub(crate) fn allocate_tab_id(&self) -> String {
+        loop {
+            let candidate = yshell_config::generate_opaque_id("tab");
+            if !self.tabs.iter().any(|tab| tab.tab_id == candidate) {
+                return candidate;
+            }
+        }
+    }
+
     /// `+` / Ctrl+O / startup: open a fresh New Tab page.
     pub fn open_new_tab(&mut self) -> AppProjection {
-        let ordinal = self.allocate_runtime_ordinal();
-        let tab_id = format!("tab-new-{ordinal}");
+        let tab_id = self.allocate_tab_id();
         self.attach_new_tab(&tab_id);
         self.set_status_kind(
             "tab-new",
@@ -2641,6 +2683,8 @@ pub(crate) struct PendingCloseTabs {
     pub(crate) single: bool,
     /// 目标集合里处于 connected/connecting 的标签数。
     pub(crate) active_connections: usize,
+    /// 右键「关闭所有标签页」清空窗口后自动创建一个新标签页，而不是关闭窗口。
+    pub(crate) reopen_new_tab_on_empty: bool,
 }
 
 /// N0 轮询：一个会话在本次 tick 的结果（供活动/后台两条路径分别决定是否投影）。

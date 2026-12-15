@@ -7,24 +7,27 @@ pub mod input;
 pub mod keys;
 pub mod palette;
 pub mod parser;
-#[cfg(test)]
-mod png;
+pub mod png;
 pub mod render;
 pub mod search;
 pub mod selection;
 
 pub use cell::{CellStyle, TerminalCell};
-pub use color::TerminalColor;
-pub use grid::{TerminalGrid, DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS};
+pub use color::{CellColor, TerminalColor};
+pub use grid::{
+    normalize_line_width, TerminalGrid, TerminalModes, DEFAULT_SCROLLBACK_LINES,
+    DEFAULT_SCROLLBACK_MAX_CELLS,
+};
 pub use input::{ControlKey, TerminalInputEvent};
-pub use keys::encode_key;
+pub use keys::{encode_key, encode_key_with_mode, encode_named_key, KeyMode};
 pub use palette::TerminalPalette;
 pub use parser::TerminalParser;
 pub use render::{
-    resolve_fonts_dir, FontFace, FontFaceError, FontFaceStyle, FontFamilyFaces, FontLineMetrics,
-    FontSelection, GlyphSource, GlyphStyle, PrimaryFont, ResolvedFace, TerminalFontSet,
-    TerminalFontStack, TerminalFrame, TerminalRenderer, TerminalSnapshot, DEFAULT_BACKGROUND,
-    DEFAULT_CURSOR, DEFAULT_FONT_SIZE, DEFAULT_FOREGROUND, DEFAULT_SCALE_FACTOR,
+    resolve_fonts_dir, snapshot_to_ansi, FontFace, FontFaceError, FontFaceStyle, FontFamilyFaces,
+    FontLineMetrics, FontSelection, GlyphSource, GlyphStyle, PrimaryFont, ResolvedFace,
+    TerminalFontSet, TerminalFontStack, TerminalFrame, TerminalRenderer, TerminalSnapshot,
+    DEFAULT_BACKGROUND, DEFAULT_CURSOR, DEFAULT_FONT_SIZE, DEFAULT_FOREGROUND,
+    DEFAULT_SCALE_FACTOR,
 };
 pub use search::{SearchMatch, SearchQuery};
 pub use selection::{GridPoint, SelectionRange};

@@ -30,7 +30,8 @@ impl AppRuntime {
     pub fn handle_quick_connect(&mut self, input: &str) -> AppResult<AppProjection> {
         let target = parse_quick_connect(input).map_err(AppError::from_error)?;
         let runtime = SessionRuntime::from_quick_connect(target, self.allocate_runtime_ordinal());
-        self.activate_runtime_session(runtime)
+        let reuse_tab_id = self.reusable_active_tab_id();
+        self.activate_runtime_session_bound(runtime, reuse_tab_id)
     }
 
     /// 旧 `+` 行为：新建一个草稿终端标签（`SessionRuntime::draft`）。
@@ -258,14 +259,26 @@ impl AppRuntime {
             .get_mut(session_key)
             .ok_or_else(|| AppError::new("active runtime session is missing"))?;
         Self::apply_session_events(&session_id, runtime, events);
-        let sftp_status = self.sync_sftp_lifecycle_for_session(session_key, false);
-        if self
-            .sessions
-            .get(session_key)
-            .is_some_and(|runtime| runtime.is_sftp())
-        {
+        self.abort_login_script_for_session(session_key);
+        let is_active = self.active_session_id.as_deref() == Some(session_key);
+        let sftp_status = if is_active {
+            let status = self.sync_sftp_lifecycle_for_session(session_key, false);
+            if self
+                .sessions
+                .get(session_key)
+                .is_some_and(|runtime| runtime.is_sftp())
+            {
+                self.mark_sftp_tab_disconnected(session_key);
+            }
+            status
+        } else {
+            self.drop_sftp_live_client_for(session_key);
             self.mark_sftp_tab_disconnected(session_key);
-        }
+            SftpSessionLifecycle::Disconnected {
+                session_key: Some(session_key.to_owned()),
+            }
+            .legacy_status_text()
+        };
         tracing::debug!(
             target: "yshell::runtime",
             session = %session_key,
@@ -492,7 +505,14 @@ impl AppRuntime {
         // Do not eagerly list SFTP on (re)connect: the synchronous test shell has no
         // SSH/SFTP backend, and a real list can block the UI thread. Mark the
         // lifecycle ready and let the SFTP panel request its listing on demand.
-        let sftp_status = self.sync_sftp_lifecycle_for_session(session_key, false);
+        let sftp_status = if shell_connected {
+            if let Some(tab_id) = self.sftp_tab_id_for_session(session_key) {
+                self.mark_sftp_tab_connected(&tab_id, session_key);
+            }
+            self.sftp_session.legacy_status_text()
+        } else {
+            self.sync_sftp_lifecycle_for_session(session_key, false)
+        };
         let host_text = self
             .sessions
             .get(session_key)
@@ -616,11 +636,15 @@ impl AppRuntime {
                 self.pending_auth_prompt = None;
             }
         }
-        let sftp_status = if sftp_mode {
+        let sftp_status = if sftp_mode || shell_connected {
             if let Some(tab_id) = self.sftp_tab_id_for_session(session_key) {
                 self.mark_sftp_tab_connected(&tab_id, session_key);
             }
-            self.sftp_session.legacy_status_text()
+            if sftp_mode {
+                self.sftp_session.legacy_status_text()
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
@@ -836,6 +860,9 @@ impl AppRuntime {
         session_key: &str,
         state: yshell_core::SessionState,
     ) -> AppResult<()> {
+        if state != yshell_core::SessionState::Connected {
+            self.abort_login_script_for_session(session_key);
+        }
         let session_id = self
             .sessions
             .get(session_key)
@@ -1612,7 +1639,14 @@ impl AppRuntime {
         let logging_notice = runtime.take_logging_notice();
         self.sessions.insert(session_key.clone(), runtime);
         self.attach_or_bind_runtime_tab(reuse_tab_id.as_deref(), &tab_id_text, &session_key, false);
-        let sftp_status = self.sync_sftp_lifecycle_for_session(&session_key, false);
+        let sftp_status = if connected_now {
+            if let Some(tab_id) = self.sftp_tab_id_for_session(&session_key) {
+                self.mark_sftp_tab_connected(&tab_id, &session_key);
+            }
+            self.sftp_session.legacy_status_text()
+        } else {
+            self.sync_sftp_lifecycle_for_session(&session_key, false)
+        };
         // D15：用户向的连接状态文案（kind 供 Slint 侧 @tr 模板映射）。
         let (kind, base_text) = if shell_open_error.is_some() {
             if password_retry {
@@ -2559,15 +2593,20 @@ impl AppRuntime {
 
     /// "记住密码"：写回已保存会话密码型 auth profile 的 secret store。
     fn remember_prompt_password(&mut self, prompt: &PendingAuthPrompt) {
-        let Some(secret_key) = self
+        let auth = self
             .config_document
-            .auth_profiles
-            .get(&prompt.profile_id)
-            .and_then(|auth| match &auth.method {
-                ConfigAuthMethod::Password { secret_key } => Some(secret_key.clone()),
-                _ => None,
-            })
-        else {
+            .resolve_session(&prompt.profile_id)
+            .and_then(|resolved| resolved.auth)
+            .or_else(|| {
+                self.config_document
+                    .auth_profiles
+                    .get(&prompt.profile_id)
+                    .cloned()
+            });
+        let Some(secret_key) = auth.and_then(|auth| match auth.method {
+            ConfigAuthMethod::Password { secret_key } => Some(secret_key),
+            _ => None,
+        }) else {
             return;
         };
         let password = prompt.password_text.clone();

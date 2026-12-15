@@ -1,26 +1,22 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
-  <link rel="stylesheet" href="../form.css">
-  <link rel="stylesheet" href="../_anno.css">
-  <link rel="stylesheet" href="../_proto.css">
-  <link rel="stylesheet" href="../_anno.css">
-  <link rel="stylesheet" href="../_chrome.css">
-  <link rel="stylesheet" href="../_anno.css">
-  <link rel="stylesheet" href="../_proto.css">
-  <link rel="stylesheet" href="../_anno.css">
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>gTerm — N3 ToolDock chrome UI</title>
+  <title>gTerm — ToolDock (6-slot Stripe + Left/Right/Bottom)</title>
+  <link rel="stylesheet" href="../form.css">
+  <link rel="stylesheet" href="../_chrome.css">
+  <link rel="stylesheet" href="../_proto.css">
+  <link rel="stylesheet" href="../_icons.css">
+  <link rel="stylesheet" href="../_anno.css">
   <style>
-    /* N3 ToolDock — fixed board 1100×640; stage overflow-x:auto */
+    /* JetBrains-style 6-slot ToolDock — fixed board 1100×640; stage overflow-x:auto */
     :root {
       --board-w: 1100px;
       --board-h: 640px;
-      --left-stack-w: 260px;
-      --right-stack-w: 300px;
+      --stripe-w: 36px;
       --header-h: 32px;
-      --split-h: 4px;
+      --split: 4px;
       --ctrl-h: 32px;
     }
     * { box-sizing: border-box; }
@@ -63,8 +59,20 @@
       font-size: 13px;
       color: var(--text-secondary);
     }
-    .tools label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
-    .tools input { margin: 0; }
+    .tools button {
+      height: var(--ctrl-h);
+      padding: 0 12px;
+      border: 1px solid var(--card-stroke);
+      background: var(--card-fill);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .tools button[aria-pressed="true"] {
+      background: var(--subtle-hover);
+      font-weight: 600;
+    }
     .stage {
       overflow-x: auto;
       padding-bottom: 8px;
@@ -75,20 +83,28 @@
       flex-shrink: 0;
       display: flex;
       flex-direction: column;
-      background: var(--card-fill); border: 1px solid var(--card-stroke);
+      background: var(--card-fill);
+      border: 1px solid var(--card-stroke);
+      position: relative;
+      user-select: none;
     }
     .board-title {
-      flex: 0 0 auto;
+      flex: 0 0 var(--header-h);
       height: var(--header-h);
       display: flex;
       align-items: center;
+      justify-content: space-between;
       padding: 0 12px;
       font-size: 12px;
       font-weight: 600;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
       border-bottom: 1px solid var(--layer-stroke);
       background: var(--subtle-hover);
+    }
+    .board-title .dims {
+      font-weight: 400;
+      font-family: ui-monospace, monospace;
+      font-size: 11px;
+      color: var(--text-secondary);
     }
     .board-body {
       flex: 1;
@@ -96,153 +112,294 @@
       display: flex;
       flex-direction: row;
     }
-    .stack {
+
+    /* Tool Stripe (Left & Right 36px icon rails) */
+    .stripe {
+      width: var(--stripe-w);
+      flex: 0 0 var(--stripe-w);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 6px 0;
+      gap: 4px;
+      background: var(--subtle-hover);
+      border-right: 1px solid var(--layer-stroke);
+    }
+    .stripe.right {
+      border-right: 0;
+      border-left: 1px solid var(--layer-stroke);
+    }
+    .stripe-zone {
+      width: 100%;
+      min-height: 28px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 0;
+      position: relative;
+    }
+    .stripe-zone.drag-over {
+      background: var(--subtle-selected);
+      outline: 1px dashed var(--accent);
+      outline-offset: -2px;
+    }
+    .stripe-zone-hint {
+      font-size: 9px;
+      color: var(--text-secondary);
+      opacity: 0.65;
+      letter-spacing: 0.02em;
+      pointer-events: none;
+      line-height: 22px;
+    }
+    .stripe-sep {
+      width: 20px;
+      height: 1px;
+      background: var(--card-stroke);
+      margin: 2px 0;
+      flex: 0 0 1px;
+    }
+    .stripe-spacer {
+      flex: 1 1 auto;
+      min-height: 12px;
+    }
+    .stripe-btn {
+      width: 28px;
+      height: 28px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: grab;
+      padding: 0;
+      position: relative;
+    }
+    .stripe-btn:hover {
+      background: var(--card-fill);
+      color: var(--text-primary);
+      border-color: var(--card-stroke);
+    }
+    .stripe-btn[aria-pressed="true"] {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    .stripe-btn.dragging {
+      opacity: 0.45;
+    }
+
+    /* Dock Regions: Left / Right (full height) & Center (Workspace + Bottom) */
+    .side-dock {
       flex: 0 0 auto;
       display: flex;
       flex-direction: column;
       min-height: 0;
-      background: var(--subtle-hover);
+      background: var(--card-fill);
       border-right: 1px solid var(--layer-stroke);
+      overflow: hidden;
     }
-    .stack.left { width: var(--left-stack-w); }
-    .stack.right {
-      width: var(--right-stack-w);
+    .side-dock.right {
       border-right: 0;
-      border-left: 1px solid var(--line);
+      border-left: 1px solid var(--layer-stroke);
     }
-    .stack.empty {
-      justify-content: center;
-      align-items: stretch;
-    }
-    .stack-empty-label {
-      flex: 1;
+    .center-col {
+      flex: 1 1 auto;
+      min-width: 180px;
+      min-height: 0;
       display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 11px;
-      color: var(--text-secondary);
-      padding: 8px;
-      text-align: center;
-    }
-    .resize-grip {
-      flex: 0 0 6px;
-      background: repeating-linear-gradient(
-        90deg,
-        var(--mute) 0,
-        var(--mute) 1px,
-        transparent 1px,
-        transparent 3px
-      );
-      opacity: 0.35;
-      cursor: default;
+      flex-direction: column;
     }
     .workspace {
-      flex: 1;
-      min-width: 0;
+      flex: 1 1 auto;
+      min-height: 120px;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
+      gap: 6px;
       padding: 16px;
-      font-size: 14px;
+      font-size: 13px;
       color: var(--text-secondary);
-      border-right: 1px solid var(--layer-stroke);
+      background: var(--window-bg);
     }
+    .workspace strong { color: var(--text-primary); }
+    .bottom-dock {
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: row;
+      min-width: 0;
+      background: var(--card-fill);
+      border-top: 1px solid var(--layer-stroke);
+      overflow: hidden;
+    }
+
+    /* Splitters (resizable) */
+    .splitter-v {
+      width: var(--split);
+      flex: 0 0 var(--split);
+      background: var(--subtle-hover);
+      cursor: col-resize;
+    }
+    .splitter-v:hover, .splitter-v.active { background: var(--accent); }
+    .splitter-h {
+      height: var(--split);
+      flex: 0 0 var(--split);
+      background: var(--subtle-hover);
+      cursor: row-resize;
+    }
+    .splitter-h:hover, .splitter-h.active { background: var(--accent); }
+
+    /* Panel Frame */
     .panel-frame {
-      flex: 1;
+      min-width: 0;
       min-height: 0;
       display: flex;
       flex-direction: column;
       background: var(--card-fill);
-      border-bottom: 1px solid var(--layer-stroke);
+      position: relative;
+      overflow: hidden;
     }
-    .panel-frame:last-child { border-bottom: 0; }
-    .panel-frame.collapsed { flex: 0 0 auto; }
     .panel-header {
       flex: 0 0 var(--header-h);
       height: var(--header-h);
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      padding: 0 8px 0 10px;
+      gap: 6px;
+      padding: 0 6px 0 10px;
       border-bottom: 1px solid var(--soft);
       background: var(--card-fill);
-      position: relative;
     }
-    .panel-frame.collapsed .panel-header { border-bottom: 0; }
     .panel-title {
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 600;
+      flex: 1;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
-    .panel-menu-btn {
-      width: 28px;
+    .slot-badge {
+      font-size: 10px;
+      font-family: ui-monospace, monospace;
+      color: var(--text-secondary);
+      border: 1px solid var(--card-stroke);
+      padding: 0 4px;
+      height: 18px;
+      line-height: 16px;
+      border-radius: 3px;
+      flex: 0 0 auto;
+    }
+    .icon-btn {
+      width: 24px;
       height: 24px;
       border: 1px solid transparent;
+      border-radius: 4px;
       background: transparent;
-      font: inherit;
-      font-size: 16px;
-      line-height: 1;
-      cursor: default;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
       padding: 0;
+      flex: 0 0 auto;
     }
-    .panel-menu-btn[aria-expanded="true"] {
-      border-color: var(--text-primary);
+    .icon-btn:hover {
       background: var(--subtle-hover);
+      color: var(--text-primary);
     }
     .panel-body {
-      flex: 1;
+      flex: 1 1 auto;
       min-height: 0;
       padding: 10px 12px;
       font-size: 12px;
       color: var(--text-secondary);
       overflow: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
     }
-    .panel-body a { color: var(--text-primary); }
-    .split-handle {
-      flex: 0 0 var(--split-h);
-      border-top: 1px dashed var(--mute);
-      border-bottom: 1px dashed var(--mute);
+    .panel-body a { color: var(--text-primary); font-weight: 600; }
+    .panel-body .mini-dual {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      flex: 1;
+      min-height: 0;
+    }
+    .panel-body .mini-col {
+      border: 1px dashed var(--card-stroke);
+      padding: 6px 8px;
+      font-size: 11px;
       background: var(--subtle-hover);
     }
-    .panel-menu {
-      position: absolute;
-      top: calc(100% - 1px);
-      right: 4px;
-      z-index: 10;
-      min-width: 168px;
-      border: 1px solid var(--card-stroke);
+
+    /* Flyout menu (Move to 6 slots / Hide) */
+    .flyout {
+      position: fixed;
+      z-index: 1000;
+      min-width: 190px;
       background: var(--card-fill);
-      list-style: none;
-      margin: 0;
+      border: 1px solid var(--card-stroke);
+      border-radius: 6px;
       padding: 4px 0;
       font-size: 12px;
-      box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.08);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+      display: none;
     }
-    .panel-menu li {
+    .flyout.open { display: block; }
+    .flyout .grp {
+      padding: 4px 12px 2px;
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .flyout button {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      border: 0;
+      background: transparent;
       padding: 6px 12px;
+      font: inherit;
+      color: var(--text-primary);
+      text-align: left;
+      cursor: pointer;
     }
-    .panel-menu li.disabled {
+    .flyout button:hover { background: var(--subtle-hover); }
+    .flyout button:disabled {
       color: var(--text-secondary);
       opacity: 0.55;
+      cursor: default;
     }
-    .panel-menu li:not(.disabled):hover {
-      background: var(--subtle-hover);
+    .flyout .sep {
+      height: 1px;
+      background: var(--soft);
+      margin: 4px 0;
+      border: 0;
     }
+
     .legend h2 {
-      margin: 0 0 10px;
+      margin: 0 0 8px;
       font-size: 14px;
       font-weight: 600;
       color: var(--text-primary);
     }
     .legend a { color: var(--text-primary); }
-    .legend p { margin: 0 0 8px; }
+    .legend ul { margin: 6px 0 8px; padding-left: 18px; }
+    .legend li { margin: 4px 0; }
   </style>
 </head>
 <body class="proto-body">
-  
   <label class="proto-theme-toggle"><input type="checkbox" id="theme-toggle" /> Dark theme</label>
-<p class="meta">
-    <strong>N3 ToolDock</strong> — relocatable panel stacks (chrome only). Board <code>1100×640</code>, greyscale UI.
-    Content UX lives in <code>panel-*</code> prototypes; this page shows headers, splits, and placement.
+  <p class="meta">
+    <strong>ToolDock (JetBrains 6-slot Stripe)</strong> — 仅支持 <strong>Left / Right / Bottom</strong>（无 Top），左右通高、Bottom 对齐 Workspace 正下方。
+    固定画板 <code>1100×640</code>。可交互演示：点击图标切换/收起、<strong>拖拽图标换槽位</strong>、<strong>拖动分隔条改宽高与比例</strong>、点击 <code>⋯</code> 或右键图标 <code>Move to</code>。
   </p>
 
   <div class="hud" id="hud" aria-live="polite">
@@ -250,156 +407,308 @@
     <span id="hud-text">—</span>
   </div>
 
-  <div class="tools" role="group" aria-label="ToolDock demo states">
-    <span>State:</span>
-    <label><input type="radio" name="state" value="default" checked> Default</label>
-    <label><input type="radio" name="state" value="sessions-right"> Sessions on right</label>
-    <label><input type="radio" name="state" value="transfers-left"> Transfers on left</label>
-    <label><input type="radio" name="state" value="collapsed"> Collapsed</label>
-    <label><input type="radio" name="state" value="menu-open"> Menu open</label>
+  <div class="tools" role="group" aria-label="ToolDock presets">
+    <span>Presets:</span>
+    <button type="button" data-preset="default" aria-pressed="true" title="Default: LeftTop Sessions">Default (Sessions)</button>
+    <button type="button" data-preset="sftp-full" aria-pressed="false" title="BottomLeft SFTP occupies full bottom width">SFTP Bottom (Full)</button>
+    <button type="button" data-preset="bottom-split" aria-pressed="false" title="BottomLeft SFTP + BottomRight Transfers">SFTP + Transfers (Split)</button>
+    <button type="button" data-preset="left-right-split" aria-pressed="false" title="LeftTop/LeftBottom + RightTop/RightBottom">Left &amp; Right Splits</button>
+    <button type="button" data-preset="menu-open" aria-pressed="false" title="Pin Move to 6-slot menu">Move Menu Open</button>
   </div>
 
   <div class="stage">
     <div class="board" id="board">
-      <div class="board-title">ToolDock</div>
-      <div class="board-body" id="board-body">
-        <!-- built by JS -->
+      <div class="board-title">
+        <span>ToolDock · LeftStripe | Left | (Workspace / Bottom) | Right | RightStripe</span>
+        <span class="dims" id="dims-text">L:240px · R:240px · B:220px · ratios L:0.50 R:0.50 B:0.55</span>
       </div>
+      <div class="board-body" id="board-body"></div>
     </div>
   </div>
 
+  <div class="flyout" id="flyout" role="menu" aria-hidden="true"></div>
+
   <aside class="legend">
-    <h2>Legend — N3 stacks</h2>
-    <p>
-      The main window is <strong>not</strong> a fixed left sidebar plus right dock. Two independent
-      <strong>vertical stacks</strong> flank a central workspace: <em>Left stack | Workspace | Right stack</em>.
-      Dockable panels — Sessions, Tunnels, QuickCommands, Transfers — each have
-      <code>PanelPlacement</code>: Left, Right, or Hidden. Defaults (Sessions left; Tunnels + QuickCommands right)
-      are starting layout only, not locks.
-    </p>
-    <p>
-      Each stack is a column of <strong>PanelFrames</strong>: 32px header (title + ⋯ menu) and a content stub.
-      A 4px dashed split handle sits between stacked panels. Header menu: Move to Left, Move to Right, Collapse, Hide
-      (Move to current side disabled). Optional resize grips between stacks and workspace are visual-only here.
-    </p>
-    <p>
-      <strong>SFTP is not a ToolDock panel</strong> — file transfer UX uses tab-embedded SFTP; see
-      <a href="workspace/sftp.html">sftp-panel</a> and related SFTP prototypes, not this dock chrome.
-    </p>
-    <p>Panel content prototypes (link from stub bodies):</p>
+    <h2>设计规则 · 6 锚点图标条与三向停靠</h2>
     <ul>
-      <li><a href="panels/sessions.html">panel-sessions</a></li>
-      <li><a href="panels/tunnels.html">panel-tunnels</a></li>
-      <li><a href="panels/commands.html">panel-commands</a> (QuickCommands)</li>
-      <li><a href="panels/transfers.html">panel-transfers</a></li>
-      <li><a href="index.html">main-window</a> — full shell assembly</li>
-      <li><a href="../index.html">prototypes index</a></li>
+      <li><strong>6 个槽位</strong>：左图标条上部为 <code>LeftTop</code>、分隔线 <code>──</code>、<code>LeftBottom</code>，左下角为 <code>BottomLeft</code>；右图标条上部为 <code>RightTop</code>、分隔线 <code>──</code>、<code>RightBottom</code>，右下角为 <code>BottomRight</code>。</li>
+      <li><strong>同槽位切换</strong>：同一槽位内的多个按钮互斥，点击未激活按钮切换面板，点击已激活按钮收起该槽位。</li>
+      <li><strong>配对分栏 / 单开占满</strong>：左右配对（<code>LeftTop</code>+<code>LeftBottom</code>、<code>RightTop</code>+<code>RightBottom</code>）同开时上下分栏、单开时占满整侧高度；底部配对（<code>BottomLeft</code>+<code>BottomRight</code>）同开时左右分栏、单开时占满整个底部宽度。</li>
+      <li><strong>宽屏边界（方案 A）</strong>：左右停靠区通高，Bottom 夹在中间 Workspace 正下方，保证 <code>Sessions</code> 树不被截断、SFTP 正好对齐终端下半部分。</li>
+      <li><strong>尺寸与比例持久化</strong>：<code>left_width</code> / <code>right_width</code> / <code>bottom_height</code> 与 <code>left_split_ratio</code> / <code>right_split_ratio</code> / <code>bottom_split_ratio</code> 按区域持久化；同槽位切换面板或收起再开不改变比例。</li>
+      <li><strong>移动槽位</strong>：支持直接<strong>拖拽图标条按钮</strong>到任意目标槽位，或通过面板 <code>⋯</code> / 按钮右键 <code>Move to</code> 切换槽位。</li>
+      <li><strong>SFTP 联动与自适应</strong>：SFTP 默认位于 <code>BottomLeft</code>（隐藏），显示即自动联动加载当前聚焦 SSH 终端；停在 Bottom 时默认 Local | Remote 双栏，移至 Left/Right 时自动折叠 Local 优先显示 Remote。</li>
     </ul>
+    <p>
+      内容原型：<a href="panels/sessions.html">panels/sessions</a> ·
+      <a href="workspace/sftp.html">sftp (dock panel)</a> ·
+      <a href="panels/transfers.html">panels/transfers</a> ·
+      <a href="panels/tunnels.html">panels/tunnels</a> ·
+      <a href="panels/commands.html">panels/commands</a> ·
+      <a href="index.html">main-shell</a> ·
+      <a href="../index.html">prototypes index</a>
+    </p>
   </aside>
 
   <script>
     (function () {
+      var SLOTS = [
+        { id: 'left_top', label: 'Left Top', short: 'LT' },
+        { id: 'left_bottom', label: 'Left Bottom', short: 'LB' },
+        { id: 'bottom_left', label: 'Bottom Left', short: 'BL' },
+        { id: 'right_top', label: 'Right Top', short: 'RT' },
+        { id: 'right_bottom', label: 'Right Bottom', short: 'RB' },
+        { id: 'bottom_right', label: 'Bottom Right', short: 'BR' },
+      ];
+
       var PANELS = {
         sessions: {
           title: 'Sessions',
-          stub: 'Session tree chrome → <a href="panels/sessions.html">panel-sessions</a>',
+          icon: 'i-manage',
+          href: 'panels/sessions.html',
+          desc: '会话树（默认 LeftTop 展开）',
         },
-        tunnels: {
-          title: 'Tunnels',
-          stub: 'Tunnel list chrome → <a href="panels/tunnels.html">panel-tunnels</a>',
-        },
-        quickcommands: {
-          title: 'QuickCommands',
-          stub: 'Command palette chrome → <a href="panels/commands.html">panel-commands</a>',
+        sftp: {
+          title: 'SFTP · edge-01',
+          shortTitle: 'SFTP',
+          icon: 'i-folder',
+          href: 'workspace/sftp.html',
+          desc: '联动当前聚焦 SSH 终端；Bottom 默认 Local|Remote 双栏，侧栏自动折叠 Local',
         },
         transfers: {
           title: 'Transfers',
-          stub: 'Transfer queue chrome → <a href="panels/transfers.html">panel-transfers</a>',
+          icon: 'i-upload',
+          href: 'panels/transfers.html',
+          desc: '全局传输队列（可与 SFTP 在 Bottom 左右并排）',
+        },
+        tunnels: {
+          title: 'Tunnels',
+          icon: 'i-globe',
+          href: 'panels/tunnels.html',
+          desc: '端口转发列表',
+        },
+        quickcommands: {
+          title: 'Quick Commands',
+          icon: 'i-terminal',
+          href: 'panels/commands.html',
+          desc: '本版空态',
         },
       };
 
-      var ORDER = ['sessions', 'tunnels', 'quickcommands', 'transfers'];
+      var PANEL_ORDER = ['sessions', 'sftp', 'transfers', 'tunnels', 'quickcommands'];
 
-      var STATES = {
-        default: {
-          placement: { sessions: 'left', tunnels: 'right', quickcommands: 'right', transfers: 'hidden' },
-          collapsed: {},
-          menuOpen: null,
-          hud: 'Default — Left: Sessions. Right: Tunnels + QuickCommands (split). Transfers hidden.',
+      // Mutable live state so user can click, drag icons, and drag splitters
+      var state = {
+        slotOf: {
+          sessions: 'left_top',
+          sftp: 'bottom_left',
+          transfers: 'bottom_right',
+          tunnels: 'right_top',
+          quickcommands: 'right_bottom',
         },
-        'sessions-right': {
-          placement: { sessions: 'right', tunnels: 'right', quickcommands: 'right', transfers: 'hidden' },
-          collapsed: {},
-          menuOpen: null,
-          hud: 'Sessions on right — Right stack: Sessions + Tunnels + QuickCommands (split). Left stack empty.',
+        activeInSlot: {
+          left_top: 'sessions',
+          left_bottom: null,
+          right_top: null,
+          right_bottom: null,
+          bottom_left: null,
+          bottom_right: null,
         },
-        'transfers-left': {
-          placement: { sessions: 'left', transfers: 'left', tunnels: 'right', quickcommands: 'right' },
-          collapsed: {},
-          menuOpen: null,
-          hud: 'Transfers on left — Left: Transfers + Sessions (split). Right: Tunnels + QuickCommands.',
-        },
-        collapsed: {
-          placement: { sessions: 'left', tunnels: 'right', quickcommands: 'right', transfers: 'hidden' },
-          collapsed: { tunnels: true },
-          menuOpen: null,
-          hud: 'Collapsed — Tunnels header-only on right; Sessions expanded left; QuickCommands expanded below Tunnels.',
-        },
-        'menu-open': {
-          placement: { sessions: 'left', tunnels: 'right', quickcommands: 'right', transfers: 'hidden' },
-          collapsed: {},
-          menuOpen: 'sessions',
-          hud: 'Menu open — Sessions ⋯ pinned: Move to Left (disabled), Move to Right, Collapse, Hide.',
+        sizes: {
+          leftWidth: 230,
+          rightWidth: 230,
+          bottomHeight: 220,
+          leftRatio: 0.5,
+          rightRatio: 0.5,
+          bottomRatio: 0.62,
         },
       };
 
       var boardBody = document.getElementById('board-body');
       var hudText = document.getElementById('hud-text');
-      var radios = document.querySelectorAll('input[name="state"]');
+      var dimsText = document.getElementById('dims-text');
+      var flyout = document.getElementById('flyout');
+      var draggingPanelId = null;
 
-      function panelsForSide(placement, side) {
-        return ORDER.filter(function (id) {
-          return placement[id] === side;
-        });
+      function setHud(msg) { hudText.textContent = msg; }
+
+      function updateDimsText() {
+        var s = state.sizes;
+        dimsText.textContent =
+          'L:' + Math.round(s.leftWidth) + 'px · ' +
+          'R:' + Math.round(s.rightWidth) + 'px · ' +
+          'B:' + Math.round(s.bottomHeight) + 'px · ' +
+          'ratios L:' + s.leftRatio.toFixed(2) +
+          ' R:' + s.rightRatio.toFixed(2) +
+          ' B:' + s.bottomRatio.toFixed(2);
       }
 
-      function buildMenu(panelId, placement, open) {
-        var side = placement[panelId];
-        var ul = document.createElement('ul');
-        ul.className = 'panel-menu';
-        ul.setAttribute('role', 'menu');
+      function panelsInSlot(slotId) {
+        return PANEL_ORDER.filter(function (id) { return state.slotOf[id] === slotId; });
+      }
 
-        var items = [
-          { label: 'Move to Left', disabled: side === 'left' },
-          { label: 'Move to Right', disabled: side === 'right' },
-          { label: 'Collapse', disabled: false },
-          { label: 'Hide', disabled: false },
-        ];
-
-        items.forEach(function (item) {
-          var li = document.createElement('li');
-          li.textContent = item.label;
-          li.setAttribute('role', 'menuitem');
-          if (item.disabled) {
-            li.className = 'disabled';
-            li.setAttribute('aria-disabled', 'true');
-          }
-          ul.appendChild(li);
-        });
-
-        if (!open) {
-          ul.hidden = true;
+      function togglePanel(panelId) {
+        var slot = state.slotOf[panelId];
+        if (state.activeInSlot[slot] === panelId) {
+          state.activeInSlot[slot] = null;
+          setHud('Hidden ' + PANELS[panelId].title + ' (' + slot + ') — sizes & ratios preserved');
+        } else {
+          state.activeInSlot[slot] = panelId;
+          setHud('Activated ' + PANELS[panelId].title + ' in ' + slot + ' — sizes & ratios preserved');
         }
-        return ul;
+        render();
       }
 
-      function buildPanelFrame(id, placement, collapsedMap, menuOpenId) {
-        var def = PANELS[id];
+      function movePanelToSlot(panelId, targetSlot) {
+        var prevSlot = state.slotOf[panelId];
+        if (prevSlot === targetSlot) return;
+        var wasActive = state.activeInSlot[prevSlot] === panelId;
+        if (wasActive) state.activeInSlot[prevSlot] = null;
+        state.slotOf[panelId] = targetSlot;
+        if (wasActive) state.activeInSlot[targetSlot] = panelId;
+        setHud('Moved ' + (PANELS[panelId].shortTitle || PANELS[panelId].title) + ': ' + prevSlot + ' → ' + targetSlot);
+        render();
+      }
+
+      function closeFlyout() {
+        flyout.classList.remove('open');
+        flyout.setAttribute('aria-hidden', 'true');
+      }
+
+      function openMoveMenu(panelId, x, y) {
+        var curSlot = state.slotOf[panelId];
+        var isActive = state.activeInSlot[curSlot] === panelId;
+        var html = '<div class="grp">Move to slot</div>';
+        SLOTS.forEach(function (sl) {
+          var dis = sl.id === curSlot ? ' disabled' : '';
+          html += '<button type="button" data-move="' + sl.id + '"' + dis + ' title="Move to ' + sl.label + '">' +
+            '<span>' + sl.label + '</span><span>' + sl.short + '</span></button>';
+        });
+        html += '<hr class="sep">' +
+          '<button type="button" data-toggle="1" title="' + (isActive ? 'Hide' : 'Show') + '">' +
+          (isActive ? 'Hide panel' : 'Show panel') + '</button>';
+        flyout.innerHTML = html;
+        flyout.style.left = Math.min(x, window.innerWidth - 210) + 'px';
+        flyout.style.top = Math.min(y, window.innerHeight - 240) + 'px';
+        flyout.classList.add('open');
+        flyout.setAttribute('aria-hidden', 'false');
+
+        flyout.querySelectorAll('[data-move]').forEach(function (btn) {
+          btn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            movePanelToSlot(panelId, btn.getAttribute('data-move'));
+            closeFlyout();
+          });
+        });
+        var tbtn = flyout.querySelector('[data-toggle]');
+        if (tbtn) {
+          tbtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            togglePanel(panelId);
+            closeFlyout();
+          });
+        }
+      }
+
+      function buildStripeZone(slotId, hint) {
+        var zone = document.createElement('div');
+        zone.className = 'stripe-zone';
+        zone.setAttribute('data-slot', slotId);
+        zone.title = 'Drop here → ' + slotId;
+
+        var ids = panelsInSlot(slotId);
+        if (ids.length === 0) {
+          var h = document.createElement('span');
+          h.className = 'stripe-zone-hint';
+          h.textContent = hint;
+          zone.appendChild(h);
+        } else {
+          ids.forEach(function (pid) {
+            var def = PANELS[pid];
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'stripe-btn';
+            btn.draggable = true;
+            btn.setAttribute('data-panel', pid);
+            btn.setAttribute('aria-pressed', state.activeInSlot[slotId] === pid ? 'true' : 'false');
+            btn.title = (def.shortTitle || def.title) + ' (' + slotId + ') — click to toggle, drag to move';
+            btn.innerHTML = '<span class="i ' + def.icon + '" aria-hidden="true"></span>';
+
+            btn.addEventListener('click', function () { togglePanel(pid); });
+            btn.addEventListener('contextmenu', function (ev) {
+              ev.preventDefault();
+              openMoveMenu(pid, ev.clientX, ev.clientY);
+            });
+            btn.addEventListener('dragstart', function (ev) {
+              draggingPanelId = pid;
+              btn.classList.add('dragging');
+              if (ev.dataTransfer) {
+                ev.dataTransfer.effectAllowed = 'move';
+                ev.dataTransfer.setData('text/plain', pid);
+              }
+            });
+            btn.addEventListener('dragend', function () {
+              draggingPanelId = null;
+              btn.classList.remove('dragging');
+              document.querySelectorAll('.stripe-zone.drag-over').forEach(function (z) {
+                z.classList.remove('drag-over');
+              });
+            });
+            zone.appendChild(btn);
+          });
+        }
+
+        zone.addEventListener('dragover', function (ev) {
+          ev.preventDefault();
+          zone.classList.add('drag-over');
+        });
+        zone.addEventListener('dragleave', function () {
+          zone.classList.remove('drag-over');
+        });
+        zone.addEventListener('drop', function (ev) {
+          ev.preventDefault();
+          zone.classList.remove('drag-over');
+          var pid = draggingPanelId || (ev.dataTransfer && ev.dataTransfer.getData('text/plain'));
+          if (pid && PANELS[pid]) {
+            movePanelToSlot(pid, slotId);
+          }
+        });
+        return zone;
+      }
+
+      function buildStripe(side) {
+        var el = document.createElement('div');
+        el.className = 'stripe ' + side;
+        el.setAttribute('aria-label', side + ' tool stripe');
+        if (side === 'left') {
+          el.appendChild(buildStripeZone('left_top', 'LT'));
+          var sep = document.createElement('div');
+          sep.className = 'stripe-sep';
+          el.appendChild(sep);
+          el.appendChild(buildStripeZone('left_bottom', 'LB'));
+          var sp = document.createElement('div');
+          sp.className = 'stripe-spacer';
+          el.appendChild(sp);
+          el.appendChild(buildStripeZone('bottom_left', 'BL'));
+        } else {
+          el.appendChild(buildStripeZone('right_top', 'RT'));
+          var sepR = document.createElement('div');
+          sepR.className = 'stripe-sep';
+          el.appendChild(sepR);
+          el.appendChild(buildStripeZone('right_bottom', 'RB'));
+          var spR = document.createElement('div');
+          spR.className = 'stripe-spacer';
+          el.appendChild(spR);
+          el.appendChild(buildStripeZone('bottom_right', 'BR'));
+        }
+        return el;
+      }
+
+      function buildPanelFrame(panelId, slotId, flexStyle) {
+        var def = PANELS[panelId];
         var frame = document.createElement('div');
         frame.className = 'panel-frame';
-        if (collapsedMap[id]) {
-          frame.classList.add('collapsed');
-        }
+        frame.style.flex = flexStyle;
 
         var header = document.createElement('div');
         header.className = 'panel-header';
@@ -408,89 +717,253 @@
         title.className = 'panel-title';
         title.textContent = def.title;
 
-        var menuBtn = document.createElement('button');
-        menuBtn.type = 'button';
-        menuBtn.className = 'panel-menu-btn';
-        menuBtn.textContent = '⋯';
-        menuBtn.setAttribute('aria-label', def.title + ' panel menu');
-        menuBtn.title = def.title + ' panel menu';
-        var menuIsOpen = menuOpenId === id;
-        menuBtn.setAttribute('aria-expanded', menuIsOpen ? 'true' : 'false');
+        var badge = document.createElement('span');
+        badge.className = 'slot-badge';
+        badge.textContent = slotId;
+
+        var moreBtn = document.createElement('button');
+        moreBtn.type = 'button';
+        moreBtn.className = 'icon-btn';
+        moreBtn.title = 'Move to slot / Hide';
+        moreBtn.innerHTML = '<span class="i i-more" aria-hidden="true"></span>';
+        moreBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          var r = moreBtn.getBoundingClientRect();
+          openMoveMenu(panelId, r.left - 140, r.bottom + 4);
+        });
+
+        var closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'icon-btn';
+        closeBtn.title = 'Close ' + (def.shortTitle || def.title);
+        closeBtn.innerHTML = '<span class="i i-close" aria-hidden="true"></span>';
+        closeBtn.addEventListener('click', function () { togglePanel(panelId); });
 
         header.appendChild(title);
-        header.appendChild(menuBtn);
-        header.appendChild(buildMenu(id, placement, menuIsOpen));
+        header.appendChild(badge);
+        header.appendChild(moreBtn);
+        header.appendChild(closeBtn);
         frame.appendChild(header);
 
-        if (!collapsedMap[id]) {
-          var body = document.createElement('div');
-          body.className = 'panel-body';
-          body.innerHTML = def.stub;
-          frame.appendChild(body);
+        var body = document.createElement('div');
+        body.className = 'panel-body';
+        var isBottom = slotId === 'bottom_left' || slotId === 'bottom_right';
+        if (panelId === 'sftp' && isBottom) {
+          body.innerHTML =
+            '<div>' + def.desc + ' · <a href="' + def.href + '">打开 SFTP 原型</a></div>' +
+            '<div class="mini-dual">' +
+              '<div class="mini-col"><strong>Local</strong><br>C:\\Users\\alice\\proj</div>' +
+              '<div class="mini-col"><strong>Remote (edge-01)</strong><br>/home/alice/proj</div>' +
+            '</div>';
+        } else if (panelId === 'sftp') {
+          body.innerHTML =
+            '<div>停在侧栏：自动折叠 Local，仅展示 Remote 单栏 · <a href="' + def.href + '">打开 SFTP 原型</a></div>' +
+            '<div class="mini-col"><strong>Remote (edge-01)</strong><br>/home/alice/proj</div>';
+        } else {
+          body.innerHTML = '<div>' + def.desc + '</div><div><a href="' + def.href + '">→ ' + def.href + '</a></div>';
         }
-
+        frame.appendChild(body);
         return frame;
       }
 
-      function buildStack(side, ids, placement, collapsedMap, menuOpenId) {
-        var stack = document.createElement('div');
-        stack.className = 'stack ' + side;
+      function attachDrag(handle, axis, onDelta) {
+        handle.addEventListener('mousedown', function (ev) {
+          ev.preventDefault();
+          handle.classList.add('active');
+          var start = axis === 'x' ? ev.clientX : ev.clientY;
+          function onMove(mv) {
+            var cur = axis === 'x' ? mv.clientX : mv.clientY;
+            var delta = cur - start;
+            start = cur;
+            onDelta(delta);
+            updateDimsText();
+          }
+          function onUp() {
+            handle.classList.remove('active');
+            document.removeEventListener('mousemove', onMove);
+            document.removeEventListener('mouseup', onUp);
+          }
+          document.addEventListener('mousemove', onMove);
+          document.addEventListener('mouseup', onUp);
+        });
+      }
 
-        if (ids.length === 0) {
-          stack.classList.add('empty');
-          var empty = document.createElement('div');
-          empty.className = 'stack-empty-label';
-          empty.textContent = '(no panels — stack empty)';
-          stack.appendChild(empty);
-          return stack;
+      function buildSideDock(side, topSlot, bottomSlot) {
+        var topId = state.activeInSlot[topSlot];
+        var btmId = state.activeInSlot[bottomSlot];
+        if (!topId && !btmId) return null;
+
+        var dock = document.createElement('div');
+        dock.className = 'side-dock ' + side;
+        dock.style.width = (side === 'left' ? state.sizes.leftWidth : state.sizes.rightWidth) + 'px';
+
+        if (topId && btmId) {
+          var ratio = side === 'left' ? state.sizes.leftRatio : state.sizes.rightRatio;
+          var topFrame = buildPanelFrame(topId, topSlot, ratio + ' 1 0px');
+          var btmFrame = buildPanelFrame(btmId, bottomSlot, (1 - ratio) + ' 1 0px');
+          var split = document.createElement('div');
+          split.className = 'splitter-h';
+          split.title = 'Drag to adjust ' + side + ' vertical split ratio';
+          attachDrag(split, 'y', function (dy) {
+            var total = dock.clientHeight - 4;
+            if (total <= 0) return;
+            var key = side === 'left' ? 'leftRatio' : 'rightRatio';
+            state.sizes[key] = Math.max(0.2, Math.min(0.8, state.sizes[key] + dy / total));
+            topFrame.style.flex = state.sizes[key] + ' 1 0px';
+            btmFrame.style.flex = (1 - state.sizes[key]) + ' 1 0px';
+          });
+          dock.appendChild(topFrame);
+          dock.appendChild(split);
+          dock.appendChild(btmFrame);
+        } else if (topId) {
+          dock.appendChild(buildPanelFrame(topId, topSlot, '1 1 0px'));
+        } else {
+          dock.appendChild(buildPanelFrame(btmId, bottomSlot, '1 1 0px'));
+        }
+        return dock;
+      }
+
+      function buildBottomDock() {
+        var leftId = state.activeInSlot.bottom_left;
+        var rightId = state.activeInSlot.bottom_right;
+        if (!leftId && !rightId) return null;
+
+        var dock = document.createElement('div');
+        dock.className = 'bottom-dock';
+        dock.style.height = state.sizes.bottomHeight + 'px';
+
+        if (leftId && rightId) {
+          var r = state.sizes.bottomRatio;
+          var leftFrame = buildPanelFrame(leftId, 'bottom_left', r + ' 1 0px');
+          var rightFrame = buildPanelFrame(rightId, 'bottom_right', (1 - r) + ' 1 0px');
+          var split = document.createElement('div');
+          split.className = 'splitter-v';
+          split.title = 'Drag to adjust bottom horizontal split ratio';
+          attachDrag(split, 'x', function (dx) {
+            var total = dock.clientWidth - 4;
+            if (total <= 0) return;
+            state.sizes.bottomRatio = Math.max(0.25, Math.min(0.75, state.sizes.bottomRatio + dx / total));
+            leftFrame.style.flex = state.sizes.bottomRatio + ' 1 0px';
+            rightFrame.style.flex = (1 - state.sizes.bottomRatio) + ' 1 0px';
+          });
+          dock.appendChild(leftFrame);
+          dock.appendChild(split);
+          dock.appendChild(rightFrame);
+        } else if (leftId) {
+          dock.appendChild(buildPanelFrame(leftId, 'bottom_left', '1 1 0px'));
+        } else {
+          dock.appendChild(buildPanelFrame(rightId, 'bottom_right', '1 1 0px'));
+        }
+        return dock;
+      }
+
+      function render() {
+        boardBody.replaceChildren();
+        boardBody.appendChild(buildStripe('left'));
+
+        var leftDock = buildSideDock('left', 'left_top', 'left_bottom');
+        if (leftDock) {
+          boardBody.appendChild(leftDock);
+          var leftResize = document.createElement('div');
+          leftResize.className = 'splitter-v';
+          leftResize.title = 'Drag to resize left dock width';
+          attachDrag(leftResize, 'x', function (dx) {
+            state.sizes.leftWidth = Math.max(160, Math.min(360, state.sizes.leftWidth + dx));
+            leftDock.style.width = state.sizes.leftWidth + 'px';
+          });
+          boardBody.appendChild(leftResize);
         }
 
-        ids.forEach(function (id, index) {
-          stack.appendChild(buildPanelFrame(id, placement, collapsedMap, menuOpenId));
-          if (index < ids.length - 1) {
-            var split = document.createElement('div');
-            split.className = 'split-handle';
-            split.setAttribute('aria-hidden', 'true');
-            stack.appendChild(split);
-          }
-        });
+        var center = document.createElement('div');
+        center.className = 'center-col';
+        var ws = document.createElement('div');
+        ws.className = 'workspace';
+        ws.innerHTML =
+          '<strong>Workspace (Terminal Tabs / Split)</strong>' +
+          '<span>Tab 只保留 terminal / new；终端右键「文件传输」直接切换 BottomLeft 的 SFTP 面板</span>';
+        center.appendChild(ws);
 
-        return stack;
+        var bottomDock = buildBottomDock();
+        if (bottomDock) {
+          var btmResize = document.createElement('div');
+          btmResize.className = 'splitter-h';
+          btmResize.title = 'Drag to resize bottom dock height';
+          attachDrag(btmResize, 'y', function (dy) {
+            state.sizes.bottomHeight = Math.max(140, Math.min(360, state.sizes.bottomHeight - dy));
+            bottomDock.style.height = state.sizes.bottomHeight + 'px';
+          });
+          center.appendChild(btmResize);
+          center.appendChild(bottomDock);
+        }
+        boardBody.appendChild(center);
+
+        var rightDock = buildSideDock('right', 'right_top', 'right_bottom');
+        if (rightDock) {
+          var rightResize = document.createElement('div');
+          rightResize.className = 'splitter-v';
+          rightResize.title = 'Drag to resize right dock width';
+          attachDrag(rightResize, 'x', function (dx) {
+            state.sizes.rightWidth = Math.max(160, Math.min(360, state.sizes.rightWidth - dx));
+            rightDock.style.width = state.sizes.rightWidth + 'px';
+          });
+          boardBody.appendChild(rightResize);
+          boardBody.appendChild(rightDock);
+        }
+
+        boardBody.appendChild(buildStripe('right'));
+        updateDimsText();
       }
 
-      function render(stateKey) {
-        var state = STATES[stateKey];
-        var placement = state.placement;
-        var collapsedMap = state.collapsed || {};
-        var leftIds = panelsForSide(placement, 'left');
-        var rightIds = panelsForSide(placement, 'right');
-
-        boardBody.replaceChildren();
-
-        boardBody.appendChild(buildStack('left', leftIds, placement, collapsedMap, state.menuOpen));
-        boardBody.appendChild(Object.assign(document.createElement('div'), { className: 'resize-grip', title: 'resize grip (visual)' }));
-        boardBody.appendChild(Object.assign(document.createElement('div'), {
-          className: 'workspace',
-          textContent: 'Workspace · TabBar+content',
-        }));
-        boardBody.appendChild(Object.assign(document.createElement('div'), { className: 'resize-grip', title: 'resize grip (visual)' }));
-        boardBody.appendChild(buildStack('right', rightIds, placement, collapsedMap, state.menuOpen));
-
-        hudText.textContent = state.hud;
+      function applyPreset(key) {
+        closeFlyout();
+        document.querySelectorAll('.tools [data-preset]').forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-preset') === key ? 'true' : 'false');
+        });
+        state.slotOf = {
+          sessions: 'left_top',
+          sftp: 'bottom_left',
+          transfers: 'bottom_right',
+          tunnels: 'right_top',
+          quickcommands: 'right_bottom',
+        };
+        if (key === 'default') {
+          state.activeInSlot = { left_top: 'sessions', left_bottom: null, right_top: null, right_bottom: null, bottom_left: null, bottom_right: null };
+          setHud('Default — LeftTop: Sessions；Bottom/Right 隐藏（图标条随时点开）');
+        } else if (key === 'sftp-full') {
+          state.activeInSlot = { left_top: 'sessions', left_bottom: null, right_top: null, right_bottom: null, bottom_left: 'sftp', bottom_right: null };
+          setHud('SFTP Bottom (Full) — BottomLeft 单开，自动占满整个底部宽度（Local | Remote 双栏）');
+        } else if (key === 'bottom-split') {
+          state.activeInSlot = { left_top: 'sessions', left_bottom: null, right_top: null, right_bottom: null, bottom_left: 'sftp', bottom_right: 'transfers' };
+          setHud('Bottom Split — BottomLeft (SFTP) + BottomRight (Transfers) 左右并排分栏');
+        } else if (key === 'left-right-split') {
+          state.slotOf.tunnels = 'left_bottom';
+          state.activeInSlot = { left_top: 'sessions', left_bottom: 'tunnels', right_top: null, right_bottom: 'quickcommands', bottom_left: 'sftp', bottom_right: null };
+          setHud('Left Split (Sessions + Tunnels) · RightBottom 单开占满右高 · BottomLeft (SFTP)');
+        } else if (key === 'menu-open') {
+          state.activeInSlot = { left_top: 'sessions', left_bottom: null, right_top: null, right_bottom: null, bottom_left: 'sftp', bottom_right: null };
+          render();
+          var r = boardBody.getBoundingClientRect();
+          openMoveMenu('sftp', r.left + 520, r.top + 380);
+          setHud('Move Menu Open — 可将面板移至 6 个槽位或直接拖拽图标');
+          return;
+        }
+        render();
       }
 
-      radios.forEach(function (radio) {
-        radio.addEventListener('change', function () {
-          if (radio.checked) {
-            render(radio.value);
-          }
-        });
+      document.querySelectorAll('.tools [data-preset]').forEach(function (btn) {
+        btn.addEventListener('click', function () { applyPreset(btn.getAttribute('data-preset')); });
+      });
+      document.addEventListener('click', function (ev) {
+        if (!ev.target.closest('#flyout')) closeFlyout();
+      });
+      document.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape') closeFlyout();
       });
 
-      render('default');
+      applyPreset('sftp-full');
     })();
   </script>
-<script src="../_proto.js"></script>
-<script>enableProtoThemeToggle();</script>
+  <script src="../_proto.js"></script>
+  <script>enableProtoThemeToggle();</script>
 </body>
 </html>

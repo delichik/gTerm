@@ -24,6 +24,7 @@ use super::shell_inbox::{ShellCommand, ShellInbox};
 use super::shell_ipc::{capture_terminal_snapshot, projection_json, ShellRegistry};
 use super::shell_jobs::{ShellJob, ShellJobInbox};
 use super::spawn::spawn_mcp_daemon;
+use super::HostWakeup;
 
 /// Which role a tracked child process plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,8 @@ pub struct HostService {
     shell_inbox: ShellInbox,
     /// Shell IPC jobs (UiCall / tick / attach) drained on the Host loop.
     shell_jobs: ShellJobInbox,
+    /// Condvar wakeup shared with all inboxes to wake the supervisor loop immediately.
+    wakeup: HostWakeup,
     /// Attached Shell processes and aggregated window counts.
     shell_registry: ShellRegistry,
     /// True while a GUI Shell spawn is in flight (avoids spawning duplicates for
@@ -83,7 +86,7 @@ pub struct HostService {
     bridge: Option<HostBridgeHandle>,
     /// Fingerprint of the running MCP daemon child (`bind`, port, token, api_key).
     mcp_daemon_fingerprint: Option<(String, u16, String, String)>,
-    /// Last failed MCP daemon fingerprint so the 5ms supervisor tick does not
+    /// Last failed MCP daemon fingerprint so the supervisor tick does not
     /// respawn-loop until Settings changes or MCP is toggled.
     mcp_failed_fingerprint: Option<(String, u16, String, String)>,
     /// Connect-job receiver when Host owns the worker (out-of-process Host).
@@ -113,9 +116,10 @@ impl HostService {
             }
         };
 
-        let mcp_inbox = McpInbox::new();
-        let shell_inbox = ShellInbox::new();
-        let shell_jobs = ShellJobInbox::new();
+        let wakeup = HostWakeup::new();
+        let mcp_inbox = McpInbox::with_wakeup(wakeup.clone());
+        let shell_inbox = ShellInbox::with_wakeup(wakeup.clone());
+        let shell_jobs = ShellJobInbox::with_wakeup(wakeup.clone());
         let bridge = match super::bridge::start_host_bridge(
             config_dir.clone(),
             generation,
@@ -167,6 +171,7 @@ impl HostService {
             mcp_inbox,
             shell_inbox,
             shell_jobs,
+            wakeup,
             shell_registry: ShellRegistry::new(),
             shell_spawn_pending: false,
             shell_spawn_failed: false,
@@ -177,6 +182,11 @@ impl HostService {
             connect_job_rx: Some(connect_job_rx),
             sftp_job_rx: Some(sftp_job_rx),
         })))
+    }
+
+    #[must_use]
+    pub fn wakeup(&self) -> HostWakeup {
+        self.wakeup.clone()
     }
 
     #[must_use]
@@ -217,22 +227,31 @@ impl HostService {
         self.drain_shell_inbox()?;
         {
             let mut runtime = self.runtime.borrow_mut();
-            self.mcp_inbox.drain(&mut runtime);
+            let mut dirty = self.mcp_inbox.drain(&mut runtime);
             if let Some(rx) = self.connect_job_rx.as_ref() {
                 while let Ok(message) = rx.try_recv() {
                     let _ = runtime.apply_connect_job_message(message);
+                    dirty = true;
                 }
             }
             // 兜底：卡死的后台连接任务不能把会话永远留在 "Connecting"。
-            let _ = runtime.expire_stalled_connect_jobs();
+            if runtime.expire_stalled_connect_jobs() {
+                dirty = true;
+            }
             if let Some(rx) = self.sftp_job_rx.as_ref() {
                 while let Ok(message) = rx.try_recv() {
                     let _ = runtime.apply_sftp_job_message(message);
+                    dirty = true;
                 }
             }
             // Probe/listing work is submitted to the off-thread SFTP worker;
             // this tick only drains and applies what came back.
-            let _ = runtime.pump_sftp_control();
+            if runtime.pump_sftp_control() {
+                dirty = true;
+            }
+            if dirty {
+                runtime.mark_ui_dirty();
+            }
             let pending = std::mem::take(&mut runtime.pending_session_workers);
             drop(runtime);
             for worker in pending {
@@ -457,6 +476,14 @@ impl HostService {
                                 | "main_window_id"
                                 | "window_of_tab"
                                 | "auto_copy_terminal_selection"
+                                | "send_active_terminal_key_fast"
+                                | "scroll_active_terminal_fast"
+                                | "scroll_active_terminal_to_bottom_fast"
+                                | "scroll_active_terminal_to_line_fast"
+                                | "begin_active_terminal_selection_at_fast"
+                                | "update_active_terminal_selection_at_fast"
+                                | "finish_active_terminal_selection_fast"
+                                | "select_word_in_active_terminal_at_fast"
                         )
                     {
                         runtime.mark_ui_dirty();
@@ -482,9 +509,9 @@ impl HostService {
                                 dirty = true;
                             }
                         }
-                        match runtime.poll_all_terminal_outputs() {
-                            Ok(Some(_)) => dirty = true,
-                            Ok(None) => {}
+                        match runtime.poll_all_terminal_outputs_dirty() {
+                            Ok(true) => dirty = true,
+                            Ok(false) => {}
                             Err(error) => {
                                 tracing::warn!(error = %error, "host terminal poll failed");
                             }
@@ -500,6 +527,11 @@ impl HostService {
                             dirty = true;
                         }
                         if runtime.pump_login_script() {
+                            dirty = true;
+                        }
+                        if runtime.pending_remote_edit.is_some()
+                            || runtime.is_sftp_listing_loading()
+                        {
                             dirty = true;
                         }
                         if runtime.take_ui_dirty() {

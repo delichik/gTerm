@@ -1,0 +1,314 @@
+// Modeless Find tool window (Xshell style): allows interacting with the main
+// window and other windows while open. Supports case sensitivity, whole word,
+// regex, Up/Down direction, and searching across all open tabs.
+
+import { Theme } from "../theme.slint";
+import { WinButton, WinCheckBox, WinRadio } from "../components/basic/controls.slint";
+import { WinTextInput } from "../components/basic/text_input.slint";
+import { FindAcrossMatchRow } from "../components/find_across_panel.slint";
+import { ToolWindowChrome } from "../components/tool_window_chrome.slint";
+
+export component FindWindow inherits Window {
+    title: @tr("Find");
+    no-frame: true;
+    resize-border-width: 0px;
+    preferred-width: 460px;
+    min-width: 460px;
+    max-width: 460px;
+    preferred-height: root.search-across ? 420px : 268px;
+    min-height: root.search-across ? 420px : 268px;
+    max-height: root.search-across ? 420px : 268px;
+    background: Theme.window-background;
+    default-font-size: Theme.font-body;
+    default-font-family: Theme.font-ui;
+
+    in-out property <string> query-text: "";
+    in-out property <bool> match-case: false;
+    in-out property <bool> whole-word: false;
+    in-out property <bool> use-regex: false;
+    in-out property <bool> search-across: false;
+    /// Direction: true = Up (previous match), false = Down (next match).
+    in-out property <bool> search-up: false;
+    in property <string> summary-text: "";
+    in property <string> error-text: "";
+    in property <[FindAcrossMatchRow]> across-rows: [];
+    in property <int> across-selected-index: -1;
+    in-out property <bool> native_title_drag: false;
+
+    callback dismiss();
+    callback title_drag_requested();
+    callback find-text(string);
+    callback find-next();
+    callback find-prev();
+    callback match-case-changed(bool);
+    callback whole-word-changed(bool);
+    callback regex-changed(bool);
+    callback across-changed(bool);
+    callback activate-across-match(int);
+
+    function trigger-find() {
+        root.find-text(root.query-text);
+        if (root.query-text != "") {
+            if (root.search-up) {
+                root.find-prev();
+            } else {
+                root.find-next();
+            }
+        }
+    }
+
+    dialog_scope := FocusScope {
+        width: parent.width;
+        height: parent.height;
+
+        key-pressed(event) => {
+            if (event.text == "\u{001b}") {
+                root.dismiss();
+                return accept;
+            }
+            if (event.text == Key.F3) {
+                if (event.modifiers.shift) {
+                    root.find-prev();
+                } else {
+                    root.find-next();
+                }
+                return accept;
+            }
+            return reject;
+        }
+
+        ToolWindowChrome {
+            width: parent.width;
+            height: parent.height;
+            title-text: @tr("Find");
+            native-title-drag: root.native_title_drag;
+            close-requested => { root.dismiss(); }
+            title-drag-requested => { root.title_drag_requested(); }
+
+            VerticalLayout {
+                vertical-stretch: 1;
+                spacing: Theme.spacing-12;
+
+                // Row 1: Find what
+                HorizontalLayout {
+                    vertical-stretch: 0;
+                    spacing: Theme.spacing-8;
+
+                    Text {
+                        text: @tr("Find what:");
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-body;
+                        vertical-alignment: center;
+                        wrap: no-wrap;
+                    }
+
+                    query_input := WinTextInput {
+                        horizontal-stretch: 1;
+                        consume-escape: true;
+                        text <=> root.query-text;
+                        placeholder-text: root.use-regex
+                            ? @tr("Regex (Rust syntax)")
+                            : @tr("Search terminal text");
+                        edited => { root.find-text(self.text); }
+                        accepted => { root.trigger-find(); }
+                        cancelled => { root.dismiss(); }
+                    }
+                }
+
+                // Row 2: Options (left) + Direction & Buttons (right) — Xshell layout
+                HorizontalLayout {
+                    vertical-stretch: 0;
+                    spacing: Theme.spacing-16;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Theme.spacing-4;
+                        alignment: start;
+
+                        WinCheckBox {
+                            text: @tr("Match case");
+                            accessible-name: @tr("Match case");
+                            checked <=> root.match-case;
+                            toggled => { root.match-case-changed(root.match-case); }
+                        }
+
+                        WinCheckBox {
+                            text: @tr("Match whole word");
+                            accessible-name: @tr("Match whole word");
+                            checked <=> root.whole-word;
+                            toggled => { root.whole-word-changed(root.whole-word); }
+                        }
+
+                        WinCheckBox {
+                            text: @tr("Regular expression");
+                            accessible-name: @tr("Regular expression");
+                            checked <=> root.use-regex;
+                            toggled => { root.regex-changed(root.use-regex); }
+                        }
+
+                        WinCheckBox {
+                            text: @tr("Search across all tabs");
+                            accessible-name: @tr("Search across all tabs");
+                            checked <=> root.search-across;
+                            toggled => { root.across-changed(root.search-across); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        width: 156px;
+                        spacing: Theme.spacing-8;
+                        alignment: start;
+
+                        // Direction box (Up / Down)
+                        Rectangle {
+                            background: Theme.card-fill;
+                            border-width: 1px;
+                            border-color: Theme.card-stroke;
+                            border-radius: Theme.radius-control;
+
+                            VerticalLayout {
+                                padding: Theme.spacing-8;
+                                spacing: Theme.spacing-4;
+
+                                Text {
+                                    text: @tr("Direction");
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-caption;
+                                    font-weight: Theme.weight-semibold;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.spacing-8;
+
+                                    WinRadio {
+                                        text: @tr("Up");
+                                        accessible-name: @tr("Up");
+                                        checked: root.search-up;
+                                        toggled => { root.search-up = true; }
+                                    }
+
+                                    WinRadio {
+                                        text: @tr("Down");
+                                        accessible-name: @tr("Down");
+                                        checked: !root.search-up;
+                                        toggled => { root.search-up = false; }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.spacing-8;
+
+                            WinButton {
+                                horizontal-stretch: 1;
+                                text: @tr("Find");
+                                accent: true;
+                                enabled: root.query-text != "";
+                                clicked => { root.trigger-find(); }
+                            }
+
+                            WinButton {
+                                text: @tr("Close");
+                                clicked => { root.dismiss(); }
+                            }
+                        }
+                    }
+                }
+
+                // Status / match count / regex error line
+                Text {
+                    vertical-stretch: 0;
+                    text: root.error-text != "" ? root.error-text : root.summary-text;
+                    color: root.error-text != "" ? Theme.critical : Theme.text-secondary;
+                    font-size: Theme.font-caption;
+                    wrap: no-wrap;
+                    overflow: elide;
+                }
+
+                // Cross-tab matches list (visible when "Search across all tabs" is checked)
+                if root.search-across : Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    background: Theme.card-fill;
+                    border-width: 1px;
+                    border-color: Theme.card-stroke;
+                    border-radius: Theme.radius-control;
+                    clip: true;
+
+                    if root.across-rows.length == 0 : Text {
+                        text: root.query-text == ""
+                            ? @tr("Enter text to search across all open tabs.")
+                            : @tr("No matches in any open tab.");
+                        color: Theme.text-tertiary;
+                        font-size: Theme.font-caption;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    if root.across-rows.length > 0 : across_flick := Flickable {
+                        width: parent.width;
+                        height: parent.height;
+                        content-width: self.width;
+                        content-height: across_list.preferred-height;
+
+                        across_list := VerticalLayout {
+                            padding: Theme.spacing-4;
+                            spacing: 2px;
+
+                            for row[idx] in root.across-rows : Rectangle {
+                                height: 40px;
+                                border-radius: Theme.radius-control;
+                                background: idx == root.across-selected-index
+                                    ? Theme.subtle-selected
+                                    : (row_touch.has-hover ? Theme.subtle-hover : transparent);
+
+                                row_touch := TouchArea {
+                                    clicked => { root.activate-across-match(idx); }
+                                }
+
+                                VerticalLayout {
+                                    padding-left: Theme.spacing-8;
+                                    padding-right: Theme.spacing-8;
+                                    padding-top: Theme.spacing-4;
+                                    padding-bottom: Theme.spacing-4;
+                                    spacing: 2px;
+
+                                    HorizontalLayout {
+                                        spacing: Theme.spacing-8;
+                                        Text {
+                                            text: row.title;
+                                            color: Theme.text-primary;
+                                            font-size: Theme.font-caption;
+                                            font-weight: Theme.weight-semibold;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: "\{row.match-count}";
+                                            color: Theme.text-tertiary;
+                                            font-size: Theme.font-caption;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: row.snippet;
+                                        color: Theme.text-secondary;
+                                        font-family: Theme.font-mono;
+                                        font-size: Theme.font-caption;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public function focus-query() {
+        query_input.focus-input();
+    }
+}

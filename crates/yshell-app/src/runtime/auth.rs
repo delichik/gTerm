@@ -56,13 +56,27 @@ impl AppRuntime {
             .0
             .get(&SecretRef::new(secret_key))
             .map_err(AppError::from_error)?;
-        let value = secret.expose_secret();
-        if value.is_empty() {
+        let raw = secret.expose_secret();
+        if raw.is_empty() {
             return Err(AppError::new(format!(
                 "the saved secret `{secret_key}` is empty; re-enter it in the session editor"
             )));
         }
-        Ok(value.to_owned())
+        if yshell_secret::is_encrypted_envelope(raw) {
+            let password = self
+                .security_state
+                .read_encryption_password(&self.config_dir)?;
+            let plaintext = yshell_secret::decrypt_secret_envelope(&password, secret_key, raw)
+                .map_err(AppError::from_error)?;
+            if plaintext.is_empty() {
+                return Err(AppError::new(format!(
+                    "the saved secret `{secret_key}` is empty; re-enter it in the session editor"
+                )));
+            }
+            Ok(plaintext)
+        } else {
+            Ok(raw.to_owned())
+        }
     }
 
     pub(crate) fn resolve_secret_value_with_override(
@@ -82,10 +96,93 @@ impl AppRuntime {
                 "saving secret `{secret_key}` requires an enabled secret store"
             ))
         })?;
+        let password = self
+            .security_state
+            .resolve_or_create_encryption_password(&self.config_dir)?;
+        let encrypted = yshell_secret::encrypt_secret_envelope(&password, secret_key, value)
+            .map_err(AppError::from_error)?;
         keychain
             .0
-            .put(SecretRef::new(secret_key), value.into())
+            .put(SecretRef::new(secret_key), encrypted.into())
             .map_err(AppError::from_error)
+    }
+
+    /// Collects every secret reference owned by managed private keys, auth profiles, and saved sessions.
+    pub(crate) fn all_known_secret_refs(&self) -> Vec<String> {
+        let mut refs = Vec::new();
+        for key in &self.config_document.keys {
+            let material_ref = if key.secret_ref.trim().is_empty() {
+                key_secret_ref(&key.id, KeySecretKind::Material)
+            } else {
+                key.secret_ref.clone()
+            };
+            refs.push(material_ref);
+            refs.push(key_passphrase_secret_ref(key));
+            refs.push(key_secret_ref(&key.id, KeySecretKind::Passphrase));
+        }
+        for folder in &self.config_document.folders {
+            collect_folder_secret_refs(folder, &mut refs);
+        }
+        for profile in self.config_document.auth_profiles.values() {
+            collect_auth_secret_refs(profile, &mut refs);
+        }
+        for proxy in self.config_document.proxy_profiles.values() {
+            if let Some(secret_key) = proxy
+                .password_secret_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+            {
+                refs.push(secret_key.to_owned());
+            }
+        }
+        refs.sort();
+        refs.dedup();
+        refs
+    }
+
+    /// Re-encrypts all existing stored secrets from `old_password` (if any) to `new_password`.
+    pub(crate) fn reencrypt_stored_secrets(
+        &self,
+        old_password: Option<&str>,
+        new_password: &str,
+    ) -> AppResult<()> {
+        let Some(keychain) = self.keychain.as_ref() else {
+            return Ok(());
+        };
+        for secret_key in self.all_known_secret_refs() {
+            let raw = match keychain.0.get(&SecretRef::new(&secret_key)) {
+                Ok(secret) => secret.expose_secret().to_owned(),
+                Err(yshell_secret::SecretError::NotFound(_)) => continue,
+                Err(error) => return Err(AppError::from_error(error)),
+            };
+            let plaintext = if yshell_secret::is_encrypted_envelope(&raw) {
+                let Some(old_pw) = old_password else {
+                    continue;
+                };
+                yshell_secret::decrypt_secret_envelope(old_pw, &secret_key, &raw)
+                    .map_err(AppError::from_error)?
+            } else {
+                raw
+            };
+            let encrypted =
+                yshell_secret::encrypt_secret_envelope(new_password, &secret_key, &plaintext)
+                    .map_err(AppError::from_error)?;
+            keychain
+                .0
+                .put(SecretRef::new(&secret_key), encrypted.into())
+                .map_err(AppError::from_error)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes all stored secrets on master password Reset.
+    pub(crate) fn clear_all_stored_secrets(&self) {
+        let Some(keychain) = self.keychain.as_ref() else {
+            return;
+        };
+        for secret_key in self.all_known_secret_refs() {
+            let _ = keychain.0.delete(&SecretRef::new(&secret_key));
+        }
     }
 
     pub(crate) fn delete_secret_value(&self, secret_key: &str) -> AppResult<()> {
@@ -144,13 +241,16 @@ impl AppRuntime {
         profile: &KeyProfile,
         used_by: &BTreeMap<String, Vec<String>>,
     ) -> PrivateKeyEntryInfo {
-        let material_ref = key_secret_ref(&profile.id, KeySecretKind::Material);
-        let passphrase_ref = key_secret_ref(&profile.id, KeySecretKind::Passphrase);
         let material_ref = if profile.secret_ref.trim().is_empty() {
-            material_ref
+            key_secret_ref(&profile.id, KeySecretKind::Material)
         } else {
             profile.secret_ref.clone()
         };
+        let passphrase_ref = key_passphrase_secret_ref(profile);
+        let passphrase_stored = self.secret_value_exists(&passphrase_ref)
+            || (profile.passphrase_secret_ref.is_some()
+                && self
+                    .secret_value_exists(&key_secret_ref(&profile.id, KeySecretKind::Passphrase)));
         PrivateKeyEntryInfo {
             id: profile.id.clone(),
             label: profile.label.clone(),
@@ -160,7 +260,7 @@ impl AppRuntime {
             comment: profile.comment.clone().unwrap_or_default(),
             secret_ref: material_ref.clone(),
             material_present: self.secret_value_exists(&material_ref),
-            passphrase_stored: self.secret_value_exists(&passphrase_ref),
+            passphrase_stored,
             used_by: used_by.get(&profile.id).cloned().unwrap_or_default(),
         }
     }
@@ -187,18 +287,19 @@ impl AppRuntime {
             .map_err(|error| AppError::new(format!("import failed: {}", error.message())))?;
         let passphrase = passphrase.filter(|value| !value.is_empty());
         let key_id = self.allocate_private_key_id();
-        let material_ref = key_secret_ref(&key_id, KeySecretKind::Material);
-        let passphrase_ref = key_secret_ref(&key_id, KeySecretKind::Passphrase);
+        let material_ref = yshell_config::generate_opaque_id("secret");
         self.store_secret_value(&material_ref, material)?;
-        if remember_passphrase {
+        let passphrase_secret_ref = if remember_passphrase {
             if let Some(passphrase) = passphrase {
+                let passphrase_ref = yshell_config::generate_opaque_id("secret");
                 self.store_secret_value(&passphrase_ref, passphrase)?;
+                Some(passphrase_ref)
             } else {
-                let _ = self.delete_secret_value(&passphrase_ref);
+                None
             }
         } else {
-            let _ = self.delete_secret_value(&passphrase_ref);
-        }
+            None
+        };
         let base_label = private_key_label(label, &parsed.comment, &key_id);
         let unique_label = self.allocate_unique_key_label(&base_label);
         let profile = KeyProfile {
@@ -208,6 +309,7 @@ impl AppRuntime {
             fingerprint: parsed.fingerprint.clone(),
             public_key: parsed.public_key.clone(),
             secret_ref: material_ref,
+            passphrase_secret_ref,
             comment: if parsed.comment.is_empty() {
                 None
             } else {
@@ -231,6 +333,7 @@ impl AppRuntime {
         let entry = self
             .private_key_entry(key_id)
             .ok_or_else(|| AppError::new(format!("managed key `{key_id}` was not found")))?;
+        let stored_profile = self.config_document.find_key(key_id).cloned();
         if !entry.used_by.is_empty() && !force {
             return Err(AppError::new(format!(
                 "managed key `{}` is still used by {} saved session(s): {}. Reassign those sessions first, or confirm removal.",
@@ -245,9 +348,23 @@ impl AppRuntime {
             entry.secret_ref.clone()
         };
         self.delete_secret_value(&material_ref)?;
-        let passphrase_ref = key_secret_ref(key_id, KeySecretKind::Passphrase);
-        if passphrase_ref != material_ref {
-            self.delete_secret_value(&passphrase_ref)?;
+        if let Some(passphrase_ref) = stored_profile
+            .as_ref()
+            .and_then(|profile| profile.passphrase_secret_ref.as_deref())
+            .filter(|value| !value.trim().is_empty())
+        {
+            if passphrase_ref != material_ref {
+                self.delete_secret_value(passphrase_ref)?;
+            }
+        }
+        let legacy_passphrase_ref = key_secret_ref(key_id, KeySecretKind::Passphrase);
+        if legacy_passphrase_ref != material_ref
+            && stored_profile
+                .as_ref()
+                .and_then(|profile| profile.passphrase_secret_ref.as_deref())
+                != Some(legacy_passphrase_ref.as_str())
+        {
+            self.delete_secret_value(&legacy_passphrase_ref)?;
         }
         self.key_catalog
             .delete_key(key_id)
@@ -290,6 +407,11 @@ impl AppRuntime {
         if passphrase.is_empty() {
             return Err(AppError::new("a passphrase to remember must not be empty"));
         }
+        let mut profile = self
+            .config_document
+            .find_key(key_id)
+            .cloned()
+            .ok_or_else(|| AppError::new(format!("managed key `{key_id}` was not found")))?;
         let material = self.private_key_material(key_id)?;
         parse_private_key_material(&material, Some(passphrase)).map_err(|error| {
             AppError::new(format!(
@@ -297,10 +419,17 @@ impl AppRuntime {
                 error.message()
             ))
         })?;
-        self.store_secret_value(
-            &key_secret_ref(key_id, KeySecretKind::Passphrase),
-            passphrase,
-        )?;
+        let passphrase_ref = profile
+            .passphrase_secret_ref
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| yshell_config::generate_opaque_id("secret"));
+        self.store_secret_value(&passphrase_ref, passphrase)?;
+        profile.passphrase_secret_ref = Some(passphrase_ref);
+        self.key_catalog
+            .save_key(profile)
+            .map_err(AppError::from_error)?;
+        self.config_document.keys = self.key_catalog.to_vec();
         self.private_key_entry(key_id)
             .ok_or_else(|| AppError::new(format!("managed key `{key_id}` was not found")))
     }
@@ -310,7 +439,27 @@ impl AppRuntime {
         &mut self,
         key_id: &str,
     ) -> AppResult<PrivateKeyEntryInfo> {
-        self.delete_secret_value(&key_secret_ref(key_id, KeySecretKind::Passphrase))?;
+        let mut profile = self
+            .config_document
+            .find_key(key_id)
+            .cloned()
+            .ok_or_else(|| AppError::new(format!("managed key `{key_id}` was not found")))?;
+        if let Some(passphrase_ref) = profile
+            .passphrase_secret_ref
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            self.delete_secret_value(passphrase_ref)?;
+        }
+        let legacy_passphrase_ref = key_secret_ref(key_id, KeySecretKind::Passphrase);
+        if profile.passphrase_secret_ref.as_deref() != Some(legacy_passphrase_ref.as_str()) {
+            self.delete_secret_value(&legacy_passphrase_ref)?;
+        }
+        profile.passphrase_secret_ref = None;
+        self.key_catalog
+            .save_key(profile)
+            .map_err(AppError::from_error)?;
+        self.config_document.keys = self.key_catalog.to_vec();
         self.private_key_entry(key_id)
             .ok_or_else(|| AppError::new(format!("managed key `{key_id}` was not found")))
     }
@@ -335,6 +484,12 @@ impl AppRuntime {
     /// 已保存的口令（未保存时 `None`；不报错）。
     #[must_use]
     pub(crate) fn private_key_passphrase(&self, key_id: &str) -> Option<String> {
+        if let Some(profile) = self.config_document.find_key(key_id) {
+            let passphrase_ref = key_passphrase_secret_ref(profile);
+            if let Ok(passphrase) = self.resolve_secret_value(&passphrase_ref) {
+                return Some(passphrase);
+            }
+        }
         self.resolve_secret_value(&key_secret_ref(key_id, KeySecretKind::Passphrase))
             .ok()
     }
@@ -412,15 +567,13 @@ impl AppRuntime {
         Ok(AuthorizedKeysDeployment::new(public_key))
     }
 
-    /// 下一个稳定的托管 key id（`key-1`、`key-2`…，避免与现有 id 冲突）。
+    /// 下一个稳定的托管 key id（`key-<digits>`，避免与现有 id 冲突）。
     fn allocate_private_key_id(&self) -> String {
-        let mut next = self.config_document.keys.len() + 1;
         loop {
-            let candidate = format!("key-{next}");
+            let candidate = yshell_config::generate_opaque_id("key");
             if self.config_document.find_key(&candidate).is_none() {
                 return candidate;
             }
-            next += 1;
         }
     }
 
@@ -447,10 +600,7 @@ fn collect_key_usage(
     used_by: &mut BTreeMap<String, Vec<String>>,
 ) {
     for session in &folder.sessions {
-        let Some(auth_id) = session.auth_profile_id.as_deref() else {
-            continue;
-        };
-        let Some(auth) = document.auth_profiles.get(auth_id) else {
+        let Some(auth) = document.resolve_session_own_auth(session) else {
             continue;
         };
         let Some(key_id) = auth.method.private_key_id() else {
@@ -463,6 +613,44 @@ fn collect_key_usage(
     }
     for child in &folder.folders {
         collect_key_usage(child, document, used_by);
+    }
+}
+
+pub(crate) fn collect_auth_secret_refs(
+    profile: &yshell_config::AuthProfile,
+    refs: &mut Vec<String>,
+) {
+    match &profile.method {
+        yshell_config::AuthMethod::Password { secret_key }
+        | yshell_config::AuthMethod::KeyboardInteractive { secret_key }
+            if !secret_key.trim().is_empty() =>
+        {
+            refs.push(secret_key.clone());
+        }
+        yshell_config::AuthMethod::PrivateKey {
+            passphrase_secret_key: Some(secret_key),
+            ..
+        } if !secret_key.trim().is_empty() => {
+            refs.push(secret_key.clone());
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_folder_secret_refs(
+    folder: &yshell_config::FolderProfile,
+    refs: &mut Vec<String>,
+) {
+    if let Some(auth) = &folder.auth {
+        collect_auth_secret_refs(auth, refs);
+    }
+    for session in &folder.sessions {
+        if let Some(auth) = &session.auth {
+            collect_auth_secret_refs(auth, refs);
+        }
+    }
+    for child in &folder.folders {
+        collect_folder_secret_refs(child, refs);
     }
 }
 
@@ -516,6 +704,14 @@ pub(crate) fn key_secret_ref(key_id: &str, kind: KeySecretKind) -> String {
         KeySecretKind::Passphrase => "passphrase",
     };
     format!("local://yshell/keys/{key_id}/{suffix}")
+}
+
+fn key_passphrase_secret_ref(profile: &KeyProfile) -> String {
+    profile
+        .passphrase_secret_ref
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| key_secret_ref(&profile.id, KeySecretKind::Passphrase))
 }
 
 /// 私钥解析/派生结果（导入、"测试"、连接路径共用）。
@@ -3012,19 +3208,16 @@ mod tests {
             .import_private_key("Work key", ED25519_PLAIN, None, false)
             .expect("import");
 
-        assert_eq!(entry.id, "key-1");
+        assert!(entry.id.starts_with("key-"));
         assert_eq!(entry.label, "Work key");
         assert_eq!(entry.algorithm, "ssh-ed25519");
         assert_eq!(entry.fingerprint, ED25519_PLAIN_FINGERPRINT);
         assert!(entry.material_present);
         assert!(!entry.passphrase_stored);
         assert!(entry.used_by.is_empty());
-        assert_eq!(
-            entry.secret_ref,
-            key_secret_ref("key-1", KeySecretKind::Material)
-        );
+        assert!(entry.secret_ref.starts_with("secret-"));
 
-        let material = runtime.private_key_material("key-1").expect("material");
+        let material = runtime.private_key_material(&entry.id).expect("material");
         assert_eq!(material, ED25519_PLAIN.trim());
 
         // 元数据落在 keys/<label>.toml；私钥材料只在 keychain。
@@ -3043,7 +3236,7 @@ mod tests {
             .load_or_recover()
             .expect("reload")
             .document;
-        let stored = reloaded.find_key("key-1").expect("persisted key");
+        let stored = reloaded.find_key(&entry.id).expect("persisted key");
         assert_eq!(stored.label, "Work key");
         assert_eq!(stored.public_key, ED25519_PLAIN_PUBLIC);
 
@@ -3182,7 +3375,7 @@ mod tests {
         let path = runtime
             .materialize_private_key_file(&entry.id)
             .expect("materialize");
-        assert!(path.ends_with("keys/key-1.key"));
+        assert!(path.ends_with(format!("keys/{}.key", entry.id)));
         assert_eq!(
             fs::read_to_string(&path).expect("read"),
             ED25519_PLAIN.trim()

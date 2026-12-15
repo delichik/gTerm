@@ -13,7 +13,6 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -23,8 +22,8 @@ use crate::{
         name_collides, names_equal_ignore_case, sanitize_entry_name, validate_entry_name, NameError,
     },
     schema::{
-        AppearanceProfile, FolderProfile, LoggingProfile, LoginScriptProfile, SessionProfile,
-        SftpProfile, TerminalProfile, TunnelProfile,
+        AppearanceProfile, AuthProfile, FolderProfile, LoggingProfile, LoginScriptProfile,
+        SessionProfile, SftpProfile, TerminalProfile, TunnelProfile,
     },
 };
 
@@ -95,6 +94,8 @@ struct FolderMetaFile {
     pub logging: Option<LoggingProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<AppearanceProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,6 +238,37 @@ impl SessionTreeStore {
         let folder = find_folder(folders, folder_id)
             .ok_or_else(|| SessionTreeError::NotFound(folder_id.to_owned()))?;
         self.write_folder_meta(&path, folder)
+    }
+
+    /// Renames a folder on disk and in memory (rejects duplicate sibling names).
+    pub fn rename_folder(
+        &self,
+        folders: &mut [FolderProfile],
+        folder_id: &str,
+        new_name: &str,
+    ) -> Result<PathBuf, SessionTreeError> {
+        let validated = validate_entry_name(new_name)?;
+        let old_path = self.path_for_folder(folders, folder_id)?;
+        let parent_dir = old_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.root.clone());
+        let new_path = parent_dir.join(&validated);
+        if old_path != new_path && new_path.exists() {
+            return Err(SessionTreeError::Ambiguous(format!(
+                "a folder named `{validated}` already exists"
+            )));
+        }
+        if old_path != new_path && old_path.exists() {
+            fs::rename(&old_path, &new_path)?;
+        } else {
+            fs::create_dir_all(&new_path)?;
+        }
+        let folder = find_folder_mut(folders, folder_id)
+            .ok_or_else(|| SessionTreeError::NotFound(folder_id.to_owned()))?;
+        folder.name = validated;
+        self.write_folder_meta(&new_path, folder)?;
+        Ok(new_path)
     }
 
     /// Writes (or renames) a session file under its parent folder.
@@ -421,6 +453,7 @@ impl SessionTreeStore {
             terminal: folder.terminal.clone(),
             logging: folder.logging.clone(),
             appearance: folder.appearance.clone(),
+            auth: folder.auth.clone(),
             auth_profile_id: folder.auth_profile_id.clone(),
             proxy_profile_id: folder.proxy_profile_id.clone(),
             sftp: folder.sftp.clone(),
@@ -478,6 +511,7 @@ impl SessionTreeStore {
                         terminal: None,
                         logging: None,
                         appearance: None,
+                        auth: None,
                         auth_profile_id: None,
                         proxy_profile_id: None,
                         sftp: None,
@@ -493,6 +527,7 @@ impl SessionTreeStore {
                 terminal: None,
                 logging: None,
                 appearance: None,
+                auth: None,
                 auth_profile_id: None,
                 proxy_profile_id: None,
                 sftp: None,
@@ -556,6 +591,7 @@ impl SessionTreeStore {
             terminal: meta.terminal,
             logging: meta.logging,
             appearance: meta.appearance,
+            auth: meta.auth,
             auth_profile_id: meta.auth_profile_id,
             proxy_profile_id: meta.proxy_profile_id,
             sftp: meta.sftp,
@@ -583,42 +619,12 @@ fn load_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     toml::from_str(&input).map_err(|error| format!("failed to parse {}: {error}", path.display()))
 }
 
-fn synthesize_folder_id(name: &str) -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let stem = sanitize_id_stem(name);
-    format!("folder-{stem}-{millis}")
+fn synthesize_folder_id(_name: &str) -> String {
+    crate::ids::generate_opaque_id("folder")
 }
 
-fn synthesize_session_id(name: &str) -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let stem = sanitize_id_stem(name);
-    format!("saved-{stem}-{millis}")
-}
-
-fn sanitize_id_stem(name: &str) -> String {
-    let stem = name
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_owned();
-    if stem.is_empty() {
-        "item".to_owned()
-    } else {
-        stem
-    }
+fn synthesize_session_id(_name: &str) -> String {
+    crate::ids::generate_opaque_id("saved-session")
 }
 
 fn folder_name_segments(folders: &[FolderProfile], folder_id: &str) -> Option<Vec<String>> {
@@ -720,7 +726,7 @@ fn remove_folder(folders: &mut Vec<FolderProfile>, id: &str) -> Option<FolderPro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{LoginStep, LoginStepAction, TunnelForward, TunnelForwardKind};
+    use crate::schema::{AuthMethod, LoginStep, LoginStepAction, TunnelForward, TunnelForwardKind};
     use tempfile::TempDir;
 
     fn sample_tree() -> Vec<FolderProfile> {
@@ -801,6 +807,50 @@ mod tests {
             "login"
         );
         assert_eq!(folder.sessions[0].icon.as_deref(), Some("server"));
+    }
+
+    #[test]
+    fn folder_and_session_inline_auth_round_trips() {
+        let temp = TempDir::new().expect("tempdir");
+        let store = SessionTreeStore::new(temp.path());
+
+        let mut folder = FolderProfile::new("folder-auth", "AuthFolder");
+        folder.auth = Some(AuthProfile {
+            id: "auth-folder".to_owned(),
+            name: "Folder Password".to_owned(),
+            method: AuthMethod::Password {
+                secret_key: "local://yshell/auth/folder/password".to_owned(),
+            },
+        });
+        let mut session = SessionProfile::new("saved-auth", "api", "api.example.test");
+        session.auth = Some(AuthProfile {
+            id: "auth-session".to_owned(),
+            name: "Session Key".to_owned(),
+            method: AuthMethod::PrivateKey {
+                key_id: Some("key-1".to_owned()),
+                path: String::new(),
+                passphrase_secret_key: None,
+            },
+        });
+        folder.sessions.push(session);
+
+        store.write_tree(&[folder]).expect("write");
+        let (loaded, warnings) = store.load();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].auth.as_ref().expect("folder auth").name,
+            "Folder Password"
+        );
+        assert_eq!(
+            loaded[0].sessions[0]
+                .auth
+                .as_ref()
+                .expect("session auth")
+                .method
+                .private_key_id(),
+            Some("key-1")
+        );
     }
 
     #[test]

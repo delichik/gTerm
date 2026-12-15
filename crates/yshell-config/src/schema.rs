@@ -24,17 +24,21 @@ pub struct ConfigDocument {
     /// `config.toml`. Still deserialized from legacy inline TOML for migration.
     #[serde(default, skip_serializing)]
     pub folders: Vec<FolderProfile>,
-    /// Saved auth profiles keyed by id.
-    #[serde(default)]
+    /// Saved auth profiles keyed by id (legacy inline config.toml migration only).
+    ///
+    /// Persisted auth now lives on [`SessionProfile::auth`] / [`FolderProfile::auth`].
+    #[serde(default, skip_serializing)]
     pub auth_profiles: BTreeMap<String, AuthProfile>,
     /// Saved proxy profiles keyed by id.
-    #[serde(default)]
+    ///
+    /// Persisted under `{config_dir}/proxies/*.toml`, not in `config.toml`.
+    #[serde(default, skip_serializing)]
     pub proxy_profiles: BTreeMap<String, ProxyProfile>,
     /// Default SFTP behavior inherited by sessions.
     #[serde(default)]
     pub sftp: SftpProfile,
-    /// Default tunnel behavior inherited by sessions.
-    #[serde(default)]
+    /// Legacy global tunnel defaults (tunnels live per-session / per-folder).
+    #[serde(default, skip_serializing)]
     pub tunnel: TunnelProfile,
     /// Default appearance behavior inherited by sessions.
     #[serde(default)]
@@ -98,7 +102,10 @@ pub struct FolderProfile {
     /// Appearance override for this folder and its descendants.
     #[serde(default)]
     pub appearance: Option<AppearanceProfile>,
-    /// Auth profile inherited by sessions below this folder.
+    /// Inline auth configuration inherited by sessions below this folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthProfile>,
+    /// Legacy auth profile id inherited by sessions below this folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_profile_id: Option<String>,
     /// Proxy profile inherited by sessions below this folder.
@@ -129,6 +136,7 @@ impl FolderProfile {
             terminal: None,
             logging: None,
             appearance: None,
+            auth: None,
             auth_profile_id: None,
             proxy_profile_id: None,
             sftp: None,
@@ -203,9 +211,11 @@ pub struct SessionProfile {
     pub port: u16,
     #[serde(default)]
     pub username: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_profile_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_profile_id: Option<String>,
     #[serde(default)]
     pub host_key_policy: Option<HostKeyPolicy>,
@@ -241,6 +251,7 @@ impl SessionProfile {
             host: host.into(),
             port: default_ssh_port(),
             username: None,
+            auth: None,
             auth_profile_id: None,
             proxy_profile_id: None,
             host_key_policy: None,
@@ -542,6 +553,17 @@ pub enum MultiLinePastePolicy {
     Block,
 }
 
+/// How terminal lines wider than the current viewport are displayed on resize / scrollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WideLineMode {
+    /// Keep narrower historical lines as-is and truncate wider lines at the right edge.
+    #[default]
+    Truncate,
+    /// Wrap lines wider than the current window into multiple display rows.
+    Wrap,
+}
+
 /// Application color mode (Settings → Appearance → App theme).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -806,6 +828,9 @@ pub struct UiProfile {
     /// Copy a terminal selection to the clipboard as soon as it is made.
     #[serde(default)]
     pub terminal_auto_copy: bool,
+    /// How terminal lines wider than the viewport are handled on resize / scrollback.
+    #[serde(default)]
+    pub terminal_wide_line_mode: WideLineMode,
     /// Last directory shown in the Local files panel (absolute path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_directory: Option<String>,
@@ -867,6 +892,7 @@ impl Default for UiProfile {
             terminal_right_click: RightClickAction::default(),
             terminal_multi_line_paste: MultiLinePastePolicy::default(),
             terminal_auto_copy: false,
+            terminal_wide_line_mode: WideLineMode::default(),
             local_directory: None,
             debug_logging: false,
             confirm_close_session: true,
@@ -952,15 +978,108 @@ impl fmt::Display for PanelId {
     }
 }
 
-/// Side of the main window a panel stack lives on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Side of the main window a dock region lives on (Left / Right / Bottom; no Top per D40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelSide {
     Left,
     Right,
+    Bottom,
 }
 
-/// A panel placed in a left/right stack along with its collapsed state.
+impl PanelSide {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
+/// Six JetBrains-style anchor slots on the left and right tool stripes (D40).
+///
+/// * Left stripe: `LeftTop` — `LeftBottom` (top section), `BottomLeft` (bottom corner).
+/// * Right stripe: `RightTop` — `RightBottom` (top section), `BottomRight` (bottom corner).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockSlot {
+    LeftTop,
+    LeftBottom,
+    RightTop,
+    RightBottom,
+    BottomLeft,
+    BottomRight,
+}
+
+impl DockSlot {
+    /// All six slots in canonical stripe order.
+    pub const ALL: [Self; 6] = [
+        Self::LeftTop,
+        Self::LeftBottom,
+        Self::BottomLeft,
+        Self::RightTop,
+        Self::RightBottom,
+        Self::BottomRight,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LeftTop => "left_top",
+            Self::LeftBottom => "left_bottom",
+            Self::RightTop => "right_top",
+            Self::RightBottom => "right_bottom",
+            Self::BottomLeft => "bottom_left",
+            Self::BottomRight => "bottom_right",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "left_top" | "left-top" => Some(Self::LeftTop),
+            "left_bottom" | "left-bottom" => Some(Self::LeftBottom),
+            "right_top" | "right-top" => Some(Self::RightTop),
+            "right_bottom" | "right-bottom" => Some(Self::RightBottom),
+            "bottom_left" | "bottom-left" => Some(Self::BottomLeft),
+            "bottom_right" | "bottom-right" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    /// The dock region (`Left`, `Right`, or `Bottom`) this slot renders into.
+    #[must_use]
+    pub const fn side(self) -> PanelSide {
+        match self {
+            Self::LeftTop | Self::LeftBottom => PanelSide::Left,
+            Self::RightTop | Self::RightBottom => PanelSide::Right,
+            Self::BottomLeft | Self::BottomRight => PanelSide::Bottom,
+        }
+    }
+
+    /// Paired slot sharing the same dock region.
+    #[must_use]
+    pub const fn pair(self) -> Self {
+        match self {
+            Self::LeftTop => Self::LeftBottom,
+            Self::LeftBottom => Self::LeftTop,
+            Self::RightTop => Self::RightBottom,
+            Self::RightBottom => Self::RightTop,
+            Self::BottomLeft => Self::BottomRight,
+            Self::BottomRight => Self::BottomLeft,
+        }
+    }
+}
+
+impl fmt::Display for DockSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A panel placed in a left/right stack along with its collapsed state (legacy N3 shape).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelSlot {
     /// Which panel occupies this slot.
@@ -972,28 +1091,50 @@ pub struct PanelSlot {
 
 /// Persisted dock layout (`[ui.layout]`).
 ///
-/// `left_ratios`/`right_ratios` hold stack split fractions (one per boundary,
-/// i.e. `panels.len() - 1` entries); an empty list means "split evenly".
+/// D40 adopts the 6-slot Tool Stripe + Left/Right/Bottom layout:
+/// `panel_slots` assigns each dockable panel to one of the 6 [`DockSlot`]s;
+/// `active_slots` records which single panel (if any) is currently open in each
+/// slot. Region dimensions (`left_width`, `right_width`, `bottom_height`) and
+/// paired split ratios (`left_split_ratio`, `right_split_ratio`,
+/// `bottom_split_ratio`) persist independently of which panel is open.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayoutProfile {
-    /// Left stack, top to bottom.
+    /// Legacy left stack, kept for backward-compatible config deserialization.
     #[serde(default = "default_left_panels")]
     pub left: Vec<PanelSlot>,
-    /// Right stack, top to bottom.
+    /// Legacy right stack, kept for backward-compatible config deserialization.
     #[serde(default = "default_right_panels")]
     pub right: Vec<PanelSlot>,
-    /// Vertical split ratios for the left stack.
+    /// Legacy vertical split ratios for the left stack.
     #[serde(default)]
     pub left_ratios: Vec<f32>,
-    /// Vertical split ratios for the right stack.
+    /// Legacy vertical split ratios for the right stack.
     #[serde(default)]
     pub right_ratios: Vec<f32>,
-    /// Persisted width of the left stack in logical pixels.
+    /// Persisted width of the left dock in logical pixels.
     #[serde(default = "default_left_width")]
     pub left_width: u32,
-    /// Persisted width of the right stack in logical pixels.
+    /// Persisted width of the right dock in logical pixels.
     #[serde(default = "default_right_width")]
     pub right_width: u32,
+    /// Persisted height of the bottom dock in logical pixels.
+    #[serde(default = "default_bottom_height")]
+    pub bottom_height: u32,
+    /// Split ratio (`LeftTop` share, 0..1) when both `LeftTop` and `LeftBottom` are open.
+    #[serde(default = "default_split_ratio")]
+    pub left_split_ratio: f32,
+    /// Split ratio (`RightTop` share, 0..1) when both `RightTop` and `RightBottom` are open.
+    #[serde(default = "default_split_ratio")]
+    pub right_split_ratio: f32,
+    /// Split ratio (`BottomLeft` share, 0..1) when both `BottomLeft` and `BottomRight` are open.
+    #[serde(default = "default_bottom_split_ratio")]
+    pub bottom_split_ratio: f32,
+    /// Slot assignment for each dockable panel.
+    #[serde(default = "default_panel_slots")]
+    pub panel_slots: BTreeMap<PanelId, DockSlot>,
+    /// Active (visible) panel per slot; absent slot means hidden.
+    #[serde(default = "default_active_slots")]
+    pub active_slots: BTreeMap<DockSlot, PanelId>,
     /// Side collapsed automatically in narrow windows, when the user pinned one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrow_collapsed_side: Option<PanelSide>,
@@ -1008,6 +1149,12 @@ impl Default for LayoutProfile {
             right_ratios: Vec::new(),
             left_width: default_left_width(),
             right_width: default_right_width(),
+            bottom_height: default_bottom_height(),
+            left_split_ratio: default_split_ratio(),
+            right_split_ratio: default_split_ratio(),
+            bottom_split_ratio: default_bottom_split_ratio(),
+            panel_slots: default_panel_slots(),
+            active_slots: default_active_slots(),
             narrow_collapsed_side: None,
         }
     }
@@ -1023,7 +1170,9 @@ pub struct QuickConnectProfile {
     #[serde(default = "default_quick_connect_limit")]
     pub limit: usize,
     /// Recently used targets, newest first. Targets are normalized on load.
-    #[serde(default)]
+    ///
+    /// Persisted in `{config_dir}/quick_connect_history.toml`, not in `config.toml`.
+    #[serde(default, skip_serializing)]
     pub history: Vec<QuickConnectEntry>,
 }
 
@@ -1073,6 +1222,9 @@ pub struct KeyProfile {
     /// Secret store reference holding the private key material.
     #[serde(default)]
     pub secret_ref: String,
+    /// Secret store reference holding an optional remembered passphrase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_secret_ref: Option<String>,
     /// Optional user comment (defaults to the key's own comment when absent).
     #[serde(default)]
     pub comment: Option<String>,
@@ -1221,6 +1373,34 @@ impl ConfigDocument {
         self.resolve_session_parts(session, &folder_chain)
     }
 
+    /// Returns the session's own configured auth (inline `session.auth` or legacy `auth_profiles` lookup).
+    #[must_use]
+    pub fn resolve_session_own_auth<'a>(
+        &'a self,
+        session: &'a SessionProfile,
+    ) -> Option<&'a AuthProfile> {
+        session.auth.as_ref().or_else(|| {
+            session
+                .auth_profile_id
+                .as_deref()
+                .and_then(|id| self.auth_profiles.get(id))
+        })
+    }
+
+    /// Returns a folder's own configured auth (inline `folder.auth` or legacy `auth_profiles` lookup).
+    #[must_use]
+    pub fn resolve_folder_own_auth<'a>(
+        &'a self,
+        folder: &'a FolderProfile,
+    ) -> Option<&'a AuthProfile> {
+        folder.auth.as_ref().or_else(|| {
+            folder
+                .auth_profile_id
+                .as_deref()
+                .and_then(|id| self.auth_profiles.get(id))
+        })
+    }
+
     /// Merges a session (or draft) over its nearest-first folder chain and the
     /// document defaults.
     fn resolve_session_parts(
@@ -1241,10 +1421,11 @@ impl ConfigDocument {
         )
         .clone();
         let terminal = resolve_terminal_profile(session, folder_chain, &self.terminal);
-        let auth_profile_id = session.auth_profile_id.as_deref().or_else(|| {
+        let auth = self.resolve_session_own_auth(session).cloned().or_else(|| {
             folder_chain
                 .iter()
-                .find_map(|folder| folder.auth_profile_id.as_deref())
+                .find_map(|folder| self.resolve_folder_own_auth(folder))
+                .cloned()
         });
         let proxy_profile_id = session.proxy_profile_id.as_deref().or_else(|| {
             folder_chain
@@ -1274,9 +1455,7 @@ impl ConfigDocument {
             .cloned();
 
         ResolvedSessionProfile {
-            auth: auth_profile_id
-                .and_then(|auth_id| self.auth_profiles.get(auth_id))
-                .cloned(),
+            auth,
             proxy: proxy_profile_id
                 .and_then(|proxy_id| self.proxy_profiles.get(proxy_id))
                 .cloned(),
@@ -1825,6 +2004,32 @@ const fn default_right_width() -> u32 {
     280
 }
 
+const fn default_bottom_height() -> u32 {
+    260
+}
+
+const fn default_split_ratio() -> f32 {
+    0.5
+}
+
+const fn default_bottom_split_ratio() -> f32 {
+    0.62
+}
+
+fn default_panel_slots() -> BTreeMap<PanelId, DockSlot> {
+    BTreeMap::from([
+        (PanelId::Sessions, DockSlot::LeftTop),
+        (PanelId::Sftp, DockSlot::BottomLeft),
+        (PanelId::Transfers, DockSlot::BottomRight),
+        (PanelId::Tunnels, DockSlot::RightTop),
+        (PanelId::QuickCommands, DockSlot::RightBottom),
+    ])
+}
+
+fn default_active_slots() -> BTreeMap<DockSlot, PanelId> {
+    BTreeMap::from([(DockSlot::LeftTop, PanelId::Sessions)])
+}
+
 fn default_left_panels() -> Vec<PanelSlot> {
     vec![PanelSlot {
         panel: PanelId::Sessions,
@@ -1895,6 +2100,7 @@ mod tests {
                 left_width: 260,
                 right_width: 380,
                 narrow_collapsed_side: Some(PanelSide::Right),
+                ..LayoutProfile::default()
             },
             multi_window_enabled: false,
             reduce_motion: true,
@@ -1922,6 +2128,7 @@ mod tests {
             fingerprint: "SHA256:abc".to_owned(),
             public_key: "ssh-ed25519 AAAA work".to_owned(),
             secret_ref: "local://yshell/keys/key-1/material".to_owned(),
+            passphrase_secret_ref: None,
             comment: Some("work key".to_owned()),
         }];
         document.folders[0].terminal = Some(TerminalProfile {
@@ -1953,11 +2160,21 @@ mod tests {
             !toml.contains("[[keys]]") && !toml.contains("secret_ref"),
             "keys must not serialize into config.toml"
         );
+        assert!(
+            !toml.contains("auth_profiles")
+                && !toml.contains("proxy_profiles")
+                && !toml.contains("[[quick_connect.history]]")
+                && !toml.contains("[tunnel]"),
+            "externalized sections must not serialize into config.toml:\n{toml}"
+        );
         let parsed = ConfigDocument::from_toml_str(&toml).expect("parse");
 
         assert_eq!(parsed.ui, document.ui);
-        assert_eq!(parsed.quick_connect, document.quick_connect);
-        assert_eq!(parsed.auth_profiles, document.auth_profiles);
+        assert_eq!(parsed.quick_connect.enabled, document.quick_connect.enabled);
+        assert_eq!(parsed.quick_connect.limit, document.quick_connect.limit);
+        assert!(parsed.quick_connect.history.is_empty());
+        assert!(parsed.auth_profiles.is_empty());
+        assert!(parsed.proxy_profiles.is_empty());
         assert!(parsed.folders.is_empty());
         assert!(parsed.keys.is_empty());
     }
@@ -2095,24 +2312,30 @@ mod tests {
 
     #[test]
     fn keyboard_interactive_auth_profile_round_trips() {
+        let mut session = SessionProfile::new("s-kbdint", "Kbd", "example.test");
+        session.auth = Some(AuthProfile {
+            id: "auth-kbdint".to_owned(),
+            name: "Keyboard Interactive".to_owned(),
+            method: AuthMethod::KeyboardInteractive {
+                secret_key: "local://yshell/auth-kbdint/keyboard-interactive".to_owned(),
+            },
+        });
+
+        let session_toml = toml::to_string(&session).expect("serialize session");
+        let parsed_session: SessionProfile = toml::from_str(&session_toml).expect("parse session");
+        assert_eq!(parsed_session, session);
+
         let document = ConfigDocument {
             auth_profiles: BTreeMap::from([(
                 "auth-kbdint".to_owned(),
-                AuthProfile {
-                    id: "auth-kbdint".to_owned(),
-                    name: "Keyboard Interactive".to_owned(),
-                    method: AuthMethod::KeyboardInteractive {
-                        secret_key: "local://yshell/auth-kbdint/keyboard-interactive".to_owned(),
-                    },
-                },
+                session.auth.clone().expect("auth"),
             )]),
             ..ConfigDocument::default()
         };
-
-        let toml = document.to_toml_string().expect("serialize");
-        let parsed = ConfigDocument::from_toml_str(&toml).expect("parse");
-
-        assert_eq!(parsed, document);
+        let config_toml = document.to_toml_string().expect("serialize config");
+        assert!(!config_toml.contains("auth_profiles"));
+        let reparsed = ConfigDocument::from_toml_str(&config_toml).expect("parse");
+        assert!(reparsed.auth_profiles.is_empty());
     }
 
     #[test]
@@ -2440,8 +2663,14 @@ collapsed = true
         };
 
         let toml = document.to_toml_string().expect("serialize");
+        assert!(!toml.contains("history"));
         let reparsed = ConfigDocument::from_toml_str(&toml).expect("parse");
-        assert_eq!(reparsed, document);
+        assert_eq!(
+            reparsed.quick_connect.enabled,
+            document.quick_connect.enabled
+        );
+        assert_eq!(reparsed.quick_connect.limit, document.quick_connect.limit);
+        assert!(reparsed.quick_connect.history.is_empty());
     }
 
     #[test]
@@ -2591,6 +2820,7 @@ host = "example.test"
             MultiLinePastePolicy::Ask
         );
         assert!(!document.ui.terminal_auto_copy);
+        assert_eq!(document.ui.terminal_wide_line_mode, WideLineMode::Truncate);
         assert_eq!(document.sftp.conflict_action, SftpConflictAction::Ask);
         assert!(document.sftp.show_hidden);
         assert!(document.sftp.external_editor.is_none());
@@ -2606,6 +2836,7 @@ terminal_middle_click = "do_nothing"
 terminal_right_click = "paste"
 terminal_multi_line_paste = "block"
 terminal_auto_copy = true
+terminal_wide_line_mode = "wrap"
 
 [sftp]
 show_hidden = false
@@ -2626,6 +2857,7 @@ external_editor = "code"
             MultiLinePastePolicy::Block
         );
         assert!(document.ui.terminal_auto_copy);
+        assert_eq!(document.ui.terminal_wide_line_mode, WideLineMode::Wrap);
         assert!(!document.sftp.show_hidden);
         assert_eq!(document.sftp.conflict_action, SftpConflictAction::Replace);
         assert_eq!(document.sftp.external_editor.as_deref(), Some("code"));
@@ -2899,6 +3131,18 @@ ansi = ["#000000", "#111111", "#222222", "#333333", "#444444", "#555555", "#6666
 
     #[test]
     fn keys_resolve_by_id_in_memory_and_auth_round_trips() {
+        let auth = AuthProfile {
+            id: "auth-1".to_owned(),
+            name: "Ops".to_owned(),
+            method: AuthMethod::PrivateKey {
+                key_id: Some("key-1".to_owned()),
+                path: String::new(),
+                passphrase_secret_key: Some("local://yshell/keys/key-1/passphrase".to_owned()),
+            },
+        };
+        let mut session = SessionProfile::new("s-ops", "Ops", "ops.test");
+        session.auth = Some(auth.clone());
+
         let document = ConfigDocument {
             keys: vec![KeyProfile {
                 id: "key-1".to_owned(),
@@ -2907,22 +3151,10 @@ ansi = ["#000000", "#111111", "#222222", "#333333", "#444444", "#555555", "#6666
                 fingerprint: "SHA256:xyz".to_owned(),
                 public_key: "ssh-ed25519 AAAA ops".to_owned(),
                 secret_ref: "local://yshell/keys/key-1/material".to_owned(),
+                passphrase_secret_ref: None,
                 comment: None,
             }],
-            auth_profiles: BTreeMap::from([(
-                "auth-1".to_owned(),
-                AuthProfile {
-                    id: "auth-1".to_owned(),
-                    name: "Ops".to_owned(),
-                    method: AuthMethod::PrivateKey {
-                        key_id: Some("key-1".to_owned()),
-                        path: String::new(),
-                        passphrase_secret_key: Some(
-                            "local://yshell/keys/key-1/passphrase".to_owned(),
-                        ),
-                    },
-                },
-            )]),
+            auth_profiles: BTreeMap::from([("auth-1".to_owned(), auth)]),
             ..ConfigDocument::default()
         };
 
@@ -2930,9 +3162,58 @@ ansi = ["#000000", "#111111", "#222222", "#333333", "#444444", "#555555", "#6666
         let toml = document.to_toml_string().expect("serialize");
         let reparsed = ConfigDocument::from_toml_str(&toml).expect("parse");
         assert!(reparsed.keys.is_empty());
-        let auth = reparsed.auth_profiles.get("auth-1").expect("auth");
-        assert_eq!(auth.method.private_key_id(), Some("key-1"));
-        assert_eq!(auth.method.private_key_path(), None);
+        assert!(reparsed.auth_profiles.is_empty());
+
+        let session_toml = toml::to_string(&session).expect("serialize session");
+        let reparsed_session: SessionProfile =
+            toml::from_str(&session_toml).expect("parse session");
+        let parsed_auth = reparsed_session.auth.as_ref().expect("inline auth");
+        assert_eq!(parsed_auth.method.private_key_id(), Some("key-1"));
+        assert_eq!(parsed_auth.method.private_key_path(), None);
+    }
+
+    #[test]
+    fn inline_folder_and_session_auth_override_legacy_references() {
+        let mut document = ConfigDocument::default();
+        let mut folder = FolderProfile::new("folder-1", "Servers");
+        folder.auth = Some(AuthProfile {
+            id: "auth-folder".to_owned(),
+            name: "Folder Agent".to_owned(),
+            method: AuthMethod::Agent,
+        });
+        let inherited = SessionProfile::new("s-inherit", "Inherit", "inherit.test");
+        let mut custom = SessionProfile::new("s-custom", "Custom", "custom.test");
+        custom.auth = Some(AuthProfile {
+            id: "auth-custom".to_owned(),
+            name: "Custom Password".to_owned(),
+            method: AuthMethod::Password {
+                secret_key: "local://yshell/secret-1".to_owned(),
+            },
+        });
+        folder.sessions.push(inherited);
+        folder.sessions.push(custom);
+        document.folders.push(folder);
+
+        assert!(document
+            .resolve_folder_own_auth(&document.folders[0])
+            .is_some());
+        assert!(document
+            .resolve_session_own_auth(&document.folders[0].sessions[0])
+            .is_none());
+        assert!(document
+            .resolve_session_own_auth(&document.folders[0].sessions[1])
+            .is_some());
+
+        let resolved_inherit = document.resolve_session("s-inherit").expect("inherit");
+        assert_eq!(
+            resolved_inherit.auth.expect("inherited auth").name,
+            "Folder Agent"
+        );
+        let resolved_custom = document.resolve_session("s-custom").expect("custom");
+        assert_eq!(
+            resolved_custom.auth.expect("custom auth").name,
+            "Custom Password"
+        );
     }
 
     #[test]
@@ -2969,6 +3250,7 @@ key_id = "key-1"
                 fingerprint: "SHA256:x".to_owned(),
                 public_key: "ssh-ed25519 AAAA".to_owned(),
                 secret_ref: "local://yshell/keys/key-1/material".to_owned(),
+                passphrase_secret_ref: None,
                 comment: None,
             }],
             ..ConfigDocument::default()

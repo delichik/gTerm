@@ -287,8 +287,8 @@
   
   <label class="proto-theme-toggle"><input type="checkbox" id="theme-toggle" /> Dark theme</label>
   <p class="proto-meta">
-    Main shell hub · N3 <strong>Left stack | Workspace | Right stack</strong> · board <code>1440×900</code>。
-    条带真源 iframe（下）· 分区 → Regions；停靠 → <a href="tool-dock.html">tool-dock</a> ·
+    Main shell hub · JetBrains 风格 <strong>6 槽位图标条 + Left / Bottom / Right 停靠</strong>（左右通高，Bottom 夹在 Workspace 正下方）· board <code>1440×900</code>。
+    条带真源 iframe（下）· 分区 → Regions；停靠与拖拽 → <a href="tool-dock.html">tool-dock</a> ·
     <a href="../components.html">components</a>。
   </p>
   <div class="proto-stage" style="margin-bottom:12px">
@@ -298,7 +298,7 @@
       <iframe class="proto-embed proto-embed--menubar" data-proto-embed title="menubar"
         src="../components/menubar.html?embed=1"></iframe>
       <iframe class="proto-embed proto-embed--tabbar" data-proto-embed title="tabbar"
-        src="../components/tabbar.html?embed=1&amp;tab1=web-01&amp;tab2=sftp-01"></iframe>
+        src="../components/tabbar.html?embed=1&amp;tab1=web-01&amp;tab2=db-01"></iframe>
       <iframe class="proto-embed proto-embed--statusbar" data-proto-embed title="statusbar"
         src="../components/statusbar.html?embed=1"></iframe>
     </div>
@@ -307,7 +307,7 @@
 
   <div class="tools" role="group" aria-label="Region prototypes">
     <span>Regions:</span>
-    <a class="btn" href="tool-dock.html" title="tool-dock">tool-dock</a>
+    <a class="btn" href="tool-dock.html" title="tool-dock">tool-dock (6-slot)</a>
     <a class="btn" href="panels/sessions.html" title="panels/sessions">panels/sessions</a>
     <a class="btn" href="panels/transfers.html" title="panels/transfers">panels/transfers</a>
     <a class="btn" href="panels/tunnels.html" title="panels/tunnels">panels/tunnels</a>
@@ -316,7 +316,7 @@
     <a class="btn" href="workspace/terminal.html" title="workspace/terminal">workspace/terminal</a>
     <a class="btn" href="workspace/split.html" title="workspace/split">workspace/split</a>
     <a class="btn" href="workspace/sync-input.html" title="workspace/sync-input">workspace/sync-input</a>
-    <a class="btn" href="workspace/sftp.html" title="workspace/sftp">workspace/sftp</a>
+    <a class="btn" href="workspace/sftp.html" title="sftp dock panel">sftp (dock panel)</a>
     <a class="btn" href="workspace/quick-connect.html" title="workspace/quick-connect">workspace/quick-connect</a>
     <a class="btn" href="../close-tab-confirm/index.html" title="close/quit">close/quit</a>
     <a class="btn" href="../index.html" title="← hub">← hub</a>
@@ -330,7 +330,7 @@
   <div class="tools" role="group" aria-label="Shell layout demos">
     <button type="button" data-view="workspace" aria-pressed="true" title="Workspace">Workspace</button>
     <button type="button" data-view="focus" aria-pressed="false" title="Focus mode">Focus mode</button>
-    <button type="button" data-view="right" aria-pressed="true" title="Right stack">Right stack</button>
+    <button type="button" data-view="right" aria-pressed="true" title="Right dock">Right dock</button>
   </div>
 
   <div class="stage">
@@ -354,42 +354,69 @@
       </div>
 
       <div class="shell">
-        <aside class="sidebar" aria-label="Left stack">
+        <div style="width:36px;flex:0 0 36px;border-right:1px solid var(--layer-stroke);background:var(--subtle-hover);display:flex;flex-direction:column;align-items:center;padding:8px 0;gap:6px;font-size:10px;color:var(--text-secondary)" aria-label="Left tool stripe">
+          <span title="LeftTop: Sessions"><span class="i i-manage"></span></span>
+          <span style="width:20px;height:1px;background:var(--card-stroke)"></span>
+          <span style="opacity:.5" title="LeftBottom">LB</span>
+          <span style="flex:1"></span>
+          <span title="BottomLeft: SFTP"><span class="i i-folder"></span></span>
+        </div>
+
+        <aside class="sidebar" aria-label="Left dock">
           <div class="region" id="regionLeft">
-            <span class="rid">Left stack · Sessions</span>
-            <span class="hint">内容见分区原型（含 session.icon）</span>
+            <span class="rid">LeftTop · Sessions</span>
+            <span class="hint">通高展示；支持与 LeftBottom 上下分栏</span>
             <a href="panels/sessions.html">→ panels/sessions.html</a>
-            <a href="tool-dock.html">→ tool-dock.html（换边 / 折叠）</a>
+            <a href="tool-dock.html">→ tool-dock.html（6 槽位拖拽）</a>
           </div>
         </aside>
 
         <div class="center">
           <div class="content">
-            <div class="region" id="regionWorkspace">
+            <div class="region" id="regionWorkspace" style="flex:1.25">
               <span class="rid">Workspace</span>
               <span class="hint">单叶：TabBar + 活动标签内容；分屏：每叶各自 TabBar</span>
-              <span class="hint">标签 mode = new | terminal | sftp（Switch = 原标签改 mode）</span>
+              <span class="hint">标签 mode = terminal | new（已移除独立 SFTP 标签；终端右键 Transfer Files 展开底部 SFTP）</span>
               <a href="workspace/tab-bar.html">→ workspace/tab-bar.html</a>
               <a href="workspace/terminal.html">→ workspace/terminal.html</a>
-              <a href="workspace/sftp.html">→ workspace/sftp.html</a>
               <a href="workspace/quick-connect.html">→ workspace/quick-connect.html</a>
               <a href="workspace/split.html">→ workspace/split.html</a>
               <a href="workspace/sync-input.html">→ workspace/sync-input.html（N9）</a>
             </div>
+            <div style="flex:0.85;min-height:0;border-top:1px solid var(--layer-stroke);display:flex;flex-direction:row;background:var(--subtle-hover)" aria-label="Bottom dock">
+              <div class="region" style="flex:1.4">
+                <span class="rid">BottomLeft · SFTP（默认隐藏）</span>
+                <span class="hint">单开时占满底宽（Local | Remote 双栏），自动联动当前 SSH 终端</span>
+                <a href="workspace/sftp.html">→ workspace/sftp.html</a>
+              </div>
+              <div class="region" style="flex:0.8;margin-left:0">
+                <span class="rid">BottomRight · Transfers（默认隐藏）</span>
+                <span class="hint">与 SFTP 同开时左右并排</span>
+                <a href="panels/transfers.html">→ panels/transfers.html</a>
+              </div>
+            </div>
           </div>
         </div>
 
-        <aside class="right" aria-label="Right stack">
+        <aside class="right" aria-label="Right dock">
           <div class="region">
-            <span class="rid">Right stack · Tunnels</span>
+            <span class="rid">RightTop · Tunnels</span>
             <a href="panels/tunnels.html">→ panels/tunnels.html</a>
           </div>
           <div class="region">
-            <span class="rid">Right stack · Commands</span>
+            <span class="rid">RightBottom · Commands</span>
             <span class="hint">本版空态</span>
             <a href="panels/commands.html">→ panels/commands.html</a>
           </div>
         </aside>
+
+        <div style="width:36px;flex:0 0 36px;border-left:1px solid var(--layer-stroke);background:var(--subtle-hover);display:flex;flex-direction:column;align-items:center;padding:8px 0;gap:6px;font-size:10px;color:var(--text-secondary)" aria-label="Right tool stripe">
+          <span title="RightTop: Tunnels"><span class="i i-globe"></span></span>
+          <span style="width:20px;height:1px;background:var(--card-stroke)"></span>
+          <span title="RightBottom: Quick Commands"><span class="i i-terminal"></span></span>
+          <span style="flex:1"></span>
+          <span title="BottomRight: Transfers"><span class="i i-upload"></span></span>
+        </div>
       </div>
 
       <div class="status" aria-label="StatusBar">
@@ -404,9 +431,9 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <div class="legend">
-    <strong>本页职责</strong> — 整壳几何、菜单、快捷键、双栈占位。分区<strong>只写标签 + 跳转</strong>。<br>
-    <strong>Workspace</strong> — TabBar + 活动标签内容一体；Terminal/SFTP/New Tab 是标签 <em>mode</em>；分屏每叶自有 TabBar（见 workspace/*）。<br>
-    <strong>默认示意</strong> — 左 Sessions、右 Tunnels+Commands（非锁死；换边见 tool-dock）。<br>
+    <strong>本页职责</strong> — 整壳几何、菜单、快捷键、6 槽位图标条 + Left / Bottom / Right 停靠占位。分区<strong>只写标签 + 跳转</strong>。<br>
+    <strong>Workspace</strong> — TabBar + 活动标签内容一体；仅 <code>terminal</code> / <code>new</code> 两种 mode；分屏每叶自有 TabBar（见 workspace/*）。<br>
+    <strong>停靠与 SFTP</strong> — 左右图标条控制 6 个槽位（LT/LB/BL 与 RT/RB/BR），支持拖拽换位与宽高/比例持久化；SFTP 默认在 <code>BottomLeft</code>（隐藏），显示即自动联动当前 SSH 终端（见 <a href="tool-dock.html">tool-dock</a>）。<br>
     <strong>View → Quick Commands</strong> — 分区细节不在本页；Commands 本版空态。
     <table class="kbd-table" aria-label="Keyboard cheat sheet">
       <thead>
@@ -417,8 +444,8 @@
         <tr><td><code>Ctrl+O</code></td><td>workspace stub</td><td>Quick Connect 区域标签</td></tr>
         <tr><td><code>Ctrl+,</code></td><td>navigate</td><td>→ settings</td></tr>
         <tr><td><code>Ctrl+Q</code></td><td>navigate</td><td>→ close-tab-confirm</td></tr>
-        <tr><td><code>Ctrl+Shift+S</code></td><td>workspace stub</td><td>SFTP 区域标签</td></tr>
-        <tr><td><code>Ctrl+B</code></td><td>toggle</td><td>Left stack 显隐</td></tr>
+        <tr><td><code>Ctrl+Shift+S</code></td><td>toggle</td><td>SFTP Bottom Dock 面板显隐</td></tr>
+        <tr><td><code>Ctrl+B</code></td><td>toggle</td><td>Left dock 显隐</td></tr>
         <tr><td><code>F11</code></td><td>toggle</td><td>Full screen outline</td></tr>
         <tr><td><code>F5</code></td><td>toast</td><td>Reconnect</td></tr>
       </tbody>
@@ -663,9 +690,10 @@
           menuItem("Duplicate Tab", "", "session-duplicate-tab") +
           menuItem("Edit Session", "", "session-edit") +
           '<hr class="sep">' +
-          menuItem("Open SFTP", "Ctrl+Shift+S", "session-open-sftp") +
+          menuItem("File Transfer", "Ctrl+Shift+S", "session-open-sftp") +
           menuItem("Tunnels", "", "session-tunnels"),
         view: menuItem("Sessions", "Ctrl+B", "view-session-manager") +
+          menuItem("File Transfer (SFTP)", "Ctrl+Shift+S", "view-sftp") +
           menuItem("Transfers", "", "view-transfers") +
           menuItem("Quick Commands", "", "view-quick-commands") +
           menuItem("Tunnels", "", "view-tunnel-panel") +

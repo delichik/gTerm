@@ -184,9 +184,9 @@ export component SessionSidebarContent inherits Rectangle {
     // A6：这里此前又加了一层 8px，实际内缩 16px，比其它面板深一格，去掉。
     VerticalLayout {
         spacing: Theme.spacing-8;
-        alignment: start;
 
         if root.shows-search : WinTextInput {
+            vertical-stretch: 0;
             text <=> root.search-text;
             placeholder-text: @tr("MainWindow" => "Search sessions");
             edited => { root.update-search(self.text); }
@@ -195,6 +195,7 @@ export component SessionSidebarContent inherits Rectangle {
         // 已保存会话：完整树结构（展开/折叠、单击选中、双击打开、
         // 右键菜单、搜索过滤都在组件内完成；旧的多行文本投影不再渲染）
         if root.shows-saved : Text {
+            vertical-stretch: 0;
             text: @tr("MainWindow" => "SAVED");
             color: Theme.text-tertiary;
             font-size: Theme.font-caption;

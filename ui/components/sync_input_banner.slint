@@ -104,6 +104,7 @@ export component SyncInputBanner inherits Rectangle {
 
         // 原型：开关在右侧。
         WinSwitch {
+            controlled: true;
             checked: root.member-enabled;
             enabled: root.member-toggle-enabled;
             text: root.member-enabled

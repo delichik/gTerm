@@ -34,8 +34,41 @@ pub use roles::{
     role_exe, role_exe_name, run_host_headless, run_mcp_daemon, run_session_worker, McpDaemonArgs,
     SessionWorkerArgs,
 };
-pub use runtime_client::AppRuntimeClient;
+pub use runtime_client::{AppRuntimeClient, RemoteRuntimeClient};
 pub use service::HostService;
 pub use shell_inbox::{ShellCommand, ShellInbox};
 #[allow(unused_imports)]
 pub use spawn::spawn_mcp_daemon;
+
+/// Lightweight condvar signal used to wake inbox / Host supervisor loops immediately on push.
+#[derive(Debug, Clone, Default)]
+pub struct HostWakeup(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl HostWakeup {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn notify(&self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut pending) = lock.lock() {
+            *pending = true;
+            cvar.notify_all();
+        }
+    }
+
+    pub fn wait_timeout(&self, timeout: std::time::Duration) {
+        let (lock, cvar) = &*self.0;
+        let Ok(mut pending) = lock.lock() else {
+            return;
+        };
+        if !*pending {
+            match cvar.wait_timeout(pending, timeout) {
+                Ok((guard, _)) => pending = guard,
+                Err(_) => return,
+            }
+        }
+        *pending = false;
+    }
+}

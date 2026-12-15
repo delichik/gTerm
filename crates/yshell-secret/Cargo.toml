@@ -9,8 +9,13 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 toml = "0.8"
 
 [dev-dependencies]

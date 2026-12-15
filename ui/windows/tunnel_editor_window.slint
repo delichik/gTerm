@@ -103,6 +103,7 @@ export component TunnelEditorWindow inherits Window {
                             @tr("Remote forward"),
                             @tr("Dynamic (SOCKS)"),
                         ];
+                        controlled: true;
                         current-index: root.kind-text == "remote" ? 1 : root.dynamic ? 2 : 0;
                         selected(index) => {
                             root.set-kind(index == 1 ? "remote" : index == 2 ? "dynamic" : "local");
@@ -159,6 +160,7 @@ export component TunnelEditorWindow inherits Window {
                     WinSwitch {
                         text: root.enabled ? @tr("Enabled") : @tr("Disabled");
                         accessible-name: @tr("On connect");
+                        controlled: true;
                         checked: root.enabled;
                         toggled => { root.set-enabled(!root.enabled); }
                     }

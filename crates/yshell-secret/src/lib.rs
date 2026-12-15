@@ -533,6 +533,147 @@ fn xor_keystream(input: &[u8], master: &[u8], context: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// Prefix identifying a secret value encrypted by [`encrypt_secret_envelope`].
+pub const ENCRYPTED_ENVELOPE_PREFIX: &str = "gterm-enc:v1:";
+
+const ENVELOPE_PBKDF2_ITERATIONS: u32 = 100_000;
+const ENVELOPE_SALT_LEN: usize = 16;
+const ENVELOPE_NONCE_LEN: usize = 12;
+
+/// Returns `true` when `value` is an encrypted secret envelope produced by
+/// [`encrypt_secret_envelope`].
+#[must_use]
+pub fn is_encrypted_envelope(value: &str) -> bool {
+    value.starts_with(ENCRYPTED_ENVELOPE_PREFIX)
+}
+
+/// Generates a 256-bit cryptographically random password encoded as URL-safe
+/// base64 (used as the config-stored fallback key when no master password is set).
+pub fn generate_random_secret_password() -> Result<String, SecretError> {
+    use base64::Engine as _;
+
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|error| SecretError::Backend(format!("os csprng failed: {error}")))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Encrypts `plaintext` using AES-256-GCM with a key derived via
+/// PBKDF2-HMAC-SHA256 from `password`, random salt, and `context` as AAD.
+pub fn encrypt_secret_envelope(
+    password: &str,
+    context: &str,
+    plaintext: &str,
+) -> Result<String, SecretError> {
+    use aes_gcm::{
+        aead::{Aead, KeyInit, Payload},
+        Aes256Gcm, Nonce,
+    };
+    use base64::Engine as _;
+
+    let mut salt = [0u8; ENVELOPE_SALT_LEN];
+    let mut nonce_bytes = [0u8; ENVELOPE_NONCE_LEN];
+    getrandom::getrandom(&mut salt)
+        .map_err(|error| SecretError::Backend(format!("os csprng failed: {error}")))?;
+    getrandom::getrandom(&mut nonce_bytes)
+        .map_err(|error| SecretError::Backend(format!("os csprng failed: {error}")))?;
+
+    let key = derive_envelope_key(password, &salt, context);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|error| SecretError::Backend(format!("init cipher: {error}")))?;
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: context.as_bytes(),
+            },
+        )
+        .map_err(|error| SecretError::Backend(format!("encrypt secret: {error}")))?;
+
+    let b64 = base64::engine::general_purpose::STANDARD;
+    Ok(format!(
+        "{ENCRYPTED_ENVELOPE_PREFIX}{}:{}:{}",
+        b64.encode(salt),
+        b64.encode(nonce_bytes),
+        b64.encode(ciphertext)
+    ))
+}
+
+/// Decrypts an envelope produced by [`encrypt_secret_envelope`].
+pub fn decrypt_secret_envelope(
+    password: &str,
+    context: &str,
+    encoded: &str,
+) -> Result<String, SecretError> {
+    use aes_gcm::{
+        aead::{Aead, KeyInit, Payload},
+        Aes256Gcm, Nonce,
+    };
+    use base64::Engine as _;
+
+    let rest = encoded
+        .strip_prefix(ENCRYPTED_ENVELOPE_PREFIX)
+        .ok_or_else(|| {
+            SecretError::Backend("invalid encrypted secret envelope prefix".to_owned())
+        })?;
+    let mut parts = rest.splitn(3, ':');
+    let (Some(salt_b64), Some(nonce_b64), Some(ct_b64)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(SecretError::Backend(
+            "malformed encrypted secret envelope".to_owned(),
+        ));
+    };
+
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let salt = b64
+        .decode(salt_b64)
+        .map_err(|error| SecretError::Backend(format!("decode salt: {error}")))?;
+    let nonce_bytes = b64
+        .decode(nonce_b64)
+        .map_err(|error| SecretError::Backend(format!("decode nonce: {error}")))?;
+    let ciphertext = b64
+        .decode(ct_b64)
+        .map_err(|error| SecretError::Backend(format!("decode ciphertext: {error}")))?;
+    if salt.len() != ENVELOPE_SALT_LEN || nonce_bytes.len() != ENVELOPE_NONCE_LEN {
+        return Err(SecretError::Backend(
+            "invalid encrypted secret envelope dimensions".to_owned(),
+        ));
+    }
+
+    let key = derive_envelope_key(password, &salt, context);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|error| SecretError::Backend(format!("init cipher: {error}")))?;
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: ciphertext.as_slice(),
+                aad: context.as_bytes(),
+            },
+        )
+        .map_err(|_| SecretError::InvalidMasterPassword)?;
+    String::from_utf8(plaintext).map_err(|error| {
+        SecretError::Backend(format!("decoded secret is not valid utf-8: {error}"))
+    })
+}
+
+fn derive_envelope_key(password: &str, salt: &[u8], context: &str) -> [u8; 32] {
+    let mut salted_context = Vec::with_capacity(salt.len() + 1 + context.len());
+    salted_context.extend_from_slice(salt);
+    salted_context.push(0);
+    salted_context.extend_from_slice(context.as_bytes());
+    let mut key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
+        password.as_bytes(),
+        &salted_context,
+        ENVELOPE_PBKDF2_ITERATIONS,
+        &mut key,
+    );
+    key
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

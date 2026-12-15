@@ -103,14 +103,43 @@ impl ShellRegistry {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireCellColorCompat {
+    Semantic(yshell_terminal::CellColor),
+    LegacyRgb([u8; 3]),
+}
+
+fn deserialize_wire_cell_color<'de, D>(
+    deserializer: D,
+) -> Result<yshell_terminal::CellColor, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match WireCellColorCompat::deserialize(deserializer)? {
+        WireCellColorCompat::Semantic(color) => Ok(color),
+        WireCellColorCompat::LegacyRgb([r, g, b]) => Ok(yshell_terminal::CellColor::rgb(r, g, b)),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireTerminalCell {
     pub grapheme: String,
-    pub fg: [u8; 3],
-    pub bg: [u8; 3],
+    #[serde(deserialize_with = "deserialize_wire_cell_color")]
+    pub fg: yshell_terminal::CellColor,
+    #[serde(deserialize_with = "deserialize_wire_cell_color")]
+    pub bg: yshell_terminal::CellColor,
     pub bold: bool,
+    #[serde(default)]
+    pub dim: bool,
     pub italic: bool,
     pub underline: bool,
+    #[serde(default)]
+    pub reverse: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
     pub wide_continuation: bool,
 }
 
@@ -167,6 +196,9 @@ pub struct WireTerminalSnapshot {
     /// `HostToShell` enum.
     #[serde(default)]
     pub appearance: Option<Box<WireTerminalAppearance>>,
+    /// Runtime-overridden default background color (e.g. OSC 11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_background: Option<[u8; 3]>,
 }
 
 /// Serializable color palette for a Shell-side [`yshell_terminal::TerminalRenderer`].
@@ -709,29 +741,31 @@ pub fn capture_terminal_snapshot(
             .to_owned()
     };
     let rows = u16::try_from(snap.lines.len()).unwrap_or(u16::MAX);
-    let columns = snap
-        .lines
-        .first()
-        .map(|line| u16::try_from(line.len()).unwrap_or(u16::MAX))
-        .unwrap_or(0);
+    let max_columns = snap.lines.iter().map(|line| line.len()).max().unwrap_or(0);
+    let columns = u16::try_from(max_columns).unwrap_or(u16::MAX);
+    let target_columns = usize::from(columns);
     let appearance = if secondary {
         runtime.window_secondary_terminal_appearance(window_id)
     } else {
         runtime.window_terminal_appearance(window_id)
     }
     .map(|appearance| Box::new(WireTerminalAppearance::from_runtime(&appearance)));
-    let mut cells = Vec::with_capacity(snap.lines.iter().map(|l| l.len()).sum());
+    let mut cells = Vec::with_capacity(usize::from(rows).saturating_mul(target_columns));
     for line in &snap.lines {
-        for cell in line.iter() {
-            let TerminalColor { red, green, blue } = cell.foreground;
-            let bg = cell.background;
+        let mut normalized = line.as_ref().to_vec();
+        yshell_terminal::normalize_line_width(&mut normalized, target_columns);
+        for cell in normalized {
             cells.push(WireTerminalCell {
-                grapheme: cell.grapheme.clone(),
-                fg: [red, green, blue],
-                bg: [bg.red, bg.green, bg.blue],
+                grapheme: cell.grapheme,
+                fg: cell.foreground,
+                bg: cell.background,
                 bold: cell.bold,
+                dim: cell.dim,
                 italic: cell.italic,
                 underline: cell.underline,
+                reverse: cell.reverse,
+                hidden: cell.hidden,
+                strikethrough: cell.strikethrough,
                 wide_continuation: cell.wide_continuation,
             });
         }
@@ -751,6 +785,7 @@ pub fn capture_terminal_snapshot(
             )
         }),
         appearance,
+        default_background: snap.default_background.map(wire_color),
     })
 }
 
@@ -1298,6 +1333,7 @@ mod tests {
         let snapshot: WireTerminalSnapshot =
             serde_json::from_value(legacy).expect("legacy snapshot decodes");
         assert_eq!(snapshot.selection, None);
+        assert_eq!(snapshot.default_background, None);
         assert_eq!(snapshot.columns, 2);
     }
 
@@ -1312,11 +1348,17 @@ mod tests {
             cells: Vec::new(),
             selection: Some(WireSelection::new((1, 0), (3, 1))),
             appearance: None,
+            default_background: Some([0x1e, 0x1e, 0x2e]),
         };
         let encoded = serde_json::to_value(&snapshot).expect("snapshot encodes");
         assert_eq!(encoded["selection"]["start"], serde_json::json!([1, 0]));
+        assert_eq!(
+            encoded["default_background"],
+            serde_json::json!([0x1e, 0x1e, 0x2e])
+        );
         let decoded: WireTerminalSnapshot = serde_json::from_value(encoded).expect("decodes");
         assert_eq!(decoded.selection, snapshot.selection);
+        assert_eq!(decoded.default_background, Some([0x1e, 0x1e, 0x2e]));
         let range = decoded
             .selection
             .expect("selection present")
@@ -1347,6 +1389,7 @@ mod tests {
             cells: Vec::new(),
             selection: None,
             appearance: Some(Box::new(appearance.clone())),
+            default_background: None,
         };
         let encoded = serde_json::to_value(&snapshot).expect("snapshot encodes");
         let decoded: WireTerminalSnapshot = serde_json::from_value(encoded).expect("decodes");

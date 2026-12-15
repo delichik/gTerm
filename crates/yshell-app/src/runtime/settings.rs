@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 use yshell_config::{
     AccentColor, AppearanceMode, MiddleClickAction, MultiLinePastePolicy, RightClickAction,
-    SftpConflictAction, UiProfile,
+    SftpConflictAction, UiProfile, WideLineMode,
 };
 use yshell_ui::appearance::{self, AccentColors, ThemeMode};
 
@@ -536,6 +536,14 @@ pub(crate) fn multi_line_paste_index(policy: MultiLinePastePolicy) -> i32 {
     }
 }
 
+/// Wide-line display mode dropdown index (Truncate 0 / Wrap 1).
+pub(crate) fn wide_line_mode_index(mode: WideLineMode) -> i32 {
+    match mode {
+        WideLineMode::Truncate => 0,
+        WideLineMode::Wrap => 1,
+    }
+}
+
 /// Terminal style (global color-scheme profile) names for the Appearance
 /// dropdown; the row is a `Style` picker, font/color editing stays in the
 /// Terminal Styles manager (D36).
@@ -587,6 +595,7 @@ impl AppRuntime {
         self.settings_terminal_right_click = self.config_document.ui.terminal_right_click;
         self.settings_terminal_multi_line_paste = self.config_document.ui.terminal_multi_line_paste;
         self.settings_terminal_auto_copy = self.config_document.ui.terminal_auto_copy;
+        self.settings_terminal_wide_line_mode = self.config_document.ui.terminal_wide_line_mode;
     }
 
     /// Reverts the App theme instant preview to the persisted baseline.
@@ -724,6 +733,9 @@ impl AppRuntime {
         self.config_document.ui.terminal_right_click = self.settings_terminal_right_click;
         self.config_document.ui.terminal_multi_line_paste = self.settings_terminal_multi_line_paste;
         self.config_document.ui.terminal_auto_copy = self.settings_terminal_auto_copy;
+        let wide_line_mode_changed = self.config_document.ui.terminal_wide_line_mode
+            != self.settings_terminal_wide_line_mode;
+        self.config_document.ui.terminal_wide_line_mode = self.settings_terminal_wide_line_mode;
         // Terminal profile: scrollback + global style / font (D36 §14.6).
         {
             let terminal = &mut self.config_document.terminal;
@@ -748,8 +760,13 @@ impl AppRuntime {
         // Apply the saved limits to open sessions (new terminals already read
         // the persisted profile).
         let terminal_profile = self.config_document.terminal.clone();
+        let wrap_wide_lines = self.config_document.ui.terminal_wide_line_mode == WideLineMode::Wrap;
         for runtime in self.sessions.values_mut() {
             runtime.configure_terminal_limits(&terminal_profile);
+            runtime.set_wide_line_mode(wrap_wide_lines);
+        }
+        if wide_line_mode_changed {
+            self.refresh_terminal_search_for_active_session();
         }
 
         self.settings_scrollback_lines_text = scrollback_lines.to_string();
@@ -953,6 +970,8 @@ mod tests {
         assert_eq!(multi_line_paste_index(MultiLinePastePolicy::Ask), 0);
         assert_eq!(multi_line_paste_index(MultiLinePastePolicy::Paste), 1);
         assert_eq!(multi_line_paste_index(MultiLinePastePolicy::Block), 2);
+        assert_eq!(wide_line_mode_index(WideLineMode::Truncate), 0);
+        assert_eq!(wide_line_mode_index(WideLineMode::Wrap), 1);
     }
 
     #[test]
@@ -966,6 +985,7 @@ mod tests {
         runtime.update_settings_sftp_show_hidden(false);
         runtime.update_settings_sftp_conflict_action(1);
         runtime.update_settings_terminal_auto_copy(true);
+        runtime.update_settings_terminal_wide_line_mode(1);
         runtime.update_settings_scrollback_lines("25000");
 
         let saved = runtime.save_settings_all().expect("save settings");
@@ -981,6 +1001,7 @@ mod tests {
         assert!(!document.sftp.show_hidden);
         assert_eq!(document.sftp.conflict_action, SftpConflictAction::Replace);
         assert!(document.ui.terminal_auto_copy);
+        assert_eq!(document.ui.terminal_wide_line_mode, WideLineMode::Wrap);
         assert_eq!(document.terminal.scrollback_lines, 25_000);
 
         // Reopening reloads the persisted values into the drafts.
@@ -989,6 +1010,7 @@ mod tests {
         assert_eq!(reopened.settings_appearance_accent_index, 2);
         assert!(!reopened.settings_sftp_show_hidden);
         assert_eq!(reopened.settings_sftp_conflict_index, 1);
+        assert_eq!(reopened.settings_terminal_wide_line_mode_index, 1);
     }
 
     #[test]

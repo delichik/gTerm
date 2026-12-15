@@ -169,7 +169,8 @@ pub fn run_host_headless(config_dir: PathBuf, spawn_shell: bool) -> AppResult<()
             host.borrow_mut().begin_shutdown()?;
             break;
         }
-        thread::sleep(Duration::from_millis(5));
+        let wakeup = host.borrow().wakeup();
+        wakeup.wait_timeout(Duration::from_millis(16));
     }
     tracing::info!(saw_shell, "host supervisor loop exited");
     Ok(())
@@ -282,10 +283,12 @@ pub fn run_mcp_daemon(args: McpDaemonArgs) -> AppResult<()> {
         if parent_pid != 0 && !process_is_alive(parent_pid) {
             break;
         }
-        while let Some(job) = inbox.try_pop() {
+        if let Some(job) = inbox.wait_pop(Duration::from_millis(100)) {
             forward_mcp_job(&bridge, job);
+            while let Some(next) = inbox.try_pop() {
+                forward_mcp_job(&bridge, next);
+            }
         }
-        thread::sleep(Duration::from_millis(5));
     }
     tracing::info!("mcp daemon exiting");
     drop(handle);

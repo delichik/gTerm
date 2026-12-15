@@ -133,6 +133,7 @@ pub use panels::TunnelRowData;
 pub use projection::AppProjection;
 pub use projection::PanelFrameData;
 pub use projection::SplitHandleData;
+pub use projection::StripeButtonData;
 pub(crate) use proxies::is_legacy_proxy_profile_id;
 pub(crate) use proxies::proxy_protocol_display;
 pub(crate) use proxies::proxy_protocol_index;
@@ -153,7 +154,7 @@ use std::{
 };
 use yshell_config::{
     ConfigDocument, ConfigStore, KeyCatalog, LoadOutcome, MiddleClickAction, MultiLinePastePolicy,
-    PanelSide, RightClickAction, ThemeCatalog,
+    PanelSide, RightClickAction, ThemeCatalog, WideLineMode,
 };
 use yshell_core::CommandDispatcher;
 use yshell_core::CoreCommandDispatcher;
@@ -281,8 +282,11 @@ impl AppRuntime {
             settings_terminal_right_click: ui_defaults.terminal_right_click,
             settings_terminal_multi_line_paste: ui_defaults.terminal_multi_line_paste,
             settings_terminal_auto_copy: ui_defaults.terminal_auto_copy,
+            settings_terminal_wide_line_mode: ui_defaults.terminal_wide_line_mode,
             terminal_clipboard: String::new(),
             terminal_search_query: String::new(),
+            terminal_search_case_sensitive: false,
+            terminal_search_whole_word: false,
             terminal_search_regex: false,
             terminal_search_error: String::new(),
             terminal_search_matches: Vec::new(),
@@ -306,6 +310,7 @@ impl AppRuntime {
             sftp_session: SftpSessionLifecycle::Disconnected { session_key: None },
             sftp_live: BTreeMap::new(),
             sftp_tab_states: BTreeMap::new(),
+            sftp_live_tab_id: None,
             default_local_dir: default_local_dir.clone(),
             sftp_listing_pending: false,
             remote_edit_session: None,
@@ -343,7 +348,7 @@ impl AppRuntime {
             editor_tunnel_dialog: None,
             editor_selected_login_step: None,
             editor_selected_tunnel: None,
-            editor_login_script_run: None,
+            editor_login_script_runs: Vec::new(),
             editor_login_script_tabs: BTreeSet::new(),
             editor_icon_browse_requested: false,
             host_key_policy_override: None,
@@ -370,6 +375,9 @@ impl AppRuntime {
             private_keys_status_param_2: String::new(),
             private_keys_test_result_text: String::new(),
             proxies_modal_visible: false,
+            proxies_editor_visible: false,
+            proxies_editor_error_text: String::new(),
+            proxies_editor_session_seq: 0,
             proxies_selected_id: None,
             proxies_editor_id: None,
             proxies_editor_name: String::new(),
@@ -417,6 +425,7 @@ impl AppRuntime {
             mcp: mcp::McpControlState::default(),
             mcp_endpoint_token: None,
             mcp_listener_status: mcp::McpListenerStatus::Disabled,
+            mcp_screenshot_renderer: None,
             // --- managers-dialogs ---
             hosts_add_visible: false,
             hosts_add_text: String::new(),
@@ -652,8 +661,11 @@ pub struct AppRuntime {
     pub(crate) settings_terminal_right_click: RightClickAction,
     pub(crate) settings_terminal_multi_line_paste: MultiLinePastePolicy,
     pub(crate) settings_terminal_auto_copy: bool,
+    pub(crate) settings_terminal_wide_line_mode: WideLineMode,
     pub(crate) terminal_clipboard: String,
     pub(crate) terminal_search_query: String,
+    pub(crate) terminal_search_case_sensitive: bool,
+    pub(crate) terminal_search_whole_word: bool,
     pub(crate) terminal_search_regex: bool,
     pub(crate) terminal_search_error: String,
     pub(crate) terminal_search_matches: Vec<SearchMatch>,
@@ -690,6 +702,8 @@ pub struct AppRuntime {
     /// switching focus parks the current tab and restores the next one. Split
     /// panes render non-focused SFTP tabs from these parked snapshots.
     pub(crate) sftp_tab_states: BTreeMap<String, sftp::SftpTabState>,
+    /// Tab id currently owning the live `sftp_*` mirror fields (`None` when unlinked or hidden).
+    pub(crate) sftp_live_tab_id: Option<String>,
     /// Default directory for a freshly created SFTP tab's local column.
     pub(crate) default_local_dir: PathBuf,
     /// Tab activate deferred the first listing for a session; drain on tick.
@@ -746,8 +760,8 @@ pub struct AppRuntime {
     /// Login Script / Tunnel 清单的选中行（行右键菜单目标）。
     pub(crate) editor_selected_login_step: Option<usize>,
     pub(crate) editor_selected_tunnel: Option<usize>,
-    /// 正在执行的 Login Script（连接成功后的 Keys/Wait 推进）。
-    pub(crate) editor_login_script_run: Option<LoginScriptRun>,
+    /// 正在执行的 Login Script 列表（连接成功后的 Keys/Wait 推进，按会话并发运行）。
+    pub(crate) editor_login_script_runs: Vec<LoginScriptRun>,
     /// 已经为哪几个标签启动过 Login Script（断开/关闭即移除，重连后会再跑一次）。
     pub(crate) editor_login_script_tabs: BTreeSet<String>,
     /// Session Editor 的 Icon Browse 请求（`windows.rs` tick 消费 → 拉起 rfd）。
@@ -789,6 +803,12 @@ pub struct AppRuntime {
     // --- NET-1：代理管理器页 -------------------------------------------------
     /// Proxy manager modal visibility.
     pub(crate) proxies_modal_visible: bool,
+    /// Proxy editor sub-dialog visibility.
+    pub(crate) proxies_editor_visible: bool,
+    /// Inline validation/save error shown inside ProxyEditorWindow.
+    pub(crate) proxies_editor_error_text: String,
+    /// Monotonic sequence bumped whenever the editor sub-dialog opens.
+    pub(crate) proxies_editor_session_seq: i32,
     /// Selected profile id in the list.
     pub(crate) proxies_selected_id: Option<String>,
     /// Profile currently loaded into the edit form (`None` = new draft).
@@ -866,6 +886,8 @@ pub struct AppRuntime {
     pub(crate) mcp_endpoint_token: Option<String>,
     /// Loopback listener status shown in Settings → AI / MCP.
     pub(crate) mcp_listener_status: mcp::McpListenerStatus,
+    /// Reusable offscreen renderer for MCP PNG screenshots.
+    pub(crate) mcp_screenshot_renderer: Option<yshell_terminal::TerminalRenderer>,
     // --- managers-dialogs：波2-C 管理器子窗与行级动作状态 -----------------------
     /// Known Hosts：Add / Edit 单字段窗（`hosts_add_edit_target` 非空 = Edit）。
     pub(crate) hosts_add_visible: bool,
@@ -1053,6 +1075,7 @@ impl fmt::Debug for AppRuntime {
                 &self.sftp_live.keys().cloned().collect::<Vec<_>>(),
             )
             .field("sftp_listing_pending", &self.sftp_listing_pending)
+            .field("sftp_live_tab_id", &self.sftp_live_tab_id)
             .field("remote_edit_session", &self.remote_edit_session)
             .field("transfer_queue", &self.transfer_queue)
             .field("next_transfer_ordinal", &self.next_transfer_ordinal)
@@ -1073,6 +1096,7 @@ impl fmt::Debug for AppRuntime {
             )
             .field("private_keys_selected_id", &self.private_keys_selected_id)
             .field("proxies_modal_visible", &self.proxies_modal_visible)
+            .field("proxies_editor_visible", &self.proxies_editor_visible)
             .field("proxies_selected_id", &self.proxies_selected_id)
             .field("proxies_editor_id", &self.proxies_editor_id)
             .field("host_keys_modal_visible", &self.host_keys_modal_visible)

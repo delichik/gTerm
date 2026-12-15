@@ -370,11 +370,27 @@ impl AppRuntime {
         self.proxy_config_from_profile(profile)
     }
 
+    pub(crate) fn editor_existing_auth_profile(&self) -> Option<yshell_config::AuthProfile> {
+        if let Some(session_id) = self.editor.target_session_id.as_deref() {
+            if let Some(session) = self.config_document.find_session(session_id) {
+                if let Some(auth) = self.config_document.resolve_session_own_auth(session) {
+                    return Some(auth.clone());
+                }
+            }
+        }
+        if let Some(auth_profile_id) = self.editor_auth_profile_id() {
+            if let Some(auth) = self.config_document.auth_profiles.get(&auth_profile_id) {
+                return Some(auth.clone());
+            }
+        }
+        self.editor_parent_resolved().auth
+    }
+
     pub(crate) fn build_auth_profile_for_editor(
         &self,
         auth_profile_id: &str,
     ) -> AppResult<yshell_config::AuthProfile> {
-        let existing = self.config_document.auth_profiles.get(auth_profile_id);
+        let existing = self.editor_existing_auth_profile();
         let method = match self.editor.auth_method {
             EditorAuthMethod::Agent => ConfigAuthMethod::Agent,
             EditorAuthMethod::Password => {
@@ -382,7 +398,7 @@ impl AppRuntime {
                     auth_profile_id,
                     "password",
                     false,
-                    existing,
+                    existing.as_ref(),
                 )?;
                 ConfigAuthMethod::Password { secret_key }
             }
@@ -391,7 +407,7 @@ impl AppRuntime {
                     auth_profile_id,
                     "keyboard-interactive",
                     true,
-                    existing,
+                    existing.as_ref(),
                 )?;
                 ConfigAuthMethod::KeyboardInteractive { secret_key }
             }
@@ -413,7 +429,7 @@ impl AppRuntime {
                     // 旧 path-only 会话保持可连接：未选择托管密钥时原样保留 path（以及
                     // 已保存口令的 secret 引用），避免仅改名/改端口就破坏旧配置。
                     let passphrase_secret_key = if self.editor.legacy_key_has_passphrase {
-                        existing.and_then(|profile| match &profile.method {
+                        existing.as_ref().and_then(|profile| match &profile.method {
                             ConfigAuthMethod::PrivateKey {
                                 passphrase_secret_key,
                                 ..
@@ -460,23 +476,14 @@ impl AppRuntime {
                 "password auth requires a password value"
             }));
         }
-        let Some(auth_profile_id) = self.editor_auth_profile_id() else {
-            return Err(AppError::new(if keyboard_interactive {
-                "keyboard-interactive auth requires a response value"
-            } else {
-                "password auth requires a password value"
-            }));
-        };
         let secret_key = self
-            .config_document
-            .auth_profiles
-            .get(&auth_profile_id)
+            .editor_existing_auth_profile()
             .and_then(|profile| match &profile.method {
                 ConfigAuthMethod::Password { secret_key } if !keyboard_interactive => {
-                    Some(secret_key.as_str())
+                    Some(secret_key.clone())
                 }
                 ConfigAuthMethod::KeyboardInteractive { secret_key } if keyboard_interactive => {
-                    Some(secret_key.as_str())
+                    Some(secret_key.clone())
                 }
                 _ => None,
             })
@@ -487,7 +494,7 @@ impl AppRuntime {
                     "password auth requires a password value"
                 })
             })?;
-        self.resolve_secret_value(secret_key)
+        self.resolve_secret_value(&secret_key)
     }
 
     /// SSH-1：legacy path-only 私钥的已存口令（旧会话保持可连接）。
@@ -495,20 +502,15 @@ impl AppRuntime {
         if !self.editor.legacy_key_has_passphrase {
             return Ok(None);
         }
-        let Some(auth_profile_id) = self.editor_auth_profile_id() else {
-            return Ok(None);
-        };
-        let Some(secret_key) = self
-            .config_document
-            .auth_profiles
-            .get(&auth_profile_id)
-            .and_then(|profile| match &profile.method {
-                ConfigAuthMethod::PrivateKey {
-                    passphrase_secret_key,
-                    ..
-                } => passphrase_secret_key.clone(),
-                _ => None,
-            })
+        let Some(secret_key) =
+            self.editor_existing_auth_profile()
+                .and_then(|profile| match &profile.method {
+                    ConfigAuthMethod::PrivateKey {
+                        passphrase_secret_key,
+                        ..
+                    } => passphrase_secret_key.clone(),
+                    _ => None,
+                })
         else {
             return Ok(None);
         };
@@ -522,26 +524,27 @@ impl AppRuntime {
         keyboard_interactive: bool,
         existing: Option<&yshell_config::AuthProfile>,
     ) -> AppResult<String> {
+        let existing_secret_key = existing.and_then(|profile| match &profile.method {
+            ConfigAuthMethod::Password { secret_key } if !keyboard_interactive => {
+                Some(secret_key.clone())
+            }
+            ConfigAuthMethod::KeyboardInteractive { secret_key } if keyboard_interactive => {
+                Some(secret_key.clone())
+            }
+            _ => None,
+        });
         if !self.editor.password.is_empty() {
-            let secret_key = format!("local://yshell/{auth_profile_id}/{key_suffix}");
+            let secret_key = existing_secret_key
+                .filter(|key| !key.trim().is_empty())
+                .unwrap_or_else(|| yshell_config::generate_opaque_id("secret"));
             self.store_secret_value(&secret_key, &self.editor.password)?;
             return Ok(secret_key);
         }
         if self.editor.has_stored_password {
-            if let Some(profile) = existing {
-                match &profile.method {
-                    ConfigAuthMethod::Password { secret_key } if !keyboard_interactive => {
-                        return Ok(secret_key.clone());
-                    }
-                    ConfigAuthMethod::KeyboardInteractive { secret_key }
-                        if keyboard_interactive =>
-                    {
-                        return Ok(secret_key.clone());
-                    }
-                    _ => {}
-                }
+            if let Some(secret_key) = existing_secret_key {
+                return Ok(secret_key);
             }
-            // Stable key when the profile id is unchanged but method metadata drifted.
+            // Legacy fallback when the profile id is unchanged but method metadata drifted.
             // Never return a reference that resolves to nothing: a dangling secret
             // key makes the session look "configured" while every connect ends in a
             // password prompt (or, worse, an empty password attempt).

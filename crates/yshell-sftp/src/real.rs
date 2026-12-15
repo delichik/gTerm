@@ -3,7 +3,7 @@
 use std::{
     cell::RefCell,
     fs,
-    io::{self, Write},
+    io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
@@ -123,12 +123,6 @@ impl RealSftpBackend {
             }
             SftpConnectionSource::Config(config) => {
                 config.validate().map_err(map_ssh_error)?;
-                if !matches!(config.proxy, ProxyConfig::None) {
-                    return Err(SftpError::new(
-                        SftpErrorKind::Backend,
-                        "native SFTP backend does not support proxy negotiation yet",
-                    ));
-                }
                 let tcp = connect_tcp_stream(config)?;
                 let session = connect_session(config, tcp)?;
                 let sftp = session.sftp().map_err(|error| {
@@ -280,10 +274,19 @@ impl SftpBackend for RealSftpBackend {
     }
 
     fn upload_file(&mut self, local_path: &Path, remote_path: &str) -> SftpResult<()> {
+        drop(fs::File::open(local_path).map_err(|error| {
+            SftpError::new(
+                SftpErrorKind::LocalIo,
+                format!(
+                    "failed to open local upload source `{}`: {error}",
+                    local_path.display()
+                ),
+            )
+        })?);
         self.with_sftp_client("upload_file", |sftp| {
             let mut local = fs::File::open(local_path).map_err(|error| {
                 SftpError::new(
-                    SftpErrorKind::Backend,
+                    SftpErrorKind::LocalIo,
                     format!(
                         "failed to open local upload source `{}`: {error}",
                         local_path.display()
@@ -298,15 +301,30 @@ impl SftpBackend for RealSftpBackend {
                     OpenType::File,
                 )
                 .map_err(|error| map_sftp_error(remote_path, error, "open upload target"))?;
-            io::copy(&mut local, &mut remote).map_err(|error| {
-                SftpError::new(
-                    SftpErrorKind::Backend,
-                    format!(
-                        "failed to upload `{}` to `{remote_path}`: {error}",
-                        local_path.display()
-                    ),
-                )
-            })?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let read = local.read(&mut buf).map_err(|error| {
+                    SftpError::new(
+                        SftpErrorKind::LocalIo,
+                        format!(
+                            "failed to read local upload source `{}`: {error}",
+                            local_path.display()
+                        ),
+                    )
+                })?;
+                if read == 0 {
+                    break;
+                }
+                remote.write_all(&buf[..read]).map_err(|error| {
+                    SftpError::new(
+                        SftpErrorKind::Backend,
+                        format!(
+                            "failed to upload `{}` to `{remote_path}`: {error}",
+                            local_path.display()
+                        ),
+                    )
+                })?;
+            }
             remote.flush().map_err(|error| {
                 SftpError::new(
                     SftpErrorKind::Backend,
@@ -318,42 +336,60 @@ impl SftpBackend for RealSftpBackend {
     }
 
     fn download_file(&self, remote_path: &str, local_path: &Path) -> SftpResult<()> {
+        if let Some(parent) = local_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|error| {
+                SftpError::new(
+                    SftpErrorKind::LocalIo,
+                    format!(
+                        "failed to create local download directory `{}`: {error}",
+                        parent.display()
+                    ),
+                )
+            })?;
+        }
         self.with_sftp_client("download_file", |sftp| {
-            if let Some(parent) = local_path.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    SftpError::new(
-                        SftpErrorKind::Backend,
-                        format!(
-                            "failed to create local download directory `{}`: {error}",
-                            parent.display()
-                        ),
-                    )
-                })?;
-            }
             let mut remote = sftp
                 .open(Path::new(remote_path))
                 .map_err(|error| map_sftp_error(remote_path, error, "open download source"))?;
             let mut local = fs::File::create(local_path).map_err(|error| {
                 SftpError::new(
-                    SftpErrorKind::Backend,
+                    SftpErrorKind::LocalIo,
                     format!(
                         "failed to open local download target `{}`: {error}",
                         local_path.display()
                     ),
                 )
             })?;
-            io::copy(&mut remote, &mut local).map_err(|error| {
-                SftpError::new(
-                    SftpErrorKind::Backend,
-                    format!(
-                        "failed to download `{remote_path}` to `{}`: {error}",
-                        local_path.display()
-                    ),
-                )
-            })?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let read = remote.read(&mut buf).map_err(|error| {
+                    SftpError::new(
+                        SftpErrorKind::Backend,
+                        format!(
+                            "failed to download `{remote_path}` to `{}`: {error}",
+                            local_path.display()
+                        ),
+                    )
+                })?;
+                if read == 0 {
+                    break;
+                }
+                local.write_all(&buf[..read]).map_err(|error| {
+                    SftpError::new(
+                        SftpErrorKind::LocalIo,
+                        format!(
+                            "failed to write local download target `{}`: {error}",
+                            local_path.display()
+                        ),
+                    )
+                })?;
+            }
             local.flush().map_err(|error| {
                 SftpError::new(
-                    SftpErrorKind::Backend,
+                    SftpErrorKind::LocalIo,
                     format!(
                         "failed to flush local download target `{}`: {error}",
                         local_path.display()
@@ -366,14 +402,23 @@ impl SftpBackend for RealSftpBackend {
 }
 
 fn connect_tcp_stream(config: &SshConnectionConfig) -> SftpResult<TcpStream> {
-    let address = format!("{}:{}", config.host, config.port);
+    let timeout = config.connect_timeout.max(Duration::from_secs(1));
+    if !matches!(config.proxy, ProxyConfig::None) {
+        let stream =
+            yshell_ssh::connect_via_proxy(&config.proxy, &config.host, config.port, timeout)
+                .map_err(map_ssh_error)?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let _ = stream.set_nodelay(true);
+        return Ok(stream);
+    }
+    let address = yshell_ssh::format_host_port(&config.host, config.port);
     let mut candidates = address.to_socket_addrs().map_err(|error| {
         SftpError::new(
             SftpErrorKind::Backend,
             format!("failed to resolve SFTP target `{address}`: {error}"),
         )
     })?;
-    let timeout = config.connect_timeout.max(Duration::from_secs(1));
     let mut last_error = None;
     for candidate in candidates.by_ref() {
         match TcpStream::connect_timeout(&candidate, timeout) {
@@ -830,7 +875,32 @@ mod tests {
     }
 
     #[test]
-    fn real_backend_rejects_proxy_configs_for_now() {
+    fn real_backend_connects_through_configured_proxy() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind socks5 stub");
+        let proxy_address = listener.local_addr().expect("proxy addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut hdr = [0u8; 2];
+            socket.read_exact(&mut hdr).expect("greeting hdr");
+            let mut methods = vec![0u8; usize::from(hdr[1])];
+            socket.read_exact(&mut methods).expect("methods");
+            socket.write_all(&[0x05, 0x00]).expect("method reply");
+            let mut req_hdr = [0u8; 4];
+            socket.read_exact(&mut req_hdr).expect("connect hdr");
+            assert_eq!(req_hdr, [0x05, 0x01, 0x00, 0x03]);
+            let mut dlen = [0u8; 1];
+            socket.read_exact(&mut dlen).expect("dlen");
+            let mut domain = vec![0u8; usize::from(dlen[0]) + 2];
+            socket.read_exact(&mut domain).expect("domain+port");
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 22])
+                .expect("connect reply");
+        });
+
         let mut config = SshConnectionConfig::new(
             "example.test",
             22,
@@ -839,14 +909,71 @@ mod tests {
             },
         );
         config.proxy = yshell_ssh::ProxyConfig::Socks5 {
-            address: "127.0.0.1:1080".to_owned(),
+            address: proxy_address,
             username: None,
             password: None,
             resolve_dns_by_proxy: true,
         };
         let backend = RealSftpBackend::new(config);
-        let error = backend.list_dir("/").expect_err("proxy unsupported");
+        let error = backend
+            .list_dir("/")
+            .expect_err("stub closes right after proxy tunnel opens");
         assert_eq!(error.kind, crate::SftpErrorKind::Backend);
-        assert!(error.message.contains("proxy"));
+        assert!(
+            error.message.contains("SSH handshake failed"),
+            "expected error to reach SSH handshake after proxy tunnel, got: {}",
+            error.message
+        );
+        server.join().expect("socks5 stub");
+    }
+
+    #[test]
+    fn upload_missing_local_file_returns_local_io() {
+        let mut backend = RealSftpBackend::new(SshConnectionConfig::new(
+            "127.0.0.1",
+            22,
+            AuthMethod::Agent {
+                username: "alice".to_owned(),
+            },
+        ));
+        let unique = format!(
+            "yshell-sftp-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let missing = std::env::temp_dir().join(unique);
+        let error = backend
+            .upload_file(&missing, "/remote.txt")
+            .expect_err("missing local file should fail before SSH");
+        assert_eq!(error.kind, crate::SftpErrorKind::LocalIo);
+    }
+
+    #[test]
+    fn download_with_invalid_local_parent_returns_local_io() {
+        let backend = RealSftpBackend::new(SshConnectionConfig::new(
+            "127.0.0.1",
+            22,
+            AuthMethod::Agent {
+                username: "alice".to_owned(),
+            },
+        ));
+        let unique = format!(
+            "yshell-sftp-parent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let file_parent = std::env::temp_dir().join(unique);
+        fs::write(&file_parent, b"not a directory").expect("create regular file");
+        let error = backend
+            .download_file("/remote.txt", &file_parent.join("child.txt"))
+            .expect_err("regular file parent should fail create_dir_all");
+        let _ = fs::remove_file(&file_parent);
+        assert_eq!(error.kind, crate::SftpErrorKind::LocalIo);
     }
 }

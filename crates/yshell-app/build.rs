@@ -23,9 +23,12 @@ fn run() {
     // leave a stale translation table in the binary.
     println!("cargo:rerun-if-changed=../../translations");
     println!("cargo:rerun-if-changed=../../assets/icons");
+    println!("cargo:rerun-if-changed=assets/open_source_licenses.txt");
     println!("cargo:rerun-if-env-changed=YSHELL_RELEASE_VERSION");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/refs/heads");
+
+    compress_open_source_licenses();
 
     let version = resolve_display_version();
     println!("cargo:rustc-env=YSHELL_VERSION={version}");
@@ -56,6 +59,28 @@ fn run() {
         .with_bundled_translations("../../translations");
     slint_build::compile_with_config("../../ui/main_window.slint", config)
         .expect("compile Slint UI");
+}
+
+/// Compress the ~4.5 MB open-source licenses text at build time so `gterm-ui`
+/// embeds ~300 KB of zlib data instead of raw text in `.rodata`.
+fn compress_open_source_licenses() {
+    use std::io::Write;
+    let manifest_dir = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
+    );
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let src_path = manifest_dir.join("assets/open_source_licenses.txt");
+    let dst_path = out_dir.join("open_source_licenses.txt.zlib");
+
+    let raw = std::fs::read(&src_path).expect("read assets/open_source_licenses.txt");
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(&raw)
+        .expect("compress open_source_licenses.txt");
+    let compressed = encoder
+        .finish()
+        .expect("finish compressing open_source_licenses.txt");
+    std::fs::write(&dst_path, compressed).expect("write open_source_licenses.txt.zlib");
 }
 
 /// Same labeling as `xtask dist`: release env, else `0.0.0-dev.<short-sha>`,

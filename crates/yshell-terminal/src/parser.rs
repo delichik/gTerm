@@ -1,33 +1,32 @@
-//! Small ANSI/VTE parser for the terminal model.
-//!
-//! Supports printable text, LF/CR/backspace/tab, SGR colors/styles, cursor
-//! addressing (`CSI H`/`f`/`A`–`D`), erase (`CSI J`/`K`), and ESC charset
-//! designates (`ESC ( B` …) — enough for TUI apps such as `htop` to paint
-//! without drifting.
+//! ANSI/VT terminal parser backed by the `vte` state machine.
 
 use unicode_width::UnicodeWidthChar;
+use vte::{Params, Perform};
 
-use crate::{cell::CellStyle, color::TerminalColor, grid::TerminalGrid, input::TerminalInputEvent};
+use crate::{
+    cell::CellStyle,
+    color::{CellColor, TerminalColor},
+    grid::TerminalGrid,
+    input::{ControlKey, TerminalInputEvent},
+};
 
-#[derive(Debug, Clone)]
 pub struct TerminalParser {
+    vte: vte::Parser,
     style: CellStyle,
-    state: ParserState,
+    last_printed: Option<char>,
+    g0_line_drawing: bool,
+    pending_responses: Vec<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParserState {
-    Ground,
-    Escape,
-    /// ESC 后跟了中间字节 (`0x20`–`0x2F`)，例如字符集切换 `ESC ( B`。
-    /// 必须整段消费，否则 final `B` 会漏到网格（htop 满屏 `B` 的根因）。
-    EscapeIntermediate,
-    Csi(String),
-    /// OSC/DCS/PM/APC 字符串序列：消费到 BEL (`0x07`) 或 ST (`ESC \`) 为止。
-    /// D3：窗口标题等序列不得作为明文回显到网格。
-    StringSequence,
-    /// 字符串序列里读到 `ESC`，等待 `\`（ST）或重新回到序列内容。
-    StringSequenceEscape,
+impl std::fmt::Debug for TerminalParser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalParser")
+            .field("style", &self.style)
+            .field("last_printed", &self.last_printed)
+            .field("g0_line_drawing", &self.g0_line_drawing)
+            .field("pending_responses", &self.pending_responses.len())
+            .finish()
+    }
 }
 
 impl Default for TerminalParser {
@@ -40,8 +39,11 @@ impl TerminalParser {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            vte: vte::Parser::new(),
             style: CellStyle::default(),
-            state: ParserState::Ground,
+            last_printed: None,
+            g0_line_drawing: false,
+            pending_responses: Vec::new(),
         }
     }
 
@@ -51,190 +53,392 @@ impl TerminalParser {
     }
 
     pub fn advance(&mut self, grid: &mut TerminalGrid, bytes: &[u8]) {
-        let text = String::from_utf8_lossy(bytes);
-        for character in text.chars() {
-            self.advance_char(grid, character);
-        }
+        let mut performer = Performer {
+            grid,
+            style: &mut self.style,
+            last_printed: &mut self.last_printed,
+            g0_line_drawing: &mut self.g0_line_drawing,
+            pending_responses: &mut self.pending_responses,
+        };
+        self.vte.advance(&mut performer, bytes);
+    }
+
+    pub fn take_responses(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_responses)
     }
 
     pub fn apply_input(&mut self, grid: &mut TerminalGrid, event: &TerminalInputEvent) {
         match event {
             TerminalInputEvent::PrintableText { text } => self.advance(grid, text.as_bytes()),
             TerminalInputEvent::ControlKey { key } => match key {
-                crate::input::ControlKey::Enter => self.advance(grid, b"\n"),
-                crate::input::ControlKey::Backspace => self.advance(grid, b"\x08"),
-                crate::input::ControlKey::Tab => self.advance(grid, b"\t"),
-                crate::input::ControlKey::Escape => self.advance(grid, b"\x1b"),
-                crate::input::ControlKey::Delete => {}
+                ControlKey::Enter => self.advance(grid, b"\r\n"),
+                ControlKey::Backspace => self.advance(grid, b"\x08"),
+                ControlKey::Tab => self.advance(grid, b"\t"),
+                ControlKey::Escape => self.advance(grid, b"\x1b"),
+                ControlKey::Delete => {}
             },
             TerminalInputEvent::Paste { bytes, .. } => self.advance(grid, bytes),
             TerminalInputEvent::Resize { columns, rows } => {
-                let (line_limit, cell_limit) = grid.scrollback_limits();
-                *grid = TerminalGrid::with_limits(*columns, *rows, line_limit, cell_limit)
+                grid.resize(*columns, *rows);
             }
             TerminalInputEvent::NavigationKey { .. }
             | TerminalInputEvent::FunctionKey { .. }
             | TerminalInputEvent::ModifiedKey { .. } => {}
         }
     }
+}
 
-    fn advance_char(&mut self, grid: &mut TerminalGrid, character: char) {
-        match &mut self.state {
-            ParserState::Ground => match character {
-                '\x1b' => self.state = ParserState::Escape,
-                '\n' => grid.newline(&self.style),
-                '\r' => grid.carriage_return(),
-                '\x08' => grid.backspace(),
-                '\t' => {
-                    let next_tab = ((grid.cursor_column / 8) + 1) * 8;
-                    while grid.cursor_column < next_tab.min(grid.columns) {
-                        grid.write_grapheme(" ".to_owned(), 1, &self.style);
-                    }
-                }
-                character if !character.is_control() => {
-                    let width = UnicodeWidthChar::width(character).unwrap_or(1).max(1);
-                    grid.write_grapheme(character.to_string(), width, &self.style);
-                }
-                _ => {}
-            },
-            ParserState::Escape => match character {
-                '[' => self.state = ParserState::Csi(String::new()),
-                // OSC / DCS / PM / APC：整段消费，不写入网格。
-                ']' | 'P' | '^' | '_' => self.state = ParserState::StringSequence,
-                // ESC 中间字节：`ESC ( B` / `ESC ) 0` / `ESC # 8` 等。
-                '\u{20}'..='\u{2f}' => self.state = ParserState::EscapeIntermediate,
-                // 两字节 ESC 终了（`ESC c` / `ESC 7` / `ESC M` …）：吞掉终字节。
-                '\u{30}'..='\u{7e}' => self.state = ParserState::Ground,
-                '\x1b' => {}
-                _ => self.state = ParserState::Ground,
-            },
-            ParserState::EscapeIntermediate => match character {
-                '\u{20}'..='\u{2f}' => {}
-                // 终字节：字符集指定等，不写入网格。
-                '\u{30}'..='\u{7e}' => self.state = ParserState::Ground,
-                '\x1b' => self.state = ParserState::Escape,
-                _ => self.state = ParserState::Ground,
-            },
-            ParserState::StringSequence => match character {
-                '\x07' => self.state = ParserState::Ground,
-                '\x1b' => self.state = ParserState::StringSequenceEscape,
-                _ => {}
-            },
-            ParserState::StringSequenceEscape => match character {
-                '\\' | '\x07' => self.state = ParserState::Ground,
-                '\x1b' => {}
-                _ => self.state = ParserState::StringSequence,
-            },
-            ParserState::Csi(buffer) => {
-                if character.is_ascii_digit() || matches!(character, ';' | '?' | ':') {
-                    buffer.push(character);
-                } else {
-                    let params = buffer.clone();
-                    self.state = ParserState::Ground;
-                    self.apply_csi(grid, &params, character);
-                }
+struct Performer<'a> {
+    grid: &'a mut TerminalGrid,
+    style: &'a mut CellStyle,
+    last_printed: &'a mut Option<char>,
+    g0_line_drawing: &'a mut bool,
+    pending_responses: &'a mut Vec<Vec<u8>>,
+}
+
+impl Perform for Performer<'_> {
+    fn print(&mut self, c: char) {
+        let ch = if *self.g0_line_drawing {
+            map_dec_special_graphics(c)
+        } else {
+            c
+        };
+        match UnicodeWidthChar::width(ch) {
+            Some(0) | None => {
+                self.grid.append_combining_char(ch);
+            }
+            Some(width) => {
+                self.grid.write_grapheme(ch.to_string(), width, self.style);
+                *self.last_printed = Some(ch);
             }
         }
     }
 
-    fn apply_csi(&mut self, grid: &mut TerminalGrid, params: &str, final_byte: char) {
-        // Private-mode CSI (`?…h`/`l`) is consumed without effect for now.
-        if params.starts_with('?') {
-            return;
-        }
-        let numbers = parse_csi_params(params);
-        match final_byte {
-            'm' => self.apply_sgr(params),
-            // CUP / HVP: row;col (1-based). Empty → home.
-            'H' | 'f' => {
-                let row = numbers.first().copied().unwrap_or(1).max(1);
-                let column = numbers.get(1).copied().unwrap_or(1).max(1);
-                grid.set_cursor(column.saturating_sub(1), row.saturating_sub(1));
-            }
-            'A' => grid.move_cursor(0, -(csi_count(&numbers) as i32)),
-            'B' => grid.move_cursor(0, csi_count(&numbers) as i32),
-            'C' => grid.move_cursor(csi_count(&numbers) as i32, 0),
-            'D' => grid.move_cursor(-(csi_count(&numbers) as i32), 0),
-            'G' => {
-                // CHA: cursor horizontal absolute (1-based column).
-                let column = numbers.first().copied().unwrap_or(1).max(1);
-                grid.set_cursor(column.saturating_sub(1), grid.cursor_row);
-            }
-            'd' => {
-                // VPA: vertical position absolute (1-based row).
-                let row = numbers.first().copied().unwrap_or(1).max(1);
-                grid.set_cursor(grid.cursor_column, row.saturating_sub(1));
-            }
-            'J' => {
-                let mode = numbers.first().copied().unwrap_or(0);
-                if mode == 2 {
-                    // Legacy callers / tests: full clear also homes the cursor.
-                    grid.clear_screen(&self.style);
-                } else {
-                    grid.erase_in_display(mode, &self.style);
-                }
-            }
-            'K' => {
-                let mode = numbers.first().copied().unwrap_or(0);
-                grid.erase_in_line(mode, &self.style);
-            }
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x08 => self.grid.backspace(),
+            0x09 => self.grid.tab_forward(1),
+            0x0a..=0x0c => self.grid.linefeed(self.style),
+            0x0d => self.grid.carriage_return(),
             _ => {}
         }
     }
 
-    fn apply_sgr(&mut self, params: &str) {
-        let codes = if params.is_empty() {
-            vec![0]
-        } else {
-            params
-                .split(';')
-                .map(|value| value.parse::<u16>().unwrap_or(0))
-                .collect::<Vec<_>>()
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        let Some(code_bytes) = params.first() else {
+            return;
         };
+        let Ok(code) = std::str::from_utf8(code_bytes) else {
+            return;
+        };
+        match code.trim() {
+            "11" => {
+                if let Some(spec_bytes) = params.get(1) {
+                    if let Ok(spec) = std::str::from_utf8(spec_bytes) {
+                        if let Some(color) = parse_osc_color(spec) {
+                            self.grid.set_default_background(Some(color));
+                        }
+                    }
+                }
+            }
+            "111" => self.grid.set_default_background(None),
+            _ => {}
+        }
+    }
 
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if ignore {
+            return;
+        }
+        match (intermediates, byte) {
+            ([], b'7') => self.grid.save_cursor(*self.style),
+            ([], b'8') => {
+                if let Some(restored) = self.grid.restore_cursor() {
+                    *self.style = restored;
+                }
+            }
+            ([], b'D') => self.grid.linefeed(self.style),
+            ([], b'E') => self.grid.newline(self.style),
+            ([], b'M') => self.grid.reverse_index(self.style),
+            ([], b'c') => {
+                self.grid.reset();
+                *self.style = CellStyle::default();
+                *self.g0_line_drawing = false;
+                *self.last_printed = None;
+            }
+            ([b'('], b'0') => *self.g0_line_drawing = true,
+            ([b'('], b'B') => *self.g0_line_drawing = false,
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        if ignore {
+            return;
+        }
+        let items: Vec<&[u16]> = params.iter().collect();
+
+        if intermediates == b"?" && matches!(action, 'h' | 'l') {
+            let set = action == 'h';
+            for sub in items {
+                let mode = sub.first().copied().unwrap_or(0);
+                self.set_dec_private_mode(mode, set);
+            }
+            return;
+        }
+
+        if intermediates == b">" && action == 'c' {
+            self.pending_responses.push(b"\x1b[>0;276;0c".to_vec());
+            return;
+        }
+
+        if intermediates == b"!" && action == 'p' {
+            let modes = self.grid.modes_mut();
+            modes.cursor_visible = true;
+            modes.origin_mode = false;
+            modes.auto_wrap = true;
+            modes.application_cursor = false;
+            self.grid.set_scroll_region(0, 0);
+            *self.style = CellStyle::default();
+            return;
+        }
+
+        // DECSCUSR (cursor shape) is consumed cleanly without leaking `q` (D16).
+        if intermediates == b" " && action == 'q' {
+            return;
+        }
+
+        if !intermediates.is_empty() {
+            return;
+        }
+
+        match action {
+            'm' => self.apply_sgr(&items),
+            'H' | 'f' => {
+                let row = csi_param(&items, 0, 1).saturating_sub(1);
+                let column = csi_param(&items, 1, 1).saturating_sub(1);
+                self.grid.set_cursor_origin_aware(column, row);
+            }
+            'A' => {
+                let count = i32::from(csi_param(&items, 0, 1));
+                self.grid.move_cursor_in_scroll_region(-count);
+            }
+            'B' | 'e' => {
+                let count = i32::from(csi_param(&items, 0, 1));
+                self.grid.move_cursor_in_scroll_region(count);
+            }
+            'C' | 'a' => {
+                let count = i32::from(csi_param(&items, 0, 1));
+                self.grid.move_cursor(count, 0);
+            }
+            'D' => {
+                let count = i32::from(csi_param(&items, 0, 1));
+                self.grid.move_cursor(-count, 0);
+            }
+            'E' => {
+                let count = i32::from(csi_param(&items, 0, 1));
+                self.grid.move_cursor_in_scroll_region(count);
+                self.grid.carriage_return();
+            }
+            'F' => {
+                let count = i32::from(csi_param(&items, 0, 1));
+                self.grid.move_cursor_in_scroll_region(-count);
+                self.grid.carriage_return();
+            }
+            'G' | '`' => {
+                let column = csi_param(&items, 0, 1).saturating_sub(1);
+                self.grid.set_cursor(column, self.grid.cursor_row);
+            }
+            'd' => {
+                let row = csi_param(&items, 0, 1).saturating_sub(1);
+                self.grid
+                    .set_cursor_origin_aware(self.grid.cursor_column, row);
+            }
+            'J' => {
+                let mode = csi_param_raw(&items, 0, 0);
+                self.grid.erase_in_display(mode, self.style);
+            }
+            'K' => {
+                let mode = csi_param_raw(&items, 0, 0);
+                self.grid.erase_in_line(mode, self.style);
+            }
+            'L' => {
+                let count = csi_param(&items, 0, 1);
+                self.grid.insert_lines(count, self.style);
+            }
+            'M' => {
+                let count = csi_param(&items, 0, 1);
+                self.grid.delete_lines(count, self.style);
+            }
+            '@' => {
+                let count = csi_param(&items, 0, 1);
+                self.grid.insert_chars(count, self.style);
+            }
+            'P' => {
+                let count = csi_param(&items, 0, 1);
+                self.grid.delete_chars(count, self.style);
+            }
+            'X' => {
+                let count = csi_param(&items, 0, 1);
+                self.grid.erase_chars(count, self.style);
+            }
+            'S' => {
+                let count = csi_param(&items, 0, 1);
+                self.grid.scroll_region_up(count, self.style);
+            }
+            'T' => {
+                let count = csi_param(&items, 0, 1);
+                self.grid.scroll_region_down(count, self.style);
+            }
+            'r' => {
+                let top = csi_param_raw(&items, 0, 0);
+                let bottom = csi_param_raw(&items, 1, 0);
+                self.grid.set_scroll_region(top, bottom);
+            }
+            's' => self.grid.save_cursor(*self.style),
+            'u' => {
+                if let Some(restored) = self.grid.restore_cursor() {
+                    *self.style = restored;
+                }
+            }
+            'I' => self.grid.tab_forward(csi_param(&items, 0, 1)),
+            'Z' => self.grid.tab_backward(csi_param(&items, 0, 1)),
+            'b' => {
+                if let Some(ch) = *self.last_printed {
+                    let max_repeat = self.grid.columns.max(1);
+                    let count = csi_param(&items, 0, 1).min(max_repeat);
+                    for _ in 0..count {
+                        self.print(ch);
+                    }
+                }
+            }
+            'h' | 'l' => {
+                let set = action == 'h';
+                for sub in items {
+                    if sub.first().copied() == Some(20) {
+                        self.grid.modes_mut().newline_mode = set;
+                    }
+                }
+            }
+            'n' => match csi_param_raw(&items, 0, 0) {
+                5 => self.pending_responses.push(b"\x1b[0n".to_vec()),
+                6 => {
+                    let row = self.grid.cursor_row.saturating_add(1);
+                    let col = self.grid.cursor_column.saturating_add(1);
+                    self.pending_responses
+                        .push(format!("\x1b[{row};{col}R").into_bytes());
+                }
+                _ => {}
+            },
+            'c' if csi_param_raw(&items, 0, 0) == 0 => {
+                self.pending_responses.push(b"\x1b[?62;c".to_vec());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Performer<'_> {
+    fn set_dec_private_mode(&mut self, mode: u16, set: bool) {
+        match mode {
+            1 => self.grid.modes_mut().application_cursor = set,
+            6 => {
+                self.grid.modes_mut().origin_mode = set;
+                self.grid.set_cursor_origin_aware(0, 0);
+            }
+            7 => self.grid.modes_mut().auto_wrap = set,
+            25 => self.grid.modes_mut().cursor_visible = set,
+            47 | 1047 => {
+                if set {
+                    self.grid.enter_alternate_screen(false, false, self.style);
+                } else {
+                    let _ = self.grid.leave_alternate_screen(false);
+                }
+            }
+            1048 => {
+                if set {
+                    self.grid.save_cursor(*self.style);
+                } else if let Some(restored) = self.grid.restore_cursor() {
+                    *self.style = restored;
+                }
+            }
+            1049 => {
+                if set {
+                    self.grid.enter_alternate_screen(true, true, self.style);
+                } else if let Some(restored) = self.grid.leave_alternate_screen(true) {
+                    *self.style = restored;
+                }
+            }
+            2004 => self.grid.modes_mut().bracketed_paste = set,
+            _ => {}
+        }
+    }
+
+    fn apply_sgr(&mut self, items: &[&[u16]]) {
+        if items.is_empty() {
+            *self.style = CellStyle::default();
+            return;
+        }
         let mut index = 0;
-        while index < codes.len() {
-            match codes[index] {
-                0 => self.style = CellStyle::default(),
+        while index < items.len() {
+            let sub = items[index];
+            let code = sub.first().copied().unwrap_or(0);
+            if sub.len() > 1 {
+                match code {
+                    4 => {
+                        self.style.underline = sub[1] != 0;
+                    }
+                    38 => {
+                        if let Some(color) = parse_colon_color(sub) {
+                            self.style.foreground = color;
+                        }
+                    }
+                    48 => {
+                        if let Some(color) = parse_colon_color(sub) {
+                            self.style.background = color;
+                        }
+                    }
+                    _ => {}
+                }
+                index += 1;
+                continue;
+            }
+            match code {
+                0 => *self.style = CellStyle::default(),
                 1 => self.style.bold = true,
+                2 => self.style.dim = true,
                 3 => self.style.italic = true,
-                4 => self.style.underline = true,
-                22 => self.style.bold = false,
+                4 | 21 => self.style.underline = true,
+                7 => self.style.reverse = true,
+                8 => self.style.hidden = true,
+                9 => self.style.strikethrough = true,
+                22 => {
+                    self.style.bold = false;
+                    self.style.dim = false;
+                }
                 23 => self.style.italic = false,
                 24 => self.style.underline = false,
-                30..=37 => self.style.foreground = TerminalColor::ansi((codes[index] - 30) as u8),
-                39 => self.style.foreground = CellStyle::default().foreground,
-                40..=47 => self.style.background = TerminalColor::ansi((codes[index] - 40) as u8),
-                49 => self.style.background = CellStyle::default().background,
-                90..=97 => {
-                    self.style.foreground = TerminalColor::ansi((codes[index] - 90 + 8) as u8)
-                }
-                100..=107 => {
-                    self.style.background = TerminalColor::ansi((codes[index] - 100 + 8) as u8)
-                }
-                38 | 48 if index + 4 < codes.len() && codes[index + 1] == 2 => {
-                    let color = TerminalColor::rgb(
-                        codes[index + 2].min(255) as u8,
-                        codes[index + 3].min(255) as u8,
-                        codes[index + 4].min(255) as u8,
-                    );
-                    if codes[index] == 38 {
+                27 => self.style.reverse = false,
+                28 => self.style.hidden = false,
+                29 => self.style.strikethrough = false,
+                30..=37 => self.style.foreground = CellColor::ansi((code - 30) as u8),
+                38 => {
+                    if let Some((color, consumed)) = parse_semicolon_color(items, index) {
                         self.style.foreground = color;
-                    } else {
-                        self.style.background = color;
+                        index += consumed;
                     }
-                    index += 4;
                 }
-                38 | 48 if index + 2 < codes.len() && codes[index + 1] == 5 => {
-                    // 256-color indexed (`38;5;n` / `48;5;n`) — htop / TUIs use this heavily.
-                    let color = TerminalColor::indexed(codes[index + 2].min(255) as u8);
-                    if codes[index] == 38 {
-                        self.style.foreground = color;
-                    } else {
+                39 => self.style.foreground = CellColor::Default,
+                40..=47 => self.style.background = CellColor::ansi((code - 40) as u8),
+                48 => {
+                    if let Some((color, consumed)) = parse_semicolon_color(items, index) {
                         self.style.background = color;
+                        index += consumed;
                     }
-                    index += 2;
                 }
+                49 => self.style.background = CellColor::Default,
+                90..=97 => self.style.foreground = CellColor::ansi((code - 90 + 8) as u8),
+                100..=107 => self.style.background = CellColor::ansi((code - 100 + 8) as u8),
                 _ => {}
             }
             index += 1;
@@ -242,28 +446,137 @@ impl TerminalParser {
     }
 }
 
-/// CSI numeric parameters (`"1;2"` → `[1, 2]`; empty → `[]`).
-fn parse_csi_params(params: &str) -> Vec<u16> {
-    if params.is_empty() {
-        return Vec::new();
-    }
-    params
-        .split(';')
-        .map(|part| {
-            if part.is_empty() {
-                0
-            } else {
-                part.parse::<u16>().unwrap_or(0)
-            }
-        })
-        .collect()
+fn csi_param(items: &[&[u16]], idx: usize, default: u16) -> u16 {
+    items
+        .get(idx)
+        .and_then(|sub| sub.first().copied())
+        .filter(|&value| value != 0)
+        .unwrap_or(default)
 }
 
-/// Movement count for CSI A/B/C/D: missing or 0 means 1.
-fn csi_count(numbers: &[u16]) -> u16 {
-    match numbers.first().copied().unwrap_or(1) {
-        0 => 1,
-        n => n,
+fn csi_param_raw(items: &[&[u16]], idx: usize, default: u16) -> u16 {
+    items
+        .get(idx)
+        .and_then(|sub| sub.first().copied())
+        .unwrap_or(default)
+}
+
+fn scale_osc_hex_channel(hex: &str) -> Option<u8> {
+    if hex.is_empty() || hex.len() > 4 {
+        return None;
+    }
+    let val = u16::from_str_radix(hex, 16).ok()?;
+    Some(match hex.len() {
+        1 => (val * 0x11) as u8,
+        2 => val as u8,
+        3 => (val >> 4) as u8,
+        4 => (val >> 8) as u8,
+        _ => return None,
+    })
+}
+
+fn parse_osc_color(spec: &str) -> Option<TerminalColor> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "?" || !trimmed.is_ascii() {
+        return None;
+    }
+    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("rgb:") {
+        let mut parts = trimmed[4..].split('/');
+        let r = scale_osc_hex_channel(parts.next()?)?;
+        let g = scale_osc_hex_channel(parts.next()?)?;
+        let b = scale_osc_hex_channel(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some(TerminalColor::rgb(r, g, b));
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        let step = match hex.len() {
+            3 => 1,
+            6 => 2,
+            9 => 3,
+            12 => 4,
+            _ => return None,
+        };
+        let r = scale_osc_hex_channel(&hex[..step])?;
+        let g = scale_osc_hex_channel(&hex[step..2 * step])?;
+        let b = scale_osc_hex_channel(&hex[2 * step..3 * step])?;
+        return Some(TerminalColor::rgb(r, g, b));
+    }
+    None
+}
+
+fn parse_colon_color(sub: &[u16]) -> Option<CellColor> {
+    let mode = *sub.get(1)?;
+    match mode {
+        5 => {
+            let idx = *sub.get(2)?;
+            Some(CellColor::indexed(idx.min(255) as u8))
+        }
+        2 => {
+            // Supports both `38:2::R:G:B` (6 subparams) and `38:2:R:G:B` (5 subparams).
+            let (r, g, b) = if sub.len() >= 6 {
+                (sub[3], sub[4], sub[5])
+            } else if sub.len() >= 5 {
+                (sub[2], sub[3], sub[4])
+            } else {
+                return None;
+            };
+            Some(CellColor::rgb(
+                r.min(255) as u8,
+                g.min(255) as u8,
+                b.min(255) as u8,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn parse_semicolon_color(items: &[&[u16]], start: usize) -> Option<(CellColor, usize)> {
+    let mode = csi_param_raw(items, start + 1, 0);
+    match mode {
+        5 if start + 2 < items.len() => {
+            let idx = csi_param_raw(items, start + 2, 0).min(255) as u8;
+            Some((CellColor::indexed(idx), 2))
+        }
+        2 if start + 4 < items.len() => {
+            let r = csi_param_raw(items, start + 2, 0).min(255) as u8;
+            let g = csi_param_raw(items, start + 3, 0).min(255) as u8;
+            let b = csi_param_raw(items, start + 4, 0).min(255) as u8;
+            Some((CellColor::rgb(r, g, b), 4))
+        }
+        _ => None,
+    }
+}
+
+fn map_dec_special_graphics(c: char) -> char {
+    match c {
+        '`' => '◆',
+        'a' => '▒',
+        'f' => '°',
+        'g' => '±',
+        'j' => '┘',
+        'k' => '┐',
+        'l' => '┌',
+        'm' => '└',
+        'n' => '┼',
+        'o' => '⎺',
+        'p' => '⎻',
+        'q' => '─',
+        'r' => '⎼',
+        's' => '⎽',
+        't' => '├',
+        'u' => '┤',
+        'v' => '┴',
+        'w' => '┬',
+        'x' => '│',
+        'y' => '≤',
+        'z' => '≥',
+        '{' => 'π',
+        '|' => '≠',
+        '}' => '£',
+        '~' => '·',
+        _ => c,
     }
 }
 
@@ -276,7 +589,7 @@ mod tests {
         let mut grid = TerminalGrid::with_scrollback_limit(4, 2, 8);
         let mut parser = TerminalParser::new();
 
-        parser.advance(&mut grid, b"abcd\nef\rg\x08h\nijkl");
+        parser.advance(&mut grid, b"abcd\r\nef\rg\x08h\r\nijkl");
 
         assert_eq!(grid.scrollback_len(), 1);
         assert_eq!(grid.line_text(0), "hf");
@@ -292,16 +605,18 @@ mod tests {
 
         let red_bold = grid.cell(0, 0).expect("cell exists");
         assert_eq!(red_bold.grapheme, "A");
-        assert_eq!(red_bold.foreground, TerminalColor::RED);
-        assert_eq!(red_bold.background, TerminalColor::BLUE);
+        assert_eq!(red_bold.foreground, CellColor::ansi(1));
+        assert_eq!(red_bold.background, CellColor::ansi(4));
         assert!(red_bold.bold);
         assert_eq!(
             grid.cell(1, 0).expect("cell exists").foreground,
-            TerminalColor::WHITE
+            CellColor::Default
         );
 
+        // CSI 2 J clears screen without homing the cursor.
         parser.advance(&mut grid, b"\x1b[2J");
         assert_eq!(grid.visible_lines(), vec!["", ""]);
+        assert_eq!((grid.cursor_column, grid.cursor_row), (2, 0));
     }
 
     #[test]
@@ -309,7 +624,6 @@ mod tests {
         let mut grid = TerminalGrid::new(40, 2);
         let mut parser = TerminalParser::new();
 
-        // D3：OSC 0 标题（BEL 与 ST 两种终止符）不得回显为明文。
         parser.advance(
             &mut grid,
             b"\x1b]0;tester@host: ~\x07prompt$ \x1b]0;second title\x1b\\done",
@@ -345,8 +659,7 @@ mod tests {
         let mut grid = TerminalGrid::new(8, 3);
         let mut parser = TerminalParser::new();
 
-        // Fill three rows, then overwrite the middle of row 2 and erase to EOL.
-        parser.advance(&mut grid, b"AAAAAAAA\nBBBBBBBB\nCCCCCCCC");
+        parser.advance(&mut grid, b"AAAAAAAA\r\nBBBBBBBB\r\nCCCCCCCC");
         parser.advance(&mut grid, b"\x1b[2;3HXY\x1b[K");
 
         assert_eq!(grid.cursor_column, 4);
@@ -376,7 +689,7 @@ mod tests {
         parser.advance(&mut grid, b"\x1b[38;5;196mX");
         let cell = grid.cell(0, 0).expect("cell");
         assert_eq!(cell.grapheme, "X");
-        assert_eq!(cell.foreground, TerminalColor::indexed(196));
+        assert_eq!(cell.foreground, CellColor::indexed(196));
     }
 
     #[test]
@@ -384,12 +697,223 @@ mod tests {
         let mut grid = TerminalGrid::new(40, 2);
         let mut parser = TerminalParser::new();
 
-        // ncurses/htop 频繁发送 `ESC ( B`（G0 → USASCII）；不得把 `B` 打到屏幕上。
         parser.advance(
             &mut grid,
             b"1 \x1b(B[\x1b(B||\x1b(B  4.3%]\x1b(B Mem\x1b(B\x1b)0#\x1b(B",
         );
 
         assert_eq!(grid.line_text(0), "1 [||  4.3%] Mem#");
+    }
+
+    #[test]
+    fn dec_special_graphics_maps_box_drawing_when_selected() {
+        let mut grid = TerminalGrid::new(10, 1);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"\x1b(0lqqk\x1b(Bx");
+        assert_eq!(grid.line_text(0), "┌──┐x");
+    }
+
+    #[test]
+    fn alternate_screen_preserves_main_buffer_scrollback_and_cursor() {
+        let mut grid = TerminalGrid::with_scrollback_limit(10, 2, 8);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"main0\r\nmain1\r\nmain2");
+        assert_eq!(grid.scrollback_len(), 1);
+        assert_eq!((grid.cursor_column, grid.cursor_row), (5, 1));
+
+        parser.advance(&mut grid, b"\x1b[?1049h\x1b[1;1Halt-top");
+        assert!(grid.modes().alternate_screen);
+        assert_eq!(grid.visible_lines(), vec!["alt-top", ""]);
+        // Alternate screen scrolling/resizing must not pollute main scrollback.
+        parser.advance(&mut grid, b"\r\nalt-1\r\nalt-2");
+        assert_eq!(grid.scrollback_len(), 1);
+
+        parser.advance(&mut grid, b"\x1b[?1049l");
+        assert!(!grid.modes().alternate_screen);
+        assert_eq!(grid.visible_lines(), vec!["main1", "main2"]);
+        assert_eq!((grid.cursor_column, grid.cursor_row), (5, 1));
+    }
+
+    #[test]
+    fn scroll_region_insert_and_delete_lines_stay_inside_margins() {
+        let mut grid = TerminalGrid::new(6, 5);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4");
+
+        // Set scroll region rows 2..=4 (1-based), go to row 2, scroll up, insert/delete lines.
+        parser.advance(&mut grid, b"\x1b[2;4r\x1b[4;1H\r\nnew4");
+        assert_eq!(
+            grid.visible_lines(),
+            vec!["row0", "row2", "row3", "new4", "row4"]
+        );
+
+        parser.advance(&mut grid, b"\x1b[2;1H\x1b[1Lins");
+        assert_eq!(
+            grid.visible_lines(),
+            vec!["row0", "ins", "row2", "row3", "row4"]
+        );
+
+        parser.advance(&mut grid, b"\x1b[2;1H\x1b[1M");
+        assert_eq!(
+            grid.visible_lines(),
+            vec!["row0", "row2", "row3", "", "row4"]
+        );
+    }
+
+    #[test]
+    fn split_utf8_and_combining_marks_work_across_advance_calls() {
+        let mut grid = TerminalGrid::new(8, 1);
+        let mut parser = TerminalParser::new();
+
+        let bytes = "好e\u{0301}".as_bytes();
+        parser.advance(&mut grid, &bytes[..2]);
+        parser.advance(&mut grid, &bytes[2..]);
+
+        assert_eq!(grid.cell(0, 0).expect("wide").grapheme, "好");
+        assert!(grid.cell(1, 0).expect("cont").wide_continuation);
+        assert_eq!(grid.cell(2, 0).expect("combined").grapheme, "e\u{0301}");
+    }
+
+    #[test]
+    fn consumes_decscusr_without_printing_q() {
+        let mut grid = TerminalGrid::new(16, 1);
+        let mut parser = TerminalParser::new();
+
+        parser.advance(&mut grid, b"hi\x1b[4 q!");
+        assert_eq!(grid.line_text(0), "hi!");
+    }
+
+    #[test]
+    fn dsr_queues_cursor_position_report() {
+        let mut grid = TerminalGrid::new(20, 5);
+        let mut parser = TerminalParser::new();
+
+        parser.advance(&mut grid, b"\x1b[3;7H\x1b[6n\x1b[5n");
+        assert_eq!(
+            parser.take_responses(),
+            vec![b"\x1b[3;7R".to_vec(), b"\x1b[0n".to_vec()]
+        );
+        assert!(parser.take_responses().is_empty());
+    }
+
+    #[test]
+    fn sgr_attributes_and_colon_rgb_colors_are_captured() {
+        let mut grid = TerminalGrid::new(8, 1);
+        let mut parser = TerminalParser::new();
+
+        parser.advance(
+            &mut grid,
+            b"\x1b[2;7;8;9;38:2::10:20:30;48:5:200mZ\x1b[22;27;28;29mW",
+        );
+
+        let z = grid.cell(0, 0).expect("z");
+        assert!(z.dim);
+        assert!(z.reverse);
+        assert!(z.hidden);
+        assert!(z.strikethrough);
+        assert_eq!(z.foreground, CellColor::rgb(10, 20, 30));
+        assert_eq!(z.background, CellColor::indexed(200));
+
+        let w = grid.cell(1, 0).expect("w");
+        assert!(!w.dim);
+        assert!(!w.reverse);
+        assert!(!w.hidden);
+        assert!(!w.strikethrough);
+    }
+
+    #[test]
+    fn tab_does_not_overwrite_and_lf_keeps_column() {
+        let mut grid = TerminalGrid::new(16, 2);
+        let mut parser = TerminalParser::new();
+
+        parser.advance(&mut grid, b"0123456789\r\x1b[C\x09X\nY");
+        assert_eq!(grid.line_text(0), "01234567X9");
+        assert_eq!(grid.line_text(1), "         Y");
+    }
+
+    #[test]
+    fn deferred_wrap_and_wide_char_overwrite_clean_orphans() {
+        let mut grid = TerminalGrid::new(4, 2);
+        let mut parser = TerminalParser::new();
+
+        // Writing 4 chars fills row 0 and triggers deferred wrap; CUP cancels pending wrap.
+        parser.advance(&mut grid, b"abcd\r\n");
+        assert_eq!(grid.line_text(0), "abcd");
+        assert_eq!(grid.line_text(1), "");
+
+        parser.advance(&mut grid, "你!".as_bytes());
+        parser.advance(&mut grid, b"\x1b[2;1Hx");
+        assert_eq!(grid.cell(0, 1).expect("left").grapheme, "x");
+        assert_eq!(grid.cell(1, 1).expect("right cleared").grapheme, " ");
+        assert!(!grid.cell(1, 1).expect("not cont").wide_continuation);
+    }
+
+    #[test]
+    fn apply_input_resize_preserves_content_and_wrap_on_resize() {
+        let mut grid = TerminalGrid::new(16, 3);
+        grid.set_wrap_on_resize(true);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"hello world\r\nsecond");
+
+        parser.apply_input(
+            &mut grid,
+            &TerminalInputEvent::Resize {
+                columns: 20,
+                rows: 4,
+            },
+        );
+
+        assert!(grid.wrap_on_resize());
+        assert_eq!(grid.columns, 20);
+        assert_eq!(grid.rows, 4);
+        assert_eq!(grid.line_text(0), "hello world");
+        assert_eq!(grid.line_text(1), "second");
+    }
+
+    #[test]
+    fn osc_11_and_111_manage_default_background() {
+        let mut grid = TerminalGrid::new(10, 2);
+        let mut parser = TerminalParser::new();
+
+        assert_eq!(grid.default_background(), None);
+
+        parser.advance(&mut grid, b"\x1b]11;rgb:1e/2e/3e\x07");
+        assert_eq!(
+            grid.default_background(),
+            Some(TerminalColor::rgb(0x1e, 0x2e, 0x3e))
+        );
+
+        parser.advance(&mut grid, b"\x1b]11;rgb:1a2b/3c4d/5e6f\x1b\\");
+        assert_eq!(
+            grid.default_background(),
+            Some(TerminalColor::rgb(0x1a, 0x3c, 0x5e))
+        );
+
+        parser.advance(&mut grid, b"\x1b]11;#112233\x07");
+        assert_eq!(
+            grid.default_background(),
+            Some(TerminalColor::rgb(0x11, 0x22, 0x33))
+        );
+
+        parser.advance(&mut grid, b"\x1b]11;#abc\x07");
+        assert_eq!(
+            grid.default_background(),
+            Some(TerminalColor::rgb(0xaa, 0xbb, 0xcc))
+        );
+
+        // Query `?` or malformed spec preserves existing background.
+        parser.advance(&mut grid, b"\x1b]11;?\x07\x1b]11;not-a-color\x07");
+        assert_eq!(
+            grid.default_background(),
+            Some(TerminalColor::rgb(0xaa, 0xbb, 0xcc))
+        );
+
+        // OSC 111 resets default background.
+        parser.advance(&mut grid, b"\x1b]111\x07");
+        assert_eq!(grid.default_background(), None);
+
+        // Full reset (RIS) also clears default background.
+        parser.advance(&mut grid, b"\x1b]11;#445566\x07\x1bc");
+        assert_eq!(grid.default_background(), None);
     }
 }

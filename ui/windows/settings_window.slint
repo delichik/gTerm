@@ -70,6 +70,7 @@ export component SettingsWindow inherits Window {
     in-out property <int> settings-terminal-right-click-index: 0;
     in-out property <int> settings-terminal-multi-line-paste-index: 0;
     in-out property <bool> settings-terminal-auto-copy: false;
+    in-out property <int> settings-terminal-wide-line-mode-index: 0;
     in property <string> settings-terminal-status-kind-text: "";
     in property <string> settings-terminal-status-field-text: "";
     in property <string> settings-terminal-status-value-text: "";
@@ -133,6 +134,7 @@ export component SettingsWindow inherits Window {
     callback update-settings-terminal-right-click(int);
     callback update-settings-terminal-multi-line-paste(int);
     callback update-settings-terminal-auto-copy(bool);
+    callback update-settings-terminal-wide-line-mode(int);
     callback update-settings-sftp-show-hidden(bool);
     callback update-settings-sftp-conflict-action(int);
     callback update-settings-sftp-external-editor(int);
@@ -200,6 +202,7 @@ export component SettingsWindow inherits Window {
             settings-terminal-right-click-index <=> root.settings-terminal-right-click-index;
             settings-terminal-multi-line-paste-index <=> root.settings-terminal-multi-line-paste-index;
             settings-terminal-auto-copy <=> root.settings-terminal-auto-copy;
+            settings-terminal-wide-line-mode-index <=> root.settings-terminal-wide-line-mode-index;
             settings-terminal-status-kind-text: root.settings-terminal-status-kind-text;
             settings-terminal-status-field-text: root.settings-terminal-status-field-text;
             settings-terminal-status-value-text: root.settings-terminal-status-value-text;
@@ -260,6 +263,7 @@ export component SettingsWindow inherits Window {
             update-settings-terminal-right-click(int) => { root.update-settings-terminal-right-click(int); }
             update-settings-terminal-multi-line-paste(int) => { root.update-settings-terminal-multi-line-paste(int); }
             update-settings-terminal-auto-copy(bool) => { root.update-settings-terminal-auto-copy(bool); }
+            update-settings-terminal-wide-line-mode(int) => { root.update-settings-terminal-wide-line-mode(int); }
             update-settings-sftp-show-hidden(bool) => { root.update-settings-sftp-show-hidden(bool); }
             update-settings-sftp-conflict-action(int) => { root.update-settings-sftp-conflict-action(int); }
             update-settings-sftp-external-editor(int) => { root.update-settings-sftp-external-editor(int); }

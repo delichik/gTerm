@@ -48,7 +48,11 @@ fn submit_records_history_on_success_and_clears_input() {
         .any(|row| row.kind == "recent"
             && row.target == "root@example.com:2200"
             && !row.last_used_text.is_empty()));
-    // 即时写回：磁盘上的配置已经有这条历史。
+    // 即时写回：quick_connect_history.toml 已经有这条历史，config.toml 不再内联 history。
+    assert!(temp.path().join("quick_connect_history.toml").exists());
+    if let Ok(config_toml) = std::fs::read_to_string(temp.path().join("config.toml")) {
+        assert!(!config_toml.contains("[[quick_connect.history]]"));
+    }
     assert_eq!(reload_config(temp.path()).quick_connect.history.len(), 1);
 }
 

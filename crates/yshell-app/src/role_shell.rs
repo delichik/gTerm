@@ -18,17 +18,14 @@ pub fn run() -> AppResult<()> {
         CliCommand::AttachShell => {
             let config_dir = cli::resolve_config_dir(invocation.config_dir)?;
             if host::inprocess_host_requested() {
-                // Debug / test escape hatch: full in-process Host facade + GUI.
-                let app = crate::bootstrap::bootstrap_app(Some(config_dir))?;
-                return app.run();
+                return run_inprocess_host(config_dir);
             }
             crate::remote_shell::run_remote_shell(config_dir)
         }
         CliCommand::Shell => {
             let config_dir = cli::resolve_config_dir(invocation.config_dir.clone())?;
             if host::inprocess_host_requested() {
-                let app = crate::bootstrap::bootstrap_app(Some(config_dir))?;
-                return app.run();
+                return run_inprocess_host(config_dir);
             }
             if host::try_notify_existing_instance(&config_dir)? {
                 return Ok(());
@@ -38,4 +35,18 @@ pub fn run() -> AppResult<()> {
         }
         other => Err(AppError::new(format!("gterm-ui cannot run: {other:?}"))),
     }
+}
+
+#[cfg(debug_assertions)]
+fn run_inprocess_host(config_dir: std::path::PathBuf) -> AppResult<()> {
+    // Debug / test escape hatch: full in-process Host facade + GUI.
+    let app = crate::bootstrap::bootstrap_app(Some(config_dir))?;
+    app.run()
+}
+
+#[cfg(not(debug_assertions))]
+fn run_inprocess_host(_config_dir: std::path::PathBuf) -> AppResult<()> {
+    Err(AppError::new(
+        "YSHELL_TEST_INPROCESS_HOST is only available in debug builds",
+    ))
 }

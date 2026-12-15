@@ -380,9 +380,12 @@ impl AppRuntime {
         )
     }
 
-    /// 写回配置；失败只更新状态栏（§1.5：保存失败不阻断连接）。
+    /// 写回 Quick Connect 历史；失败只更新状态栏（§1.5：保存失败不阻断连接）。
     fn persist_config_with_status(&mut self) {
-        if let Err(error) = self.config_store.save(&self.config_document) {
+        if let Err(error) = self
+            .config_store
+            .save_quick_connect_history(&self.config_document.quick_connect.history)
+        {
             let detail = error.to_string();
             self.set_status_kind(
                 "quick-connect-persist-failed",

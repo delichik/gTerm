@@ -28,7 +28,10 @@ pub use host_key::{
     legacy_key_blob_hex, normalize_host_key_fingerprint, openssh_sha256_fingerprint,
     HostKeyDecision, HostKeyFingerprint, HostKeyPolicy, KnownHosts,
 };
-pub use proxy::{probe_proxy_connectivity, ProxyConfig, ProxyProbeReport, ProxyState};
+pub use proxy::{
+    connect_via_proxy, format_host_port, probe_proxy_connectivity, ProxyConfig, ProxyProbeReport,
+    ProxyState,
+};
 pub use pty::{PtyConfig, PtySize};
 pub use real::{
     with_connection_stage_hook, RealAuthStrategy, RealConnectionAttempt, RealConnectionPlan,

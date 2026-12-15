@@ -3,7 +3,7 @@
   WiX v3 source for the gTerm MSI, rendered by `cargo xtask dist` with the
   msi format selected (see xtask/src/installers.rs). @VERSION@ is a three part
   numeric version, @BINARY@/@SHELL_BIN@/@SESSION_WORKER_BIN@/@MCP_DAEMON_BIN@/
-  @README@/@LICENSE@/@LICENSE_RTF@/@FONTS_DIR@/@THEMES_DIR@/@ICON@ are absolute paths.
+  @LICENSE@/@LICENSE_RTF@/@FONTS_DIR@/@THEMES_DIR@/@ICON@ are absolute paths.
   `@BINARY@` is the headless Host entry (gterm.exe); the role executables (GUI
   UI, SessionWorker, MCP daemon) are installed in INSTALLFOLDER beside it
   because the Host spawns them as children in the same directory. Fonts must sit
@@ -26,16 +26,128 @@
              Comments="https://github.com/delichik/yshell" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of gTerm is already installed." />
     <MediaTemplate EmbedCab="yes" />
-    <UIRef Id="WixUI_Minimal" />
+
     <WixVariable Id="WixUILicenseRtf" Value="@LICENSE_RTF@" />
     <Icon Id="GTermIcon.ico" SourceFile="@ICON@" />
     <Property Id="ARPPRODUCTICON" Value="GTermIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/delichik/yshell" />
+
+    <!-- Remember previous install location on upgrades while preserving an
+         explicit INSTALLFOLDER passed via the UI or command line. -->
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="SavedInstallFolder"
+                      Root="HKLM"
+                      Key="Software\gTerm"
+                      Name="InstallDir"
+                      Type="raw" />
+    </Property>
+    <Property Id="CMDLINE_INSTALLFOLDER" Secure="yes" />
+    <SetProperty Id="CMDLINE_INSTALLFOLDER" Value="[INSTALLFOLDER]" Before="AppSearch">INSTALLFOLDER</SetProperty>
+    <SetProperty Id="INSTALLFOLDER" Value="[CMDLINE_INSTALLFOLDER]" After="AppSearch">CMDLINE_INSTALLFOLDER</SetProperty>
+
+    <!-- Optional install tasks configurable on GTermOptionsDlg or CLI. -->
+    <Property Id="INSTALLDESKTOPSHORTCUT" Value="1" Secure="yes" />
+    <Property Id="INSTALLSTARTMENUSHORTCUT" Value="1" Secure="yes" />
+    <Property Id="ADDTOPATH" Secure="yes" />
+
+    <!-- Launch gTerm checkbox on ExitDialog (requires WixUtilExtension). -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch gTerm" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#GTermExe]" />
+    <CustomAction Id="LaunchApplication"
+                  BinaryKey="WixCA"
+                  DllEntry="WixShellExec"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <UI Id="GTermUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="InstallDir" />
+      <Property Id="ARPNOMODIFY" Value="1" />
+
+      <DialogRef Id="BrowseDlg" />
+      <DialogRef Id="DiskCostDlg" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Dialog Id="GTermOptionsDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="220" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Installation Options" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="Select shortcuts and integration options for [ProductName]." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control Id="ShortcutsHeading" Type="Text" X="20" Y="60" Width="330" Height="15" NoPrefix="yes" Text="Shortcuts:" />
+        <Control Id="DesktopShortcutCheckBox" Type="CheckBox" X="28" Y="78" Width="320" Height="17" Property="INSTALLDESKTOPSHORTCUT" CheckBoxValue="1" Text="Create a Desktop shortcut" />
+        <Control Id="StartMenuShortcutCheckBox" Type="CheckBox" X="28" Y="100" Width="320" Height="17" Property="INSTALLSTARTMENUSHORTCUT" CheckBoxValue="1" Text="Create a Start Menu shortcut" />
+
+        <Control Id="IntegrationHeading" Type="Text" X="20" Y="132" Width="330" Height="15" NoPrefix="yes" Text="System integration:" />
+        <Control Id="AddToPathCheckBox" Type="CheckBox" X="28" Y="150" Width="320" Height="17" Property="ADDTOPATH" CheckBoxValue="1" Text="Add gTerm to system PATH (for CLI and MCP)" />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+      </Dialog>
+
+      <!-- Wizard navigation: Welcome -> License -> InstallDir -> GTermOptions -> VerifyReady -> Exit -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="LicenseAgreementDlg">NOT Installed</Publish>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg">Installed AND PATCH</Publish>
+
+      <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg">1</Publish>
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg">LicenseAccepted = "1"</Publish>
+
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg">1</Publish>
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1">1</Publish>
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Event="SpawnDialog" Value="BrowseDlg" Order="2">1</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1">1</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="DoAction" Value="WixUIValidatePath" Order="2">NOT WIXUI_DONTVALIDATEPATH</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SpawnDialog" Value="InvalidDirDlg" Order="3"><![CDATA[NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID<>"1"]]></Publish>
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="GTermOptionsDlg" Order="4">WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"</Publish>
+
+      <Publish Dialog="BrowseDlg" Control="OK" Event="DoAction" Value="WixUIValidatePath" Order="3">1</Publish>
+      <Publish Dialog="BrowseDlg" Control="OK" Event="SpawnDialog" Value="InvalidDirDlg" Order="4"><![CDATA[NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID<>"1"]]></Publish>
+
+      <Publish Dialog="GTermOptionsDlg" Control="Back" Event="NewDialog" Value="InstallDirDlg">1</Publish>
+      <Publish Dialog="GTermOptionsDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="GTermOptionsDlg" Order="1">NOT Installed</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2">Installed AND NOT PATCH</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2">Installed AND PATCH</Publish>
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication" Order="998">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999">1</Publish>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+    <UIRef Id="WixUI_ErrorProgressText" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="INSTALLFOLDER" Name="gTerm">
           <Component Id="GTermExecutable" Guid="{B454BD78-5C13-41FB-A1B4-5ACB11EEC51D}">
             <File Id="GTermExe" Source="@BINARY@" KeyPath="yes" />
+            <RegistryValue Root="HKLM"
+                           Key="Software\gTerm"
+                           Name="InstallDir"
+                           Type="string"
+                           Value="[INSTALLFOLDER]" />
           </Component>
           <!-- Role executables spawned by the Host entry: GUI UI,
                SessionWorker and MCP daemon. Installed beside gterm.exe in the
@@ -49,11 +161,29 @@
           <Component Id="GTermMcpDaemonExecutable" Guid="{C1D84F63-2B7A-4E95-8A3F-6E05B29D7C34}">
             <File Id="GTermMcpDaemonExe" Source="@MCP_DAEMON_BIN@" KeyPath="yes" />
           </Component>
-          <Component Id="GTermDocs" Guid="{81F67662-0FCB-4E83-BBFA-58D5237D52E3}">
-            <File Id="GTermReadme" Source="@README@" />
-            <File Id="GTermLicense" Source="@LICENSE@" />
+          <Component Id="GTermLicense" Guid="{81F67662-0FCB-4E83-BBFA-58D5237D52E3}">
+            <File Id="GTermLicenseFile" Source="@LICENSE@" KeyPath="yes" />
           </Component>
-          <Directory Id="FontsFolder" Name="fonts">
+          <Component Id="GTermAddToPath" Guid="{F2A8C634-5D19-4E7B-8C42-9A6F3E1D7B05}">
+            <Condition>ADDTOPATH = "1"</Condition>
+            <RegistryValue Root="HKLM"
+                           Key="Software\gTerm"
+                           Name="AddToPath"
+                           Type="integer"
+                           Value="1"
+                           KeyPath="yes" />
+            <Environment Id="GTermPath"
+                         Name="PATH"
+                         Value="[INSTALLFOLDER]"
+                         Permanent="no"
+                         Part="last"
+                         Action="set"
+                         System="yes" />
+          </Component>
+          <!-- Do NOT use Id="FontsFolder": Windows Installer reserves FontsFolder
+               as a standard system directory property (%SystemRoot%\Fonts), which
+               would redirect bundled fonts away from INSTALLFOLDER\fonts\. -->
+          <Directory Id="GTermFontsFolder" Name="fonts">
             <Component Id="GTermFonts" Guid="{A7E2C91F-4B5D-4E8A-9C1D-6F3A2B8E0D47}">
               <File Id="FontDejaVuRegular" Source="@FONTS_DIR@\DejaVuSansMono.ttf" KeyPath="yes" />
               <File Id="FontDejaVuBold" Source="@FONTS_DIR@\DejaVuSansMono-Bold.ttf" />
@@ -64,7 +194,7 @@
               <File Id="FontLicenseNoto" Source="@FONTS_DIR@\LICENSE-NotoSansMonoCJK-OFL-1.1.txt" />
             </Component>
           </Directory>
-          <Directory Id="ThemesFolder" Name="themes">
+          <Directory Id="GTermThemesFolder" Name="themes">
             <Component Id="GTermThemes" Guid="{C8F1A4B2-6D7E-4F90-A1B2-3C4D5E6F7081}">
               <File Id="Theme_afterglow" Source="@THEMES_DIR@\afterglow.toml" KeyPath="yes" />
               <File Id="Theme_ansi_colors_on_black" Source="@THEMES_DIR@\ansi-colors-on-black.toml" />
@@ -101,10 +231,12 @@
       <Directory Id="ProgramMenuFolder">
         <Directory Id="ApplicationProgramsFolder" Name="gTerm" />
       </Directory>
+      <Directory Id="DesktopFolder" Name="Desktop" />
     </Directory>
 
     <DirectoryRef Id="ApplicationProgramsFolder">
       <Component Id="GTermShortcut" Guid="{C37B2301-F921-4F1B-9DF1-0D651972933A}">
+        <Condition>INSTALLSTARTMENUSHORTCUT = "1"</Condition>
         <Shortcut Id="StartMenuShortcut"
                   Name="gTerm"
                   Description="gTerm multi-protocol terminal and SFTP client"
@@ -121,15 +253,35 @@
       </Component>
     </DirectoryRef>
 
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="GTermDesktopShortcut" Guid="{D4E9A712-3B8F-4C61-9A24-8E7B5D1C3F90}">
+        <Condition>INSTALLDESKTOPSHORTCUT = "1"</Condition>
+        <Shortcut Id="DesktopShortcut"
+                  Name="gTerm"
+                  Description="gTerm multi-protocol terminal and SFTP client"
+                  Target="[INSTALLFOLDER]gterm.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="GTermIcon.ico" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\gTerm"
+                       Name="desktop_shortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
     <Feature Id="GTermFeature" Title="gTerm" Level="1">
       <ComponentRef Id="GTermExecutable" />
       <ComponentRef Id="GTermUiExecutable" />
       <ComponentRef Id="GTermSessionWorkerExecutable" />
       <ComponentRef Id="GTermMcpDaemonExecutable" />
-      <ComponentRef Id="GTermDocs" />
+      <ComponentRef Id="GTermLicense" />
+      <ComponentRef Id="GTermAddToPath" />
       <ComponentRef Id="GTermFonts" />
       <ComponentRef Id="GTermThemes" />
       <ComponentRef Id="GTermShortcut" />
+      <ComponentRef Id="GTermDesktopShortcut" />
     </Feature>
   </Product>
 </Wix>

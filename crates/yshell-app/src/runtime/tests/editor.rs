@@ -857,11 +857,8 @@ fn editor_can_create_password_saved_session_and_persist_secret() {
     assert_eq!(saved.len(), 1);
     let saved_session = &saved[0];
     assert_eq!(saved_session.host, "editor-password.example.test");
-    let auth = runtime
-        .config_document
-        .auth_profiles
-        .get(saved_session.auth_profile_id.as_deref().expect("auth id"))
-        .expect("auth profile");
+    assert!(saved_session.auth_profile_id.is_none());
+    let auth = saved_session.auth.as_ref().expect("inline auth profile");
     let secret_key = match &auth.method {
         ConfigAuthMethod::Password { secret_key } => secret_key.clone(),
         other => panic!("expected password auth, got {other:?}"),
@@ -870,6 +867,11 @@ fn editor_can_create_password_saved_session_and_persist_secret() {
         fs::read_to_string(temp.path().join("secret-store.toml")).expect("read store");
     assert!(store_contents.contains(&secret_key));
     assert!(!store_contents.contains("super-secret"));
+    if let Ok(config_toml) = fs::read_to_string(temp.path().join("config.toml")) {
+        assert!(!config_toml.contains("auth_profiles"));
+        assert!(!config_toml.contains("proxy_profiles"));
+        assert!(!config_toml.contains("history"));
+    }
 }
 
 #[test]
@@ -889,11 +891,7 @@ fn editor_saves_password_with_surrounding_whitespace_verbatim() {
 
     let saved = runtime.saved_session_profiles();
     let saved_session = saved.first().expect("saved session");
-    let auth = runtime
-        .config_document
-        .auth_profiles
-        .get(saved_session.auth_profile_id.as_deref().expect("auth id"))
-        .expect("auth profile");
+    let auth = saved_session.auth.as_ref().expect("inline auth profile");
     let secret_key = match &auth.method {
         ConfigAuthMethod::Password { secret_key } => secret_key.clone(),
         other => panic!("expected password auth, got {other:?}"),
@@ -943,9 +941,11 @@ fn editing_password_session_keeps_secret_when_password_left_blank() {
 
     let auth = runtime
         .config_document
-        .auth_profiles
-        .get(&format!("{profile_id}-auth"))
-        .expect("auth profile");
+        .find_session(&profile_id)
+        .expect("saved session")
+        .auth
+        .as_ref()
+        .expect("inline auth profile");
     let secret_key = match &auth.method {
         ConfigAuthMethod::Password { secret_key } => secret_key.clone(),
         other => panic!("expected password auth, got {other:?}"),
@@ -977,11 +977,7 @@ fn editor_can_create_keyboard_interactive_saved_session_and_persist_secret() {
     let saved = runtime.saved_session_profiles();
     assert_eq!(saved.len(), 1);
     let saved_session = &saved[0];
-    let auth = runtime
-        .config_document
-        .auth_profiles
-        .get(saved_session.auth_profile_id.as_deref().expect("auth id"))
-        .expect("auth profile");
+    let auth = saved_session.auth.as_ref().expect("inline auth profile");
     let secret_key = match &auth.method {
         ConfigAuthMethod::KeyboardInteractive { secret_key } => secret_key.clone(),
         other => panic!("expected keyboard-interactive auth, got {other:?}"),
@@ -1165,7 +1161,7 @@ fn editor_key_auth_lists_managed_keys_and_saves_key_id() {
             ..
         } => {
             assert!(
-                key_path.ends_with("key-1.key"),
+                key_path.ends_with(&format!("{}.key", entry.id)),
                 "unexpected materialized key path {key_path}"
             );
             assert!(std::path::Path::new(key_path).is_file());
@@ -1182,11 +1178,7 @@ fn editor_key_auth_lists_managed_keys_and_saves_key_id() {
         .into_iter()
         .find(|session| session.host == "managed-key.example.test")
         .expect("saved session");
-    let auth = runtime
-        .config_document
-        .auth_profiles
-        .get(session.auth_profile_id.as_deref().expect("auth id"))
-        .expect("auth profile");
+    let auth = session.auth.as_ref().expect("inline auth profile");
     match &auth.method {
         ConfigAuthMethod::PrivateKey {
             key_id,
@@ -1293,9 +1285,11 @@ fn legacy_path_key_session_is_marked_and_stays_connectable() {
         .expect("save renamed legacy session");
     let auth = runtime
         .config_document
-        .auth_profiles
-        .get("saved-legacy-auth")
-        .expect("legacy auth profile");
+        .find_session("saved-legacy-key")
+        .expect("saved legacy session")
+        .auth
+        .as_ref()
+        .expect("inline legacy auth profile");
     match &auth.method {
         ConfigAuthMethod::PrivateKey {
             key_id,
@@ -1340,9 +1334,11 @@ fn legacy_path_key_session_migrates_to_managed_key_when_picked() {
         .expect("save migrated session");
     let auth = runtime
         .config_document
-        .auth_profiles
-        .get("saved-legacy-auth")
-        .expect("migrated auth profile");
+        .find_session("saved-legacy-key")
+        .expect("saved migrated session")
+        .auth
+        .as_ref()
+        .expect("inline migrated auth profile");
     match &auth.method {
         ConfigAuthMethod::PrivateKey {
             key_id,
@@ -1418,7 +1414,7 @@ fn login_script_runs_once_after_a_saved_session_connects() {
 
     // 连接成功后一次 pump 即启动并跑完（Keys → Wait 0 → 结束）。
     assert!(runtime.pump_login_script());
-    assert!(runtime.editor_login_script_run.is_none());
+    assert!(runtime.editor_login_script_runs.is_empty());
     let text = runtime.sessions[&session_key].visible_text();
     assert_eq!(
         text.matches("received input: whoami").count(),
@@ -1444,7 +1440,7 @@ fn login_script_pump_skips_sessions_without_a_script() {
     let mut runtime = tab_runtime(temp.path(), 1);
     let tab = open_saved_tab(&mut runtime, "saved-0");
     assert!(!runtime.pump_login_script());
-    assert!(runtime.editor_login_script_run.is_none());
+    assert!(runtime.editor_login_script_runs.is_empty());
     let _ = tab;
 }
 
@@ -1474,13 +1470,148 @@ fn login_script_aborts_when_the_session_disconnects() {
     let tab = runtime.active_tab_id.clone().expect("active tab");
     assert!(runtime.pump_login_script());
     assert!(
-        runtime.editor_login_script_run.is_some(),
+        !runtime.editor_login_script_runs.is_empty(),
         "wait keeps the run pending"
     );
 
     runtime
         .disconnect_tab_session(&tab)
         .expect("disconnect session");
+    assert!(runtime.editor_login_script_runs.is_empty());
+}
+
+#[test]
+fn login_script_runs_concurrently_for_multiple_sessions() {
+    let temp = tempdir().expect("tempdir");
+    let store = ConfigStore::new(temp.path());
+    let mut document = ConfigDocument::default();
+    let mut folder = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+
+    let mut profile_a = SessionProfile::new("script-a", "A", "a.example.test");
+    profile_a.login_script = Some(LoginScriptProfile {
+        steps: vec![
+            LoginStep {
+                name: "wait-a".to_owned(),
+                action: LoginStepAction::Wait { millis: 60_000 },
+            },
+            LoginStep {
+                name: "run-a".to_owned(),
+                action: LoginStepAction::Keys {
+                    keys: "echo A{Enter}".to_owned(),
+                    tokens: false,
+                },
+            },
+        ],
+    });
+    let mut profile_b = SessionProfile::new("script-b", "B", "b.example.test");
+    profile_b.login_script = Some(LoginScriptProfile {
+        steps: vec![
+            LoginStep {
+                name: "wait-b".to_owned(),
+                action: LoginStepAction::Wait { millis: 60_000 },
+            },
+            LoginStep {
+                name: "run-b".to_owned(),
+                action: LoginStepAction::Keys {
+                    keys: "echo B{Enter}".to_owned(),
+                    tokens: false,
+                },
+            },
+        ],
+    });
+    folder.sessions.push(profile_a);
+    folder.sessions.push(profile_b);
+    document.folders.push(folder);
+    store.save_all(&document).expect("save config");
+
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    runtime.open_saved_session("script-a").expect("open a");
+    let sess_a = runtime.active_session_id.clone().expect("sess a");
     assert!(runtime.pump_login_script());
-    assert!(runtime.editor_login_script_run.is_none());
+    assert_eq!(runtime.editor_login_script_runs.len(), 1);
+
+    runtime.open_saved_session("script-b").expect("open b");
+    let sess_b = runtime.active_session_id.clone().expect("sess b");
+    assert!(runtime.pump_login_script());
+    assert_eq!(runtime.editor_login_script_runs.len(), 2);
+
+    // Finish B first while A keeps running concurrently.
+    if let Some(run_b) = runtime
+        .editor_login_script_runs
+        .iter_mut()
+        .find(|run| run.session_key.as_deref() == Some(sess_b.as_str()))
+    {
+        run_b.wait_until = Some(std::time::Instant::now());
+    }
+    assert!(runtime.pump_login_script());
+    assert_eq!(runtime.editor_login_script_runs.len(), 1);
+    assert!(runtime.sessions[&sess_b]
+        .visible_text()
+        .contains("received input: echo B"));
+
+    // Finish A as well.
+    if let Some(run_a) = runtime.editor_login_script_runs.first_mut() {
+        run_a.wait_until = Some(std::time::Instant::now());
+    }
+    assert!(runtime.pump_login_script());
+    assert!(runtime.editor_login_script_runs.is_empty());
+    assert!(runtime.sessions[&sess_a]
+        .visible_text()
+        .contains("received input: echo A"));
+}
+
+#[test]
+fn login_script_rearms_after_disconnect_and_preserves_unknown_plus_tokens() {
+    use crate::runtime::editor::{login_keys_to_bytes, LoginScriptTokens};
+
+    let tokens = LoginScriptTokens {
+        host: "example.test".to_owned(),
+        username: "alice".to_owned(),
+    };
+    assert_eq!(
+        login_keys_to_bytes("{1+1}{Shift+Tab}", false, &tokens),
+        b"{1+1}\x1b[Z"
+    );
+
+    let temp = tempdir().expect("tempdir");
+    let store = ConfigStore::new(temp.path());
+    let mut document = ConfigDocument::default();
+    let mut folder = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+    let mut profile = SessionProfile::new("rearm", "Rearm", "rearm.example.test");
+    profile.login_script = Some(LoginScriptProfile {
+        steps: vec![LoginStep {
+            name: "hi".to_owned(),
+            action: LoginStepAction::Keys {
+                keys: "echo hi{Enter}".to_owned(),
+                tokens: false,
+            },
+        }],
+    });
+    folder.sessions.push(profile);
+    document.folders.push(folder);
+    store.save_all(&document).expect("save config");
+
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    runtime.open_saved_session("rearm").expect("open");
+    let tab_id = runtime.active_tab_id.clone().expect("tab");
+    let sess_key = runtime.active_session_id.clone().expect("session");
+    assert!(runtime.pump_login_script());
+    assert!(runtime.editor_login_script_tabs.contains(&tab_id));
+
+    runtime.disconnect_tab_session(&tab_id).expect("disconnect");
+    assert!(!runtime.editor_login_script_tabs.contains(&tab_id));
+
+    if let Some(session) = runtime.sessions.get_mut(&sess_key) {
+        session.set_state(yshell_core::SessionState::Connected);
+    }
+    assert!(runtime.pump_login_script());
+    assert_eq!(
+        runtime.sessions[&sess_key]
+            .visible_text()
+            .matches("received input: echo hi")
+            .count(),
+        2
+    );
 }
