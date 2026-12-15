@@ -26,7 +26,7 @@ use crate::host::shell_ipc::{
 use crate::host::{connect_shell_client_attached, RemoteRuntimeClient};
 use crate::remote_dialog_wire::FileTx;
 use crate::remote_dialogs::{sync_from_value, RemoteDialogHost};
-use yshell_terminal::{TerminalCell, TerminalColor, TerminalRenderer, TerminalSnapshot};
+use yshell_terminal::{TerminalCell, TerminalRenderer, TerminalSnapshot};
 
 /// One Shell window bound to a Host window id.
 struct RemoteWindow {
@@ -3260,11 +3260,15 @@ fn render_wire_snapshot(
         for wire in &snap.cells[start..end] {
             cells.push(TerminalCell {
                 grapheme: wire.grapheme.clone(),
-                foreground: TerminalColor::rgb(wire.fg[0], wire.fg[1], wire.fg[2]),
-                background: TerminalColor::rgb(wire.bg[0], wire.bg[1], wire.bg[2]),
+                foreground: wire.fg,
+                background: wire.bg,
                 bold: wire.bold,
+                dim: wire.dim,
                 italic: wire.italic,
                 underline: wire.underline,
+                reverse: wire.reverse,
+                hidden: wire.hidden,
+                strikethrough: wire.strikethrough,
                 wide_continuation: wire.wide_continuation,
             });
         }

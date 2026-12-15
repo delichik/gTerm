@@ -184,7 +184,7 @@ mod tests {
     fn searches_visible_lines_case_insensitively() {
         let mut grid = TerminalGrid::new(20, 2);
         let mut parser = TerminalParser::new();
-        parser.advance(&mut grid, b"Prompt> Secret\nsecret again");
+        parser.advance(&mut grid, b"Prompt> Secret\r\nsecret again");
 
         let matches = SearchQuery::new("secret").find_in_grid(&grid);
 

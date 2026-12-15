@@ -21,8 +21,8 @@ use swash::scale::ScaleContext;
 use swash::zeno::{Format as ZenoFormat, Mask, Origin};
 use swash::FontRef;
 
-use crate::cell::TerminalCell;
-use crate::color::TerminalColor;
+use crate::cell::{CellStyle, TerminalCell};
+use crate::color::{CellColor, TerminalColor};
 use crate::palette::TerminalPalette;
 use crate::selection::SelectionRange;
 
@@ -1134,17 +1134,21 @@ impl TerminalRenderer {
             self.ensure_glyph(*character, *bold, *italic);
         }
 
+        let default_cell = TerminalCell::default();
         for (row, line) in snapshot.lines.iter().enumerate() {
             let row_u16 = u16::try_from(row).unwrap_or(u16::MAX);
             for column in 0..columns {
                 let column_u16 = u16::try_from(column).unwrap_or(u16::MAX);
-                let cell = line.get(column).cloned().unwrap_or_default();
+                let cell = line.get(column).unwrap_or(&default_cell);
                 let selected = selection
                     .map(|range| range.contains(column_u16, row_u16))
                     .unwrap_or(false);
                 let cursor = snapshot.cursor == Some((column_u16, row_u16));
                 let (_, background) =
-                    cell_colors(&cell, selected, cursor, synthesize_bold, self.palette);
+                    cell_colors(cell, selected, cursor, synthesize_bold, self.palette);
+                if background == self.palette.background {
+                    continue;
+                }
                 let cell_x = column as u32 * self.cell_width;
                 let cell_y = row as u32 * self.cell_height;
                 fill_rect(
@@ -1162,13 +1166,16 @@ impl TerminalRenderer {
         for (row, column, character, bold, italic, wide) in glyphs {
             let row_u16 = u16::try_from(row).unwrap_or(u16::MAX);
             let column_u16 = u16::try_from(column).unwrap_or(u16::MAX);
-            let cell = snapshot.lines[row][column].clone();
+            let cell = &snapshot.lines[row][column];
             let selected = selection
                 .map(|range| range.contains(column_u16, row_u16))
                 .unwrap_or(false);
             let cursor = snapshot.cursor == Some((column_u16, row_u16));
+            if cell.hidden {
+                continue;
+            }
             let (foreground, _) =
-                cell_colors(&cell, selected, cursor, synthesize_bold, self.palette);
+                cell_colors(cell, selected, cursor, synthesize_bold, self.palette);
             if let Some(glyph) = self.glyph_cache.get(&(character, bold, italic)) {
                 // Wide (two-cell) glyphs are centred in their box: CJK shapes are
                 // designed for a one-em box, which is narrower than the two
@@ -1199,7 +1206,7 @@ impl TerminalRenderer {
         for (row, line) in snapshot.lines.iter().enumerate() {
             let row_u16 = u16::try_from(row).unwrap_or(u16::MAX);
             for (column, cell) in line.iter().enumerate() {
-                if !cell.underline || cell.wide_continuation {
+                if (!cell.underline && !cell.strikethrough) || cell.wide_continuation {
                     continue;
                 }
                 let column_u16 = u16::try_from(column).unwrap_or(u16::MAX);
@@ -1207,20 +1214,43 @@ impl TerminalRenderer {
                     .map(|range| range.contains(column_u16, row_u16))
                     .unwrap_or(false);
                 let cursor = snapshot.cursor == Some((column_u16, row_u16));
+                if cell.hidden && !cursor {
+                    continue;
+                }
                 let (foreground, _) =
                     cell_colors(cell, selected, cursor, synthesize_bold, self.palette);
-                paint_underline(
-                    &mut rgba,
-                    width,
-                    CellRect {
-                        x: column as u32 * self.cell_width,
-                        y: row as u32 * self.cell_height,
-                        width: self.cell_width,
-                        height: self.cell_height,
-                    },
-                    self.ascent.round() as i32,
-                    foreground,
-                );
+                let cell_span = if line
+                    .get(column + 1)
+                    .is_some_and(|next| next.wide_continuation)
+                {
+                    2
+                } else {
+                    1
+                };
+                let rect = CellRect {
+                    x: column as u32 * self.cell_width,
+                    y: row as u32 * self.cell_height,
+                    width: self.cell_width * cell_span,
+                    height: self.cell_height,
+                };
+                if cell.underline {
+                    paint_underline(
+                        &mut rgba,
+                        width,
+                        rect,
+                        self.ascent.round() as i32,
+                        foreground,
+                    );
+                }
+                if cell.strikethrough {
+                    paint_strikethrough(
+                        &mut rgba,
+                        width,
+                        rect,
+                        self.ascent.round() as i32,
+                        foreground,
+                    );
+                }
             }
         }
 
@@ -1287,15 +1317,8 @@ fn sanitize_font_size(font_size: f32) -> f32 {
     }
 }
 
-/// Effective (foreground, background) for a cell, honoring default colors,
-/// bold lightening, selection highlight and the cursor.
-///
-/// `synthesize_bold` keeps the pre-W0 "lighten the foreground" behavior for
-/// glyph sources without a real bold face (see [`GlyphSource::has_dedicated_bold`]).
-///
-/// Cells carry the legacy [`TerminalColor`] constants: `WHITE`/`BLACK` are the
-/// default foreground/background sentinels, every other value that matches an
-/// ANSI constant is remapped to the matching palette entry.
+/// Effective (foreground, background) for a cell, honoring semantic colors,
+/// reverse, dim, bold lightening, hidden, selection highlight and the cursor.
 fn cell_colors(
     cell: &TerminalCell,
     selected: bool,
@@ -1303,19 +1326,20 @@ fn cell_colors(
     synthesize_bold: bool,
     palette: TerminalPalette,
 ) -> (TerminalColor, TerminalColor) {
-    let mut foreground = if cell.foreground == TerminalColor::WHITE {
-        palette.foreground
-    } else {
-        palette_color(palette, cell.foreground)
-    };
+    let mut foreground = cell.foreground.resolve_fg(palette);
+    let mut background = cell.background.resolve_bg(palette);
+    if cell.reverse {
+        std::mem::swap(&mut foreground, &mut background);
+    }
+    if cell.dim {
+        foreground = dim_toward_background(foreground, background);
+    }
     if cell.bold && synthesize_bold {
         foreground = lighten(foreground, 0.25);
     }
-    let mut background = if cell.background == TerminalColor::BLACK {
-        palette.background
-    } else {
-        palette_color(palette, cell.background)
-    };
+    if cell.hidden {
+        foreground = background;
+    }
     if selected {
         // Themes define `selection` as the highlight color (VS Code / Windows
         // Terminal style). Paint it solid so the range is obvious on dark and
@@ -1331,12 +1355,120 @@ fn cell_colors(
     (foreground, background)
 }
 
-/// Remaps a legacy ANSI constant to the palette entry; other colors (true
-/// color, already-defaulted values) pass through untouched.
-fn palette_color(palette: TerminalPalette, color: TerminalColor) -> TerminalColor {
-    (0..16u8)
-        .find(|index| color == TerminalColor::ansi(*index))
-        .map_or(color, |index| palette.ansi(index))
+fn dim_toward_background(fg: TerminalColor, bg: TerminalColor) -> TerminalColor {
+    let mix = |f: u8, b: u8| -> u8 { ((u16::from(f) * 2 + u16::from(b)) / 3) as u8 };
+    TerminalColor::rgb(
+        mix(fg.red, bg.red),
+        mix(fg.green, bg.green),
+        mix(fg.blue, bg.blue),
+    )
+}
+
+/// Serialize a [`TerminalSnapshot`] to ANSI SGR text for terminal screenshots.
+#[must_use]
+pub fn snapshot_to_ansi(snapshot: &TerminalSnapshot<'_>) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let default_style = CellStyle::default();
+    for (row_idx, line) in snapshot.lines.iter().enumerate() {
+        if row_idx > 0 {
+            out.push('\n');
+        }
+        let mut end = line.len();
+        while end > 0 {
+            let cell = &line[end - 1];
+            if !cell.wide_continuation
+                && cell.grapheme == " "
+                && cell.background == CellColor::Default
+                && !cell.reverse
+                && !cell.underline
+                && !cell.strikethrough
+            {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut active = default_style;
+        for cell in &line[..end] {
+            if cell.wide_continuation {
+                continue;
+            }
+            let style = CellStyle {
+                foreground: cell.foreground,
+                background: cell.background,
+                bold: cell.bold,
+                dim: cell.dim,
+                italic: cell.italic,
+                underline: cell.underline,
+                reverse: cell.reverse,
+                hidden: cell.hidden,
+                strikethrough: cell.strikethrough,
+            };
+            if style != active {
+                out.push_str("\x1b[0");
+                if style.bold {
+                    out.push_str(";1");
+                }
+                if style.dim {
+                    out.push_str(";2");
+                }
+                if style.italic {
+                    out.push_str(";3");
+                }
+                if style.underline {
+                    out.push_str(";4");
+                }
+                if style.reverse {
+                    out.push_str(";7");
+                }
+                if style.hidden {
+                    out.push_str(";8");
+                }
+                if style.strikethrough {
+                    out.push_str(";9");
+                }
+                match style.foreground {
+                    CellColor::Default => {}
+                    CellColor::Indexed { index } if index < 8 => {
+                        let _ = write!(out, ";{}", 30 + index);
+                    }
+                    CellColor::Indexed { index } if index < 16 => {
+                        let _ = write!(out, ";{}", 90 + (index - 8));
+                    }
+                    CellColor::Indexed { index } => {
+                        let _ = write!(out, ";38;5;{index}");
+                    }
+                    CellColor::Rgb { red, green, blue } => {
+                        let _ = write!(out, ";38;2;{red};{green};{blue}");
+                    }
+                }
+                match style.background {
+                    CellColor::Default => {}
+                    CellColor::Indexed { index } if index < 8 => {
+                        let _ = write!(out, ";{}", 40 + index);
+                    }
+                    CellColor::Indexed { index } if index < 16 => {
+                        let _ = write!(out, ";{}", 100 + (index - 8));
+                    }
+                    CellColor::Indexed { index } => {
+                        let _ = write!(out, ";48;5;{index}");
+                    }
+                    CellColor::Rgb { red, green, blue } => {
+                        let _ = write!(out, ";48;2;{red};{green};{blue}");
+                    }
+                }
+                out.push('m');
+                active = style;
+            }
+            out.push_str(&cell.grapheme);
+        }
+        if active != default_style {
+            out.push_str("\x1b[0m");
+        }
+    }
+    out
 }
 
 fn lighten(color: TerminalColor, amount: f32) -> TerminalColor {
@@ -1450,6 +1582,27 @@ fn paint_underline(
     }
 }
 
+fn paint_strikethrough(
+    rgba: &mut [u8],
+    frame_width: u32,
+    rect: CellRect,
+    baseline: i32,
+    color: TerminalColor,
+) {
+    let bottom = rect.y as i32 + rect.height as i32 - 1;
+    let strike_offset = (baseline * 2 / 3).max(1);
+    let y = (rect.y as i32 + strike_offset).clamp(rect.y as i32, bottom.max(rect.y as i32));
+    let pixel = rgba_of(color);
+    let frame_pixels = rgba.len() / 4;
+    for x in rect.x..rect.x.saturating_add(rect.width) {
+        let index = y as usize * frame_width as usize + x as usize;
+        if index >= frame_pixels {
+            break;
+        }
+        rgba[index * 4..index * 4 + 4].copy_from_slice(&pixel);
+    }
+}
+
 /// ClearType-style blend: each LCD subpixel has its own coverage.
 #[allow(clippy::too_many_arguments)]
 fn blend_pixel_subpixel(
@@ -1530,11 +1683,7 @@ mod tests {
         }
     }
 
-    fn styled(
-        grapheme: &str,
-        foreground: TerminalColor,
-        background: TerminalColor,
-    ) -> TerminalCell {
+    fn styled(grapheme: &str, foreground: CellColor, background: CellColor) -> TerminalCell {
         let mut cell = cell_of(grapheme);
         cell.foreground = foreground;
         cell.background = background;
@@ -2123,7 +2272,7 @@ mod tests {
     fn ansi_red_foreground_is_rendered_red() {
         let mut renderer = TerminalRenderer::new();
         let mut cell = cell_of("A");
-        cell.foreground = TerminalColor::RED;
+        cell.foreground = CellColor::ansi(1);
         let frame = render_lines(&mut renderer, vec![vec![cell]], None, None);
 
         let red = [
@@ -2310,7 +2459,7 @@ mod tests {
         let mut renderer = TerminalRenderer::new();
         let mut cell = cell_of(" ");
         cell.underline = true;
-        cell.foreground = TerminalColor::GREEN;
+        cell.foreground = CellColor::ansi(2);
         let frame = render_lines(&mut renderer, vec![vec![cell]], None, None);
 
         let underline_y = renderer.ascent.round() as u32 + 1;
@@ -2551,8 +2700,8 @@ mod tests {
         let rejected = renderer.apply_appearance(palette, FontSelection::default());
         assert!(rejected.is_empty());
 
-        let foreground_cell = styled("A", TerminalColor::RED, TerminalColor::BLACK);
-        let background_cell = styled(" ", TerminalColor::WHITE, TerminalColor::BLUE);
+        let foreground_cell = styled("A", CellColor::ansi(1), CellColor::Default);
+        let background_cell = styled(" ", CellColor::Default, CellColor::ansi(4));
         let frame = render_lines(
             &mut renderer,
             vec![vec![foreground_cell, background_cell]],
@@ -2841,13 +2990,13 @@ mod tests {
         let columns = 40usize;
         let rows = 12usize;
         let palette = [
-            TerminalColor::RED,
-            TerminalColor::GREEN,
-            TerminalColor::YELLOW,
-            TerminalColor::BLUE,
-            TerminalColor::MAGENTA,
-            TerminalColor::CYAN,
-            TerminalColor::BRIGHT_WHITE,
+            CellColor::ansi(1),
+            CellColor::ansi(2),
+            CellColor::ansi(3),
+            CellColor::ansi(4),
+            CellColor::ansi(5),
+            CellColor::ansi(6),
+            CellColor::ansi(15),
         ];
 
         let mut lines = Vec::with_capacity(rows);
@@ -2857,20 +3006,20 @@ mod tests {
                 let color = palette[(row + column) % palette.len()];
                 if (row + column) % 3 == 0 {
                     // Color background block: visible regardless of glyph coverage.
-                    line[column] = styled(" ", DEFAULT_FOREGROUND, color);
+                    line[column] = styled(" ", CellColor::Default, color);
                 } else {
-                    line[column] = styled("M", color, TerminalColor::BLACK);
+                    line[column] = styled("M", color, CellColor::Default);
                 }
             }
             if row == 0 {
-                line[0] = styled("A", TerminalColor::RED, TerminalColor::BLACK);
-                line[1] = styled("N", TerminalColor::GREEN, TerminalColor::BLACK);
-                line[2] = styled("S", TerminalColor::YELLOW, TerminalColor::BLACK);
-                line[3] = styled("I", TerminalColor::BLUE, TerminalColor::BLACK);
-                let mut bold = styled("B", TerminalColor::MAGENTA, TerminalColor::BLACK);
+                line[0] = styled("A", CellColor::ansi(1), CellColor::Default);
+                line[1] = styled("N", CellColor::ansi(2), CellColor::Default);
+                line[2] = styled("S", CellColor::ansi(3), CellColor::Default);
+                line[3] = styled("I", CellColor::ansi(4), CellColor::Default);
+                let mut bold = styled("B", CellColor::ansi(5), CellColor::Default);
                 bold.bold = true;
                 line[4] = bold;
-                let mut underlined = styled("U", TerminalColor::CYAN, TerminalColor::BLACK);
+                let mut underlined = styled("U", CellColor::ansi(6), CellColor::Default);
                 underlined.underline = true;
                 line[5] = underlined;
                 let mut width = packed_wide_cells();
@@ -2942,7 +3091,7 @@ mod tests {
 
     fn packed_wide_cells() -> Vec<TerminalCell> {
         let mut wide = cell_of("\u{597d}");
-        wide.foreground = TerminalColor::BRIGHT_RED;
+        wide.foreground = CellColor::ansi(9);
         let mut continuation = cell_of(" ");
         continuation.wide_continuation = true;
         vec![wide, continuation]
@@ -2977,13 +3126,13 @@ mod tests {
     /// test compares this frame pixel by pixel against the legacy rasterizer.
     fn plain_evidence_lines() -> Vec<Vec<TerminalCell>> {
         let palette = [
-            TerminalColor::RED,
-            TerminalColor::GREEN,
-            TerminalColor::YELLOW,
-            TerminalColor::BLUE,
-            TerminalColor::MAGENTA,
-            TerminalColor::CYAN,
-            TerminalColor::BRIGHT_WHITE,
+            CellColor::ansi(1),
+            CellColor::ansi(2),
+            CellColor::ansi(3),
+            CellColor::ansi(4),
+            CellColor::ansi(5),
+            CellColor::ansi(6),
+            CellColor::ansi(15),
         ];
 
         let mut lines = Vec::new();
@@ -3000,7 +3149,7 @@ mod tests {
                     styled(
                         &character.to_string(),
                         palette[index % palette.len()],
-                        TerminalColor::BLACK,
+                        CellColor::Default,
                     )
                 })
                 .collect(),
@@ -3052,12 +3201,12 @@ mod tests {
         ];
 
         let palette = [
-            TerminalColor::RED,
-            TerminalColor::GREEN,
-            TerminalColor::YELLOW,
-            TerminalColor::BLUE,
-            TerminalColor::MAGENTA,
-            TerminalColor::CYAN,
+            CellColor::ansi(1),
+            CellColor::ansi(2),
+            CellColor::ansi(3),
+            CellColor::ansi(4),
+            CellColor::ansi(5),
+            CellColor::ansi(6),
         ];
         lines.push(
             "bold colors 0123456789"
@@ -3067,7 +3216,7 @@ mod tests {
                     let mut cell = styled(
                         &character.to_string(),
                         palette[index % palette.len()],
-                        TerminalColor::BLACK,
+                        CellColor::Default,
                     );
                     cell.bold = true;
                     cell

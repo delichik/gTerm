@@ -5778,6 +5778,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7081,10 +7091,12 @@ dependencies = [
 name = "yshell-terminal"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "regex",
  "serde",
  "swash",
  "unicode-width 0.1.14",
+ "vte",
 ]
 
 [[package]]

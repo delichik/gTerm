@@ -103,14 +103,43 @@ impl ShellRegistry {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireCellColorCompat {
+    Semantic(yshell_terminal::CellColor),
+    LegacyRgb([u8; 3]),
+}
+
+fn deserialize_wire_cell_color<'de, D>(
+    deserializer: D,
+) -> Result<yshell_terminal::CellColor, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match WireCellColorCompat::deserialize(deserializer)? {
+        WireCellColorCompat::Semantic(color) => Ok(color),
+        WireCellColorCompat::LegacyRgb([r, g, b]) => Ok(yshell_terminal::CellColor::rgb(r, g, b)),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireTerminalCell {
     pub grapheme: String,
-    pub fg: [u8; 3],
-    pub bg: [u8; 3],
+    #[serde(deserialize_with = "deserialize_wire_cell_color")]
+    pub fg: yshell_terminal::CellColor,
+    #[serde(deserialize_with = "deserialize_wire_cell_color")]
+    pub bg: yshell_terminal::CellColor,
     pub bold: bool,
+    #[serde(default)]
+    pub dim: bool,
     pub italic: bool,
     pub underline: bool,
+    #[serde(default)]
+    pub reverse: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
     pub wide_continuation: bool,
 }
 
@@ -723,15 +752,17 @@ pub fn capture_terminal_snapshot(
         let mut normalized = line.as_ref().to_vec();
         yshell_terminal::normalize_line_width(&mut normalized, target_columns);
         for cell in normalized {
-            let TerminalColor { red, green, blue } = cell.foreground;
-            let bg = cell.background;
             cells.push(WireTerminalCell {
                 grapheme: cell.grapheme,
-                fg: [red, green, blue],
-                bg: [bg.red, bg.green, bg.blue],
+                fg: cell.foreground,
+                bg: cell.background,
                 bold: cell.bold,
+                dim: cell.dim,
                 italic: cell.italic,
                 underline: cell.underline,
+                reverse: cell.reverse,
+                hidden: cell.hidden,
+                strikethrough: cell.strikethrough,
                 wide_continuation: cell.wide_continuation,
             });
         }

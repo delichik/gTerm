@@ -220,7 +220,7 @@ fn settings_terminal_save_applies_to_existing_sessions() {
         );
         for index in 0..200 {
             // D1：应用内诊断不再写终端网格；这里直接以"远端输出"方式喂数据。
-            let line = format!("scrollback sample line {index}\n");
+            let line = format!("scrollback sample line {index}\r\n");
             session
                 .terminal_parser
                 .advance(&mut session.terminal_grid, line.as_bytes());

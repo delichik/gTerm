@@ -180,7 +180,7 @@ mod tests {
     fn copies_multiline_selection() {
         let mut grid = TerminalGrid::new(5, 2);
         let mut parser = TerminalParser::new();
-        parser.advance(&mut grid, b"hello\nworld");
+        parser.advance(&mut grid, b"hello\r\nworld");
 
         let selection = SelectionRange {
             start: GridPoint { column: 1, row: 0 },
@@ -208,7 +208,7 @@ mod tests {
     fn copies_absolute_range_across_scrollback() {
         let mut grid = TerminalGrid::with_scrollback_limit(10, 2, 8);
         let mut parser = TerminalParser::new();
-        parser.advance(&mut grid, b"one\ntwo\nthree\nfour");
+        parser.advance(&mut grid, b"one\r\ntwo\r\nthree\r\nfour");
 
         assert_eq!(grid.scrollback_len(), 2);
         let selection = SelectionRange {
@@ -223,7 +223,7 @@ mod tests {
     fn select_all_covers_scrollback_and_screen() {
         let mut grid = TerminalGrid::with_scrollback_limit(5, 2, 8);
         let mut parser = TerminalParser::new();
-        parser.advance(&mut grid, b"aa\nbb\ncc");
+        parser.advance(&mut grid, b"aa\r\nbb\r\ncc");
 
         let selection = SelectionRange::select_all(&grid).expect("selection");
         assert_eq!(selection.start, GridPoint { column: 0, row: 0 });
@@ -262,7 +262,7 @@ mod tests {
     fn word_at_reads_compressed_scrollback_lines() {
         let mut grid = TerminalGrid::with_scrollback_limit(16, 2, 8);
         let mut parser = TerminalParser::new();
-        parser.advance(&mut grid, b"git commit -m message\nsecond\nthird");
+        parser.advance(&mut grid, b"git commit -m message\r\nsecond\r\nthird");
 
         assert_eq!(grid.scrollback_len(), 2);
         let word = SelectionRange::word_at(&grid, GridPoint { column: 6, row: 0 })

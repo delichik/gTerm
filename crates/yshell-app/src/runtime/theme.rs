@@ -2317,7 +2317,8 @@ pub(crate) fn preview_char_width(character: char) -> usize {
 /// cursor on that cell, mirroring a real prompt whose command has been typed
 /// (the cursor sits after the text, never past the line's last cell).
 pub(crate) fn preview_lines(palette: TerminalPalette, language: &str) -> Vec<Vec<TerminalCell>> {
-    let cell = |text: &str, foreground: TerminalColor, bold: bool| {
+    let _ = palette;
+    let cell = |text: &str, foreground: yshell_terminal::CellColor, bold: bool| {
         let mut cell = TerminalCell {
             grapheme: text.to_owned(),
             ..TerminalCell::default()
@@ -2326,7 +2327,7 @@ pub(crate) fn preview_lines(palette: TerminalPalette, language: &str) -> Vec<Vec
         cell.bold = bold;
         cell
     };
-    let line = |text: &str, foreground: TerminalColor| -> Vec<TerminalCell> {
+    let line = |text: &str, foreground: yshell_terminal::CellColor| -> Vec<TerminalCell> {
         let mut cells = Vec::with_capacity(text.chars().count());
         for character in text.chars() {
             cells.push(cell(&character.to_string(), foreground, false));
@@ -2338,33 +2339,35 @@ pub(crate) fn preview_lines(palette: TerminalPalette, language: &str) -> Vec<Vec
         }
         cells
     };
-    let mut prompt = line("user@host:~$ ", palette.ansi(2));
-    prompt.extend(line("ls --color", palette.foreground));
+    let default_fg = yshell_terminal::CellColor::Default;
+    let mut prompt = line("user@host:~$ ", yshell_terminal::CellColor::ansi(2));
+    prompt.extend(line("ls --color", default_fg));
     // The blank cell under the block cursor (column = prompt.len() - 1).
-    prompt.extend(line(" ", palette.foreground));
-    let mut listing = line("drwxr-xr-x  ", palette.foreground);
-    listing.extend(line("src", palette.ansi(4)));
-    listing.extend(line("   notes.md", palette.foreground));
-    let mut ansi = line("ansi ", palette.foreground);
+    prompt.extend(line(" ", default_fg));
+    let mut listing = line("drwxr-xr-x  ", default_fg);
+    listing.extend(line("src", yshell_terminal::CellColor::ansi(4)));
+    listing.extend(line("   notes.md", default_fg));
+    let mut ansi = line("ansi ", default_fg);
     for index in 0..8u8 {
-        let mut swatch = cell("\u{2588}", palette.ansi(index), false);
-        swatch.background = palette.ansi(index);
+        let color = yshell_terminal::CellColor::ansi(index);
+        let mut swatch = cell("\u{2588}", color, false);
+        swatch.background = color;
         ansi.push(swatch);
     }
-    let selection = line("selection row", palette.foreground);
-    let mut status = line("connected ", palette.ansi(10));
-    status.extend(line("| idle ", palette.ansi(11)));
-    status.extend(line("| failed", palette.ansi(9)));
+    let selection = line("selection row", default_fg);
+    let mut status = line("connected ", yshell_terminal::CellColor::ansi(10));
+    status.extend(line("| idle ", yshell_terminal::CellColor::ansi(11)));
+    status.extend(line("| failed", yshell_terminal::CellColor::ansi(9)));
     let [language_line, cjk_line] = preview_language_lines(preview_sample_language(language));
     vec![
-        line("gTerm terminal theme preview", palette.foreground),
+        line("gTerm terminal theme preview", default_fg),
         prompt,
         listing,
         ansi,
         selection,
         status,
-        line(language_line, palette.foreground),
-        line(cjk_line, palette.foreground),
+        line(language_line, default_fg),
+        line(cjk_line, default_fg),
     ]
 }
 

@@ -494,6 +494,35 @@ impl SessionRuntime {
         }
     }
 
+    #[must_use]
+    pub fn key_mode(&self) -> yshell_terminal::KeyMode {
+        yshell_terminal::KeyMode {
+            application_cursor: self.terminal_grid.modes().application_cursor,
+        }
+    }
+
+    #[must_use]
+    pub fn viewport_text(&self) -> String {
+        let rows = usize::from(self.terminal_grid.rows);
+        if rows == 0 {
+            return String::new();
+        }
+        let scrollback = self.terminal_grid.scrollback_len();
+        let top = scrollback.saturating_sub(self.viewport_offset);
+        let lines: Vec<String> = (0..rows)
+            .map(|offset| {
+                self.terminal_grid
+                    .line_text_absolute(top + offset)
+                    .unwrap_or_default()
+            })
+            .collect();
+        if lines.iter().all(|line| line.is_empty()) {
+            String::new()
+        } else {
+            lines.join("\n")
+        }
+    }
+
     pub fn visible_lines(&self) -> Vec<String> {
         self.terminal_grid.visible_lines()
     }
@@ -681,6 +710,19 @@ impl SessionRuntime {
         true
     }
 
+    pub fn scroll_terminal_to_line(&mut self, line_from_top: usize) -> bool {
+        let current_top = self
+            .terminal_grid
+            .scrollback_len()
+            .saturating_sub(self.viewport_offset);
+        let delta = if line_from_top >= current_top {
+            -i32::try_from(line_from_top - current_top).unwrap_or(i32::MAX)
+        } else {
+            i32::try_from(current_top - line_from_top).unwrap_or(i32::MAX)
+        };
+        self.scroll_terminal(delta)
+    }
+
     /// Replace the whole selection (absolute rows); `None` clears it.
     pub fn set_terminal_selection(&mut self, selection: Option<SelectionRange>) -> bool {
         self.selection = selection;
@@ -786,7 +828,7 @@ impl SessionRuntime {
                 });
             }
         }
-        let cursor = if self.viewport_offset == 0 {
+        let cursor = if self.viewport_offset == 0 && self.terminal_grid.modes().cursor_visible {
             Some((
                 self.terminal_grid.cursor_column,
                 self.terminal_grid.cursor_row,
@@ -980,20 +1022,33 @@ impl SessionRuntime {
     }
 
     pub fn poll_shell_output(&mut self) -> Result<Vec<Vec<u8>>, yshell_ssh::SshError> {
-        let Some(shell_session) = self.shell_session.as_mut() else {
-            return Ok(Vec::new());
-        };
         let mut chunks = Vec::new();
-        loop {
-            let bytes = shell_session.poll_output()?;
-            if bytes.is_empty() {
-                break;
+        {
+            let Some(shell_session) = self.shell_session.as_mut() else {
+                return Ok(Vec::new());
+            };
+            loop {
+                let bytes = shell_session.poll_output()?;
+                if bytes.is_empty() {
+                    break;
+                }
+                chunks.push(bytes);
             }
-            chunks.push(bytes);
         }
         for bytes in &chunks {
             self.terminal_parser.advance(&mut self.terminal_grid, bytes);
             self.record_transcript_chunk(TranscriptDirection::Output, bytes);
+        }
+        let responses = self.terminal_parser.take_responses();
+        if !responses.is_empty() {
+            if let Some(shell_session) = self.shell_session.as_mut() {
+                for response in responses {
+                    if let Err(error) = shell_session.write_input(&response) {
+                        tracing::debug!(error = %error, "failed sending VT device response");
+                        break;
+                    }
+                }
+            }
         }
         if !chunks.is_empty() {
             self.frame_id = self.frame_id.wrapping_add(1);
@@ -1312,9 +1367,10 @@ mod tests {
             DEFAULT_SCROLLBACK_MAX_CELLS,
         );
         runtime.terminal_parser = TerminalParser::new();
+        let normalized = output.replace("\r\n", "\n").replace('\n', "\r\n");
         runtime
             .terminal_parser
-            .advance(&mut runtime.terminal_grid, output.as_bytes());
+            .advance(&mut runtime.terminal_grid, normalized.as_bytes());
         runtime
     }
 
@@ -1323,7 +1379,7 @@ mod tests {
         let mut runtime = SessionRuntime::draft(1);
         runtime
             .terminal_parser
-            .advance(&mut runtime.terminal_grid, b"hello\nworld");
+            .advance(&mut runtime.terminal_grid, b"hello\r\nworld");
         let before = runtime.frame_id();
 
         runtime.resize_shell_pty(140, 40).expect("resize");
@@ -1474,7 +1530,7 @@ mod tests {
 
         let mut output = String::new();
         for index in 0..40 {
-            output.push_str(&format!("line {index}\n"));
+            output.push_str(&format!("line {index}\r\n"));
         }
         runtime
             .terminal_parser
