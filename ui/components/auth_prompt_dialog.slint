@@ -222,6 +222,7 @@ export component AuthPromptDialog inherits Rectangle {
 
                         // Method switch — only when the server offers more than one.
                         if root.has-usable-method && root.method-chooser-visible : WinMethodSeg {
+                            controlled: true;
                             labels:
                                 root.password-visible && root.publickey-visible && root.keyboard-visible
                                     ? [@tr("Password"), @tr("Public key"), @tr("Keyboard interactive")]
@@ -407,8 +408,9 @@ export component AuthPromptDialog inherits Rectangle {
                                 WinSwitch {
                                     text: root.use-agent ? @tr("Use") : @tr("Don't use");
                                     accessible-name: @tr("Use ssh-agent");
+                                    controlled: true;
                                     checked: root.use-agent;
-                                    toggled => { root.toggle-use-agent(self.checked); }
+                                    toggled => { root.toggle-use-agent(!root.use-agent); }
                                 }
                             }
                         }

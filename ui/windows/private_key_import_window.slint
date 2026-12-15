@@ -65,6 +65,7 @@ export component PrivateKeyImportWindow inherits Window {
             // 两个 tab 互跳（WinMethodSeg 共享分段控件，避免同屏双 Accent）。
             WinMethodSeg {
                 labels: [@tr("From file"), @tr("Paste key")];
+                controlled: true;
                 selected-index: root.tab;
                 selected(index) => { root.select-tab(index); }
             }

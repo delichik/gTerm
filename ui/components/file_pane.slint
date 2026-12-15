@@ -740,6 +740,7 @@ export component FilePane inherits Rectangle {
             // 不用 40×20 开关冒充；文本型布尔在表单里用 WinSwitch。
             WinIconToggle {
                 icon: "eye";
+                controlled: true;
                 checked: root.show-hidden;
                 accessible-name: @tr("Show hidden files");
                 tooltip-text: @tr("Show hidden files");

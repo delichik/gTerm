@@ -235,6 +235,7 @@ component FieldRow inherits Rectangle {
                         if root.data.kind == "toggle" : WinSwitch {
                             text: root.data.value == "on" ? @tr("Enabled") : @tr("Disabled");
                             accessible-name: root.label-text;
+                            controlled: true;
                             checked: root.data.value == "on";
                             toggled => { root.toggled(); }
                         }
@@ -245,6 +246,7 @@ component FieldRow inherits Rectangle {
                         if root.data.kind == "choice" : WinComboBox {
                             horizontal-stretch: 1;
                             model: root.data.options;
+                            controlled: true;
                             current-index: root.data.selected;
                             placeholder-text: root.data.value == "" ? @tr("(not set)") : root.data.value;
                             selected(option-index) => { root.selected(option-index); }

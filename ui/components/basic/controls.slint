@@ -332,6 +332,7 @@ export component WinIconButton inherits Rectangle {
 export component WinMethodSeg inherits Rectangle {
     in property <[string]> labels: [];
     in-out property <int> selected-index: 0;
+    in property <bool> controlled: false;
     in property <bool> enabled: true;
     callback selected(int);
 
@@ -365,13 +366,21 @@ export component WinMethodSeg inherits Rectangle {
                 return reject;
             }
             if (event.text == Key.LeftArrow && root.selected-index > 0) {
-                root.selected-index -= 1;
-                root.selected(root.selected-index);
+                if (!root.controlled) {
+                    root.selected-index -= 1;
+                    root.selected(root.selected-index);
+                } else {
+                    root.selected(root.selected-index - 1);
+                }
                 return accept;
             }
             if (event.text == Key.RightArrow && root.selected-index + 1 < root.labels.length) {
-                root.selected-index += 1;
-                root.selected(root.selected-index);
+                if (!root.controlled) {
+                    root.selected-index += 1;
+                    root.selected(root.selected-index);
+                } else {
+                    root.selected(root.selected-index + 1);
+                }
                 return accept;
             }
             if (event.text == Key.Return || event.text == Key.Space) {
@@ -416,7 +425,9 @@ export component WinMethodSeg inherits Rectangle {
             seg_touch := TouchArea {
                 enabled: root.enabled;
                 clicked => {
-                    root.selected-index = index;
+                    if (!root.controlled) {
+                        root.selected-index = index;
+                    }
                     root.selected(index);
                 }
             }
@@ -432,6 +443,7 @@ export component WinMethodSeg inherits Rectangle {
 /// 空文案 = 只显示轨道（紧凑行/工具栏）。**文本型布尔一律用本组件**，不要用方框冒充开关。
 export component WinSwitch inherits Rectangle {
     in-out property <bool> checked: false;
+    in property <bool> controlled: false;
     in property <bool> enabled <=> touch.enabled;
     /// 右侧状态文案；空 = 不显示文案。
     in property <string> text: "";
@@ -544,7 +556,9 @@ export component WinSwitch inherits Rectangle {
     }
 
     function toggle() {
-        root.checked = !root.checked;
+        if (!root.controlled) {
+            root.checked = !root.checked;
+        }
         root.toggled();
     }
 
@@ -558,6 +572,7 @@ export component WinSwitch inherits Rectangle {
 /// 用于**多选/勾选**语义（权限九宫格、查找 regex 选项、确认框「不再询问」等），不是开关。
 export component WinCheckBox inherits Rectangle {
     in-out property <bool> checked: false;
+    in property <bool> controlled: false;
     in property <bool> enabled <=> touch.enabled;
     /// 右侧标签文案；空 = 只有勾选框（表格/紧凑行）。
     in property <string> text: "";
@@ -661,7 +676,9 @@ export component WinCheckBox inherits Rectangle {
     }
 
     function toggle() {
-        root.checked = !root.checked;
+        if (!root.controlled) {
+            root.checked = !root.checked;
+        }
         root.toggled();
     }
 
@@ -779,7 +796,6 @@ export component WinRadio inherits Rectangle {
         if (root.checked) {
             return;
         }
-        root.checked = true;
         root.toggled();
     }
 
@@ -799,6 +815,7 @@ export component WinIconToggle inherits Rectangle {
     /// Tooltip 文案（§5.7：图标化操作必须带提示）。空 = 不显示。
     in property <string> tooltip-text: "";
     in-out property <bool> checked: false;
+    in property <bool> controlled: false;
     in property <bool> enabled <=> touch.enabled;
     callback toggled();
     /// 键盘焦点（E1）
@@ -874,7 +891,9 @@ export component WinIconToggle inherits Rectangle {
     }
 
     function toggle() {
-        root.checked = !root.checked;
+        if (!root.controlled) {
+            root.checked = !root.checked;
+        }
         root.toggled();
     }
 
@@ -1453,6 +1472,7 @@ export component WinScrollIndicator inherits Rectangle {
 export component WinComboBox inherits Rectangle {
     in property <[string]> model: [];
     in-out property <int> current-index: 0;
+    in property <bool> controlled: false;
     in property <bool> enabled: true;
     /// 无选中或越界时的占位文案。
     in property <string> placeholder-text: "";
@@ -1640,7 +1660,9 @@ export component WinComboBox inherits Rectangle {
 
                         item_touch := TouchArea {
                             clicked => {
-                                root.current-index = index;
+                                if (!root.controlled) {
+                                    root.current-index = index;
+                                }
                                 root.selected(index);
                                 popup.close();
                             }

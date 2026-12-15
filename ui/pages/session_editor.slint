@@ -94,6 +94,7 @@ component InheritBar inherits Rectangle {
         }
 
         WinSwitch {
+            controlled: true;
             checked: root.inherit;
             accessible-name: @tr("Inherit");
             toggled => { root.toggled(!root.inherit); }
@@ -837,6 +838,7 @@ export component SessionEditor inherits Rectangle {
                                                 @tr("Preset · Database"),
                                                 @tr("Custom image"),
                                             ];
+                                            controlled: true;
                                             current-index: root.icon-index;
                                             selected(index) => { root.update-icon-index(index); }
                                         }
@@ -911,6 +913,7 @@ export component SessionEditor inherits Rectangle {
                                                 @tr("Private Key"),
                                                 @tr("Keyboard Interactive"),
                                             ];
+                                            controlled: true;
                                             selected-index: root.auth-method-text == "password" ? 0
                                                 : root.show-key-auth ? 1
                                                 : 2;
@@ -1303,6 +1306,7 @@ export component SessionEditor inherits Rectangle {
                                             label-for(id) => {
                                                 return TextFormats.proxy-option-label(id);
                                             }
+                                            controlled: true;
                                             current-index: root.proxy-option-index;
                                             selected(index) => {
                                                 if (index == 0) {
@@ -1525,6 +1529,7 @@ export component SessionEditor inherits Rectangle {
                                         WinComboBox {
                                             width: root.field-width - Theme.control-height - Theme.spacing-8;
                                             model: root.scheme-options;
+                                            controlled: true;
                                             current-index: root.scheme-index;
                                             selected(index) => { root.select-scheme(index); }
                                         }

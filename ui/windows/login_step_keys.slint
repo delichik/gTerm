@@ -117,9 +117,10 @@ export component LoginStepKeysWindow inherits Window {
                             FormRow {
                                 label: "";
                                 WinCheckBox {
+                                    controlled: true;
                                     checked: root.tokens;
                                     text: @tr("Expand session tokens ({{host}}, {{username}})");
-                                    toggled() => { root.set-tokens(self.checked); }
+                                    toggled() => { root.set-tokens(!root.tokens); }
                                 }
                             }
 
