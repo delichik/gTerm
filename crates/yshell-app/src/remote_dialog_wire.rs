@@ -672,9 +672,24 @@ pub(crate) fn wire_settings(
         }
     });
     let weak_style = window.as_weak();
+    let rt_style = rt.clone();
     window.on_select_settings_appearance_style(move |index| {
         if let Some(window) = weak_style.upgrade() {
             window.set_settings_appearance_style_index(index);
+            if let Ok(value) =
+                rt_style.call_value("select_settings_appearance_style", json!([index]))
+            {
+                if let Ok(projection) = crate::host::shell_ipc::projection_from_json(value) {
+                    if let Some(preview) = projection.settings_appearance_preview.as_ref() {
+                        window.set_appearance_preview(crate::bootstrap::frame_image(preview));
+                    }
+                    window.set_appearance_preview_background(
+                        crate::bootstrap::slint_color_from_rgb(
+                            projection.settings_appearance_preview_background,
+                        ),
+                    );
+                }
+            }
         }
     });
     let weak_middle = window.as_weak();

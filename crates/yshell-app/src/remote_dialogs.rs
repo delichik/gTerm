@@ -137,6 +137,7 @@ pub struct RemoteDialogHost {
     main: Option<Weak<MainWindow>>,
     reduce_motion: Rc<Cell<bool>>,
     reduce_motion_known: Cell<bool>,
+    last_host_style_index: Option<i32>,
 }
 
 impl Default for RemoteDialogHost {
@@ -204,6 +205,7 @@ impl RemoteDialogHost {
             main: None,
             reduce_motion: Rc::new(Cell::new(false)),
             reduce_motion_known: Cell::new(false),
+            last_host_style_index: None,
         }
     }
 
@@ -651,6 +653,15 @@ impl RemoteDialogHost {
                         );
                     }
                     sync_settings_from(window, projection, main, reduce);
+                    if let Some(preview) = projection.settings_appearance_preview.as_ref() {
+                        window.set_appearance_preview(crate::bootstrap::frame_image(preview));
+                    }
+                    window.set_appearance_preview_background(
+                        crate::bootstrap::slint_color_from_rgb(
+                            projection.settings_appearance_preview_background,
+                        ),
+                    );
+                    self.last_host_style_index = Some(projection.settings_appearance_style_index);
                     window.show().map_err(AppError::from_error)?;
                     begin_modal_depth(&self.modal_depth, main);
                     crate::win_chrome::prepare_aux_window(window.window());
@@ -669,6 +680,23 @@ impl RemoteDialogHost {
                 } else {
                     apply_reduce_motion(&window.global::<Theme>(), reduce);
                     sync_settings_host_live(window, projection);
+                    if let Some(preview) = projection.settings_appearance_preview.as_ref() {
+                        window.set_appearance_preview(crate::bootstrap::frame_image(preview));
+                    }
+                    window.set_appearance_preview_background(
+                        crate::bootstrap::slint_color_from_rgb(
+                            projection.settings_appearance_preview_background,
+                        ),
+                    );
+                    if self.last_host_style_index
+                        != Some(projection.settings_appearance_style_index)
+                    {
+                        window.set_settings_appearance_style_index(
+                            projection.settings_appearance_style_index,
+                        );
+                        self.last_host_style_index =
+                            Some(projection.settings_appearance_style_index);
+                    }
                     let mode = window.get_settings_appearance_mode_index();
                     let accent = window.get_settings_appearance_accent_index();
                     apply_app_theme_indices(&window.global::<Theme>(), mode, accent);
@@ -685,6 +713,7 @@ impl RemoteDialogHost {
                 let _ = window.hide();
             }
             self.settings.shown = false;
+            self.last_host_style_index = None;
             end_modal_depth(&self.modal_depth, main);
         }
         Ok(())
