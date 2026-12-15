@@ -2593,15 +2593,20 @@ impl AppRuntime {
 
     /// "记住密码"：写回已保存会话密码型 auth profile 的 secret store。
     fn remember_prompt_password(&mut self, prompt: &PendingAuthPrompt) {
-        let Some(secret_key) = self
+        let auth = self
             .config_document
-            .auth_profiles
-            .get(&prompt.profile_id)
-            .and_then(|auth| match &auth.method {
-                ConfigAuthMethod::Password { secret_key } => Some(secret_key.clone()),
-                _ => None,
-            })
-        else {
+            .resolve_session(&prompt.profile_id)
+            .and_then(|resolved| resolved.auth)
+            .or_else(|| {
+                self.config_document
+                    .auth_profiles
+                    .get(&prompt.profile_id)
+                    .cloned()
+            });
+        let Some(secret_key) = auth.and_then(|auth| match auth.method {
+            ConfigAuthMethod::Password { secret_key } => Some(secret_key),
+            _ => None,
+        }) else {
             return;
         };
         let password = prompt.password_text.clone();

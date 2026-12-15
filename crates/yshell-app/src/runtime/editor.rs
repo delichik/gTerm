@@ -499,31 +499,21 @@ impl AppRuntime {
         // Inherit = 会话不写本级 auth 引用（父级链路负责解析）；Custom = 写成
         // 会话自己的 auth profile；父级已有 profile 时先复制（口令/密钥引用原样
         // 保留，用户不必重填）。
+        let mut inline_auth: Option<yshell_config::AuthProfile> = None;
         let mut auth_profile_id: Option<String> = None;
         if !self.editor.inherit_auth {
             let own_id = self
                 .config_document
                 .find_session(&session_id)
-                .and_then(|profile| profile.auth_profile_id.clone())
+                .and_then(|profile| self.config_document.resolve_session_own_auth(profile))
+                .map(|auth| auth.id.clone())
                 .unwrap_or_else(|| format!("{session_id}-auth"));
-            if !self.config_document.auth_profiles.contains_key(&own_id) {
-                if let Some(parent_auth) = self.editor_parent_resolved().auth.clone() {
-                    let mut copy = parent_auth;
-                    copy.id = own_id.clone();
-                    copy.name = format!("Auth for {}", self.editor.name.trim());
-                    self.config_document
-                        .auth_profiles
-                        .insert(own_id.clone(), copy);
-                }
-            }
             self.editor.auth_profile_id = Some(own_id.clone());
-            let auth_profile = self.build_auth_profile_for_editor(&own_id)?;
-            self.config_document
-                .auth_profiles
-                .insert(own_id.clone(), auth_profile);
+            let mut auth_profile = self.build_auth_profile_for_editor(&own_id)?;
             // Private Key 口令：填写即保存（无 Remember）；留空 = 需要时再问。
-            self.editor_store_key_passphrase(&own_id)?;
+            self.editor_store_key_passphrase(&mut auth_profile)?;
             auth_profile_id = Some(own_id);
+            inline_auth = Some(auth_profile);
         }
         // NET-1：saving a session only writes `proxy_profile_id`; it never creates
         // or overwrites a proxy profile. Legacy per-session references are kept
@@ -578,7 +568,8 @@ impl AppRuntime {
         // 兼容性：旧配置/导入的会话仍可带 `host_key_policy`（见 `yshell_config`），
         // 但用编辑器再保存会清掉该字段——这是有意的，Accept Any 不再是用户可选项；
         // 测试/自动化需要 accept-any 时走 `host_key_policy_override`。
-        profile.auth_profile_id = auth_profile_id.clone();
+        profile.auth = inline_auth;
+        profile.auth_profile_id = None;
         profile.proxy_profile_id = proxy_profile_id.clone();
         // --- session-editor：General / Login Script / Tunnels / Terminal Style --
         profile.icon = self.editor_icon_config_value();
@@ -644,10 +635,6 @@ impl AppRuntime {
             previous_proxy_id.as_deref(),
             proxy_profile_id.as_deref(),
         );
-        // Auth/proxy profiles remain in config.toml.
-        self.config_store
-            .save(&self.config_document)
-            .map_err(AppError::from_error)?;
         self.selected_saved_session_id = Some(session_id.clone());
         self.editor.target_session_id = Some(session_id.clone());
         self.editor.auth_profile_id = auth_profile_id;
@@ -656,23 +643,24 @@ impl AppRuntime {
     }
 
     /// Private Key 口令：非空时写入 secret store 并挂到该 auth profile。
-    fn editor_store_key_passphrase(&mut self, auth_profile_id: &str) -> AppResult<()> {
+    fn editor_store_key_passphrase(
+        &mut self,
+        auth_profile: &mut yshell_config::AuthProfile,
+    ) -> AppResult<()> {
         // 口令按原样保存（不 trim）：首尾空格可能是口令的一部分。
         if self.editor.passphrase.is_empty()
             || self.editor.auth_method != EditorAuthMethod::PrivateKey
         {
             return Ok(());
         }
-        let secret_key = format!("local://yshell/{auth_profile_id}/key-passphrase");
+        let secret_key = format!("local://yshell/{}/key-passphrase", auth_profile.id);
         self.store_secret_value(&secret_key, &self.editor.passphrase)?;
-        if let Some(profile) = self.config_document.auth_profiles.get_mut(auth_profile_id) {
-            if let ConfigAuthMethod::PrivateKey {
-                passphrase_secret_key,
-                ..
-            } = &mut profile.method
-            {
-                *passphrase_secret_key = Some(secret_key);
-            }
+        if let ConfigAuthMethod::PrivateKey {
+            passphrase_secret_key,
+            ..
+        } = &mut auth_profile.method
+        {
+            *passphrase_secret_key = Some(secret_key);
         }
         Ok(())
     }
@@ -1708,7 +1696,8 @@ impl AppRuntime {
     pub(crate) fn editor_apply_resolved_session(&mut self, resolved: &ResolvedSessionProfile) {
         self.editor.icon = resolved.session.icon.clone().unwrap_or_default();
         self.editor.notes = resolved.session.notes.clone().unwrap_or_default();
-        self.editor.inherit_auth = resolved.session.auth_profile_id.is_none();
+        self.editor.inherit_auth =
+            resolved.session.auth.is_none() && resolved.session.auth_profile_id.is_none();
         self.editor.inherit_proxy = resolved.session.proxy_profile_id.is_none();
         self.editor.inherit_login_script = resolved.session.login_script.is_none();
         self.editor.inherit_tunnels = resolved.session.tunnel.is_none();
@@ -1742,7 +1731,9 @@ impl AppRuntime {
         let chain = self.config_document.folder_chain_to(&folder_id);
         for folder in chain {
             let defines = match scope {
-                EditorInheritScope::Authentication => folder.auth_profile_id.is_some(),
+                EditorInheritScope::Authentication => {
+                    folder.auth.is_some() || folder.auth_profile_id.is_some()
+                }
                 EditorInheritScope::LoginScript => folder.login_script.is_some(),
                 EditorInheritScope::Proxy => folder.proxy_profile_id.is_some(),
                 EditorInheritScope::Tunnels => folder.tunnel.is_some(),
@@ -3141,7 +3132,8 @@ mod session_editor_tests {
             .find_session(&session_id)
             .expect("saved session")
             .clone();
-        assert!(session.auth_profile_id.is_some());
+        assert!(session.auth.is_some());
+        assert!(session.auth_profile_id.is_none());
         assert!(session.proxy_profile_id.is_some());
         assert!(session.tunnel.is_some());
         assert!(session.login_script.is_some());
@@ -3169,7 +3161,7 @@ mod session_editor_tests {
             .config_document
             .find_session(&session_id)
             .expect("saved session");
-        assert!(session.auth_profile_id.is_none());
+        assert!(session.auth.is_none() && session.auth_profile_id.is_none());
         assert!(session.proxy_profile_id.is_none());
         assert!(session.tunnel.is_none());
         assert!(session.login_script.is_none());
@@ -3294,7 +3286,7 @@ mod session_editor_tests {
         );
         assert_eq!(runtime.editor_parent_auth_summary(), "Agent");
 
-        // Custom：从父级拷贝（保存时写成自己的 auth profile）。
+        // Custom：从父级拷贝（保存时写成自己的 inline auth profile）。
         runtime.set_editor_inherit_auth(false);
         let own = runtime.editor.auth_profile_id.clone();
         assert_eq!(own.as_deref(), Some("folder-auth"));
@@ -3304,17 +3296,10 @@ mod session_editor_tests {
             .config_document
             .find_session(&session_id)
             .expect("saved session");
-        let own_auth_id = session.auth_profile_id.clone().expect("own auth profile");
-        assert_ne!(own_auth_id, "folder-auth");
-        assert_eq!(
-            runtime
-                .config_document
-                .auth_profiles
-                .get(&own_auth_id)
-                .expect("copied profile")
-                .method,
-            ConfigAuthMethod::Agent
-        );
+        assert!(session.auth_profile_id.is_none());
+        let own_auth = session.auth.as_ref().expect("own inline auth profile");
+        assert_ne!(own_auth.id, "folder-auth");
+        assert_eq!(own_auth.method, ConfigAuthMethod::Agent);
         // 父级 profile 不被覆盖。
         assert!(runtime
             .config_document

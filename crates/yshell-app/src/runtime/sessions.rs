@@ -345,8 +345,51 @@ impl AppRuntime {
             .saved_session_parent_folder_id(&profile_id)
             .unwrap_or_else(|| SAVED_SESSIONS_FOLDER_ID.to_owned());
         let new_id = self.next_saved_profile_id(&source.host);
+        let cloned_own_auth = self
+            .config_document
+            .resolve_session_own_auth(&source)
+            .cloned()
+            .map(|mut auth| {
+                let new_auth_id = format!("{new_id}-auth");
+                auth.id = new_auth_id.clone();
+                match &mut auth.method {
+                    yshell_config::AuthMethod::Password { secret_key } => {
+                        let new_secret_key = format!("local://yshell/{new_auth_id}/password");
+                        if let Ok(secret) = self.resolve_secret_value(secret_key) {
+                            if self.store_secret_value(&new_secret_key, &secret).is_ok() {
+                                *secret_key = new_secret_key;
+                            }
+                        }
+                    }
+                    yshell_config::AuthMethod::KeyboardInteractive { secret_key } => {
+                        let new_secret_key =
+                            format!("local://yshell/{new_auth_id}/keyboard-interactive");
+                        if let Ok(secret) = self.resolve_secret_value(secret_key) {
+                            if self.store_secret_value(&new_secret_key, &secret).is_ok() {
+                                *secret_key = new_secret_key;
+                            }
+                        }
+                    }
+                    yshell_config::AuthMethod::PrivateKey {
+                        key_id: None,
+                        passphrase_secret_key: Some(secret_key),
+                        ..
+                    } => {
+                        let new_secret_key = format!("local://yshell/{new_auth_id}/key-passphrase");
+                        if let Ok(secret) = self.resolve_secret_value(secret_key) {
+                            if self.store_secret_value(&new_secret_key, &secret).is_ok() {
+                                *secret_key = new_secret_key;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                auth
+            });
         let mut duplicate = source;
         duplicate.id = new_id.clone();
+        duplicate.auth = cloned_own_auth;
+        duplicate.auth_profile_id = None;
         duplicate.name = self.allocate_unique_session_name(
             &folder_id,
             &format!("{} Copy", duplicate.name),
@@ -449,6 +492,16 @@ impl AppRuntime {
             .session_tree()
             .delete_folder(&mut self.config_document.folders, folder_id)
             .map_err(AppError::from_error)?;
+        let mut candidate_refs = Vec::new();
+        super::auth::collect_folder_secret_refs(&removed, &mut candidate_refs);
+        if !candidate_refs.is_empty() {
+            let still_used = self.all_known_secret_refs();
+            for secret_key in candidate_refs {
+                if !still_used.contains(&secret_key) {
+                    let _ = self.delete_secret_value(&secret_key);
+                }
+            }
+        }
         self.collapsed_saved_folders.remove(folder_id);
         if self.selected_saved_folder_id.as_deref() == Some(folder_id) {
             self.selected_saved_folder_id = None;
@@ -602,6 +655,18 @@ impl AppRuntime {
         }
         self.pending_close_tabs = None;
         self.selected_saved_session_id = self.first_saved_session_id();
+        let mut candidate_refs = Vec::new();
+        if let Some(auth) = self.config_document.resolve_session_own_auth(&removed) {
+            super::auth::collect_auth_secret_refs(auth, &mut candidate_refs);
+        }
+        if !candidate_refs.is_empty() {
+            let still_used = self.all_known_secret_refs();
+            for secret_key in candidate_refs {
+                if !still_used.contains(&secret_key) {
+                    let _ = self.delete_secret_value(&secret_key);
+                }
+            }
+        }
         let removed_id = removed.id;
         self.set_status_kind(
             "session-deleted",

@@ -6,6 +6,7 @@
 pub mod keys;
 pub mod names;
 pub mod paths;
+pub mod proxies;
 pub mod quick_connect;
 pub mod schema;
 pub mod sessions;
@@ -15,6 +16,7 @@ pub mod themes;
 pub use keys::{KeyCatalog, KeyCatalogError, KEYS_DIR_NAME};
 pub use names::{sanitize_entry_name, validate_entry_name, NameError};
 pub use paths::{discover_config_dir, ConfigPathError, ConfigPathResolver, OperatingSystem};
+pub use proxies::{ProxyCatalog, ProxyCatalogError, PROXIES_DIR_NAME};
 pub use quick_connect::{parse_quick_connect, QuickConnectError, QuickConnectTarget};
 pub use schema::{
     clamp_sftp_max_parallel_transfers, default_mcp_port, migrate_value,

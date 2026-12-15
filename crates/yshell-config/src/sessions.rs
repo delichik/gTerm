@@ -23,8 +23,8 @@ use crate::{
         name_collides, names_equal_ignore_case, sanitize_entry_name, validate_entry_name, NameError,
     },
     schema::{
-        AppearanceProfile, FolderProfile, LoggingProfile, LoginScriptProfile, SessionProfile,
-        SftpProfile, TerminalProfile, TunnelProfile,
+        AppearanceProfile, AuthProfile, FolderProfile, LoggingProfile, LoginScriptProfile,
+        SessionProfile, SftpProfile, TerminalProfile, TunnelProfile,
     },
 };
 
@@ -95,6 +95,8 @@ struct FolderMetaFile {
     pub logging: Option<LoggingProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<AppearanceProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,6 +454,7 @@ impl SessionTreeStore {
             terminal: folder.terminal.clone(),
             logging: folder.logging.clone(),
             appearance: folder.appearance.clone(),
+            auth: folder.auth.clone(),
             auth_profile_id: folder.auth_profile_id.clone(),
             proxy_profile_id: folder.proxy_profile_id.clone(),
             sftp: folder.sftp.clone(),
@@ -509,6 +512,7 @@ impl SessionTreeStore {
                         terminal: None,
                         logging: None,
                         appearance: None,
+                        auth: None,
                         auth_profile_id: None,
                         proxy_profile_id: None,
                         sftp: None,
@@ -524,6 +528,7 @@ impl SessionTreeStore {
                 terminal: None,
                 logging: None,
                 appearance: None,
+                auth: None,
                 auth_profile_id: None,
                 proxy_profile_id: None,
                 sftp: None,
@@ -587,6 +592,7 @@ impl SessionTreeStore {
             terminal: meta.terminal,
             logging: meta.logging,
             appearance: meta.appearance,
+            auth: meta.auth,
             auth_profile_id: meta.auth_profile_id,
             proxy_profile_id: meta.proxy_profile_id,
             sftp: meta.sftp,
@@ -751,7 +757,7 @@ fn remove_folder(folders: &mut Vec<FolderProfile>, id: &str) -> Option<FolderPro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{LoginStep, LoginStepAction, TunnelForward, TunnelForwardKind};
+    use crate::schema::{AuthMethod, LoginStep, LoginStepAction, TunnelForward, TunnelForwardKind};
     use tempfile::TempDir;
 
     fn sample_tree() -> Vec<FolderProfile> {
@@ -832,6 +838,50 @@ mod tests {
             "login"
         );
         assert_eq!(folder.sessions[0].icon.as_deref(), Some("server"));
+    }
+
+    #[test]
+    fn folder_and_session_inline_auth_round_trips() {
+        let temp = TempDir::new().expect("tempdir");
+        let store = SessionTreeStore::new(temp.path());
+
+        let mut folder = FolderProfile::new("folder-auth", "AuthFolder");
+        folder.auth = Some(AuthProfile {
+            id: "auth-folder".to_owned(),
+            name: "Folder Password".to_owned(),
+            method: AuthMethod::Password {
+                secret_key: "local://yshell/auth/folder/password".to_owned(),
+            },
+        });
+        let mut session = SessionProfile::new("saved-auth", "api", "api.example.test");
+        session.auth = Some(AuthProfile {
+            id: "auth-session".to_owned(),
+            name: "Session Key".to_owned(),
+            method: AuthMethod::PrivateKey {
+                key_id: Some("key-1".to_owned()),
+                path: String::new(),
+                passphrase_secret_key: None,
+            },
+        });
+        folder.sessions.push(session);
+
+        store.write_tree(&[folder]).expect("write");
+        let (loaded, warnings) = store.load();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].auth.as_ref().expect("folder auth").name,
+            "Folder Password"
+        );
+        assert_eq!(
+            loaded[0].sessions[0]
+                .auth
+                .as_ref()
+                .expect("session auth")
+                .method
+                .private_key_id(),
+            Some("key-1")
+        );
     }
 
     #[test]

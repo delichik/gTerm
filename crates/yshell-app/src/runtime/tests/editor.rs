@@ -857,11 +857,8 @@ fn editor_can_create_password_saved_session_and_persist_secret() {
     assert_eq!(saved.len(), 1);
     let saved_session = &saved[0];
     assert_eq!(saved_session.host, "editor-password.example.test");
-    let auth = runtime
-        .config_document
-        .auth_profiles
-        .get(saved_session.auth_profile_id.as_deref().expect("auth id"))
-        .expect("auth profile");
+    assert!(saved_session.auth_profile_id.is_none());
+    let auth = saved_session.auth.as_ref().expect("inline auth profile");
     let secret_key = match &auth.method {
         ConfigAuthMethod::Password { secret_key } => secret_key.clone(),
         other => panic!("expected password auth, got {other:?}"),
@@ -870,6 +867,11 @@ fn editor_can_create_password_saved_session_and_persist_secret() {
         fs::read_to_string(temp.path().join("secret-store.toml")).expect("read store");
     assert!(store_contents.contains(&secret_key));
     assert!(!store_contents.contains("super-secret"));
+    if let Ok(config_toml) = fs::read_to_string(temp.path().join("config.toml")) {
+        assert!(!config_toml.contains("auth_profiles"));
+        assert!(!config_toml.contains("proxy_profiles"));
+        assert!(!config_toml.contains("history"));
+    }
 }
 
 #[test]
@@ -889,11 +891,7 @@ fn editor_saves_password_with_surrounding_whitespace_verbatim() {
 
     let saved = runtime.saved_session_profiles();
     let saved_session = saved.first().expect("saved session");
-    let auth = runtime
-        .config_document
-        .auth_profiles
-        .get(saved_session.auth_profile_id.as_deref().expect("auth id"))
-        .expect("auth profile");
+    let auth = saved_session.auth.as_ref().expect("inline auth profile");
     let secret_key = match &auth.method {
         ConfigAuthMethod::Password { secret_key } => secret_key.clone(),
         other => panic!("expected password auth, got {other:?}"),
@@ -943,9 +941,11 @@ fn editing_password_session_keeps_secret_when_password_left_blank() {
 
     let auth = runtime
         .config_document
-        .auth_profiles
-        .get(&format!("{profile_id}-auth"))
-        .expect("auth profile");
+        .find_session(&profile_id)
+        .expect("saved session")
+        .auth
+        .as_ref()
+        .expect("inline auth profile");
     let secret_key = match &auth.method {
         ConfigAuthMethod::Password { secret_key } => secret_key.clone(),
         other => panic!("expected password auth, got {other:?}"),
@@ -977,11 +977,7 @@ fn editor_can_create_keyboard_interactive_saved_session_and_persist_secret() {
     let saved = runtime.saved_session_profiles();
     assert_eq!(saved.len(), 1);
     let saved_session = &saved[0];
-    let auth = runtime
-        .config_document
-        .auth_profiles
-        .get(saved_session.auth_profile_id.as_deref().expect("auth id"))
-        .expect("auth profile");
+    let auth = saved_session.auth.as_ref().expect("inline auth profile");
     let secret_key = match &auth.method {
         ConfigAuthMethod::KeyboardInteractive { secret_key } => secret_key.clone(),
         other => panic!("expected keyboard-interactive auth, got {other:?}"),
@@ -1182,11 +1178,7 @@ fn editor_key_auth_lists_managed_keys_and_saves_key_id() {
         .into_iter()
         .find(|session| session.host == "managed-key.example.test")
         .expect("saved session");
-    let auth = runtime
-        .config_document
-        .auth_profiles
-        .get(session.auth_profile_id.as_deref().expect("auth id"))
-        .expect("auth profile");
+    let auth = session.auth.as_ref().expect("inline auth profile");
     match &auth.method {
         ConfigAuthMethod::PrivateKey {
             key_id,
@@ -1293,9 +1285,11 @@ fn legacy_path_key_session_is_marked_and_stays_connectable() {
         .expect("save renamed legacy session");
     let auth = runtime
         .config_document
-        .auth_profiles
-        .get("saved-legacy-auth")
-        .expect("legacy auth profile");
+        .find_session("saved-legacy-key")
+        .expect("saved legacy session")
+        .auth
+        .as_ref()
+        .expect("inline legacy auth profile");
     match &auth.method {
         ConfigAuthMethod::PrivateKey {
             key_id,
@@ -1340,9 +1334,11 @@ fn legacy_path_key_session_migrates_to_managed_key_when_picked() {
         .expect("save migrated session");
     let auth = runtime
         .config_document
-        .auth_profiles
-        .get("saved-legacy-auth")
-        .expect("migrated auth profile");
+        .find_session("saved-legacy-key")
+        .expect("saved migrated session")
+        .auth
+        .as_ref()
+        .expect("inline migrated auth profile");
     match &auth.method {
         ConfigAuthMethod::PrivateKey {
             key_id,

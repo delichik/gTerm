@@ -1017,11 +1017,12 @@ impl AppRuntime {
         if let Some(secret_key) = profile.password_secret_key.as_deref() {
             let _ = self.delete_secret_value(secret_key);
         }
+        let _ = self.save_proxy_config();
     }
 
     fn save_proxy_config(&self) -> AppResult<()> {
         self.config_store
-            .save(&self.config_document)
+            .save_proxies(&self.config_document.proxy_profiles)
             .map_err(AppError::from_error)
     }
 }

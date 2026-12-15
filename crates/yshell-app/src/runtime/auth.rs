@@ -119,22 +119,11 @@ impl AppRuntime {
             refs.push(material_ref);
             refs.push(key_secret_ref(&key.id, KeySecretKind::Passphrase));
         }
+        for folder in &self.config_document.folders {
+            collect_folder_secret_refs(folder, &mut refs);
+        }
         for profile in self.config_document.auth_profiles.values() {
-            match &profile.method {
-                yshell_config::AuthMethod::Password { secret_key }
-                | yshell_config::AuthMethod::KeyboardInteractive { secret_key }
-                    if !secret_key.trim().is_empty() =>
-                {
-                    refs.push(secret_key.clone());
-                }
-                yshell_config::AuthMethod::PrivateKey {
-                    passphrase_secret_key: Some(secret_key),
-                    ..
-                } if !secret_key.trim().is_empty() => {
-                    refs.push(secret_key.clone());
-                }
-                _ => {}
-            }
+            collect_auth_secret_refs(profile, &mut refs);
         }
         for proxy in self.config_document.proxy_profiles.values() {
             if let Some(secret_key) = proxy
@@ -554,10 +543,7 @@ fn collect_key_usage(
     used_by: &mut BTreeMap<String, Vec<String>>,
 ) {
     for session in &folder.sessions {
-        let Some(auth_id) = session.auth_profile_id.as_deref() else {
-            continue;
-        };
-        let Some(auth) = document.auth_profiles.get(auth_id) else {
+        let Some(auth) = document.resolve_session_own_auth(session) else {
             continue;
         };
         let Some(key_id) = auth.method.private_key_id() else {
@@ -570,6 +556,44 @@ fn collect_key_usage(
     }
     for child in &folder.folders {
         collect_key_usage(child, document, used_by);
+    }
+}
+
+pub(crate) fn collect_auth_secret_refs(
+    profile: &yshell_config::AuthProfile,
+    refs: &mut Vec<String>,
+) {
+    match &profile.method {
+        yshell_config::AuthMethod::Password { secret_key }
+        | yshell_config::AuthMethod::KeyboardInteractive { secret_key }
+            if !secret_key.trim().is_empty() =>
+        {
+            refs.push(secret_key.clone());
+        }
+        yshell_config::AuthMethod::PrivateKey {
+            passphrase_secret_key: Some(secret_key),
+            ..
+        } if !secret_key.trim().is_empty() => {
+            refs.push(secret_key.clone());
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_folder_secret_refs(
+    folder: &yshell_config::FolderProfile,
+    refs: &mut Vec<String>,
+) {
+    if let Some(auth) = &folder.auth {
+        collect_auth_secret_refs(auth, refs);
+    }
+    for session in &folder.sessions {
+        if let Some(auth) = &session.auth {
+            collect_auth_secret_refs(auth, refs);
+        }
+    }
+    for child in &folder.folders {
+        collect_folder_secret_refs(child, refs);
     }
 }
 

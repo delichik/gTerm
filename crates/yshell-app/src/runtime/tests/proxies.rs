@@ -110,6 +110,13 @@ fn proxy_manager_create_edit_duplicate_delete() {
     assert_eq!(projection.proxies_rows[0].name, "Corp SOCKS (edited)");
     assert_eq!(projection.proxies_rows[0].address, "10.0.0.5:1081");
     assert_eq!(projection.proxies_editor_id_text, "proxy-1");
+    assert!(temp
+        .path()
+        .join("proxies/Corp SOCKS (edited).toml")
+        .exists());
+    if let Ok(config_toml) = std::fs::read_to_string(temp.path().join("config.toml")) {
+        assert!(!config_toml.contains("[proxy_profiles"));
+    }
 
     // 复制：新 id + 复制口令，且不弹出编辑子窗。
     let _ = runtime.open_proxies_manager();
