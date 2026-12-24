@@ -112,6 +112,38 @@ jobs:
           # rpmbuild for the rpm package; deb uses cargo-deb below.
           extra-linux-packages: ${{ runner.os == 'Linux' && 'rpm' || '' }}
 
+      # windows-latest images ship WiX v3; the ARM64 Windows image does not.
+      # The official v3.14.1 binaries are managed/x86 and run on ARM64 Windows
+      # through emulation. Install only when no existing WiX v3 is found.
+      - name: Ensure WiX Toolset v3 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Get-Command candle.exe -ErrorAction SilentlyContinue) {
+            Write-Host "WiX v3 already on PATH: $((Get-Command candle.exe).Source)"
+            exit 0
+          }
+          $installed = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) |
+            Where-Object { $_ } |
+            ForEach-Object { Join-Path $_ 'WiX Toolset v3.14\bin\candle.exe' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+          if ($installed) {
+            Write-Host "WiX v3 already installed: $installed"
+            exit 0
+          }
+          $zip = Join-Path $env:RUNNER_TEMP 'wix314-binaries.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'wix314'
+          Invoke-WebRequest -Uri 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') {
+            throw "WiX v3.14.1 archive hash mismatch: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+          Write-Host "WiX v3.14.1 installed to $dest"
+
       - name: Install cargo-deb
         if: runner.os == 'Linux'
         uses: taiki-e/install-action@v2
