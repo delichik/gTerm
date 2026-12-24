@@ -489,6 +489,7 @@ impl AppRuntime {
             settings_app_theme_baseline: settings_app_theme,
             settings_sftp_draft: settings::SettingsSftpDraft::from_profile(
                 &settings_sftp_defaults,
+                &ui_defaults,
                 Vec::new(),
             ),
             settings_sftp_status: settings::SettingsSftpStatus::Hint,

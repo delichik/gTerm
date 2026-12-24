@@ -3983,14 +3983,19 @@ fn auth_prompt_key_list(
                             .when(selected, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
                             .child(SharedString::from(option.label.clone())),
                     )
-                    .child(
+                    .child(accessibility::with_tooltip(
                         div()
+                            .id(SharedString::from(format!(
+                                "auth-prompt-key-detail-{index}"
+                            )))
                             .text_xs()
                             .text_color(theme.text_muted)
                             .font_family("Consolas")
                             .truncate()
                             .child(SharedString::from(option.detail.clone())),
-                    ),
+                        SharedString::from(option.detail.clone()),
+                        theme,
+                    )),
             );
         if use_agent {
             row = row.opacity(0.4);

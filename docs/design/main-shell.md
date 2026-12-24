@@ -5,6 +5,7 @@
 > 事实来源：`crates/yshell-gpui/src/view/{shell.rs,state.rs,menu.rs,theme.rs,icons.rs}`、`main.rs`、`host_worker.rs`、`terminal_frame.rs`；Host 方法表 `crates/yshell-app/src/host/runtime_dispatch.rs`。  
 > 注意：本文描述当前规范与已落地行为；§16 按 Phase 保留当时的增量记录，旧“未做/待补”若已被后续 Phase 实现，以最新 §16.23–§16.24 与 `docs/product/yshell-current-status.md` 为准。
 > **D50（2026-12-24）**：当前版本 GPUI-only；Slint 源码暂留磁盘但已移出编译/发布/启动链（无 feature 开关），无 Slint fallback。D50 后尚未重建新 final/dist、未 verifier 复验；Stage F final 仍为 identity-3。
+> **2026-12-24 晚（已过编译/静态检查；未测试/未实机）**：工具窗 full-bleed/固定尺寸、菜单纯透明度动效、行级操作进右键菜单、Sessions dock 只留树、选区统计 chip、SFTP 本地目录开关/默认下载目录/拖入接线等改动在工作树中；**已通过 `cargo check`/`cargo fmt --check`/`cargo clippy -D warnings`（仅编译/静态检查，未运行任何测试）；未提交、未实机验证、未截图验收**，详见 §17。
 
 ---
 
@@ -23,14 +24,15 @@
 └─ 状态栏（24）：● 连接态 目标 状态文字 … SYNC/REC · 尺寸 · 编码 · 后端
 ```
 
-叠加层（从低到高）：Quick Connect（在 workspace 内）→ About（本地，整窗）→ 弹出菜单/右键菜单（整窗 scrim）→ 关闭确认 modal（Host，整窗）。  
-键盘归属与绘制顺序一致：**关闭确认 > About > 弹出菜单 > Quick Connect > 终端**（§13）。
+叠加层（从低到高）：Quick Connect（在 workspace 内）→ 弹出菜单/右键菜单（整窗 scrim）。About/Settings/Auth/关闭确认等为独立原生工具窗（§17.1），不占主窗叠加层；in-shell 卡片仅作 fallback 保留。  
+键盘归属：**弹出菜单 > Quick Connect > 终端**（§13）；原生工具窗各自持键/模态，不落到主窗。
 
 - 原生标题栏：不自绘 caption、无拖拽条、无 Mica（D43）。窗口标题 `gTerm`；窗口内不重复窗口标题，仅在菜单栏右侧显示 `gTerm <version>`。
 - **标签条归属 workspace 列（2026-12-19 用户纠正）**：标签条位于全宽菜单栏下方，但**只占中间 workspace 列**；它不横跨左右 Dock，不侵占 PANE 区域。左右 Dock 从菜单栏下方通高到状态栏；底部 Dock 仍夹在 workspace 下方。标签条由当前 pane leaf 渲染（分屏后每个 leaf 各自拥有标签条）。旧实现把标签条放在 `body` 之前整窗横贯，已修正。
 - 布局数据来自 Host 投影的 `layout`（左右/底 dock 面板列表与可见性）与本地 `ShellState`（`left_dock_width` / `right_dock_width` / `bottom_dock_height` 等）；视图不自己造 dock 行或面板。
 - **D40 工具条**在 body 最左/最右（36px）：左 Sessions/SFTP，右 Tunnels/Quick Commands/Transfers；点击 `TogglePanel` → Host `toggle_panel_visible`；active 由 resolved layout 决定；Focus 模式隐藏工具条与 dock。旧的 `Sessions / Docks / Focus` 标签条开关已移除（Focus 仍在 View 菜单）；`ToggleRightDock` 旧本地行为仅保留兼容。
-- `Docks` 面板：Sessions、Tunnels、**SFTP、Transfers** 均有真实投影内容（Phase 11 SFTP/Transfers：双栏本地/远程/上传下载/冲突/属性/Chmod、真实传输行/逐行与批量动作）；Quick Commands 仍是占位空态（not available yet，不显示假数据）。打开 SFTP 会触发 Host 真实 SFTP 连接；夹具无 SFTP 子系统时 Host 会把整个 runtime session 置 disconnected（`sftp.rs:1556-1574`），面板显示真实断开态与本地栏，关闭后双击重连恢复。
+- `Docks` 面板：Sessions、Tunnels、**SFTP、Transfers** 均有真实投影内容（Phase 11 SFTP/Transfers：双栏本地/远程/上传下载/冲突/属性/Chmod、真实传输行/逐行与批量动作）；Quick Commands 为真实投影内容（见 §16.21）。打开 SFTP 会触发 Host 真实 SFTP 连接；夹具无 SFTP 子系统时 Host 会把整个 runtime session 置 disconnected（`sftp.rs:1556-1574`），面板显示真实断开态与本地栏，关闭后双击重连恢复。
+- **原生工具窗（D49 + 2026-12-24 晚）**：所有工具窗（含无模式 Find/SessionsManager/QuickCommands）以 native titlebar 为唯一标题栏，内容 full-bleed（无 scrim/居中圆角卡片/重复内层标题/×）；仅内嵌 in-shell 卡片保留旧样式；工具窗 root 顶部统一 8px 留白。无模式 Find/SessionsManager/QuickCommands 仍为 `WindowKind::Normal`（不抢 owner 主窗），但固定尺寸、不可拉伸/最小化/最大化：Find 560×280（across-tabs 展开时 560×500）、SessionsManager 960×680、QuickCommands 480×560。子页/子对话框在 native 窗内 full-bleed 并保留紧凑子页标题（不是第二层标题栏）。详见 §17.1。
 
 ---
 
@@ -46,7 +48,7 @@
 ## 3. 菜单栏（File / Edit / Session / View / Tools / Help）
 
 - 位置：原生标题栏下方、标签条上方；高 30（`MENU_BAR_H`）；左侧 accent `terminal` SVG + 六个标题；右侧版本文字（Host `app_version_text`，空则隐藏）。
-- 交互：左键点标题开/关；打开一个后再点另一个直接切换；打开态标题用 `selection_bg` + `text_primary`，hover 用 `menu_hover_bg`；点击外部（透明 scrim，从菜单栏下沿开始，不遮菜单栏）关闭；Esc 关闭；点击可用项 → 先关菜单 → dispatch；disabled 项无 hover、无 pointer、无 action。菜单/右键已支持 ↑/↓/Enter/Esc 导航、hover 更新选择、底部 hint footer（选中/悬停项 hint 显示）。`shortcut` 字段已接线的项显示真实快捷键（Ctrl+O/S/,/B、F5、F11、Ctrl+F、Ctrl+Shift+S）；未接线项不显示 shortcut。**仍缺 Alt 助记符与延迟 tooltip**。
+- 交互：左键点标题开/关；Top 菜单已打开时鼠标移到另一个标题立即切换（无动画）；打开态标题用 `selection_bg` + `text_primary`，hover 用 `menu_hover_bg`；点击外部（透明 scrim，从菜单栏下沿开始）或**菜单栏空白处**关闭；Esc 关闭；点击可用项 → 先关菜单 → dispatch；disabled 项无 hover、无 pointer、无 action。菜单/右键已支持 ↑/↓/Enter/Esc 导航、hover 更新选择、底部 hint footer（选中/悬停项 hint 显示）。`shortcut` 字段已接线的项显示真实快捷键（Ctrl+O/S/,/B、F5、F11、Ctrl+F、Ctrl+Shift+S）；未接线项不显示 shortcut。Alt 助记符与原生 tooltip（约 400ms）已接（Stage B/D）。
 - **v2 第一批状态**：已实现并经真实 Host + SSH 夹具实测（10:29:03 build）：File→Quick Connect 打开真实 QC；View→Sessions 隐藏/恢复（终端 100×37 ↔ 74×37）；标签右键/终端右键/About/菜单切换/Esc 关闭正常；gpui stderr 空、无 panic。逐项证据与待补验证见 §14。
 - 菜单模型：`view/menu.rs::build_top_menu(TopMenu, &ShellState)`；每个 `MenuItem { label, shortcut, enabled, checked, action, hint, separator }`。
 - 动作映射：`ShellAction::suggested_host_call()` → `main.rs::host_call_for_action` → worker `HostCommand::UiCall`；Host 方法均已在 `runtime_dispatch.rs` 中确认存在。`Copy`/`Paste`/`Paste as Bracketed`/`Quit` 在 `main.rs` 特判（剪贴板、shutdown、app.quit）。
@@ -56,10 +58,10 @@
 | 菜单项 | 启用条件 | 行为 / Host 调用 | 说明 |
 |---|---|---|---|
 | New Session... | 启用 | `start_new_saved_session_editor()` | Host 投影 `editor_modal_visible` → 六分区 Session Editor |
-| Sessions... | 始终禁用 | — | `"The session manager window is not migrated to GPUI yet."` |
+| Sessions... | 启用 | 本地 `OpenSessionsManager` → 原生无模式 `gTerm - Sessions Manager`（960×680，固定尺寸，见 §17.1） | 同 Session 菜单的 Sessions Manager 入口 |
 | Quick Connect | 启用 | `open_quick_connect()` | 打开 QC overlay（Host 投影驱动） |
 | Save Active Session | `flags.has_active_session` | `save_active_session()` | 无活动会话时禁用，hint `"Open a session before saving it."` |
-| Settings... | 启用 | **本地** `OpenSettings` → in-shell Settings（七分区，760×600） | `Ctrl+,`；MCP Port/API key 可编辑、Advanced 调试目录显示 |
+| Settings... | 启用 | **本地** `OpenSettings` → 原生 `gTerm - Settings` 工具窗（980×720，full-bleed；七分区） | `Ctrl+,`；MCP Port/API key 可编辑、Advanced 调试目录显示 |
 | Quit | 启用 | **本地**：`worker.shutdown()` + `app.quit()` | 不是 Host `ui_call`；Ctrl+Q 全局绑定同效 |
 
 ### 3.2 Edit
@@ -72,7 +74,7 @@
 | Select All | `flags.has_active_session` | `select_all_active_terminal()` | — |
 | Clear Terminal | `flags.has_active_session` | `clear_active_terminal()` | 清可见屏 |
 | Clear Scrollback | `flags.terminal_has_scrollback` | `clear_active_terminal_scrollback()` | 无 scrollback 禁用 |
-| Find... | 启用 | **本地** `OpenFind` → 独立原生 `gTerm - Find` 窗口（720×620，Stage D；task-64 native Find PASS） | `Ctrl+F`；Host `terminal_search_*` 投影 |
+| Find... | 启用 | **本地** `OpenFind` → 独立原生 `gTerm - Find` 窗口（固定大小：常规 560×280，Search all tabs 时 560×500；full-bleed，Stage D；task-64 native Find PASS） | `Ctrl+F`；Host `terminal_search_*` 投影 |
 
 ### 3.3 Session
 
@@ -93,7 +95,7 @@
 | Tunnels（check） | 启用；勾选 = 右 dock 含 Tunnels | `toggle_panel_visible(["tunnels"])` | — |
 | File Transfer (SFTP) | 启用；勾选 = `panel_active(Sftp)` | `TogglePanel(Sftp)` → Host `toggle_panel_visible(["sftp"])` | `Ctrl+Shift+S`；D40 BottomLeft dock |
 | Transfers | 启用；勾选 = `panel_active(Transfers)` | `TogglePanel(Transfers)` → Host `toggle_panel_visible(["transfers"])` | D40 BottomRight dock |
-| Split Right / Split Down | 始终禁用 | — | `"Split panes are not migrated to GPUI yet."` |
+| Split Right / Split Down | Host `tab_menu_split_enabled`（有活动标签、未到叶上限） | `split_workspace(["right"|"down"])`（Host 拥有布局） | Stage B 已迁；不再恒禁用 |
 | Full Screen | 启用 | **本地** `window.toggle_fullscreen()` | 不经过 Host |
 | Focus Mode（check） | 启用；勾选 = `state.focus_mode` | **本地** `focus_mode` 切换 | 隐藏 tool docks，保留 workspace + 状态栏 |
 
@@ -101,27 +103,28 @@
 
 | 菜单项 | 禁用原因（hint） |
 |---|---|
-| Known Hosts... | 启用 → `open_known_hosts_manager`（Host 投影已知主机管理器；880×640 in-shell modal，见 §16.18） |
-| Private Keys... | 启用 → `open_private_keys_manager`（Host 投影 Private Keys 管理器；960×680 in-shell modal，见 §16.20） |
-| Proxies... | 启用 → `open_proxies_manager`（Host 投影 Proxies 管理器；960×640 in-shell modal，见 §16.19） |
-| Terminal Styles... | 启用 → `open_theme_manager`（Host 投影主题/Terminal Styles 管理器；960×680 in-shell modal，见 §16.19） |
-| Logging... | 启用 → `OpenLogging`（Host `open_logging_dialog`，in-shell Logging modal） |
+| Known Hosts... | 启用 → `open_known_hosts_manager`（原生工具窗 980×740，full-bleed，见 §16.18/§17） |
+| Private Keys... | 启用 → `open_private_keys_manager`（原生工具窗 1040×760，full-bleed，见 §16.20/§17） |
+| Proxies... | 启用 → `open_proxies_manager`（原生工具窗 1040×760，full-bleed，见 §16.19/§17） |
+| Terminal Styles... | 启用 → `open_theme_manager`（原生工具窗 1040×760，full-bleed，见 §16.19/§17） |
+| Logging... | 启用 → `OpenLogging`（原生工具窗 760×680，full-bleed） |
 
 ### 3.6 Help
 
 | 菜单项 | 启用条件 | 行为 |
 |---|---|---|
-| About gTerm | 启用 | **本地** `ShellAction::About` → `about_visible = true`；不调 Host |
+| About gTerm | 启用 | **本地** `ShellAction::About` → 原生 About 工具窗（440×300，full-bleed）；不调 Host |
 
 ---
 
 ## 4. 弹出菜单 / 右键菜单通用交互
 
-- 打开方式：菜单栏标题左键；标签右键；终端右键（仅真实终端位图显示时）。同一时间只有一个 popup（`ShellView.popup: Option<PopupMenu>`：`Top` / `Tab` / `Terminal`）。
-- 关闭：Esc；点击透明 scrim（顶层菜单的 scrim 从 `MENU_BAR_H` 下方开始，故点另一个标题可直接切换）；点击可用项后先关再 dispatch；dispatch 任意非 `PrepareTabContextMenu` 动作都会清 popup；模态/About 出现时优先覆盖。
-- 定位：顶层菜单锚定在标题下方 `MENU_BAR_H + 2`；右键菜单锚定指针 `(x, y)`；按 viewport 估算高度 clamp，左右/上下留 8px，不出屏。
-- 键盘：popup 打开时除 Esc 外全部吞掉（`stop_propagation`），不落到终端/QC；**无方向键/Enter/助记符导航**。
-- 禁用项：`enabled=false` 或 `action=None` 即不响应；显示 `text_disabled`；不显示 hover；`hint` 字段已在模型中说明缺失能力，**tooltip 尚未接线**（当前菜单渲染不悬浮显示原因）。
+- 打开方式：菜单栏标题左键；标签右键；终端右键（仅真实终端位图显示时）；Sessions 空白/文件夹/会话右键等。同一时间只有一个 popup（`ShellView.popup: Option<PopupMenu>`：`Top` / `Tab` / `Terminal` / `Panel` / `SessionsRoot` / `SessionsFolder` / `SessionsSession`）。**Top 菜单已打开时，hover 另一个标题立即切换（无动画）**；hover 已打开标题或无 Top 菜单时不触发。
+- 关闭：Esc；点击透明 scrim（顶层菜单的 scrim 从 `MENU_BAR_H` 下方开始，故点另一个标题可直接切换）；**点击菜单栏空白处（logo/间隙/版本）也收起 Top 菜单**；点击可用项后先关再 dispatch；dispatch 任意非 `PrepareTabContextMenu` 动作都会清 popup；模态/About 出现时优先覆盖。
+- 定位：顶层菜单锚定在标题下方 `MENU_BAR_H + 2`；右键菜单锚定指针 `(x, y)`；按 viewport 估算高度 clamp，左右/上下留 8px，不出屏。**动画不改锚点**：popup 位置保持原锚点，只有透明度变化。
+- 动效（2026-12-24 晚）：菜单/右键菜单**纯透明度淡入**（`POPUP_MS=140ms`）/ **淡出**（`CLOSE_MS=110ms`），无位移/缩放；`EnterKind::Popup` 位移 0；Dialog 8px、Panel 6px 既有位移不动；`reduce_motion=true` 立即静态。关闭逻辑立即生效，淡出仅绘制不可交互快照。Top 菜单 hover 切换无动画。**覆盖（最终）**：Shell 主 popup/文本右键菜单与全部行菜单（Known Hosts/Proxies/Private Keys/Theme Manager/Sessions Manager/Quick Commands/Session Editor/SFTP）均有淡入 + 淡出；ghost 非交互，`cx.spawn + timer(close_duration())` + serial 守卫，切层/Host 对话框接管/目标消失时不绘制或立即消失。
+- 键盘：popup 打开时 ↑/↓ 循环选择（跳过禁用/分隔）、Enter 激活、Esc 关闭，其余键吞掉（`stop_propagation`）不落到终端/QC；鼠标 hover 更新选择；底部 hint footer 显示当前选中/悬停项 hint；Alt/F10 助记符与菜单标题 tooltip 已接（Stage B/D）。
+- 禁用项：`enabled=false` 或 `action=None` 即不响应；显示 `text_disabled`；不显示 hover；`hint` 字段说明缺失能力，原生 tooltip（约 400ms）可悬停显示禁用原因。
 - **v2 第一批状态**：已实现并实测。实测：标签右键/终端右键打开正常、禁用态正确；菜单间切换与 Esc 关闭正常；标签右键同时调用 `prepare_tab_context_menu`。待补验证：点击外部关闭的 v2 实测记录、菜单打开时键盘不进入终端的 v2 记录、标签右键 Close 系 scope 逐项点击（见 §14）。
 
 ---
@@ -149,8 +152,8 @@
 | Disconnect | `tab.mode != New && tab.connected` | `disconnect_tab_session(tab_id)` |
 | Duplicate Tab | 始终（对任意 tab） | `duplicate_tab(tab_id)` |
 | Rename... | 始终启用（对任意 tab） | 本地文本提示框（初值=当前标题）→ `rename_tab([tab_id, title])` |
-| Split Right / Split Down | 始终禁用 | — `"Split panes are not migrated to GPUI yet."` |
-| Move to New Window / Move to Main Window | 始终禁用 | — `"Multi-window is not migrated to GPUI yet."` |
+| Split Right / Split Down | Host `tab_menu_split_enabled` | `split_workspace(["right"|"down"])` |
+| Move to New Window / Move to Main Window | Host `tab_menu_move_to_new_window_enabled` / `tab_menu_move_to_main_window_enabled` | `MoveTabToNewWindow` / `MoveTabToMainWindow` |
 
 - `New` 标签不显示 Reconnect/Disconnect（`tab.mode != New` 条件）。
 - 关闭带活动连接的标签由 Host 决定是否弹关闭确认（`close_tabs_confirm_*`），GPUI 只按投影渲染 modal。
@@ -195,27 +198,27 @@
 
 ---
 
-## 7. Sessions 面板与工具栏
+## 7. Sessions 面板
 
-- 工具栏（v2 第一批**已实现并接线**）：左侧标题 `SAVED SESSIONS`；右侧 SVG 图标按钮：
-  - Refresh（`refresh_saved_sessions()`）→ Host 重新加载保存会话；
-  - Expand all（`expand_all_saved_folders()`）→ Host 展开全部文件夹；
-  - Collapse all（`collapse_all_saved_folders()`）→ Host 折叠全部文件夹。
-  - 三个动作都是真实 Host `UiCall`；点击后由 Host 重新投影；不本地改树。图标分别 `refresh` / `chevron-down` / `chevron-right`（22 热区）。
-  - 验证状态：模型/接线/截图已就位；本轮实测清单以菜单、右键、About、QC、View→Sessions 为主，**三按钮逐项点击的 Host 投影 E2E 证据待补**（见 §14）。
-- 树：`session_tree_rows` 扁平列表按显示顺序；按 `depth` 缩进（`6 + 10 × depth`）；文件夹行显示 `▾/▸` + label + 详情（会话数）；会话行 label + `user@host` 详情；`selected` 行 `accent_soft`；hover `hover_bg`。
-- 交互：单击文件夹 → `toggle_saved_folder(id)`；单击会话 → `select_saved_session_by_id(id)`；双击会话 → `activate_saved_session_tree_node(id)`（带保存认证可连接；Saved 行点击认证缺口见 status §4）；未知行类型只读展示。
-- 空态：`No session data` / `The Host has not reported saved sessions to this view yet.`；工具栏仍显示。
-- 行右键：根（New Folder / New Session / Refresh / Expand All / Collapse All）、文件夹（New Session Here / New Folder Here / Rename / Delete / **Folder Defaults… → `open_folder_editor([folder_id])`** / Expand All / Collapse All）、会话（Connect / Open in New Tab / Rename / Duplicate / Update from Active / Delete / Edit…）。仍缺：拖拽、搜索、Sessions Manager、Connect All。
+- 形态（2026-12-24 晚）：只显示树；顶部 `SAVED SESSIONS` 工具栏与底部 `New Folder` 按钮已移除。根行即 Saved Sessions 文件夹（chevron + `folder` SVG 图标，标题本地化），会话行用 `terminal` SVG 图标；按 `depth` 缩进（`6 + 10 × depth`）；`selected` 行 `accent_soft`，hover `hover_bg`；会话行保持单行（标题 + `user@host` 内联 muted 小字，`max_w 110` 截断）。
+- 树数据：`session_tree_rows` 扁平列表按显示顺序，Host 投影是唯一来源。
+- 交互：单击文件夹 → `toggle_saved_folder(id)`；单击会话 → `select_saved_session_by_id(id)`；双击会话 → `activate_saved_session_tree_node(id)`；未知行类型只读展示。
+- 右键菜单（三套，均为本地 popup + 真实 Host 动作）：
+  - 空白（`SessionsRoot`）：New Folder… / New Session… / Refresh / Expand All / Collapse All；Refresh/Expand All/Collapse All 均发真实 Host `UiCall`，不本地改树；
+  - 文件夹：New Session Here… / New Folder Here… / Connect All / Rename… / Delete… / Edit Folder Defaults…（`open_folder_editor`）/ Expand All / Collapse All；
+  - 会话：Connect / Open in New Tab / Rename… / Duplicate / Update from Active Session / Delete… / Edit…。
+- 空态：只有单行 `暂无会话数据`（en-US `No session data`），无第二行说明；不放假行。
+- 仍缺：Sessions 树拖拽、搜索（Sessions Manager 已有搜索与 Connect All）。
 
 ---
 
-## 8. Tunnels 面板（真实行，只读）
+## 8. Tunnels 面板
 
 - 数据：Host `tunnel_rows`（`id`、`name_text`、`kind_id`、`kind_text`、`summary_text`、`status_id`、`status_text`、`can_start`、`can_stop`）与 `tunnels_summary_kind_text`。
-- 行：名称 + endpoint 摘要 + 状态（Idle/Active/Error 色）；仅当 Host `can_start` / `can_stop` 为真才显示 Start/Stop 按钮，分别发 `start_tunnel(id)` / `stop_tunnel(id)`。**当前 Host 尚未 provision 转发** → 真实行 `can_start/can_stop=false`，不显示启停按钮（不伪造 Active）。
+- 行：名称 + endpoint 摘要 + 状态（Idle/Active/Error 色）；仅当 Host `can_start` / `can_stop` 为真才显示 Start/Stop **图标按钮**（`play`/`pause` + tooltip/aria label），分别发 `start_tunnel(id)` / `stop_tunnel(id)`。不伪造 Active。
+- 截断：行名称/摘要/错误详情与状态栏状态文字截断处均挂原生 tooltip，悬停显示完整文本（detail 为 Host 真实绑定地址/错误原文）。
 - 空态：`shows_no_configured_tunnels()`（kind `none`）→ `No configured tunnels` / `No configured tunnels for the active session.`；`shows_no_active_session()`（其他/`no-active`）→ `No active session` / `Open a session with tunnel forwards to manage them here.`；`rows` 非空时显示行。
-- `Add tunnel` → `add_tunnel_from_dock_panel()`（真实 Host 调用；打开 Tunnel 编辑器窗口在 Slint，GPUI 迁移阶段尚无该窗口，按钮保持现有映射；若 Host 无法完成，不以 UI 伪造结果）。
+- `Add tunnel` 为 `plus` 图标按钮（tooltip/aria label）→ `add_tunnel_from_dock_panel()`（真实 Host 调用；若 Host 无法完成，不以 UI 伪造结果）。
 
 ---
 
@@ -232,6 +235,7 @@
 
 | Chip | 显示条件 | 形式 |
 |---|---|---|
+| 选区统计 | `terminal_selection_lines > 0` | 右侧独立只读 chip，纯文本：`已选择 N 个字符 · M 行`（en-US：`Selected N characters · M lines`）；Host 投影 `terminal_selection_characters` / `terminal_selection_lines`（i32）；N 为选区文本 Unicode 字符数，M 为选区覆盖的显示行数（含空行与软换行行）；无选区、非终端标签或会话断开时隐藏，不覆盖左侧状态文字；拖选/双击/三击/Select All/Select Screen 后随投影更新；Host 终端 fast state 也带 `selection_characters/selection_lines`（GPUI 目前读投影字段） |
 | `SYNC` | `flags.input_sync_active` | `accent_soft` 底、`accent` 文字；`input_sync_target_count > 0` 时附数字 |
 | `● REC` | `flags.logging_active` | `accent_soft` 底、`critical` 文字 |
 | 尺寸 `C×R` | `cols > 0 && rows > 0` | 文本，不伪造 80×24 |
@@ -239,6 +243,7 @@
 | backend | 非空 | Host 文本（如 `native SSH`） |
 
 - 只有状态 chip 的读取，**没有**触发同步输入/日志的 UI（未迁）；不要从 chip 推断“可操作”。
+- **Ctrl+A 仍是终端 `^A` 语义**（不改为全选）；全选走 Edit/终端右键 Select All（`select_all_active_terminal`）。
 - 状态栏文字 12px 左右（`text_xs`），高 24；不换行；过长左区截断。
 - **v2 第一批状态**：SYNC/REC chips 已实现（`shell.rs::status_bar` 按 Host flag 渲染）；当前 docs 的 v2 截图未置位 SYNC/REC，**置位/清除的 E2E 截图与记录待补**（见 §14）。
 
@@ -246,16 +251,17 @@
 
 ## 10. About gTerm（本地弹窗）
 
-- 触发：Help > About gTerm（`ShellAction::About`）；本地 `about_visible`，**不调 Host**。
-- 形态：原生 About 工具窗（D49 full-bleed / native titlebar only）；标题 `About gTerm`（16 semibold）+ 关闭 ×；正文 `Native terminal and SFTP client.`；版本 `Version <app_version_text>`（Host 未报 → `Version not reported by the Host.`）；底部主按钮 `Close`。D50 起不再显示 Slint fallback 说明（当前版本 GPUI-only）。
-- 关闭：`Close` 按钮、标题 ×、点击遮罩、Esc → `CloseAbout`（本地）；不写 Host 状态。
-- 键盘：可见时只处理 Esc，其余吞掉；绘制在 body/status 之上、弹出菜单之下（实际 `about_overlay` 在 popup 之前渲染，但打开 About 会先关闭 popup）。
+- 触发：Help > About gTerm（`ShellAction::About`）；本地状态，**不调 Host**。
+- 形态：原生 About 工具窗（440×300，D49 full-bleed / native titlebar only；无内层标题/×/scrim/卡片）；正文 `Native terminal and SFTP client.`；版本 `Version <app_version_text>`（Host 未报 → `Version not reported by the Host.`）；底部主按钮 `Close`。D50 起不再显示 Slint fallback 说明（当前版本 GPUI-only）。
+- 关闭：`Close` 按钮、Esc 或 OS 原生关闭按钮 → `CloseAbout`（本地）；不写 Host 状态。
+- 键盘：可见时只处理 Esc，其余吞掉；独立原生窗不占主窗叠层（in-shell fallback 才绘制在 body/status 之上、弹出菜单之下）。
 - **v2 第一批状态**：已实现并经真实 Host 实测（Help→About 打开/关闭正常；截图 `shell-v2-about.png`，版本 `0.0.0-dev.c3cc6a8` 来自 Host）。
 
 ---
 
 ## 11. 关闭确认模态（Host 驱动）
 
+- 形态：原生 `gTerm - Close Tabs` 工具窗（500×360，full-bleed，native titlebar only；in-shell fallback 仍为整窗 scrim + 居中卡片）。
 - 显隐：`state.close_tabs_confirm.visible`（Host `close_tabs_confirm_visible`）；不乐观隐藏——按钮发出后等 Host 投影清除。
 - 数据：`single`、`name_text`、`count`、`active_count`、`details: Vec<String>`、`note_text`；`dont_ask_again` 是 view-local（新弹窗重置，随 Confirm 发送）。
 - 文案（对齐 Slint `TextFormats`）：
@@ -264,11 +270,11 @@
   - `details` 逐条 `•`（critical 圆点 + `text_secondary` 文本）；`note_text` 非空显示；
   - 复选 `Don't ask again`；footer：`Cancel`（次按钮）+ `Close`（`critical` 破坏性按钮）。
 - 交互（已由本机 + 独立 verifier 复测）：
-  - `Cancel` / 标题 × / Esc / 点击遮罩 → `cancel_close_tabs()`；
+  - `Cancel` / Esc / OS 原生关闭（in-shell fallback：标题 × / 点击遮罩）→ `cancel_close_tabs()`；
   - `Close` → `confirm_close_tabs_with([dont_ask: bool])`（JSON bool，不是字符串）；
   - 复选仅本地切换，不改 Host；未勾选时 Close 不持久化 `confirm_close_session`；
   - **Enter 不确认**；其余按键（含可打印字符）全部吞掉，不进入终端/QC（`stop_propagation` 防 WM_CHAR）；
-  - 鼠标：卡片 `.occlude()` + `stop_propagation`；遮罩拦截点击；底层 hover 可能仍命中的已知边界见 status §4；
+  - 鼠标：原生窗内按钮正常响应；in-shell fallback 卡片 `.occlude()` + `stop_propagation`、遮罩拦截点击；
   - 模态期间滚轮/终端鼠标/QC 输入失效；
   - 单标签、批量（2 tabs：connected + QC New Tab）、QC + confirm 同屏均已验证；关闭后 Host 按 `all` 等语义重开 New Tab；`settings_confirm_close_session` 在勾选 + Close 后持久化为 `false`（实测后已恢复 true）。
 - 已知边界：全局 `Ctrl+Q` 仍触发 Quit；`dont_ask_again` 不持久化到投影；底层 hover 未完全屏蔽；`Close` 按钮的 Enter 激活被吞（设计如此）。
@@ -550,7 +556,7 @@
   - **BUG-14-A（verifier-10 发现，Host 持久化，中，已修）**：`set_referencing_sessions_to_no_proxy` 只调用 `save_proxy_config()`，`clear_proxy_from_sessions` 仅改内存 → 清引用后 `sessions/…/smoke2.toml` 仍含 `proxy_profile_id`、移除后悬空引用、重启 summary 1 referenced 而 used_by 空。修复 `runtime/proxies.rs`：先收集引用 session profile 快照→清内存→逐 session `session_tree().update_session` 写盘→保存 proxies；失败投影 `proxies-clear-from-sessions-failed` 不显示成功。Host 测试加 reload/磁盘断言。**lead 复测新 Host（08:51:00）**：`%TEMP%\phase14-fix` session 根加 `proxy_profile_id="proxy-p14fix"` → manager `used_by=smoke2`/summary 1 referenced → 移除→blocked card→`将引用会话改为不使用代理`→session 文件无 `proxy_profile_id`、`used_by=""`/summary 0 referenced/status `proxies-cleared-from-sessions`→重启 Host 后 summary `1 profile(s) · 0 referenced`、used_by 空。**verifier-10 定向复验 PASS（report-fixes-phase14.md）**（含再移除确认全链路）。
   - **lead E2E（修复前等价 05:40:40 构建，功能同除 BOM）**：Tools→代理空态→新建 `p14a`/实际键入 127.0.0.1/1080→鼠标保存→`proxies/p14a.toml`；复制/移除/真实测试失败 TcpConnect 10061 如上；无 stderr。截图：[proxies](../../crates/yshell-gpui/docs/shell-v2-proxies.png)、[proxies-editor](../../crates/yshell-gpui/docs/shell-v2-proxies-editor.png)、[proxies-remove](../../crates/yshell-gpui/docs/shell-v2-proxies-remove.png)、[proxies-test](../../crates/yshell-gpui/docs/shell-v2-proxies-test.png)、[proxies-error](../../crates/yshell-gpui/docs/shell-v2-proxies-error.png)。
   - **verifier-10 结果（report-phase14.md）**：Proxies 其余全部 PASS（打开/空态/新建/编辑改名协议端口 DNS/取消/重复/测试/移除确认 Enter-Space 不确认/取消四路径/blocked 取消/掩码/无泄漏/回归）＋上述 BUG-14-A/B；两项已修，verifier-10 定向复验 PASS。未测：pending/6s/worker 注入、完整键盘全表、IME、复制带密码 profile 的 secret、SOCKS4 stale secret、OS keychain。
-- **Terminal Styles / theme manager（theme-12；新 `view/theme_manager_dialog.rs` ~5.4k 行 + mod/state/terminal_frame/menu/shell）**：Tools→`终端样式...` 启用→`open_theme_manager`；960×680：左 372px 可滚动列表（名称、内置/自定义、当前默认徽标、前 4 角色+≤8 强调色色块、选中高亮）；右侧真实 RGBA 终端预览（RGBA→BGRA RenderImage 适配 500×150，背景 Host `theme_manager_preview_background`，缺/坏帧只显示说明不伪造文本）；默认名/内置/自定义计数/角色色+强调色 chips；按钮 应用为默认/编辑…/复制为自定义/删除…/关闭（按 selected_is_default/builtin/selection/pending 启用）；行点击→`select_theme_manager_row([i32])`。**编辑器 760×680**：名称 + 4 角色色 hex（foreground/background/cursor/selection→`update_theme_editor_role_color([role,hex])`）+ 16 ANSI hex（`update_theme_editor_ansi_color([index,hex])`）+ 草稿色块；footer **仅 `取消` + accent `保存`**（保存→`save_theme_editor`；Enter 在字段/保存按钮）；取消/×/Esc/遮罩→`close_theme_editor`；builtin 只读；Host 校验/worker/6s 超时 inline；不乐观。**“保存并应用”按钮已移除**（verifier-11 BUG-14-A：Host `save_theme_editor_with_appearance` 只保存主题+appearance defaults，并不切换全局默认主题；默认切换仅由管理器 `应用为默认`→`apply_theme_manager_selection`）。**空主题名（verifier-11 BUG-14-B）**：Host `save_theme_editor` 增加 `theme name must not be empty`（trim 后空拒绝、editor 留开、原主题不被覆盖）；`runtime::tests::theme` +1（33）。**删除确认** Host `theme_manager_remove_confirm_visible`：红色警告（名称/引用数/删除后引用改默认样式）+ 明确 Enter/Space 不确认；仅红 `删除` 鼠标→`confirm_delete_color_theme`；取消/×/Esc/遮罩→`cancel_delete_color_theme`；内置不可删。优先级 **Auth > Known Hosts > Proxies > Theme Manager（delete confirm > editor > manager）> … > terminal**；overlay 在 Proxies/Known Hosts 上、Auth 下。
+- **Terminal Styles / theme manager（theme-12；新 `view/theme_manager_dialog.rs` ~5.4k 行 + mod/state/terminal_frame/menu/shell）**：Tools→`终端样式...` 启用→`open_theme_manager`；960×680：左 372px 可滚动列表（名称、内置/自定义、当前默认徽标、前 4 角色+≤8 强调色色块、选中高亮）；右侧真实 RGBA 终端预览（RGBA→BGRA RenderImage 适配 500×150，背景 Host `theme_manager_preview_background`，缺/坏帧只显示说明不伪造文本）；默认名/内置/自定义计数/角色色+强调色 chips；按钮 应用为默认/编辑…/复制为自定义/删除…/关闭（按 selected_is_default/builtin/selection/pending 启用）；行点击→`select_theme_manager_row([i32])`。**编辑器 760×680**（2026-12-25 追加：顶部固定 `预览` 条显示 Host 500×150 实时预览帧，表单可滚动，见 §17.8）：名称 + 4 角色色 hex（foreground/background/cursor/selection→`update_theme_editor_role_color([role,hex])`）+ 16 ANSI hex（`update_theme_editor_ansi_color([index,hex])`）+ 草稿色块；footer **仅 `取消` + accent `保存`**（保存→`save_theme_editor`；Enter 在字段/保存按钮）；取消/×/Esc/遮罩→`close_theme_editor`；builtin 只读；Host 校验/worker/6s 超时 inline；不乐观。**“保存并应用”按钮已移除**（verifier-11 BUG-14-A：Host `save_theme_editor_with_appearance` 只保存主题+appearance defaults，并不切换全局默认主题；默认切换仅由管理器 `应用为默认`→`apply_theme_manager_selection`）。**空主题名（verifier-11 BUG-14-B）**：Host `save_theme_editor` 增加 `theme name must not be empty`（trim 后空拒绝、editor 留开、原主题不被覆盖）；`runtime::tests::theme` +1（33）。**删除确认** Host `theme_manager_remove_confirm_visible`：红色警告（名称/引用数/删除后引用改默认样式）+（历史：当时还有 Enter/Space 不确认的教学句，2026-12-24 晚已删）；仅红 `删除` 鼠标→`confirm_delete_color_theme`；取消/×/Esc/遮罩→`cancel_delete_color_theme`；内置不可删。优先级 **Auth > Known Hosts > Proxies > Theme Manager（delete confirm > editor > manager）> … > terminal**；overlay 在 Proxies/Known Hosts 上、Auth 下。
   - **verifier-11 结果（report-phase14.md，PASS-with-notes + 2 非阻断 BUG，均已修）**：manager/preview（740×114 RGBA 与背景一致）/选 Afterglow→应用→`color_scheme="afterglow"`/恢复 gTerm Default 回原字节/内置 Edit·Delete no-op/克隆→user 主题→取消不写盘→改名称+前景+背景+ANSI1 保存写盘/重开预填/无效 hex `#zzzzzz` 留开红字“保存样式失败：theme has invalid color values”/应用自定义后真实终端像素=编辑背景/泄漏测试无/删除确认 Enter-Space 不改、Esc·取消·遮罩取消、红删除删文件并回退 `yshell-default`/回归通过。**新观察/限制**：列表不自动滚到当前选中/默认行（初始打开默认 gTerm Default index 27 也在折叠下；克隆保存/应用用户行同样；右预览/默认名正确）；仅 Tools 入口（Settings→Appearance 管理入口 Phase 15 已接，见 §16.20）；仅名称/hex 文本编辑（无 color picker/rfd Browse）；编辑器打开时替代管理器卡；未知状态/错误 detail fallback 英文；同一 plain 失败文案重试可能等 6s。**lead 复测修复后编辑器**：footer 仅 `取消`/`保存`（截图 `shell-v2-terminal-styles-editor.png` 已重拍）；空名由 Host 校验（单元测试）。**verifier-11 定向复验 PASS（report-fixes-phase14.md）**。
   - **lead E2E（修复前构建）**：Tools→终端样式→28 内置/0 自定义/真实预览→复制→`themes/user-…toml`+编辑器→保存→user=1/rows=29→应用为默认→`color_scheme=user-…`→删除确认 Enter 截图不变→红删除→rows=28/user=0/default gTerm Default/`color_scheme="yshell-default"`。截图：[terminal-styles](../../crates/yshell-gpui/docs/shell-v2-terminal-styles.png)、[terminal-styles-editor](../../crates/yshell-gpui/docs/shell-v2-terminal-styles-editor.png)（修复后）、[terminal-styles-saved](../../crates/yshell-gpui/docs/shell-v2-terminal-styles-saved.png)、[terminal-styles-delete](../../crates/yshell-gpui/docs/shell-v2-terminal-styles-delete.png)。
 - **验收**：Phase 11–13 verifier-10/11 PASS + 定向复验 PASS。**Phase 14 verifier-10（task-25：Proxies）报告 2 BUG（BUG-14-A Host 清引用不落盘、BUG-14-B 错误行裁切）→ 均由 lead/agent 修复；verifier-11（task-26：Terminal Styles）PASS-with-notes + 2 非阻断 BUG（保存并应用不应用默认→按钮移除；空主题名可保存→Host 校验）→修复**。`%TEMP%\verifier-10\report-phase14.md`、`%TEMP%\verifier-11\report-phase14.md`。**定向复验（task-27/28）PASS**：verifier-10 复测 Host 清引用落盘/重启/再移除 + 编辑器错误行可见；verifier-11 复测编辑器仅取消/保存 + Host 空名拒绝/不写盘 + 回归。无 commit。
@@ -660,3 +666,83 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 - **其余工作流 E1–E11**：详见 status §2.5、crates README §20、迁移 Phase 20 行。摘要：Tunnels real -L/-R/-D E2E；SFTP/transfer 16KiB/park/overwrite/RemoteMove-Delete/tree E2E；i18n 424+13；a11y F6/status/split/Quick/UIA Invoke/Expand/A11y、ListItem/aria_disabled/tooltip；19 native D47 windows + real second-process launch + DPI tests + tool IME；Quick Commands groups/full persistence + local terminal Ctrl+Shift+T + Sessions inline rename; Host -43 flush root cause + Saved-row auth; theme/font restart E2E/all-20; input vendor dead-key patch + real Pinyin/AltGr/paste + text_edit all single-line fields; terminal triple-click/middle/right policy/scrollbar/smooth wheel/URL links; CI test/fixture jobs + repo fixture + debug path removed.
 - **BUG-E1 修复（定向复验 PASS（BUG-E1 CLOSED））**：SessionEditor nested discard/login-step/tunnel 在 native SessionEditor 作为 full-bleed page（替换 editor 内容，no scrim/card/inner title/×；in-shell fallback unchanged）；live `tmp\verifier-11\stage-e\fix1-shots`；**剩余边界**：Tunnels in-process/SOCKS no-auth/manual start；SFTP connect/scan/stat/finalize non-interruptible & tree parked-cancel/tree pause not live；unknown/raw English / inline validation raw / 11 Slint @tr；NVDA/UIA voice、部分 longs；mixed-DPI/第二屏；theme color OK final build live；multiline PrivateHostKeys paste / Japanese IME；OSC8/single-pane scrollbar；hosted CI/MSVC/Linux/macOS/`xtask test --live`/installers；Stage E dist zip rebuilt + verify PASS；Stage A–D full matrices not all rerun。
 - **验收**：task-91 整包 verifier-11（`tmp\verifier-11\report-stage-e.md`）；**终审 PASS-with-notes / 已签收（2026-12-24 09:35；首轮 FAIL 仅 BUG-E1 → 修复后定向复验 PASS；无剩余产品 BUG）**；Stage E 新选入 docs **20** 张（总 **152**；crates README §20.4）。
+
+---
+
+## 17. 2026-12-24 晚 UI 对齐（工作树改动；已过编译/静态检查，未测试、未提交、未实机验证）
+
+> 状态：本节规则对应源码已改，并已通过编译与静态检查（`cargo check --offline --workspace --all-targets`、`cargo fmt --all --check`、`cargo clippy --offline --workspace --all-targets --all-features --locked -- -D warnings` 均 exit 0、无 warning）；**仅编译/静态检查，未运行任何测试，未截图验收、未触发新 CI**；不要写成已交付/已通过。范围见 `docs/product/yshell-current-status.md` §2.8。
+> 最终状态：theme-editor-preview 已接（§17.8）；kh-ui 已统一 rustfmt 全部 41 个改动/新增 `.rs`；static-review-2 静态审查（除 `sftp_panel` 最后一轮复审）未发现已知阻塞项（过程中修复 3 个 P0，含 `sessions_manager` parse/arity、`sftp_panel` Eq derive）；最终编译/静态检查通过（见上），仍未运行测试/实机验证/截图。
+
+### 17.1 原生工具窗与子页
+
+- 所有工具窗（含无模式 Find/SessionsManager/QuickCommands）：**native titlebar 是唯一标题栏**；native 内容 full-bleed：无 scrim、无居中圆角卡片/边框阴影、无重复内层标题/×；仅内嵌 in-shell 卡片保留旧样式；工具窗 root 顶部统一 8px 留白（`shell.rs` `root.pt(px(8.0))`；`find_dialog.rs`/`sessions_manager.rs`/`tool_window.rs` 的 embedded 路径不画内层 header）。
+- 无模式 Find/SessionsManager/QuickCommands 仍为 `WindowKind::Normal`（不抢 owner 主窗，主窗可继续操作），但**固定尺寸、不可拉伸/最小化/最大化**（`is_resizable=false` + `is_minimizable=false`，仅 OS 原生关闭）：Find 560×280（across-tabs 展开时 560×500）、SessionsManager 960×680、QuickCommands 480×560（`tool_window.rs::window_size/content_size/is_fixed_size`、`main.rs::open_tool_window`）。
+- 子页/子对话框在 native 窗内 full-bleed，并保留紧凑子页标题（子页标题行/`返回`，不是第二层标题栏/重复 ×）；已改：Find、Sessions Manager 删除确认、Known Hosts 子对话框、Proxies、Theme Manager（编辑器/删除确认）、Private Keys、Session Editor、SFTP 子对话框。in-shell fallback 保持旧卡片样式。
+- Quick Commands 原生窗只显示面板 body（无内层标题/×）。
+
+### 17.2 菜单/上下文菜单动效与切换
+
+- 纯透明度淡入（`POPUP_MS=140ms`）/淡出（`CLOSE_MS=110ms`），无位移/缩放；`EnterKind::Popup` 位移为 0；Dialog 8px、Panel 6px 等既有位移不变；`reduce_motion=true` 立即静态。
+- 关闭逻辑立即生效，淡出只绘制不可交互快照；popup 位置保持原锚点。
+- Top 菜单已打开时 hover 另一个标题即时切换（无动画）；点击外部（scrim）或菜单栏空白处收起。
+- 覆盖（最终）：Shell 主 popup/文本右键菜单与**全部行菜单**（Known Hosts/Proxies/Private Keys/Theme Manager/Sessions Manager/Quick Commands/Session Editor/SFTP）均有淡入 + 淡出；淡出 ghost 非交互，由 `cx.spawn + timer(close_duration())` + serial 守卫在 `CLOSE_MS` 后丢弃，`reduce_motion=true` 不绘制 ghost。边界：切层、Host 对话框/子页接管或目标消失时 ghost 可能不绘制或立即消失（无淡出）。
+
+### 17.3 行级操作进右键菜单（仅全局/创建动作留图标按钮 + tooltip）
+
+| 界面 | 工具栏/顶部 | 行/组右键菜单 | footer |
+|---|---|---|---|
+| Known Hosts | Add / Import / Export / Clear All 图标按钮（tooltip + aria）；计数 | 行（主机组/密钥条目）：Edit / Remove | 右下 Close；短空态 `No host keys saved yet`；详情只列 Host/Port/Algorithm/Fingerprint（未选中时一句短提示） |
+| Proxies | `+` New 图标按钮；计数 | 行：Edit / Duplicate / Test / Remove | 右下 Close |
+| Private Keys | `+` Generate、Import 图标按钮；计数 | 行：Rename / Test / Export / Deploy / Remove | 右下 Close；口令管理仍在详情区 |
+| Theme Manager | `+` New 图标按钮；计数 | 行：Edit / Duplicate / Delete（内置行 Edit/Delete 禁用） | 右下 Close（另保留 Apply as default） |
+| Sessions Manager | 搜索 + New Session / New Folder 图标按钮 | 三套：会话（Connect / Open in New Tab / Edit Session / Rename / Duplicate / Open SFTP / Delete...）；文件夹（New Session Here / New Folder... / Rename... / Delete... / Edit Folder Defaults…）；空白（New Session / New Folder... / Expand All / Collapse All / Refresh） | 左 Connect / Connect All，最右 Close |
+| Quick Commands | 顶部 Add / New group 图标按钮 | 行：Edit / Duplicate / Copy command / Move to group / Move up / Move down / Delete；组头：Rename group / Move group up / Move group down / Delete group（组头另有折叠与 Add 图标） | 行内只留 Run；inline editor / 红色删除确认保留 |
+| Session Editor | Login Script 只留 Add Keys / Add Wait 图标；Tunnels 只留 Add Tunnel / Clear Tunnels 图标 | Login 行：Edit / Duplicate / Move Up / Move Down / Move to Top / Move to Bottom / Delete；Tunnels 行：Edit / Duplicate / Delete | 子页 footer 保持取消/保存等原动作 |
+
+以上均复用既有 Host `UiCall` 或本地 prompt/确认层；删除/移除仍仅红色按钮或菜单项点击确认（Enter/Space 不确认）。**已过编译/静态检查；未测试、未实机验证。**
+
+### 17.4 Sessions dock、选区统计、Tunnels 与文案
+
+- Sessions dock：只显示树（根行 = Saved Sessions 文件夹，folder/terminal SVG 图标）；顶部工具栏与底部 New Folder 按钮移除；Refresh / Expand All / Collapse All / New Folder / New Session 在空白右键菜单；空态只有 `暂无会话数据`（无第二行）。详见 §7。
+- 选区统计：Host 投影 `terminal_selection_characters` / `terminal_selection_lines`（i32），fast state 也带 `selection_characters/selection_lines`；拖选/双击/三击/Select All/Select Screen 后更新；无选区/非终端/断开隐藏。状态栏右侧独立只读 chip 见 §9；GPUI 当前读投影字段。**Ctrl+A 仍是终端 `^A` 语义**。
+- Tunnels：Start/Stop/Add 为图标按钮 + tooltip；行名称/摘要/错误详情与状态栏状态文字截断处 tooltip 显示完整文本。详见 §8。
+- Theme Manager 删除确认删除 Enter/Space 教学长句，只保留警告与取消/红色删除；Enter/Space 永不确认的行为不变。其它对话框（如 Private Keys 移除确认）仍保留各自提示文案，本轮未统一删。
+
+### 17.5 SFTP：本地目录开关与默认下载目录
+
+- 设置：`[ui] sftp_show_local_directory`（默认 `true`）与 `[ui] sftp_download_directory`（默认 `None`/空）（`crates/yshell-config/src/schema.rs`）。Settings → SFTP 提供 `Show local directory` 开关、`Default download directory` 当前值（空显示 `System Downloads folder`）、`Browse…` 原生选目录与 `Clear`；草稿随 Save 由 Host 校验/落盘，非法或指向文件被拒绝（`runtime/settings.rs`、`view/settings_dialog.rs`）。
+- 隐藏本地目录时 SFTP 只显示远程 pane；上传禁用并提示 `本地目录已隐藏。请在设置中显示本地目录后再上传本地文件。`；下载传空 `local_dir`，由 Host 解析目标。
+- 解析规则（`crates/yshell-app/src/runtime/local_pane.rs::resolve_sftp_download_dir`）：
+  - 本地目录可见 → 本地 pane 当前目录（既有行为；此时配置的默认下载目录不生效）；
+  - 本地目录隐藏 → `sftp_download_directory`（trim 后非空；`~` 展开、相对路径按系统 Downloads 解析；尚不存在的目录保留并在下载前创建；已有非目录或非法路径回退）；
+  - 未配置/空 → `local_fs::default_local_dir()`：`%USERPROFILE%\Downloads`（Downloads → home → cwd 回退）。
+- Host `download_sftp_entries`/远程→本地剪贴板粘贴/本地 pane drop 走同一 `sftp_download_directory()`；隐藏时 GUI 的 Download Selected 发 `local_dir=""`（`view/sftp_panel.rs`、`runtime/sftp_ops.rs`）。
+
+### 17.6 拖拽（dnd-research 结论 + 本轮 SFTP 接线；已过编译/静态检查，未测试未实机）
+
+- **拖入（Explorer → SFTP 远程 pane）已接线（已过编译/静态检查，未测试未实机验证）**：vendored `gpui_platform_windows` 已用 OLE `IDropTarget` 接收（`vendor/gpui_platform_windows/src/window.rs` `WindowsDragDropHandler_Impl` / `RegisterDragDrop`），GPUI 提供 `.on_drop(ExternalPaths)`；Host 已有 `drop_on_remote` / `drop_external_paths_on_remote`（`host/runtime_dispatch.rs`、`runtime/sftp_ops.rs`）。Shell 新增 `HostArg::StrList` 与 `.on_drop`：远程 pane 空白区域传 index -1，真实目录行传该行 index，发 `drop_on_remote(["external", index, [paths], false, false])`（`view/state.rs`、`main.rs`、`view/sftp_panel.rs`）。拖到终端不自动上传（P0 no-op）。
+- **拖出（SFTP 远程 → Explorer）本轮不做，仅设计**：Windows 上游 GPUI 0.3.0 平台 trait 默认 `can_start_external_drag()/start_external_drag()` 返回 `false`（`vendor/gpui/src/platform.rs`），vendored Windows 后端未实现；需 vendor 自写 OLE `IDataObject`/`IDropSource`/`DoDragDrop`，且远程文件必须先落盘/暂存。高风险，未实现。
+- 平台边界（调研结论，未在本仓库验证）：macOS 与 Linux Wayland 上游平台层支持真实文件拖出，但远程文件仍需先落盘；Linux 拖入需启用 `gpui_platform` 的 wayland/x11 feature（当前未启用）；X11 拖出不可用；虚拟文件（未落盘）均不支持。
+
+### 17.7 SFTP dock 右键菜单与工具条（sftp-context；已过编译/静态检查，未测试未实机）
+
+- 工具条：dock 的 `sftp-toolbar` 统一 **icon-only + tooltip/aria**，只保留全局动作 Upload Selected、Download Selected、New Folder；删除 dock 常驻的 `sftp-remote-ops` 行（Properties/Chmod 等全部进右键菜单）。
+- **split leaf 例外**：保留纯 icon-only 的 `remote-ops` 行（New Folder / Rename / Delete / Remote Edit / Properties / Change Permissions，均 tooltip），因为 leaf 键盘归终端、菜单 Esc 不可用；**leaf 右键仅选中该行、不开菜单**（如实记录为边界）。
+- 菜单（仅真实动作，dock）：deferred + anchored 的窗口级 scrim，位置夹在 viewport 内；`fade_popup_in` / `fade_popup_out` 纯 opacity（无位移/缩放）；关闭保留非交互 ghost + `CLOSE_MS=110ms` detached timer + serial 守卫；Esc 只关菜单；右键先选中该行；远端菜单项需 Host selection 与右键目标一致才启用（投影毫秒级延迟时短暂 disabled，避免误操作）；SFTP 子对话框/本地 prompt 打开或目标消失时自动关闭；隐藏本地目录时 upload 仍按 gate 禁用、`download_dir=""` 走默认目录。
+- 菜单项（按右键目标）：
+  - remote 文件：Open、Edit Remote File、Download、Rename...、Delete...、Change Permissions、Copy、Copy Remote Path、Properties；
+  - remote 目录：Open、Download、New Folder、Rename...、Delete...、Change Permissions、Copy、Copy Remote Path、Properties；
+  - remote 多选：Download Selected、Delete Selected、Change Permissions for Selection、Copy、Copy Remote Paths；
+  - remote 空白：New Folder、Refresh、Show hidden files、Copy Current Path、Paste、Parent directory、Root directory (/)；
+  - local 文件：Upload to Remote、Move to Remote、Copy、Copy Path、Refresh、Show hidden files（目录另加 Open）；
+  - local 空白：Refresh、Show hidden files、Copy Current Path、Home directory、Paste。
+- 明确跳过且未伪造：Download To... / Copy To...（GPUI 无原生 SFTP 目标选择器）、Upload Here... / Upload Files...（GPUI SFTP 未接原生文件选择器）、local Delete Selected（Host 立即删除、GPUI 无本地删除确认层）、local Rename/Properties/New Folder（Host 不支持）。
+- 拖入上传已接线：`HostArg::StrList` + `remote_pane`/目录行 `.on_drop` → Host `drop_on_remote`（目录行目标已做，见 §17.6）；拖出仍未做/仅设计，边界不变。
+
+### 17.8 Theme Editor 实时预览（theme-editor-preview；已过编译/静态检查，未测试未实机）
+
+- 管理器右侧预览保留；主题编辑器子页（`view/theme_manager_dialog.rs::theme_manager_editor_card`）新增**固定实时预览条**：`Preview` / `预览` 标题 + `theme-editor-preview-box`（500×150），数据为 Host `theme_manager_preview` 帧（示例终端文本；RGBA→BGRA 渲染，`theme_manager_preview_background` 背景；无帧/坏帧回退 Host 提供的说明文案，不伪造终端文本）。
+- 编辑草稿颜色时 Host palette 取自 editor draft（`runtime/theme.rs::theme_manager_palette` / `theme_manager_preview_frame`），hex 或原生取色器改动实时反映到预览；保存前不改全局默认主题。
+- 布局：编辑页预览固定在表单上方（`flex_none`），名称/角色色/ANSI 表单区域 `theme-editor-body` 可滚动；**in-shell 与 native 工具窗均生效**。
+- 历史 Phase 14 只描述了编辑器的角色/ANSI 色块；实时预览条为 2026-12-25 追加（管理器右侧预览一直存在）。

@@ -24,6 +24,11 @@ yshell-gpui-wire = { path = "../yshell-gpui-wire" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Controls_Dialogs"] }
 
+[build-dependencies]
+# Embed PE version metadata + the application icon (resource ID 1, loaded by
+# GPUI's Windows platform for window/taskbar icons); see build.rs.
+winresource = "0.1"
+
 [lints.rust]
 # Stage C root-workspace integration: this crate was developed standalone and
 # keeps parity/test-only helpers that its single binary does not reach. Allow

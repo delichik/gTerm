@@ -1,9 +1,11 @@
 //! In-shell **Find in Terminal** dialog (Phase 7, Xshell-style find v1).
 //!
-//! The dialog is a full-window scrim + centered 560 px card, built from the v2
-//! [`Theme`] tokens and the same card/controls vocabulary as the Settings,
-//! Auth and Session Editor modals. It is *in-shell* (not a separate tool
-//! window): the Xshell-style modeless tool window is a later migration item.
+//! In the native modeless `gTerm - Find` tool window the surface is full-bleed
+//! (the OS titlebar is the only titlebar: no inner title/×, scrim, card border
+//! or shadow) and the window is locked to the compact content size. The
+//! in-shell fallback (`tool_kind == None`) keeps the full-window scrim +
+//! centered 560 px card, built from the v2 [`Theme`] tokens and the same
+//! card/controls vocabulary as the Settings, Auth and Session Editor modals.
 //!
 //! ## Data flow
 //!
@@ -121,12 +123,22 @@ use crate::terminal_input::quick_connect_prefer_text;
 
 /// Card title / dialog accessible name.
 pub const FIND_DIALOG_TITLE: &str = "Find in Terminal";
-/// Width of the centered Find card in logical pixels.
-const FIND_CARD_WIDTH: f32 = 560.0;
+/// Width of the centered Find card in logical pixels. The native Find window
+/// is exactly this wide: the full-bleed content keeps the same 16 px padding,
+/// so the card's content area has the same inner width.
+pub(crate) const FIND_CARD_WIDTH: f32 = 560.0;
 /// Fixed card height in across-tabs mode so the result list gets a bounded,
 /// scrollable height. The card still clamps to the window (`max_h_full`), and
 /// the list is the flexible child that absorbs the difference.
 const FIND_CARD_HEIGHT_ACROSS: f32 = 500.0;
+/// Height of the compact native Find window without the across-tabs list: the
+/// form content (field, options, status, footer) plus padding and room for a
+/// wrapped multi-line regex error. The window is fixed-size; longer errors
+/// scroll inside it instead of being clipped.
+pub(crate) const FIND_WINDOW_HEIGHT: f32 = 280.0;
+/// Height of the native Find window with the across-tabs result list (same as
+/// the in-shell card height, so the list keeps its bounded scroll height).
+pub(crate) const FIND_WINDOW_HEIGHT_ACROSS: f32 = FIND_CARD_HEIGHT_ACROSS;
 /// Maximum height of the scrollable across-tabs result list.
 const ACROSS_LIST_MAX_HEIGHT: f32 = 240.0;
 
@@ -821,6 +833,10 @@ impl ShellView {
         if !self.find_dialog.open {
             return None;
         }
+        // Native Find window: full-bleed content, native titlebar is the only
+        // titlebar (no inner title/×, no scrim, no rounded card/shadow/black
+        // surround). The in-shell fallback keeps the historical centered card.
+        let embedded = self.tool_kind.is_some();
         let view = self.state().find.clone();
         let query = self.find_dialog.query.clone();
         let focus = self.find_dialog.focus;
@@ -1269,20 +1285,8 @@ impl ShellView {
             .flex()
             .flex_col()
             .gap_3()
-            .w(px(FIND_CARD_WIDTH))
-            .when(view.across_visible(), |el| {
-                el.h(px(FIND_CARD_HEIGHT_ACROSS))
-            })
-            .max_w_full()
-            .max_h_full()
             .min_h_0()
             .p_4()
-            .rounded_lg()
-            .bg(theme.overlay_bg)
-            .border_1()
-            .border_color(theme.menu_border)
-            .shadow_lg()
-            .overflow_hidden()
             // Button/row listeners run first in the bubble phase; this handler
             // then stops the event before it reaches the scrim's close click.
             .on_mouse_down(
@@ -1297,7 +1301,29 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .child(header)
+            .when(embedded, |el| {
+                el.size_full()
+                    .min_w_0()
+                    .bg(theme.window_bg)
+                    .overflow_y_scroll()
+            })
+            .when(!embedded, |el| {
+                el.w(px(FIND_CARD_WIDTH))
+                    .when(view.across_visible(), |el| {
+                        el.h(px(FIND_CARD_HEIGHT_ACROSS))
+                    })
+                    .max_w_full()
+                    .max_h_full()
+                    .rounded_lg()
+                    .bg(theme.overlay_bg)
+                    .border_1()
+                    .border_color(theme.menu_border)
+                    .shadow_lg()
+                    .overflow_hidden()
+            })
+            // Native window: the title lives in the OS titlebar and the close
+            // affordance is the native OS ×; never duplicate them in content.
+            .when(!embedded, |el| el.child(header))
             .child(field)
             .child(options)
             .child(status);
@@ -1305,6 +1331,19 @@ impl ShellView {
             card = card.child(section);
         }
         card = card.child(footer);
+
+        if embedded {
+            return Some(
+                div()
+                    .id("find-dialog-fullbleed")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .bg(theme.window_bg)
+                    .child(card),
+            );
+        }
 
         let scrim = div()
             .id("find-dialog-scrim")

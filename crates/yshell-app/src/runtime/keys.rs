@@ -305,15 +305,7 @@ impl AppRuntime {
             .sessions
             .get_mut(&session_key)
             .ok_or_else(|| AppError::new("active runtime session is missing"))?;
-        if runtime.select_screen_terminal() {
-            let characters = runtime.terminal_selection_text().chars().count();
-            self.set_status_kind(
-                "terminal-selected-screen",
-                format!("Selected {characters} characters from the visible screen."),
-                characters.to_string(),
-                String::new(),
-            );
-        } else {
+        if !runtime.select_screen_terminal() {
             self.set_status_kind(
                 "terminal-screen-empty",
                 "Visible screen is empty.".to_owned(),
@@ -321,6 +313,9 @@ impl AppRuntime {
                 String::new(),
             );
         }
+        // Success is reported by the dedicated selection statistics chip
+        // (`terminal_selection_characters/lines`, projected from the Host
+        // selection) instead of a transient status sentence.
         Ok(self.projection())
     }
 
@@ -688,23 +683,14 @@ impl AppRuntime {
             );
             return Ok(self.projection());
         };
-        let characters = {
-            let runtime = self
-                .sessions
-                .get_mut(&session_key)
-                .ok_or_else(|| AppError::new("active runtime session is missing"))?;
-            runtime
-                .select_all_terminal()
-                .then(|| runtime.terminal_selection_text().chars().count())
-        };
-        if let Some(characters) = characters {
-            self.set_status_kind(
-                "terminal-selected-all",
-                format!("Selected {characters} characters from the terminal."),
-                characters.to_string(),
-                String::new(),
-            );
-        }
+        let runtime = self
+            .sessions
+            .get_mut(&session_key)
+            .ok_or_else(|| AppError::new("active runtime session is missing"))?;
+        // Success is reported by the dedicated selection statistics chip
+        // (`terminal_selection_characters/lines`, projected from the Host
+        // selection) instead of a transient status sentence.
+        let _ = runtime.select_all_terminal();
         Ok(self.projection())
     }
 
@@ -783,6 +769,10 @@ impl AppRuntime {
             })
             .unwrap_or((0, 0));
         let selection_active = runtime.is_some_and(SessionRuntime::terminal_selection_active);
+        let selection_summary = runtime
+            .filter(|runtime| runtime.state == yshell_core::SessionState::Connected)
+            .and_then(SessionRuntime::terminal_selection_summary);
+        let (selection_characters, selection_lines) = selection_summary.unwrap_or((0, 0));
         serde_json::json!({
             "frame_id": frame_id,
             "scroll_offset": scroll_offset,
@@ -790,6 +780,8 @@ impl AppRuntime {
             "viewport_rows": viewport_rows,
             "selection_active": selection_active,
             "has_selection": selection_active,
+            "selection_characters": selection_characters,
+            "selection_lines": selection_lines,
         })
     }
 

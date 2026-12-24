@@ -837,6 +837,14 @@ pub struct StatusInfo {
     pub status_param_1: String,
     /// Second Host template parameter (`status_param_2`).
     pub status_param_2: String,
+    /// Focused terminal selection: number of Unicode characters in the
+    /// selected text (Host `terminal_selection_characters`, same count as
+    /// `terminal_selection_text().chars().count()`). `0` without a selection.
+    pub terminal_selection_characters: i32,
+    /// Focused terminal selection: display/grid rows covered by the selection
+    /// (Host `terminal_selection_lines`; inclusive, blank rows count). `0`
+    /// means no selection and hides the status-bar selection chip.
+    pub terminal_selection_lines: i32,
     /// Focused terminal grid size from the Host. `0` means "not reported"
     /// (no focused terminal yet); the view hides the dimensions unless both
     /// values are positive instead of showing an invented `80x24`.
@@ -859,6 +867,8 @@ impl Default for StatusInfo {
             status_kind: String::new(),
             status_param_1: String::new(),
             status_param_2: String::new(),
+            terminal_selection_characters: 0,
+            terminal_selection_lines: 0,
             cols: 0,
             rows: 0,
             encoding: String::new(),
@@ -894,6 +904,22 @@ impl StatusInfo {
             &self.status_param_2,
             &self.status_text,
         )
+    }
+
+    /// Status-bar selection readout while the focused terminal has a
+    /// selection: `已选择 N 个字符 · M 行` / `Selected N characters · M lines`.
+    /// `None` when the Host reports no selected display rows (no selection,
+    /// non-terminal tab, or disconnected session), so no stale count lingers.
+    #[must_use]
+    pub fn selection_summary_text(&self) -> Option<String> {
+        if self.terminal_selection_lines <= 0 {
+            return None;
+        }
+        let characters = usize::try_from(self.terminal_selection_characters.max(0)).unwrap_or(0);
+        let lines = usize::try_from(self.terminal_selection_lines).unwrap_or(0);
+        Some(crate::view::language::selection_summary_text(
+            characters, lines,
+        ))
     }
 }
 
@@ -1273,6 +1299,9 @@ pub enum HostArg {
     Str(String),
     Bool(bool),
     Int(i64),
+    /// A list of strings (e.g. OS-dropped local file paths) sent as a JSON
+    /// array of strings.
+    StrList(Vec<String>),
 }
 
 /// A suggested Host `ui_call` for an action: method name + string arguments.

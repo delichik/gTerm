@@ -170,6 +170,26 @@ impl AppRuntime {
         let terminal_viewport_columns = focus_terminal
             .map(|runtime| i32::from(runtime.terminal_viewport_metrics().columns))
             .unwrap_or(0);
+        // Status-bar selection readout: the focused terminal tab must actually
+        // be showing a connected terminal, and the Host selection is the single
+        // source of truth. Characters and display rows are both 0 (chip hidden)
+        // without an active selection, on a non-terminal tab, or after the
+        // session disconnects.
+        let terminal_selection_summary = if active_tab_mode_text == "terminal" {
+            focus_terminal
+                .filter(|runtime| runtime.state == SessionState::Connected)
+                .and_then(SessionRuntime::terminal_selection_summary)
+        } else {
+            None
+        };
+        let (terminal_selection_characters, terminal_selection_lines) = terminal_selection_summary
+            .map(|(characters, lines)| {
+                (
+                    i32::try_from(characters).unwrap_or(i32::MAX),
+                    i32::try_from(lines).unwrap_or(i32::MAX),
+                )
+            })
+            .unwrap_or((0, 0));
         // N6：终端日志（菜单/状态栏入口、REC 指示、弹窗字段）。
         let (
             terminal_logging_start_enabled,
@@ -737,6 +757,8 @@ impl AppRuntime {
                 .is_some_and(SessionRuntime::terminal_selection_active),
             terminal_has_selection: focus_terminal
                 .is_some_and(SessionRuntime::terminal_selection_active),
+            terminal_selection_characters,
+            terminal_selection_lines,
             terminal_has_scrollback: focus_terminal.is_some_and(SessionRuntime::has_scrollback),
             terminal_has_screen_content: focus_terminal
                 .is_some_and(SessionRuntime::has_screen_content),
@@ -780,6 +802,7 @@ impl AppRuntime {
             sftp_sort_column_text: self.sftp_sort_column.label().to_ascii_lowercase(),
             sftp_sort_ascending: self.sftp_sort_ascending,
             sftp_show_hidden: self.sftp_show_hidden,
+            sftp_show_local_directory: self.config_document.ui.sftp_show_local_directory,
             sftp_item_summary_text: self.sftp_item_summary_text(),
             sftp_item_count: i32::try_from(sftp_item_count).unwrap_or(i32::MAX),
             sftp_dir_count: i32::try_from(sftp_dir_count).unwrap_or(i32::MAX),
@@ -1157,6 +1180,11 @@ impl AppRuntime {
                 self.settings_terminal_wide_line_mode,
             ),
             settings_sftp_show_hidden: self.settings_sftp_draft.show_hidden,
+            settings_sftp_show_local_directory: self.settings_sftp_draft.show_local_directory,
+            settings_sftp_download_directory_text: self
+                .settings_sftp_draft
+                .download_directory_text
+                .clone(),
             settings_sftp_conflict_index: self.settings_sftp_draft.conflict_index(),
             settings_sftp_editor_options,
             settings_sftp_editor_index: self.settings_sftp_draft.editor_index(),
@@ -2513,6 +2541,12 @@ pub struct AppProjection {
     /// W5-A3：活动终端是否存在可复制选区（Edit/Copy 菜单项状态，与
     /// `terminal_selection_active` 同源；后者继续供终端视图渲染选区浮层）。
     pub terminal_has_selection: bool,
+    /// 聚焦终端选区的字符数（与 `terminal_selection_text().chars().count()` 同源；
+    /// 换行也计入字符）。无选区 / 非终端标签 / 会话断开时为 0。
+    pub terminal_selection_characters: i32,
+    /// 聚焦终端选区覆盖的显示（网格）行数：归一化选区闭区间，空行与软换行
+    /// 的每一显示行各计 1 行。无选区 / 非终端标签 / 会话断开时为 0。
+    pub terminal_selection_lines: i32,
     /// WP2：scrollback 非空（Clear Scrollback 启用条件）。
     pub terminal_has_scrollback: bool,
     /// WP2：当前屏幕有可见内容（Select/Copy Screen 启用条件）。
@@ -2554,6 +2588,9 @@ pub struct AppProjection {
     pub sftp_sort_column_text: String,
     pub sftp_sort_ascending: bool,
     pub sftp_show_hidden: bool,
+    /// Whether the SFTP workspace shows the local directory pane
+    /// (`[ui] sftp_show_local_directory`).
+    pub sftp_show_local_directory: bool,
     pub sftp_item_summary_text: String,
     /// SFTP 汇总行计数（Slint 侧用 @tr 复数模板组装句子）。
     pub sftp_item_count: i32,
@@ -2873,6 +2910,10 @@ pub struct AppProjection {
     pub settings_terminal_wide_line_mode_index: i32,
     /// D33 SFTP defaults draft.
     pub settings_sftp_show_hidden: bool,
+    /// SFTP draft: show the local directory pane.
+    pub settings_sftp_show_local_directory: bool,
+    /// SFTP draft: default download directory text (empty = system Downloads).
+    pub settings_sftp_download_directory_text: String,
     pub settings_sftp_conflict_index: i32,
     pub settings_sftp_editor_options: Vec<String>,
     pub settings_sftp_editor_index: i32,

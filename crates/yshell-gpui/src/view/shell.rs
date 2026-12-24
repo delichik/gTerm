@@ -46,7 +46,7 @@ use gpui::{
     ClipboardItem, Context, CursorStyle, DispatchPhase, Div, ElementInputHandler,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyDownEvent, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage,
-    Role, ScrollEvent, SharedString, Stateful, Subscription, Toggled, UTF16Selection, Window,
+    Role, ScrollEvent, SharedString, Stateful, Subscription, Task, Toggled, UTF16Selection, Window,
     WindowAppearance,
 };
 
@@ -340,6 +340,49 @@ enum PopupMenu {
         anchor_x: f32,
         anchor_y: f32,
     },
+}
+
+/// How one popup layer is painted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupMotion {
+    /// Live, interactive popup: scrim + card, pure opacity fade-in (140 ms).
+    Open,
+    /// Non-interactive snapshot of a logically closed popup, fading opacity
+    /// `1 → 0` over `CLOSE_MS` with a fresh animation key per close (`serial`).
+    Closing(u64),
+}
+
+/// Last painted state of a shell popup. Kept so a popup that just closed (or
+/// was replaced by another menu) can keep painting the exact same rows for the
+/// `CLOSE_MS` fade-out after `popup` has already been cleared/changed.
+#[derive(Clone)]
+struct PopupSnapshot {
+    popup: PopupMenu,
+    items: Vec<MenuItem>,
+    selected_index: usize,
+}
+
+/// A logically closed popup that is still painted at a fading opacity.
+struct ClosingPopup {
+    snapshot: PopupSnapshot,
+    serial: u64,
+}
+
+/// Whether hovering `hovered` should switch the open popup to that top-level
+/// menu: only when a different Top menu is currently open. A context menu or
+/// no popup at all never hover-switches.
+fn top_menu_hover_switch_target(popup: Option<&PopupMenu>, hovered: TopMenu) -> Option<TopMenu> {
+    match popup {
+        Some(PopupMenu::Top { menu, .. }) if *menu != hovered => Some(hovered),
+        _ => None,
+    }
+}
+
+/// Whether a mouse-down on the menu bar's blank area dismisses the popup.
+/// Only Top menus are dismissed this way (their scrim starts below the bar);
+/// context menus are dismissed by their full-window scrim instead.
+fn menu_bar_blank_click_dismisses(popup: Option<&PopupMenu>) -> bool {
+    matches!(popup, Some(PopupMenu::Top { .. }))
 }
 
 /// What a local text prompt is editing.
@@ -643,6 +686,50 @@ pub struct ShellView {
     /// Raw item index selected inside the open popup for keyboard navigation
     /// (Up/Down/Enter); separators and disabled rows are skipped.
     popup_selection: usize,
+    /// Snapshot of the popup painted on the previous frame (rows, selection,
+    /// terminal link). Compared against `popup` on each render to detect a
+    /// close / switch and to seed the non-interactive fade-out ghost.
+    popup_shown: Option<PopupSnapshot>,
+    /// Logically closed popup still painted for `CLOSE_MS` (pure opacity
+    /// fade-out, no scrim/listeners/a11y). Never receives input.
+    closing_popup: Option<ClosingPopup>,
+    /// Monotonic id for each popup close fade (fresh GPUI animation key and
+    /// stale-timer guard).
+    popup_close_serial: u64,
+    /// Timer that drops `closing_popup` at its deadline. Replaced on every new
+    /// close (dropping the old task cancels its timer).
+    popup_close_task: Option<Task<()>>,
+    /// Serial of the text-field context menu's fade-out snapshot whose
+    /// `CLOSE_MS` deadline is currently armed.
+    text_menu_close_serial: u64,
+    /// Timer that drops the text-field context menu's fade-out ghost.
+    text_menu_close_task: Option<Task<()>>,
+    /// Serial of the Known Hosts row-menu fade-out ghost whose `CLOSE_MS`
+    /// deadline is currently armed.
+    known_hosts_menu_close_serial: u64,
+    /// Timer dropping the Known Hosts row-menu fade-out ghost.
+    known_hosts_menu_close_task: Option<Task<()>>,
+    /// Serial of the Terminal Styles row-menu fade-out ghost whose `CLOSE_MS`
+    /// deadline is currently armed.
+    theme_manager_menu_close_serial: u64,
+    /// Timer dropping the Terminal Styles row-menu fade-out ghost.
+    theme_manager_menu_close_task: Option<Task<()>>,
+    /// Serial of the Proxies row-menu fade-out ghost whose `CLOSE_MS`
+    /// deadline is currently armed.
+    proxies_menu_close_serial: u64,
+    /// Timer dropping the Proxies row-menu fade-out ghost.
+    proxies_menu_close_task: Option<Task<()>>,
+    /// Serial of the Private Keys row-menu fade-out ghost whose `CLOSE_MS`
+    /// deadline is currently armed.
+    private_keys_menu_close_serial: u64,
+    /// Timer dropping the Private Keys row-menu fade-out ghost.
+    private_keys_menu_close_task: Option<Task<()>>,
+    /// One-shot flag set by a hover switch between top-level menus: the next
+    /// `sync_popup_motion` drops the old menu immediately (no fade-out ghost).
+    popup_instant_switch: bool,
+    /// True while the current popup was opened by an instant (hover) switch;
+    /// it renders without the fade-in for as long as it stays open.
+    popup_instant_open: bool,
     /// Right-click context menu for editable text fields (Cut / Copy / Paste /
     /// Select All; E12 task-87). Local view state, one per window; painted
     /// topmost above every overlay (`text_context_menu::TextMenuState`).
@@ -922,6 +1009,22 @@ impl ShellView {
             terminal_origin: Rc::new(RefCell::new(None)),
             popup: None,
             popup_selection: 0,
+            popup_shown: None,
+            closing_popup: None,
+            popup_close_serial: 0,
+            popup_close_task: None,
+            text_menu_close_serial: 0,
+            text_menu_close_task: None,
+            known_hosts_menu_close_serial: 0,
+            known_hosts_menu_close_task: None,
+            theme_manager_menu_close_serial: 0,
+            theme_manager_menu_close_task: None,
+            proxies_menu_close_serial: 0,
+            proxies_menu_close_task: None,
+            private_keys_menu_close_serial: 0,
+            private_keys_menu_close_task: None,
+            popup_instant_switch: false,
+            popup_instant_open: false,
             text_menu: text_context_menu::TextMenuState::default(),
             alt_mnemonics_held: false,
             menu_bar: accessibility::MenuBarArmState::default(),
@@ -1048,6 +1151,28 @@ impl ShellView {
             anchor_x: accessibility::keyboard_menu_anchor_x(menu),
         });
         self.reset_popup_selection();
+        cx.notify();
+    }
+
+    /// Hover-switch between open top-level menus: while one Top menu is open,
+    /// moving the pointer onto another title closes the old menu and opens the
+    /// new one immediately. This is the one menu transition with no motion —
+    /// no fade-out ghost for the old menu and no fade-in for the new one
+    /// (`popup_instant_switch` / `popup_instant_open`). The new menu is
+    /// anchored under its title. Hovering the already-open title, or hovering
+    /// a title while no Top menu is open, does nothing.
+    fn switch_top_menu_on_hover(&mut self, menu: TopMenu, cx: &mut Context<Self>) {
+        if top_menu_hover_switch_target(self.popup.as_ref(), menu).is_none() {
+            return;
+        }
+        self.ime.set_accepts_text(false);
+        self.popup = Some(PopupMenu::Top {
+            menu,
+            anchor_x: accessibility::keyboard_menu_anchor_x(menu),
+        });
+        self.reset_popup_selection();
+        self.popup_instant_switch = true;
+        self.popup_instant_open = true;
         cx.notify();
     }
 
@@ -4495,15 +4620,20 @@ impl Render for ShellView {
         // the tool's modal keyboard contract (Esc, field typing, Tab) works in
         // this OS window exactly as it did in the in-shell overlay.
         if self.tool_kind.is_some() {
+            // Native tool windows start directly below the OS titlebar. Keep a
+            // uniform top inset so their first row never appears glued to or
+            // drawn over the titlebar.
             let root =
-                root.on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                    this.on_key_down(ev, window, cx)
-                }));
+                root.pt(px(8.0))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        this.on_key_down(ev, window, cx)
+                    }));
             let root = self.render_tool(root, &theme, window, cx);
             // E12 (task-87): the text-field context menu is painted topmost in
             // this native tool window too, above the tool surface it belongs to
             // (and never in the main window).
-            if self.text_menu.is_open() {
+            self.sync_text_menu_fade(cx);
+            if self.text_menu.is_open() || self.text_menu.has_closing() {
                 let layer = self.text_menu_layer(
                     &theme,
                     viewport.width.as_f32(),
@@ -4808,17 +4938,51 @@ impl Render for ShellView {
                 root = root.child(overlay);
             }
         }
+        // Popup motion: reconcile the logical popup with the one painted last
+        // frame. A closed / replaced / switched menu starts a pure-opacity
+        // fade-out from its last painted snapshot; a hover switch between
+        // top-level menus is instant (no fade-out, no fade-in). The fading
+        // snapshot is painted below the newly opened menu, if any.
+        self.sync_popup_motion(cx);
+        let reduce_motion = state.settings.reduce_motion;
+        if let Some(closing) = self.closing_popup.as_ref() {
+            if !reduce_motion {
+                root = root.child(Self::popup_layer(
+                    &theme,
+                    &closing.snapshot.popup,
+                    &closing.snapshot.items,
+                    viewport.width.as_f32(),
+                    viewport.height.as_f32(),
+                    closing.snapshot.selected_index,
+                    PopupMotion::Closing(closing.serial),
+                    reduce_motion,
+                    cx,
+                ));
+            }
+        }
         if let Some(popup) = self.popup.clone() {
-            root = root.child(Self::popup_layer(
+            let items =
+                Self::popup_items_for_with_link(Some(&popup), &state, self.context_link.as_deref());
+            let snapshot = PopupSnapshot {
+                popup,
+                items,
+                selected_index: self.popup_selection,
+            };
+            let layer = Self::popup_layer(
                 &theme,
-                &state,
-                &popup,
+                &snapshot.popup,
+                &snapshot.items,
                 viewport.width.as_f32(),
                 viewport.height.as_f32(),
-                self.popup_selection,
-                self.context_link.as_deref(),
+                snapshot.selected_index,
+                PopupMotion::Open,
+                // A hover-switched menu mounts without replaying the fade-in
+                // for as long as it stays open.
+                reduce_motion || self.popup_instant_open,
                 cx,
-            ));
+            );
+            self.popup_shown = Some(snapshot);
+            root = root.child(layer);
         }
         if let Some(overlay) = self.text_prompt_overlay(&theme, cx) {
             root = root.child(overlay);
@@ -4945,7 +5109,8 @@ impl Render for ShellView {
         // so it sits above the field's own modal (Settings, Find, Logging,
         // Sessions Manager, Terminal Styles, Quick Commands, Folder Editor,
         // SFTP dialogs) without duplicating in a main/tool pair.
-        if self.text_menu.is_open() {
+        self.sync_text_menu_fade(cx);
+        if self.text_menu.is_open() || self.text_menu.has_closing() {
             let layer = self.text_menu_layer(
                 &theme,
                 viewport.width.as_f32(),
@@ -5653,14 +5818,17 @@ impl ShellView {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(
+                            .child(accessibility::with_tooltip(
                                 div()
+                                    .id(SharedString::from(format!("tunnel-name-{}", id)))
                                     .min_w_0()
                                     .truncate()
                                     .text_color(theme.text_primary)
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .child(SharedString::from(name)),
-                            )
+                                    .child(SharedString::from(name.clone())),
+                                SharedString::from(name),
+                                theme,
+                            ))
                             .child(
                                 div()
                                     .flex_none()
@@ -5670,14 +5838,17 @@ impl ShellView {
                             ),
                     );
                 if !summary.is_empty() {
-                    card = card.child(
+                    card = card.child(accessibility::with_tooltip(
                         div()
+                            .id(SharedString::from(format!("tunnel-summary-{}", id)))
                             .min_w_0()
                             .truncate()
                             .text_xs()
                             .text_color(theme.text_secondary)
-                            .child(SharedString::from(summary)),
-                    );
+                            .child(SharedString::from(summary.clone())),
+                        SharedString::from(summary),
+                        theme,
+                    ));
                 }
                 // Raw technical detail from the Host: the real bound
                 // `host:port` while listening/active, or the real error text
@@ -5688,25 +5859,30 @@ impl ShellView {
                     } else {
                         theme.text_muted
                     };
-                    card = card.child(
+                    card = card.child(accessibility::with_tooltip(
                         div()
+                            .id(SharedString::from(format!("tunnel-detail-{}", id)))
                             .min_w_0()
                             .truncate()
                             .text_xs()
                             .text_color(detail_color)
                             .child(SharedString::from(row.detail_text.clone())),
-                    );
+                        SharedString::from(row.detail_text.clone()),
+                        theme,
+                    ));
                 }
                 if row.can_start || row.can_stop {
                     let mut actions = div().flex().flex_row().gap_1().flex_none();
                     if row.can_start {
                         actions = actions.child(Self::focus_ring_wrap(
-                            Self::dynamic_secondary_button(
+                            Self::icon_action_button(
                                 SharedString::from(format!("start-tunnel-{}", id)),
-                                "Start",
+                                "play",
+                                SharedString::from(shell_tr("Start tunnel")),
                                 theme,
                                 cx,
                                 ShellAction::StartTunnel { id: id.clone() },
+                                24.0,
                             ),
                             start_focused,
                             theme,
@@ -5714,12 +5890,14 @@ impl ShellView {
                     }
                     if row.can_stop {
                         actions = actions.child(Self::focus_ring_wrap(
-                            Self::dynamic_secondary_button(
+                            Self::icon_action_button(
                                 SharedString::from(format!("stop-tunnel-{}", id)),
-                                "Stop",
+                                "pause",
+                                SharedString::from(shell_tr("Stop tunnel")),
                                 theme,
                                 cx,
                                 ShellAction::StopTunnel { id: id.clone() },
+                                24.0,
                             ),
                             stop_focused,
                             theme,
@@ -5737,56 +5915,20 @@ impl ShellView {
                 .flex_row()
                 .flex_none()
                 .child(Self::focus_ring_wrap(
-                    Self::secondary_button(
-                        "add-tunnel",
-                        "Add tunnel",
+                    Self::icon_action_button(
+                        SharedString::from("add-tunnel"),
+                        "plus",
+                        SharedString::from(shell_tr("Add tunnel")),
                         theme,
                         cx,
                         ShellAction::AddTunnel,
+                        24.0,
                     ),
                     matches!(focused, Some(accessibility::PanelStop::TunnelsAdd)),
                     theme,
                 )),
         );
         body
-    }
-
-    /// Secondary button with a per-row (dynamic) element id; the shared
-    /// `secondary_button` helper only accepts `&'static str` ids.
-    fn dynamic_secondary_button(
-        id: SharedString,
-        label: &'static str,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-        action: ShellAction,
-    ) -> Stateful<Div> {
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(shell_tr(label))
-            .h(px(24.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px_2()
-            .rounded_md()
-            .cursor_pointer()
-            .bg(theme.control_bg)
-            .text_xs()
-            .text_color(theme.text_secondary)
-            .hover(|style| {
-                style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary)
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    this.dispatch(action.clone(), window, cx);
-                }),
-            )
-            .child(shell_tr(label))
     }
 
     /// E4: 1px focus-ring frame around a helper-rendered control that cannot
@@ -5814,105 +5956,10 @@ impl ShellView {
         focused: Option<&accessibility::PanelStop>,
         cx: &mut Context<Self>,
     ) -> Div {
-        // E4: keyboard focus rings for the toolbar, tree rows and footer.
-        let refresh_focused = matches!(focused, Some(accessibility::PanelStop::SessionsRefresh));
-        let expand_focused = matches!(focused, Some(accessibility::PanelStop::SessionsExpandAll));
-        let collapse_focused =
-            matches!(focused, Some(accessibility::PanelStop::SessionsCollapseAll));
-        let toolbar = div()
-            .id("sessions-toolbar")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .flex_none()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text_muted)
-                    .child(i18n::t("Saved Sessions")),
-            )
-            .child(Self::focus_ring_wrap(
-                Self::icon_action_button(
-                    SharedString::from("sessions-refresh"),
-                    "refresh",
-                    SharedString::from(shell_tr("Refresh saved sessions")),
-                    theme,
-                    cx,
-                    ShellAction::RefreshSavedSessions,
-                    22.0,
-                ),
-                refresh_focused,
-                theme,
-            ))
-            .child(Self::focus_ring_wrap(
-                Self::icon_action_button(
-                    SharedString::from("sessions-expand-all"),
-                    "chevron-down",
-                    SharedString::from(shell_tr("Expand all folders")),
-                    theme,
-                    cx,
-                    ShellAction::ExpandAllSavedFolders,
-                    22.0,
-                ),
-                expand_focused,
-                theme,
-            ))
-            .child(Self::focus_ring_wrap(
-                Self::icon_action_button(
-                    SharedString::from("sessions-collapse-all"),
-                    "chevron-right",
-                    SharedString::from(shell_tr("Collapse all folders")),
-                    theme,
-                    cx,
-                    ShellAction::CollapseAllSavedFolders,
-                    22.0,
-                ),
-                collapse_focused,
-                theme,
-            ));
-        let toolbar = toolbar.on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
-                cx.stop_propagation();
-                this.ime.set_accepts_text(false);
-                this.popup = Some(PopupMenu::SessionsRoot {
-                    anchor_x: ev.position.x.as_f32(),
-                    anchor_y: ev.position.y.as_f32(),
-                });
-                this.reset_popup_selection();
-                cx.notify();
-            }),
-        );
-        let footer = div()
-            .id("sessions-footer")
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .p_2()
-            .flex_none()
-            .border_t_1()
-            .border_color(theme.border)
-            .child(Self::focus_ring_wrap(
-                Self::secondary_button(
-                    "sessions-new-folder",
-                    "New Folder",
-                    theme,
-                    cx,
-                    ShellAction::NewFolder,
-                ),
-                matches!(focused, Some(accessibility::PanelStop::SessionsNewFolder)),
-                theme,
-            ));
-
+        // The Sessions dock is just the tree: its root row is the Saved
+        // Sessions folder itself. Refresh / Expand All / Collapse All / New
+        // Folder / New Session live in the tree's right-click menu, so there
+        // is no redundant "Saved Sessions" toolbar or footer button strip.
         let mut rows = div()
             .id("sessions-tree")
             .flex()
@@ -5942,13 +5989,7 @@ impl ShellView {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .child(toolbar)
-                .child(footer)
-                .child(rows.child(Self::dock_empty(
-                    theme,
-                    "No session data",
-                    "The Host has not reported saved sessions to this view yet.",
-                )));
+                .child(rows.child(Self::dock_empty(theme, "No session data", "")));
         }
 
         for (index, row) in state.session_tree.iter().enumerate() {
@@ -5958,6 +5999,14 @@ impl ShellView {
             } else {
                 row.label.clone()
             };
+            // The saved-sessions root folder is the tree's own root: show the
+            // localized title (the Host projects the English canonical label).
+            let label =
+                if row.is_folder() && row.id == "saved-sessions" && row.label == "Saved Sessions" {
+                    i18n::t("Saved Sessions").to_string()
+                } else {
+                    label
+                };
             let detail = row.detail.clone();
             // E4: keyboard focus ring target for side-dock tree traversal.
             let row_focused = matches!(
@@ -6048,7 +6097,24 @@ impl ShellView {
                             });
                         }
                     })
-                    .child(if expanded { "▾" } else { "▸" })
+                    .child(icons::icon(
+                        if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        12.0,
+                        theme.text_secondary,
+                    ))
+                    .child(icons::icon(
+                        "folder",
+                        14.0,
+                        if row_focused {
+                            theme.accent
+                        } else {
+                            theme.text_secondary
+                        },
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -6148,6 +6214,15 @@ impl ShellView {
                             });
                         }
                     })
+                    .child(icons::icon(
+                        "terminal",
+                        14.0,
+                        if selected {
+                            theme.accent
+                        } else {
+                            theme.text_secondary
+                        },
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -6181,14 +6256,7 @@ impl ShellView {
                 );
             }
         }
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(toolbar)
-            .child(footer)
-            .child(rows)
+        div().flex().flex_col().flex_1().min_h_0().child(rows)
     }
 
     /// Centered empty state for a dock panel body.
@@ -6204,12 +6272,14 @@ impl ShellView {
             .p_4()
             .text_center()
             .child(div().text_color(theme.text_secondary).child(i18n::t(title)))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(i18n::t(detail)),
-            )
+            .when(!detail.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(i18n::t(detail)),
+                )
+            })
     }
 
     /// The terminal workspace: a size-probing canvas, the Host terminal slot
@@ -8116,8 +8186,9 @@ impl ShellView {
 
     /// In-window menu bar (below the native titlebar). Clicking a title opens
     /// its popup; clicking the open title again closes it. When a menu is
-    /// open, clicking another title switches menus because the popup scrim
-    /// starts below this row.
+    /// open, hovering or clicking another title switches menus (hover is
+    /// instant, no fade) because the popup scrim starts below this row;
+    /// clicking the bar's blank space dismisses the open Top menu.
     fn menu_bar(
         theme: &Theme,
         state: &ShellState,
@@ -8175,9 +8246,19 @@ impl ShellView {
                     el.bg(theme.selection_bg)
                 })
                 .hover(|style| style.bg(theme.menu_hover_bg).text_color(theme.text_primary))
+                // Hover-switch: with a Top menu open, moving onto another
+                // title closes the old menu and opens this one immediately
+                // (no fade — see `switch_top_menu_on_hover`).
+                .on_mouse_move(cx.listener(move |this, _ev: &MouseMoveEvent, _window, cx| {
+                    this.switch_top_menu_on_hover(menu, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                        // The menu-bar container closes a Top menu on a blank
+                        // click; a title click must not also bubble into that
+                        // handler (it toggles/switches the menu itself).
+                        cx.stop_propagation();
                         let already_open = matches!(
                             &this.popup,
                             Some(PopupMenu::Top { menu: current, .. }) if *current == menu
@@ -8248,6 +8329,30 @@ impl ShellView {
             .bg(theme.window_bg)
             .border_b_1()
             .border_color(theme.border)
+            // Clicking blank space in the menu bar (logo, gaps, version
+            // label) dismisses an open Top menu. The popup scrim starts below
+            // the bar so it cannot catch these clicks; title clicks stop
+            // propagation and handle their own toggle/switch above.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    if menu_bar_blank_click_dismisses(this.popup.as_ref()) {
+                        cx.stop_propagation();
+                        this.popup = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _ev, _window, cx| {
+                    if menu_bar_blank_click_dismisses(this.popup.as_ref()) {
+                        cx.stop_propagation();
+                        this.popup = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .flex_none()
@@ -8273,102 +8378,268 @@ impl ShellView {
         bar
     }
 
-    /// Render the currently open popup (top menu or context menu) above the
-    /// shell, with a transparent click-outside scrim. Top menus leave the menu
-    /// bar uncovered so another title can be clicked to switch menus.
+    /// Reconcile the popup painted last frame with the logical `popup` state.
+    /// A popup that closed, was replaced or was switched starts a pure-opacity
+    /// fade-out from its last painted snapshot; the logical state is already
+    /// authoritative for input. `[ui] reduce_motion` drops the snapshot
+    /// immediately instead of animating it.
+    fn sync_popup_motion(&mut self, cx: &mut Context<Self>) {
+        let reduce_motion = self.state.settings.reduce_motion;
+        let instant_switch = std::mem::take(&mut self.popup_instant_switch);
+        if reduce_motion {
+            self.closing_popup = None;
+            self.popup_close_task = None;
+        }
+        if self.popup_shown.is_none() {
+            // A fresh open with no previously painted popup always plays the
+            // normal fade-in (unless the owner marks it instant below).
+            if self.popup.is_some() && !instant_switch {
+                self.popup_instant_open = false;
+            }
+            return;
+        }
+        let same_popup = self
+            .popup_shown
+            .as_ref()
+            .is_some_and(|shown| self.popup.as_ref() == Some(&shown.popup));
+        if same_popup {
+            // Still the same open popup (selection-only re-render): keep the
+            // instant-open flag and continue the enter animation.
+            return;
+        }
+        let snapshot = self.popup_shown.take().expect("popup_shown checked above");
+        if instant_switch && self.popup.is_some() {
+            // Hover switch between top-level menus: the old menu disappears
+            // immediately (no fade-out ghost) and `popup_instant_open` stays
+            // set so the new menu mounts without the fade-in.
+            self.closing_popup = None;
+            self.popup_close_task = None;
+        } else if reduce_motion {
+            self.popup_instant_open = false;
+        } else {
+            // Normal close or switch: fade the old snapshot out over CLOSE_MS.
+            self.begin_popup_fade_out(snapshot, cx);
+            self.popup_instant_open = false;
+        }
+    }
+
+    /// Start the `CLOSE_MS` fade-out for `snapshot` (a popup that is no longer
+    /// the logical `popup`). The ghost is painted by [`Self::popup_layer`] in
+    /// `PopupMotion::Closing` mode: card only, no scrim/listeners/a11y.
+    fn begin_popup_fade_out(&mut self, snapshot: PopupSnapshot, cx: &mut Context<Self>) {
+        self.popup_close_serial = self.popup_close_serial.wrapping_add(1);
+        let serial = self.popup_close_serial;
+        self.closing_popup = Some(ClosingPopup { snapshot, serial });
+        // Replacing the stored task drops the previous timer, so only the
+        // newest close deadline stays pending.
+        self.popup_close_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(motion::close_duration())
+                .await;
+            this.update(cx, |this, cx| {
+                if this
+                    .closing_popup
+                    .as_ref()
+                    .is_some_and(|closing| closing.serial == serial)
+                {
+                    this.closing_popup = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Arm the single `CLOSE_MS` deadline for the text-field context menu's
+    /// fade-out ghost. The logical close is already done (`is_open()` is
+    /// false); this only decides when the non-interactive snapshot is dropped.
+    /// A new close replaces the previous timer; `reduce_motion` drops the
+    /// snapshot immediately.
+    fn sync_text_menu_fade(&mut self, cx: &mut Context<Self>) {
+        if self.state.settings.reduce_motion {
+            self.text_menu.clear_closing();
+            self.text_menu_close_task = None;
+            self.text_menu_close_serial = 0;
+            return;
+        }
+        let Some(serial) = self.text_menu.closing_serial() else {
+            return;
+        };
+        Self::arm_menu_close_timer(
+            cx,
+            &mut self.text_menu_close_task,
+            &mut self.text_menu_close_serial,
+            serial,
+            |this, serial| this.text_menu.closing_serial() == Some(serial),
+            |this| this.text_menu.clear_closing(),
+        );
+    }
+
+    /// Arm the single `CLOSE_MS` deadline for the Known Hosts row-menu
+    /// fade-out ghost. The menu is already logically closed (`row_menu` is
+    /// `None`); this only drops the non-interactive snapshot at the deadline.
+    /// `reduce_motion` drops the snapshot immediately.
+    pub(crate) fn sync_known_hosts_menu_fade(&mut self, cx: &mut Context<Self>) {
+        if self.state.settings.reduce_motion {
+            self.known_hosts.clear_row_menu_closing();
+            self.known_hosts_menu_close_task = None;
+            self.known_hosts_menu_close_serial = 0;
+            return;
+        }
+        let Some(serial) = self.known_hosts.row_menu_closing_serial() else {
+            return;
+        };
+        Self::arm_menu_close_timer(
+            cx,
+            &mut self.known_hosts_menu_close_task,
+            &mut self.known_hosts_menu_close_serial,
+            serial,
+            |this, serial| this.known_hosts.row_menu_closing_serial() == Some(serial),
+            |this| this.known_hosts.clear_row_menu_closing(),
+        );
+    }
+
+    /// Arm the single `CLOSE_MS` deadline for the Terminal Styles row-menu
+    /// fade-out ghost (same contract as [`Self::sync_known_hosts_menu_fade`]).
+    pub(crate) fn sync_theme_manager_menu_fade(&mut self, cx: &mut Context<Self>) {
+        if self.state.settings.reduce_motion {
+            self.theme_manager.clear_row_menu_closing();
+            self.theme_manager_menu_close_task = None;
+            self.theme_manager_menu_close_serial = 0;
+            return;
+        }
+        let Some(serial) = self.theme_manager.row_menu_closing_serial() else {
+            return;
+        };
+        Self::arm_menu_close_timer(
+            cx,
+            &mut self.theme_manager_menu_close_task,
+            &mut self.theme_manager_menu_close_serial,
+            serial,
+            |this, serial| this.theme_manager.row_menu_closing_serial() == Some(serial),
+            |this| this.theme_manager.clear_row_menu_closing(),
+        );
+    }
+
+    /// Arm the single `CLOSE_MS` deadline for the Proxies row-menu fade-out
+    /// ghost (same contract as [`Self::sync_known_hosts_menu_fade`]).
+    pub(crate) fn sync_proxies_menu_fade(&mut self, cx: &mut Context<Self>) {
+        if self.state.settings.reduce_motion {
+            self.proxies.clear_row_menu_closing();
+            self.proxies_menu_close_task = None;
+            self.proxies_menu_close_serial = 0;
+            return;
+        }
+        let Some(serial) = self.proxies.row_menu_closing_serial() else {
+            return;
+        };
+        Self::arm_menu_close_timer(
+            cx,
+            &mut self.proxies_menu_close_task,
+            &mut self.proxies_menu_close_serial,
+            serial,
+            |this, serial| this.proxies.row_menu_closing_serial() == Some(serial),
+            |this| this.proxies.clear_row_menu_closing(),
+        );
+    }
+
+    /// Arm the single `CLOSE_MS` deadline for the Private Keys row-menu
+    /// fade-out ghost (same contract as [`Self::sync_known_hosts_menu_fade`]).
+    pub(crate) fn sync_private_keys_menu_fade(&mut self, cx: &mut Context<Self>) {
+        if self.state.settings.reduce_motion {
+            self.private_keys.clear_row_menu_closing();
+            self.private_keys_menu_close_task = None;
+            self.private_keys_menu_close_serial = 0;
+            return;
+        }
+        let Some(serial) = self.private_keys.row_menu_closing_serial() else {
+            return;
+        };
+        Self::arm_menu_close_timer(
+            cx,
+            &mut self.private_keys_menu_close_task,
+            &mut self.private_keys_menu_close_serial,
+            serial,
+            |this, serial| this.private_keys.row_menu_closing_serial() == Some(serial),
+            |this| this.private_keys.clear_row_menu_closing(),
+        );
+    }
+
+    /// Arm the single `CLOSE_MS` timer for a menu fade-out ghost identified by
+    /// `serial`. An already armed timer for the same serial is kept; a new
+    /// serial replaces the stored task (dropping the old timer). At the
+    /// deadline `drop_ghost` runs only while `is_current` still reports the
+    /// same serial, so a newer close / reopened menu is never disturbed.
+    fn arm_menu_close_timer(
+        cx: &mut Context<Self>,
+        task: &mut Option<Task<()>>,
+        armed_serial: &mut u64,
+        serial: u64,
+        is_current: fn(&Self, u64) -> bool,
+        drop_ghost: fn(&mut Self),
+    ) {
+        if *armed_serial == serial && task.is_some() {
+            return;
+        }
+        *armed_serial = serial;
+        *task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(motion::close_duration())
+                .await;
+            this.update(cx, |this, cx| {
+                if is_current(this, serial) {
+                    drop_ghost(this);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Render one popup layer (top menu or context menu) above the shell.
+    ///
+    /// `PopupMotion::Open` paints the live menu: transparent click-outside
+    /// scrim plus the interactive card, entering with a pure opacity fade.
+    /// `PopupMotion::Closing(serial)` paints only the last snapshot of a
+    /// logically closed menu — no scrim, no listeners, no occluder, no
+    /// accessibility nodes — fading opacity `1 → 0` over `CLOSE_MS`. Top menus
+    /// leave the menu bar uncovered so another title can be clicked to switch
+    /// menus.
+    #[allow(clippy::too_many_arguments)]
     fn popup_layer(
         theme: &Theme,
-        state: &ShellState,
         popup: &PopupMenu,
+        items: &[MenuItem],
         viewport_w: f32,
         viewport_h: f32,
         selected_index: usize,
-        terminal_link: Option<&str>,
+        motion: PopupMotion,
+        reduce_motion: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let (items, prefix, anchor_x, anchor_y, scrim_top, width) = match popup {
-            PopupMenu::Top { menu, anchor_x } => {
-                let items = build_top_menu(*menu, state);
-                (items, "top", *anchor_x, MENU_BAR_H + 2.0, MENU_BAR_H, 236.0)
+        let interactive = matches!(motion, PopupMotion::Open);
+        let (prefix, anchor_x, anchor_y, scrim_top, width) = match popup {
+            PopupMenu::Top { anchor_x, .. } => {
+                ("top", *anchor_x, MENU_BAR_H + 2.0, MENU_BAR_H, 236.0)
             }
             PopupMenu::Tab {
-                tab_id,
-                anchor_x,
-                anchor_y,
-            } => (
-                build_tab_context_menu(tab_id, state),
-                "tab",
-                *anchor_x,
-                *anchor_y,
-                0.0,
-                236.0,
-            ),
-            PopupMenu::Terminal { anchor_x, anchor_y } => (
-                build_terminal_context_menu_with_link(state, terminal_link),
-                "terminal",
-                *anchor_x,
-                *anchor_y,
-                0.0,
-                224.0,
-            ),
-            PopupMenu::SessionsRoot { anchor_x, anchor_y } => (
-                build_sessions_context_menu(&SessionMenuTarget::Root, state),
-                "sessions-root",
-                *anchor_x,
-                *anchor_y,
-                0.0,
-                236.0,
-            ),
+                anchor_x, anchor_y, ..
+            } => ("tab", *anchor_x, *anchor_y, 0.0, 236.0),
+            PopupMenu::Terminal { anchor_x, anchor_y } => {
+                ("terminal", *anchor_x, *anchor_y, 0.0, 224.0)
+            }
+            PopupMenu::SessionsRoot { anchor_x, anchor_y } => {
+                ("sessions-root", *anchor_x, *anchor_y, 0.0, 236.0)
+            }
             PopupMenu::SessionsFolder {
-                id,
-                name,
-                anchor_x,
-                anchor_y,
-            } => (
-                build_sessions_context_menu(
-                    &SessionMenuTarget::Folder {
-                        id: id.clone(),
-                        name: name.clone(),
-                    },
-                    state,
-                ),
-                "sessions-folder",
-                *anchor_x,
-                *anchor_y,
-                0.0,
-                236.0,
-            ),
+                anchor_x, anchor_y, ..
+            } => ("sessions-folder", *anchor_x, *anchor_y, 0.0, 236.0),
             PopupMenu::SessionsSession {
-                id,
-                name,
-                anchor_x,
-                anchor_y,
-            } => (
-                build_sessions_context_menu(
-                    &SessionMenuTarget::Session {
-                        id: id.clone(),
-                        name: name.clone(),
-                    },
-                    state,
-                ),
-                "sessions-session",
-                *anchor_x,
-                *anchor_y,
-                0.0,
-                236.0,
-            ),
+                anchor_x, anchor_y, ..
+            } => ("sessions-session", *anchor_x, *anchor_y, 0.0, 236.0),
             PopupMenu::Panel {
-                panel,
-                anchor_x,
-                anchor_y,
-            } => (
-                build_panel_context_menu(*panel, state),
-                "panel",
-                *anchor_x,
-                *anchor_y,
-                0.0,
-                236.0,
-            ),
+                anchor_x, anchor_y, ..
+            } => ("panel", *anchor_x, *anchor_y, 0.0, 236.0),
         };
 
         // Estimate the card height from the same row metrics used below, then
@@ -8414,11 +8685,29 @@ impl ShellView {
                 }),
             );
 
+        let card_id = match motion {
+            PopupMotion::Open => SharedString::from("popup-card"),
+            PopupMotion::Closing(serial) => {
+                SharedString::from(format!("popup-card-closing-{serial}"))
+            }
+        };
         let mut card = div()
-            .id("popup-card")
-            .accessibility_id("popup-card")
-            .role(Role::Menu)
-            .occlude()
+            .id(card_id)
+            // Only the live menu is exposed to assistive tech and hit-testing;
+            // the fade-out ghost is pure paint (no occluder, no listeners).
+            .when(interactive, |el| {
+                el.accessibility_id("popup-card")
+                    .role(Role::Menu)
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+            })
             .absolute()
             .left(px(left))
             .top(px(top))
@@ -8431,19 +8720,11 @@ impl ShellView {
             .border_color(theme.menu_border)
             .bg(theme.menu_bg)
             .shadow_lg()
-            .text_xs()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            );
+            .text_xs();
 
         // B6: one deterministic access-key letter per row, shown as a small
         // chip and used by `handle_popup_mnemonic_key`.
-        let mnemonics = accessibility::menu_item_mnemonics(&items);
+        let mnemonics = accessibility::menu_item_mnemonics(items);
         for (index, item) in items.iter().enumerate() {
             if item.separator {
                 card = card.child(
@@ -8463,31 +8744,60 @@ impl ShellView {
             // AccessKit exposure from the tested model: MenuItem /
             // MenuItemCheckBox, localized label, hint (+ shortcut) as
             // description, wired shortcut and toggled state.
-            let a11y = accessibility::menu_row_a11y(item, index, selected_index, &items);
+            let a11y = accessibility::menu_row_a11y(item, index, selected_index, items);
             let row_role = a11y.as_ref().map(|a| a.role).unwrap_or(Role::MenuItem);
             let row_disabled = a11y.as_ref().is_some_and(|a| a.disabled);
             let row_label = a11y
                 .as_ref()
                 .map(|a| a.label.clone())
                 .unwrap_or_else(|| SharedString::from(item.localized_label()));
+            let row_id = if interactive {
+                SharedString::from(format!("menu-{prefix}-item-{index}"))
+            } else {
+                SharedString::from(format!("menu-closing-{prefix}-item-{index}"))
+            };
             let mut row = div()
-                .id(SharedString::from(format!("menu-{prefix}-item-{index}")))
-                .accessibility_id(SharedString::from(format!("menu-{prefix}-item-{index}")))
-                .role(row_role)
-                .aria_label(row_label)
-                // S4: real disabled semantics. Menu rows use the vendored GPUI
-                // `aria_disabled` builder -> AccessKit `set_disabled()` -> UIA
-                // `IsEnabled = false`. Disabled rows stay in the tree with
-                // their reason as the accessible description; they expose no
-                // click listener and are never selected/highlighted.
-                .aria_disabled(row_disabled)
-                // E4: menu rows deliberately expose no `aria-selected` — an
-                // AccessKit node with `selected` is a selection item, not an
-                // invocable one, so UIA `InvokePattern.Invoke()` would not be
-                // offered for rows. The roving keyboard highlight is visual
-                // and announced through the hint footer; `Invoke` now works on
-                // every enabled row (checkbox rows expose Toggle, disabled rows
-                // are `IsEnabled=false` and refuse the action).
+                .id(row_id)
+                // Only the live menu row is interactive / exposed to
+                // assistive tech. The fade-out ghost keeps the same visuals
+                // but has no a11y node, hover, tooltip or listeners.
+                .when(interactive, |el| {
+                    let el = el
+                        .accessibility_id(SharedString::from(format!("menu-{prefix}-item-{index}")))
+                        .role(row_role)
+                        .aria_label(row_label)
+                        // S4: real disabled semantics. Menu rows use the vendored GPUI
+                        // `aria_disabled` builder -> AccessKit `set_disabled()` -> UIA
+                        // `IsEnabled = false`. Disabled rows stay in the tree with
+                        // their reason as the accessible description; they expose no
+                        // click listener and are never selected/highlighted.
+                        .aria_disabled(row_disabled)
+                        // E4: menu rows deliberately expose no `aria-selected` — an
+                        // AccessKit node with `selected` is a selection item, not an
+                        // invocable one, so UIA `InvokePattern.Invoke()` would not be
+                        // offered for rows. The roving keyboard highlight is visual
+                        // and announced through the hint footer; `Invoke` now works on
+                        // every enabled row (checkbox rows expose Toggle, disabled rows
+                        // are `IsEnabled=false` and refuse the action).
+                        .on_mouse_move(cx.listener(move |this, _ev, _window, cx| {
+                            if this.popup_selection != index {
+                                this.popup_selection = index;
+                                cx.notify();
+                            }
+                        }));
+                    let el = match a11y.as_ref().and_then(|a| a.description.clone()) {
+                        Some(description) => el.aria_description(description),
+                        None => el,
+                    };
+                    let el = match a11y.as_ref().and_then(|a| a.key_shortcut.clone()) {
+                        Some(shortcut) => el.aria_keyshortcuts(shortcut),
+                        None => el,
+                    };
+                    match a11y.as_ref().and_then(|a| a.toggled) {
+                        Some(toggled) => el.aria_toggled(toggled),
+                        None => el,
+                    }
+                })
                 .flex()
                 .flex_row()
                 .items_center()
@@ -8497,27 +8807,12 @@ impl ShellView {
                 .w_full()
                 .px_2()
                 .rounded_md()
-                .on_mouse_move(cx.listener(move |this, _ev, _window, cx| {
-                    if this.popup_selection != index {
-                        this.popup_selection = index;
-                        cx.notify();
-                    }
-                }))
                 .when(selected, |el| el.bg(theme.selection_bg))
                 .text_color(if enabled {
                     theme.text_primary
                 } else {
                     theme.text_disabled
                 });
-            if let Some(description) = a11y.as_ref().and_then(|a| a.description.clone()) {
-                row = row.aria_description(description);
-            }
-            if let Some(shortcut) = a11y.as_ref().and_then(|a| a.key_shortcut.clone()) {
-                row = row.aria_keyshortcuts(shortcut);
-            }
-            if let Some(toggled) = a11y.as_ref().and_then(|a| a.toggled) {
-                row = row.aria_toggled(toggled);
-            }
             if let Some(checked) = item.checked {
                 row = row.child(
                     div()
@@ -8549,7 +8844,7 @@ impl ShellView {
                         .child(shortcut),
                 );
             }
-            if enabled {
+            if interactive && enabled {
                 row = row
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.menu_hover_bg))
@@ -8565,8 +8860,11 @@ impl ShellView {
             // Real delayed hover tooltip (native GPUI overlay, 400 ms): the
             // localized hint for every row, including disabled reasons. The
             // selected-row footer above stays as the keyboard-navigation hint.
-            if let Some(tip) = accessibility::item_tooltip(item) {
-                row = accessibility::with_tooltip(row, tip, theme);
+            // The fade-out ghost gets no tooltip (it is non-interactive).
+            if interactive {
+                if let Some(tip) = accessibility::item_tooltip(item) {
+                    row = accessibility::with_tooltip(row, tip, theme);
+                }
             }
             card = card.child(row);
         }
@@ -8587,28 +8885,44 @@ impl ShellView {
         }
 
         // Task-88 / motion: every popup/context menu (menu bar top menus,
-        // right-click on tabs / terminal / sessions / panel headers) fades +
-        // rises 4 px in over 140 ms (ease-out-quint). The key carries the popup
-        // kind and its anchor: a fresh open or a re-anchored menu replays the
-        // enter, while re-renders of the same open menu (keyboard/mouse
-        // selection moving) keep the key and continue the same animation.
-        // `[ui] reduce_motion` mounts the card untouched.
-        let card = motion::enter(
-            card,
-            motion::enter_id(format!(
-                "popup-open-{prefix}-{:.0}-{:.0}",
-                anchor_x, anchor_y
-            )),
-            state.settings.reduce_motion,
-            motion::EnterKind::Popup,
-        );
+        // right-click on tabs / terminal / sessions / panel headers) is a pure
+        // opacity fade — no rise, no slide, no scale. A fresh open or a
+        // re-anchored menu replays the 140 ms fade-in; re-renders of the same
+        // open menu (keyboard/mouse selection moving) keep the key and
+        // continue the same animation. A logically closed menu keeps painting
+        // its last snapshot (non-interactive, see `PopupMotion::Closing`) and
+        // fades opacity 1 → 0 over CLOSE_MS. `[ui] reduce_motion` mounts the
+        // card untouched and skips the fade-out ghost entirely.
+        let card = match motion {
+            PopupMotion::Open => motion::fade_popup_in(
+                card,
+                motion::enter_id(format!(
+                    "popup-open-{prefix}-{:.0}-{:.0}",
+                    anchor_x, anchor_y
+                )),
+                reduce_motion,
+            ),
+            PopupMotion::Closing(serial) => motion::fade_popup_out(
+                card,
+                motion::enter_id(format!(
+                    "popup-close-{prefix}-{:.0}-{:.0}-{serial}",
+                    anchor_x, anchor_y
+                )),
+                reduce_motion,
+            ),
+        };
 
-        div()
-            .id("popup-layer")
-            .absolute()
-            .inset_0()
-            .child(scrim)
-            .child(card)
+        let layer_id = match motion {
+            PopupMotion::Open => SharedString::from("popup-layer"),
+            PopupMotion::Closing(serial) => {
+                SharedString::from(format!("popup-closing-layer-{serial}"))
+            }
+        };
+        let mut layer = div().id(layer_id).absolute().inset_0();
+        if interactive {
+            layer = layer.child(scrim);
+        }
+        layer.child(card)
     }
 
     /// Local text prompt for Saved Sessions operations: new folder at the
@@ -9336,16 +9650,28 @@ impl ShellView {
         }
         let status_display = status.display_status_text();
         if !status_display.is_empty() {
-            left = left.child(
+            left = left.child(accessibility::with_tooltip(
                 div()
+                    .id("status-bar-display")
                     .min_w_0()
                     .truncate()
                     .text_color(theme.text_secondary)
-                    .child(SharedString::from(status_display)),
+                    .child(SharedString::from(status_display.clone())),
+                SharedString::from(status_display),
+                theme,
+            ));
+        }
+        let mut right = div().flex().flex_row().items_center().gap_3().flex_none();
+        // Live selection readout on the right, independent of the transient
+        // Host status sentence so dragging never overwrites or flickers it.
+        if let Some(selection_summary) = status.selection_summary_text() {
+            right = right.child(
+                div()
+                    .flex_none()
+                    .text_color(theme.text_secondary)
+                    .child(SharedString::from(selection_summary)),
             );
         }
-
-        let mut right = div().flex().flex_row().items_center().gap_3().flex_none();
         // N9 Sync Input chip: `SYNC → n targets` / paused copy + one-shot
         // notice; a click sends the real Host `stop_input_sync_command` (stop
         // the group, or dismiss a residual notice when inactive).
@@ -10192,6 +10518,79 @@ mod tests {
                 ))));
         }
         assert!(ShellView::popup_items_for(None, &state).is_empty());
+    }
+
+    /// Top-menu hover switching only reacts while a *different* Top menu is
+    /// open: no popup or a context menu never switches, hovering the open
+    /// title is a no-op, and hovering another title targets that title.
+    #[test]
+    fn top_menu_hover_switch_only_targets_another_title_while_a_top_menu_is_open() {
+        assert_eq!(top_menu_hover_switch_target(None, TopMenu::Edit), None);
+        let terminal = PopupMenu::Terminal {
+            anchor_x: 40.0,
+            anchor_y: 80.0,
+        };
+        assert_eq!(
+            top_menu_hover_switch_target(Some(&terminal), TopMenu::Edit),
+            None
+        );
+        let file = PopupMenu::Top {
+            menu: TopMenu::File,
+            anchor_x: 12.0,
+        };
+        assert_eq!(
+            top_menu_hover_switch_target(Some(&file), TopMenu::File),
+            None
+        );
+        for menu in TopMenu::ALL {
+            let expected = (menu != TopMenu::File).then_some(menu);
+            assert_eq!(top_menu_hover_switch_target(Some(&file), menu), expected);
+        }
+    }
+
+    /// Clicking the menu bar's blank area dismisses only Top menus; context
+    /// menus rely on their full-window scrim.
+    #[test]
+    fn menu_bar_blank_click_only_dismisses_top_menus() {
+        assert!(!menu_bar_blank_click_dismisses(None));
+        assert!(menu_bar_blank_click_dismisses(Some(&PopupMenu::Top {
+            menu: TopMenu::View,
+            anchor_x: 0.0,
+        })));
+        for popup in [
+            PopupMenu::Tab {
+                tab_id: "tab-1".to_owned(),
+                anchor_x: 1.0,
+                anchor_y: 2.0,
+            },
+            PopupMenu::Terminal {
+                anchor_x: 1.0,
+                anchor_y: 2.0,
+            },
+            PopupMenu::SessionsRoot {
+                anchor_x: 1.0,
+                anchor_y: 2.0,
+            },
+            PopupMenu::SessionsFolder {
+                id: "folder-1".to_owned(),
+                name: "Work".to_owned(),
+                anchor_x: 1.0,
+                anchor_y: 2.0,
+            },
+            PopupMenu::SessionsSession {
+                id: "saved-1".to_owned(),
+                name: "Prod".to_owned(),
+                anchor_x: 1.0,
+                anchor_y: 2.0,
+            },
+            PopupMenu::Panel {
+                panel: DockPanel::Sessions,
+                anchor_x: 1.0,
+                anchor_y: 2.0,
+            },
+        ] {
+            assert!(!menu_bar_blank_click_dismisses(Some(&popup)), "{popup:?}");
+        }
     }
 
     /// The tab Rename... action is view-local when dispatched: opening it has

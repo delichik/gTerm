@@ -807,6 +807,30 @@ impl SessionRuntime {
             .unwrap_or_default()
     }
 
+    /// Characters and display rows covered by the current terminal selection.
+    ///
+    /// * Characters are the Unicode scalar count of the exact text
+    ///   [`Self::terminal_selection_text`] returns (trailing blanks trimmed per
+    ///   logical line, soft-wrapped rows joined without a newline, hard line
+    ///   breaks counted as `\n` characters).
+    /// * Rows are the display/grid rows of the normalized selection range,
+    ///   inclusive: blank rows and each soft-wrapped row count as one row.
+    /// * `None` when there is no active selection (same truth as
+    ///   [`Self::terminal_selection_active`]). A multi-cell range over blank
+    ///   cells is still a selection and reports `(0, rows)`.
+    #[must_use]
+    pub fn terminal_selection_summary(&self) -> Option<(usize, usize)> {
+        if !self.terminal_selection_active() {
+            return None;
+        }
+        let selection = self.selection?;
+        let characters = selection
+            .copy_text_absolute(&self.terminal_grid)
+            .chars()
+            .count();
+        Some((characters, selection.display_line_count()))
+    }
+
     /// Viewport coordinates of the cursor when it actually appears in the
     /// current viewport (`viewport_offset == 0`, terminal DECTCEM cursor
     /// display enabled, and cursor within non-empty grid bounds).
@@ -1443,6 +1467,63 @@ mod tests {
             .contains("test-shell resized to 64x20"));
     }
 
+    /// End-to-end Host data flow for the reported bottom-dock bug: 30 rows
+    /// with 10 lines of output, a prompt/cursor on row 10 and blank rows below
+    /// shrink to 20 rows. The render snapshot handed to the Shell must carry
+    /// exactly 20 rows, with all 10 lines and the prompt still on top and the
+    /// remaining rows blank (no collapse to the cursor line).
+    #[test]
+    fn bottom_dock_shrink_keeps_output_and_snapshots_the_smaller_grid() {
+        let mut runtime = SessionRuntime::draft(1);
+        runtime
+            .resize_shell_pty(20, 30)
+            .expect("seed a 30-row grid");
+        let mut output = String::new();
+        for index in 0..10 {
+            output.push_str(&format!("line {index}\r\n"));
+        }
+        output.push_str("$ ");
+        runtime
+            .terminal_parser
+            .advance(&mut runtime.terminal_grid, output.as_bytes());
+        assert_eq!(runtime.terminal_grid.rows, 30);
+        assert_eq!(runtime.terminal_grid.cursor_row, 10);
+        assert_eq!(runtime.terminal_grid.scrollback_len(), 0);
+
+        // Bottom dock opens: the viewport shrinks 30 -> 20 rows.
+        runtime.resize_shell_pty(20, 20).expect("shrink");
+
+        assert_eq!(runtime.terminal_grid.columns, 20);
+        assert_eq!(runtime.terminal_grid.rows, 20);
+        assert_eq!(runtime.terminal_grid.scrollback_len(), 0);
+        assert_eq!(runtime.terminal_grid.cursor_row, 10);
+        let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
+        assert_eq!(
+            snapshot.lines.len(),
+            20,
+            "the renderer must receive the shrunk row count"
+        );
+        for (index, line) in snapshot.lines.iter().enumerate().take(10) {
+            assert_eq!(cells_text(line), format!("line {index}"));
+        }
+        assert_eq!(cells_text(&snapshot.lines[10]), "$");
+        for (row, line) in snapshot.lines.iter().enumerate().skip(11) {
+            assert_eq!(cells_text(line), "", "row {row} stays blank");
+        }
+        assert_eq!(snapshot.cursor, Some((2, 10)));
+
+        // Closing the dock restores 30 rows with the same content on top.
+        runtime.resize_shell_pty(20, 30).expect("grow");
+        let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
+        assert_eq!(snapshot.lines.len(), 30);
+        for (index, line) in snapshot.lines.iter().enumerate().take(10) {
+            assert_eq!(cells_text(line), format!("line {index}"));
+        }
+        assert_eq!(cells_text(&snapshot.lines[10]), "$");
+        assert_eq!(cells_text(&snapshot.lines[29]), "");
+        assert_eq!(snapshot.cursor, Some((2, 10)));
+    }
+
     #[test]
     fn scrollback_offsets_clamp_and_drive_the_render_snapshot() {
         let mut runtime = runtime_with_output(10, 2, "one\ntwo\nthree\nfour");
@@ -1497,6 +1578,95 @@ mod tests {
         assert_eq!(selection.start, GridPoint { column: 0, row: 0 });
         assert_eq!(selection.end.row, 1);
         assert_eq!(selection.end.column, 9);
+    }
+
+    #[test]
+    fn terminal_selection_summary_counts_characters_and_display_rows() {
+        let mut runtime = runtime_with_output(10, 2, "one\ntwo\nthree\nfour");
+        // No selection yet: no summary (the status chip stays hidden).
+        assert_eq!(runtime.terminal_selection_summary(), None);
+
+        // Single-line drag: three characters on one display row.
+        runtime.begin_terminal_selection(GridPoint { column: 0, row: 1 });
+        assert_eq!(runtime.terminal_selection_summary(), None);
+        runtime.update_terminal_selection(GridPoint { column: 2, row: 1 });
+        assert_eq!(runtime.terminal_selection_text(), "two");
+        assert_eq!(runtime.terminal_selection_summary(), Some((3, 1)));
+
+        // Multi-line drag across scrollback + viewport: the newline characters
+        // are part of the copied text, so "two\nthree\nfo" is 12 characters on
+        // three inclusive display rows (the end column is inclusive: 0..=1).
+        runtime.begin_terminal_selection(GridPoint { column: 0, row: 1 });
+        runtime.update_terminal_selection(GridPoint { column: 1, row: 3 });
+        assert_eq!(runtime.terminal_selection_text(), "two\nthree\nfo");
+        assert_eq!(
+            runtime.terminal_selection_summary(),
+            Some((runtime.terminal_selection_text().chars().count(), 3))
+        );
+        assert_eq!(runtime.terminal_selection_summary(), Some((12, 3)));
+        // A finished drag keeps the same summary.
+        runtime.finish_terminal_selection();
+        assert_eq!(runtime.terminal_selection_summary(), Some((12, 3)));
+
+        // A plain click clears the selection: the summary disappears again.
+        runtime.begin_terminal_selection(GridPoint { column: 1, row: 1 });
+        assert_eq!(runtime.terminal_selection_summary(), None);
+        runtime.update_terminal_selection(GridPoint { column: 1, row: 1 });
+        runtime.finish_terminal_selection();
+        assert_eq!(runtime.terminal_selection_summary(), None);
+
+        // Word selection: one row, the word's character count.
+        assert!(runtime.select_word_at(GridPoint { column: 2, row: 0 }));
+        assert_eq!(runtime.terminal_selection_summary(), Some((3, 1)));
+    }
+
+    #[test]
+    fn terminal_selection_summary_counts_blank_and_soft_wrapped_rows() {
+        // Row 0 "one", row 1 blank, row 2 "three", row 3 "four".
+        let mut runtime = runtime_with_output(10, 4, "one\n\nthree\nfour");
+
+        // Selecting row 0 through row 2 includes the blank middle row: the
+        // copied text has an empty line, and the row count includes it.
+        runtime.begin_terminal_selection(GridPoint { column: 0, row: 0 });
+        runtime.update_terminal_selection(GridPoint { column: 2, row: 2 });
+        assert_eq!(runtime.terminal_selection_text(), "one\n\nthr");
+        assert_eq!(runtime.terminal_selection_summary(), Some((8, 3)));
+
+        // Selecting only the blank row is still a real multi-cell selection:
+        // zero characters but one display row.
+        runtime.begin_terminal_selection(GridPoint { column: 0, row: 1 });
+        runtime.update_terminal_selection(GridPoint { column: 9, row: 1 });
+        assert!(runtime.terminal_selection_active());
+        assert_eq!(runtime.terminal_selection_text(), "");
+        assert_eq!(runtime.terminal_selection_summary(), Some((0, 1)));
+
+        // A single blank cell is not an active selection (same rule as
+        // `terminal_selection_active`), so there is no summary.
+        runtime.begin_terminal_selection(GridPoint { column: 4, row: 1 });
+        runtime.update_terminal_selection(GridPoint { column: 4, row: 1 });
+        runtime.finish_terminal_selection();
+        assert_eq!(runtime.terminal_selection_summary(), None);
+
+        // Soft-wrapped logical line: triple-click selects all three display
+        // rows; the copied text joins them without newlines (25 characters).
+        let mut wrapped = runtime_with_output(10, 2, "abcdefghijklmnopqrstuvwxy");
+        assert_eq!(wrapped.terminal_grid.scrollback_len(), 1);
+        assert!(wrapped.select_line_at(GridPoint { column: 2, row: 2 }));
+        assert_eq!(
+            wrapped.terminal_selection_text(),
+            "abcdefghijklmnopqrstuvwxy"
+        );
+        assert_eq!(wrapped.terminal_selection_summary(), Some((25, 3)));
+
+        // Select-all includes scrollback + viewport rows.
+        let all = wrapped.select_all_terminal();
+        assert!(all);
+        let rows = wrapped.terminal_grid.total_lines();
+        let characters = wrapped.terminal_selection_text().chars().count();
+        assert_eq!(
+            wrapped.terminal_selection_summary(),
+            Some((characters, rows))
+        );
     }
 
     #[test]

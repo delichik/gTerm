@@ -929,6 +929,18 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 &runtime.update_settings_sftp_show_hidden(a0),
             ))
         }
+        "update_settings_sftp_show_local_directory" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(
+                &runtime.update_settings_sftp_show_local_directory(a0),
+            ))
+        }
+        "update_settings_sftp_download_directory" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(
+                &runtime.update_settings_sftp_download_directory(&a0),
+            ))
+        }
         "update_settings_sftp_conflict_action" => {
             let a0 = arg_i32(&args, 0)?;
             Ok(projection_json(

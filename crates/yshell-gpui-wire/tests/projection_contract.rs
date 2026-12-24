@@ -9897,6 +9897,8 @@ fn terminal_scroll_geometry_and_click_policy_fields_decode_and_roundtrip() {
         "terminal_scrollback_lines": 412,
         "terminal_viewport_columns": 66,
         "terminal_viewport_rows": 37,
+        "terminal_selection_characters": 1234,
+        "terminal_selection_lines": 17,
         "settings_terminal_middle_click_index": 1,
         "settings_terminal_right_click_index": 2,
         "settings_terminal_default_click_index": 0
@@ -9906,12 +9908,16 @@ fn terminal_scroll_geometry_and_click_policy_fields_decode_and_roundtrip() {
     assert_eq!(projection.terminal_scrollback_lines, 412);
     assert_eq!(projection.terminal_viewport_columns, 66);
     assert_eq!(projection.terminal_viewport_rows, 37);
+    assert_eq!(projection.terminal_selection_characters, 1234);
+    assert_eq!(projection.terminal_selection_lines, 17);
     assert_eq!(projection.settings_terminal_middle_click_index, 1);
     assert_eq!(projection.settings_terminal_right_click_index, 2);
 
     let encoded = serde_json::to_value(&projection).expect("encode");
     assert_eq!(encoded["terminal_scroll_offset"], json!(37));
     assert_eq!(encoded["terminal_scrollback_lines"], json!(412));
+    assert_eq!(encoded["terminal_selection_characters"], json!(1234));
+    assert_eq!(encoded["terminal_selection_lines"], json!(17));
     let decoded = ShellProjection::from_value(encoded).expect("round-trip");
     assert_eq!(decoded, projection);
 
@@ -9920,6 +9926,8 @@ fn terminal_scroll_geometry_and_click_policy_fields_decode_and_roundtrip() {
     let minimal = ShellProjection::from_value(json!({})).expect("minimal projection decodes");
     assert_eq!(minimal.terminal_scroll_offset, 0);
     assert_eq!(minimal.terminal_scrollback_lines, 0);
+    assert_eq!(minimal.terminal_selection_characters, 0);
+    assert_eq!(minimal.terminal_selection_lines, 0);
     assert_eq!(minimal.settings_terminal_middle_click_index, 0);
     assert_eq!(minimal.settings_terminal_right_click_index, 0);
     // An offset without scrollback still decodes; the view hides the scrollbar
@@ -9931,4 +9939,36 @@ fn terminal_scroll_geometry_and_click_policy_fields_decode_and_roundtrip() {
     .expect("stale offset decodes");
     assert_eq!(stale.terminal_scroll_offset, 9);
     assert_eq!(stale.terminal_scrollback_lines, 0);
+}
+
+#[test]
+fn sftp_local_directory_visibility_and_download_settings_decode_with_safe_defaults() {
+    // Older Host payloads do not carry the field: the local pane stays visible.
+    let minimal = ShellProjection::from_value(json!({})).expect("minimal projection decodes");
+    assert!(minimal.sftp_show_local_directory);
+    assert!(!minimal.settings_sftp_show_local_directory);
+    assert_eq!(minimal.settings_sftp_download_directory_text, "");
+
+    let projection = ShellProjection::from_value(json!({
+        "sftp_show_local_directory": false,
+        "settings_sftp_show_local_directory": false,
+        "settings_sftp_download_directory_text": "D:\\Downloads\\yshell"
+    }))
+    .expect("SFTP directory settings decode");
+    assert!(!projection.sftp_show_local_directory);
+    assert!(!projection.settings_sftp_show_local_directory);
+    assert_eq!(
+        projection.settings_sftp_download_directory_text,
+        "D:\\Downloads\\yshell"
+    );
+
+    let encoded = serde_json::to_value(&projection).expect("encode");
+    assert_eq!(encoded["sftp_show_local_directory"], json!(false));
+    assert_eq!(encoded["settings_sftp_show_local_directory"], json!(false));
+    assert_eq!(
+        encoded["settings_sftp_download_directory_text"],
+        json!("D:\\Downloads\\yshell")
+    );
+    let decoded = ShellProjection::from_value(encoded).expect("round-trip");
+    assert_eq!(decoded, projection);
 }

@@ -14,20 +14,24 @@
 //!   / `Keyboard-interactive`), Password (masked, `Stored password` hint),
 //!   managed-key list + legacy key hint + masked passphrase, the Auth Test
 //!   result banner (`hint` / `loaded` / `success` / `failed`).
-//! * **Login Script** — Inherit bar, step list (`editor_login_steps`) with
-//!   selection, add Keys / add Wait, edit / duplicate / move up / move down /
-//!   delete; the Host-projected step sub-dialog (`editor_login_step_*`) edits
-//!   name, raw Keys, the tokens checkbox and Wait millis and saves through
-//!   `save_editor_login_step` / `cancel_editor_login_step`.
+//! * **Login Script** — Inherit bar, icon-only Add Keys / Add Wait toolbar
+//!   (tooltip + accessible label) and the Host-projected step list
+//!   (`editor_login_steps`) with selection and a row right-click context menu
+//!   (Edit / Duplicate / Move Up / Move Down / Move to Top / Move to Bottom /
+//!   Delete). The Host-projected step sub-dialog (`editor_login_step_*`)
+//!   edits name, raw Keys, the tokens checkbox and Wait millis and saves
+//!   through `save_editor_login_step` / `cancel_editor_login_step`.
 //! * **Proxy** — Inherit bar, managed-proxy picker (`editor_proxy_option_labels`
 //!   / `editor_proxy_option_index`; `no-proxy` -> `set_editor_proxy_mode_none`,
 //!   any profile -> `select_editor_proxy([index - 1])`), selected detail,
 //!   missing-proxy warning and legacy-proxy read-only summary.
-//! * **Tunnels** — Inherit bar, tunnel list (`editor_tunnels`) with selection,
-//!   add / edit / duplicate / delete / clear; the Host-projected tunnel
-//!   sub-dialog (`editor_tunnel_dialog_*`) edits Name, Type (local / remote /
-//!   dynamic), Bind host / port, Destination host / port and On connect, and
-//!   saves through `save_editor_tunnel_dialog` / `cancel_editor_tunnel_dialog`.
+//! * **Tunnels** — Inherit bar, icon-only Add Tunnel + Clear Tunnels toolbar
+//!   and the Host-projected tunnel list (`editor_tunnels`) with selection and
+//!   a row right-click context menu (Edit / Duplicate / Delete); the
+//!   Host-projected tunnel sub-dialog (`editor_tunnel_dialog_*`) edits Name,
+//!   Type (local / remote / dynamic), Bind host / port, Destination host /
+//!   port and On connect, and saves through `save_editor_tunnel_dialog` /
+//!   `cancel_editor_tunnel_dialog`.
 //! * **Appearance** — Inherit bar, color-scheme chooser
 //!   (`select_editor_scheme_index` + font preset via `select_editor_font_index`),
 //!   tri-state Appearance and Terminal rows (`editor_appearance_fields` /
@@ -133,8 +137,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, Context, Div, FontWeight, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, Rgba, Role, SharedString, Stateful, Window,
+    div, prelude::*, px, AnyElement, Context, Div, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, Rgba, Role, ScrollEvent, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::ShellProjection;
 
@@ -1704,6 +1708,8 @@ pub enum EditorKeyIntent {
     SaveLoginDialog,
     CancelTunnelDialog,
     SaveTunnelDialog,
+    /// A row context menu is open: Esc closes only the menu.
+    DismissRowMenu,
 }
 
 /// The focusables of the active context (sub-dialog first, else section).
@@ -2281,7 +2287,17 @@ pub fn editor_key_intent(
         return EditorKeyIntent::Ignore;
     }
 
-    // 3. Dead keys / compose starts follow the auth dialogs / Quick Connect.
+    // 3. An open row context menu owns the keyboard: Esc only closes the
+    //    menu; every other key (dead keys included) is swallowed.
+    if state.row_menu.is_some() {
+        return if is_escape {
+            EditorKeyIntent::DismissRowMenu
+        } else {
+            EditorKeyIntent::Ignore
+        };
+    }
+
+    // 4. Dead keys / compose starts follow the auth dialogs / Quick Connect.
     if prefer_character {
         return match quick_connect_prefer_text(true, mods.control, mods.alt, key_char) {
             Some(Some(text)) => EditorKeyIntent::Append(text.to_owned()),
@@ -2293,7 +2309,7 @@ pub fn editor_key_intent(
     let login_visible = view.login_step_dialog_visible;
     let tunnel_visible = view.tunnel_dialog_visible;
 
-    // 4. Modifier chords. Ctrl+V pastes into a text focus; Alt+Up/Down on the
+    // 5. Modifier chords. Ctrl+V pastes into a text focus; Alt+Up/Down on the
     //    Login Script list reorders the selected step.
     if mods.alt && !mods.control && !mods.platform && !login_visible && !tunnel_visible {
         if view.section() == EditorSection::LoginScript && (is_up || is_down) {
@@ -2332,7 +2348,7 @@ pub fn editor_key_intent(
         return EditorKeyIntent::Ignore;
     }
 
-    // 5. Login Script step sub-dialog owns the keyboard.
+    // 6. Login Script step sub-dialog owns the keyboard.
     if login_visible {
         if is_escape {
             return EditorKeyIntent::CancelLoginDialog;
@@ -2386,7 +2402,7 @@ pub fn editor_key_intent(
         return EditorKeyIntent::Ignore;
     }
 
-    // 6. Tunnel sub-dialog owns the keyboard.
+    // 7. Tunnel sub-dialog owns the keyboard.
     if tunnel_visible {
         if is_escape {
             return EditorKeyIntent::CancelTunnelDialog;
@@ -2449,7 +2465,7 @@ pub fn editor_key_intent(
         return EditorKeyIntent::Ignore;
     }
 
-    // 7. Main editor.
+    // 8. Main editor.
     if is_escape {
         return EditorKeyIntent::CloseRequest;
     }
@@ -2906,6 +2922,22 @@ fn login_move_down_action(selected: i32, len: usize) -> Option<ShellAction> {
     (index + 1 < len).then(|| login_move_action(selected, selected + 1))
 }
 
+/// `(from, to)` for moving the selected step to the top, when possible.
+fn login_move_to_top_action(selected: i32, len: usize) -> Option<ShellAction> {
+    let index = usize::try_from(selected).ok()?;
+    (index > 0 && index < len).then(|| login_move_action(selected, 0))
+}
+
+/// `(from, to)` for moving the selected step to the bottom, when possible.
+fn login_move_to_bottom_action(selected: i32, len: usize) -> Option<ShellAction> {
+    let index = usize::try_from(selected).ok()?;
+    if index + 1 >= len {
+        return None;
+    }
+    let to = i32::try_from(len - 1).ok()?;
+    Some(login_move_action(selected, to))
+}
+
 fn login_save_dialog_action() -> ShellAction {
     editor_action("save_editor_login_step")
 }
@@ -2963,6 +2995,188 @@ fn tunnel_save_dialog_action() -> ShellAction {
 
 fn tunnel_cancel_dialog_action() -> ShellAction {
     editor_action("cancel_editor_tunnel_dialog")
+}
+
+// ---- Row context menu (Login Script steps / tunnels) ----------------------
+
+/// Which list a Session Editor row context menu belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorRowMenuList {
+    Login,
+    Tunnel,
+}
+
+impl EditorRowMenuList {
+    /// The editor section that owns this list.
+    #[must_use]
+    pub fn section(self) -> EditorSection {
+        match self {
+            Self::Login => EditorSection::LoginScript,
+            Self::Tunnel => EditorSection::Tunnels,
+        }
+    }
+
+    fn len(self, view: &SessionEditorView) -> usize {
+        match self {
+            Self::Login => view.login_steps.len(),
+            Self::Tunnel => view.tunnels.len(),
+        }
+    }
+
+    fn selected(self, view: &SessionEditorView) -> i32 {
+        match self {
+            Self::Login => view.selected_login_step,
+            Self::Tunnel => view.selected_tunnel,
+        }
+    }
+
+    /// `(width, estimated height)` of the menu in logical pixels, used to keep
+    /// the pointer-anchored menu inside the viewport.
+    fn menu_size(self) -> (f32, f32) {
+        match self {
+            Self::Login => (200.0, 260.0),
+            Self::Tunnel => (180.0, 120.0),
+        }
+    }
+}
+
+/// One row's identity snapshot (kind, name, detail/route) captured when the
+/// menu opens. Login steps / tunnels are Host-indexed (no stable ids on the
+/// wire), so the content is checked again before any menu action runs and a
+/// stale menu can never act on a different row.
+pub type EditorRowSignature = (String, String, String);
+
+/// Local row context-menu state: the right-clicked row and the pointer anchor
+/// in window space. Pointer-only; Esc / an outside click dismiss it without
+/// touching the Host.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorRowMenu {
+    pub list: EditorRowMenuList,
+    pub index: i32,
+    pub row_signature: EditorRowSignature,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+}
+
+/// Actions offered by a Session Editor row context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorRowMenuAction {
+    Edit,
+    Duplicate,
+    MoveUp,
+    MoveDown,
+    MoveToTop,
+    MoveToBottom,
+    Delete,
+}
+
+/// Identity snapshot of the row at `index`, or `None` when out of bounds.
+fn editor_row_menu_signature(
+    view: &SessionEditorView,
+    list: EditorRowMenuList,
+    index: usize,
+) -> Option<EditorRowSignature> {
+    match list {
+        EditorRowMenuList::Login => view
+            .login_steps
+            .get(index)
+            .map(|row| (row.kind.clone(), row.name.clone(), row.detail.clone())),
+        EditorRowMenuList::Tunnel => view
+            .tunnels
+            .get(index)
+            .map(|row| (row.kind.clone(), row.name.clone(), row.route.clone())),
+    }
+}
+
+/// Whether one row-menu action is currently allowed for the right-clicked row.
+///
+/// Right-click selects the row through the Host first; an action only enables
+/// once the projected section, row content, bounds and Host selection all
+/// still match the menu target and no save / sub-dialog layer is active. Move
+/// actions additionally require a real move target.
+#[must_use]
+pub fn editor_row_menu_enabled(
+    view: &SessionEditorView,
+    pending: bool,
+    menu: &EditorRowMenu,
+    action: EditorRowMenuAction,
+) -> bool {
+    if pending
+        || !view.visible
+        || view.section() != menu.list.section()
+        || view.login_step_dialog_visible
+        || view.tunnel_dialog_visible
+        || view.discard_visible()
+    {
+        return false;
+    }
+    let Ok(index) = usize::try_from(menu.index) else {
+        return false;
+    };
+    let len = menu.list.len(view);
+    if index >= len
+        || menu.list.selected(view) != menu.index
+        || editor_row_menu_signature(view, menu.list, index).as_ref() != Some(&menu.row_signature)
+    {
+        return false;
+    }
+    match menu.list {
+        EditorRowMenuList::Login => match action {
+            EditorRowMenuAction::Edit
+            | EditorRowMenuAction::Duplicate
+            | EditorRowMenuAction::Delete => true,
+            EditorRowMenuAction::MoveUp | EditorRowMenuAction::MoveToTop => index > 0,
+            EditorRowMenuAction::MoveDown | EditorRowMenuAction::MoveToBottom => index + 1 < len,
+        },
+        EditorRowMenuList::Tunnel => matches!(
+            action,
+            EditorRowMenuAction::Edit
+                | EditorRowMenuAction::Duplicate
+                | EditorRowMenuAction::Delete
+        ),
+    }
+}
+
+/// Host actions for one row-menu item on the right-clicked row. Empty when
+/// the action is not currently allowed; every action reuses the existing
+/// per-row Host calls and the pending guard is unchanged.
+pub fn editor_row_menu_actions(
+    view: &SessionEditorView,
+    pending: bool,
+    menu: &EditorRowMenu,
+    action: EditorRowMenuAction,
+) -> Vec<ShellAction> {
+    if !editor_row_menu_enabled(view, pending, menu, action) {
+        return Vec::new();
+    }
+    let index = menu.index;
+    let len = menu.list.len(view);
+    let host_action = match (menu.list, action) {
+        (EditorRowMenuList::Login, EditorRowMenuAction::Edit) => Some(login_edit_action(index)),
+        (EditorRowMenuList::Login, EditorRowMenuAction::Duplicate) => {
+            Some(login_duplicate_action(index))
+        }
+        (EditorRowMenuList::Login, EditorRowMenuAction::Delete) => Some(login_delete_action(index)),
+        (EditorRowMenuList::Login, EditorRowMenuAction::MoveUp) => login_move_up_action(index, len),
+        (EditorRowMenuList::Login, EditorRowMenuAction::MoveDown) => {
+            login_move_down_action(index, len)
+        }
+        (EditorRowMenuList::Login, EditorRowMenuAction::MoveToTop) => {
+            login_move_to_top_action(index, len)
+        }
+        (EditorRowMenuList::Login, EditorRowMenuAction::MoveToBottom) => {
+            login_move_to_bottom_action(index, len)
+        }
+        (EditorRowMenuList::Tunnel, EditorRowMenuAction::Edit) => Some(tunnel_edit_action(index)),
+        (EditorRowMenuList::Tunnel, EditorRowMenuAction::Duplicate) => {
+            Some(tunnel_duplicate_action(index))
+        }
+        (EditorRowMenuList::Tunnel, EditorRowMenuAction::Delete) => {
+            Some(tunnel_delete_action(index))
+        }
+        _ => None,
+    };
+    host_action.into_iter().collect()
 }
 
 // ---- Appearance / theme / icon actions ------------------------------------
@@ -3366,6 +3580,17 @@ pub struct SessionEditorState {
     pub login: LoginStepBuffers,
     /// Tunnel sub-dialog buffers.
     pub tunnel: TunnelBuffers,
+    /// Open row context menu (right-clicked Login Script step / tunnel).
+    pub row_menu: Option<EditorRowMenu>,
+    /// Snapshot of the row menu that just closed, kept only for the
+    /// `CLOSE_MS` opacity fade-out. `row_menu` is already `None`; the ghost is
+    /// non-interactive and never receives input.
+    pub row_menu_closing: Option<EditorRowMenu>,
+    /// Monotonic id for each row-menu fade-out (fresh animation key + stale
+    /// timer guard).
+    pub row_menu_close_serial: u64,
+    /// Serial whose detached `CLOSE_MS` cleanup timer is already armed.
+    pub row_menu_fade_armed: u64,
     /// Whether the previous `sync` saw the modal open (and initialized the
     /// buffers from the Host projection).
     pub rendered_open: bool,
@@ -3422,6 +3647,10 @@ impl Default for SessionEditorState {
             text_caret_focus: None,
             login: LoginStepBuffers::default(),
             tunnel: TunnelBuffers::default(),
+            row_menu: None,
+            row_menu_closing: None,
+            row_menu_close_serial: 0,
+            row_menu_fade_armed: 0,
             rendered_open: false,
             login_dialog_open: false,
             tunnel_dialog_open: false,
@@ -3460,12 +3689,45 @@ impl std::fmt::Debug for SessionEditorState {
             .field("save_mode", &self.save_mode)
             .field("save_error", &self.save_error)
             .field("login_keys", &login_keys)
+            .field("row_menu", &self.row_menu)
+            .field("row_menu_closing", &self.row_menu_closing)
             .field("dialog_error", &self.dialog_error)
             .finish()
     }
 }
 
 impl SessionEditorState {
+    /// Close the row menu logically while keeping its last geometry as the
+    /// non-interactive fade-out ghost for `CLOSE_MS`. Closing an already closed
+    /// menu does not restart the fade.
+    pub fn close_row_menu(&mut self) {
+        if let Some(menu) = self.row_menu.take() {
+            self.row_menu_close_serial = self.row_menu_close_serial.wrapping_add(1);
+            self.row_menu_closing = Some(menu);
+        }
+    }
+
+    /// Open the row menu for one Login Script step / tunnel row, replacing (and
+    /// snapshotting for its fade-out ghost) any menu that is already open.
+    pub fn open_row_menu(&mut self, menu: EditorRowMenu) {
+        self.close_row_menu();
+        self.row_menu = Some(menu);
+    }
+
+    /// Serial of the fade-out ghost whose `CLOSE_MS` deadline should be
+    /// armed, if any.
+    #[must_use]
+    pub fn row_menu_closing_serial(&self) -> Option<u64> {
+        self.row_menu_closing
+            .is_some()
+            .then_some(self.row_menu_close_serial)
+    }
+
+    /// Drop the fade-out ghost (deadline reached, reduce_motion or fresh open).
+    pub fn clear_row_menu_closing(&mut self) {
+        self.row_menu_closing = None;
+    }
+
     /// Synchronize the local state with the Host projection.
     ///
     /// * `visible == false` — the modal is closed (saved, discarded or never
@@ -3512,6 +3774,8 @@ impl SessionEditorState {
             self.login_dialog_open = view.login_step_dialog_visible;
             self.tunnel_dialog_open = view.tunnel_dialog_visible;
             self.theme_text = None;
+            self.row_menu = None;
+            self.row_menu_closing = None;
             self.focus = EditorFocus::None;
             self.dialog_error = None;
             self.dialog_status_baseline = None;
@@ -3571,6 +3835,7 @@ impl SessionEditorState {
         self.rendered_inherit_auth = view.inherit_auth;
 
         self.normalize_focus(view);
+        self.prune_row_menu(view);
     }
 
     /// Clear every buffer and transient flag (modal closed).
@@ -3589,6 +3854,8 @@ impl SessionEditorState {
         self.text_caret_focus = None;
         self.login = LoginStepBuffers::default();
         self.tunnel = TunnelBuffers::default();
+        self.row_menu = None;
+        self.row_menu_closing = None;
         self.rendered_open = false;
         self.rendered_target = None;
         self.login_dialog_open = false;
@@ -3602,6 +3869,28 @@ impl SessionEditorState {
         self.save_error = None;
         self.dialog_status_baseline = None;
         self.dialog_error = None;
+    }
+
+    /// Drop an open row context menu once its target row, section or layer no
+    /// longer matches the projection (section switch, Host-side list edit,
+    /// sub-dialog / discard layer opening, pending save, modal close).
+    fn prune_row_menu(&mut self, view: &SessionEditorView) {
+        let Some(menu) = self.row_menu.as_ref() else {
+            return;
+        };
+        let keep = !self.save_pending
+            && view.visible
+            && view.section() == menu.list.section()
+            && !view.login_step_dialog_visible
+            && !view.tunnel_dialog_visible
+            && !view.discard_visible()
+            && usize::try_from(menu.index).ok().is_some_and(|index| {
+                editor_row_menu_signature(view, menu.list, index).as_ref()
+                    == Some(&menu.row_signature)
+            });
+        if !keep {
+            self.close_row_menu();
+        }
     }
 
     // ---- focus management -------------------------------------------------
@@ -4128,6 +4417,156 @@ fn editor_button(
     }
     // E4: delayed hover hint mirrors the localized accessible label.
     accessibility::with_tooltip(button.child(label), SharedString::from(label), theme)
+}
+
+/// Square icon-only toolbar button (icon + localized tooltip / accessible
+/// name). Row-level actions live in the row context menu; the toolbar only
+/// carries list-level actions.
+#[allow(clippy::too_many_arguments)]
+fn editor_icon_button(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    kind: EditorButtonKind,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let label = editor_tr(label);
+    let (bg, fg, hover_bg) = match kind {
+        EditorButtonKind::Primary => (theme.accent, theme.accent_text, theme.accent_hover),
+        EditorButtonKind::Secondary => (
+            theme.control_bg,
+            theme.text_secondary,
+            theme.control_hover_bg,
+        ),
+        EditorButtonKind::Critical => (
+            theme.control_bg,
+            theme.critical,
+            theme.critical.opacity(0.12),
+        ),
+    };
+    let mut button = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_disabled(!enabled)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(28.0))
+        .rounded_md()
+        .bg(bg)
+        .child(icons::icon(icon_name, icons::ICON_MD, fg));
+    if enabled {
+        button = button
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        button = button.opacity(0.5).cursor_not_allowed();
+    }
+    // E4: delayed hover hint mirrors the localized accessible label.
+    accessibility::with_tooltip(button, SharedString::from(label), theme)
+}
+
+/// One item of the floating Session Editor row context menu. Leading icons are
+/// optional so the move actions keep the label column aligned without an
+/// unrelated glyph; the destructive Delete item uses the critical tone.
+/// `interactive == false` builds the non-interactive fade-out ghost: same
+/// visuals, no listeners / accessibility nodes / hover cursor.
+#[allow(clippy::too_many_arguments)]
+fn editor_menu_item(
+    id: &'static str,
+    icon_name: Option<&'static str>,
+    label: &'static str,
+    danger: bool,
+    enabled: bool,
+    interactive: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let label = editor_tr(label);
+    let element_id: SharedString = if interactive {
+        SharedString::from(id)
+    } else {
+        SharedString::from(format!("session-editor-menu-closing-{id}"))
+    };
+    let label_color = if !enabled {
+        theme.text_muted
+    } else if danger {
+        theme.critical
+    } else {
+        theme.text_primary
+    };
+    let icon_color = if !enabled {
+        theme.text_muted
+    } else if danger {
+        theme.critical
+    } else {
+        theme.text_secondary
+    };
+    let mut item = div()
+        .id(element_id)
+        .when(interactive, |el| {
+            el.role(Role::MenuItem)
+                .aria_label(label)
+                .aria_disabled(!enabled)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .h(px(28.0))
+        .px_2()
+        .rounded_sm()
+        .text_xs()
+        .text_color(label_color);
+    item = match icon_name {
+        Some(icon_name) => item.child(icons::icon(icon_name, icons::ICON_SM, icon_color)),
+        None => item.child(
+            div()
+                .flex_none()
+                .w(px(icons::ICON_SM))
+                .h(px(icons::ICON_SM)),
+        ),
+    };
+    item = item.child(div().flex_1().min_w_0().whitespace_normal().child(label));
+    if enabled {
+        if interactive {
+            item = item
+                .cursor_pointer()
+                .hover(move |style| style.bg(theme.hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        on_click(this, window, cx);
+                    }),
+                );
+        }
+    } else {
+        item = item.opacity(0.45);
+        if interactive {
+            item = item.cursor_not_allowed();
+        }
+    }
+    item
+}
+
+/// Hairline divider between row-menu groups.
+fn editor_menu_separator(theme: &Theme) -> Div {
+    div().h(px(1.0)).w_full().my_1().bg(theme.border)
 }
 
 /// A form row: fixed-width label column (with a critical `*` for required
@@ -5218,6 +5657,128 @@ impl ShellView {
         self.session_editor_emit(tunnel_clear_action(), window, cx);
     }
 
+    // ---- Row context menu --------------------------------------------------
+
+    /// Right-click on a Login Script step / tunnel row: open the local row
+    /// context menu at the pointer and select that row through the Host
+    /// (`select_editor_login_step` / `select_editor_tunnel`) when it is not
+    /// selected yet. The menu itself never mutates Host state.
+    fn session_editor_open_row_menu(
+        &mut self,
+        list: EditorRowMenuList,
+        index: i32,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.state().editor.clone();
+        if self.session_editor.save_pending
+            || !view.visible
+            || view.section() != list.section()
+            || view.login_step_dialog_visible
+            || view.tunnel_dialog_visible
+            || view.discard_visible()
+        {
+            return;
+        }
+        let Ok(position) = usize::try_from(index) else {
+            return;
+        };
+        let Some(row_signature) = editor_row_menu_signature(&view, list, position) else {
+            return;
+        };
+        // Keep the pointer-anchored menu inside the viewport (8 px margin).
+        let viewport = window.viewport_size();
+        let (width, height) = list.menu_size();
+        let anchor_x = anchor_x
+            .min((viewport.width.as_f32() - width - 8.0).max(8.0))
+            .max(8.0);
+        let anchor_y = anchor_y
+            .min((viewport.height.as_f32() - height - 8.0).max(8.0))
+            .max(8.0);
+        self.session_editor.open_row_menu(EditorRowMenu {
+            list,
+            index,
+            row_signature,
+            anchor_x,
+            anchor_y,
+        });
+        // Right-click selects the row through the Host first; menu actions
+        // stay disabled until that selection is projected back.
+        match list {
+            EditorRowMenuList::Login => {
+                if view.selected_login_step != index {
+                    self.session_editor_select_login_step(index, window, cx);
+                }
+            }
+            EditorRowMenuList::Tunnel => {
+                if view.selected_tunnel != index {
+                    self.session_editor_select_tunnel(index, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Execute one row context-menu action for the right-clicked row. The
+    /// target (section, index, row content, Host selection) is validated
+    /// against the latest projection before any existing Host action is
+    /// dispatched; pending / confirmation guards are unchanged.
+    fn session_editor_row_menu_action(
+        &mut self,
+        action: EditorRowMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_editor.row_menu.is_none() {
+            return;
+        }
+        self.session_editor.close_row_menu();
+        let Some(menu) = self.session_editor.row_menu_closing.clone() else {
+            return;
+        };
+        cx.notify();
+        let view = self.state().editor.clone();
+        let pending = self.session_editor.save_pending;
+        for host_action in editor_row_menu_actions(&view, pending, &menu, action) {
+            self.session_editor_emit(host_action, window, cx);
+        }
+    }
+
+    /// Arm the `CLOSE_MS` deadline for the row-menu fade-out ghost. The menu is
+    /// already logically closed (`row_menu` is `None`); this only drops the
+    /// non-interactive snapshot at the deadline. A new close gets a fresh
+    /// serial; `reduce_motion` drops the snapshot immediately.
+    fn sync_session_editor_row_menu_fade(&mut self, cx: &mut Context<Self>) {
+        let reduce_motion = self.state().settings.reduce_motion;
+        if reduce_motion {
+            self.session_editor.clear_row_menu_closing();
+            self.session_editor.row_menu_fade_armed = 0;
+            return;
+        }
+        let Some(serial) = self.session_editor.row_menu_closing_serial() else {
+            return;
+        };
+        if self.session_editor.row_menu_fade_armed == serial {
+            return;
+        }
+        self.session_editor.row_menu_fade_armed = serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::view::motion::close_duration())
+                .await;
+            this.update(cx, |this, cx| {
+                if this.session_editor.row_menu_closing_serial() == Some(serial) {
+                    this.session_editor.clear_row_menu_closing();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Cycle the tunnel dialog kind by `delta` and focus the Kind control.
     fn session_editor_cycle_tunnel_kind(
         &mut self,
@@ -5497,6 +6058,12 @@ impl ShellView {
     ) {
         match intent {
             EditorKeyIntent::Ignore => {}
+            EditorKeyIntent::DismissRowMenu => {
+                if self.session_editor.row_menu.is_some() {
+                    self.session_editor.close_row_menu();
+                    cx.notify();
+                }
+            }
             EditorKeyIntent::CloseRequest => self.session_editor_request_close(window, cx),
             EditorKeyIntent::CancelDiscard => self.session_editor_cancel_discard(window, cx),
             EditorKeyIntent::Save => self.session_editor_begin_save(window, cx),
@@ -6574,8 +7141,9 @@ impl ShellView {
         nav
     }
 
-    /// Login Script section: Inherit bar, toolbar (add Keys / Wait; edit,
-    /// duplicate, move up/down, delete) and the Host-projected step list.
+    /// Login Script section: Inherit bar, icon-only Add Keys / Add Wait
+    /// toolbar and the Host-projected step list. Row-level actions (edit,
+    /// duplicate, reorder, delete) live in the row right-click context menu.
     fn session_editor_login_section(
         &self,
         view: &SessionEditorView,
@@ -6583,13 +7151,7 @@ impl ShellView {
         cx: &mut Context<ShellView>,
     ) -> Div {
         let pending = self.session_editor.save_pending;
-        let len = view.login_steps.len();
-        let selected = view.selected_login_step();
-        let selected_usize = selected.map(|(index, _)| index);
-        let sel_index = selected.map(|(index, _)| index as i32).unwrap_or(-1);
-        let can_edit = !pending && selected.is_some();
-        let can_up = can_edit && sel_index > 0;
-        let can_down = can_edit && (sel_index + 1) < len as i32;
+        let selected_usize = view.selected_login_step().map(|(index, _)| index);
 
         let mut col = div().flex().flex_col().gap_3().w_full().flex_none();
         col = col.child(self.session_editor_inherit_bar(
@@ -6605,8 +7167,9 @@ impl ShellView {
             .gap_1p5()
             .w_full()
             .flex_none()
-            .child(editor_button(
+            .child(editor_icon_button(
                 "session-editor-login-add-keys",
+                "terminal",
                 "Add Keys",
                 EditorButtonKind::Primary,
                 !pending,
@@ -6616,8 +7179,9 @@ impl ShellView {
                     this.session_editor_add_login_step(EditorLoginStepKind::Keys, window, cx)
                 },
             ))
-            .child(editor_button(
+            .child(editor_icon_button(
                 "session-editor-login-add-wait",
+                "pause",
                 "Add Wait",
                 EditorButtonKind::Secondary,
                 !pending,
@@ -6625,60 +7189,6 @@ impl ShellView {
                 cx,
                 |this, window, cx| {
                     this.session_editor_add_login_step(EditorLoginStepKind::Wait, window, cx)
-                },
-            ))
-            .child(div().flex_1().min_w_0())
-            .child(editor_button(
-                "session-editor-login-edit",
-                "Edit",
-                EditorButtonKind::Secondary,
-                can_edit,
-                theme,
-                cx,
-                move |this, window, cx| this.session_editor_edit_login_step(sel_index, window, cx),
-            ))
-            .child(editor_button(
-                "session-editor-login-duplicate",
-                "Duplicate",
-                EditorButtonKind::Secondary,
-                can_edit,
-                theme,
-                cx,
-                move |this, window, cx| {
-                    this.session_editor_duplicate_login_step(sel_index, window, cx)
-                },
-            ))
-            .child(editor_button(
-                "session-editor-login-up",
-                "Move Up",
-                EditorButtonKind::Secondary,
-                can_up,
-                theme,
-                cx,
-                move |this, window, cx| {
-                    this.session_editor_move_login_step_up(sel_index, len, window, cx)
-                },
-            ))
-            .child(editor_button(
-                "session-editor-login-down",
-                "Move Down",
-                EditorButtonKind::Secondary,
-                can_down,
-                theme,
-                cx,
-                move |this, window, cx| {
-                    this.session_editor_move_login_step_down(sel_index, len, window, cx)
-                },
-            ))
-            .child(editor_button(
-                "session-editor-login-delete",
-                "Delete",
-                EditorButtonKind::Secondary,
-                can_edit,
-                theme,
-                cx,
-                move |this, window, cx| {
-                    this.session_editor_delete_login_step(sel_index, window, cx)
                 },
             ));
 
@@ -6747,6 +7257,20 @@ impl ShellView {
                             } else if !row_selected {
                                 this.session_editor_select_login_step(index_i32, window, cx);
                             }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.session_editor_open_row_menu(
+                                EditorRowMenuList::Login,
+                                index_i32,
+                                ev.position.x.as_f32(),
+                                ev.position.y.as_f32(),
+                                window,
+                                cx,
+                            );
                         }),
                     )
                     .child(
@@ -6905,8 +7429,9 @@ impl ShellView {
         col
     }
 
-    /// Tunnels section: Inherit bar, toolbar (add / edit / duplicate / delete /
-    /// clear) and the Host-projected tunnel list.
+    /// Tunnels section: Inherit bar, icon-only Add Tunnel + Clear Tunnels
+    /// toolbar and the Host-projected tunnel list. Row-level actions (edit,
+    /// duplicate, delete) live in the row right-click context menu.
     fn session_editor_tunnels_section(
         &self,
         view: &SessionEditorView,
@@ -6915,10 +7440,7 @@ impl ShellView {
     ) -> Div {
         let pending = self.session_editor.save_pending;
         let len = view.tunnels.len();
-        let selected = view.selected_tunnel();
-        let selected_usize = selected.map(|(index, _)| index);
-        let sel_index = selected.map(|(index, _)| index as i32).unwrap_or(-1);
-        let can_edit = !pending && selected.is_some();
+        let selected_usize = view.selected_tunnel().map(|(index, _)| index);
 
         let mut col = div().flex().flex_col().gap_3().w_full().flex_none();
         col = col.child(self.session_editor_inherit_bar(
@@ -6934,8 +7456,9 @@ impl ShellView {
             .gap_1p5()
             .w_full()
             .flex_none()
-            .child(editor_button(
+            .child(editor_icon_button(
                 "session-editor-tunnel-add",
+                "plus",
                 "Add Tunnel",
                 EditorButtonKind::Primary,
                 !pending,
@@ -6943,38 +7466,12 @@ impl ShellView {
                 cx,
                 |this, window, cx| this.session_editor_add_tunnel(window, cx),
             ))
-            .child(editor_button(
-                "session-editor-tunnel-edit",
-                "Edit",
-                EditorButtonKind::Secondary,
-                can_edit,
-                theme,
-                cx,
-                move |this, window, cx| this.session_editor_edit_tunnel(sel_index, window, cx),
-            ))
-            .child(editor_button(
-                "session-editor-tunnel-duplicate",
-                "Duplicate",
-                EditorButtonKind::Secondary,
-                can_edit,
-                theme,
-                cx,
-                move |this, window, cx| this.session_editor_duplicate_tunnel(sel_index, window, cx),
-            ))
-            .child(editor_button(
-                "session-editor-tunnel-delete",
-                "Delete",
-                EditorButtonKind::Secondary,
-                can_edit,
-                theme,
-                cx,
-                move |this, window, cx| this.session_editor_delete_tunnel(sel_index, window, cx),
-            ))
             .child(div().flex_1().min_w_0())
-            .child(editor_button(
+            .child(editor_icon_button(
                 "session-editor-tunnel-clear",
+                "trash",
                 "Clear Tunnels",
-                EditorButtonKind::Secondary,
+                EditorButtonKind::Critical,
                 !pending && len > 0,
                 theme,
                 cx,
@@ -7044,6 +7541,20 @@ impl ShellView {
                             } else if !row_selected {
                                 this.session_editor_select_tunnel(index_i32, window, cx);
                             }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.session_editor_open_row_menu(
+                                EditorRowMenuList::Tunnel,
+                                index_i32,
+                                ev.position.x.as_f32(),
+                                ev.position.y.as_f32(),
+                                window,
+                                cx,
+                            );
                         }),
                     )
                     .child(editor_tag(
@@ -8344,6 +8855,9 @@ impl ShellView {
         if !self.state().editor.visible {
             return None;
         }
+        // Arm (or clear) the fade-out ghost's deadline before snapshotting the
+        // state for this frame.
+        self.sync_session_editor_row_menu_fade(cx);
         // Resolve a pending save / sub-dialog error from the latest Host status
         // text / timeout before rendering (never assumes success).
         let status_text = self.state().status.status_text.clone();
@@ -8490,7 +9004,272 @@ impl ShellView {
         if view.discard_visible() {
             layer = layer.child(self.session_editor_discard_layer(theme, cx));
         }
+        // Local row context menu (Login Script step / tunnel). Painted above
+        // the card and never while a Host sub-dialog or the discard
+        // confirmation owns the layer.
+        let reduce_motion = self.state().settings.reduce_motion;
+        let row_menu_closing = self.session_editor.row_menu_closing.clone();
+        let row_menu_close_serial = self.session_editor.row_menu_close_serial;
+        if let Some(closing) = row_menu_closing.as_ref() {
+            // Fade-out ghost of the menu that just closed: card only (no scrim
+            // / listeners / occluder / a11y), pure opacity 1 → 0 over
+            // CLOSE_MS, painted below any newly opened menu and never above a
+            // Host sub-dialog / discard layer.
+            if !reduce_motion
+                && !view.tunnel_dialog_visible
+                && !view.login_step_dialog_visible
+                && !view.discard_visible()
+            {
+                layer = layer.child(self.session_editor_row_menu(
+                    &view,
+                    closing,
+                    theme,
+                    Some(row_menu_close_serial),
+                    cx,
+                ));
+            }
+        }
+        if let Some(menu) = self.session_editor.row_menu.clone() {
+            if !view.tunnel_dialog_visible
+                && !view.login_step_dialog_visible
+                && !view.discard_visible()
+                && view.section() == menu.list.section()
+            {
+                // Clicking outside dismisses the menu without touching the
+                // editor behind. Left / middle clicks and wheel scrolling are
+                // swallowed here. Right-click is deliberately NOT swallowed:
+                // it closes this menu and falls through to the row under the
+                // pointer, so right-clicking another row replaces the target
+                // in one gesture (elsewhere the menu simply closes).
+                let scrim = div()
+                    .id("session-editor-row-menu-scrim")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _window, cx| {
+                            cx.stop_propagation();
+                            if this.session_editor.row_menu.is_some() {
+                                this.session_editor.close_row_menu();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|this, _ev, _window, cx| {
+                            cx.stop_propagation();
+                            if this.session_editor.row_menu.is_some() {
+                                this.session_editor.close_row_menu();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _ev, _window, cx| {
+                            if this.session_editor.row_menu.is_some() {
+                                this.session_editor.close_row_menu();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_scroll(cx.listener(|_this, _ev: &ScrollEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }));
+                layer = layer
+                    .child(scrim)
+                    .child(self.session_editor_row_menu(&view, &menu, theme, None, cx));
+            }
+        }
         Some(layer)
+    }
+
+    /// Floating row context menu for the right-clicked Login Script step or
+    /// tunnel. Every item reuses the existing per-row Host call; the pending
+    /// guard and selection echo are unchanged.
+    ///
+    /// `closing_serial == None` builds the live menu: occluder, item listeners
+    /// and an opacity-only fade-in (140 ms, no travel / scale).
+    /// `Some(serial)` builds the non-interactive fade-out ghost of a logically
+    /// closed menu: same visuals, no occluder / listeners / accessibility
+    /// nodes, fading opacity 1 → 0 over `CLOSE_MS` with a fresh animation key
+    /// per close.
+    fn session_editor_row_menu(
+        &self,
+        view: &SessionEditorView,
+        menu: &EditorRowMenu,
+        theme: &Theme,
+        closing_serial: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let interactive = closing_serial.is_none();
+        let pending = self.session_editor.save_pending;
+        let enabled =
+            |action: EditorRowMenuAction| editor_row_menu_enabled(view, pending, menu, action);
+        let width = match menu.list {
+            EditorRowMenuList::Login => 200.0,
+            EditorRowMenuList::Tunnel => 180.0,
+        };
+        let mut card = div()
+            .id(if interactive {
+                "session-editor-row-menu"
+            } else {
+                "session-editor-row-menu-closing"
+            })
+            .when(interactive, |el| {
+                el.role(Role::Menu)
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+            })
+            .absolute()
+            .left(px(menu.anchor_x))
+            .top(px(menu.anchor_y))
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.menu_border)
+            .bg(theme.menu_bg)
+            .shadow_lg()
+            .child(editor_menu_item(
+                "session-editor-menu-edit",
+                Some("edit"),
+                "Edit",
+                false,
+                enabled(EditorRowMenuAction::Edit),
+                interactive,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.session_editor_row_menu_action(EditorRowMenuAction::Edit, window, cx)
+                },
+            ))
+            .child(editor_menu_item(
+                "session-editor-menu-duplicate",
+                Some("copy"),
+                "Duplicate",
+                false,
+                enabled(EditorRowMenuAction::Duplicate),
+                interactive,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.session_editor_row_menu_action(EditorRowMenuAction::Duplicate, window, cx)
+                },
+            ));
+        if menu.list == EditorRowMenuList::Login {
+            card = card
+                .child(editor_menu_separator(theme))
+                .child(editor_menu_item(
+                    "session-editor-menu-move-up",
+                    None,
+                    "Move Up",
+                    false,
+                    enabled(EditorRowMenuAction::MoveUp),
+                    interactive,
+                    theme,
+                    cx,
+                    |this, window, cx| {
+                        this.session_editor_row_menu_action(EditorRowMenuAction::MoveUp, window, cx)
+                    },
+                ))
+                .child(editor_menu_item(
+                    "session-editor-menu-move-down",
+                    None,
+                    "Move Down",
+                    false,
+                    enabled(EditorRowMenuAction::MoveDown),
+                    interactive,
+                    theme,
+                    cx,
+                    |this, window, cx| {
+                        this.session_editor_row_menu_action(
+                            EditorRowMenuAction::MoveDown,
+                            window,
+                            cx,
+                        )
+                    },
+                ))
+                .child(editor_menu_item(
+                    "session-editor-menu-move-top",
+                    None,
+                    "Move to Top",
+                    false,
+                    enabled(EditorRowMenuAction::MoveToTop),
+                    interactive,
+                    theme,
+                    cx,
+                    |this, window, cx| {
+                        this.session_editor_row_menu_action(
+                            EditorRowMenuAction::MoveToTop,
+                            window,
+                            cx,
+                        )
+                    },
+                ))
+                .child(editor_menu_item(
+                    "session-editor-menu-move-bottom",
+                    None,
+                    "Move to Bottom",
+                    false,
+                    enabled(EditorRowMenuAction::MoveToBottom),
+                    interactive,
+                    theme,
+                    cx,
+                    |this, window, cx| {
+                        this.session_editor_row_menu_action(
+                            EditorRowMenuAction::MoveToBottom,
+                            window,
+                            cx,
+                        )
+                    },
+                ));
+        }
+        card = card
+            .child(editor_menu_separator(theme))
+            .child(editor_menu_item(
+                "session-editor-menu-delete",
+                Some("trash"),
+                "Delete",
+                true,
+                enabled(EditorRowMenuAction::Delete),
+                interactive,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.session_editor_row_menu_action(EditorRowMenuAction::Delete, window, cx)
+                },
+            ));
+        let reduce_motion = self.state().settings.reduce_motion;
+        match closing_serial {
+            // Menus only fade in (opacity, 140 ms), never slide / rise / scale.
+            // The key carries the close serial, so replacing an open menu
+            // replays the fade-in instead of reusing the old animation state.
+            None => crate::view::motion::fade_popup_in(
+                card,
+                format!(
+                    "session-editor-row-menu-fade-{}",
+                    self.session_editor.row_menu_close_serial
+                ),
+                reduce_motion,
+            ),
+            Some(serial) => crate::view::motion::fade_popup_out(
+                card,
+                crate::view::motion::enter_id(format!("session-editor-row-menu-fade-out-{serial}")),
+                reduce_motion,
+            ),
+        }
     }
 
     /// Keyboard routing while the Session Editor is visible.
@@ -9596,6 +10375,58 @@ mod tests {
         for field in EditorField::ALL {
             assert!(state.field_text(field).is_empty());
         }
+    }
+
+    #[test]
+    fn row_menu_close_keeps_a_ghost_snapshot_for_the_opacity_fade_out() {
+        let mut state = SessionEditorState::default();
+        assert_eq!(state.row_menu_closing_serial(), None);
+        let menu = EditorRowMenu {
+            list: EditorRowMenuList::Login,
+            index: 0,
+            row_signature: ("delay".to_owned(), "Delay".to_owned(), "1500".to_owned()),
+            anchor_x: 12.0,
+            anchor_y: 34.0,
+        };
+        state.open_row_menu(menu.clone());
+        assert_eq!(state.row_menu.as_ref(), Some(&menu));
+        assert!(state.row_menu_closing.is_none());
+
+        state.close_row_menu();
+        assert!(state.row_menu.is_none(), "the logical menu is closed");
+        assert_eq!(state.row_menu_closing.as_ref(), Some(&menu));
+        let serial = state.row_menu_closing_serial().expect("close serial");
+        // Closing an already closed menu does not restart the fade.
+        state.close_row_menu();
+        assert_eq!(state.row_menu_closing_serial(), Some(serial));
+
+        // Replacing an open menu keeps the old one as the fade-out ghost and
+        // gets a fresh serial for the new fade.
+        state.open_row_menu(menu.clone());
+        let other = EditorRowMenu {
+            list: EditorRowMenuList::Tunnel,
+            index: 1,
+            row_signature: (
+                "local".to_owned(),
+                "Postgres".to_owned(),
+                "127.0.0.1:5432".to_owned(),
+            ),
+            anchor_x: 90.0,
+            anchor_y: 90.0,
+        };
+        state.open_row_menu(other.clone());
+        assert_eq!(state.row_menu.as_ref(), Some(&other));
+        assert_eq!(state.row_menu_closing.as_ref(), Some(&menu));
+        assert!(state.row_menu_closing_serial().expect("new serial") > serial);
+
+        // Deadline reached drops the ghost; a closed modal drops any leftover.
+        state.clear_row_menu_closing();
+        assert!(state.row_menu_closing.is_none());
+        assert_eq!(state.row_menu_closing_serial(), None);
+        state.close_row_menu();
+        assert!(state.row_menu_closing.is_some());
+        state.sync(&SessionEditorView::default());
+        assert!(state.row_menu_closing.is_none());
     }
 
     // ======================================================================

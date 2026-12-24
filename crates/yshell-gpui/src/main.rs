@@ -43,6 +43,10 @@
 //!   input the binary tells the Host `focus_window([id])` so Host tab/session
 //!   actions always target the interactive window.
 
+// GUI subsystem: never show a console window for the GPUI Shell (it has no
+// stdout CLI; its only arguments are `--config-dir` / attach protocol).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod assets;
 mod host_worker;
 mod terminal_frame;
@@ -197,6 +201,12 @@ fn host_call_for_action(action: &ShellAction) -> Option<(&'static str, Value)> {
                         HostArg::Str(value) => Value::String(value.clone()),
                         HostArg::Bool(value) => Value::Bool(*value),
                         HostArg::Int(value) => Value::from(*value),
+                        HostArg::StrList(values) => Value::Array(
+                            values
+                                .iter()
+                                .map(|value| Value::String(value.clone()))
+                                .collect(),
+                        ),
                     })
                     .collect(),
             ),
@@ -1187,19 +1197,16 @@ fn open_tool_window(
     let shared_for_build = shared.clone();
     let (min_width, min_height) = kind.min_size();
     // Task-86: content-fitted size for the surface the latest projection shows
-    // (Auth is compact per prompt kind; every other kind uses its static size).
-    let content = if kind == ToolWindowKind::Auth {
-        shared
-            .borrow()
-            .latest_projection
-            .as_ref()
-            .map(|projection| {
-                kind.content_size(&state_from_projection(projection, &ShellState::default()))
-            })
-            .unwrap_or_else(|| kind.window_size())
-    } else {
-        kind.window_size()
-    };
+    // (Auth is compact per prompt kind; Find grows for the across-tabs list;
+    // every other kind uses its static size).
+    let content = shared
+        .borrow()
+        .latest_projection
+        .as_ref()
+        .map(|projection| {
+            kind.content_size(&state_from_projection(projection, &ShellState::default()))
+        })
+        .unwrap_or_else(|| kind.window_size());
     // The vendored Windows platform expands `WindowKind::Dialog` bounds to
     // include the native titlebar/frame, so the client area equals this
     // content size (the GPUI viewport and layout match the visible client).
@@ -1210,10 +1217,14 @@ fn open_tool_window(
     // vendored Windows platform only adds WS_THICKFRAME / WS_MAXIMIZEBOX when
     // `is_resizable` is true and WS_MINIMIZEBOX only when `is_minimizable` is
     // true; `WindowKind::Dialog` also disables the active owner window while
-    // the dialog lives and re-enables + refocuses it on destroy). Modeless
-    // full-page tools (Find / Sessions Manager / Quick Commands) stay normal
-    // resizable/minimizable windows so the owner main stays usable.
+    // the dialog lives and re-enables + refocuses it on destroy).
+    //
+    // The modeless compact tools (Find / Sessions Manager / Quick Commands)
+    // keep `WindowKind::Normal` so the owner main window stays usable, but
+    // their content-sized frames are fixed too (`is_fixed_size`): no resize
+    // frame and no minimize / maximize buttons, only the native titlebar close.
     let modal = kind.is_modal();
+    let fixed = modal || kind.is_fixed_size();
     let task = app.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1225,8 +1236,8 @@ fn open_tool_window(
             } else {
                 WindowKind::Normal
             },
-            is_resizable: !modal,
-            is_minimizable: !modal,
+            is_resizable: !fixed,
+            is_minimizable: !fixed,
             ..Default::default()
         },
         move |window, cx| {
@@ -1673,24 +1684,22 @@ fn sync_tool_windows_from_projection(
             let _ = view.update(cx, |this, cx| this.set_state(state, cx));
         }
         // Task-86: content-fit the Auth window to the active prompt (compact
-        // password / taller host-key / multi-method). Resize only on a real
-        // size change so a steady projection stream never jitters the window.
-        if kind == ToolWindowKind::Auth {
-            let desired = view.read_with(&*cx, |this, _| {
-                ToolWindowKind::Auth.content_size(this.state())
+        // password / taller host-key / multi-method) and the modeless Find
+        // window to across-tabs mode (compact form / taller result list).
+        // Resize only on a real size change so a steady projection stream
+        // never jitters the window.
+        let desired = view.read_with(&*cx, |this, _| kind.content_size(this.state()));
+        let needs_resize = shared
+            .borrow()
+            .tool_windows
+            .get(&kind)
+            .is_some_and(|slot| slot.last_size != Some(desired));
+        if needs_resize {
+            let _ = handle.update(cx, |_, window, _| {
+                window.resize(size(px(desired.0), px(desired.1)));
             });
-            let needs_resize = shared
-                .borrow()
-                .tool_windows
-                .get(&kind)
-                .is_some_and(|slot| slot.last_size != Some(desired));
-            if needs_resize {
-                let _ = handle.update(cx, |_, window, _| {
-                    window.resize(size(px(desired.0), px(desired.1)));
-                });
-                if let Some(slot) = shared.borrow_mut().tool_windows.get_mut(&kind) {
-                    slot.last_size = Some(desired);
-                }
+            if let Some(slot) = shared.borrow_mut().tool_windows.get_mut(&kind) {
+                slot.last_size = Some(desired);
             }
         }
         let should_close = view.read_with(&*cx, |this, _| this.tool_should_close());
@@ -2709,6 +2718,52 @@ mod tests {
         assert_eq!(args, json!(["local-8080"]));
 
         assert!(host_call_for_action(&ShellAction::ToggleFocusMode).is_none());
+    }
+
+    /// SFTP external drag-in: `drop_on_remote(["external", index, [paths],
+    /// false, false])`. The path list must be a JSON array of strings (never a
+    /// flattened string), and the index / modifier bools must keep their JSON
+    /// types because the Host decodes `arg_i32` / `arg_bool` positionally.
+    #[test]
+    fn host_arg_str_list_maps_to_a_json_string_array() {
+        let action = ShellAction::HostUiCall {
+            method: "drop_on_remote",
+            args: vec![
+                HostArg::Str("external".to_owned()),
+                HostArg::Int(-1),
+                HostArg::StrList(vec![
+                    "C:\\work\\a.txt".to_owned(),
+                    "D:\\data\\b.bin".to_owned(),
+                ]),
+                HostArg::Bool(false),
+                HostArg::Bool(false),
+            ],
+        };
+        let (method, args) = host_call_for_action(&action).expect("drop call maps");
+        assert_eq!(method, "drop_on_remote");
+        assert_eq!(
+            args,
+            json!([
+                "external",
+                -1,
+                ["C:\\work\\a.txt", "D:\\data\\b.bin"],
+                false,
+                false
+            ])
+        );
+        let paths = args[2].as_array().expect("paths are a JSON array");
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(Value::is_string));
+        assert!(args[3].is_boolean());
+        assert!(args[4].is_boolean());
+
+        // An empty list still maps to an empty JSON array, not a missing arg.
+        let empty = ShellAction::HostUiCall {
+            method: "drop_on_remote",
+            args: vec![HostArg::StrList(Vec::new())],
+        };
+        let (_, args) = host_call_for_action(&empty).expect("empty list maps");
+        assert_eq!(args, json!([[]]));
     }
 
     /// B1 split ratio: the Host decodes `arg_i32` + `arg_f32`, so the ratio must

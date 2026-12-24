@@ -280,6 +280,26 @@ fn content_end(cells: &[TerminalCell]) -> usize {
     end
 }
 
+/// Count the contiguous blank rows at the bottom of `lines` that sit strictly
+/// below `cursor_row`.
+///
+/// A shrink can give up those rows without losing visible output or moving the
+/// cursor. Callers consume them before scrolling rows above the cursor into
+/// scrollback, so opening a bottom dock only trims the empty area below the
+/// prompt instead of pushing the visible output off the top of the screen.
+fn trailing_blank_rows_below(lines: &[Vec<TerminalCell>], cursor_row: usize) -> usize {
+    let mut blank = 0usize;
+    let mut row = lines.len();
+    while row > cursor_row.saturating_add(1) {
+        row -= 1;
+        if content_end(&lines[row]) != 0 {
+            break;
+        }
+        blank += 1;
+    }
+    blank
+}
+
 fn wrap_cells_with_ranges(
     cells: &[TerminalCell],
     width: usize,
@@ -1166,6 +1186,7 @@ impl TerminalGrid {
         };
         let target_cols = usize::from(self.columns);
         let target_rows = usize::from(self.rows);
+        let mut restored_cursor_row = main.cursor_row;
         if main.columns == self.columns && main.rows == self.rows {
             self.cells = main.cells;
             self.wrap_flags = main.wrap_flags;
@@ -1184,27 +1205,42 @@ impl TerminalGrid {
                     .map(<[TerminalCell]>::to_vec)
                     .collect()
             };
+            let mut flags = main.wrap_flags;
+            let main_rows = lines.len();
+            let main_cursor_row = usize::from(main.cursor_row).min(main_rows.saturating_sub(1));
+            let mut dropped_top = 0usize;
             if lines.len() > target_rows {
                 let extra = lines.len() - target_rows;
-                lines.drain(0..extra);
+                // The window may have been shrunk while the fullscreen app was
+                // active. Trim the restored main screen's trailing blank rows
+                // below its cursor first; only rows above the cursor that no
+                // longer fit are moved into scrollback, never silently lost.
+                let blank_below = trailing_blank_rows_below(&lines, main_cursor_row);
+                dropped_top = extra.saturating_sub(blank_below).min(main_cursor_row);
+                for _ in 0..dropped_top {
+                    let line = lines.remove(0);
+                    let wrapped_from_prev = if flags.is_empty() {
+                        false
+                    } else {
+                        flags.remove(0)
+                    };
+                    self.push_scrollback_line_with_wrap(line, wrapped_from_prev, false);
+                }
             }
             lines.resize_with(target_rows, || vec![TerminalCell::default(); target_cols]);
             for line in &mut lines {
                 normalize_line_width(line, target_cols);
             }
             self.cells = lines.into_iter().flatten().collect();
-            let mut flags = main.wrap_flags;
-            if flags.len() > target_rows {
-                let extra = flags.len() - target_rows;
-                flags.drain(0..extra);
-            }
             flags.resize(target_rows, false);
             self.wrap_flags = flags;
             self.scroll_top = 0;
             self.scroll_bottom = self.rows.saturating_sub(1);
+            restored_cursor_row =
+                u16::try_from(main_cursor_row.saturating_sub(dropped_top)).unwrap_or(u16::MAX);
         }
         self.cursor_column = main.cursor_column.min(self.columns.saturating_sub(1));
-        self.cursor_row = main.cursor_row.min(self.rows.saturating_sub(1));
+        self.cursor_row = restored_cursor_row.min(self.rows.saturating_sub(1));
         self.pending_wrap = main.pending_wrap && self.cursor_column + 1 >= self.columns;
         self.saved_cursor = main.saved_cursor;
         self.modes.alternate_screen = false;
@@ -1428,6 +1464,10 @@ impl TerminalGrid {
 
     /// Resize the screen while keeping the visible content and scrollback.
     ///
+    /// When the screen shrinks, trailing blank rows below the cursor are
+    /// dropped first; only when those cannot absorb the whole shrink are rows
+    /// above the cursor moved into scrollback (keeping the cursor on screen).
+    ///
     /// When `wrap_on_resize` is enabled and `columns > 0`, historical scrollback
     /// and visible rows reflow to the new width without splitting wide glyphs.
     /// Otherwise scrollback lines keep their captured width and visible rows
@@ -1454,7 +1494,11 @@ impl TerminalGrid {
             alt_flags.resize(visible.len(), false);
             if visible.len() > new_rows {
                 let extra = visible.len() - new_rows;
-                let drop_top = extra.min(cursor_row_after);
+                // Like the main-screen shrink, give up trailing blank rows
+                // below the cursor first: a fullscreen app keeps its top lines
+                // (and its cursor in view) while the empty bottom area shrinks.
+                let blank_below = trailing_blank_rows_below(&visible, cursor_row_after);
+                let drop_top = extra.saturating_sub(blank_below).min(cursor_row_after);
                 if drop_top > 0 {
                     visible.drain(0..drop_top);
                     alt_flags.drain(0..drop_top);
@@ -1640,7 +1684,13 @@ impl TerminalGrid {
             cursor_row_after = cursor_row + pulled;
         } else {
             let remove = old_rows - new_rows;
-            let remove_top = remove.min(cursor_row);
+            // Opening a bottom dock / shrinking the window must trim the blank
+            // rows below the cursor first. Only when those cannot absorb the
+            // whole shrink are rows above the cursor moved into scrollback, so
+            // the visible output stays in place instead of collapsing to the
+            // cursor line with blank rows underneath.
+            let blank_below = trailing_blank_rows_below(&visible, cursor_row);
+            let remove_top = remove.saturating_sub(blank_below).min(cursor_row);
             for _ in 0..remove_top {
                 if visible.is_empty() {
                     break;
@@ -2071,6 +2121,157 @@ mod tests {
         assert_eq!(grid.line_text(0), "two");
         assert_eq!(grid.line_text(1), "tri");
         assert_eq!(grid.cursor_row, 2);
+    }
+
+    /// The reported bottom-dock bug: a 30-row grid holding 10 lines of output,
+    /// a prompt/cursor on row 10 and 19 blank rows below shrinks to 20 rows.
+    /// The blank rows below the cursor must be consumed first: all 10 lines
+    /// and the prompt stay visible, the cursor keeps its row, nothing is
+    /// pushed into scrollback and the remaining 9 rows stay blank.
+    #[test]
+    fn resize_shrink_consumes_blank_rows_below_cursor_before_scrolling_content() {
+        let mut grid = TerminalGrid::with_scrollback_limit(12, 30, 64);
+        let mut parser = TerminalParser::new();
+        for index in 0..10 {
+            parser.advance(&mut grid, format!("line {index}\r\n").as_bytes());
+        }
+        parser.advance(&mut grid, b"$ ");
+        assert_eq!(grid.rows, 30);
+        assert_eq!(grid.cursor_row, 10);
+        assert_eq!(grid.scrollback_len(), 0);
+
+        // Bottom dock opens: the viewport shrinks 30 -> 20 rows.
+        grid.resize(12, 20);
+
+        assert_shape(&grid);
+        assert_eq!(grid.columns, 12);
+        assert_eq!(grid.rows, 20);
+        assert_eq!(grid.cursor_row, 10, "the cursor keeps its row");
+        assert_eq!(
+            grid.scrollback_len(),
+            0,
+            "no visible line is pushed into scrollback"
+        );
+        for index in 0..10u16 {
+            assert_eq!(grid.line_text(index), format!("line {index}"));
+        }
+        assert_eq!(grid.line_text(10), "$");
+        for row in 11..20u16 {
+            assert_eq!(grid.line_text(row), "", "row {row} is blank");
+        }
+
+        // Closing the dock grows the grid back; the blank rows return below
+        // the untouched content and the cursor still sits on its prompt.
+        grid.resize(12, 30);
+        assert_shape(&grid);
+        assert_eq!(grid.scrollback_len(), 0);
+        assert_eq!(grid.line_text(0), "line 0");
+        assert_eq!(grid.line_text(10), "$");
+        assert_eq!(grid.cursor_row, 10);
+        for row in 11..30u16 {
+            assert_eq!(grid.line_text(row), "", "row {row} is blank again");
+        }
+    }
+
+    /// With fewer blank rows than the shrink needs, the blank rows below the
+    /// cursor are still consumed first and only the overflow scrolls rows
+    /// above the cursor into scrollback (the cursor stays on the bottom row).
+    #[test]
+    fn resize_shrink_consumes_blank_rows_then_scrolls_only_the_overflow() {
+        let mut grid = TerminalGrid::with_scrollback_limit(6, 6, 32);
+        put_line(&mut grid, 0, "row0");
+        put_line(&mut grid, 1, "row1");
+        put_line(&mut grid, 2, "row2");
+        put_line(&mut grid, 3, "row3");
+        grid.cursor_row = 3;
+
+        grid.resize(6, 5);
+        assert_shape(&grid);
+        assert_eq!(grid.scrollback_len(), 0);
+        assert_eq!(grid.line_text(0), "row0");
+        assert_eq!(grid.line_text(3), "row3");
+        assert_eq!(grid.line_text(4), "");
+        assert_eq!(grid.cursor_row, 3);
+
+        grid.resize(6, 4);
+        assert_shape(&grid);
+        assert_eq!(grid.scrollback_len(), 0);
+        assert_eq!(grid.line_text(0), "row0");
+        assert_eq!(grid.line_text(3), "row3");
+        assert_eq!(grid.cursor_row, 3);
+
+        // No blank row is left below the cursor: one row scrolls off the top
+        // and the cursor follows the content up.
+        grid.resize(6, 3);
+        assert_shape(&grid);
+        assert_eq!(grid.scrollback_len(), 1);
+        assert_eq!(grid.line_text_absolute(0).as_deref(), Some("row0"));
+        assert_eq!(grid.line_text(0), "row1");
+        assert_eq!(grid.line_text(1), "row2");
+        assert_eq!(grid.line_text(2), "row3");
+        assert_eq!(grid.cursor_row, 2);
+    }
+
+    /// Shrinking while a fullscreen (alternate-screen) app is active and then
+    /// leaving it must restore the main screen the same way: trim the blank
+    /// rows below its cursor first instead of draining the top lines, and move
+    /// any rows that truly no longer fit into scrollback.
+    #[test]
+    fn alternate_screen_shrink_and_leave_trim_blank_rows_before_scrolling_main() {
+        let mut grid = TerminalGrid::with_scrollback_limit(8, 30, 64);
+        let mut parser = TerminalParser::new();
+        for index in 0..10 {
+            parser.advance(&mut grid, format!("main {index}\r\n").as_bytes());
+        }
+        assert_eq!(grid.cursor_row, 10);
+        assert_eq!(grid.scrollback_len(), 0);
+
+        parser.advance(&mut grid, b"\x1b[?1049h\x1b[2J\x1b[Halt");
+        assert!(grid.modes().alternate_screen);
+        // Dock opens while the fullscreen app is active: 30 -> 20 rows.
+        grid.resize(8, 20);
+        assert_shape(&grid);
+        assert_eq!(grid.line_text(0), "alt");
+        assert_eq!(grid.line_text(1), "");
+        assert_eq!(grid.cursor_row, 0);
+
+        // Quitting the app restores the main screen at 20 rows: the blank
+        // rows below the prompt are dropped, all 10 lines and the cursor row
+        // survive and nothing leaks into scrollback.
+        parser.advance(&mut grid, b"\x1b[?1049l");
+        assert!(!grid.modes().alternate_screen);
+        assert_eq!(grid.rows, 20);
+        assert_eq!(grid.scrollback_len(), 0);
+        for index in 0..10u16 {
+            assert_eq!(grid.line_text(index), format!("main {index}"));
+        }
+        assert_eq!(grid.cursor_row, 10);
+        assert_eq!(grid.line_text(10), "");
+        assert_eq!(grid.line_text(19), "");
+
+        // Same flow, but the main screen has no blank rows left: leaving the
+        // app pushes the overflow rows above the cursor into scrollback and
+        // keeps the cursor on its content row.
+        let mut full = TerminalGrid::with_scrollback_limit(6, 5, 32);
+        for row in 0..5u16 {
+            put_line(&mut full, row, &format!("m{row}"));
+        }
+        full.cursor_row = 4;
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut full, b"\x1b[?1049h\x1b[2J\x1b[Halt");
+        full.resize(6, 3);
+        assert_shape(&full);
+        assert_eq!(full.line_text(0), "alt");
+        parser.advance(&mut full, b"\x1b[?1049l");
+        assert_shape(&full);
+        assert_eq!(full.rows, 3);
+        assert_eq!(full.scrollback_len(), 2);
+        assert_eq!(full.line_text_absolute(0).as_deref(), Some("m0"));
+        assert_eq!(full.line_text_absolute(1).as_deref(), Some("m1"));
+        assert_eq!(full.line_text(0), "m2");
+        assert_eq!(full.line_text(1), "m3");
+        assert_eq!(full.line_text(2), "m4");
+        assert_eq!(full.cursor_row, 2);
     }
 
     #[test]

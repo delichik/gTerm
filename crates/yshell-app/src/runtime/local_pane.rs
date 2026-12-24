@@ -206,6 +206,23 @@ impl AppRuntime {
         self.projection()
     }
 
+    /// Destination directory for SFTP downloads that have no explicit target
+    /// (the "Download Selected" action, remote→local clipboard paste and drops
+    /// on the local pane).
+    ///
+    /// While the local pane is visible this stays the pane's current directory.
+    /// When the local pane is hidden (Settings → SFTP → Show local directory)
+    /// downloads go to the configured default download directory instead; an
+    /// unset or invalid value falls back to the system Downloads folder.
+    pub(crate) fn sftp_download_directory(&self) -> PathBuf {
+        resolve_sftp_download_dir(
+            self.config_document.ui.sftp_show_local_directory,
+            &self.local_pane.dir,
+            self.config_document.ui.sftp_download_directory.as_deref(),
+            &local_fs::default_local_dir(),
+        )
+    }
+
     /// Multi-select click: `ctrl` toggles, `shift` extends from the anchor.
     ///
     /// A negative index is the "clear the selection" signal (clicking the empty
@@ -454,6 +471,50 @@ pub(crate) fn local_rows_for(state: &LocalPaneState) -> Vec<LocalRowData> {
             row
         })
         .collect()
+}
+
+/// Resolves where a default SFTP download lands.
+///
+/// * local pane visible → the pane's current directory (existing behaviour);
+/// * local pane hidden → the configured default download directory, normalized
+///   (`~` expanded, relative paths resolved against `fallback_dir`). An unset,
+///   empty, malformed or existing-non-directory value falls back to
+///   `fallback_dir` (the system Downloads folder in production).
+///
+/// A configured directory that does not exist yet is kept as-is: the download
+/// submission creates it and reports a real error if that fails.
+pub(crate) fn resolve_sftp_download_dir(
+    show_local_directory: bool,
+    local_pane_dir: &Path,
+    configured_download_dir: Option<&str>,
+    fallback_dir: &Path,
+) -> PathBuf {
+    if show_local_directory {
+        return local_pane_dir.to_path_buf();
+    }
+    let Some(configured) = configured_download_dir
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return fallback_dir.to_path_buf();
+    };
+    match local_fs::normalize_local_dir(configured, fallback_dir) {
+        Ok(path) if path.is_dir() || !path.exists() => path,
+        Ok(path) => {
+            tracing::warn!(
+                path = %path.display(),
+                "configured SFTP download directory is not a directory; using the fallback"
+            );
+            fallback_dir.to_path_buf()
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "configured SFTP download directory is invalid; using the fallback"
+            );
+            fallback_dir.to_path_buf()
+        }
+    }
 }
 
 /// Breadcrumb segments of a local directory.
@@ -795,5 +856,86 @@ mod tests {
             .delete_local_selection()
             .expect("delete without selection");
         assert!(rejected.status_text.contains("Select local entries"));
+    }
+
+    #[test]
+    fn download_directory_resolution_follows_visibility_and_configured_default() {
+        let temp = tempdir().expect("tempdir");
+        let pane = pane_dir(&temp);
+        let configured = temp.path().join("downloads");
+        fs::create_dir_all(&configured).expect("configured dir");
+        let configured_text = configured.display().to_string();
+        let fallback = temp.path().join("fallback");
+
+        // Local pane visible: the pane's current directory always wins.
+        assert_eq!(
+            resolve_sftp_download_dir(true, &pane, Some(&configured_text), &fallback),
+            pane
+        );
+        // Hidden: the configured default download directory is used.
+        assert_eq!(
+            resolve_sftp_download_dir(false, &pane, Some(&configured_text), &fallback),
+            configured
+        );
+        // Hidden without a configured value: fall back to the system default.
+        assert_eq!(
+            resolve_sftp_download_dir(false, &pane, None, &fallback),
+            fallback
+        );
+        assert_eq!(
+            resolve_sftp_download_dir(false, &pane, Some("   "), &fallback),
+            fallback
+        );
+        // A configured path that does not exist yet is kept (created on download).
+        let missing = temp.path().join("not-created-yet");
+        assert_eq!(
+            resolve_sftp_download_dir(
+                false,
+                &pane,
+                Some(&missing.display().to_string()),
+                &fallback
+            ),
+            missing
+        );
+        // A relative path resolves against the fallback directory.
+        assert_eq!(
+            resolve_sftp_download_dir(false, &pane, Some("nested"), &fallback),
+            fallback.join("nested")
+        );
+        // An existing regular file is not a directory: use the fallback.
+        let file = temp.path().join("not-a-folder.txt");
+        fs::write(&file, b"x").expect("write file");
+        assert_eq!(
+            resolve_sftp_download_dir(false, &pane, Some(&file.display().to_string()), &fallback),
+            fallback
+        );
+        // Malformed paths (`~user` is unsupported) also use the fallback.
+        assert_eq!(
+            resolve_sftp_download_dir(false, &pane, Some("~someone/downloads"), &fallback),
+            fallback
+        );
+    }
+
+    #[test]
+    fn runtime_download_directory_uses_the_default_download_setting_when_hidden() {
+        let temp = tempdir().expect("tempdir");
+        let pane = pane_dir(&temp);
+        let configured = temp.path().join("downloads");
+        fs::create_dir_all(&configured).expect("configured dir");
+        let mut runtime = runtime_with_local(&temp);
+        runtime.local_pane.dir = pane.clone();
+
+        runtime.config_document.ui.sftp_show_local_directory = true;
+        runtime.config_document.ui.sftp_download_directory = Some(configured.display().to_string());
+        assert_eq!(runtime.sftp_download_directory(), pane);
+
+        runtime.config_document.ui.sftp_show_local_directory = false;
+        assert_eq!(runtime.sftp_download_directory(), configured);
+
+        runtime.config_document.ui.sftp_download_directory = None;
+        assert_eq!(
+            runtime.sftp_download_directory(),
+            local_fs::default_local_dir()
+        );
     }
 }

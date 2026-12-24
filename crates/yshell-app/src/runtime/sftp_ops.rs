@@ -786,6 +786,15 @@ impl AppRuntime {
             return Err(AppError::new("no remote entries to download"));
         }
         let config = self.active_sftp_job_config()?;
+        // The default download directory may not exist yet (fresh setting).
+        // Create it before queueing so a bad destination is a real error
+        // instead of a silently failing transfer job.
+        if let Err(error) = fs::create_dir_all(local_dir) {
+            return Err(AppError::new(format!(
+                "could not create download directory `{}`: {error}",
+                local_dir.display()
+            )));
+        }
         let options = TreeTransferOptions {
             overwrite,
             follow_symlinks: false,
@@ -1074,6 +1083,10 @@ impl AppRuntime {
     }
 
     /// Downloads the remote selection (or explicit entries) into a local dir.
+    ///
+    /// An empty `local_dir` means "default download destination": the local
+    /// pane directory while it is visible, otherwise the configured default
+    /// download directory (system Downloads folder as the fallback).
     pub fn download_sftp_entries(
         &mut self,
         entries: &[(String, bool)],
@@ -1081,8 +1094,12 @@ impl AppRuntime {
         policy_id: &str,
     ) -> AppResult<AppProjection> {
         let policy = Self::policy_from_id(policy_id)?;
-        let local_dir = local_fs::normalize_local_dir(local_dir, &self.local_pane.dir)
-            .map_err(AppError::from_error)?;
+        let local_dir = if local_dir.trim().is_empty() {
+            self.sftp_download_directory()
+        } else {
+            local_fs::normalize_local_dir(local_dir, &self.local_pane.dir)
+                .map_err(AppError::from_error)?
+        };
         self.submit_download_entries(entries, &local_dir, policy)?;
         Ok(self.projection())
     }
@@ -1615,7 +1632,7 @@ impl AppRuntime {
         entries: &[(String, bool)],
         move_source: bool,
     ) -> AppResult<AppProjection> {
-        let local_dir = self.local_pane.dir.clone();
+        let local_dir = self.sftp_download_directory();
         let transfer_ids =
             self.submit_download_entries(entries, &local_dir, OverwritePolicy::Ask)?;
         if move_source {

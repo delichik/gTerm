@@ -524,6 +524,8 @@ fn poll_all_terminal_outputs_dirty_and_fast_terminal_helpers_work() {
     );
     assert_eq!(keyed["selection_active"], false);
     assert_eq!(keyed["has_selection"], false);
+    assert_eq!(keyed["selection_characters"], 0);
+    assert_eq!(keyed["selection_lines"], 0);
 
     let scrolled = runtime.scroll_active_terminal_fast(1).expect("scroll fast");
     assert_eq!(scrolled["scroll_offset"], 1);
@@ -554,12 +556,31 @@ fn poll_all_terminal_outputs_dirty_and_fast_terminal_helpers_work() {
         .expect("update selection fast");
     assert_eq!(updated["selection_active"], true);
     assert_eq!(updated["has_selection"], true);
+    let updated_chars = runtime.active_terminal_selection_text().chars().count();
+    assert!(updated_chars > 0, "the drag must select real text");
+    assert_eq!(
+        updated["selection_characters"],
+        serde_json::json!(updated_chars)
+    );
+    assert_eq!(updated["selection_lines"], 1);
+    let selected_projection = runtime.projection();
+    assert!(selected_projection.terminal_selection_active);
+    assert_eq!(
+        selected_projection.terminal_selection_characters,
+        i32::try_from(updated_chars).expect("character count fits")
+    );
+    assert_eq!(selected_projection.terminal_selection_lines, 1);
 
     let finished = runtime
         .finish_active_terminal_selection_fast()
         .expect("finish selection fast");
     assert_eq!(finished["selection_active"], true);
     assert_eq!(finished["has_selection"], true);
+    assert_eq!(
+        finished["selection_characters"],
+        serde_json::json!(updated_chars)
+    );
+    assert_eq!(finished["selection_lines"], 1);
 
     let word = runtime
         .select_word_in_active_terminal_fast(1, top_row)
@@ -567,6 +588,8 @@ fn poll_all_terminal_outputs_dirty_and_fast_terminal_helpers_work() {
     assert_eq!(word["selection_active"], true);
     assert_eq!(word["has_selection"], true);
     assert!(word["frame_id"].as_u64().expect("word frame_id") > frame_before);
+    assert!(word["selection_characters"].as_u64().expect("word chars") > 0);
+    assert_eq!(word["selection_lines"], 1);
 
     // Triple-click (select whole line): the selection covers the full viewport
     // row under the point, not just the word, and reports the fast state.
@@ -602,4 +625,35 @@ fn poll_all_terminal_outputs_dirty_and_fast_terminal_helpers_work() {
         .expect("select line projection");
     assert!(projection.terminal_selection_active);
     assert!(projection.terminal_has_selection);
+    let line_chars = runtime.active_terminal_selection_text().chars().count();
+    assert_eq!(
+        projection.terminal_selection_characters,
+        i32::try_from(line_chars).expect("line character count fits")
+    );
+    assert_eq!(projection.terminal_selection_lines, 1);
+
+    // Select-all reports the whole buffer through the same Host projection and
+    // no longer overwrites the primary Host status sentence with the old
+    // characters-only message.
+    let all = runtime
+        .select_all_active_terminal()
+        .expect("select all projection");
+    let all_chars = runtime.active_terminal_selection_text().chars().count();
+    assert_eq!(
+        all.terminal_selection_characters,
+        i32::try_from(all_chars).expect("all character count fits")
+    );
+    assert!(all.terminal_selection_lines > 1);
+    assert_ne!(all.status_kind, "terminal-selected-all");
+    assert!(!all.status_text.starts_with("Selected "));
+
+    // Select Screen covers exactly the visible viewport rows (4 here) and
+    // reports through the same projection fields without the old status.
+    let screen = runtime
+        .select_screen_active_terminal()
+        .expect("select screen projection");
+    assert_eq!(screen.terminal_selection_lines, 4);
+    assert!(screen.terminal_selection_characters > 0);
+    assert_ne!(screen.status_kind, "terminal-selected-screen");
+    assert!(!screen.status_text.starts_with("Selected "));
 }

@@ -865,6 +865,8 @@ pub fn state_from_projection(
         status_kind: projection.status_kind.clone(),
         status_param_1: projection.status_param_1.clone(),
         status_param_2: projection.status_param_2.clone(),
+        terminal_selection_characters: projection.terminal_selection_characters.max(0),
+        terminal_selection_lines: projection.terminal_selection_lines.max(0),
         // The Host's runtime grid for the focused terminal (the same values
         // Slint binds to `terminal_viewport_columns/rows` and the status bar).
         // 0 when there is no focused terminal: never substitute the previous
@@ -1163,6 +1165,60 @@ mod tests {
         // Unchanged snapshot -> no repaint.
         assert!(!painter.update_snapshot(&snap));
         assert_eq!(painter.image().unwrap().id, image.id);
+    }
+
+    /// Bottom-dock shrink on the render side: after the Host resizes 30 -> 20
+    /// rows the snapshot carries 20 rows (same top content, blank rows below)
+    /// and the painter must produce a 20-row bitmap instead of keeping the
+    /// stale 30-row frame. Growing back repaints at 30 rows.
+    #[test]
+    fn snapshot_rows_shrink_repaints_bitmap_at_the_new_grid_height() {
+        let mut painter = TerminalPainter::new();
+        let columns = 4u16;
+        let rows = 30u16;
+        let mut cells = Vec::with_capacity(usize::from(columns) * usize::from(rows));
+        for row in 0..rows {
+            cells.push(cell(&(row % 10).to_string()));
+            cells.extend((1..columns).map(|_| cell(" ")));
+        }
+        let tall = snapshot("s1", 1, columns, rows, cells.clone());
+        assert!(painter.update_snapshot(&tall));
+        let (cell_width, cell_height) = painter.cell_size();
+        assert_eq!(painter.rows(), 30);
+        assert_eq!(
+            painter.image().expect("tall image").size(0).height.0,
+            30 * cell_height as i32
+        );
+
+        // Host resized the grid to 20 rows: first ten lines kept, rest blank.
+        let mut shrunk_cells = cells[..usize::from(columns) * 10].to_vec();
+        shrunk_cells.extend((0..usize::from(columns) * 10).map(|_| cell(" ")));
+        let shrunk = snapshot("s1", 2, columns, 20, shrunk_cells);
+        assert!(painter.update_snapshot(&shrunk));
+        assert_eq!(painter.columns(), columns);
+        assert_eq!(painter.rows(), 20);
+        let image = painter.image().expect("shrunk image");
+        assert_eq!(
+            image.size(0).width.0,
+            i32::from(columns) * cell_width as i32
+        );
+        assert_eq!(image.size(0).height.0, 20 * cell_height as i32);
+        assert_eq!(
+            painter.logical_size(),
+            Some((
+                (i32::from(columns) * cell_width as i32) as f32 / painter.scale(),
+                (20 * cell_height as i32) as f32 / painter.scale(),
+            ))
+        );
+        // An unchanged snapshot is still deduplicated; growing back repaints.
+        assert!(!painter.update_snapshot(&shrunk));
+        let grown = snapshot("s1", 3, columns, rows, cells);
+        assert!(painter.update_snapshot(&grown));
+        assert_eq!(painter.rows(), 30);
+        assert_eq!(
+            painter.image().expect("grown image").size(0).height.0,
+            30 * cell_height as i32
+        );
     }
 
     #[test]
@@ -1576,6 +1632,8 @@ mod tests {
             "terminal_viewport_rows": 37,
             "terminal_scroll_offset": 120,
             "terminal_scrollback_lines": 1912,
+            "terminal_selection_characters": 123,
+            "terminal_selection_lines": 4,
             "settings_terminal_middle_click_index": 1,
             "settings_terminal_right_click_index": 2
         }))
@@ -1586,6 +1644,16 @@ mod tests {
         assert_eq!(state.terminal_scrollback_lines, 1912);
         assert_eq!(state.terminal_middle_click_index, 1);
         assert_eq!(state.terminal_right_click_index, 2);
+        assert_eq!(state.status.terminal_selection_characters, 123);
+        assert_eq!(state.status.terminal_selection_lines, 4);
+        let summary = state
+            .status
+            .selection_summary_text()
+            .expect("selection chip text");
+        assert!(
+            summary.contains("123") && summary.contains('4'),
+            "{summary}"
+        );
 
         // No scrollback (or a terminal-less projection): the scrollbar stays
         // hidden and the historical click defaults (paste / context menu) win.
@@ -1595,6 +1663,9 @@ mod tests {
         assert_eq!(state.terminal_scrollback_lines, 0);
         assert_eq!(state.terminal_middle_click_index, 0);
         assert_eq!(state.terminal_right_click_index, 0);
+        assert_eq!(state.status.terminal_selection_characters, 0);
+        assert_eq!(state.status.terminal_selection_lines, 0);
+        assert!(state.status.selection_summary_text().is_none());
         // Geometry: no scrollbar when total lines <= viewport rows.
         assert!(crate::terminal_scrollbar::scrollbar_geometry(
             (800.0, 500.0),

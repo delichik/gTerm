@@ -172,17 +172,30 @@ impl ToolWindowKind {
         i18n::t(self.title()).to_owned()
     }
 
-    /// Preferred content size of the native window in logical pixels. The
-    /// existing overlay scrim centres its card inside it (with the same
-    /// padding/width constraints as the in-shell modal), so the size is a
-    /// little larger than the largest card the tool can show.
+    /// Preferred content size of the native window in logical pixels.
+    ///
+    /// Every tool surface renders full-bleed (the native titlebar is the only
+    /// titlebar), so the size is the content size itself instead of a larger
+    /// frame around an in-shell card. The modeless compact tools (Find /
+    /// Sessions Manager / Quick Commands) are locked to this size as well
+    /// (`is_fixed_size`). Find's across-tabs height is resolved per projection
+    /// in [`Self::content_size`]; the value here is its compact form height.
     #[must_use]
     pub fn window_size(self) -> (f32, f32) {
         match self {
             ToolWindowKind::Settings => (980.0, 720.0),
             ToolWindowKind::Logging => (760.0, 680.0),
-            ToolWindowKind::Find => (720.0, 620.0),
-            ToolWindowKind::SessionsManager => (1040.0, 760.0),
+            // Compact Find form: the in-shell card width (560 px) with the
+            // native window's own padding, no scrim around it.
+            ToolWindowKind::Find => (
+                super::find_dialog::FIND_CARD_WIDTH,
+                super::find_dialog::FIND_WINDOW_HEIGHT,
+            ),
+            // Full-bleed Sessions Manager: exactly the former card size.
+            ToolWindowKind::SessionsManager => (
+                super::sessions_manager::MANAGER_CARD_WIDTH,
+                super::sessions_manager::MANAGER_CARD_HEIGHT,
+            ),
             ToolWindowKind::KnownHosts => (980.0, 740.0),
             ToolWindowKind::Proxies => (1040.0, 760.0),
             ToolWindowKind::ThemeManager => (1040.0, 760.0),
@@ -198,20 +211,25 @@ impl ToolWindowKind {
             ToolWindowKind::WindowClose => (520.0, 420.0),
             ToolWindowKind::CloseTabsConfirm => (500.0, 360.0),
             ToolWindowKind::SftpDialog => (760.0, 640.0),
-            ToolWindowKind::QuickCommands => (760.0, 720.0),
+            // Compact Quick Commands card window: the dock body (toolbar +
+            // inline card + list) fits without the former 760×720 empty area.
+            ToolWindowKind::QuickCommands => (480.0, 560.0),
             ToolWindowKind::SftpLocalPrompt => (540.0, 360.0),
         }
     }
 
-    /// Minimum native window size (logical pixels) — below this the overlay's
-    /// card would be clipped by its own scrim. Kept below `window_size`.
+    /// Minimum native window size (logical pixels). The modeless compact tools
+    /// are fixed-size (`is_fixed_size`), so their minimum is the compact window
+    /// size itself; modal dialogs keep a separate minimum below their preferred
+    /// size.
     #[must_use]
     pub fn min_size(self) -> (f32, f32) {
+        if self.is_fixed_size() {
+            return self.window_size();
+        }
         match self {
             ToolWindowKind::Settings => (720.0, 520.0),
             ToolWindowKind::Logging => (640.0, 480.0),
-            ToolWindowKind::Find => (620.0, 480.0),
-            ToolWindowKind::SessionsManager => (820.0, 560.0),
             ToolWindowKind::KnownHosts => (760.0, 560.0),
             ToolWindowKind::Proxies => (820.0, 560.0),
             ToolWindowKind::ThemeManager => (820.0, 560.0),
@@ -225,8 +243,11 @@ impl ToolWindowKind {
             ToolWindowKind::WindowClose => (420.0, 300.0),
             ToolWindowKind::CloseTabsConfirm => (400.0, 280.0),
             ToolWindowKind::SftpDialog => (560.0, 460.0),
-            ToolWindowKind::QuickCommands => (560.0, 480.0),
             ToolWindowKind::SftpLocalPrompt => (440.0, 280.0),
+            // Fixed-size modeless kinds return above; listed for exhaustiveness.
+            ToolWindowKind::Find
+            | ToolWindowKind::SessionsManager
+            | ToolWindowKind::QuickCommands => self.window_size(),
         }
     }
 
@@ -244,14 +265,26 @@ impl ToolWindowKind {
     }
 
     /// Task-86: content-fitted native window size for the surface the
-    /// projection currently shows. Only Auth varies per prompt: the password /
+    /// projection currently shows. Auth varies per prompt: the password /
     /// master-unlock prompts are compact, the host-key prompt grows for its
     /// details list and the multi-method prompt keeps the tallest budget (its
-    /// body scrolls when short on space); all other kinds use their static
-    /// `window_size`. The native titlebar is added on top by the OS; the value
-    /// is the logical size requested from GPUI (outer window size incl. frame).
+    /// body scrolls when short on space). Find varies between the compact form
+    /// and the taller across-tabs result list (`terminal_search_across`); all
+    /// other kinds use their static `window_size`. The native titlebar is added
+    /// on top by the OS; the value is the logical size requested from GPUI
+    /// (outer window size incl. frame).
     #[must_use]
     pub fn content_size(self, state: &ShellState) -> (f32, f32) {
+        if self == ToolWindowKind::Find {
+            return (
+                super::find_dialog::FIND_CARD_WIDTH,
+                if state.find.across_visible() {
+                    super::find_dialog::FIND_WINDOW_HEIGHT_ACROSS
+                } else {
+                    super::find_dialog::FIND_WINDOW_HEIGHT
+                },
+            );
+        }
         if self != ToolWindowKind::Auth {
             return self.window_size();
         }
@@ -427,6 +460,19 @@ impl ToolWindowKind {
             self,
             ToolWindowKind::Find | ToolWindowKind::SessionsManager | ToolWindowKind::QuickCommands
         )
+    }
+
+    /// Whether this native window is locked to its compact content size: no
+    /// resize frame and no minimize / maximize buttons.
+    ///
+    /// The modeless tools (Find / Sessions Manager / Quick Commands) keep
+    /// `WindowKind::Normal` so the owning main window stays usable, but their
+    /// frame is fixed like a modal dialog — only the native titlebar with its
+    /// close button remains. Modal dialogs are fixed through [`Self::is_modal`]
+    /// (see `main.rs::open_tool_window`).
+    #[must_use]
+    pub fn is_fixed_size(self) -> bool {
+        !self.is_modal()
     }
 
     /// Whether this tool's dialog is still open in tool mode (the binary
@@ -1785,15 +1831,68 @@ mod tests {
             Some((-640.0, 160.0)),
             TOOL_WINDOW_MARGIN,
         );
-        assert_eq!(on_left.width, 720.0);
-        assert_eq!(on_left.height, 620.0);
-        assert_eq!(on_left.x, -640.0 - 360.0);
-        let expected_y: f32 = (160.0_f32 - 310.0).clamp(-200.0, -200.0 + 720.0 - 620.0);
+        assert_eq!(on_left.width, 560.0);
+        assert_eq!(on_left.height, 280.0);
+        assert_eq!(on_left.x, -640.0 - 280.0);
+        let expected_y: f32 = (160.0_f32 - 140.0).clamp(-200.0, -200.0 + 720.0 - 280.0);
         assert_eq!(on_left.y, expected_y);
         // No anchor: centred on the visible work area.
         let centred = place_tool_window(ToolWindowKind::About, primary, None, TOOL_WINDOW_MARGIN);
         assert_eq!(centred.x + centred.width / 2.0, primary.width / 2.0);
         assert_eq!(centred.y + centred.height / 2.0, primary.height / 2.0);
+    }
+
+    #[test]
+    fn modeless_tools_are_fixed_compact_and_find_grows_only_for_across_tabs() {
+        // `is_modal` stays the single source of truth for the modeless trio.
+        let modeless: Vec<ToolWindowKind> = ToolWindowKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| !kind.is_modal())
+            .collect();
+        assert_eq!(
+            modeless,
+            vec![
+                ToolWindowKind::Find,
+                ToolWindowKind::SessionsManager,
+                ToolWindowKind::QuickCommands,
+            ]
+        );
+        for kind in ToolWindowKind::ALL {
+            assert_eq!(kind.is_fixed_size(), !kind.is_modal(), "{kind:?}");
+            if kind.is_fixed_size() {
+                // Fixed-size compact tools use their compact window size as
+                // the placement minimum (the across-tabs Find height is only
+                // larger, never smaller).
+                assert_eq!(kind.min_size(), kind.window_size(), "{kind:?}");
+            }
+        }
+        // Compact sizes replace the former oversized frames around a card.
+        assert_eq!(ToolWindowKind::Find.window_size(), (560.0, 280.0));
+        assert_eq!(
+            ToolWindowKind::SessionsManager.window_size(),
+            (960.0, 680.0)
+        );
+        assert_eq!(ToolWindowKind::QuickCommands.window_size(), (480.0, 560.0));
+
+        // Find is content-fitted to the across-tabs list only while the Host
+        // projection reports `terminal_search_across` on.
+        let mut state = ShellState::default();
+        assert_eq!(ToolWindowKind::Find.content_size(&state), (560.0, 280.0));
+        state.find.across = true;
+        assert_eq!(ToolWindowKind::Find.content_size(&state), (560.0, 500.0));
+        // The modeless manager / quick-commands windows stay at their static
+        // compact size regardless of projection state.
+        state.sessions_manager.saved_session_count = 1;
+        state.quick_commands.editor_visible = true;
+        assert_eq!(
+            ToolWindowKind::SessionsManager.content_size(&state),
+            ToolWindowKind::SessionsManager.window_size()
+        );
+        assert_eq!(
+            ToolWindowKind::QuickCommands.content_size(&state),
+            ToolWindowKind::QuickCommands.window_size()
+        );
     }
 
     #[test]

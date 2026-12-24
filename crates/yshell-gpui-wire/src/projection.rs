@@ -1188,6 +1188,12 @@ pub struct ThemePreviewFrame {
     pub rgba: Vec<u8>,
 }
 
+/// Default for fields whose historical behaviour was "shown" (missing in old
+/// Host payloads must keep the local directory pane visible).
+fn default_true() -> bool {
+    true
+}
+
 /// Read-only slice of `AppProjection` decoded from Shell IPC JSON.
 ///
 /// This is intentionally not the entire `AppProjection`: it only carries what
@@ -1307,6 +1313,17 @@ pub struct ShellProjection {
     /// Focused terminal has a copyable selection (`terminal_has_selection:
     /// bool` in Host; same source as `terminal_selection_active`).
     pub terminal_has_selection: bool,
+    /// Focused terminal selection: number of Unicode characters in the
+    /// selected text (`terminal_selection_characters: i32` in Host; the same
+    /// count as `terminal_selection_text().chars().count()`). `0` when there
+    /// is no selection, the focused tab is not a terminal, or the session is
+    /// disconnected. Drives the status-bar selection chip.
+    pub terminal_selection_characters: i32,
+    /// Focused terminal selection: display/grid rows covered by the normalized
+    /// selection range, inclusive (`terminal_selection_lines: i32` in Host;
+    /// blank rows and each soft-wrapped row count as one row). `0` when there
+    /// is no selection. The chip is hidden while this is not positive.
+    pub terminal_selection_lines: i32,
     /// Focused terminal has scrollback content (`terminal_has_scrollback:
     /// bool` in Host; Clear Scrollback enablement); `false` without a focused
     /// terminal.
@@ -1947,6 +1964,10 @@ pub struct ShellProjection {
     pub sftp_sort_ascending: bool,
     /// `sftp_show_hidden`: remote pane shows hidden entries.
     pub sftp_show_hidden: bool,
+    /// `sftp_show_local_directory`: show the local directory pane in the SFTP
+    /// workspace. Missing in older Host payloads → visible (historical default).
+    #[serde(default = "default_true")]
+    pub sftp_show_local_directory: bool,
     /// `sftp_item_summary_text`: Host-composed remote item summary line.
     pub sftp_item_summary_text: String,
     /// `sftp_item_count`: number of remote file rows (excluding `..`).
@@ -2255,6 +2276,12 @@ pub struct ShellProjection {
     // Settings → SFTP defaults (live draft).
     /// `settings_sftp_show_hidden`: show hidden files by default.
     pub settings_sftp_show_hidden: bool,
+    /// `settings_sftp_show_local_directory`: SFTP draft — show the local
+    /// directory pane.
+    pub settings_sftp_show_local_directory: bool,
+    /// `settings_sftp_download_directory_text`: SFTP draft — default download
+    /// directory text (empty = system Downloads folder).
+    pub settings_sftp_download_directory_text: String,
     /// `settings_sftp_conflict_index`: `0` ask / `1` replace / `2` skip /
     /// `3` stop.
     pub settings_sftp_conflict_index: i32,

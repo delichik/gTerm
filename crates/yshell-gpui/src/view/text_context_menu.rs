@@ -184,9 +184,31 @@ pub struct TextMenuState {
     /// Selected row index into [`TextMenuAction::ALL`].
     pub selected: usize,
     pub caps: TextMenuCaps,
-    /// Monotonic fresh-open counter (keys the 140 ms popup enter animation with
-    /// `motion::enter`; a fresh open animates again, navigation does not).
+    /// Monotonic fresh-open counter (keys the 140 ms pure-opacity popup
+    /// fade-in with `motion::fade_popup_in`; a fresh open animates again,
+    /// navigation does not).
     pub serial: u64,
+    /// Snapshot of the menu that just closed (or was replaced by a fresh
+    /// open), kept only for the `CLOSE_MS` opacity fade-out. `open` is already
+    /// false/updated; the snapshot is never interactive.
+    closing: Option<TextMenuClosing>,
+    /// Monotonic counter for fresh fade-out animation keys.
+    close_serial: u64,
+}
+
+/// Snapshot of a text menu that just closed, painted for the `CLOSE_MS`
+/// fade-out. The logical menu is already closed (`TextMenuState::open` is
+/// false); the snapshot is non-interactive and never receives input.
+#[derive(Debug, Clone, PartialEq)]
+struct TextMenuClosing {
+    /// Pointer anchor the closed menu was painted at.
+    anchor_x: f32,
+    anchor_y: f32,
+    /// Selected row and capability snapshot at close time.
+    selected: usize,
+    caps: TextMenuCaps,
+    /// Fresh id for this close cycle's fade-out animation key.
+    serial: u64,
 }
 
 impl Default for TextMenuState {
@@ -199,6 +221,8 @@ impl Default for TextMenuState {
             selected: 0,
             caps: TextMenuCaps::default(),
             serial: 0,
+            closing: None,
+            close_serial: 0,
         }
     }
 }
@@ -219,6 +243,11 @@ impl TextMenuState {
         anchor_y: f32,
         caps: TextMenuCaps,
     ) {
+        // Right-clicking another field while this menu is open replaces it:
+        // snapshot the old menu as the fade-out ghost before overwriting.
+        if self.open {
+            self.begin_close_fade();
+        }
         self.open = true;
         self.target = target;
         self.anchor_x = anchor_x;
@@ -230,7 +259,41 @@ impl TextMenuState {
 
     /// Close the menu (Esc / click outside / action activated).
     pub fn close(&mut self) {
-        self.open = false;
+        if self.open {
+            self.open = false;
+            self.begin_close_fade();
+        }
+    }
+
+    /// Snapshot the currently open menu for its fade-out ghost and advance
+    /// the close serial (fresh GPUI animation key per close cycle).
+    fn begin_close_fade(&mut self) {
+        self.close_serial = self.close_serial.wrapping_add(1);
+        self.closing = Some(TextMenuClosing {
+            anchor_x: self.anchor_x,
+            anchor_y: self.anchor_y,
+            selected: self.selected,
+            caps: self.caps,
+            serial: self.close_serial,
+        });
+    }
+
+    /// Whether a closed menu snapshot is still waiting to fade out.
+    #[must_use]
+    pub(crate) fn has_closing(&self) -> bool {
+        self.closing.is_some()
+    }
+
+    /// Serial of the fade-out snapshot whose `CLOSE_MS` deadline should be
+    /// armed, if any.
+    #[must_use]
+    pub(crate) fn closing_serial(&self) -> Option<u64> {
+        self.closing.as_ref().map(|closing| closing.serial)
+    }
+
+    /// Drop the fade-out snapshot (deadline reached, or reduce_motion).
+    pub(crate) fn clear_closing(&mut self) {
+        self.closing = None;
     }
 
     /// Row indexes currently enabled, in visual order.
@@ -430,7 +493,9 @@ impl ShellView {
     }
 
     /// Paint the text menu layer topmost: transparent click-outside scrim plus
-    /// the menu card at the pointer-clamped position.
+    /// the menu card at the pointer-clamped position. When a menu just closed,
+    /// its last snapshot is also painted underneath as a pure-opacity fade-out
+    /// ghost (no scrim, no listeners, no a11y nodes) for `CLOSE_MS`.
     pub(crate) fn text_menu_layer(
         &mut self,
         theme: &Theme,
@@ -439,6 +504,37 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let state = self.text_menu.clone();
+        let reduce_motion = self.state().settings.reduce_motion;
+        let mut layer = div().id("text-menu-layer").absolute().inset_0();
+
+        // Ghost of the menu that just closed: non-interactive, pure opacity
+        // fade-out with a fresh animation key per close (`serial`). The
+        // owner's CLOSE_MS timer (`ShellView::sync_text_menu_fade`) drops the
+        // snapshot at the deadline.
+        if let Some(closing) = state.closing.as_ref() {
+            if !reduce_motion {
+                let (left, top) =
+                    text_menu_origin(closing.anchor_x, closing.anchor_y, viewport_w, viewport_h);
+                let ghost = Self::text_menu_card(
+                    theme,
+                    left,
+                    top,
+                    &closing.caps,
+                    closing.selected,
+                    false,
+                    cx,
+                );
+                layer = layer.child(motion::fade_popup_out(
+                    ghost,
+                    motion::enter_id(format!("text-menu-close-{}", closing.serial)),
+                    reduce_motion,
+                ));
+            }
+        }
+
+        if !state.open {
+            return layer;
+        }
         let (left, top) = text_menu_origin(state.anchor_x, state.anchor_y, viewport_w, viewport_h);
         let scrim = div()
             .id("text-menu-scrim")
@@ -462,12 +558,51 @@ impl ShellView {
                     this.close_text_context_menu(cx);
                 }),
             );
+        let card = Self::text_menu_card(theme, left, top, &state.caps, state.selected, true, cx);
+        let card = motion::fade_popup_in(
+            card,
+            motion::enter_id(format!("text-menu-open-{}", state.serial)),
+            reduce_motion,
+        );
+        layer.child(scrim).child(card)
+    }
+
+    /// Build the text-menu card for one `(caps, selected)` snapshot.
+    ///
+    /// `interactive == true` is the live menu: stable element/a11y ids plus
+    /// hover and click listeners. `interactive == false` is the fade-out ghost
+    /// of a logically closed menu: identical visuals, but no accessibility
+    /// node, no occluder and no listeners, so it can never intercept input.
+    fn text_menu_card(
+        theme: &Theme,
+        left: f32,
+        top: f32,
+        caps: &TextMenuCaps,
+        selected_index: usize,
+        interactive: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let card_id = if interactive {
+            SharedString::from("text-context-menu")
+        } else {
+            SharedString::from("text-context-menu-closing")
+        };
         let mut card = div()
-            .id("text-context-menu")
-            .accessibility_id("text-context-menu")
-            .role(Role::Menu)
-            .aria_label(menu_title())
-            .occlude()
+            .id(card_id)
+            .when(interactive, |el| {
+                el.accessibility_id("text-context-menu")
+                    .role(Role::Menu)
+                    .aria_label(menu_title())
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+            })
             .absolute()
             .left(px(left))
             .top(px(top))
@@ -480,32 +615,28 @@ impl ShellView {
             .border_color(theme.menu_border)
             .bg(theme.menu_bg)
             .shadow_lg()
-            .text_xs()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            );
+            .text_xs();
         for (index, action) in TextMenuAction::ALL.iter().enumerate() {
             let action = *action;
-            let enabled = action.enabled(&state.caps);
-            let selected = enabled && index == state.selected;
+            let enabled = action.enabled(caps);
+            let selected = enabled && index == selected_index;
+            let row_id = if interactive {
+                SharedString::from(format!("text-menu-{}", action.element_id()))
+            } else {
+                SharedString::from(format!("text-menu-closing-{}", action.element_id()))
+            };
             let mut row = div()
-                .id(SharedString::from(format!(
-                    "text-menu-{}",
-                    action.element_id()
-                )))
-                .accessibility_id(SharedString::from(format!(
-                    "text-menu-{}",
-                    action.element_id()
-                )))
-                .role(Role::MenuItem)
-                .aria_label(action.label())
-                .aria_disabled(!enabled)
-                .aria_keyshortcuts(action.shortcut())
+                .id(row_id)
+                .when(interactive, |el| {
+                    el.accessibility_id(SharedString::from(format!(
+                        "text-menu-{}",
+                        action.element_id()
+                    )))
+                    .role(Role::MenuItem)
+                    .aria_label(action.label())
+                    .aria_disabled(!enabled)
+                    .aria_keyshortcuts(action.shortcut())
+                })
                 .flex()
                 .flex_row()
                 .items_center()
@@ -520,8 +651,9 @@ impl ShellView {
                     theme.text_primary
                 } else {
                     theme.text_disabled
-                })
-                .on_mouse_move(cx.listener(move |this, _ev, _window, cx| {
+                });
+            if interactive {
+                row = row.on_mouse_move(cx.listener(move |this, _ev, _window, cx| {
                     if this.text_menu.open
                         && this.text_menu.selected != index
                         && action.enabled(&this.text_menu.caps)
@@ -530,7 +662,8 @@ impl ShellView {
                         cx.notify();
                     }
                 }));
-            if enabled {
+            }
+            if interactive && enabled {
                 row = row
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.menu_hover_bg))
@@ -565,19 +698,7 @@ impl ShellView {
                 );
             card = card.child(row);
         }
-        let reduce_motion = self.state().settings.reduce_motion;
-        let card = motion::enter(
-            card,
-            motion::enter_id(format!("text-menu-open-{}", state.serial)),
-            reduce_motion,
-            motion::EnterKind::Popup,
-        );
-        div()
-            .id("text-menu-layer")
-            .absolute()
-            .inset_0()
-            .child(scrim)
-            .child(card)
+        card
     }
 }
 
@@ -745,5 +866,57 @@ mod tests {
         // Tiny viewport still yields non-negative positions.
         let (left, top) = text_menu_origin(10.0, 10.0, 100.0, 100.0);
         assert!(left >= 8.0 && top >= 8.0);
+    }
+
+    #[test]
+    fn close_keeps_only_a_non_interactive_fade_snapshot_and_fresh_open_restarts() {
+        let mut state = TextMenuState::default();
+        let all = caps(true, true, true, false, true);
+        state.open(TextMenuTarget::FindQuery, 120.0, 80.0, all);
+        assert!(state.is_open());
+        assert!(!state.has_closing());
+        let open_serial = state.serial;
+
+        // Logical close is immediate; only the visual fade snapshot remains.
+        state.close();
+        assert!(!state.is_open());
+        assert!(state.has_closing());
+        let closing_serial = state.closing_serial().expect("close snapshot serial");
+        let closing = state.closing.clone().expect("close snapshot");
+        assert_eq!(closing.anchor_x, 120.0);
+        assert_eq!(closing.anchor_y, 80.0);
+        assert_eq!(closing.selected, state.selected);
+        assert_eq!(closing.caps, all);
+        assert_eq!(closing.serial, closing_serial);
+
+        // Closing an already closed menu neither re-snapshots nor restarts
+        // the fade deadline.
+        state.close();
+        assert_eq!(state.closing_serial(), Some(closing_serial));
+
+        // A fresh open while the ghost fades keeps that ghost (different
+        // serial) and starts a new enter cycle.
+        state.open(TextMenuTarget::LoggingDirectory, 10.0, 20.0, all);
+        assert!(state.is_open());
+        assert!(state.serial > open_serial);
+        assert_eq!(state.closing_serial(), Some(closing_serial));
+
+        // Replacing an already open menu snapshots it with a fresh serial.
+        state.open(TextMenuTarget::ThemeEditor, 30.0, 40.0, all);
+        assert!(state.is_open());
+        let replaced_serial = state.closing_serial().expect("replaced snapshot");
+        assert!(replaced_serial > closing_serial);
+        assert_eq!(
+            state
+                .closing
+                .as_ref()
+                .map(|closing| (closing.anchor_x, closing.anchor_y)),
+            Some((10.0, 20.0))
+        );
+
+        // Dropping the ghost never touches the logically open menu.
+        state.clear_closing();
+        assert!(!state.has_closing());
+        assert!(state.is_open());
     }
 }

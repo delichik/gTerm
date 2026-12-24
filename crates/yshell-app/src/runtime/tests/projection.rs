@@ -238,6 +238,8 @@ fn projection_state_flags_track_session_and_selection() {
     assert!(!welcome.has_saved_selection);
     assert!(!welcome.sftp_available);
     assert!(!welcome.terminal_has_selection);
+    assert_eq!(welcome.terminal_selection_characters, 0);
+    assert_eq!(welcome.terminal_selection_lines, 0);
 
     // 快速连接坎：有活动会话且已连接，但还没有选区/保存选中项。
     let connected = runtime
@@ -248,13 +250,23 @@ fn projection_state_flags_track_session_and_selection() {
     assert!(!connected.has_saved_selection);
     assert!(!connected.terminal_has_selection);
     assert!(connected.sftp_available);
+    assert_eq!(connected.terminal_selection_characters, 0);
+    assert_eq!(connected.terminal_selection_lines, 0);
 
     // 终端全选 → Copy 蝜坕项的选区开关跟隝。
+    let _ = runtime
+        .send_active_terminal_input("hello\n")
+        .expect("feed output");
     let selected = runtime
         .select_all_active_terminal()
         .expect("select all terminal");
     assert!(selected.terminal_has_selection);
     assert!(selected.terminal_selection_active);
+    assert!(selected.terminal_selection_characters > 0);
+    assert!(selected.terminal_selection_lines > 1);
+    // Select-all no longer replaces the primary status message; the selection
+    // statistics live in their own projection fields for the status-bar chip.
+    assert_ne!(selected.status_kind, "terminal-selected-all");
 
     // 保存活动会话会选中新 profile → Edit/Update/Delete 蝜坕项坯用。
     let saved = runtime.save_active_session().expect("save active session");
@@ -266,6 +278,9 @@ fn projection_state_flags_track_session_and_selection() {
         .expect("disconnect active session");
     assert!(disconnected.has_active_session);
     assert!(!disconnected.active_session_connected);
+    // The selection statistics disappear when the session disconnects.
+    assert_eq!(disconnected.terminal_selection_characters, 0);
+    assert_eq!(disconnected.terminal_selection_lines, 0);
 
     // SFTP 生命周期进入 ready → SFTP 擝作项坯用。
     runtime.sftp_session = SftpSessionLifecycle::Ready {

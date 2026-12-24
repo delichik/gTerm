@@ -64,10 +64,11 @@
 //!   carry a [`PROXIES_TIMEOUT`] budget (6 s) and swallow every key / close
 //!   path while in flight. They resolve only from the Host projection, a
 //!   worker error status (`"<method>: <detail>"`) or the timeout (inline
-//!   Chinese failure). The toolbar button handler plans the pending state and
-//!   the exact Host actions together in [`proxies_button_actions`], then emits
-//!   that plan unconditionally through [`proxies_emit_sequence`] — the pending
-//!   guard is asserted before planning and never vetoes the planned calls.
+//!   Chinese failure). The row-menu handler plans the pending state and the
+//!   exact Host actions together in [`proxies_row_menu_actions`] (toolbar
+//!   New / Close use [`proxies_button_actions`]), then emits that plan
+//!   unconditionally through [`proxies_emit_sequence`] — the pending guard is
+//!   asserted before planning and never vetoes the planned calls.
 //!
 //! ## Keyboard / modal priority
 //!
@@ -80,9 +81,12 @@
 //!
 //! Keyboard map (pure router [`proxies_key_intent`]):
 //!
-//! * Manager: Tab / Shift+Tab cycle focus across the list and six toolbar
-//!   buttons; Up / Down move the Host selection through `select_proxy([i])`;
-//!   Enter / Space activate the focused button; Esc closes the manager.
+//! * Manager: Tab / Shift+Tab cycle focus across the list, the icon-only New
+//!   toolbar button and the footer Close; Up / Down move the Host selection
+//!   through `select_proxy([i])`; Enter / Space activate the focused button;
+//!   Esc closes the manager. Right-clicking a row selects it through
+//!   `prepare_proxy_context_menu([i])` and opens the local row menu (Edit /
+//!   Duplicate / Test / Remove); Esc or a click outside dismisses the menu.
 //! * Editor: Tab / Shift+Tab move through Name → Protocol → Host → Port →
 //!   Username → Password → DNS → Save → Cancel. Typing / Space / Backspace /
 //!   Ctrl+V edit the focused single-line field (port digits only, records
@@ -98,8 +102,8 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton, Role,
-    SharedString, Stateful, Window,
+    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight, KeyDownEvent,
+    MouseButton, Role, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::projection::ProxyRowData as WireProxyRowData;
 use yshell_gpui_wire::ShellProjection;
@@ -144,7 +148,9 @@ fn proxies_tr(en: &'static str) -> &'static str {
         "Close remove confirmation" => "关闭移除确认",
         // Toolbar / buttons.
         "New..." => "新建…",
+        "New proxy" => "新建代理",
         "Edit..." => "编辑…",
+        "Edit" => "编辑",
         "Duplicate" => "复制",
         "Test" => "测试",
         "Testing..." => "测试中…",
@@ -174,6 +180,8 @@ fn proxies_tr(en: &'static str) -> &'static str {
         "No managed proxies yet. Create one to use it in a session." => {
             "还没有托管代理。新建一个即可在会话中使用。"
         }
+        "No proxies saved yet" => "还没有代理",
+        "Select a proxy to view details" => "尚未选择代理",
         // Editor hints / placeholders.
         "e.g. Corp SOCKS" => "例如：公司 SOCKS",
         "Optional" => "可选",
@@ -879,37 +887,28 @@ pub fn cancel_remove_layer_action(view: &ProxiesView) -> ShellAction {
 // Toolbar / focus / pending / field enums
 // ---------------------------------------------------------------------------
 
-/// Manager toolbar buttons.
+/// Manager toolbar / footer buttons. Row-level actions (Edit / Duplicate /
+/// Test / Remove) are NOT toolbar buttons: they live in the row context menu
+/// ([`ProxiesRowMenuAction`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxiesToolbarButton {
     New,
-    Edit,
-    Duplicate,
-    Test,
-    Remove,
     Close,
 }
 
-/// Keyboard focus inside the manager card (list + six buttons).
+/// Keyboard focus inside the manager card (list + visible toolbar / footer
+/// buttons only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxiesManagerFocus {
     List,
     New,
-    Edit,
-    Duplicate,
-    Test,
-    Remove,
     Close,
 }
 
-/// Tab order over the list and the six toolbar buttons.
-pub const PROXIES_FOCUS_ORDER: [ProxiesManagerFocus; 7] = [
+/// Tab order over the list, the icon toolbar (New) and the footer Close.
+pub const PROXIES_FOCUS_ORDER: [ProxiesManagerFocus; 3] = [
     ProxiesManagerFocus::List,
     ProxiesManagerFocus::New,
-    ProxiesManagerFocus::Edit,
-    ProxiesManagerFocus::Duplicate,
-    ProxiesManagerFocus::Test,
-    ProxiesManagerFocus::Remove,
     ProxiesManagerFocus::Close,
 ];
 
@@ -919,10 +918,6 @@ impl ProxiesManagerFocus {
         match self {
             ProxiesManagerFocus::List => None,
             ProxiesManagerFocus::New => Some(ProxiesToolbarButton::New),
-            ProxiesManagerFocus::Edit => Some(ProxiesToolbarButton::Edit),
-            ProxiesManagerFocus::Duplicate => Some(ProxiesToolbarButton::Duplicate),
-            ProxiesManagerFocus::Test => Some(ProxiesToolbarButton::Test),
-            ProxiesManagerFocus::Remove => Some(ProxiesToolbarButton::Remove),
             ProxiesManagerFocus::Close => Some(ProxiesToolbarButton::Close),
         }
     }
@@ -931,19 +926,15 @@ impl ProxiesManagerFocus {
     pub fn from_button(button: ProxiesToolbarButton) -> Self {
         match button {
             ProxiesToolbarButton::New => ProxiesManagerFocus::New,
-            ProxiesToolbarButton::Edit => ProxiesManagerFocus::Edit,
-            ProxiesToolbarButton::Duplicate => ProxiesManagerFocus::Duplicate,
-            ProxiesToolbarButton::Test => ProxiesManagerFocus::Test,
-            ProxiesToolbarButton::Remove => ProxiesManagerFocus::Remove,
             ProxiesToolbarButton::Close => ProxiesManagerFocus::Close,
         }
     }
 }
 
-/// Enablement of one manager toolbar button from the Host rows / selection /
-/// test-in-flight flags and the local pending guard. A pending Host call
-/// disables every button; buttons are never active while a higher layer
-/// (editor / remove confirm / blocked warning) is projected.
+/// Enablement of one manager toolbar / footer button from the Host layer and
+/// the local pending guard. A pending Host call disables every button;
+/// buttons are never active while a higher layer (editor / remove confirm /
+/// blocked warning) is projected.
 #[must_use]
 pub fn proxies_toolbar_enabled(
     view: &ProxiesView,
@@ -955,10 +946,52 @@ pub fn proxies_toolbar_enabled(
     }
     match button {
         ProxiesToolbarButton::New | ProxiesToolbarButton::Close => true,
-        ProxiesToolbarButton::Edit
-        | ProxiesToolbarButton::Duplicate
-        | ProxiesToolbarButton::Remove => view.has_selection(),
-        ProxiesToolbarButton::Test => view.has_selection() && !view.test_in_flight,
+    }
+}
+
+/// Local row context-menu state (right-click on a proxy row): the target row
+/// and the window-space pointer anchor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProxiesRowMenu {
+    pub index: i32,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+}
+
+/// Actions offered by the per-row right-click menu (same as the old Slint
+/// `MenuPopup`): Edit / Duplicate / Test / separator / Remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxiesRowMenuAction {
+    Edit,
+    Duplicate,
+    Test,
+    Remove,
+}
+
+/// Enablement of one row context-menu action. The menu only exists for a real
+/// row, and right-click selects that row through the Host; an action is only
+/// enabled once the Host selection matches the menu target (so Edit / Test,
+/// which act on the Host selection, can never hit the previously selected
+/// row). A pending Host call or a higher layer disables every item; the
+/// in-flight test flag disables only Test.
+#[must_use]
+pub fn proxies_row_menu_enabled(
+    view: &ProxiesView,
+    pending: bool,
+    menu: ProxiesRowMenu,
+    action: ProxiesRowMenuAction,
+) -> bool {
+    if pending || view.active_layer() != ProxiesLayer::Manager {
+        return false;
+    }
+    if view.selected_row_index() != Some(menu.index) {
+        return false;
+    }
+    match action {
+        ProxiesRowMenuAction::Test => !view.test_in_flight,
+        ProxiesRowMenuAction::Edit
+        | ProxiesRowMenuAction::Duplicate
+        | ProxiesRowMenuAction::Remove => true,
     }
 }
 
@@ -1151,6 +1184,16 @@ pub struct ProxiesState {
     pub rendered_open: bool,
     /// Focus inside the manager card.
     pub focus: ProxiesManagerFocus,
+    /// Right-click context menu for one proxy row (Edit / Duplicate / Test /
+    /// Remove), if open. Local only; the target is selected through the Host.
+    pub row_menu: Option<ProxiesRowMenu>,
+    /// Snapshot of the row menu that just closed, kept only for the
+    /// `CLOSE_MS` opacity fade-out. `row_menu` is already `None`; the ghost is
+    /// non-interactive and never receives input.
+    pub row_menu_closing: Option<ProxiesRowMenu>,
+    /// Monotonic id for each row-menu fade-out (fresh animation key and
+    /// stale-timer guard).
+    pub row_menu_close_serial: u64,
     /// Focus inside the editor card.
     pub editor_focus: ProxiesEditorFocus,
     /// Host call currently in flight, if any.
@@ -1197,6 +1240,9 @@ impl Default for ProxiesState {
         Self {
             rendered_open: false,
             focus: ProxiesManagerFocus::List,
+            row_menu: None,
+            row_menu_closing: None,
+            row_menu_close_serial: 0,
             editor_focus: ProxiesEditorFocus::Name,
             pending: None,
             pending_started: None,
@@ -1226,6 +1272,37 @@ impl Default for ProxiesState {
 }
 
 impl ProxiesState {
+    /// Close the row menu logically while keeping its last snapshot as the
+    /// non-interactive fade-out ghost for `CLOSE_MS`. Closing an already
+    /// closed menu does not restart the fade.
+    pub fn close_row_menu(&mut self) {
+        if let Some(menu) = self.row_menu.take() {
+            self.row_menu_close_serial = self.row_menu_close_serial.wrapping_add(1);
+            self.row_menu_closing = Some(menu);
+        }
+    }
+
+    /// Open (or replace) the row menu. Replacing an open menu snapshots the
+    /// old one for its fade-out ghost.
+    pub fn open_row_menu(&mut self, menu: ProxiesRowMenu) {
+        self.close_row_menu();
+        self.row_menu = Some(menu);
+    }
+
+    /// Serial of the fade-out ghost whose `CLOSE_MS` deadline should be
+    /// armed, if any.
+    #[must_use]
+    pub fn row_menu_closing_serial(&self) -> Option<u64> {
+        self.row_menu_closing
+            .is_some()
+            .then_some(self.row_menu_close_serial)
+    }
+
+    /// Drop the fade-out ghost (deadline reached, reduce_motion or close).
+    pub fn clear_row_menu_closing(&mut self) {
+        self.row_menu_closing = None;
+    }
+
     /// Synchronize local state with the Host projection.
     pub fn sync(&mut self, view: &ProxiesView) {
         self.sync_at(view, Instant::now());
@@ -1241,6 +1318,8 @@ impl ProxiesState {
             // Fresh open: drop every transient flag from a previous session.
             self.rendered_open = true;
             self.focus = ProxiesManagerFocus::List;
+            self.row_menu = None;
+            self.row_menu_closing = None;
             self.pending = None;
             self.pending_started = None;
             self.inline_error = None;
@@ -1253,6 +1332,17 @@ impl ProxiesState {
             self.clear_editor_drafts();
         } else {
             self.resolve_pending_from_view(view);
+        }
+        // The row menu is a manager-layer overlay: close it as soon as the
+        // Host opens a higher layer, a call goes in flight, or the target row
+        // disappears from the projection.
+        let menu_valid = self.row_menu.is_some_and(|menu| {
+            usize::try_from(menu.index)
+                .ok()
+                .is_some_and(|index| index < view.rows.len())
+        });
+        if self.pending.is_some() || view.active_layer() != ProxiesLayer::Manager || !menu_valid {
+            self.close_row_menu();
         }
         self.sync_editor_buffers(view);
         self.observe_timeout(now);
@@ -1733,6 +1823,8 @@ pub enum ProxiesKeyIntent {
     Ignore,
     /// Esc in the manager: `close_proxies_manager`.
     CloseManager,
+    /// Esc while the row context menu is open: dismiss the menu only.
+    DismissRowMenu,
     /// Esc / cancel in the remove layer: `cancel_proxy_remove` or
     /// `dismiss_proxy_remove_warning` (per Host flags).
     CancelRemove,
@@ -1785,6 +1877,14 @@ pub fn proxies_key_intent(
 ) -> ProxiesKeyIntent {
     if state.pending.is_some() {
         return ProxiesKeyIntent::Ignore;
+    }
+    // The row context menu owns the keyboard while open: only Esc dismisses
+    // it, every other key is swallowed so nothing leaks to the manager behind.
+    if state.row_menu.is_some() {
+        return match key {
+            "escape" | "esc" => ProxiesKeyIntent::DismissRowMenu,
+            _ => ProxiesKeyIntent::Ignore,
+        };
     }
     let layer = view.active_layer();
     let editable = layer == ProxiesLayer::Editor && state.editor_focus.field().is_some();
@@ -2103,6 +2203,234 @@ fn proxies_button(
     accessibility::with_tooltip(button.child(label.clone()), label, theme)
 }
 
+/// Square icon-only toolbar button (icon + localized tooltip / aria label).
+/// The manager toolbar only carries global/create actions; row-level actions
+/// live in the right-click context menu.
+#[allow(clippy::too_many_arguments)]
+fn proxies_icon_button(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    kind: ProxiesButtonKind,
+    enabled: bool,
+    focused: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let (bg, fg, border) = match kind {
+        ProxiesButtonKind::Primary => (
+            theme.accent,
+            theme.accent_text,
+            if focused {
+                theme.focus_ring
+            } else {
+                theme.accent
+            },
+        ),
+        ProxiesButtonKind::Secondary => (
+            if focused && enabled {
+                theme.accent_soft
+            } else {
+                theme.control_bg
+            },
+            if focused && enabled {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            },
+            if focused && enabled {
+                theme.focus_ring
+            } else {
+                theme.border
+            },
+        ),
+        ProxiesButtonKind::Critical => (
+            theme.critical,
+            theme.accent_text,
+            if focused && enabled {
+                theme.focus_ring
+            } else {
+                theme.critical
+            },
+        ),
+    };
+    let mut button = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_disabled(!enabled)
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border_1()
+        .bg(bg)
+        .border_color(border)
+        .child(icons::icon(icon_name, 16.0, fg));
+    if enabled {
+        button = button
+            .cursor_pointer()
+            .hover(move |style| match kind {
+                ProxiesButtonKind::Primary => style.bg(theme.accent_hover),
+                ProxiesButtonKind::Secondary => style.bg(theme.control_hover_bg),
+                ProxiesButtonKind::Critical => style.opacity(0.9),
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        button = button.opacity(0.5).cursor_not_allowed();
+    }
+    // Delayed hover hint mirrors the localized accessible label.
+    accessibility::with_tooltip(button, SharedString::from(label), theme)
+}
+
+/// Visual body of one row context-menu item. Disabled items stay visible but
+/// inert; the destructive Remove item uses the critical tone. It carries no
+/// role / a11y node, hover style, cursor or listeners, so the non-interactive
+/// fade-out ghost can reuse it without becoming hit-testable.
+fn proxies_menu_item_visual(
+    id: &'static str,
+    label: &'static str,
+    danger: bool,
+    enabled: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let item = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .h(px(28.0))
+        .px_3()
+        .rounded_sm()
+        .text_xs()
+        .text_color(if danger {
+            theme.critical
+        } else {
+            theme.text_primary
+        })
+        .child(label);
+    if enabled {
+        item
+    } else {
+        item.opacity(0.5)
+    }
+}
+
+/// One interactive row context-menu item.
+#[allow(clippy::too_many_arguments)]
+fn proxies_menu_item(
+    id: &'static str,
+    label: &'static str,
+    danger: bool,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let item = proxies_menu_item_visual(id, label, danger, enabled, theme)
+        .role(Role::MenuItem)
+        .aria_label(label)
+        .aria_disabled(!enabled);
+    if enabled {
+        item.cursor_pointer()
+            .hover(move |style| style.bg(theme.hover_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            )
+    } else {
+        item.cursor_not_allowed()
+    }
+}
+
+/// Label / value row of the read-only proxy details panel. Values wrap
+/// (`whitespace_normal`) so long host names and referencing session lists are
+/// never clipped.
+fn proxies_detail_row(label: &'static str, value: &str, mono: bool, theme: &Theme) -> Div {
+    let value = div()
+        .flex_1()
+        .min_w_0()
+        .whitespace_normal()
+        .text_size(px(12.0))
+        .text_color(theme.text_primary)
+        .when(mono, |el| el.font_family("Consolas"))
+        .child(SharedString::from(value.to_owned()));
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_3()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .child(
+            div()
+                .w(px(96.0))
+                .flex_none()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(proxies_tr(label)),
+        )
+        .child(value)
+}
+
+/// Compact sublayer heading for the editor / remove confirmation / blocked
+/// warning. In the native tool window it is a small content heading (never a
+/// fake second titlebar; the footer keeps Cancel / Dismiss) so the sublayer
+/// still says what it is. The in-shell modal keeps its larger heading,
+/// optional subtitle and × close.
+fn proxies_sublayer_header(
+    title: &'static str,
+    subtitle: Option<&'static str>,
+    tool_window: bool,
+    close: Option<Stateful<Div>>,
+    theme: &Theme,
+) -> Div {
+    let mut row = div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .w_full()
+        .px_5()
+        .pb_2();
+    row = if tool_window { row.pt_3() } else { row.pt_4() };
+    let mut title_col = div().flex().flex_col().gap_1().flex_1().min_w_0().child(
+        div()
+            .text_size(px(if tool_window { 14.0 } else { 15.0 }))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_primary)
+            .child(title),
+    );
+    if !tool_window {
+        if let Some(subtitle) = subtitle {
+            title_col =
+                title_col.child(div().text_xs().text_color(theme.text_muted).child(subtitle));
+        }
+    }
+    row = row.child(title_col);
+    if let Some(close) = close {
+        row = row.child(close);
+    }
+    row
+}
+
 fn proxies_error_line(text: &str, theme: &Theme) -> Div {
     div()
         .flex()
@@ -2174,74 +2502,24 @@ fn proxies_scrim(
         .child(card)
 }
 
+/// Full-bleed root for every layer hosted by the native Proxies tool window:
+/// no scrim, no card margin — the OS titlebar is the only window chrome and
+/// the window background fills the client area edge to edge.
+fn proxies_tool_root(id: &'static str, card: Stateful<Div>, theme: &Theme) -> Stateful<Div> {
+    div()
+        .id(id)
+        .occlude()
+        .flex()
+        .flex_col()
+        .size_full()
+        .bg(theme.window_bg)
+        .child(card)
+}
+
 fn toolbar_button_id(button: ProxiesToolbarButton) -> &'static str {
     match button {
         ProxiesToolbarButton::New => "proxies-btn-new",
-        ProxiesToolbarButton::Edit => "proxies-btn-edit",
-        ProxiesToolbarButton::Duplicate => "proxies-btn-duplicate",
-        ProxiesToolbarButton::Test => "proxies-btn-test",
-        ProxiesToolbarButton::Remove => "proxies-btn-remove",
         ProxiesToolbarButton::Close => "proxies-btn-close",
-    }
-}
-
-const COL_NAME: f32 = 140.0;
-const COL_PROTOCOL: f32 = 88.0;
-const COL_ADDRESS: f32 = 144.0;
-const COL_USERNAME: f32 = 96.0;
-const COL_PASSWORD: f32 = 76.0;
-const COL_DNS: f32 = 72.0;
-
-fn proxies_header_cell(label: &'static str, width: f32, theme: &Theme) -> Div {
-    div()
-        .w(px(width))
-        .flex_none()
-        .text_size(px(11.0))
-        .text_color(theme.text_muted)
-        .child(label)
-}
-
-fn proxies_table_cell(
-    text: impl Into<SharedString>,
-    width: f32,
-    muted: bool,
-    mono: bool,
-    theme: &Theme,
-) -> Div {
-    let mut cell = div()
-        .w(px(width))
-        .flex_none()
-        .min_w_0()
-        .truncate()
-        .text_size(px(12.0))
-        .text_color(if muted {
-            theme.text_muted
-        } else {
-            theme.text_secondary
-        });
-    if mono {
-        cell = cell.font_family("Consolas");
-    }
-    cell.child(text.into())
-}
-
-fn password_badge(stored: bool, theme: &Theme) -> Div {
-    if stored {
-        div()
-            .flex_none()
-            .px_1p5()
-            .py_0p5()
-            .rounded_sm()
-            .bg(theme.accent_soft)
-            .text_size(px(11.0))
-            .text_color(theme.accent)
-            .child(proxies_tr("Stored"))
-    } else {
-        div()
-            .flex_none()
-            .text_size(px(12.0))
-            .text_color(theme.text_muted)
-            .child("—")
     }
 }
 
@@ -2364,22 +2642,19 @@ fn proxies_emit_sequence(
     emitted
 }
 
-/// Plan one manager toolbar button activation: validate enablement against the
-/// Host rows / selection / test flags and the local pending guard, enter the
-/// pending state where the button starts an in-flight Host call, and return the
-/// exact actions to dispatch *in order*.
+/// Plan one manager toolbar / footer button activation: validate enablement
+/// against the Host layer and the local pending guard, then return the exact
+/// action to dispatch. New and Close are the only manager buttons left; all
+/// row-level actions are planned by [`proxies_row_menu_actions`].
 ///
 /// [`ShellView::proxies_activate_button`] (mouse click AND keyboard Enter /
 /// Space) delegates here, then emits the returned plan unconditionally through
-/// [`proxies_emit_sequence`]. Keeping the
-/// pending transition and the action list together is what makes Duplicate and
-/// Remove emit their two-call pair after `begin_duplicate` /
-/// `begin_remove_request` set the pending guard.
+/// [`proxies_emit_sequence`].
 fn proxies_button_actions(
     state: &mut ProxiesState,
     view: &ProxiesView,
     button: ProxiesToolbarButton,
-    now: Instant,
+    _now: Instant,
 ) -> Vec<ShellAction> {
     let pending = state.pending.is_some();
     if !proxies_toolbar_enabled(view, pending, button) {
@@ -2387,41 +2662,60 @@ fn proxies_button_actions(
     }
     match button {
         ProxiesToolbarButton::New => vec![start_new_proxy_action()],
-        ProxiesToolbarButton::Edit => {
-            if view.has_selection() {
-                vec![begin_edit_proxy_action()]
-            } else {
-                Vec::new()
-            }
+        ProxiesToolbarButton::Close => vec![close_proxies_manager_action()],
+    }
+}
+
+/// Plan one row context-menu action on the right-clicked row. The menu target
+/// is re-prepared first (`prepare_proxy_context_menu([index])` selects the row
+/// and records the sticky Host menu target) so every action targets exactly
+/// the row the menu was opened for. Enablement waits until the Host selection
+/// matches that target, so Edit / Test can never hit the previously selected
+/// row. Edit / Test are pending-free; Duplicate / Remove raise the same pending
+/// guards and emit the same two-call pairs as before.
+fn proxies_row_menu_actions(
+    state: &mut ProxiesState,
+    view: &ProxiesView,
+    menu: ProxiesRowMenu,
+    action: ProxiesRowMenuAction,
+    now: Instant,
+) -> Vec<ShellAction> {
+    let pending = state.pending.is_some();
+    if !proxies_row_menu_enabled(view, pending, menu, action) {
+        return Vec::new();
+    }
+    let index = menu.index;
+    match action {
+        ProxiesRowMenuAction::Edit => {
+            vec![
+                prepare_proxy_context_menu_action(index),
+                begin_edit_proxy_action(),
+            ]
         }
-        ProxiesToolbarButton::Duplicate => {
-            let Some(index) = view.selected_row_index() else {
-                return Vec::new();
-            };
+        ProxiesRowMenuAction::Duplicate => {
             if !state.begin_duplicate(view, now) {
                 return Vec::new();
             }
-            duplicate_proxy_context_actions(index).into_iter().collect()
+            vec![
+                prepare_proxy_context_menu_action(index),
+                duplicate_proxy_from_menu_action(),
+            ]
         }
-        ProxiesToolbarButton::Test => {
-            if view.has_selection() && !view.test_in_flight {
-                vec![test_selected_proxy_action()]
-            } else {
-                Vec::new()
-            }
+        ProxiesRowMenuAction::Test => {
+            vec![
+                prepare_proxy_context_menu_action(index),
+                test_selected_proxy_action(),
+            ]
         }
-        ProxiesToolbarButton::Remove => {
-            let Some(index) = view.selected_row_index() else {
-                return Vec::new();
-            };
+        ProxiesRowMenuAction::Remove => {
             if !state.begin_remove_request(view, now) {
                 return Vec::new();
             }
-            request_proxy_remove_context_actions(index)
-                .into_iter()
-                .collect()
+            vec![
+                prepare_proxy_context_menu_action(index),
+                remove_proxy_from_menu_action(),
+            ]
         }
-        ProxiesToolbarButton::Close => vec![close_proxies_manager_action()],
     }
 }
 
@@ -2457,6 +2751,7 @@ impl ShellView {
         if self.proxies.pending.is_some() {
             return;
         }
+        self.proxies.close_row_menu();
         self.proxies_emit(close_proxies_manager_action(), window, cx);
     }
 
@@ -2797,6 +3092,59 @@ impl ShellView {
         self.proxies_emit(select_proxy_action(index), window, cx);
     }
 
+    /// Right-click on a proxy row: select that row through the Host
+    /// (`prepare_proxy_context_menu([index])` selects it and records the sticky
+    /// menu target) and open the local context menu at the pointer anchor.
+    fn proxies_open_row_menu(
+        &mut self,
+        index: i32,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.state().proxies.clone();
+        let Some(position) = usize::try_from(index).ok() else {
+            return;
+        };
+        if self.proxies.pending.is_some()
+            || view.active_layer() != ProxiesLayer::Manager
+            || position >= view.rows.len()
+        {
+            return;
+        }
+        self.proxies.focus = ProxiesManagerFocus::List;
+        self.proxies.open_row_menu(ProxiesRowMenu {
+            index,
+            anchor_x,
+            anchor_y,
+        });
+        self.proxies_emit(prepare_proxy_context_menu_action(index), window, cx);
+    }
+
+    /// Execute one row context-menu action on the right-clicked row.
+    fn proxies_row_menu_action(
+        &mut self,
+        action: ProxiesRowMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.proxies.row_menu else {
+            return;
+        };
+        self.proxies.close_row_menu();
+        cx.notify();
+        let view = self.state().proxies.clone();
+        let actions =
+            proxies_row_menu_actions(&mut self.proxies, &view, menu, action, Instant::now());
+        if actions.is_empty() {
+            return;
+        }
+        self.proxies.inline_error = None;
+        proxies_emit_sequence(actions, |action| self.dispatch(action, window, cx));
+        cx.notify();
+    }
+
     /// Execute one pure key intent (caller already consumed the key).
     fn proxies_apply_intent(
         &mut self,
@@ -2807,6 +3155,12 @@ impl ShellView {
         match intent {
             ProxiesKeyIntent::Ignore => {}
             ProxiesKeyIntent::CloseManager => self.proxies_request_close(window, cx),
+            ProxiesKeyIntent::DismissRowMenu => {
+                if self.proxies.row_menu.is_some() {
+                    self.proxies.close_row_menu();
+                    cx.notify();
+                }
+            }
             ProxiesKeyIntent::CancelRemove => self.proxies_cancel_remove(window, cx),
             ProxiesKeyIntent::CancelEditor => self.proxies_cancel_editor(window, cx),
             ProxiesKeyIntent::SubmitEditor => self.proxies_submit_editor(window, cx),
@@ -2915,54 +3269,273 @@ impl ShellView {
         let view = self.state().proxies.clone();
         self.proxies.sync(&view);
         let view = self.state().proxies.clone();
+        // Arm / drop the CLOSE_MS deadline for the row menu's fade-out ghost
+        // (no-op when nothing is fading; reduce_motion drops it immediately).
+        self.sync_proxies_menu_fade(cx);
 
+        // The native Proxies tool window is full-bleed for every layer: no
+        // scrim / centred card and no in-window titlebar — the OS titlebar is
+        // the only chrome. In-shell modal rendering keeps the scrim + card.
+        let tool_window = self.tool_kind.is_some();
         match view.active_layer() {
             ProxiesLayer::Hidden => None,
             ProxiesLayer::RemoveBlocked => {
                 let card = self.proxies_blocked_card(&view, theme, cx);
-                Some(proxies_scrim(
-                    "proxies-blocked-scrim",
-                    card,
-                    theme,
-                    cx,
-                    |this, window, cx| this.proxies_cancel_remove(window, cx),
-                ))
+                Some(if tool_window {
+                    proxies_tool_root("proxies-blocked-scrim", card, theme)
+                } else {
+                    proxies_scrim(
+                        "proxies-blocked-scrim",
+                        card,
+                        theme,
+                        cx,
+                        |this, window, cx| this.proxies_cancel_remove(window, cx),
+                    )
+                })
             }
             ProxiesLayer::RemoveConfirm => {
                 let card = self.proxies_confirm_card(&view, theme, cx);
-                Some(proxies_scrim(
-                    "proxies-confirm-scrim",
-                    card,
-                    theme,
-                    cx,
-                    |this, window, cx| this.proxies_cancel_remove(window, cx),
-                ))
+                Some(if tool_window {
+                    proxies_tool_root("proxies-confirm-scrim", card, theme)
+                } else {
+                    proxies_scrim(
+                        "proxies-confirm-scrim",
+                        card,
+                        theme,
+                        cx,
+                        |this, window, cx| this.proxies_cancel_remove(window, cx),
+                    )
+                })
             }
             ProxiesLayer::Editor => {
                 let card = self.proxies_editor_card(&view, theme, cx);
-                Some(proxies_scrim(
-                    "proxies-editor-scrim",
-                    card,
-                    theme,
-                    cx,
-                    |this, window, cx| this.proxies_cancel_editor(window, cx),
-                ))
+                Some(if tool_window {
+                    proxies_tool_root("proxies-editor-scrim", card, theme)
+                } else {
+                    proxies_scrim(
+                        "proxies-editor-scrim",
+                        card,
+                        theme,
+                        cx,
+                        |this, window, cx| this.proxies_cancel_editor(window, cx),
+                    )
+                })
             }
             ProxiesLayer::Manager => {
                 let card = self.proxies_manager_card(&view, theme, cx);
-                // Task-86: native Proxies window shows the manager full-bleed; nested
-                // editor / confirm / blocked sub-dialogs keep their modal layer.
-                Some(
-                    div()
-                        .id("proxies-scrim")
+                let mut root = proxies_tool_root("proxies-scrim", card, theme);
+                let reduce_motion = self.state().settings.reduce_motion;
+                // Fade-out ghost of the row menu that just closed: card only
+                // (no scrim / listeners / occluder / a11y), pure opacity
+                // 1 → 0 over CLOSE_MS, painted below any newly opened menu.
+                if let Some(closing) = self.proxies.row_menu_closing {
+                    if !reduce_motion {
+                        root = root.child(self.proxies_row_menu(
+                            closing,
+                            theme,
+                            Some(self.proxies.row_menu_close_serial),
+                            cx,
+                        ));
+                    }
+                }
+                if let Some(menu) = self.proxies.row_menu {
+                    // Clicking anywhere outside the menu dismisses it without
+                    // touching the manager behind (the transparent scrim only
+                    // lives while the menu is open).
+                    let scrim = div()
+                        .id("proxies-row-menu-scrim")
+                        .absolute()
+                        .inset_0()
                         .occlude()
-                        .flex()
-                        .flex_col()
-                        .size_full()
-                        .bg(theme.window_bg)
-                        .child(card),
-                )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                if this.proxies.row_menu.is_some() {
+                                    this.proxies.close_row_menu();
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                if this.proxies.row_menu.is_some() {
+                                    this.proxies.close_row_menu();
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(|this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                if this.proxies.row_menu.is_some() {
+                                    this.proxies.close_row_menu();
+                                    cx.notify();
+                                }
+                            }),
+                        );
+                    root = root
+                        .child(scrim)
+                        .child(self.proxies_row_menu(menu, theme, None, cx));
+                }
+                Some(root)
             }
+        }
+    }
+
+    /// Floating Edit / Duplicate / Test / Remove menu for the right-clicked
+    /// proxy row.
+    ///
+    /// `closing_serial == None` builds the live menu: occluder, row listeners
+    /// and a 140 ms pure-opacity fade-in. `Some(serial)` builds the
+    /// non-interactive fade-out ghost of a logically closed menu: same
+    /// visuals, no occluder / listeners / accessibility nodes, fading opacity
+    /// 1 → 0 over `CLOSE_MS` with a fresh animation key per close.
+    fn proxies_row_menu(
+        &self,
+        menu: ProxiesRowMenu,
+        theme: &Theme,
+        closing_serial: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let interactive = closing_serial.is_none();
+        let pending = self.proxies.pending.is_some();
+        let view = self.state().proxies.clone();
+        let enabled =
+            |action: ProxiesRowMenuAction| proxies_row_menu_enabled(&view, pending, menu, action);
+        let test_label = if view.test_in_flight {
+            proxies_tr("Testing...")
+        } else {
+            proxies_tr("Test")
+        };
+        let card = div()
+            .id(if interactive {
+                "proxies-row-menu"
+            } else {
+                "proxies-row-menu-closing"
+            })
+            .when(interactive, |el| {
+                el.role(Role::Menu)
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+            })
+            .absolute()
+            .left(px(menu.anchor_x))
+            .top(px(menu.anchor_y))
+            .w(px(200.0))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.menu_border)
+            .bg(theme.menu_bg)
+            .shadow_lg();
+        let card = if interactive {
+            card.child(proxies_menu_item(
+                "proxies-menu-edit",
+                proxies_tr("Edit"),
+                false,
+                enabled(ProxiesRowMenuAction::Edit),
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.proxies_row_menu_action(ProxiesRowMenuAction::Edit, window, cx)
+                },
+            ))
+            .child(proxies_menu_item(
+                "proxies-menu-duplicate",
+                proxies_tr("Duplicate"),
+                false,
+                enabled(ProxiesRowMenuAction::Duplicate),
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.proxies_row_menu_action(ProxiesRowMenuAction::Duplicate, window, cx)
+                },
+            ))
+            .child(proxies_menu_item(
+                "proxies-menu-test",
+                test_label,
+                false,
+                enabled(ProxiesRowMenuAction::Test),
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.proxies_row_menu_action(ProxiesRowMenuAction::Test, window, cx)
+                },
+            ))
+            .child(div().h(px(1.0)).w_full().my_1().bg(theme.border))
+            .child(proxies_menu_item(
+                "proxies-menu-remove",
+                proxies_tr("Remove"),
+                true,
+                enabled(ProxiesRowMenuAction::Remove),
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.proxies_row_menu_action(ProxiesRowMenuAction::Remove, window, cx)
+                },
+            ))
+        } else {
+            card.child(proxies_menu_item_visual(
+                "proxies-menu-edit",
+                proxies_tr("Edit"),
+                false,
+                enabled(ProxiesRowMenuAction::Edit),
+                theme,
+            ))
+            .child(proxies_menu_item_visual(
+                "proxies-menu-duplicate",
+                proxies_tr("Duplicate"),
+                false,
+                enabled(ProxiesRowMenuAction::Duplicate),
+                theme,
+            ))
+            .child(proxies_menu_item_visual(
+                "proxies-menu-test",
+                test_label,
+                false,
+                enabled(ProxiesRowMenuAction::Test),
+                theme,
+            ))
+            .child(div().h(px(1.0)).w_full().my_1().bg(theme.border))
+            .child(proxies_menu_item_visual(
+                "proxies-menu-remove",
+                proxies_tr("Remove"),
+                true,
+                enabled(ProxiesRowMenuAction::Remove),
+                theme,
+            ))
+        };
+        let reduce_motion = self.state().settings.reduce_motion;
+        match closing_serial {
+            // Menus only fade in (opacity), never slide / scale. The key
+            // carries the close serial, so replacing an open menu replays the
+            // fade-in instead of reusing the old animation state.
+            None => {
+                let fade_id = format!(
+                    "proxies-row-menu-fade-{}",
+                    self.proxies.row_menu_close_serial
+                );
+                crate::view::motion::fade_popup_in(card, fade_id, reduce_motion)
+            }
+            Some(serial) => crate::view::motion::fade_popup_out(
+                card,
+                crate::view::motion::enter_id(format!("proxies-row-menu-fade-out-{serial}")),
+                reduce_motion,
+            ),
         }
     }
 
@@ -2972,10 +3545,10 @@ impl ShellView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let header = self.proxies_header(view, theme, cx);
+        let header = self.proxies_header(view, theme);
         let toolbar = self.proxies_toolbar(view, theme, cx);
-        let table = self.proxies_table(view, theme, cx);
-        let footer = self.proxies_status_footer(view, theme);
+        let body = self.proxies_body(view, theme, cx);
+        let footer = self.proxies_status_footer(view, theme, cx);
         div()
             .id("proxies-card")
             .role(Role::Dialog)
@@ -3013,27 +3586,19 @@ impl ShellView {
             )
             .when(self.tool_kind.is_none(), |el| el.child(header))
             .child(toolbar)
-            .child(table)
+            .child(body)
             .child(footer)
     }
 
-    /// Manager header: `代理` title, localized summary, ×.
-    fn proxies_header(&self, view: &ProxiesView, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let pending = self.proxies.pending.is_some();
-        let close = proxies_close_button(
-            "proxies-close",
-            proxies_tr("Close Proxies"),
-            !pending,
-            theme,
-            cx,
-            |this, window, cx| this.proxies_request_close(window, cx),
-        );
+    /// In-shell manager header: `代理` title + localized summary. The native
+    /// tool window never renders it (OS titlebar only), and Close lives in the
+    /// footer instead of a second in-header ×.
+    fn proxies_header(&self, view: &ProxiesView, theme: &Theme) -> Div {
         div()
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
             .gap_3()
             .w_full()
             .px_5()
@@ -3061,12 +3626,12 @@ impl ShellView {
                             .child(SharedString::from(proxies_summary_display(view))),
                     ),
             )
-            .child(close)
     }
 
-    /// Manager toolbar: 新建… / 编辑… / 复制 / 测试 / 移除… + count + 关闭.
-    /// Enablement follows the Host rows/selection/test flags and the pending
-    /// guard.
+    /// Manager toolbar: icon-only New (`plus`, accent, tooltip) + profile
+    /// count. Edit / Duplicate / Test / Remove live in the row context menu;
+    /// Close lives in the footer. Enablement follows the Host layer and the
+    /// pending guard.
     fn proxies_toolbar(
         &self,
         view: &ProxiesView,
@@ -3075,49 +3640,9 @@ impl ShellView {
     ) -> Stateful<Div> {
         let pending = self.proxies.pending.is_some();
         let focus = self.proxies.focus;
-        let make =
-            |kind: ProxiesButtonKind, button: ProxiesToolbarButton, display: SharedString| {
-                let enabled = proxies_toolbar_enabled(view, pending, button);
-                let focused = focus == ProxiesManagerFocus::from_button(button);
-                (display, kind, button, enabled, focused)
-            };
-        let test_label: SharedString = if view.test_in_flight {
-            SharedString::from(proxies_tr("Testing..."))
-        } else {
-            SharedString::from(proxies_tr("Test"))
-        };
-        let specs = [
-            make(
-                ProxiesButtonKind::Primary,
-                ProxiesToolbarButton::New,
-                SharedString::from(proxies_tr("New...")),
-            ),
-            make(
-                ProxiesButtonKind::Secondary,
-                ProxiesToolbarButton::Edit,
-                SharedString::from(proxies_tr("Edit...")),
-            ),
-            make(
-                ProxiesButtonKind::Secondary,
-                ProxiesToolbarButton::Duplicate,
-                SharedString::from(proxies_tr("Duplicate")),
-            ),
-            make(
-                ProxiesButtonKind::Secondary,
-                ProxiesToolbarButton::Test,
-                test_label,
-            ),
-            make(
-                ProxiesButtonKind::Secondary,
-                ProxiesToolbarButton::Remove,
-                SharedString::from(proxies_tr("Remove...")),
-            ),
-            make(
-                ProxiesButtonKind::Secondary,
-                ProxiesToolbarButton::Close,
-                SharedString::from(proxies_tr("Close")),
-            ),
-        ];
+        let new_enabled = proxies_toolbar_enabled(view, pending, ProxiesToolbarButton::New);
+        let new_focused = focus == ProxiesManagerFocus::New;
+        let count = view.rows.len().to_string();
         let mut row = div()
             .id("proxies-toolbar")
             .flex()
@@ -3128,284 +3653,289 @@ impl ShellView {
             .flex_none()
             .px_5()
             .pb_3();
-        for (label, kind, btn, enabled, focused) in specs {
-            if btn == ProxiesToolbarButton::Close {
-                row = row.child(div().flex_1());
-                row = row.child(
-                    div()
-                        .id("proxies-count")
-                        .flex_none()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from(proxies_fmt(
-                            "Proxy profiles: {0}",
-                            &[view.rows.len().to_string().as_str()],
-                        ))),
-                );
-            }
-            row = row.child(proxies_button(
-                toolbar_button_id(btn),
-                label,
-                kind,
-                enabled,
-                focused,
-                theme,
-                cx,
-                move |this, window, cx| this.proxies_activate_button(btn, window, cx),
-            ));
+        if self.tool_kind.is_some() {
+            // No in-window header in the native tool window: give the toolbar
+            // the window's top inset instead.
+            row = row.pt_3();
         }
-        row
+        row.child(proxies_icon_button(
+            toolbar_button_id(ProxiesToolbarButton::New),
+            "plus",
+            proxies_tr("New proxy"),
+            ProxiesButtonKind::Primary,
+            new_enabled,
+            new_focused,
+            theme,
+            cx,
+            |this, window, cx| this.proxies_activate_button(ProxiesToolbarButton::New, window, cx),
+        ))
+        .child(div().flex_1())
+        .child(
+            div()
+                .id("proxies-count")
+                .flex_none()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(SharedString::from(proxies_fmt(
+                    "Proxy profiles: {0}",
+                    &[count.as_str()],
+                ))),
+        )
     }
 
-    /// Manager body: real Host rows as a table (all projected fields per row),
-    /// or the explicit empty state. Only the rows list scrolls.
-    fn proxies_table(
+    /// Manager body: minimal left list (name + address) and a read-only
+    /// structured details panel for the Host-selected row. Nothing but the
+    /// short empty-state hint is shown until a row is selected.
+    fn proxies_body(
         &self,
         view: &ProxiesView,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let header = div()
-            .id("proxies-table-header")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .h(px(30.0))
-            .px_3()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.surface_bg)
-            .child(proxies_header_cell(proxies_tr("Name"), COL_NAME, theme))
-            .child(proxies_header_cell(
-                proxies_tr("Protocol"),
-                COL_PROTOCOL,
-                theme,
-            ))
-            .child(proxies_header_cell(
-                proxies_tr("Address"),
-                COL_ADDRESS,
-                theme,
-            ))
-            .child(proxies_header_cell(
-                proxies_tr("Username"),
-                COL_USERNAME,
-                theme,
-            ))
-            .child(proxies_header_cell(
-                proxies_tr("Password"),
-                COL_PASSWORD,
-                theme,
-            ))
-            .child(proxies_header_cell(
-                proxies_tr("DNS via proxy"),
-                COL_DNS,
-                theme,
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child(proxies_tr("Used by")),
-            );
-        let mut body = div()
+        div()
             .id("proxies-body")
             .flex()
-            .flex_col()
+            .flex_row()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(header);
+            .gap_4()
+            .px_5()
+            .pb_3()
+            .child(self.proxies_list(view, theme, cx))
+            .child(self.proxies_details(view, theme))
+    }
+
+    /// Left list: one clickable row per Host profile (name + `host:port`).
+    /// Left click selects through `select_proxy([index])`; right click selects
+    /// through `prepare_proxy_context_menu([index])` and opens the row menu.
+    fn proxies_list(
+        &self,
+        view: &ProxiesView,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let panel = div()
+            .id("proxies-list")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(320.0))
+            .h_full()
+            .min_w_0()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface_bg)
+            .overflow_hidden();
         if view.rows.is_empty() {
-            body = body.child(
+            return panel.child(
                 div()
                     .id("proxies-empty")
                     .flex()
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .p_6()
+                    .p_4()
                     .text_center()
                     .text_sm()
+                    .whitespace_normal()
                     .text_color(theme.text_muted)
-                    .child(proxies_tr(
-                        "No managed proxies yet. Create one to use it in a session.",
-                    )),
+                    .child(proxies_tr("No proxies saved yet")),
             );
-        } else {
-            let mut list = div()
-                .id("proxies-list")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scroll();
-            for (index, row) in view.rows.iter().enumerate() {
-                let row_index = i32::try_from(index).unwrap_or(i32::MAX);
-                let selected = row.selected;
-                let used_label = if row.used() {
-                    row.used_by.clone()
-                } else {
-                    proxies_tr("Not referenced").to_owned()
-                };
-                let aria = format!(
-                    "{} · {} · {} · {} · {} · {}",
-                    row.name,
-                    row.protocol,
-                    row.address,
-                    if row.username.is_empty() {
-                        proxies_tr("None")
-                    } else {
-                        row.username.as_str()
-                    },
-                    if row.password_stored {
-                        proxies_tr("Saved")
-                    } else {
-                        proxies_tr("None")
-                    },
-                    if row.dns_by_proxy {
-                        proxies_tr("On")
-                    } else {
-                        proxies_tr("Off")
-                    },
-                );
-                let entry = div()
-                    .id(SharedString::from(format!("proxy-row-{index}")))
-                    // E4c: selectable manager row -> ListItem (UIA SelectionItem).
-                    .role(Role::ListItem)
-                    .aria_label(SharedString::from(aria))
-                    .aria_selected(selected)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .w_full()
-                    .min_h(px(40.0))
-                    .flex_none()
-                    .px_3()
-                    .py_1()
-                    .cursor_pointer()
-                    .when(selected, |el| el.bg(theme.accent_soft))
-                    .hover(move |style| {
-                        if selected {
-                            style
-                        } else {
-                            style.bg(theme.hover_bg)
-                        }
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.proxies_select_row(row_index, window, cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w(px(COL_NAME))
-                            .flex_none()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(row.name.clone())),
-                    )
-                    .child(proxies_table_cell(
-                        row.protocol.clone(),
-                        COL_PROTOCOL,
-                        false,
-                        false,
-                        theme,
-                    ))
-                    .child(proxies_table_cell(
-                        row.address.clone(),
-                        COL_ADDRESS,
-                        false,
-                        true,
-                        theme,
-                    ))
-                    .child(proxies_table_cell(
-                        if row.username.is_empty() {
-                            "—".to_owned()
-                        } else {
-                            row.username.clone()
-                        },
-                        COL_USERNAME,
-                        row.username.is_empty(),
-                        false,
-                        theme,
-                    ))
-                    .child(
-                        div()
-                            .w(px(COL_PASSWORD))
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .child(password_badge(row.password_stored, theme)),
-                    )
-                    .child(proxies_table_cell(
-                        if row.dns_by_proxy {
-                            proxies_tr("On")
-                        } else {
-                            proxies_tr("Off")
-                        },
-                        COL_DNS,
-                        !row.dns_by_proxy,
-                        false,
-                        theme,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(if row.used() {
-                                theme.text_secondary
-                            } else {
-                                theme.text_muted
-                            })
-                            .child(SharedString::from(used_label)),
-                    );
-                list = list.child(entry);
-            }
-            body = body.child(list);
         }
-        div()
-            .id("proxies-table")
+        let mut rows = div()
+            .id("proxies-rows")
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .w_full()
-            .px_5()
-            .pb_3()
-            .child(
+            .overflow_y_scroll()
+            .p_1();
+        for (index, row) in view.rows.iter().enumerate() {
+            let row_index = i32::try_from(index).unwrap_or(i32::MAX);
+            let selected = row.selected;
+            let aria = format!(
+                "{} · {} · {} · {} · {} · {}",
+                row.name,
+                row.protocol,
+                row.address,
+                if row.username.is_empty() {
+                    proxies_tr("None")
+                } else {
+                    row.username.as_str()
+                },
+                if row.password_stored {
+                    proxies_tr("Saved")
+                } else {
+                    proxies_tr("None")
+                },
+                if row.dns_by_proxy {
+                    proxies_tr("On")
+                } else {
+                    proxies_tr("Off")
+                },
+            );
+            let entry = div()
+                .id(SharedString::from(format!("proxy-row-{index}")))
+                // E4c: selectable manager row -> ListItem (UIA SelectionItem).
+                .role(Role::ListItem)
+                .aria_label(SharedString::from(aria))
+                .aria_selected(selected)
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .w_full()
+                .min_h(px(46.0))
+                .flex_none()
+                .px_3()
+                .py_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .when(selected, |el| el.bg(theme.accent_soft))
+                .hover(move |style| {
+                    if selected {
+                        style
+                    } else {
+                        style.bg(theme.hover_bg)
+                    }
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.proxies_select_row(row_index, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.proxies_open_row_menu(
+                            row_index,
+                            ev.position.x.as_f32(),
+                            ev.position.y.as_f32(),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
+                        .text_color(theme.text_primary)
+                        .child(SharedString::from(row.name.clone())),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family("Consolas")
+                        .text_size(px(11.0))
+                        .text_color(theme.text_secondary)
+                        .child(SharedString::from(row.address.clone())),
+                );
+            rows = rows.child(entry);
+        }
+        panel.child(rows)
+    }
+
+    /// Right details panel: structured Host fields for the selected profile;
+    /// otherwise one short centered hint (empty store vs. nothing selected).
+    fn proxies_details(&self, view: &ProxiesView, theme: &Theme) -> Stateful<Div> {
+        let mut panel = div()
+            .id("proxies-details")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .gap_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface_bg)
+            .overflow_y_scroll()
+            .p_4();
+        if let Some(row) = view.selected_row() {
+            let username = if row.username.trim().is_empty() {
+                proxies_tr("None")
+            } else {
+                row.username.trim()
+            };
+            let password = if row.password_stored {
+                proxies_tr("Saved")
+            } else {
+                proxies_tr("None")
+            };
+            let dns = if row.dns_by_proxy {
+                proxies_tr("On")
+            } else {
+                proxies_tr("Off")
+            };
+            let used_by = if row.used() {
+                row.used_by.trim()
+            } else {
+                proxies_tr("None")
+            };
+            panel = panel
+                .child(proxies_detail_row("Name", row.name.trim(), false, theme))
+                .child(proxies_detail_row(
+                    "Protocol",
+                    row.protocol.trim(),
+                    false,
+                    theme,
+                ))
+                .child(proxies_detail_row(
+                    "Address",
+                    row.address.trim(),
+                    true,
+                    theme,
+                ))
+                .child(proxies_detail_row("Username", username, false, theme))
+                .child(proxies_detail_row("Password", password, false, theme))
+                .child(proxies_detail_row("DNS via proxy", dns, false, theme))
+                .child(proxies_detail_row("Used by", used_by, false, theme));
+        } else {
+            let hint = if view.rows.is_empty() {
+                proxies_tr("No proxies saved yet")
+            } else {
+                proxies_tr("Select a proxy to view details")
+            };
+            panel = panel.items_center().justify_center().child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
+                    .id("proxies-details-fallback")
                     .w_full()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.surface_bg)
-                    .overflow_hidden()
-                    .child(body),
-            )
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_center()
+                    .flex_none()
+                    .text_sm()
+                    .text_color(if view.rows.is_empty() {
+                        theme.text_muted
+                    } else {
+                        theme.text_secondary
+                    })
+                    .child(hint),
+            );
+        }
+        panel
     }
 
     /// Footer: inline failure, or the localized Host inline status, plus the
-    /// Host test result text (real `proxies_test_result_text`).
-    fn proxies_status_footer(&self, view: &ProxiesView, theme: &Theme) -> Stateful<Div> {
+    /// Host test result text (real `proxies_test_result_text`), then a divider
+    /// and the right-aligned Close button.
+    fn proxies_status_footer(
+        &self,
+        view: &ProxiesView,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let inline = self
             .proxies
             .inline_error
@@ -3457,7 +3987,31 @@ impl ShellView {
                     ))),
             );
         }
+        let pending = self.proxies.pending.is_some();
+        let close_enabled = proxies_toolbar_enabled(view, pending, ProxiesToolbarButton::Close);
+        let close_focused = self.proxies.focus == ProxiesManagerFocus::Close;
         footer
+            .child(div().w_full().h(px(1.0)).flex_none().bg(theme.border))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .w_full()
+                    .child(proxies_button(
+                        toolbar_button_id(ProxiesToolbarButton::Close),
+                        SharedString::from(proxies_tr("Close")),
+                        ProxiesButtonKind::Secondary,
+                        close_enabled,
+                        close_focused,
+                        theme,
+                        cx,
+                        |this, window, cx| {
+                            this.proxies_activate_button(ProxiesToolbarButton::Close, window, cx)
+                        },
+                    )),
+            )
     }
 
     /// Host-projected red remove confirmation (`proxies_remove_confirm_visible`
@@ -3558,28 +4112,13 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(self.tool_kind.is_none(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .w_full()
-                        .px_5()
-                        .pt_4()
-                        .pb_2()
-                        .child(
-                            div()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(proxies_tr("Remove Proxy")),
-                        )
-                        .child(close),
-                )
-            })
+            .child(proxies_sublayer_header(
+                proxies_tr("Remove Proxy"),
+                None,
+                self.tool_kind.is_some(),
+                self.tool_kind.is_none().then_some(close),
+                theme,
+            ))
             .child(body)
             .child(div().flex_none().w_full().h(px(1.0)).bg(theme.border))
             .child(
@@ -3721,28 +4260,13 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(self.tool_kind.is_none(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .w_full()
-                        .px_5()
-                        .pt_4()
-                        .pb_2()
-                        .child(
-                            div()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(proxies_tr("Cannot Remove Proxy")),
-                        )
-                        .child(close),
-                )
-            })
+            .child(proxies_sublayer_header(
+                proxies_tr("Cannot Remove Proxy"),
+                None,
+                self.tool_kind.is_some(),
+                self.tool_kind.is_none().then_some(close),
+                theme,
+            ))
             .child(body)
             .child(div().flex_none().w_full().h(px(1.0)).bg(theme.border))
             .child(
@@ -3906,43 +4430,17 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(self.tool_kind.is_none(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .w_full()
-                        .px_5()
-                        .pt_4()
-                        .pb_3()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_primary)
-                                        .child(title),
-                                )
-                                .child(div().text_xs().text_color(theme.text_muted).child(
-                                    proxies_tr(if view.editor_is_new {
-                                        "New proxy profile draft."
-                                    } else {
-                                        "Editing the managed proxy profile."
-                                    }),
-                                )),
-                        )
-                        .child(close),
-                )
-            })
+            .child(proxies_sublayer_header(
+                title,
+                Some(proxies_tr(if view.editor_is_new {
+                    "New proxy profile draft."
+                } else {
+                    "Editing the managed proxy profile."
+                })),
+                self.tool_kind.is_some(),
+                self.tool_kind.is_none().then_some(close),
+                theme,
+            ))
             .child(
                 div()
                     .id("proxies-editor-body")
@@ -4462,6 +4960,14 @@ mod tests {
         }
     }
 
+    fn row_menu(index: i32) -> ProxiesRowMenu {
+        ProxiesRowMenu {
+            index,
+            anchor_x: 24.0,
+            anchor_y: 48.0,
+        }
+    }
+
     fn intent(
         view: &ProxiesView,
         state: &ProxiesState,
@@ -4938,173 +5444,132 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_enablement_follows_host_rows_selection_test_flag_and_pending() {
-        let mut view = manager_view();
-        assert!(proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::New
-        ));
-        assert!(proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Edit
-        ));
-        assert!(proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Duplicate
-        ));
-        assert!(proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Test
-        ));
-        assert!(proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Remove
-        ));
-        assert!(proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Close
-        ));
-        // No rows: only New / Close are usable.
-        view.rows.clear();
-        view.selected_index = -1;
-        assert!(proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::New
-        ));
-        assert!(proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Close
-        ));
-        assert!(!proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Edit
-        ));
-        assert!(!proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Duplicate
-        ));
-        assert!(!proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Test
-        ));
-        assert!(!proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Remove
-        ));
-        // Rows without a Host selection: selection-requiring buttons disabled.
-        let mut view = manager_view();
-        view.rows[0].selected = false;
-        view.selected_index = -1;
-        assert!(!proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Edit
-        ));
-        assert!(!proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Duplicate
-        ));
-        assert!(!proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Test
-        ));
-        assert!(!proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Remove
-        ));
-        // Host test-in-flight disables only Test.
-        view = editor_view();
-        view.editor_visible = false;
-        view.test_in_flight = true;
-        assert!(!proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Test
-        ));
-        assert!(proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Edit
-        ));
-        assert!(proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Duplicate
-        ));
-        assert!(proxies_toolbar_enabled(
-            &view,
-            false,
-            ProxiesToolbarButton::Remove
-        ));
-        // Local pending guard disables every button.
-        view.test_in_flight = false;
-        for button in [
-            ProxiesToolbarButton::New,
-            ProxiesToolbarButton::Edit,
-            ProxiesToolbarButton::Duplicate,
-            ProxiesToolbarButton::Test,
-            ProxiesToolbarButton::Remove,
-            ProxiesToolbarButton::Close,
-        ] {
-            assert!(!proxies_toolbar_enabled(&view, true, button), "{button:?}");
+    fn toolbar_and_row_menu_enablement_follow_host_rows_selection_test_flag_and_pending() {
+        let menu = row_menu(0);
+        let row_actions = [
+            ProxiesRowMenuAction::Edit,
+            ProxiesRowMenuAction::Duplicate,
+            ProxiesRowMenuAction::Test,
+            ProxiesRowMenuAction::Remove,
+        ];
+        let toolbar_buttons = [ProxiesToolbarButton::New, ProxiesToolbarButton::Close];
+
+        // Manager layer: New / Close and every row action for the selected row.
+        let view = manager_view();
+        for button in toolbar_buttons {
+            assert!(proxies_toolbar_enabled(&view, false, button), "{button:?}");
         }
-        // Higher Host layers own the UI: manager buttons are inactive.
+        for action in row_actions {
+            assert!(
+                proxies_row_menu_enabled(&view, false, menu, action),
+                "{action:?}"
+            );
+        }
+
+        // No rows: New / Close stay usable; a menu target cannot exist.
+        let mut empty = manager_view();
+        empty.rows.clear();
+        empty.selected_index = -1;
+        for button in toolbar_buttons {
+            assert!(proxies_toolbar_enabled(&empty, false, button));
+        }
+        for action in row_actions {
+            assert!(!proxies_row_menu_enabled(&empty, false, menu, action));
+        }
+
+        // Rows without a Host selection, or with another row selected: the
+        // menu target is not the Host selection, so every row action is inert.
+        let mut none = manager_view();
+        for row in &mut none.rows {
+            row.selected = false;
+        }
+        none.selected_index = -1;
+        let mut other = manager_view();
+        other.rows[0].selected = false;
+        other.rows[1].selected = true;
+        other.selected_index = 1;
+        for view in [&none, &other] {
+            for action in row_actions {
+                assert!(
+                    !proxies_row_menu_enabled(view, false, menu, action),
+                    "{action:?}"
+                );
+            }
+        }
+        // Out-of-range / negative targets are never actionable.
+        for bad in [row_menu(-1), row_menu(2), row_menu(i32::MAX)] {
+            for action in row_actions {
+                assert!(!proxies_row_menu_enabled(&view, false, bad, action));
+            }
+        }
+
+        // Host test-in-flight disables only Test; Edit / Duplicate / Remove
+        // stay available for the selected row.
+        let mut testing = manager_view();
+        testing.test_in_flight = true;
+        assert!(!proxies_row_menu_enabled(
+            &testing,
+            false,
+            menu,
+            ProxiesRowMenuAction::Test
+        ));
+        for action in [
+            ProxiesRowMenuAction::Edit,
+            ProxiesRowMenuAction::Duplicate,
+            ProxiesRowMenuAction::Remove,
+        ] {
+            assert!(proxies_row_menu_enabled(&testing, false, menu, action));
+        }
+
+        // Local pending guard disables every toolbar / menu action.
+        for button in toolbar_buttons {
+            assert!(
+                !proxies_toolbar_enabled(&testing, true, button),
+                "{button:?}"
+            );
+        }
+        for action in row_actions {
+            assert!(!proxies_row_menu_enabled(&testing, true, menu, action));
+        }
+
+        // Higher Host layers own the UI: manager actions are inactive.
         for hidden in [editor_view(), confirm_view(), blocked_view()] {
-            for button in [
-                ProxiesToolbarButton::New,
-                ProxiesToolbarButton::Edit,
-                ProxiesToolbarButton::Duplicate,
-                ProxiesToolbarButton::Test,
-                ProxiesToolbarButton::Remove,
-                ProxiesToolbarButton::Close,
-            ] {
+            for button in toolbar_buttons {
                 assert!(
                     !proxies_toolbar_enabled(&hidden, false, button),
                     "{button:?}"
                 );
             }
+            for action in row_actions {
+                assert!(!proxies_row_menu_enabled(&hidden, false, menu, action));
+            }
         }
+
         // Hidden modal: nothing.
         let mut hidden = manager_view();
         hidden.visible = false;
-        for button in [
-            ProxiesToolbarButton::New,
-            ProxiesToolbarButton::Edit,
-            ProxiesToolbarButton::Duplicate,
-            ProxiesToolbarButton::Test,
-            ProxiesToolbarButton::Remove,
-            ProxiesToolbarButton::Close,
-        ] {
+        for button in toolbar_buttons {
             assert!(!proxies_toolbar_enabled(&hidden, false, button));
+        }
+        for action in row_actions {
+            assert!(!proxies_row_menu_enabled(&hidden, false, menu, action));
         }
     }
 
     #[test]
     fn focus_orders_map_buttons_and_cycle_with_wraparound() {
-        assert_eq!(PROXIES_FOCUS_ORDER.len(), 7);
-        for button in [
-            ProxiesToolbarButton::New,
-            ProxiesToolbarButton::Edit,
-            ProxiesToolbarButton::Duplicate,
-            ProxiesToolbarButton::Test,
-            ProxiesToolbarButton::Remove,
-            ProxiesToolbarButton::Close,
-        ] {
+        // Only the visible toolbar icon (New) and the footer Close are in the
+        // manager Tab ring; row actions live in the context menu.
+        assert_eq!(PROXIES_FOCUS_ORDER.len(), 3);
+        assert_eq!(
+            PROXIES_FOCUS_ORDER,
+            [
+                ProxiesManagerFocus::List,
+                ProxiesManagerFocus::New,
+                ProxiesManagerFocus::Close,
+            ]
+        );
+        for button in [ProxiesToolbarButton::New, ProxiesToolbarButton::Close] {
             let focus = ProxiesManagerFocus::from_button(button);
             assert_eq!(focus.toolbar_button(), Some(button));
             assert!(PROXIES_FOCUS_ORDER.contains(&focus));
@@ -5120,6 +5585,14 @@ mod tests {
         );
         assert_eq!(
             proxies_next_focus(ProxiesManagerFocus::List, true),
+            ProxiesManagerFocus::New
+        );
+        assert_eq!(
+            proxies_next_focus(ProxiesManagerFocus::New, true),
+            ProxiesManagerFocus::Close
+        );
+        assert_eq!(
+            proxies_next_focus(ProxiesManagerFocus::Close, false),
             ProxiesManagerFocus::New
         );
         assert_eq!(PROXIES_EDITOR_FOCUS_ORDER.len(), 9);
@@ -6020,10 +6493,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Regression: actual toolbar button plan + emit path (Phase 14 E2E bug)
+    // Regression: actual row-menu action plan + emit path (Phase 14 E2E bug)
     //
-    // The real handler `ShellView::proxies_activate_button` is exactly:
-    //   `proxies_button_actions(&mut self.proxies, &view, button, now)`
+    // The real handler `ShellView::proxies_row_menu_action` is exactly:
+    //   `proxies_row_menu_actions(&mut self.proxies, &view, menu, action, now)`
     //   -> (if non-empty) `proxies_emit_sequence(actions, |a| self.dispatch(...))`
     // These tests exercise those two functions together, proving that the
     // Duplicate / Remove pair is emitted *after* the pending guard is set
@@ -6032,15 +6505,20 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn toolbar_duplicate_button_plans_pending_and_emits_both_host_calls() {
+    fn row_menu_duplicate_plans_pending_and_emits_both_host_calls() {
         let t0 = Instant::now();
         let view = manager_view();
         let mut state = ProxiesState::default();
         state.sync_at(&view, t0);
 
-        // 1) The button handler plans: pending is set *and* two actions are returned.
-        let actions =
-            proxies_button_actions(&mut state, &view, ProxiesToolbarButton::Duplicate, t0);
+        // 1) The row-menu handler plans: pending is set *and* two actions are returned.
+        let actions = proxies_row_menu_actions(
+            &mut state,
+            &view,
+            row_menu(0),
+            ProxiesRowMenuAction::Duplicate,
+            t0,
+        );
         assert_eq!(
             state.pending,
             Some(ProxiesPending::Duplicate),
@@ -6057,9 +6535,9 @@ mod tests {
             ("duplicate_proxy_from_menu", Vec::new())
         );
 
-        // 2) The button handler emits through `proxies_emit_sequence`: the
-        // pending guard is already set, yet both actions reach the dispatcher
-        // in order (this is the regression — emit must not veto on pending).
+        // 2) The handler emits through `proxies_emit_sequence`: the pending
+        // guard is already set, yet both actions reach the dispatcher in order
+        // (this is the regression — emit must not veto on pending).
         let mut emitted = Vec::new();
         let emitted_count = proxies_emit_sequence(actions, |action| emitted.push(action));
         assert_eq!(
@@ -6082,12 +6560,18 @@ mod tests {
 
         // 3) A second click / Enter while pending plans nothing and cannot
         // double-submit or displace the pending guard.
-        for button in [
-            ProxiesToolbarButton::Duplicate,
-            ProxiesToolbarButton::Remove,
-            ProxiesToolbarButton::New,
-            ProxiesToolbarButton::Close,
+        for action in [
+            ProxiesRowMenuAction::Edit,
+            ProxiesRowMenuAction::Duplicate,
+            ProxiesRowMenuAction::Test,
+            ProxiesRowMenuAction::Remove,
         ] {
+            assert!(
+                proxies_row_menu_actions(&mut state, &view, row_menu(0), action, t0).is_empty(),
+                "{action:?} must be inert while duplicate is pending"
+            );
+        }
+        for button in [ProxiesToolbarButton::New, ProxiesToolbarButton::Close] {
             assert!(
                 proxies_button_actions(&mut state, &view, button, t0).is_empty(),
                 "{button:?} must be inert while duplicate is pending"
@@ -6104,7 +6588,13 @@ mod tests {
         // 4) The dispatcher recorded exactly the two real Host calls (a fresh
         // recording sink proves nothing else was emitted by the plan).
         let mut sent = Vec::new();
-        let again = proxies_button_actions(&mut state, &view, ProxiesToolbarButton::Duplicate, t0);
+        let again = proxies_row_menu_actions(
+            &mut state,
+            &view,
+            row_menu(0),
+            ProxiesRowMenuAction::Duplicate,
+            t0,
+        );
         assert!(again.is_empty());
         let count = proxies_emit_sequence(again, |action| sent.push(action));
         assert_eq!(count, 0);
@@ -6118,7 +6608,7 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_duplicate_button_uses_selected_host_row_index_in_emitted_pair() {
+    fn row_menu_duplicate_uses_context_target_index_in_emitted_pair() {
         let t0 = Instant::now();
         let mut view = manager_view();
         view.rows[0].selected = false;
@@ -6127,8 +6617,13 @@ mod tests {
         let mut state = ProxiesState::default();
         state.sync_at(&view, t0);
 
-        let actions =
-            proxies_button_actions(&mut state, &view, ProxiesToolbarButton::Duplicate, t0);
+        let actions = proxies_row_menu_actions(
+            &mut state,
+            &view,
+            row_menu(1),
+            ProxiesRowMenuAction::Duplicate,
+            t0,
+        );
         let mut emitted = Vec::new();
         let count = proxies_emit_sequence(actions, |action| emitted.push(action));
         assert_eq!(count, 2);
@@ -6142,18 +6637,24 @@ mod tests {
                 ("prepare_proxy_context_menu", vec![HostArg::Int(1)]),
                 ("duplicate_proxy_from_menu", Vec::new()),
             ],
-            "prepare targets the real Host-selected row index"
+            "prepare targets the right-clicked row index"
         );
     }
 
     #[test]
-    fn toolbar_remove_button_plans_pending_and_emits_both_host_calls() {
+    fn row_menu_remove_plans_pending_and_emits_both_host_calls() {
         let t0 = Instant::now();
         let view = manager_view();
         let mut state = ProxiesState::default();
         state.sync_at(&view, t0);
 
-        let actions = proxies_button_actions(&mut state, &view, ProxiesToolbarButton::Remove, t0);
+        let actions = proxies_row_menu_actions(
+            &mut state,
+            &view,
+            row_menu(0),
+            ProxiesRowMenuAction::Remove,
+            t0,
+        );
         assert_eq!(
             state.pending,
             Some(ProxiesPending::RemoveRequest),
@@ -6170,7 +6671,7 @@ mod tests {
             ("remove_proxy_from_menu", Vec::new())
         );
 
-        // Emit exactly like the real button handler: both calls reach the
+        // Emit exactly like the real menu handler: both calls reach the
         // dispatcher after pending has been set.
         let mut emitted = Vec::new();
         let emitted_count = proxies_emit_sequence(actions, |action| emitted.push(action));
@@ -6190,14 +6691,18 @@ mod tests {
         assert_eq!(state.inline_error, None);
 
         // Double click / keyboard activation / Esc while pending: inert.
-        for button in [
-            ProxiesToolbarButton::New,
-            ProxiesToolbarButton::Edit,
-            ProxiesToolbarButton::Duplicate,
-            ProxiesToolbarButton::Test,
-            ProxiesToolbarButton::Remove,
-            ProxiesToolbarButton::Close,
+        for action in [
+            ProxiesRowMenuAction::Edit,
+            ProxiesRowMenuAction::Duplicate,
+            ProxiesRowMenuAction::Test,
+            ProxiesRowMenuAction::Remove,
         ] {
+            assert!(
+                proxies_row_menu_actions(&mut state, &view, row_menu(0), action, t0).is_empty(),
+                "{action:?} must be inert while the remove request is pending"
+            );
+        }
+        for button in [ProxiesToolbarButton::New, ProxiesToolbarButton::Close] {
             assert!(
                 proxies_button_actions(&mut state, &view, button, t0).is_empty(),
                 "{button:?} must be inert while the remove request is pending"
@@ -6224,8 +6729,13 @@ mod tests {
 
         // After the timeout a fresh click re-plans and re-emits the pair.
         let retry_t = t0 + PROXIES_TIMEOUT + Duration::from_millis(1);
-        let retry =
-            proxies_button_actions(&mut state, &view, ProxiesToolbarButton::Remove, retry_t);
+        let retry = proxies_row_menu_actions(
+            &mut state,
+            &view,
+            row_menu(0),
+            ProxiesRowMenuAction::Remove,
+            retry_t,
+        );
         assert_eq!(state.pending, Some(ProxiesPending::RemoveRequest));
         let mut retry_emitted = Vec::new();
         assert_eq!(
@@ -6236,7 +6746,7 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_remove_button_uses_selected_host_row_index_in_emitted_pair() {
+    fn row_menu_remove_uses_context_target_index_in_emitted_pair() {
         let t0 = Instant::now();
         let mut view = manager_view();
         view.rows[0].selected = false;
@@ -6245,7 +6755,13 @@ mod tests {
         let mut state = ProxiesState::default();
         state.sync_at(&view, t0);
 
-        let actions = proxies_button_actions(&mut state, &view, ProxiesToolbarButton::Remove, t0);
+        let actions = proxies_row_menu_actions(
+            &mut state,
+            &view,
+            row_menu(1),
+            ProxiesRowMenuAction::Remove,
+            t0,
+        );
         let mut emitted = Vec::new();
         let count = proxies_emit_sequence(actions, |action| emitted.push(action));
         assert_eq!(count, 2);
@@ -6259,7 +6775,7 @@ mod tests {
                 ("prepare_proxy_context_menu", vec![HostArg::Int(1)]),
                 ("remove_proxy_from_menu", Vec::new()),
             ],
-            "prepare targets the real Host-selected row index"
+            "prepare targets the right-clicked row index"
         );
     }
 
@@ -6268,7 +6784,7 @@ mod tests {
         let t0 = Instant::now();
         let view = manager_view();
         let plan_remove = |state: &mut ProxiesState, at: Instant| {
-            proxies_button_actions(state, &view, ProxiesToolbarButton::Remove, at)
+            proxies_row_menu_actions(state, &view, row_menu(0), ProxiesRowMenuAction::Remove, at)
         };
 
         // Host processed the pair and projected the red confirmation.
@@ -6310,10 +6826,7 @@ mod tests {
         // baseline) must not resolve a fresh retry; the timeout does.
         state.clear();
         state.sync_at(&refused, t0);
-        assert_eq!(
-            proxies_button_actions(&mut state, &refused, ProxiesToolbarButton::Remove, t0).len(),
-            2
-        );
+        assert_eq!(plan_remove(&mut state, t0).len(), 2);
         state.sync_at(&refused, t0 + Duration::from_secs(1));
         assert_eq!(state.pending, Some(ProxiesPending::RemoveRequest));
         state.sync_at(&refused, t0 + PROXIES_TIMEOUT);
@@ -6356,27 +6869,18 @@ mod tests {
     }
 
     #[test]
-    fn button_plan_covers_new_edit_test_close_and_rejects_disabled_or_lower_layer_clicks() {
+    fn button_plan_covers_new_close_and_row_menu_edit_duplicate_test_remove() {
         let t0 = Instant::now();
         let view = manager_view();
+        let menu = row_menu(0);
         let mut state = ProxiesState::default();
         state.sync_at(&view, t0);
 
-        // New / Edit / Test / Close plan their exact single Host action and do
-        // not raise a pending guard.
+        // Toolbar: only New / Close, each a single Host action without a
+        // pending guard.
         assert_eq!(
             proxies_button_actions(&mut state, &view, ProxiesToolbarButton::New, t0),
             vec![start_new_proxy_action()]
-        );
-        assert_eq!(state.pending, None);
-        assert_eq!(
-            proxies_button_actions(&mut state, &view, ProxiesToolbarButton::Edit, t0),
-            vec![begin_edit_proxy_action()]
-        );
-        assert_eq!(state.pending, None);
-        assert_eq!(
-            proxies_button_actions(&mut state, &view, ProxiesToolbarButton::Test, t0),
-            vec![test_selected_proxy_action()]
         );
         assert_eq!(state.pending, None);
         assert_eq!(
@@ -6396,64 +6900,126 @@ mod tests {
             ("start_new_proxy", Vec::new())
         );
 
-        // Host test-in-flight: Test plans nothing, other selected-row buttons
-        // still plan; no pending is invented.
+        // Row menu: Edit / Test are single actions that first re-prepare the
+        // right-clicked row; no pending guard is raised.
+        assert_eq!(
+            proxies_row_menu_actions(&mut state, &view, menu, ProxiesRowMenuAction::Edit, t0),
+            vec![
+                prepare_proxy_context_menu_action(0),
+                begin_edit_proxy_action()
+            ]
+        );
+        assert_eq!(state.pending, None);
+        assert_eq!(
+            proxies_row_menu_actions(&mut state, &view, menu, ProxiesRowMenuAction::Test, t0),
+            vec![
+                prepare_proxy_context_menu_action(0),
+                test_selected_proxy_action()
+            ]
+        );
+        assert_eq!(state.pending, None);
+        // Duplicate / Remove raise their own pending guards and emit the
+        // exact two-call pairs.
+        assert_eq!(
+            proxies_row_menu_actions(&mut state, &view, menu, ProxiesRowMenuAction::Duplicate, t0),
+            vec![
+                prepare_proxy_context_menu_action(0),
+                duplicate_proxy_from_menu_action()
+            ]
+        );
+        assert_eq!(state.pending, Some(ProxiesPending::Duplicate));
+        state.clear();
+        state.sync_at(&view, t0);
+        assert_eq!(
+            proxies_row_menu_actions(&mut state, &view, menu, ProxiesRowMenuAction::Remove, t0),
+            vec![
+                prepare_proxy_context_menu_action(0),
+                remove_proxy_from_menu_action()
+            ]
+        );
+        assert_eq!(state.pending, Some(ProxiesPending::RemoveRequest));
+
+        // Host test-in-flight: Test plans nothing, other row actions still
+        // plan; no pending is invented.
         let mut testing = view.clone();
         testing.test_in_flight = true;
         state.clear();
         state.sync_at(&testing, t0);
-        assert!(
-            proxies_button_actions(&mut state, &testing, ProxiesToolbarButton::Test, t0).is_empty()
-        );
+        assert!(proxies_row_menu_actions(
+            &mut state,
+            &testing,
+            menu,
+            ProxiesRowMenuAction::Test,
+            t0
+        )
+        .is_empty());
         assert_eq!(state.pending, None);
         assert_eq!(
-            proxies_button_actions(&mut state, &testing, ProxiesToolbarButton::Edit, t0),
-            vec![begin_edit_proxy_action()]
+            proxies_row_menu_actions(&mut state, &testing, menu, ProxiesRowMenuAction::Edit, t0),
+            vec![
+                prepare_proxy_context_menu_action(0),
+                begin_edit_proxy_action()
+            ]
         );
 
-        // No selection: Edit / Duplicate / Test / Remove plan nothing and leave
-        // no pending state behind; New / Close still work.
-        let mut none = view.clone();
-        for row in &mut none.rows {
-            row.selected = false;
-        }
-        none.selected_index = -1;
+        // A menu target that is not the Host selection (stale echo / another
+        // row) plans nothing, so an action can never hit the wrong row.
+        let mut other = view.clone();
+        other.rows[0].selected = false;
+        other.rows[1].selected = true;
+        other.selected_index = 1;
         state.clear();
-        state.sync_at(&none, t0);
-        for button in [
-            ProxiesToolbarButton::Edit,
-            ProxiesToolbarButton::Duplicate,
-            ProxiesToolbarButton::Test,
-            ProxiesToolbarButton::Remove,
+        state.sync_at(&other, t0);
+        for action in [
+            ProxiesRowMenuAction::Edit,
+            ProxiesRowMenuAction::Duplicate,
+            ProxiesRowMenuAction::Test,
+            ProxiesRowMenuAction::Remove,
         ] {
             assert!(
-                proxies_button_actions(&mut state, &none, button, t0).is_empty(),
-                "{button:?} requires a real Host selection"
+                proxies_row_menu_actions(&mut state, &other, row_menu(0), action, t0).is_empty(),
+                "{action:?} must not target a non-selected row"
             );
             assert_eq!(state.pending, None);
         }
         assert_eq!(
-            proxies_button_actions(&mut state, &none, ProxiesToolbarButton::New, t0),
-            vec![start_new_proxy_action()]
+            proxies_row_menu_actions(
+                &mut state,
+                &other,
+                row_menu(1),
+                ProxiesRowMenuAction::Edit,
+                t0
+            ),
+            vec![
+                prepare_proxy_context_menu_action(1),
+                begin_edit_proxy_action()
+            ]
         );
-        assert_eq!(
-            proxies_button_actions(&mut state, &none, ProxiesToolbarButton::Close, t0),
-            vec![close_proxies_manager_action()]
-        );
+        // Out-of-range / negative targets are inert and leave no pending state.
+        state.clear();
+        state.sync_at(&view, t0);
+        for bad in [row_menu(-1), row_menu(2), row_menu(i32::MAX)] {
+            for action in [
+                ProxiesRowMenuAction::Edit,
+                ProxiesRowMenuAction::Duplicate,
+                ProxiesRowMenuAction::Test,
+                ProxiesRowMenuAction::Remove,
+            ] {
+                assert!(
+                    proxies_row_menu_actions(&mut state, &view, bad, action, t0).is_empty(),
+                    "{action:?} {bad:?}"
+                );
+                assert_eq!(state.pending, None);
+            }
+        }
 
-        // Every button is rejected while the Host projects the editor, the red
-        // confirmation or the blocked warning; no pending is started.
+        // Every toolbar / menu action is rejected while the Host projects the
+        // editor, the red confirmation or the blocked warning; no pending is
+        // started.
         for layer in [editor_view(), confirm_view(), blocked_view()] {
             state.clear();
             state.sync_at(&layer, t0);
-            for button in [
-                ProxiesToolbarButton::New,
-                ProxiesToolbarButton::Edit,
-                ProxiesToolbarButton::Duplicate,
-                ProxiesToolbarButton::Test,
-                ProxiesToolbarButton::Remove,
-                ProxiesToolbarButton::Close,
-            ] {
+            for button in [ProxiesToolbarButton::New, ProxiesToolbarButton::Close] {
                 assert!(
                     proxies_button_actions(&mut state, &layer, button, t0).is_empty(),
                     "{button:?} must be inert on layer {:?}",
@@ -6461,10 +7027,28 @@ mod tests {
                 );
                 assert_eq!(state.pending, None, "{button:?} must not set pending");
             }
+            for action in [
+                ProxiesRowMenuAction::Edit,
+                ProxiesRowMenuAction::Duplicate,
+                ProxiesRowMenuAction::Test,
+                ProxiesRowMenuAction::Remove,
+            ] {
+                assert!(
+                    proxies_row_menu_actions(&mut state, &layer, menu, action, t0).is_empty(),
+                    "{action:?} must be inert on layer {:?}",
+                    layer.active_layer()
+                );
+                assert_eq!(state.pending, None, "{action:?} must not set pending");
+            }
         }
 
         // begin_remove_request itself enforces the manager layer + selection
         // and the pending guard (so the Remove pending can never be bypassed).
+        let mut none = view.clone();
+        for row in &mut none.rows {
+            row.selected = false;
+        }
+        none.selected_index = -1;
         state.clear();
         state.sync_at(&view, t0);
         assert!(!state.begin_remove_request(&editor_view(), t0));
@@ -6477,6 +7061,281 @@ mod tests {
         assert!(
             !state.begin_remove_request(&view, t0),
             "double begin is rejected"
+        );
+    }
+
+    #[test]
+    fn row_menu_defaults_closed_and_only_escape_dismisses_it() {
+        assert!(ProxiesState::default().row_menu.is_none());
+        let view = manager_view();
+        let mut state = ProxiesState::default();
+        state.sync_at(&view, Instant::now());
+        state.row_menu = Some(row_menu(0));
+        assert_eq!(
+            intent(&view, &state, "escape", None, false),
+            ProxiesKeyIntent::DismissRowMenu
+        );
+        assert_eq!(
+            intent(&view, &state, "esc", None, false),
+            ProxiesKeyIntent::DismissRowMenu
+        );
+        // Every other key is swallowed by the open menu (no Tab / arrows /
+        // Enter leaking to the manager behind it).
+        for key in ["tab", "down", "up", "enter", "space", "a"] {
+            assert_eq!(
+                intent(&view, &state, key, Some("a"), false),
+                ProxiesKeyIntent::Ignore,
+                "{key}"
+            );
+        }
+        // A pending Host call still owns the keyboard (Esc included).
+        state.pending = Some(ProxiesPending::Duplicate);
+        assert_eq!(
+            intent(&view, &state, "escape", None, false),
+            ProxiesKeyIntent::Ignore
+        );
+    }
+
+    #[test]
+    fn row_menu_is_dropped_when_the_layer_rows_or_visibility_change() {
+        let t0 = Instant::now();
+        let view = manager_view();
+        let mut state = ProxiesState::default();
+        state.sync_at(&view, t0);
+        state.row_menu = Some(row_menu(0));
+        state.sync_at(&view, t0);
+        assert_eq!(state.row_menu, Some(row_menu(0)));
+
+        // Target row gone from the projection -> menu dropped.
+        let mut fewer = view.clone();
+        fewer.rows.truncate(1);
+        state.row_menu = Some(row_menu(1));
+        state.sync_at(&fewer, t0);
+        assert!(state.row_menu.is_none());
+
+        // A higher Host layer opens -> menu dropped.
+        state.row_menu = Some(row_menu(0));
+        state.sync_at(&editor_view(), t0);
+        assert!(state.row_menu.is_none());
+
+        // A Host call goes in flight -> menu dropped.
+        state.clear();
+        state.sync_at(&view, t0);
+        state.row_menu = Some(row_menu(0));
+        state.pending = Some(ProxiesPending::Duplicate);
+        state.pending_started = Some(t0);
+        state.pending_baseline_rows = view.rows.len();
+        state.pending_baseline_selected = view.selected_index;
+        state.pending_status_baseline = view.status_kind_text.clone();
+        state.sync_at(&view, t0);
+        assert_eq!(state.pending, Some(ProxiesPending::Duplicate));
+        assert!(state.row_menu.is_none());
+
+        // Hidden projection -> cleared with the rest of the local state.
+        state.clear();
+        state.sync_at(&view, t0);
+        state.row_menu = Some(row_menu(0));
+        let mut hidden = view.clone();
+        hidden.visible = false;
+        state.sync_at(&hidden, t0);
+        assert!(state.row_menu.is_none());
+    }
+
+    #[test]
+    fn manager_toolbar_is_icon_only_and_row_actions_live_in_the_context_menu() {
+        let source = include_str!("proxies_dialog.rs");
+
+        // Toolbar: one icon-only New button (+ count); no row-level or Close
+        // text buttons.
+        let toolbar_start = source.find("fn proxies_toolbar(").expect("toolbar fn");
+        let toolbar_end = source[toolbar_start..]
+            .find("fn proxies_body(")
+            .expect("next fn after toolbar")
+            + toolbar_start;
+        let toolbar = &source[toolbar_start..toolbar_end];
+        assert!(toolbar.contains("proxies_icon_button("));
+        assert!(toolbar.contains("\"plus\""));
+        assert!(toolbar.contains("ProxiesToolbarButton::New"));
+        for forbidden in [
+            "ProxiesToolbarButton::Edit",
+            "ProxiesToolbarButton::Duplicate",
+            "ProxiesToolbarButton::Test",
+            "ProxiesToolbarButton::Remove",
+            "proxies_tr(\"Edit...\")",
+            "proxies_tr(\"Duplicate\")",
+            "proxies_tr(\"Test\")",
+            "proxies_tr(\"Remove...\")",
+            "proxies_tr(\"Close\")",
+        ] {
+            assert!(
+                !toolbar.contains(forbidden),
+                "toolbar must not render row-level / Close text button: {forbidden}"
+            );
+        }
+        // The icon button helper carries the localized tooltip / aria label.
+        let icon_start = source
+            .find("fn proxies_icon_button(")
+            .expect("icon button helper");
+        let icon_end = source[icon_start..]
+            .find("fn proxies_menu_item(")
+            .expect("next fn after icon button")
+            + icon_start;
+        let icon = &source[icon_start..icon_end];
+        assert!(icon.contains("aria_label(label)"));
+        assert!(icon.contains("accessibility::with_tooltip(button"));
+        assert!(icon.contains("icons::icon(icon_name"));
+
+        // Footer: right-aligned Close.
+        let footer_start = source.find("fn proxies_status_footer(").expect("footer fn");
+        let footer_end = source[footer_start..]
+            .find("fn proxies_confirm_card(")
+            .expect("next fn after footer")
+            + footer_start;
+        let footer = &source[footer_start..footer_end];
+        assert!(footer.contains("proxies_tr(\"Close\")"));
+        assert!(footer.contains("justify_end"));
+        assert!(footer.contains("ProxiesToolbarButton::Close"));
+
+        // Row menu: old Slint order Edit / Duplicate / Test / separator /
+        // Remove, opacity-only fade in, no slide / scale.
+        let menu_start = source.find("fn proxies_row_menu(").expect("row menu fn");
+        let menu_end = source[menu_start..]
+            .find("fn proxies_manager_card(")
+            .expect("next fn after row menu")
+            + menu_start;
+        let menu = &source[menu_start..menu_end];
+        for needle in [
+            "ProxiesRowMenuAction::Edit",
+            "ProxiesRowMenuAction::Duplicate",
+            "ProxiesRowMenuAction::Test",
+            "ProxiesRowMenuAction::Remove",
+            "crate::view::motion::fade_popup_in(",
+            "crate::view::motion::fade_popup_out(",
+            "proxies-row-menu-fade-out-{serial}",
+            "proxies_tr(\"Edit\")",
+            "proxies_tr(\"Duplicate\")",
+            "proxies_tr(\"Test\")",
+            "proxies_tr(\"Remove\")",
+        ] {
+            assert!(menu.contains(needle), "row menu must contain {needle}");
+        }
+        assert!(
+            !menu.contains("with_animation(") && !menu.contains("motion::enter("),
+            "row menu must only fade (opacity), never travel / scale"
+        );
+
+        // The manager's in-window title only exists for the in-shell modal;
+        // the native tool window keeps the OS titlebar as the only titlebar.
+        let card_start = source
+            .find("fn proxies_manager_card(")
+            .expect("manager card fn");
+        let card_end = source[card_start..]
+            .find("fn proxies_header(")
+            .expect("next fn after manager card")
+            + card_start;
+        let card = &source[card_start..card_end];
+        assert!(card.contains(".when(self.tool_kind.is_none(), |el| el.child(header))"));
+        assert!(card.contains(".child(footer)"));
+
+        // Short empty-state copy, localized.
+        for needle in [
+            "\"No proxies saved yet\" => \"还没有代理\"",
+            "\"Select a proxy to view details\" => \"尚未选择代理\"",
+            "\"Edit\" => \"编辑\"",
+            "\"New proxy\" => \"新建代理\"",
+        ] {
+            assert!(source.contains(needle), "missing localization: {needle}");
+        }
+    }
+
+    #[test]
+    fn native_tool_window_sublayers_are_full_bleed_with_compact_title_rows() {
+        let source = include_str!("proxies_dialog.rs");
+
+        // Overlay: in the native tool window every layer uses the full-bleed
+        // root (no scrim / padding / centred card).
+        let overlay_start = source
+            .find("pub(crate) fn proxies_overlay(")
+            .expect("overlay fn");
+        let overlay_end = source[overlay_start..]
+            .find("fn proxies_row_menu(")
+            .expect("next fn after overlay")
+            + overlay_start;
+        let overlay = &source[overlay_start..overlay_end];
+        assert!(overlay.contains("let tool_window = self.tool_kind.is_some();"));
+        for id in [
+            "proxies-blocked-scrim",
+            "proxies-confirm-scrim",
+            "proxies-editor-scrim",
+        ] {
+            assert!(
+                overlay.contains(&format!("proxies_tool_root(\"{id}\", card, theme)")),
+                "{id} must be full-bleed in the native tool window"
+            );
+        }
+        let root_start = source
+            .find("fn proxies_tool_root(")
+            .expect("tool root helper");
+        let root_end = source[root_start..]
+            .find("fn toolbar_button_id(")
+            .expect("next fn after tool root")
+            + root_start;
+        let root = &source[root_start..root_end];
+        assert!(root.contains(".size_full()"));
+        assert!(!root.contains(".absolute()"));
+        assert!(!root.contains(".p_4()"));
+        assert!(!root.contains("proxies_scrim"));
+        assert!(!root.contains("theme.scrim"));
+
+        // Sublayers keep a compact visible heading in the native window; the
+        // manager itself does not get an in-window title there.
+        let header_start = source
+            .find("fn proxies_sublayer_header(")
+            .expect("sublayer header helper");
+        let header_end = source[header_start..]
+            .find("fn proxies_error_line(")
+            .expect("next fn after sublayer header")
+            + header_start;
+        let header = &source[header_start..header_end];
+        assert!(header.contains("tool_window"));
+        assert!(header.contains("pt_3"));
+        assert!(header.contains("pt_4"));
+        for (fn_name, next_fn, title) in [
+            (
+                "fn proxies_confirm_card(",
+                "fn proxies_blocked_card(",
+                "Remove Proxy",
+            ),
+            (
+                "fn proxies_blocked_card(",
+                "fn proxies_editor_card(",
+                "Cannot Remove Proxy",
+            ),
+            ("fn proxies_editor_card(", "fn proxies_form_field(", "title"),
+        ] {
+            let start = source.find(fn_name).expect("card fn");
+            let end = source[start..].find(next_fn).expect("next fn after card") + start;
+            let card = &source[start..end];
+            assert!(
+                card.contains("proxies_sublayer_header("),
+                "{fn_name} must render its compact sublayer heading in both modes"
+            );
+            assert!(
+                card.contains(title),
+                "{fn_name} must keep the localized title {title}"
+            );
+        }
+        let card_start = source
+            .find("fn proxies_manager_card(")
+            .expect("manager card fn");
+        let card_end = source[card_start..]
+            .find("fn proxies_header(")
+            .expect("next fn after manager card")
+            + card_start;
+        let card = &source[card_start..card_end];
+        assert!(
+            card.contains(".when(self.tool_kind.is_none(), |el| el.child(header))"),
+            "the native manager must not repeat an in-window title"
         );
     }
 
@@ -6690,6 +7549,14 @@ mod tests {
             "正在测试所选代理…"
         );
         assert_eq!(proxies_fmt("Proxy profiles: {0}", &["2"]), "共 2 个代理");
+        // Icon toolbar tooltip, row context-menu labels and short empty states.
+        assert_eq!(proxies_tr("New proxy"), "新建代理");
+        assert_eq!(proxies_tr("Edit"), "编辑");
+        assert_eq!(proxies_tr("Duplicate"), "复制");
+        assert_eq!(proxies_tr("Test"), "测试");
+        assert_eq!(proxies_tr("Remove"), "移除");
+        assert_eq!(proxies_tr("No proxies saved yet"), "还没有代理");
+        assert_eq!(proxies_tr("Select a proxy to view details"), "尚未选择代理");
 
         i18n::set_active_language(Language::EnUs);
         assert_eq!(
@@ -6742,6 +7609,16 @@ mod tests {
         assert_eq!(
             proxies_fmt("Proxy profiles: {0}", &["2"]),
             "Proxy profiles: 2"
+        );
+        assert_eq!(proxies_tr("New proxy"), "New proxy");
+        assert_eq!(proxies_tr("Edit"), "Edit");
+        assert_eq!(proxies_tr("Duplicate"), "Duplicate");
+        assert_eq!(proxies_tr("Test"), "Test");
+        assert_eq!(proxies_tr("Remove"), "Remove");
+        assert_eq!(proxies_tr("No proxies saved yet"), "No proxies saved yet");
+        assert_eq!(
+            proxies_tr("Select a proxy to view details"),
+            "Select a proxy to view details"
         );
         // en-US status display uses the Host's English sentence verbatim.
         let mut view = ProxiesView::default();
@@ -7140,5 +8017,43 @@ mod text_menu_caps_tests {
             state.text_menu_caps(&ProxiesView::default()),
             TextMenuCaps::default()
         );
+    }
+
+    #[test]
+    fn closing_the_row_menu_keeps_a_non_interactive_fade_snapshot() {
+        let menu = ProxiesRowMenu {
+            index: 0,
+            anchor_x: 120.0,
+            anchor_y: 64.0,
+        };
+        let mut state = ProxiesState::default();
+        state.open_row_menu(menu);
+        assert_eq!(state.row_menu, Some(menu));
+        assert_eq!(state.row_menu_closing_serial(), None);
+
+        state.close_row_menu();
+        assert_eq!(state.row_menu, None);
+        assert_eq!(state.row_menu_closing, Some(menu));
+        let serial = state.row_menu_closing_serial().expect("close serial");
+        // Closing twice does not restart the fade.
+        state.close_row_menu();
+        assert_eq!(state.row_menu_closing_serial(), Some(serial));
+
+        // Replacing an open menu snapshots it with a fresh serial.
+        state.open_row_menu(menu);
+        let other = ProxiesRowMenu {
+            index: 1,
+            anchor_x: 8.0,
+            anchor_y: 9.0,
+        };
+        state.open_row_menu(other);
+        assert_eq!(state.row_menu, Some(other));
+        assert_eq!(state.row_menu_closing, Some(menu));
+        assert!(state.row_menu_closing_serial().expect("new serial") > serial);
+
+        // Dropping the ghost never touches the logically open menu.
+        state.clear_row_menu_closing();
+        assert_eq!(state.row_menu_closing, None);
+        assert_eq!(state.row_menu, Some(other));
     }
 }

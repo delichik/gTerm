@@ -39,6 +39,18 @@ impl SelectionRange {
         }
     }
 
+    /// Number of display (grid) rows covered by the normalized range.
+    ///
+    /// The range is inclusive at both ends, so a single-row selection counts
+    /// `1`. Blank rows and each soft-wrapped row are display rows too and are
+    /// counted individually; the content of the rows does not matter. Empty
+    /// selections are represented by `None` at the callers, not by a range.
+    #[must_use]
+    pub fn display_line_count(self) -> usize {
+        let range = self.normalized();
+        usize::from(range.end.row - range.start.row) + 1
+    }
+
     /// True when the normalized range covers the cell.
     #[must_use]
     pub fn contains(self, column: u16, row: u16) -> bool {
@@ -299,6 +311,78 @@ mod tests {
         assert_eq!(selection.end, GridPoint { column: 4, row: 3 });
         assert!(selection.contains(2, 2));
         assert!(!selection.contains(5, 3));
+    }
+
+    #[test]
+    fn display_line_count_counts_inclusive_rows_for_single_multi_and_reversed_ranges() {
+        let single = SelectionRange {
+            start: GridPoint { column: 2, row: 4 },
+            end: GridPoint { column: 7, row: 4 },
+        };
+        assert_eq!(single.display_line_count(), 1);
+        // A one-cell selection is still one row.
+        let cell = SelectionRange {
+            start: GridPoint { column: 2, row: 4 },
+            end: GridPoint { column: 2, row: 4 },
+        };
+        assert_eq!(cell.display_line_count(), 1);
+
+        let multi = SelectionRange {
+            start: GridPoint { column: 9, row: 1 },
+            end: GridPoint { column: 0, row: 4 },
+        };
+        assert_eq!(multi.display_line_count(), 4);
+        // Reversed drags count the same normalized rows.
+        let reversed = SelectionRange {
+            start: multi.end,
+            end: multi.start,
+        };
+        assert_eq!(reversed.display_line_count(), 4);
+        // The widest representable range must not overflow `u16`.
+        let widest = SelectionRange {
+            start: GridPoint { column: 0, row: 0 },
+            end: GridPoint {
+                column: 0,
+                row: u16::MAX,
+            },
+        };
+        assert_eq!(widest.display_line_count(), usize::from(u16::MAX) + 1);
+    }
+
+    #[test]
+    fn display_line_count_includes_blank_rows_and_soft_wrapped_rows() {
+        // 8 columns, 4 rows: "one", a blank row, "three", then an unused row.
+        let mut grid = TerminalGrid::new(8, 4);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"one\r\n\r\nthree");
+
+        // Selecting the text row, the blank row and the next text row covers
+        // three display rows even though the copied text has an empty middle
+        // line and trailing blanks are trimmed.
+        let rows = SelectionRange {
+            start: GridPoint { column: 0, row: 0 },
+            end: GridPoint { column: 5, row: 2 },
+        };
+        assert_eq!(rows.copy_text_absolute(&grid), "one\n\nthree");
+        assert_eq!(rows.display_line_count(), 3);
+
+        // Selecting only blank rows still counts them as display rows.
+        let blank = SelectionRange {
+            start: GridPoint { column: 0, row: 1 },
+            end: GridPoint { column: 7, row: 1 },
+        };
+        assert_eq!(blank.copy_text_absolute(&grid), "");
+        assert_eq!(blank.display_line_count(), 1);
+
+        // A soft-wrapped logical line spans two display rows; triple-click's
+        // `line_at` merges both rows into the range and both are counted.
+        let mut wrapped_grid = TerminalGrid::new(8, 4);
+        let mut wrapped_parser = TerminalParser::new();
+        wrapped_parser.advance(&mut wrapped_grid, b"abcdefghij");
+        let wrapped = SelectionRange::line_at(&wrapped_grid, GridPoint { column: 3, row: 1 })
+            .expect("wrapped logical line");
+        assert_eq!(wrapped.display_line_count(), 2);
+        assert_eq!(wrapped.copy_text_absolute(&wrapped_grid), "abcdefghij");
     }
 
     #[test]

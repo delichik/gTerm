@@ -11,19 +11,28 @@
 //!
 //! Layout is responsive to the estimated panel width passed by
 //! `ShellView::dock_panel`:
-//! * `Wide` (>= 480 px): side-by-side panes with breadcrumb buttons, sortable
-//!   Name/Size/Modified/Permissions columns and text action buttons.
-//! * `Compact` (>= 340 px): side-by-side panes with path text, Name/Size
-//!   columns and icon action buttons.
+//! * `Wide` (>= 480 px): side-by-side panes with breadcrumb buttons and
+//!   sortable Name/Size/Modified/Permissions columns.
+//! * `Compact` (>= 340 px): side-by-side panes with path text and Name/Size
+//!   columns.
 //! * `Stacked` (< 340 px, e.g. the SFTP panel moved into a side dock): local
-//!   pane above the remote pane; compact columns and icon actions.
+//!   pane above the remote pane; compact columns.
+//!
+//! The toolbar is icon-only with tooltips in every layout and keeps only the
+//! global actions (Upload selected / Download selected / New Folder). Row-level
+//! actions (Open, Edit Remote File, Download, Rename, Delete, Change
+//! Permissions, Copy / Copy Path, Properties) and the blank-area actions (New
+//! Folder, Refresh, hidden files, Copy Current Path, Paste, Parent / Root or
+//! Home) live in the dock's right-click menu, which fades in/out by opacity
+//! only and owns Esc / outside-click dismissal while open.
 
 use std::fmt;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, Rgba, Role, SharedString, Stateful, Window,
+    anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div,
+    ExternalPaths, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, SharedString,
+    Stateful, Window,
 };
 use yshell_gpui_wire::projection::{
     FileCrumbData, FileRowData, SftpPaneProjection, ShellProjection,
@@ -261,6 +270,9 @@ pub struct SftpView {
     pub sort_ascending: bool,
     /// `sftp_show_hidden`.
     pub show_hidden: bool,
+    /// `sftp_show_local_directory`: show the local directory pane. `None` on
+    /// hand-built views keeps the historical visible default.
+    pub show_local_directory: Option<bool>,
     /// `sftp_item_count` (excluding `..`).
     pub item_count: i32,
     /// `sftp_dir_count`.
@@ -298,6 +310,9 @@ pub struct SftpView {
     pub spinner_phase: i32,
     /// Local pane slice.
     pub local: LocalPaneView,
+    /// `clipboard_count`: entries in the Host's in-app file clipboard (0 =
+    /// empty). Used only to enable the blank-area Paste entries honestly.
+    pub clipboard_count: i32,
     /// Ask-policy conflict prompt.
     pub conflict: SftpConflictView,
     /// Remote properties dialog.
@@ -334,6 +349,7 @@ impl SftpView {
             sort_column_text: projection.sftp_sort_column_text.clone(),
             sort_ascending: projection.sftp_sort_ascending,
             show_hidden: projection.sftp_show_hidden,
+            show_local_directory: Some(projection.sftp_show_local_directory),
             item_count: projection.sftp_item_count,
             dir_count: projection.sftp_dir_count,
             empty_text: projection.sftp_empty_text.clone(),
@@ -351,6 +367,7 @@ impl SftpView {
             remote_edit_local_path_text: projection.sftp_remote_edit_local_path_text.clone(),
             spinner_phase: projection.sftp_spinner_phase,
             local: LocalPaneView::from_projection(projection),
+            clipboard_count: projection.clipboard_count,
             conflict: SftpConflictView::from_projection(projection),
             properties: SftpPropertiesView::from_projection(projection),
             chmod: SftpChmodView::from_projection(projection),
@@ -414,6 +431,7 @@ impl SftpView {
             sort_column_text: leaf.sort_column_text.clone(),
             sort_ascending: leaf.sort_ascending,
             show_hidden: leaf.show_hidden,
+            show_local_directory: None,
             item_count: leaf.item_count,
             dir_count: leaf.dir_count,
             empty_text: leaf.empty_text.clone(),
@@ -449,6 +467,7 @@ impl SftpView {
                 selected_name_text: leaf.local_selected_name_text.clone(),
                 selection_key_text: leaf.local_selection_key.clone(),
             },
+            clipboard_count: 0,
             conflict: SftpConflictView::default(),
             properties: SftpPropertiesView::default(),
             chmod: SftpChmodView::default(),
@@ -458,6 +477,13 @@ impl SftpView {
     /// Any SFTP sub-dialog is Host-projected visible (modal over the docks).
     pub fn subdialog_visible(&self) -> bool {
         self.conflict.visible || self.chmod.visible || self.properties.visible
+    }
+
+    /// Whether the local directory pane is shown. `None` (hand-built views /
+    /// leaf projections, which get the global flag from the Shell) keeps the
+    /// historical visible default.
+    pub fn shows_local_directory(&self) -> bool {
+        self.show_local_directory.unwrap_or(true)
     }
 }
 
@@ -514,6 +540,13 @@ fn sftp_tr(en: &'static str) -> &'static str {
         "Download the selected remote entries to the current local directory." => {
             "将所选远端条目下载到当前本地目录。"
         }
+        "Download the selected remote entries to the default download directory." => {
+            "将所选远端条目下载到默认下载目录。"
+        }
+        "Local directory is hidden. Show it in Settings to upload local files." => {
+            "本地目录已隐藏。请在设置中显示本地目录后再上传本地文件。"
+        }
+        "Select remote entries to download." => "选择远端条目可下载。",
         "View the selected remote entry's properties." => "查看所选远端条目的属性。",
         "Change permissions of the selected remote entries." => "修改所选远端条目的权限。",
         "SFTP session status is not reported yet." => "Host 尚未报告 SFTP 会话状态。",
@@ -556,6 +589,27 @@ fn sftp_tr(en: &'static str) -> &'static str {
         "Edit the selected remote file in a local temp copy." => {
             "在本地临时副本中编辑所选远端文件。"
         }
+        // Right-click context menu (dock rows / blank area).
+        "Open the selected remote folder." => "打开所选远端文件夹。",
+        "Open the selected local folder." => "打开所选本地文件夹。",
+        "Copy the selected entries to the file clipboard." => "将所选条目复制到文件剪贴板。",
+        "Copy the selected remote path to the clipboard." => "将所选远端路径复制到剪贴板。",
+        "Copy the selected remote paths to the clipboard." => "将所选远端路径复制到剪贴板。",
+        "Copy the current remote path to the clipboard." => "将当前远端路径复制到剪贴板。",
+        "Copy the selected local path to the clipboard." => "将所选本地路径复制到剪贴板。",
+        "Copy the current local path to the clipboard." => "将当前本地路径复制到剪贴板。",
+        "Paste the file clipboard into the current remote directory." => {
+            "将文件剪贴板内容粘贴到当前远端目录。"
+        }
+        "Paste the file clipboard into the current local directory." => {
+            "将文件剪贴板内容粘贴到当前本地目录。"
+        }
+        "The file clipboard is empty. Copy files first." => "文件剪贴板为空，请先复制文件。",
+        "Connect SFTP before pasting." => "SFTP 未就绪，无法粘贴。",
+        "Move the selected local entries to the current remote directory." => {
+            "将所选本地条目移动到当前远端目录。"
+        }
+        "Go to the remote root directory." => "前往远端根目录。",
         "Connect SFTP before creating folders." => "SFTP 未就绪，无法新建文件夹。",
         "Connect SFTP before renaming." => "SFTP 未就绪，无法重命名。",
         "Connect SFTP before deleting." => "SFTP 未就绪，无法删除。",
@@ -599,6 +653,9 @@ fn sftp_tr(en: &'static str) -> &'static str {
         }
         "Selected {0} remote entries; ready to download to the current local directory." => {
             "已选 {0} 个远端条目，可下载到当前本地目录。"
+        }
+        "Selected {0} remote entries; ready to download to the default download directory." => {
+            "已选 {0} 个远端条目，可下载到默认下载目录。"
         }
         "Selected {0} local and {1} remote entries; upload or download them." => {
             "已选 {0} 个本地条目、{1} 个远端条目：可上传或下载。"
@@ -1023,11 +1080,6 @@ impl SftpLayoutMode {
         matches!(self, Self::Stacked)
     }
 
-    /// Render action buttons with text labels instead of icons only.
-    pub fn shows_text_actions(self) -> bool {
-        matches!(self, Self::Wide)
-    }
-
     /// Render Modified/Permissions columns in the file panes.
     pub fn shows_extra_columns(self) -> bool {
         matches!(self, Self::Wide)
@@ -1194,6 +1246,48 @@ pub fn download_selected_action(local_dir: &str) -> ShellAction {
         args: vec![
             HostArg::Str(local_dir.to_owned()),
             HostArg::Str("ask".to_owned()),
+        ],
+    }
+}
+
+/// OS files dropped on the remote pane: `drop_on_remote(["external", index,
+/// [paths], false, false])`. The Host uploads the local paths into the
+/// directory at `index` when it is a real directory row, otherwise into the
+/// current remote directory (`index = -1` is the pane's blank area).
+pub fn drop_external_on_remote_action(index: i32, paths: Vec<String>) -> ShellAction {
+    ShellAction::HostUiCall {
+        method: "drop_on_remote",
+        args: vec![
+            HostArg::Str("external".to_owned()),
+            HostArg::Int(i64::from(index)),
+            HostArg::StrList(paths),
+            HostArg::Bool(false),
+            HostArg::Bool(false),
+        ],
+    }
+}
+
+/// Host `sftp_menu_action([action, local_scope])`: the menu-only runtime
+/// actions (`copy`, `move-selection`, `paste-into-remote`,
+/// `paste-into-local`). Dialog-opening entries (rename / delete / chmod /
+/// properties) keep their dedicated Host calls above.
+pub fn sftp_menu_action(action: &str, local_scope: bool) -> ShellAction {
+    ShellAction::HostUiCall {
+        method: "sftp_menu_action",
+        args: vec![HostArg::Str(action.to_owned()), HostArg::Bool(local_scope)],
+    }
+}
+
+/// `set_status_kind([kind, message, param, ""])`: real Host status feedback
+/// after the Shell copied projected path text to the OS clipboard.
+pub fn set_status_kind_action(kind: &str, message: &str, param: &str) -> ShellAction {
+    ShellAction::HostUiCall {
+        method: "set_status_kind",
+        args: vec![
+            HostArg::Str(kind.to_owned()),
+            HostArg::Str(message.to_owned()),
+            HostArg::Str(param.to_owned()),
+            HostArg::Str(String::new()),
         ],
     }
 }
@@ -1559,12 +1653,18 @@ pub struct SftpActionGates {
 /// `local_path_text`, `local_error_text`.
 pub fn action_gates(sftp: &SftpView) -> SftpActionGates {
     let local_ok = sftp.local.is_usable();
+    let show_local = sftp.shows_local_directory();
     let remote_sel = sftp.selected_count;
     let local_sel = sftp.local.selected_count;
     let gate = |enabled: bool, hint: &'static str| ActionGate { enabled, hint };
 
     let upload = if !sftp.available {
         gate(false, "Connect SFTP before uploading.")
+    } else if !show_local {
+        gate(
+            false,
+            "Local directory is hidden. Show it in Settings to upload local files.",
+        )
     } else if !local_ok {
         gate(false, "Local directory is unavailable for uploads.")
     } else if local_sel <= 0 {
@@ -1580,8 +1680,13 @@ pub fn action_gates(sftp: &SftpView) -> SftpActionGates {
         gate(false, "Connect SFTP before downloading.")
     } else if remote_sel <= 0 {
         gate(false, "Select remote entries before downloading.")
-    } else if !local_ok {
+    } else if show_local && !local_ok {
         gate(false, "Local directory is unavailable for downloads.")
+    } else if !show_local {
+        gate(
+            true,
+            "Download the selected remote entries to the default download directory.",
+        )
     } else {
         gate(
             true,
@@ -1666,19 +1771,32 @@ pub fn footer_hint(sftp: &SftpView, gates: &SftpActionGates) -> String {
         return format!("{}{}", sftp_tr("SFTP listing error: "), listing_error);
     }
     if !sftp.available {
-        return format!(
-            "{} {}",
-            sftp_tr("SFTP is not ready. Local files are still available."),
-            sftp_tr(gates.upload.hint)
-        );
+        return if sftp.shows_local_directory() {
+            format!(
+                "{} {}",
+                sftp_tr("SFTP is not ready. Local files are still available."),
+                sftp_tr(gates.upload.hint)
+            )
+        } else {
+            sftp_tr(gates.download.hint).to_owned()
+        };
     }
-    let local_sel = sftp.local.selected_count.max(0);
+    let show_local = sftp.shows_local_directory();
+    let local_sel = if show_local {
+        sftp.local.selected_count.max(0)
+    } else {
+        0
+    };
     let remote_sel = sftp.selected_count.max(0);
     let local_text = local_sel.to_string();
     let remote_text = remote_sel.to_string();
     match (local_sel > 0, remote_sel > 0) {
         (false, false) => {
-            sftp_tr("Select local entries to upload, or remote entries to download.").to_owned()
+            if show_local {
+                sftp_tr("Select local entries to upload, or remote entries to download.").to_owned()
+            } else {
+                sftp_tr("Select remote entries to download.").to_owned()
+            }
         }
         (true, false) => {
             if gates.upload.enabled {
@@ -1692,10 +1810,17 @@ pub fn footer_hint(sftp: &SftpView, gates: &SftpActionGates) -> String {
         }
         (false, true) => {
             if gates.download.enabled {
-                sftp_fmt(
-                    "Selected {0} remote entries; ready to download to the current local directory.",
-                    &[remote_text.as_str()],
-                )
+                if show_local {
+                    sftp_fmt(
+                        "Selected {0} remote entries; ready to download to the current local directory.",
+                        &[remote_text.as_str()],
+                    )
+                } else {
+                    sftp_fmt(
+                        "Selected {0} remote entries; ready to download to the default download directory.",
+                        &[remote_text.as_str()],
+                    )
+                }
             } else {
                 sftp_tr(gates.download.hint).to_owned()
             }
@@ -2095,7 +2220,7 @@ pub fn sftp_delete_activation(focus: SftpDeleteFocus) -> SftpDeleteActivation {
 /// Local editable state for the SFTP dock: focused pane, chmod draft, the
 /// remote-operation prompt/confirm, and pending guards for Host round-trips.
 /// Nothing here is Host state: the Host projection stays authoritative.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SftpPanelState {
     /// Pane that receives arrow/Enter navigation while the SFTP dock is
     /// keyboard-focused.
@@ -2141,6 +2266,18 @@ pub struct SftpPanelState {
     pub remote_edit_start_pending: bool,
     remote_edit_start_status: String,
     remote_edit_start_since: Option<Instant>,
+    /// Right-click context menu of the SFTP dock (remote/local row or blank
+    /// area), if open. Local pointer-only state; never Host-projected.
+    pub row_menu: Option<SftpRowMenu>,
+    /// Snapshot of the row menu that just closed, kept only for the
+    /// `CLOSE_MS` opacity fade-out. `row_menu` is already `None`; the ghost is
+    /// non-interactive and never receives input.
+    pub row_menu_closing: Option<SftpRowMenu>,
+    /// Monotonic id for each row-menu fade-out (fresh animation key and
+    /// stale-timer guard).
+    pub row_menu_close_serial: u64,
+    /// Serial whose fade-out deadline is already armed by a detached timer.
+    row_menu_fade_armed: u64,
 }
 
 impl Default for SftpPanelState {
@@ -2170,11 +2307,46 @@ impl Default for SftpPanelState {
             remote_edit_start_pending: false,
             remote_edit_start_status: String::new(),
             remote_edit_start_since: None,
+            row_menu: None,
+            row_menu_closing: None,
+            row_menu_close_serial: 0,
+            row_menu_fade_armed: 0,
         }
     }
 }
 
 impl SftpPanelState {
+    /// Close the row menu logically while keeping its last snapshot as the
+    /// non-interactive fade-out ghost for `CLOSE_MS`. Closing an already
+    /// closed menu does not restart the fade.
+    pub fn close_row_menu(&mut self) {
+        if let Some(menu) = self.row_menu.take() {
+            self.row_menu_close_serial = self.row_menu_close_serial.wrapping_add(1);
+            self.row_menu_closing = Some(menu);
+        }
+    }
+
+    /// Open (or replace) the row menu. Replacing an open menu snapshots the
+    /// old one for its fade-out ghost.
+    pub fn open_row_menu(&mut self, menu: SftpRowMenu) {
+        self.close_row_menu();
+        self.row_menu = Some(menu);
+    }
+
+    /// Serial of the fade-out ghost whose `CLOSE_MS` deadline should be
+    /// armed, if any.
+    #[must_use]
+    pub fn row_menu_closing_serial(&self) -> Option<u64> {
+        self.row_menu_closing
+            .as_ref()
+            .map(|_| self.row_menu_close_serial)
+    }
+
+    /// Drop the fade-out ghost (deadline reached, reduce_motion or close).
+    pub fn clear_row_menu_closing(&mut self) {
+        self.row_menu_closing = None;
+    }
+
     /// Reset the conflict / properties focus when that dialog newly opens (a
     /// re-projection of the same visible dialog keeps whatever Tab set).
     pub fn sync_dialog_focus(&mut self, sftp: &SftpView) {
@@ -2855,7 +3027,7 @@ impl ShellView {
         let sftp = self.state().sftp.clone();
         let mode = SftpLayoutMode::from_width(panel_width);
         let dock_focused = self.dock_focus == Some(DockPanel::Sftp);
-        let focused_pane = if sftp.local.collapsed {
+        let focused_pane = if !sftp.shows_local_directory() || sftp.local.collapsed {
             SftpPane::Remote
         } else {
             self.sftp_panel.focused_pane
@@ -2890,9 +3062,12 @@ impl ShellView {
         panel_width: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let sftp = SftpView::from_leaf_pane(leaf_sftp);
+        let mut sftp = SftpView::from_leaf_pane(leaf_sftp);
+        // The local-directory visibility is a global UI setting, not per-tab
+        // state, so the leaf uses the Host-projected global flag.
+        sftp.show_local_directory = self.state().sftp.show_local_directory;
         let mode = SftpLayoutMode::from_width(panel_width);
-        let focused_pane = if sftp.local.collapsed {
+        let focused_pane = if !sftp.shows_local_directory() || sftp.local.collapsed {
             SftpPane::Remote
         } else {
             self.sftp_panel.focused_pane
@@ -3002,116 +3177,79 @@ impl ShellView {
 
         let upload_hint: SharedString = sftp_tr(gates.upload.hint).into();
         let download_hint: SharedString = sftp_tr(gates.download.hint).into();
-        let properties_hint: SharedString = sftp_tr(gates.properties.hint).into();
-        let chmod_hint: SharedString = sftp_tr(gates.chmod.hint).into();
-
-        if mode.shows_text_actions() {
-            toolbar = toolbar
-                .child(sftp_action_button(
-                    scope.id("sftp-upload-selected"),
-                    SharedString::from(sftp_tr("Upload Selected")),
-                    upload_hint,
-                    theme,
-                    gates.upload.enabled,
-                    upload_selected_action(),
-                    surface,
-                    cx,
-                ))
-                .child(sftp_action_button(
-                    scope.id("sftp-download-selected"),
-                    SharedString::from(sftp_tr("Download Selected")),
-                    download_hint,
-                    theme,
-                    gates.download.enabled,
-                    download_selected_action(&sftp.local.path_text),
-                    surface,
-                    cx,
-                ))
-                .child(sftp_action_button(
-                    scope.id("sftp-open-properties"),
-                    SharedString::from(sftp_tr("Properties")),
-                    properties_hint,
-                    theme,
-                    gates.properties.enabled,
-                    open_properties_action(),
-                    surface,
-                    cx,
-                ))
-                .child(sftp_action_button(
-                    scope.id("sftp-open-chmod"),
-                    SharedString::from(sftp_tr("Change Permissions")),
-                    chmod_hint,
-                    theme,
-                    gates.chmod.enabled,
-                    open_chmod_action(),
-                    surface,
-                    cx,
-                ));
+        // Hidden local pane: the Host resolves an empty target to the default
+        // download directory instead of the (invisible) local pane path.
+        let download_dir = if sftp.shows_local_directory() {
+            sftp.local.path_text.clone()
         } else {
-            toolbar = toolbar
-                .child(sftp_icon_action_button(
-                    scope.id("sftp-upload-selected"),
-                    "upload",
-                    SharedString::from(sftp_tr("Upload Selected")),
-                    upload_hint,
-                    theme,
-                    gates.upload.enabled,
-                    upload_selected_action(),
-                    surface,
-                    cx,
-                    22.0,
-                ))
-                .child(sftp_icon_action_button(
-                    scope.id("sftp-download-selected"),
-                    "download",
-                    SharedString::from(sftp_tr("Download Selected")),
-                    download_hint,
-                    theme,
-                    gates.download.enabled,
-                    download_selected_action(&sftp.local.path_text),
-                    surface,
-                    cx,
-                    22.0,
-                ))
-                .child(sftp_icon_action_button(
-                    scope.id("sftp-open-properties"),
-                    "file",
-                    SharedString::from(sftp_tr("Properties")),
-                    properties_hint,
-                    theme,
-                    gates.properties.enabled,
-                    open_properties_action(),
-                    surface,
-                    cx,
-                    22.0,
-                ))
-                .child(sftp_icon_action_button(
-                    scope.id("sftp-open-chmod"),
-                    "shield",
-                    SharedString::from(sftp_tr("Change Permissions")),
-                    chmod_hint,
-                    theme,
-                    gates.chmod.enabled,
-                    open_chmod_action(),
-                    surface,
-                    cx,
-                    22.0,
-                ));
+            String::new()
+        };
+
+        // Global / common actions only: Upload selected, Download selected and
+        // (where the focused Host tab can serve the prompt) New Folder. The
+        // row-level actions (Rename / Delete / Edit Remote File / Change
+        // Permissions / Properties) live in the right-click menu. Every
+        // toolbar button is icon-only with an accessible label + tooltip in
+        // Wide, Compact and Stacked alike; the gates stay identical.
+        toolbar = toolbar
+            .child(sftp_icon_action_button(
+                scope.id("sftp-upload-selected"),
+                "upload",
+                SharedString::from(sftp_tr("Upload Selected")),
+                upload_hint,
+                theme,
+                gates.upload.enabled,
+                upload_selected_action(),
+                surface,
+                cx,
+                22.0,
+            ))
+            .child(sftp_icon_action_button(
+                scope.id("sftp-download-selected"),
+                "download",
+                SharedString::from(sftp_tr("Download Selected")),
+                download_hint,
+                theme,
+                gates.download.enabled,
+                download_selected_action(&download_dir),
+                surface,
+                cx,
+                22.0,
+            ));
+        // The dock toolbar keeps New Folder; a split leaf already shows its
+        // own icon-only ops row below (same element ids must stay unique).
+        if allow_remote_ops && matches!(surface, SftpSurface::Dock) {
+            toolbar = toolbar.child(sftp_op_icon_button(
+                theme,
+                SftpOp::NewFolder,
+                gates.new_folder,
+                &scope,
+                cx,
+            ));
         }
 
-        let local_focused = body_focused && focused_pane == SftpPane::Local;
-        let remote_focused = body_focused && focused_pane == SftpPane::Remote;
+        let show_local = sftp.shows_local_directory();
+        let local_focused = body_focused && show_local && focused_pane == SftpPane::Local;
+        let remote_focused = body_focused && (!show_local || focused_pane == SftpPane::Remote);
 
-        // Tier 2: real remote mutation / edit entry points (new folder,
-        // rename, delete confirm, remote edit). Local prompts/dialogs collect
-        // the input; the Host executes every operation and projects the
-        // outcome.
+        // Dock: row-level actions live in the right-click menu, so there is no
+        // permanent row-action button strip. Split leaf: keys belong to the
+        // terminal, so its focused ops stay reachable as icon-only buttons.
         let mut body = body.child(toolbar);
-        if allow_remote_ops {
-            body = body.child(remote_ops_row(theme, &sftp, &gates, mode, &scope, cx));
+        if allow_remote_ops && !matches!(surface, SftpSurface::Dock) {
+            body = body.child(remote_ops_row(theme, &gates, &scope, cx));
         }
 
-        if sftp.local.collapsed {
+        if !show_local {
+            // Local directory hidden: only the remote pane, filling the width
+            // (Wide) or height (Stacked).
+            body = body.child(
+                remote_pane(theme, &sftp, mode, remote_focused, &scope, cx)
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0(),
+            );
+        } else if sftp.local.collapsed {
             if mode.is_stacked() {
                 body = body
                     .child(collapsed_local_column(theme, mode, &scope, cx))
@@ -3176,7 +3314,7 @@ impl ShellView {
         // (active session with Save/Cancel, or the loading indicator with the
         // Host's loading_text) or the normal footer hint.
         let remote_edit = remote_edit_state(&sftp);
-        if matches!(remote_edit, RemoteEditState::Hidden) {
+        let mut body = if matches!(remote_edit, RemoteEditState::Hidden) {
             let hint = footer_hint(&sftp, &gates);
             body.child(
                 div()
@@ -3210,8 +3348,664 @@ impl ShellView {
                 &scope,
                 cx,
             ))
+        };
+
+        // Dock right-click menu layer: a transparent full-window scrim plus the
+        // anchored card, both painted through `deferred` + `anchored` so the
+        // dock's `overflow_hidden` cannot clip them. Only opacity animates
+        // (`fade_popup_in` / `fade_popup_out`); the closed snapshot is a
+        // non-interactive fade-out ghost dropped after `CLOSE_MS`.
+        if matches!(surface, SftpSurface::Dock) {
+            self.sync_sftp_row_menu_fade(cx);
+            self.prune_sftp_row_menu(&sftp, body_focused);
+            let reduce_motion = self.state().settings.reduce_motion;
+            let dialog_open = sftp.subdialog_visible() || self.sftp_panel.local_dialog_visible();
+            if let Some(closing) = self.sftp_panel.row_menu_closing.clone() {
+                // The ghost fades out over the dock only; a dialog that just
+                // opened from a menu entry must not be covered by it.
+                if !reduce_motion && !dialog_open {
+                    body = body.child(self.sftp_row_menu_layer(
+                        &sftp,
+                        &closing,
+                        theme,
+                        Some(self.sftp_panel.row_menu_close_serial),
+                        cx,
+                    ));
+                }
+            }
+            if let Some(menu) = self.sftp_panel.row_menu.clone() {
+                body = body
+                    .child(sftp_row_menu_scrim(&menu, cx))
+                    .child(self.sftp_row_menu_layer(&sftp, &menu, theme, None, cx));
+            }
+        }
+        body
+    }
+}
+
+impl ShellView {
+    /// Right-click on a remote/local row: focus the pane, make the clicked row
+    /// the Host selection (keeping an existing multi-selection when the row is
+    /// part of it) and open the local context menu at the pointer.
+    ///
+    /// Only the dock opens the menu: a split leaf has no SFTP key routing
+    /// (Esc belongs to the terminal), so there a right-click just selects the
+    /// row like a left click.
+    #[allow(clippy::too_many_arguments)]
+    fn sftp_open_row_menu(
+        &mut self,
+        surface: SftpSurface,
+        side: SftpPane,
+        index: i32,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sftp = self.state().sftp.clone();
+        self.sftp_prepare_pointer(surface, Some(side), window, cx);
+        if !matches!(surface, SftpSurface::Dock) {
+            self.dispatch(select_row_action(side, index, false, false), window, cx);
+            return;
+        }
+        let viewport = window.viewport_size();
+        let viewport_width = viewport.width.as_f32();
+        let viewport_height = viewport.height.as_f32();
+        let anchor = |target: SftpRowMenuTarget| SftpRowMenu {
+            target,
+            anchor_x,
+            anchor_y,
+            viewport_width,
+            viewport_height,
+        };
+        match side {
+            SftpPane::Remote => {
+                let Some(row) = sftp_menu_row_at(&sftp.rows, index) else {
+                    return;
+                };
+                if row.is_parent {
+                    // The synthetic `..` row is navigation, not an operation
+                    // target: right-clicking it behaves like the blank area.
+                    if sftp.selected_count > 0 {
+                        self.dispatch(
+                            select_row_action(SftpPane::Remote, -1, false, false),
+                            window,
+                            cx,
+                        );
+                    }
+                    self.sftp_panel
+                        .open_row_menu(anchor(SftpRowMenuTarget::RemoteBlank));
+                } else {
+                    let path = row.path_text.clone();
+                    let in_multi =
+                        sftp.selected_count > 1 && (row.selected || sftp.selected_index == index);
+                    if in_multi {
+                        self.sftp_panel
+                            .open_row_menu(anchor(SftpRowMenuTarget::RemoteMulti { index, path }));
+                    } else {
+                        let already = sftp.selected_count == 1 && sftp.selection_key_text == path;
+                        if !already {
+                            self.dispatch(
+                                select_row_action(SftpPane::Remote, index, false, false),
+                                window,
+                                cx,
+                            );
+                        }
+                        let target = if row.is_dir {
+                            SftpRowMenuTarget::RemoteDir { index, path }
+                        } else {
+                            SftpRowMenuTarget::RemoteFile { index, path }
+                        };
+                        self.sftp_panel.open_row_menu(anchor(target));
+                    }
+                }
+            }
+            SftpPane::Local => {
+                let Some(row) = sftp_menu_row_at(&sftp.local.rows, index) else {
+                    return;
+                };
+                if row.is_parent {
+                    if sftp.local.selected_count > 0 {
+                        self.dispatch(
+                            select_row_action(SftpPane::Local, -1, false, false),
+                            window,
+                            cx,
+                        );
+                    }
+                    self.sftp_panel
+                        .open_row_menu(anchor(SftpRowMenuTarget::LocalBlank));
+                } else {
+                    let path = row.path_text.clone();
+                    let already =
+                        sftp.local.selected_count == 1 && sftp.local.selection_key_text == path;
+                    if !already {
+                        self.dispatch(
+                            select_row_action(SftpPane::Local, index, false, false),
+                            window,
+                            cx,
+                        );
+                    }
+                    self.sftp_panel
+                        .open_row_menu(anchor(SftpRowMenuTarget::LocalRow {
+                            index,
+                            path,
+                            is_dir: row.is_dir,
+                        }));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Right-click on a blank area (pane/list background, headers, empty
+    /// state): clear the pane selection through the Host (negative index, the
+    /// documented blank-area signal) and open the blank-area menu.
+    fn sftp_open_blank_menu(
+        &mut self,
+        side: SftpPane,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sftp = self.state().sftp.clone();
+        self.sftp_prepare_pointer(SftpSurface::Dock, Some(side), window, cx);
+        let selected = match side {
+            SftpPane::Remote => sftp.selected_count > 0,
+            SftpPane::Local => sftp.local.selected_count > 0,
+        };
+        if selected {
+            self.dispatch(select_row_action(side, -1, false, false), window, cx);
+        }
+        let viewport = window.viewport_size();
+        let target = match side {
+            SftpPane::Remote => SftpRowMenuTarget::RemoteBlank,
+            SftpPane::Local => SftpRowMenuTarget::LocalBlank,
+        };
+        self.sftp_panel.open_row_menu(SftpRowMenu {
+            target,
+            anchor_x,
+            anchor_y,
+            viewport_width: viewport.width.as_f32(),
+            viewport_height: viewport.height.as_f32(),
+        });
+        cx.notify();
+    }
+
+    /// Execute one entry of the open right-click menu. The menu closes first,
+    /// then the pure gate is re-checked against the latest Host projection so
+    /// a click can never act on a stale selection. Every entry reuses the
+    /// existing Host call / prompt / confirmation path.
+    fn sftp_row_menu_action(
+        &mut self,
+        action: SftpRowMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.sftp_panel.row_menu.clone() else {
+            return;
+        };
+        self.sftp_panel.close_row_menu();
+        cx.notify();
+        let sftp = self.state().sftp.clone();
+        let Some(item) = sftp_row_menu_items(&sftp, &menu)
+            .into_iter()
+            .find(|item| item.action == action)
+        else {
+            return;
+        };
+        if !item.gate.enabled {
+            return;
+        }
+        let local_scope = menu.target.is_local();
+        let download_dir = if sftp.shows_local_directory() {
+            sftp.local.path_text.clone()
+        } else {
+            String::new()
+        };
+        match action {
+            SftpRowMenuAction::Open => {
+                let (pane, index) = match &menu.target {
+                    SftpRowMenuTarget::RemoteFile { index, .. }
+                    | SftpRowMenuTarget::RemoteDir { index, .. } => (SftpPane::Remote, *index),
+                    SftpRowMenuTarget::LocalRow { index, .. } => (SftpPane::Local, *index),
+                    _ => return,
+                };
+                self.dispatch(activate_row_action(pane, index), window, cx);
+            }
+            SftpRowMenuAction::EditRemote => self.handle_sftp_op(SftpOp::RemoteEdit, window, cx),
+            SftpRowMenuAction::Download => {
+                self.dispatch(download_selected_action(&download_dir), window, cx);
+            }
+            SftpRowMenuAction::NewFolder => self.handle_sftp_op(SftpOp::NewFolder, window, cx),
+            SftpRowMenuAction::Rename => self.handle_sftp_op(SftpOp::Rename, window, cx),
+            SftpRowMenuAction::Delete => self.handle_sftp_op(SftpOp::Delete, window, cx),
+            SftpRowMenuAction::Chmod => self.dispatch(open_chmod_action(), window, cx),
+            SftpRowMenuAction::Properties => self.dispatch(open_properties_action(), window, cx),
+            SftpRowMenuAction::Refresh => {
+                let pane = if local_scope {
+                    SftpPane::Local
+                } else {
+                    SftpPane::Remote
+                };
+                self.dispatch(refresh_action(pane), window, cx);
+            }
+            SftpRowMenuAction::ToggleHidden => {
+                let pane = if local_scope {
+                    SftpPane::Local
+                } else {
+                    SftpPane::Remote
+                };
+                self.dispatch(toggle_hidden_action(pane), window, cx);
+            }
+            SftpRowMenuAction::Parent => {
+                self.dispatch(parent_action(SftpPane::Remote), window, cx);
+            }
+            SftpRowMenuAction::Home => {
+                let pane = if local_scope {
+                    SftpPane::Local
+                } else {
+                    SftpPane::Remote
+                };
+                self.dispatch(home_action(pane), window, cx);
+            }
+            SftpRowMenuAction::Upload => {
+                self.dispatch(upload_selected_action(), window, cx);
+            }
+            SftpRowMenuAction::MoveToRemote => {
+                self.dispatch(sftp_menu_action("move-selection", true), window, cx);
+            }
+            SftpRowMenuAction::Copy => {
+                self.dispatch(sftp_menu_action("copy", local_scope), window, cx);
+            }
+            SftpRowMenuAction::Paste => {
+                let host_action = if local_scope {
+                    "paste-into-local"
+                } else {
+                    "paste-into-remote"
+                };
+                self.dispatch(sftp_menu_action(host_action, local_scope), window, cx);
+            }
+            SftpRowMenuAction::CopyPath => {
+                // The path text is already projected by the Host; the Shell
+                // owns the OS clipboard. A real Host status confirms the copy.
+                let text = match &menu.target {
+                    SftpRowMenuTarget::RemoteBlank => sftp.path_text.clone(),
+                    SftpRowMenuTarget::LocalBlank => sftp.local.path_text.clone(),
+                    SftpRowMenuTarget::LocalRow { path, .. } => {
+                        if sftp.local.selection_key_text.is_empty() {
+                            path.clone()
+                        } else {
+                            sftp.local.selection_key_text.clone()
+                        }
+                    }
+                    SftpRowMenuTarget::RemoteMulti { .. } => sftp.selection_key_text.clone(),
+                    SftpRowMenuTarget::RemoteFile { path, .. }
+                    | SftpRowMenuTarget::RemoteDir { path, .. } => {
+                        if sftp.selection_key_text.is_empty() {
+                            path.clone()
+                        } else {
+                            sftp.selection_key_text.clone()
+                        }
+                    }
+                };
+                let text = text.trim_end_matches('\n').to_owned();
+                if text.is_empty() {
+                    return;
+                }
+                let count = text.lines().count().max(1);
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                let (kind, message, param) = if local_scope {
+                    if count > 1 {
+                        (
+                            "local-copied-paths",
+                            format!("Copied {count} local paths."),
+                            count.to_string(),
+                        )
+                    } else {
+                        (
+                            "local-copied-path",
+                            format!("Copied `{text}`."),
+                            text.clone(),
+                        )
+                    }
+                } else if count > 1 {
+                    (
+                        "sftp-copied-paths",
+                        format!("Copied {count} remote paths."),
+                        count.to_string(),
+                    )
+                } else {
+                    (
+                        "sftp-copied-path",
+                        format!("Copied `{text}`."),
+                        text.clone(),
+                    )
+                };
+                self.dispatch(set_status_kind_action(kind, &message, &param), window, cx);
+            }
         }
     }
+
+    /// Drop the menu when the Host/local dialog took over, the target row
+    /// vanished (refresh / navigation), the selection it was opened for is
+    /// gone, or the dock lost keyboard focus.
+    fn prune_sftp_row_menu(&mut self, sftp: &SftpView, focused: bool) {
+        let keep = {
+            let Some(menu) = self.sftp_panel.row_menu.as_ref() else {
+                return;
+            };
+            let dialog_open = sftp.subdialog_visible() || self.sftp_panel.local_dialog_visible();
+            if !focused || dialog_open {
+                false
+            } else {
+                match &menu.target {
+                    SftpRowMenuTarget::RemoteFile { index, path } => {
+                        sftp_menu_row_at(&sftp.rows, *index).is_some_and(|row| {
+                            !row.is_parent && !row.is_dir && row.path_text == *path
+                        })
+                    }
+                    SftpRowMenuTarget::RemoteDir { index, path } => {
+                        sftp_menu_row_at(&sftp.rows, *index).is_some_and(|row| {
+                            !row.is_parent && row.is_dir && row.path_text == *path
+                        })
+                    }
+                    SftpRowMenuTarget::RemoteMulti { index, path } => {
+                        sftp.selected_count > 1
+                            && sftp_menu_row_at(&sftp.rows, *index)
+                                .is_some_and(|row| row.path_text == *path)
+                            && sftp
+                                .selection_key_text
+                                .split('\n')
+                                .any(|selected| selected == path)
+                    }
+                    SftpRowMenuTarget::LocalRow { index, path, .. } => {
+                        sftp_menu_row_at(&sftp.local.rows, *index)
+                            .is_some_and(|row| !row.is_parent && row.path_text == *path)
+                    }
+                    SftpRowMenuTarget::RemoteBlank | SftpRowMenuTarget::LocalBlank => true,
+                }
+            }
+        };
+        if !keep {
+            self.sftp_panel.close_row_menu();
+        }
+    }
+
+    /// Arm the single `CLOSE_MS` deadline for the row menu's fade-out ghost.
+    /// The logical close already happened (`row_menu` is `None`); this only
+    /// drops the non-interactive snapshot at the deadline. A new close gets a
+    /// fresh serial; `reduce_motion` drops the snapshot immediately.
+    fn sync_sftp_row_menu_fade(&mut self, cx: &mut Context<Self>) {
+        let reduce_motion = self.state().settings.reduce_motion;
+        if reduce_motion {
+            self.sftp_panel.clear_row_menu_closing();
+            self.sftp_panel.row_menu_fade_armed = 0;
+            return;
+        }
+        let Some(serial) = self.sftp_panel.row_menu_closing_serial() else {
+            return;
+        };
+        if self.sftp_panel.row_menu_fade_armed == serial {
+            return;
+        }
+        self.sftp_panel.row_menu_fade_armed = serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::view::motion::close_duration())
+                .await;
+            this.update(cx, |this, cx| {
+                if this.sftp_panel.row_menu_closing_serial() == Some(serial) {
+                    this.sftp_panel.clear_row_menu_closing();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Deferred, anchored card for the live menu or its non-interactive
+    /// fade-out ghost. Only opacity animates (`fade_popup_in` /
+    /// `fade_popup_out`), never position or scale.
+    fn sftp_row_menu_layer(
+        &self,
+        sftp: &SftpView,
+        menu: &SftpRowMenu,
+        theme: &Theme,
+        closing_serial: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let items = sftp_row_menu_items(sftp, menu);
+        let (x, y) = sftp_row_menu_origin(menu, sftp_row_menu_height(&items));
+        let interactive = closing_serial.is_none();
+        let card = sftp_row_menu_card(theme, menu, &items, interactive, cx);
+        let reduce_motion = self.state().settings.reduce_motion;
+        let faded: AnyElement = match closing_serial {
+            None => crate::view::motion::fade_popup_in(
+                card,
+                format!(
+                    "sftp-row-menu-fade-{}",
+                    self.sftp_panel.row_menu_close_serial
+                ),
+                reduce_motion,
+            ),
+            Some(serial) => crate::view::motion::fade_popup_out(
+                card,
+                crate::view::motion::enter_id(format!("sftp-row-menu-fade-out-{serial}")),
+                reduce_motion,
+            ),
+        };
+        deferred(anchored().position(gpui::point(px(x), px(y))).child(faded))
+            .with_priority(11)
+            .into_any_element()
+    }
+}
+
+/// Transparent full-window click-catcher behind the open row menu: a left or
+/// right click outside the card dismisses the menu without reaching the dock
+/// behind it.
+fn sftp_row_menu_scrim(menu: &SftpRowMenu, cx: &mut Context<ShellView>) -> AnyElement {
+    let scrim = div()
+        .id("sftp-row-menu-scrim")
+        .occlude()
+        .w(px(menu.viewport_width.max(1.0)))
+        .h(px(menu.viewport_height.max(1.0)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.sftp_panel.close_row_menu();
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.sftp_panel.close_row_menu();
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|_this, _ev, _window, cx| {
+                cx.stop_propagation();
+            }),
+        );
+    deferred(
+        anchored()
+            .position(gpui::point(px(0.0), px(0.0)))
+            .child(scrim),
+    )
+    .with_priority(10)
+    .into_any_element()
+}
+
+/// Estimated height of the context-menu card, used only to keep it inside the
+/// viewport. Overestimating is harmless.
+fn sftp_row_menu_height(items: &[SftpMenuItem]) -> f32 {
+    let mut height = 8.0;
+    for item in items {
+        if item.separator_before {
+            height += 5.0;
+        }
+        height += 26.0;
+    }
+    height + items.len().saturating_sub(1) as f32 * 2.0
+}
+
+/// Window-space top-left of the menu card: anchored at the pointer, clamped
+/// into the viewport with a 4 px margin.
+fn sftp_row_menu_origin(menu: &SftpRowMenu, height: f32) -> (f32, f32) {
+    const MENU_W: f32 = 220.0;
+    const MARGIN: f32 = 4.0;
+    let max_x = (menu.viewport_width - MENU_W - MARGIN).max(MARGIN);
+    let max_y = (menu.viewport_height - height - MARGIN).max(MARGIN);
+    (
+        menu.anchor_x.clamp(MARGIN, max_x),
+        menu.anchor_y.clamp(MARGIN, max_y),
+    )
+}
+
+/// The floating card. `interactive == false` builds the non-interactive
+/// fade-out ghost: same visuals, no occluder / listeners / accessibility
+/// nodes.
+fn sftp_row_menu_card(
+    theme: &Theme,
+    menu: &SftpRowMenu,
+    items: &[SftpMenuItem],
+    interactive: bool,
+    cx: &mut Context<ShellView>,
+) -> Stateful<Div> {
+    let mut card = div()
+        .id(if interactive {
+            "sftp-row-menu"
+        } else {
+            "sftp-row-menu-closing"
+        })
+        .when(interactive, |el| {
+            el.occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+        })
+        .w(px(220.0))
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .p_1()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.menu_border)
+        .bg(theme.menu_bg)
+        .shadow_lg();
+    for item in items {
+        if item.separator_before {
+            card = card.child(div().h(px(1.0)).w_full().my_0p5().bg(theme.border));
+        }
+        card = card.child(sftp_row_menu_item(
+            theme,
+            &menu.target,
+            item,
+            interactive,
+            cx,
+        ));
+    }
+    card
+}
+
+/// One entry of the context menu. Enabled entries carry a hover surface and
+/// a click listener; disabled entries stay in the accessibility tree with
+/// their reason as description + tooltip and never dispatch.
+fn sftp_row_menu_item(
+    theme: &Theme,
+    target: &SftpRowMenuTarget,
+    item: &SftpMenuItem,
+    interactive: bool,
+    cx: &mut Context<ShellView>,
+) -> Stateful<Div> {
+    let action = item.action;
+    let enabled = item.gate.enabled;
+    let label = sftp_tr(action.label(target));
+    let hint: SharedString = sftp_tr(item.gate.hint).into();
+    let id = SharedString::from(format!(
+        "{}{}",
+        if interactive {
+            "sftp-row-menu-"
+        } else {
+            "sftp-row-menu-closing-"
+        },
+        action.id()
+    ));
+    let label_color = if !enabled {
+        theme.text_disabled
+    } else if item.danger {
+        theme.critical
+    } else {
+        theme.text_primary
+    };
+    let icon_color = if !enabled {
+        theme.text_disabled
+    } else if item.danger {
+        theme.critical
+    } else {
+        theme.text_secondary
+    };
+    let base = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .h(px(26.0))
+        .flex_none()
+        .px_2()
+        .rounded_sm()
+        .text_xs()
+        .text_color(label_color)
+        .child(icons::icon(action.icon(target), 13.0, icon_color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(SharedString::from(label)),
+        );
+    if !interactive {
+        return if enabled { base } else { base.opacity(0.5) };
+    }
+    let base = base
+        .role(Role::MenuItem)
+        .aria_label(SharedString::from(label))
+        .aria_description(hint.clone())
+        .aria_disabled(!enabled);
+    if !enabled {
+        return accessibility::with_tooltip(base.cursor_not_allowed().opacity(0.5), hint, theme);
+    }
+    accessibility::with_tooltip(
+        base.cursor_pointer()
+            .hover(|style| style.bg(theme.hover_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.sftp_row_menu_action(action, window, cx);
+                }),
+            ),
+        hint,
+        theme,
+    )
 }
 
 /// Remote-operations toolbar entries (Phase 16). Clicking `NewFolder`, `Rename`
@@ -3271,17 +4065,521 @@ impl SftpOp {
     }
 }
 
-/// Tier-2 remote-operations row: New Folder / Rename / Delete / Remote Edit.
-/// Text+icon buttons in Wide/Compact; icon-only in the narrow Stacked layout.
-fn remote_ops_row(
+// ---------------------------------------------------------------------------
+// Right-click context menu (remote / local row and blank area)
+// ---------------------------------------------------------------------------
+
+/// What an open SFTP right-click menu targets. Rows are remembered by their
+/// Host visible-row index + path (identity), never by a stale label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SftpRowMenuTarget {
+    RemoteFile {
+        index: i32,
+        path: String,
+    },
+    RemoteDir {
+        index: i32,
+        path: String,
+    },
+    /// Right-click on one row that is part of a multi-selection: the existing
+    /// Host selection is kept and the multi actions are offered.
+    RemoteMulti {
+        index: i32,
+        path: String,
+    },
+    RemoteBlank,
+    LocalRow {
+        index: i32,
+        path: String,
+        is_dir: bool,
+    },
+    LocalBlank,
+}
+
+impl SftpRowMenuTarget {
+    fn is_local(&self) -> bool {
+        matches!(
+            self,
+            SftpRowMenuTarget::LocalRow { .. } | SftpRowMenuTarget::LocalBlank
+        )
+    }
+}
+
+/// Local right-click menu state: target + window-space anchor and viewport
+/// size (logical px). Painted through `deferred` + `anchored` so the scrim and
+/// the menu cover the whole window above the dock, with an opacity-only fade.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SftpRowMenu {
+    pub target: SftpRowMenuTarget,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+}
+
+/// One entry of the SFTP right-click menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SftpRowMenuAction {
+    Open,
+    EditRemote,
+    Download,
+    NewFolder,
+    Rename,
+    Delete,
+    Chmod,
+    Copy,
+    CopyPath,
+    Paste,
+    Properties,
+    Refresh,
+    ToggleHidden,
+    Parent,
+    Home,
+    Upload,
+    MoveToRemote,
+}
+
+impl SftpRowMenuAction {
+    /// Stable element-id suffix (also used by tests / accessibility).
+    pub fn id(self) -> &'static str {
+        match self {
+            SftpRowMenuAction::Open => "open",
+            SftpRowMenuAction::EditRemote => "edit-remote",
+            SftpRowMenuAction::Download => "download",
+            SftpRowMenuAction::NewFolder => "new-folder",
+            SftpRowMenuAction::Rename => "rename",
+            SftpRowMenuAction::Delete => "delete",
+            SftpRowMenuAction::Chmod => "chmod",
+            SftpRowMenuAction::Copy => "copy",
+            SftpRowMenuAction::CopyPath => "copy-path",
+            SftpRowMenuAction::Paste => "paste",
+            SftpRowMenuAction::Properties => "properties",
+            SftpRowMenuAction::Refresh => "refresh",
+            SftpRowMenuAction::ToggleHidden => "toggle-hidden",
+            SftpRowMenuAction::Parent => "parent",
+            SftpRowMenuAction::Home => "home",
+            SftpRowMenuAction::Upload => "upload",
+            SftpRowMenuAction::MoveToRemote => "move-to-remote",
+        }
+    }
+
+    /// Visible label, resolved through `sftp_tr` (shared i18n catalog). The
+    /// target decides between the singular / plural / current-path wording.
+    pub fn label(self, target: &SftpRowMenuTarget) -> &'static str {
+        match self {
+            SftpRowMenuAction::Open => "Open",
+            SftpRowMenuAction::EditRemote => "Edit Remote File",
+            SftpRowMenuAction::Download => {
+                if matches!(target, SftpRowMenuTarget::RemoteMulti { .. }) {
+                    "Download Selected"
+                } else {
+                    "Download"
+                }
+            }
+            SftpRowMenuAction::NewFolder => "New Folder",
+            SftpRowMenuAction::Rename => "Rename...",
+            SftpRowMenuAction::Delete => {
+                if matches!(target, SftpRowMenuTarget::RemoteMulti { .. }) {
+                    "Delete Selected"
+                } else {
+                    "Delete..."
+                }
+            }
+            SftpRowMenuAction::Chmod => {
+                if matches!(target, SftpRowMenuTarget::RemoteMulti { .. }) {
+                    "Change Permissions for Selection"
+                } else {
+                    "Change Permissions"
+                }
+            }
+            SftpRowMenuAction::Copy => "Copy",
+            SftpRowMenuAction::CopyPath => match target {
+                SftpRowMenuTarget::RemoteFile { .. } | SftpRowMenuTarget::RemoteDir { .. } => {
+                    "Copy Remote Path"
+                }
+                SftpRowMenuTarget::RemoteMulti { .. } => "Copy Remote Paths",
+                SftpRowMenuTarget::LocalRow { .. } => "Copy Path",
+                SftpRowMenuTarget::RemoteBlank | SftpRowMenuTarget::LocalBlank => {
+                    "Copy Current Path"
+                }
+            },
+            SftpRowMenuAction::Paste => "Paste",
+            SftpRowMenuAction::Properties => "Properties",
+            SftpRowMenuAction::Refresh => "Refresh",
+            SftpRowMenuAction::ToggleHidden => "Show hidden files",
+            SftpRowMenuAction::Parent => "Parent directory",
+            SftpRowMenuAction::Home => {
+                if matches!(target, SftpRowMenuTarget::LocalBlank) {
+                    "Home directory"
+                } else {
+                    "Root directory (/)"
+                }
+            }
+            SftpRowMenuAction::Upload => "Upload to Remote",
+            SftpRowMenuAction::MoveToRemote => "Move to Remote",
+        }
+    }
+
+    /// Leading icon name (asset `icons/<name>.svg`).
+    pub fn icon(self, target: &SftpRowMenuTarget) -> &'static str {
+        match self {
+            SftpRowMenuAction::Open => {
+                let dir = matches!(
+                    target,
+                    SftpRowMenuTarget::RemoteDir { .. }
+                        | SftpRowMenuTarget::LocalRow { is_dir: true, .. }
+                );
+                if dir {
+                    "folder"
+                } else {
+                    "file"
+                }
+            }
+            SftpRowMenuAction::EditRemote => "code",
+            SftpRowMenuAction::Download => "download",
+            SftpRowMenuAction::NewFolder => "folder",
+            SftpRowMenuAction::Rename => "edit",
+            SftpRowMenuAction::Delete => "trash",
+            SftpRowMenuAction::Chmod => "shield",
+            SftpRowMenuAction::Copy | SftpRowMenuAction::CopyPath => "copy",
+            SftpRowMenuAction::Paste => "paste",
+            SftpRowMenuAction::Properties => "file",
+            SftpRowMenuAction::Refresh => "refresh",
+            SftpRowMenuAction::ToggleHidden => "eye",
+            SftpRowMenuAction::Parent => "up",
+            SftpRowMenuAction::Home => "home",
+            SftpRowMenuAction::Upload | SftpRowMenuAction::MoveToRemote => "upload",
+        }
+    }
+}
+
+/// One rendered menu entry: the action, its pure Host-projection gate (the
+/// same `ActionGate` the toolbar uses), whether it is destructive and whether
+/// a separator is drawn above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SftpMenuItem {
+    pub action: SftpRowMenuAction,
+    pub gate: ActionGate,
+    pub danger: bool,
+    pub separator_before: bool,
+}
+
+fn menu_gate(enabled: bool, hint: &'static str) -> ActionGate {
+    ActionGate { enabled, hint }
+}
+
+/// `gate` enabled only when `also` holds; the disabled hint stays the gate's
+/// own reason.
+fn require_gate(gate: ActionGate, also: bool) -> ActionGate {
+    ActionGate {
+        enabled: gate.enabled && also,
+        hint: gate.hint,
+    }
+}
+
+fn menu_item(
+    action: SftpRowMenuAction,
+    gate: ActionGate,
+    danger: bool,
+    separator_before: bool,
+) -> SftpMenuItem {
+    SftpMenuItem {
+        action,
+        gate,
+        danger,
+        separator_before,
+    }
+}
+
+/// The Host selection is exactly this single remote row.
+fn remote_row_selected(sftp: &SftpView, path: &str) -> bool {
+    !path.is_empty() && sftp.selected_count == 1 && sftp.selection_key_text == path
+}
+
+/// The Host local selection is exactly this single local row.
+fn local_row_selected(sftp: &SftpView, path: &str) -> bool {
+    !path.is_empty() && sftp.local.selected_count == 1 && sftp.local.selection_key_text == path
+}
+
+/// Visible row at a Host row index (negative / out-of-range = no row).
+fn sftp_menu_row_at(rows: &[FileRowData], index: i32) -> Option<&FileRowData> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| rows.get(index))
+}
+
+/// Entries of the SFTP right-click menu for the right-clicked target, derived
+/// purely from the Host projection (availability, selection, counts, in-app
+/// clipboard count, active remote edit) and the existing `action_gates`.
+/// Selection-dependent entries stay disabled until the Host projection
+/// confirms the right-clicked row is the selection, so a menu click can never
+/// act on a different entry.
+pub fn sftp_row_menu_items(sftp: &SftpView, menu: &SftpRowMenu) -> Vec<SftpMenuItem> {
+    let gates = action_gates(sftp);
+    let clipboard_ready = sftp.clipboard_count > 0;
+    match &menu.target {
+        SftpRowMenuTarget::RemoteFile { path, .. } => {
+            let here = remote_row_selected(sftp, path);
+            let open = require_gate(gates.remote_edit, here);
+            let download = require_gate(gates.download, here);
+            let rename = require_gate(gates.rename, here);
+            let delete = require_gate(gates.delete, here);
+            let chmod = require_gate(gates.chmod, here);
+            let properties = require_gate(gates.properties, here);
+            let copy = menu_gate(
+                sftp.available && here,
+                "Copy the selected entries to the file clipboard.",
+            );
+            let copy_path = menu_gate(
+                sftp.available && here && !path.trim().is_empty(),
+                "Copy the selected remote path to the clipboard.",
+            );
+            vec![
+                menu_item(SftpRowMenuAction::Open, open, false, false),
+                menu_item(SftpRowMenuAction::EditRemote, open, false, false),
+                menu_item(SftpRowMenuAction::Download, download, false, false),
+                menu_item(SftpRowMenuAction::Rename, rename, false, true),
+                menu_item(SftpRowMenuAction::Delete, delete, true, false),
+                menu_item(SftpRowMenuAction::Chmod, chmod, false, false),
+                menu_item(SftpRowMenuAction::Copy, copy, false, true),
+                menu_item(SftpRowMenuAction::CopyPath, copy_path, false, false),
+                menu_item(SftpRowMenuAction::Properties, properties, false, true),
+            ]
+        }
+        SftpRowMenuTarget::RemoteDir { path, .. } => {
+            let here = remote_row_selected(sftp, path);
+            let open = menu_gate(sftp.available && here, "Open the selected remote folder.");
+            let download = require_gate(gates.download, here);
+            let rename = require_gate(gates.rename, here);
+            let delete = require_gate(gates.delete, here);
+            let chmod = require_gate(gates.chmod, here);
+            let properties = require_gate(gates.properties, here);
+            let copy = menu_gate(
+                sftp.available && here,
+                "Copy the selected entries to the file clipboard.",
+            );
+            let copy_path = menu_gate(
+                sftp.available && here && !path.trim().is_empty(),
+                "Copy the selected remote path to the clipboard.",
+            );
+            vec![
+                menu_item(SftpRowMenuAction::Open, open, false, false),
+                menu_item(SftpRowMenuAction::Download, download, false, false),
+                menu_item(SftpRowMenuAction::NewFolder, gates.new_folder, false, false),
+                menu_item(SftpRowMenuAction::Rename, rename, false, true),
+                menu_item(SftpRowMenuAction::Delete, delete, true, false),
+                menu_item(SftpRowMenuAction::Chmod, chmod, false, false),
+                menu_item(SftpRowMenuAction::Copy, copy, false, true),
+                menu_item(SftpRowMenuAction::CopyPath, copy_path, false, false),
+                menu_item(SftpRowMenuAction::Properties, properties, false, true),
+            ]
+        }
+        SftpRowMenuTarget::RemoteMulti { .. } => {
+            let copy = menu_gate(
+                sftp.available,
+                "Copy the selected entries to the file clipboard.",
+            );
+            let copy_path = menu_gate(
+                sftp.available && !sftp.selection_key_text.trim().is_empty(),
+                "Copy the selected remote paths to the clipboard.",
+            );
+            vec![
+                menu_item(SftpRowMenuAction::Download, gates.download, false, false),
+                menu_item(SftpRowMenuAction::Delete, gates.delete, true, false),
+                menu_item(SftpRowMenuAction::Chmod, gates.chmod, false, false),
+                menu_item(SftpRowMenuAction::Copy, copy, false, true),
+                menu_item(SftpRowMenuAction::CopyPath, copy_path, false, false),
+            ]
+        }
+        SftpRowMenuTarget::RemoteBlank => {
+            let paste = if !sftp.available {
+                menu_gate(false, "Connect SFTP before pasting.")
+            } else if !clipboard_ready {
+                menu_gate(false, "The file clipboard is empty. Copy files first.")
+            } else {
+                menu_gate(
+                    true,
+                    "Paste the file clipboard into the current remote directory.",
+                )
+            };
+            vec![
+                menu_item(SftpRowMenuAction::NewFolder, gates.new_folder, false, false),
+                menu_item(
+                    SftpRowMenuAction::Refresh,
+                    menu_gate(sftp.available, "Refresh the remote SFTP listing."),
+                    false,
+                    false,
+                ),
+                menu_item(
+                    SftpRowMenuAction::ToggleHidden,
+                    menu_gate(true, "Toggle hidden files in the remote pane."),
+                    false,
+                    false,
+                ),
+                menu_item(
+                    SftpRowMenuAction::CopyPath,
+                    menu_gate(
+                        !sftp.path_text.trim().is_empty(),
+                        "Copy the current remote path to the clipboard.",
+                    ),
+                    false,
+                    true,
+                ),
+                menu_item(SftpRowMenuAction::Paste, paste, false, false),
+                menu_item(
+                    SftpRowMenuAction::Parent,
+                    menu_gate(sftp.available, "Go to the parent folder."),
+                    false,
+                    true,
+                ),
+                menu_item(
+                    SftpRowMenuAction::Home,
+                    menu_gate(sftp.available, "Go to the remote root directory."),
+                    false,
+                    false,
+                ),
+            ]
+        }
+        SftpRowMenuTarget::LocalRow { path, is_dir, .. } => {
+            let here = local_row_selected(sftp, path);
+            let mut items = Vec::new();
+            if *is_dir {
+                items.push(menu_item(
+                    SftpRowMenuAction::Open,
+                    menu_gate(sftp.local.is_usable(), "Open the selected local folder."),
+                    false,
+                    false,
+                ));
+            }
+            items.push(menu_item(
+                SftpRowMenuAction::Upload,
+                require_gate(gates.upload, here),
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                SftpRowMenuAction::MoveToRemote,
+                menu_gate(
+                    gates.upload.enabled && here,
+                    "Move the selected local entries to the current remote directory.",
+                ),
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                SftpRowMenuAction::Copy,
+                menu_gate(
+                    sftp.local.is_usable() && here,
+                    "Copy the selected entries to the file clipboard.",
+                ),
+                false,
+                true,
+            ));
+            items.push(menu_item(
+                SftpRowMenuAction::CopyPath,
+                menu_gate(
+                    here && !path.trim().is_empty(),
+                    "Copy the selected local path to the clipboard.",
+                ),
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                SftpRowMenuAction::Refresh,
+                menu_gate(true, "Refresh the local listing."),
+                false,
+                true,
+            ));
+            items.push(menu_item(
+                SftpRowMenuAction::ToggleHidden,
+                menu_gate(true, "Toggle hidden files in the local pane."),
+                false,
+                false,
+            ));
+            items
+        }
+        SftpRowMenuTarget::LocalBlank => {
+            let paste = if !clipboard_ready {
+                menu_gate(false, "The file clipboard is empty. Copy files first.")
+            } else {
+                menu_gate(
+                    true,
+                    "Paste the file clipboard into the current local directory.",
+                )
+            };
+            vec![
+                menu_item(
+                    SftpRowMenuAction::Refresh,
+                    menu_gate(true, "Refresh the local listing."),
+                    false,
+                    false,
+                ),
+                menu_item(
+                    SftpRowMenuAction::ToggleHidden,
+                    menu_gate(true, "Toggle hidden files in the local pane."),
+                    false,
+                    false,
+                ),
+                menu_item(
+                    SftpRowMenuAction::CopyPath,
+                    menu_gate(
+                        !sftp.local.path_text.trim().is_empty(),
+                        "Copy the current local path to the clipboard.",
+                    ),
+                    false,
+                    true,
+                ),
+                menu_item(
+                    SftpRowMenuAction::Home,
+                    menu_gate(true, "Go to the home folder."),
+                    false,
+                    false,
+                ),
+                menu_item(SftpRowMenuAction::Paste, paste, false, true),
+            ]
+        }
+    }
+}
+
+/// Icon-only button for a Phase-16 remote operation (New Folder / Rename /
+/// Delete / Edit Remote File): runs the existing local prompt / confirm /
+/// Host remote-edit flow through [`ShellView::handle_sftp_op`].
+fn sftp_op_icon_button(
     theme: &Theme,
-    sftp: &SftpView,
-    gates: &SftpActionGates,
-    mode: SftpLayoutMode,
+    op: SftpOp,
+    gate: ActionGate,
     scope: &SftpRenderScope,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
-    let show_text = !mode.is_stacked();
+    let surface = scope.surface();
+    let hint: SharedString = sftp_tr(gate.hint).into();
+    icon_action_button_with(
+        scope.id(&format!("sftp-op-{}", op.id())),
+        op.icon(),
+        SharedString::from(sftp_tr(op.label())),
+        hint,
+        theme,
+        gate.enabled,
+        move |this, window, cx| {
+            this.sftp_prepare_pointer(surface, None, window, cx);
+            this.handle_sftp_op(op, window, cx);
+        },
+        cx,
+        22.0,
+    )
+}
+
+/// Split-leaf remote-operations row: New Folder / Rename / Delete / Remote
+/// Edit / Properties / Change Permissions as icon-only buttons with tooltips.
+/// The dock offers these row actions from the right-click menu instead; a
+/// split leaf keeps them here because its keys belong to the terminal (the
+/// dock's Esc-closable menu cannot be used there).
+fn remote_ops_row(
+    theme: &Theme,
+    gates: &SftpActionGates,
+    scope: &SftpRenderScope,
+    cx: &mut Context<ShellView>,
+) -> Stateful<Div> {
     let mut row = div()
         .id(scope.id("sftp-remote-ops"))
         .flex()
@@ -3294,139 +4592,34 @@ fn remote_ops_row(
         .px_2()
         .border_b_1()
         .border_color(theme.border);
-    if mode.shows_text_actions() {
-        let selected = if sftp.selected_count > 1 {
-            let count_text = sftp.selected_count.to_string();
-            sftp_fmt("Selected {0} items", &[count_text.as_str()])
-        } else if sftp.selected_count == 1 {
-            sftp.selected_name_text.trim().to_owned()
-        } else {
-            String::new()
-        };
-        row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(10.0))
-                .text_color(theme.text_muted)
-                .child(SharedString::from(selected)),
-        );
-    } else {
-        row = row.child(div().flex_1().min_w_0());
-    }
     for op in SftpOp::ALL {
-        let gate = op.gate(gates);
-        row = row.child(op_button(
-            theme,
-            op,
-            gate.enabled,
-            sftp_tr(gate.hint),
-            show_text,
-            scope,
-            cx,
-        ));
+        row = row.child(sftp_op_icon_button(theme, op, op.gate(gates), scope, cx));
     }
-    row
-}
-
-/// One remote-operation button. Disabled buttons carry the Chinese reason as
-/// their accessible description and never dispatch or open a dialog.
-fn op_button(
-    theme: &Theme,
-    op: SftpOp,
-    enabled: bool,
-    hint: &'static str,
-    show_label: bool,
-    scope: &SftpRenderScope,
-    cx: &mut Context<ShellView>,
-) -> Stateful<Div> {
-    let id = scope.id(&format!("sftp-op-{}", op.id()));
-    let label = SharedString::from(sftp_tr(op.label()));
-    let hint: SharedString = hint.into();
-    let icon = icons::icon(
-        op.icon(),
-        12.0,
-        if enabled {
-            theme.text_secondary
-        } else {
-            theme.text_disabled
-        },
-    );
-    if show_label {
-        // E4: real disabled state (UIA IsEnabled=false) + delayed hover hint
-        // (the disabled reason; the label when enabled).
-        let tooltip: SharedString = if enabled { label.clone() } else { hint.clone() };
-        let base = div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .aria_description(hint.clone())
-            .aria_disabled(!enabled)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .h(px(22.0))
-            .px_1p5()
-            .rounded(px(4.0))
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .child(icon)
-            .child(label);
-        let button = if enabled {
-            base.cursor_pointer()
-                .bg(theme.control_bg)
-                .text_color(theme.text_secondary)
-                .hover(|style| {
-                    style
-                        .bg(theme.control_hover_bg)
-                        .text_color(theme.text_primary)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.handle_sftp_op(op, window, cx);
-                    }),
-                )
-        } else {
-            base.cursor_not_allowed()
-                .bg(theme.control_bg.opacity(0.5))
-                .text_color(theme.text_disabled)
-        };
-        accessibility::with_tooltip(button, tooltip, theme)
-    } else {
-        let tooltip: SharedString = if enabled { label.clone() } else { hint.clone() };
-        let base = div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .aria_description(hint.clone())
-            .aria_disabled(!enabled)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(22.0))
-            .rounded(px(4.0))
-            .child(icon);
-        let button = if enabled {
-            base.cursor_pointer()
-                .hover(|style| style.bg(theme.hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.handle_sftp_op(op, window, cx);
-                    }),
-                )
-        } else {
-            base.cursor_not_allowed().opacity(0.55)
-        };
-        accessibility::with_tooltip(button, tooltip, theme)
-    }
+    let surface = scope.surface();
+    row.child(sftp_icon_action_button(
+        scope.id("sftp-open-properties"),
+        "file",
+        SharedString::from(sftp_tr("Properties")),
+        SharedString::from(sftp_tr(gates.properties.hint)),
+        theme,
+        gates.properties.enabled,
+        open_properties_action(),
+        surface,
+        cx,
+        22.0,
+    ))
+    .child(sftp_icon_action_button(
+        scope.id("sftp-open-chmod"),
+        "shield",
+        SharedString::from(sftp_tr("Change Permissions")),
+        SharedString::from(sftp_tr(gates.chmod.hint)),
+        theme,
+        gates.chmod.enabled,
+        open_chmod_action(),
+        surface,
+        cx,
+        22.0,
+    ))
 }
 
 /// Bottom strip shown while a Host-projected remote edit is loading or
@@ -4029,6 +5222,25 @@ fn file_row(
                 this.dispatch(action, window, cx);
             }),
         )
+        // Right-click selects the row and opens the dock context menu (Open /
+        // Edit / Download / Rename / Delete / Permissions / Copy path /
+        // Properties). The menu never mutates Host state on open; its entries
+        // reuse the existing Host calls and local prompts.
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.sftp_open_row_menu(
+                    surface,
+                    side,
+                    index_i32,
+                    ev.position.x.as_f32(),
+                    ev.position.y.as_f32(),
+                    window,
+                    cx,
+                );
+            }),
+        )
         .child(
             div()
                 .flex_none()
@@ -4203,6 +5415,24 @@ fn local_pane(
                 this.sftp_prepare_pointer(surface, Some(SftpPane::Local), window, cx);
             }),
         )
+        // Blank-area right-click (background / headers / empty state): the
+        // dock opens the blank-area menu; rows stop propagation and open their
+        // own row menu. Split leaves keep their plain click behavior.
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if matches!(surface, SftpSurface::Dock) {
+                    this.sftp_open_blank_menu(
+                        SftpPane::Local,
+                        ev.position.x.as_f32(),
+                        ev.position.y.as_f32(),
+                        window,
+                        cx,
+                    );
+                }
+            }),
+        )
         .child(pane_header(
             theme,
             SftpPane::Local,
@@ -4356,6 +5586,7 @@ fn remote_pane(
     let surface = scope.surface();
     let state = remote_pane_state(sftp);
     let show_permissions = mode.shows_extra_columns();
+    let drop_available = sftp.available;
 
     let mut pane = div()
         .id(scope.id("sftp-remote-pane"))
@@ -4370,6 +5601,40 @@ fn remote_pane(
                 this.sftp_prepare_pointer(surface, Some(SftpPane::Remote), window, cx);
             }),
         )
+        // Blank-area right-click (background / headers / empty state): the
+        // dock opens the blank-area menu; rows stop propagation and open their
+        // own row menu. Split leaves keep their plain click behavior.
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if matches!(surface, SftpSurface::Dock) {
+                    this.sftp_open_blank_menu(
+                        SftpPane::Remote,
+                        ev.position.x.as_f32(),
+                        ev.position.y.as_f32(),
+                        window,
+                        cx,
+                    );
+                }
+            }),
+        )
+        .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+            cx.stop_propagation();
+            if !drop_available {
+                return;
+            }
+            let paths: Vec<String> = paths
+                .paths()
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            this.sftp_prepare_pointer(surface, Some(SftpPane::Remote), window, cx);
+            this.dispatch(drop_external_on_remote_action(-1, paths), window, cx);
+        }))
         .child(pane_header(
             theme,
             SftpPane::Remote,
@@ -4407,7 +5672,7 @@ fn remote_pane(
                 .gap_0p5();
             for (index, row) in sftp.rows.iter().enumerate() {
                 let selected = row.selected || index as i32 == sftp.selected_index;
-                list = list.child(file_row(
+                let mut entry = file_row(
                     theme,
                     SftpPane::Remote,
                     index,
@@ -4417,7 +5682,35 @@ fn remote_pane(
                     mode,
                     scope,
                     cx,
-                ));
+                );
+                // Dropping OS files on a real directory row uploads into that
+                // directory; the row index is the Host's visible-row index.
+                if row.is_dir && !row.is_parent {
+                    let row_index = index as i32;
+                    entry = entry.on_drop(cx.listener(
+                        move |this, paths: &ExternalPaths, window, cx| {
+                            cx.stop_propagation();
+                            if !drop_available {
+                                return;
+                            }
+                            let paths: Vec<String> = paths
+                                .paths()
+                                .iter()
+                                .map(|path| path.to_string_lossy().into_owned())
+                                .collect();
+                            if paths.is_empty() {
+                                return;
+                            }
+                            this.sftp_prepare_pointer(surface, Some(SftpPane::Remote), window, cx);
+                            this.dispatch(
+                                drop_external_on_remote_action(row_index, paths),
+                                window,
+                                cx,
+                            );
+                        },
+                    ));
+                }
+                list = list.child(entry);
             }
             pane = pane.child(list);
         }
@@ -4556,10 +5849,24 @@ impl ShellView {
         if self.dock_focus != Some(DockPanel::Sftp) {
             return false;
         }
+        // Row context menu: it owns the keyboard while open. Esc only closes
+        // the menu (the dock keeps focus); every other key is swallowed so
+        // nothing reaches the rows or the terminal behind.
+        if self.sftp_panel.row_menu.is_some() {
+            if matches!(ev.keystroke.key.as_str(), "escape" | "esc") {
+                self.sftp_panel.close_row_menu();
+                cx.notify();
+            }
+            return true;
+        }
         let sftp = self.state().sftp.clone();
         let keystroke = &ev.keystroke;
         let modifiers = keystroke.modifiers;
-        let pane = if self.sftp_panel.focused_pane == SftpPane::Local && !sftp.local.collapsed {
+        let show_local = sftp.shows_local_directory();
+        let pane = if self.sftp_panel.focused_pane == SftpPane::Local
+            && show_local
+            && !sftp.local.collapsed
+        {
             SftpPane::Local
         } else {
             SftpPane::Remote
@@ -4578,7 +5885,7 @@ impl ShellView {
             "tab" => {
                 self.sftp_panel.focused_pane = match pane {
                     SftpPane::Local => SftpPane::Remote,
-                    SftpPane::Remote if !sftp.local.collapsed => SftpPane::Local,
+                    SftpPane::Remote if show_local && !sftp.local.collapsed => SftpPane::Local,
                     SftpPane::Remote => SftpPane::Remote,
                 };
             }
@@ -7194,17 +8501,14 @@ mod tests {
 
         let wide = SftpLayoutMode::Wide;
         assert!(!wide.is_stacked());
-        assert!(wide.shows_text_actions());
         assert!(wide.shows_extra_columns());
         assert!(wide.shows_crumbs());
         let compact = SftpLayoutMode::Compact;
         assert!(!compact.is_stacked());
-        assert!(!compact.shows_text_actions());
         assert!(!compact.shows_extra_columns());
         assert!(!compact.shows_crumbs());
         let stacked = SftpLayoutMode::Stacked;
         assert!(stacked.is_stacked());
-        assert!(!stacked.shows_text_actions());
         // Column widths line up between the header and rows.
         assert_eq!(size_column_width(wide), 58.0);
         assert_eq!(size_column_width(compact), 46.0);
@@ -7429,6 +8733,41 @@ mod tests {
             sftp(
                 "download_sftp_selection_to",
                 vec![str_arg("C:\\work"), str_arg("ask")]
+            )
+        );
+        // OS drag-in: blank-area drops target the current remote directory
+        // (`-1`), directory-row drops keep the row index; the path list stays
+        // a `HostArg::StrList` (JSON string array) in the Host's exact order.
+        assert_eq!(
+            drop_external_on_remote_action(
+                -1,
+                vec!["C:\\work\\a.txt".to_owned(), "C:\\work\\b.bin".to_owned()]
+            ),
+            sftp(
+                "drop_on_remote",
+                vec![
+                    str_arg("external"),
+                    HostArg::Int(-1),
+                    HostArg::StrList(vec![
+                        "C:\\work\\a.txt".to_owned(),
+                        "C:\\work\\b.bin".to_owned()
+                    ]),
+                    HostArg::Bool(false),
+                    HostArg::Bool(false),
+                ]
+            )
+        );
+        assert_eq!(
+            drop_external_on_remote_action(3, vec!["C:\\work\\a.txt".to_owned()]),
+            sftp(
+                "drop_on_remote",
+                vec![
+                    str_arg("external"),
+                    int_arg(3),
+                    HostArg::StrList(vec!["C:\\work\\a.txt".to_owned()]),
+                    HostArg::Bool(false),
+                    HostArg::Bool(false),
+                ]
             )
         );
         assert_eq!(
@@ -8533,6 +9872,837 @@ mod tests {
             pane_summary_text(3, 1, 2, "", "size", false),
             "3 项 · 1 个文件夹 · 已选 2 项 · 大小 ↓"
         );
+    }
+
+    #[test]
+    fn hidden_local_directory_keeps_downloads_enabled_and_points_them_at_the_default_dir() {
+        use crate::view::language::Language;
+
+        i18n::set_active_language(Language::ZhCn);
+        // The JSON omits the new field: older Host payloads keep the local
+        // pane visible, matching the historical layout.
+        let projection = projection_with_sftp();
+        let view = SftpView::from_projection(&projection);
+        assert!(view.shows_local_directory());
+
+        let mut s = SftpView::default();
+        s.available = true;
+        s.selected_count = 2;
+        s.local.path_text = "C:\\work".to_owned();
+        s.show_local_directory = Some(false);
+
+        // The local pane is hidden, so its selection/error state must not gate
+        // the remote download action.
+        s.local.error_text = "Access is denied.".to_owned();
+        let g = action_gates(&s);
+        assert!(!g.upload.enabled);
+        assert_eq!(
+            g.upload.hint,
+            "Local directory is hidden. Show it in Settings to upload local files."
+        );
+        assert!(g.download.enabled);
+        assert_eq!(
+            g.download.hint,
+            "Download the selected remote entries to the default download directory."
+        );
+
+        let hint = footer_hint(&s, &g);
+        assert_eq!(hint, "已选 2 个远端条目，可下载到默认下载目录。");
+
+        // No remote selection: the footer only asks for remote entries.
+        s.selected_count = 0;
+        let hint = footer_hint(&s, &action_gates(&s));
+        assert_eq!(hint, "选择远端条目可下载。");
+
+        // A stale local selection is ignored while the local pane is hidden.
+        s.selected_count = 1;
+        s.local.selected_count = 3;
+        let g = action_gates(&s);
+        assert!(g.download.enabled);
+        assert!(!g.upload.enabled);
+        assert_eq!(
+            footer_hint(&s, &g),
+            "已选 1 个远端条目，可下载到默认下载目录。"
+        );
+    }
+
+    #[test]
+    fn sftp_view_maps_the_show_local_directory_setting() {
+        let projection = ShellProjection::from_value(serde_json::json!({
+            "sftp_available": true,
+            "sftp_show_local_directory": false
+        }))
+        .expect("projection decodes");
+        let view = SftpView::from_projection(&projection);
+        assert_eq!(view.show_local_directory, Some(false));
+        assert!(!view.shows_local_directory());
+    }
+
+    // -----------------------------------------------------------------------
+    // Right-click context menu (remote / local rows + blank area) and the
+    // icon-only dock toolbar
+    // -----------------------------------------------------------------------
+
+    fn menu_view() -> SftpView {
+        let mut sftp = SftpView::default();
+        sftp.available = true;
+        sftp.path_text = "/srv/app".to_owned();
+        sftp.rows = vec![
+            file_row("..", true, true, false),
+            file_row("a.txt", false, false, true),
+            file_row("src", true, false, false),
+        ];
+        sftp.local.path_text = "C:\\work".to_owned();
+        sftp.local.rows = vec![
+            file_row("..", true, true, false),
+            file_row("notes.txt", false, false, true),
+            file_row("src", true, false, false),
+        ];
+        sftp
+    }
+
+    fn menu_actions(items: &[SftpMenuItem]) -> Vec<SftpRowMenuAction> {
+        items.iter().map(|item| item.action).collect()
+    }
+
+    fn menu_item_for(items: &[SftpMenuItem], action: SftpRowMenuAction) -> SftpMenuItem {
+        *items
+            .iter()
+            .find(|item| item.action == action)
+            .unwrap_or_else(|| panic!("menu is missing {action:?}"))
+    }
+
+    fn menu_at(target: SftpRowMenuTarget) -> SftpRowMenu {
+        SftpRowMenu {
+            target,
+            anchor_x: 120.0,
+            anchor_y: 140.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
+        }
+    }
+
+    #[test]
+    fn sftp_row_menu_state_opens_closes_and_keeps_a_fade_ghost() {
+        let mut panel = SftpPanelState::default();
+        assert!(panel.row_menu.is_none());
+        assert!(panel.row_menu_closing.is_none());
+        assert_eq!(panel.row_menu_closing_serial(), None);
+
+        let menu = menu_at(SftpRowMenuTarget::RemoteBlank);
+        panel.open_row_menu(menu.clone());
+        assert_eq!(panel.row_menu.as_ref(), Some(&menu));
+        assert_eq!(panel.row_menu_closing_serial(), None);
+
+        panel.close_row_menu();
+        assert!(panel.row_menu.is_none());
+        assert_eq!(panel.row_menu_closing.as_ref(), Some(&menu));
+        let serial = panel.row_menu_closing_serial().expect("close serial");
+        // Closing an already closed menu never restarts the fade.
+        panel.close_row_menu();
+        assert_eq!(panel.row_menu_closing_serial(), Some(serial));
+
+        // Reopening after a close keeps the old ghost until the new menu
+        // itself closes.
+        let other = SftpRowMenu {
+            anchor_x: 40.0,
+            ..menu.clone()
+        };
+        panel.open_row_menu(other.clone());
+        assert_eq!(panel.row_menu.as_ref(), Some(&other));
+        assert_eq!(panel.row_menu_closing.as_ref(), Some(&menu));
+        assert_eq!(panel.row_menu_closing_serial(), Some(serial));
+
+        // Replacing an open menu snapshots the old one for its fade-out ghost
+        // and advances the serial for a fresh animation key.
+        panel.open_row_menu(menu.clone());
+        assert_eq!(panel.row_menu.as_ref(), Some(&menu));
+        assert_eq!(panel.row_menu_closing.as_ref(), Some(&other));
+        assert!(panel.row_menu_closing_serial().expect("new serial") > serial);
+
+        panel.clear_row_menu_closing();
+        assert!(panel.row_menu_closing.is_none());
+        assert_eq!(panel.row_menu.as_ref(), Some(&menu));
+    }
+
+    #[test]
+    fn sftp_row_menu_remote_file_entries_follow_selection_and_existing_gates() {
+        let mut sftp = menu_view();
+        sftp.selected_index = 1;
+        sftp.selected_count = 1;
+        sftp.selected_name_text = "a.txt".to_owned();
+        sftp.selected_path_text = "/srv/app/a.txt".to_owned();
+        sftp.selection_key_text = "/srv/app/a.txt".to_owned();
+        sftp.selection_single_file = true;
+
+        let menu = menu_at(SftpRowMenuTarget::RemoteFile {
+            index: 1,
+            path: "/srv/app/a.txt".to_owned(),
+        });
+        let items = sftp_row_menu_items(&sftp, &menu);
+        assert_eq!(
+            menu_actions(&items),
+            vec![
+                SftpRowMenuAction::Open,
+                SftpRowMenuAction::EditRemote,
+                SftpRowMenuAction::Download,
+                SftpRowMenuAction::Rename,
+                SftpRowMenuAction::Delete,
+                SftpRowMenuAction::Chmod,
+                SftpRowMenuAction::Copy,
+                SftpRowMenuAction::CopyPath,
+                SftpRowMenuAction::Properties,
+            ]
+        );
+        let labels: Vec<&str> = items
+            .iter()
+            .map(|item| item.action.label(&menu.target))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Open",
+                "Edit Remote File",
+                "Download",
+                "Rename...",
+                "Delete...",
+                "Change Permissions",
+                "Copy",
+                "Copy Remote Path",
+                "Properties",
+            ]
+        );
+        // A connected single-file selection enables every real Host entry.
+        assert!(
+            items.iter().all(|item| item.gate.enabled),
+            "unexpected disabled entry: {:?}",
+            items
+                .iter()
+                .filter(|item| !item.gate.enabled)
+                .collect::<Vec<_>>()
+        );
+        assert!(menu_item_for(&items, SftpRowMenuAction::Delete).danger);
+        assert_eq!(items.iter().filter(|item| item.separator_before).count(), 3);
+        // Old entries with no Host support are never fabricated.
+        for missing in ["Download To...", "Copy To...", "Upload Here..."] {
+            assert!(items
+                .iter()
+                .all(|item| item.action.label(&menu.target) != missing));
+        }
+
+        // The right-clicked row is not the Host selection yet: every entry
+        // that would act on the selection stays disabled until the projection
+        // confirms it (no click can act on a different entry).
+        sftp.selection_key_text = "/srv/app/src".to_owned();
+        let items = sftp_row_menu_items(&sftp, &menu);
+        for item in &items {
+            assert!(
+                !item.gate.enabled,
+                "{:?} must stay disabled for a stale selection",
+                item.action
+            );
+        }
+
+        // Remote edit already active: both Open (activate = remote edit for a
+        // file) and Edit Remote File are disabled with the existing reason.
+        sftp.selection_key_text = "/srv/app/a.txt".to_owned();
+        sftp.remote_edit_active = true;
+        let items = sftp_row_menu_items(&sftp, &menu);
+        for action in [SftpRowMenuAction::Open, SftpRowMenuAction::EditRemote] {
+            let item = menu_item_for(&items, action);
+            assert!(!item.gate.enabled);
+            assert_eq!(
+                item.gate.hint,
+                "Remote edit is already active. Save or cancel it first."
+            );
+        }
+        // The other single-row entries stay available.
+        assert!(
+            menu_item_for(&items, SftpRowMenuAction::Download)
+                .gate
+                .enabled
+        );
+        assert!(
+            menu_item_for(&items, SftpRowMenuAction::Rename)
+                .gate
+                .enabled
+        );
+    }
+
+    #[test]
+    fn sftp_row_menu_remote_dir_entries_offer_new_folder_and_real_actions_only() {
+        let mut sftp = menu_view();
+        sftp.selected_index = 2;
+        sftp.selected_count = 1;
+        sftp.selected_path_text = "/srv/app/src".to_owned();
+        sftp.selection_key_text = "/srv/app/src".to_owned();
+
+        let menu = menu_at(SftpRowMenuTarget::RemoteDir {
+            index: 2,
+            path: "/srv/app/src".to_owned(),
+        });
+        let items = sftp_row_menu_items(&sftp, &menu);
+        assert_eq!(
+            menu_actions(&items),
+            vec![
+                SftpRowMenuAction::Open,
+                SftpRowMenuAction::Download,
+                SftpRowMenuAction::NewFolder,
+                SftpRowMenuAction::Rename,
+                SftpRowMenuAction::Delete,
+                SftpRowMenuAction::Chmod,
+                SftpRowMenuAction::Copy,
+                SftpRowMenuAction::CopyPath,
+                SftpRowMenuAction::Properties,
+            ]
+        );
+        let labels: Vec<&str> = items
+            .iter()
+            .map(|item| item.action.label(&menu.target))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Open",
+                "Download",
+                "New Folder",
+                "Rename...",
+                "Delete...",
+                "Change Permissions",
+                "Copy",
+                "Copy Remote Path",
+                "Properties",
+            ]
+        );
+        assert!(items.iter().all(|item| item.gate.enabled));
+        assert_eq!(
+            menu_item_for(&items, SftpRowMenuAction::Open).gate.hint,
+            "Open the selected remote folder."
+        );
+        // No Upload Here... / Download To... / Copy To...: the GPUI Host has
+        // no native SFTP picker or copy-to call.
+        for missing in ["Upload Here...", "Download To...", "Copy To..."] {
+            assert!(items
+                .iter()
+                .all(|item| item.action.label(&menu.target) != missing));
+        }
+
+        // Disconnected: navigation, download and mutation entries all follow
+        // the existing availability gates.
+        sftp.available = false;
+        let items = sftp_row_menu_items(&sftp, &menu);
+        assert!(items.iter().all(|item| !item.gate.enabled));
+    }
+
+    #[test]
+    fn sftp_row_menu_multi_entries_cover_selected_download_delete_chmod_and_paths() {
+        let mut sftp = menu_view();
+        sftp.selected_count = 2;
+        sftp.selection_key_text = "/srv/app/a.txt\n/srv/app/src".to_owned();
+
+        let menu = menu_at(SftpRowMenuTarget::RemoteMulti {
+            index: 1,
+            path: "/srv/app/a.txt".to_owned(),
+        });
+        let items = sftp_row_menu_items(&sftp, &menu);
+        assert_eq!(
+            menu_actions(&items),
+            vec![
+                SftpRowMenuAction::Download,
+                SftpRowMenuAction::Delete,
+                SftpRowMenuAction::Chmod,
+                SftpRowMenuAction::Copy,
+                SftpRowMenuAction::CopyPath,
+            ]
+        );
+        let labels: Vec<&str> = items
+            .iter()
+            .map(|item| item.action.label(&menu.target))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Download Selected",
+                "Delete Selected",
+                "Change Permissions for Selection",
+                "Copy",
+                "Copy Remote Paths",
+            ]
+        );
+        assert!(items.iter().all(|item| item.gate.enabled));
+        assert!(menu_item_for(&items, SftpRowMenuAction::Delete).danger);
+
+        // Single-only entries (Open / Edit / Rename / Properties) are absent.
+        for single_only in [
+            SftpRowMenuAction::Open,
+            SftpRowMenuAction::EditRemote,
+            SftpRowMenuAction::Rename,
+            SftpRowMenuAction::Properties,
+        ] {
+            assert!(items.iter().all(|item| item.action != single_only));
+        }
+
+        sftp.available = false;
+        let items = sftp_row_menu_items(&sftp, &menu);
+        assert!(items.iter().all(|item| !item.gate.enabled));
+    }
+
+    #[test]
+    fn sftp_row_menu_remote_blank_entries_reflect_availability_and_file_clipboard() {
+        let mut sftp = menu_view();
+        sftp.clipboard_count = 0;
+        let menu = menu_at(SftpRowMenuTarget::RemoteBlank);
+        let items = sftp_row_menu_items(&sftp, &menu);
+        assert_eq!(
+            menu_actions(&items),
+            vec![
+                SftpRowMenuAction::NewFolder,
+                SftpRowMenuAction::Refresh,
+                SftpRowMenuAction::ToggleHidden,
+                SftpRowMenuAction::CopyPath,
+                SftpRowMenuAction::Paste,
+                SftpRowMenuAction::Parent,
+                SftpRowMenuAction::Home,
+            ]
+        );
+        let labels: Vec<&str> = items
+            .iter()
+            .map(|item| item.action.label(&menu.target))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "New Folder",
+                "Refresh",
+                "Show hidden files",
+                "Copy Current Path",
+                "Paste",
+                "Parent directory",
+                "Root directory (/)",
+            ]
+        );
+        assert!(
+            menu_item_for(&items, SftpRowMenuAction::NewFolder)
+                .gate
+                .enabled
+        );
+        assert!(
+            menu_item_for(&items, SftpRowMenuAction::Refresh)
+                .gate
+                .enabled
+        );
+        assert!(
+            menu_item_for(&items, SftpRowMenuAction::ToggleHidden)
+                .gate
+                .enabled
+        );
+        assert!(
+            menu_item_for(&items, SftpRowMenuAction::CopyPath)
+                .gate
+                .enabled
+        );
+        assert!(
+            menu_item_for(&items, SftpRowMenuAction::Parent)
+                .gate
+                .enabled
+        );
+        assert!(menu_item_for(&items, SftpRowMenuAction::Home).gate.enabled);
+        let paste = menu_item_for(&items, SftpRowMenuAction::Paste);
+        assert!(!paste.gate.enabled);
+        assert_eq!(
+            paste.gate.hint,
+            "The file clipboard is empty. Copy files first."
+        );
+        // Upload Files... has no GPUI native picker / upload entry and is not
+        // fabricated.
+        assert!(items
+            .iter()
+            .all(|item| item.action.label(&menu.target) != "Upload Files..."));
+
+        // A non-empty in-app file clipboard enables Paste (Host owns it).
+        sftp.clipboard_count = 2;
+        let items = sftp_row_menu_items(&sftp, &menu);
+        let paste = menu_item_for(&items, SftpRowMenuAction::Paste);
+        assert!(paste.gate.enabled);
+        assert_eq!(
+            paste.gate.hint,
+            "Paste the file clipboard into the current remote directory."
+        );
+
+        // Disconnected: SFTP-backed entries are disabled; local-only toggles
+        // and the projected current-path copy stay enabled.
+        sftp.available = false;
+        let items = sftp_row_menu_items(&sftp, &menu);
+        for action in [
+            SftpRowMenuAction::NewFolder,
+            SftpRowMenuAction::Refresh,
+            SftpRowMenuAction::Paste,
+            SftpRowMenuAction::Parent,
+            SftpRowMenuAction::Home,
+        ] {
+            assert!(
+                !menu_item_for(&items, action).gate.enabled,
+                "{action:?} must be disabled while SFTP is not ready"
+            );
+        }
+        assert_eq!(
+            menu_item_for(&items, SftpRowMenuAction::Paste).gate.hint,
+            "Connect SFTP before pasting."
+        );
+        assert!(
+            menu_item_for(&items, SftpRowMenuAction::ToggleHidden)
+                .gate
+                .enabled
+        );
+        assert!(
+            menu_item_for(&items, SftpRowMenuAction::CopyPath)
+                .gate
+                .enabled
+        );
+    }
+
+    #[test]
+    fn sftp_row_menu_local_entries_use_only_real_host_support_and_hidden_local_gate() {
+        let mut sftp = menu_view();
+        sftp.local.selected_count = 1;
+        sftp.local.selection_key_text = "C:\\work\\notes.txt".to_owned();
+
+        // Local file: no fake "Open"/Rename/Delete/Properties.
+        let file_menu = menu_at(SftpRowMenuTarget::LocalRow {
+            index: 1,
+            path: "C:\\work\\notes.txt".to_owned(),
+            is_dir: false,
+        });
+        let items = sftp_row_menu_items(&sftp, &file_menu);
+        assert_eq!(
+            menu_actions(&items),
+            vec![
+                SftpRowMenuAction::Upload,
+                SftpRowMenuAction::MoveToRemote,
+                SftpRowMenuAction::Copy,
+                SftpRowMenuAction::CopyPath,
+                SftpRowMenuAction::Refresh,
+                SftpRowMenuAction::ToggleHidden,
+            ]
+        );
+        let labels: Vec<&str> = items
+            .iter()
+            .map(|item| item.action.label(&file_menu.target))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Upload to Remote",
+                "Move to Remote",
+                "Copy",
+                "Copy Path",
+                "Refresh",
+                "Show hidden files",
+            ]
+        );
+        assert!(items.iter().all(|item| item.gate.enabled));
+
+        // Local directory: Open is real (activate_local_row navigates).
+        sftp.local.selection_key_text = "C:\\work\\src".to_owned();
+        let dir_menu = menu_at(SftpRowMenuTarget::LocalRow {
+            index: 2,
+            path: "C:\\work\\src".to_owned(),
+            is_dir: true,
+        });
+        let items = sftp_row_menu_items(&sftp, &dir_menu);
+        assert_eq!(items[0].action, SftpRowMenuAction::Open);
+        assert_eq!(items[0].action.label(&dir_menu.target), "Open");
+        assert_eq!(items[0].gate.hint, "Open the selected local folder.");
+        assert!(items[0].gate.enabled);
+        assert!(items.iter().all(|item| item.gate.enabled));
+
+        // Stale local selection: selection-dependent entries stay disabled.
+        let items = sftp_row_menu_items(&sftp, &file_menu);
+        for action in [
+            SftpRowMenuAction::Upload,
+            SftpRowMenuAction::MoveToRemote,
+            SftpRowMenuAction::Copy,
+            SftpRowMenuAction::CopyPath,
+        ] {
+            assert!(!menu_item_for(&items, action).gate.enabled, "{action:?}");
+        }
+
+        // Hidden local directory: upload / move keep the existing upload gate
+        // and its Settings hint; the local pane is not shown at all.
+        sftp.local.selection_key_text = "C:\\work\\notes.txt".to_owned();
+        sftp.show_local_directory = Some(false);
+        let items = sftp_row_menu_items(&sftp, &file_menu);
+        let upload = menu_item_for(&items, SftpRowMenuAction::Upload);
+        assert!(!upload.gate.enabled);
+        assert_eq!(
+            upload.gate.hint,
+            "Local directory is hidden. Show it in Settings to upload local files."
+        );
+        assert!(
+            !menu_item_for(&items, SftpRowMenuAction::MoveToRemote)
+                .gate
+                .enabled
+        );
+    }
+
+    #[test]
+    fn sftp_row_menu_local_blank_entries_and_paste_enablement() {
+        let mut sftp = menu_view();
+        sftp.clipboard_count = 0;
+        let menu = menu_at(SftpRowMenuTarget::LocalBlank);
+        let items = sftp_row_menu_items(&sftp, &menu);
+        assert_eq!(
+            menu_actions(&items),
+            vec![
+                SftpRowMenuAction::Refresh,
+                SftpRowMenuAction::ToggleHidden,
+                SftpRowMenuAction::CopyPath,
+                SftpRowMenuAction::Home,
+                SftpRowMenuAction::Paste,
+            ]
+        );
+        let labels: Vec<&str> = items
+            .iter()
+            .map(|item| item.action.label(&menu.target))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Refresh",
+                "Show hidden files",
+                "Copy Current Path",
+                "Home directory",
+                "Paste",
+            ]
+        );
+        assert!(items
+            .iter()
+            .filter(|item| item.action != SftpRowMenuAction::Paste)
+            .all(|item| item.gate.enabled));
+        let paste = menu_item_for(&items, SftpRowMenuAction::Paste);
+        assert!(!paste.gate.enabled);
+        assert_eq!(
+            paste.gate.hint,
+            "The file clipboard is empty. Copy files first."
+        );
+
+        sftp.clipboard_count = 1;
+        let items = sftp_row_menu_items(&sftp, &menu);
+        let paste = menu_item_for(&items, SftpRowMenuAction::Paste);
+        assert!(paste.gate.enabled);
+        assert_eq!(
+            paste.gate.hint,
+            "Paste the file clipboard into the current local directory."
+        );
+        // No fake New Folder / Rename / Delete for the local pane.
+        for missing in ["New Folder", "Rename...", "Delete...", "Properties"] {
+            assert!(items
+                .iter()
+                .all(|item| item.action.label(&menu.target) != missing));
+        }
+    }
+
+    #[test]
+    fn sftp_row_menu_origin_is_clamped_into_the_viewport() {
+        let menu = SftpRowMenu {
+            target: SftpRowMenuTarget::RemoteBlank,
+            anchor_x: 990.0,
+            anchor_y: 690.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
+        };
+        let items = sftp_row_menu_items(&menu_view(), &menu);
+        let height = sftp_row_menu_height(&items);
+        assert!(height > 0.0);
+        let (x, y) = sftp_row_menu_origin(&menu, height);
+        assert_eq!(x, 1000.0 - 220.0 - 4.0);
+        assert_eq!(y, (700.0 - height - 4.0).max(4.0));
+        assert!(x >= 4.0 && y >= 4.0);
+        assert!(x + 220.0 <= 1000.0);
+        assert!(y + height <= 700.0);
+
+        // A pointer away from the edges anchors exactly at the pointer.
+        let inside = SftpRowMenu {
+            anchor_x: 20.0,
+            anchor_y: 30.0,
+            ..menu
+        };
+        assert_eq!(sftp_row_menu_origin(&inside, height), (20.0, 30.0));
+    }
+
+    #[test]
+    fn sftp_row_menu_host_action_payloads_match_the_dispatch_table() {
+        let sftp =
+            |method: &'static str, args: Vec<HostArg>| ShellAction::HostUiCall { method, args };
+        let str_arg = |value: &str| HostArg::Str(value.to_owned());
+
+        // `sftp_menu_action([action, local_scope])` — the Host's menu-only
+        // runtime actions (copy / move / paste); dialog-opening entries keep
+        // their dedicated calls.
+        assert_eq!(
+            sftp_menu_action("copy", false),
+            sftp(
+                "sftp_menu_action",
+                vec![str_arg("copy"), HostArg::Bool(false)]
+            )
+        );
+        assert_eq!(
+            sftp_menu_action("copy", true),
+            sftp(
+                "sftp_menu_action",
+                vec![str_arg("copy"), HostArg::Bool(true)]
+            )
+        );
+        assert_eq!(
+            sftp_menu_action("move-selection", true),
+            sftp(
+                "sftp_menu_action",
+                vec![str_arg("move-selection"), HostArg::Bool(true)]
+            )
+        );
+        assert_eq!(
+            sftp_menu_action("paste-into-remote", false),
+            sftp(
+                "sftp_menu_action",
+                vec![str_arg("paste-into-remote"), HostArg::Bool(false)]
+            )
+        );
+        assert_eq!(
+            sftp_menu_action("paste-into-local", true),
+            sftp(
+                "sftp_menu_action",
+                vec![str_arg("paste-into-local"), HostArg::Bool(true)]
+            )
+        );
+        // Copy Remote/Local Path writes the projected path text to the OS
+        // clipboard in the Shell and reports a real Host status afterwards.
+        assert_eq!(
+            set_status_kind_action(
+                "sftp-copied-path",
+                "Copied `/srv/app/a.txt`.",
+                "/srv/app/a.txt"
+            ),
+            sftp(
+                "set_status_kind",
+                vec![
+                    str_arg("sftp-copied-path"),
+                    str_arg("Copied `/srv/app/a.txt`."),
+                    str_arg("/srv/app/a.txt"),
+                    str_arg(""),
+                ]
+            )
+        );
+        assert_eq!(
+            set_status_kind_action("sftp-copied-paths", "Copied 2 remote paths.", "2"),
+            sftp(
+                "set_status_kind",
+                vec![
+                    str_arg("sftp-copied-paths"),
+                    str_arg("Copied 2 remote paths."),
+                    str_arg("2"),
+                    str_arg(""),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn sftp_dock_toolbar_is_icon_only_and_row_actions_live_in_the_context_menu() {
+        let source = include_str!("sftp_panel.rs");
+        let region = |start: &str, end: &str| -> &str {
+            let begin = source
+                .find(start)
+                .unwrap_or_else(|| panic!("missing {start}"));
+            let rest = &source[begin..];
+            let finish = rest
+                .find(end)
+                .unwrap_or_else(|| panic!("missing end marker {end} after {start}"));
+            &rest[..finish]
+        };
+
+        // Dock toolbar: icon-only Upload / Download / New Folder; no text
+        // buttons and no row-action buttons.
+        let toolbar = region(
+            "let mut toolbar = div()",
+            "let show_local = sftp.shows_local_directory();",
+        );
+        assert!(toolbar.contains("sftp_icon_action_button("));
+        assert!(toolbar.contains("sftp_op_icon_button("));
+        assert!(toolbar.contains("SftpOp::NewFolder"));
+        assert!(toolbar.contains("scope.id(\"sftp-upload-selected\")"));
+        assert!(toolbar.contains("scope.id(\"sftp-download-selected\")"));
+        assert!(!toolbar.contains("sftp_action_button("));
+        assert!(!toolbar.contains("sftp_remote_ops"));
+        for removed in ["sftp-open-properties", "sftp-open-chmod"] {
+            assert!(
+                !toolbar.contains(removed),
+                "toolbar must not contain {removed}"
+            );
+        }
+
+        // Dock drops the row-action strip; only a focused split leaf keeps an
+        // icon-only strip (its keys belong to the terminal).
+        let body = region("fn sftp_tool_body(", "impl ShellView {");
+        assert!(body.contains("if allow_remote_ops && !matches!(surface, SftpSurface::Dock)"));
+        assert!(body.contains("remote_ops_row(theme, &gates, &scope, cx)"));
+        let ops = region("fn remote_ops_row(", "/// Bottom strip shown while");
+        assert!(ops.contains("sftp_op_icon_button("));
+        assert!(!ops.contains("show_label"));
+        assert!(!ops.contains("show_text"));
+        assert!(!ops.contains("sftp_action_button("));
+
+        // Rows and blank areas open the menu on right-click.
+        let rows = region("fn file_row(", "fn pane_state_block(");
+        assert!(rows.contains("MouseButton::Right"));
+        assert!(rows.contains("sftp_open_row_menu("));
+        let panes = region("fn local_pane(", "pub(crate) fn sftp_subdialog_visible(");
+        assert!(panes.contains("MouseButton::Right"));
+        assert!(panes.contains("sftp_open_blank_menu("));
+        assert!(panes.contains("SftpSurface::Dock"));
+
+        // Menu card: accessibility roles, opacity-only motion (no scale), a
+        // deferred + anchored layer, a full-window scrim and the fade ghosts.
+        let card = region(
+            "fn sftp_row_menu_card(",
+            "/// Remote-operations toolbar entries",
+        );
+        assert!(card.contains("Role::MenuItem"));
+        assert!(card.contains("aria_disabled(!enabled)"));
+        assert!(card.contains("sftp-row-menu-closing"));
+        assert!(!card.contains(".scale("));
+        let layer = region("fn sftp_row_menu_layer(", "fn sftp_row_menu_scrim(");
+        assert!(layer.contains("crate::view::motion::fade_popup_in("));
+        assert!(layer.contains("crate::view::motion::fade_popup_out("));
+        assert!(layer.contains("deferred("));
+        assert!(layer.contains("anchored()"));
+        let scrim = region("fn sftp_row_menu_scrim(", "fn sftp_row_menu_height(");
+        assert!(scrim.contains("sftp-row-menu-scrim"));
+        assert!(scrim.contains("close_row_menu()"));
+        let actions = region("fn sftp_row_menu_action(", "fn prune_sftp_row_menu(");
+        assert!(actions.contains("sftp_menu_action(\"copy\", local_scope)"));
+        assert!(actions.contains("sftp_menu_action(host_action, local_scope)"));
+        assert!(actions.contains("cx.write_to_clipboard("));
+        assert!(actions.contains("handle_sftp_op(SftpOp::Delete"));
+        assert!(actions.contains("open_chmod_action()"));
+        assert!(actions.contains("open_properties_action()"));
+        // The dock never renders a permanent row-action strip.
+        assert!(!body.contains("remote_ops_row(theme, &sftp, &gates"));
+
+        // Keyboard: an open menu owns keys; Esc only closes it.
+        let key = region(
+            "pub(crate) fn handle_sftp_dock_key(",
+            "fn sftp_keyboard_step(",
+        );
+        assert!(key.contains("if self.sftp_panel.row_menu.is_some()"));
+        assert!(key.contains("close_row_menu()"));
+        assert!(key.contains("return true;"));
+        // The menu is pruned when a dialog opens / the target vanishes / the
+        // dock loses focus, and the fade ghost has a CLOSE_MS deadline.
+        let prune = region("fn prune_sftp_row_menu(", "fn sftp_row_menu_layer(");
+        assert!(prune.contains("subdialog_visible()"));
+        assert!(prune.contains("local_dialog_visible()"));
+        assert!(prune.contains("clear_row_menu_closing()"));
+        assert!(prune.contains("close_duration()"));
     }
 }
 

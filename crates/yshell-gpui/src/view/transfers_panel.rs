@@ -729,15 +729,18 @@ fn transfer_row(
     );
 
     if row.is_failed && !row.error_text.trim().is_empty() {
-        content = content.child(
+        content = content.child(accessibility::with_tooltip(
             div()
+                .id(SharedString::from(format!("transfer-error-{index}")))
                 .w_full()
                 .min_w_0()
                 .truncate()
                 .text_size(px(10.5))
                 .text_color(theme.critical)
                 .child(SharedString::from(row.error_text.clone())),
-        );
+            SharedString::from(row.error_text.clone()),
+            theme,
+        ));
     } else {
         let pct = clamp_progress(row.progress_percent);
         let mut bar = div()

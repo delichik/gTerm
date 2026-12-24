@@ -55,7 +55,7 @@
 //! echo cannot roll back typing. `保存` dispatches `save_theme_editor` (save
 //! and close); `取消` / × / Esc dispatch `close_theme_editor` (discard the
 //! Host draft). Saving **never** changes the global default theme: the default
-//! changes only through the manager toolbar `应用为默认`
+//! changes only through the manager footer `应用为默认`
 //! (`apply_theme_manager_selection`) after saving. A built-in editor (opened
 //! defensively) is read-only: only Close is reachable and Enter / typing never
 //! save.
@@ -79,17 +79,24 @@
 //! / Quick Connect / docks / terminal and below Auth > Known Hosts > Proxies.
 //! While any layer is visible every key is consumed.
 //!
-//! * Manager: Tab / Shift+Tab cycle focus over the list and the five toolbar
-//!   buttons; Up / Down move the Host-owned selection (wrapping) via
-//!   `select_theme_manager_row`; Enter / Space activate the focused toolbar
-//!   button (disabled buttons do nothing; Delete only requests the Host
-//!   confirmation); Esc / × / backdrop close.
+//! * Manager: Tab / Shift+Tab cycle focus over the list, the toolbar New
+//!   button, Apply as Default and Close; Up / Down move the Host-owned
+//!   selection (wrapping) via `select_theme_manager_row`; Enter / Space
+//!   activate the focused button; Esc / backdrop close. Row-level actions
+//!   (Edit / Duplicate / Delete) live in a right-click context menu; the menu
+//!   only fades in (opacity), selects the row first through the Host, and is
+//!   dismissed by Esc or a click outside.
 //! * Delete confirm: Esc cancels; every other key does nothing.
 //! * Editor: Tab / Shift+Tab cycle Name → 4 roles → 16 ANSI → Save → Close;
 //!   typing / Space / Backspace / Ctrl+V edit the focused single-line field;
 //!   Enter in a text field or on Save saves; Enter / Space on Close cancels;
 //!   Esc cancels the editor only. Saving never changes the default theme; use
 //!   the manager's `应用为默认` after saving.
+//!
+//! The editor card keeps the Host-rendered live preview fixed at the top,
+//! above the scrollable name / role / ANSI fields. The Host renders
+//! `theme_manager_preview` from the editor draft while the editor is open, so
+//! color edits (hex or native picker) show up in that box immediately.
 //!
 //! ## Preview
 //!
@@ -98,7 +105,8 @@
 //! `img(...)` fitted inside a fixed 500×150 box over
 //! `theme_manager_preview_background`. No terminal text is invented: a
 //! missing or malformed frame falls back to the Host-provided surface
-//! background plus the Host-provided row swatches.
+//! background plus the Host-provided row swatches. The manager's right panel
+//! and the editor card share that paint box (`theme_preview_box`).
 //!
 //! ## Localization
 //!
@@ -110,8 +118,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton,
-    ObjectFit, RenderImage, Rgba, Role, ScrollHandle, SharedString, Stateful, Window,
+    div, img, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight, KeyDownEvent,
+    MouseButton, ObjectFit, RenderImage, Rgba, Role, ScrollHandle, SharedString, Stateful, Window,
 };
 use image::{Frame, ImageBuffer, Rgba as ImageRgba};
 use yshell_gpui_wire::projection::{ThemeManagerRowData, ThemePreviewFrame};
@@ -151,12 +159,16 @@ fn theme_manager_tr(en: &'static str) -> &'static str {
         "Terminal Styles" => "终端样式",
         "Close Terminal Styles" => "关闭终端样式",
         "Close" => "关闭",
+        "Back" => "返回",
         "Cancel" => "取消",
         "Edit Terminal Style" => "编辑终端样式",
         "Delete Terminal Style" => "删除终端样式",
         "Style ID" => "样式 ID",
         // Toolbar / buttons.
         "Apply as Default" => "应用为默认",
+        "New style" => "新建样式",
+        "Edit" => "编辑",
+        "Duplicate" => "复制为自定义",
         "Edit..." => "编辑…",
         "Clone as Custom" => "复制为自定义",
         "Delete..." => "删除…",
@@ -168,12 +180,14 @@ fn theme_manager_tr(en: &'static str) -> &'static str {
         "Default" => "默认",
         "Current default" => "当前默认",
         // Manager copy.
-        "No themes available." => "暂无可用的终端样式。",
+        "No themes available." => "还没有自定义主题",
         "No palette swatches" => "无可显示色板",
         "No preview frame from the host." => "宿主尚未提供预览帧。",
-        "No style selected" => "未选择样式",
+        "No style selected" => "尚未选择主题",
+        "Read-only" => "只读",
         "Role colors" => "角色颜色",
         "Accent colors" => "强调色",
+        "Preview" => "预览",
         "No palette swatches for this style." => "此样式没有可显示的色板。",
         "Built-in styles are read-only. Clone this style to make a custom copy." => {
             "内置样式只读；请先复制为自定义样式再编辑。"
@@ -201,9 +215,6 @@ fn theme_manager_tr(en: &'static str) -> &'static str {
         }
         "Changes update the host draft immediately; Save persists the theme." => {
             "修改会立即写入宿主草稿；点击“保存”后才会持久化。"
-        }
-        "Enter and Space never confirm deletion. Click the red Delete button to confirm." => {
-            "按 Enter 或空格不会确认删除；请点击红色“删除”按钮。"
         }
         // Inline pending failures.
         "Applying the default theme did not complete. Try again." => {
@@ -474,6 +485,20 @@ pub fn theme_preview_fit(
     ))
 }
 
+/// Host preview frame painted by the manager panel and by the editor card.
+///
+/// Both layers paint the same Host-rendered `theme_manager_preview`: the Host
+/// builds that frame from the editor draft while the editor is open, so the
+/// editor gets live draft colors without a second renderer. `None` while the
+/// manager is hidden or the Host has not projected a frame yet.
+#[must_use]
+pub fn theme_preview_frame(view: &ThemeManagerView) -> Option<&ThemePreviewFrame> {
+    if !view.visible {
+        return None;
+    }
+    view.preview.as_ref()
+}
+
 // ---------------------------------------------------------------------------
 // Projection mirror
 // ---------------------------------------------------------------------------
@@ -650,6 +675,16 @@ pub fn theme_manager_active_layer(view: &ThemeManagerView) -> ThemeManagerLayer 
     } else {
         ThemeManagerLayer::Manager
     }
+}
+
+/// Whether a nested sub-layer (editor / delete confirmation) must fill the
+/// native tool window full-bleed: normal-flow `.size_full()` root, no scrim
+/// frame, no rounded card / shadow, and a compact visible sub-layer title row
+/// (`编辑终端样式` / `删除终端样式` + `返回`). The native top-level manager
+/// itself still relies on the OS titlebar only.
+#[must_use]
+pub fn theme_manager_subdialog_full_bleed(native_tool_window: bool) -> bool {
+    native_tool_window
 }
 
 /// Row index that the Terminal Styles list should scroll into view.
@@ -852,34 +887,31 @@ pub fn theme_manager_save_editor_action() -> ShellAction {
 // Focus model
 // ---------------------------------------------------------------------------
 
-/// Manager toolbar buttons.
+/// Global / creation buttons that stay in the manager chrome. Row-level
+/// actions (Edit / Duplicate / Delete) are only offered by the row context
+/// menu, never by a toolbar button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeManagerToolbarButton {
+    New,
     ApplyDefault,
-    Edit,
-    Clone,
-    Delete,
     Close,
 }
 
-/// Keyboard focus target inside the manager card (list + five buttons).
+/// Keyboard focus target inside the manager card (list + visible buttons).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeManagerFocus {
     List,
+    New,
     ApplyDefault,
-    Edit,
-    Clone,
-    Delete,
     Close,
 }
 
-/// Tab order over the list and the five toolbar buttons.
-pub const THEME_MANAGER_FOCUS_ORDER: [ThemeManagerFocus; 6] = [
+/// Tab order over the list and the visible manager buttons. The row context
+/// menu is a pointer-only local menu and is not part of the Tab ring.
+pub const THEME_MANAGER_FOCUS_ORDER: [ThemeManagerFocus; 4] = [
     ThemeManagerFocus::List,
+    ThemeManagerFocus::New,
     ThemeManagerFocus::ApplyDefault,
-    ThemeManagerFocus::Edit,
-    ThemeManagerFocus::Clone,
-    ThemeManagerFocus::Delete,
     ThemeManagerFocus::Close,
 ];
 
@@ -889,10 +921,8 @@ impl ThemeManagerFocus {
     pub fn toolbar_button(self) -> Option<ThemeManagerToolbarButton> {
         match self {
             ThemeManagerFocus::List => None,
+            ThemeManagerFocus::New => Some(ThemeManagerToolbarButton::New),
             ThemeManagerFocus::ApplyDefault => Some(ThemeManagerToolbarButton::ApplyDefault),
-            ThemeManagerFocus::Edit => Some(ThemeManagerToolbarButton::Edit),
-            ThemeManagerFocus::Clone => Some(ThemeManagerToolbarButton::Clone),
-            ThemeManagerFocus::Delete => Some(ThemeManagerToolbarButton::Delete),
             ThemeManagerFocus::Close => Some(ThemeManagerToolbarButton::Close),
         }
     }
@@ -900,10 +930,8 @@ impl ThemeManagerFocus {
     #[must_use]
     pub fn from_button(button: ThemeManagerToolbarButton) -> Self {
         match button {
+            ThemeManagerToolbarButton::New => ThemeManagerFocus::New,
             ThemeManagerToolbarButton::ApplyDefault => ThemeManagerFocus::ApplyDefault,
-            ThemeManagerToolbarButton::Edit => ThemeManagerFocus::Edit,
-            ThemeManagerToolbarButton::Clone => ThemeManagerFocus::Clone,
-            ThemeManagerToolbarButton::Delete => ThemeManagerFocus::Delete,
             ThemeManagerToolbarButton::Close => ThemeManagerFocus::Close,
         }
     }
@@ -921,10 +949,10 @@ pub fn theme_manager_next_focus(current: ThemeManagerFocus, forward: bool) -> Th
     THEME_MANAGER_FOCUS_ORDER[((index + delta).rem_euclid(len)) as usize]
 }
 
-/// Enablement of one manager toolbar button from the Host-projected state and
+/// Enablement of one manager chrome button from the Host-projected state and
 /// the local pending guard. A pending call or a non-manager layer disables
-/// every manager button. Built-ins cannot be edited or deleted; only the
-/// selected non-default theme can be applied as default.
+/// every manager button. New / Duplicate need a selected row; only a selected
+/// non-default theme can be applied as default.
 #[must_use]
 pub fn theme_manager_toolbar_enabled(
     view: &ThemeManagerView,
@@ -936,13 +964,55 @@ pub fn theme_manager_toolbar_enabled(
     }
     let selected = view.selected_row_ref();
     match button {
+        ThemeManagerToolbarButton::New => selected.is_some(),
         ThemeManagerToolbarButton::ApplyDefault => {
             selected.is_some() && !view.selected_is_current_default()
         }
-        ThemeManagerToolbarButton::Edit => selected.is_some_and(|row| !row.builtin),
-        ThemeManagerToolbarButton::Clone => selected.is_some(),
-        ThemeManagerToolbarButton::Delete => selected.is_some_and(|row| !row.builtin),
         ThemeManagerToolbarButton::Close => true,
+    }
+}
+
+/// Actions offered by the per-row right-click menu (the old Slint
+/// `theme_manager.slint` menu: Clone / Edit / Delete).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeManagerRowMenuAction {
+    Edit,
+    Duplicate,
+    Delete,
+}
+
+/// Local row context-menu state: the right-clicked row id and the anchor
+/// point in window space. The menu is pointer-only; Esc / an outside click
+/// dismisses it without touching the Host.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeManagerRowMenu {
+    pub row_id: String,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+}
+
+/// Whether one row-menu action is currently allowed for `row_id`. Built-in
+/// rows cannot be edited or deleted; Duplicate stays available for them.
+#[must_use]
+pub fn theme_manager_row_menu_enabled(
+    view: &ThemeManagerView,
+    pending: bool,
+    row_id: &str,
+    action: ThemeManagerRowMenuAction,
+) -> bool {
+    if pending || !view.visible || theme_manager_active_layer(view) != ThemeManagerLayer::Manager {
+        return false;
+    }
+    let Some(row) = view
+        .rows
+        .iter()
+        .find(|row| row.id == row_id && !row.id.is_empty())
+    else {
+        return false;
+    };
+    match action {
+        ThemeManagerRowMenuAction::Edit | ThemeManagerRowMenuAction::Delete => !row.builtin,
+        ThemeManagerRowMenuAction::Duplicate => true,
     }
 }
 
@@ -1252,7 +1322,7 @@ impl ThemeManagerScrollState {
 /// Local state for the Terminal Styles modal: focus, pending Host call guard,
 /// inline error and the editor's echo-guarded text drafts. Row / selection /
 /// editor / confirmation facts stay Host-owned in [`ThemeManagerView`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ThemeManagerState {
     /// Whether the previous `sync` saw the manager open (local state seeded).
     pub rendered_open: bool,
@@ -1270,6 +1340,16 @@ pub struct ThemeManagerState {
     pub pending_status_baseline: String,
     /// Inline failure (worker error / timeout), shown in the active layer.
     pub inline_error: Option<String>,
+    /// Right-click context menu for one theme row (Edit / Duplicate / Delete),
+    /// if open. Local pointer-only state; never Host-projected.
+    pub row_menu: Option<ThemeManagerRowMenu>,
+    /// Snapshot of the row menu that just closed, kept only for the
+    /// `CLOSE_MS` opacity fade-out. `row_menu` is already `None`; the ghost is
+    /// non-interactive and never receives input.
+    pub row_menu_closing: Option<ThemeManagerRowMenu>,
+    /// Monotonic id for each row-menu fade-out (fresh animation key and
+    /// stale-timer guard).
+    pub row_menu_close_serial: u64,
     /// Whether the previous sync saw the editor open.
     pub rendered_editor_open: bool,
     /// Editor id the drafts belong to.
@@ -1299,6 +1379,9 @@ impl Default for ThemeManagerState {
             pending_target: String::new(),
             pending_status_baseline: String::new(),
             inline_error: None,
+            row_menu: None,
+            row_menu_closing: None,
+            row_menu_close_serial: 0,
             rendered_editor_open: false,
             rendered_editor_id: String::new(),
             editor_focus: ThemeEditorFocus::Name,
@@ -1311,6 +1394,37 @@ impl Default for ThemeManagerState {
 }
 
 impl ThemeManagerState {
+    /// Close the row menu logically while keeping its last snapshot as the
+    /// non-interactive fade-out ghost for `CLOSE_MS`. Closing an already
+    /// closed menu does not restart the fade.
+    pub fn close_row_menu(&mut self) {
+        if let Some(menu) = self.row_menu.take() {
+            self.row_menu_close_serial = self.row_menu_close_serial.wrapping_add(1);
+            self.row_menu_closing = Some(menu);
+        }
+    }
+
+    /// Open (or replace) the row menu. Replacing an open menu snapshots the
+    /// old one for its fade-out ghost.
+    pub fn open_row_menu(&mut self, menu: ThemeManagerRowMenu) {
+        self.close_row_menu();
+        self.row_menu = Some(menu);
+    }
+
+    /// Serial of the fade-out ghost whose `CLOSE_MS` deadline should be
+    /// armed, if any.
+    #[must_use]
+    pub fn row_menu_closing_serial(&self) -> Option<u64> {
+        self.row_menu_closing
+            .as_ref()
+            .map(|_| self.row_menu_close_serial)
+    }
+
+    /// Drop the fade-out ghost (deadline reached, reduce_motion or close).
+    pub fn clear_row_menu_closing(&mut self) {
+        self.row_menu_closing = None;
+    }
+
     /// Synchronize local state with the Host projection using the default
     /// clock. An empty worker status is assumed (tests / paint-only callers
     /// that do not need status-based failure resolution).
@@ -1342,6 +1456,12 @@ impl ThemeManagerState {
         }
         self.resolve_pending_from_view(view);
         self.sync_editor(view);
+        // The row menu only lives over the manager layer: a pending call, the
+        // Host-projected editor or the delete confirmation dismisses it.
+        if self.pending.is_some() || theme_manager_active_layer(view) != ThemeManagerLayer::Manager
+        {
+            self.close_row_menu();
+        }
         if self.pending.is_some() {
             self.observe_status_text(status_text);
         }
@@ -1861,6 +1981,8 @@ pub struct ThemeManagerKeyMods {
 pub enum ThemeManagerKeyIntent {
     /// Swallow the key, do nothing.
     Ignore,
+    /// Esc while the local row context menu is open: dismiss only the menu.
+    DismissRowMenu,
     /// Esc / × / backdrop in the manager: `close_theme_manager`.
     CloseManager,
     /// Esc in the destructive confirmation: `cancel_delete_color_theme`.
@@ -1908,6 +2030,14 @@ pub fn theme_manager_key_intent(
 ) -> ThemeManagerKeyIntent {
     if state.pending.is_some() {
         return ThemeManagerKeyIntent::Ignore;
+    }
+    // Row context menu: only Esc dismisses it; it owns the keyboard while open
+    // so no key leaks to the manager behind it.
+    if state.row_menu.is_some() {
+        return match key {
+            "escape" | "esc" => ThemeManagerKeyIntent::DismissRowMenu,
+            _ => ThemeManagerKeyIntent::Ignore,
+        };
     }
     let layer = theme_manager_active_layer(view);
 
@@ -2220,6 +2350,162 @@ fn theme_manager_button(
     accessibility::with_tooltip(button.child(label), SharedString::from(label), theme)
 }
 
+/// Icon-only chrome button for global / creation actions (the toolbar `+`
+/// New button). The localized label doubles as the accessible name and the
+/// delayed hover tooltip; there is never a visible text label.
+#[allow(clippy::too_many_arguments)]
+fn theme_manager_toolbar_icon_button(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    accent: bool,
+    enabled: bool,
+    focused: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let icon_color = if accent {
+        theme.accent_text
+    } else if enabled {
+        theme.text_secondary
+    } else {
+        theme.text_muted
+    };
+    let mut button = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_disabled(!enabled)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(28.0))
+        .rounded_md()
+        .border_1()
+        .border_color(if focused {
+            theme.focus_ring
+        } else if accent {
+            theme.accent
+        } else {
+            theme.border
+        })
+        .bg(if accent {
+            if enabled {
+                theme.accent
+            } else {
+                theme.accent_soft
+            }
+        } else if focused && enabled {
+            theme.accent_soft
+        } else {
+            theme.control_bg
+        })
+        .text_color(icon_color);
+    if enabled {
+        button = button
+            .cursor_pointer()
+            .hover(move |style| {
+                if accent {
+                    style.bg(theme.accent_hover)
+                } else {
+                    style
+                        .bg(theme.control_hover_bg)
+                        .text_color(theme.text_primary)
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        button = button.opacity(0.45).cursor_not_allowed();
+    }
+    let button = button.child(icons::icon(icon_name, icons::ICON_MD, icon_color));
+    accessibility::with_tooltip(button, SharedString::from(label), theme)
+}
+
+/// One leading-icon item of the floating row context menu.
+#[allow(clippy::too_many_arguments)]
+/// Visual body of one row-menu entry. It carries no role / a11y node, no
+/// hover style, no cursor and no listeners, so the non-interactive fade-out
+/// ghost can reuse it without becoming hit-testable.
+fn theme_manager_menu_item_visual(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    danger: bool,
+    enabled: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let label_color = if !enabled {
+        theme.text_muted
+    } else if danger {
+        theme.critical
+    } else {
+        theme.text_primary
+    };
+    let icon_color = if !enabled {
+        theme.text_muted
+    } else if danger {
+        theme.critical
+    } else {
+        theme.text_secondary
+    };
+    let item = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .h(px(28.0))
+        .px_2()
+        .rounded_sm()
+        .text_xs()
+        .text_color(label_color)
+        .child(icons::icon(icon_name, icons::ICON_SM, icon_color))
+        .child(div().flex_1().min_w_0().whitespace_normal().child(label));
+    if enabled {
+        item
+    } else {
+        item.opacity(0.45)
+    }
+}
+
+fn theme_manager_menu_item(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    danger: bool,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let item = theme_manager_menu_item_visual(id, icon_name, label, danger, enabled, theme)
+        .role(Role::MenuItem)
+        .aria_label(label)
+        .aria_disabled(!enabled);
+    if enabled {
+        item.cursor_pointer()
+            .hover(move |style| style.bg(theme.hover_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            )
+    } else {
+        item.cursor_not_allowed()
+    }
+}
+
 fn theme_manager_error_line(text: &str, theme: &Theme) -> Div {
     div()
         .flex()
@@ -2249,9 +2535,22 @@ fn theme_manager_scrim(
     id: &'static str,
     card: Stateful<Div>,
     theme: &Theme,
+    full_bleed: bool,
     cx: &mut Context<ShellView>,
     on_backdrop: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
+    if full_bleed {
+        // Native tool-window sub-layer: a normal-flow full-window root. No
+        // absolute inset, no 16 px scrim frame, no rounded card / shadow; the
+        // card itself keeps the inner padding for its compact title and body.
+        return div()
+            .id(id)
+            .occlude()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(card);
+    }
     div()
         .id(id)
         .absolute()
@@ -2371,6 +2670,55 @@ fn theme_manager_editor_chip(value: &str, theme: &Theme) -> Div {
             .border_1()
             .border_color(theme.border)
             .bg(theme.control_bg),
+    }
+}
+
+/// Fixed 500×150 Host-preview paint box shared by the manager's right panel
+/// and the editor card's top preview strip. It paints the Host's
+/// `theme_manager_preview` frame (RGBA8 → BGRA8 `img`) over
+/// `theme_manager_preview_background`; a missing or malformed frame falls back
+/// to that surface color plus the short "no frame" copy. `stretch` lets the
+/// manager panel fill its column; the editor keeps the box at its fixed width.
+fn theme_preview_box(
+    view: &ThemeManagerView,
+    theme: &Theme,
+    id: &'static str,
+    stretch: bool,
+) -> Stateful<Div> {
+    let surface = rgb_color(view.preview_background);
+    let preview_box = div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(stretch, |el| el.w_full())
+        .when(!stretch, |el| el.w(px(THEME_PREVIEW_BOX_WIDTH)))
+        .h(px(THEME_PREVIEW_BOX_HEIGHT))
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .overflow_hidden()
+        .bg(surface);
+    match theme_preview_frame(view).and_then(|frame| {
+        let image = theme_preview_image(frame)?;
+        let (width, height) =
+            theme_preview_fit(frame, THEME_PREVIEW_BOX_WIDTH, THEME_PREVIEW_BOX_HEIGHT)?;
+        Some((image, width, height))
+    }) {
+        Some((image, width, height)) => preview_box.child(
+            img(image)
+                .w(px(width))
+                .h(px(height))
+                .object_fit(ObjectFit::Fill),
+        ),
+        None => preview_box.child(
+            div()
+                .whitespace_normal()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(theme_manager_tr("No preview frame from the host.")),
+        ),
     }
 }
 
@@ -2544,6 +2892,7 @@ impl ShellView {
         if theme_manager_active_layer(&view) != ThemeManagerLayer::Manager {
             return;
         }
+        self.theme_manager.close_row_menu();
         self.theme_manager_emit(theme_manager_close_action(), window, cx);
     }
 
@@ -2590,6 +2939,95 @@ impl ShellView {
         }
     }
 
+    /// Right-click on a manager row: select that row first (Host
+    /// `select_theme_manager_row`), then open the local Edit / Duplicate /
+    /// Delete context menu anchored at the pointer. The menu itself never
+    /// mutates Host state.
+    fn theme_manager_open_row_menu(
+        &mut self,
+        index: i32,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.state().theme_manager.clone();
+        if self.theme_manager.pending.is_some()
+            || theme_manager_active_layer(&view) != ThemeManagerLayer::Manager
+        {
+            return;
+        }
+        let Some(row) = usize::try_from(index)
+            .ok()
+            .and_then(|index| view.rows.get(index))
+        else {
+            return;
+        };
+        let row_id = row.id.clone();
+        if row_id.is_empty() {
+            return;
+        }
+        let already_selected = view.selected_row_index() == Some(index as usize);
+        self.theme_manager.focus = ThemeManagerFocus::List;
+        self.theme_manager.open_row_menu(ThemeManagerRowMenu {
+            row_id,
+            anchor_x,
+            anchor_y,
+        });
+        if !already_selected {
+            self.theme_manager_select_row(index, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Execute one row context-menu action for the right-clicked row. The
+    /// Host-selected row must be that same row (right-click selected it
+    /// first); built-ins cannot be edited or deleted. Pending guards and the
+    /// existing Host confirmation / editor flows are unchanged.
+    fn theme_manager_row_menu_action(
+        &mut self,
+        action: ThemeManagerRowMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.theme_manager.row_menu.clone() else {
+            return;
+        };
+        self.theme_manager.close_row_menu();
+        cx.notify();
+        let view = self.state().theme_manager.clone();
+        let pending = self.theme_manager.pending.is_some();
+        if !theme_manager_row_menu_enabled(&view, pending, &menu.row_id, action) {
+            return;
+        }
+        // Right-click selected this row through the Host; never act on a
+        // different row if the projection has not followed along.
+        if view.selected_row_ref().map(|row| row.id.as_str()) != Some(menu.row_id.as_str()) {
+            return;
+        }
+        let now = Instant::now();
+        let status_text = self.state().status.status_text.clone();
+        match action {
+            ThemeManagerRowMenuAction::Edit => {
+                self.theme_manager_emit(theme_manager_open_editor_action(&menu.row_id), window, cx);
+            }
+            ThemeManagerRowMenuAction::Duplicate => {
+                if self.theme_manager.begin_clone(&view, &status_text, now) {
+                    self.dispatch(theme_manager_clone_action(&menu.row_id), window, cx);
+                    cx.notify();
+                }
+            }
+            ThemeManagerRowMenuAction::Delete => {
+                // Host-projected confirmation only; nothing is deleted here.
+                self.theme_manager_emit(
+                    theme_manager_request_delete_action(&menu.row_id),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
     /// Mouse click or keyboard activation of one manager toolbar button.
     fn theme_manager_activate_button(
         &mut self,
@@ -2607,21 +3045,7 @@ impl ShellView {
         let now = Instant::now();
         let status_text = self.state().status.status_text.clone();
         match button {
-            ThemeManagerToolbarButton::ApplyDefault => {
-                if self.theme_manager.begin_apply(&view, &status_text, now) {
-                    self.dispatch(theme_manager_apply_default_action(), window, cx);
-                    cx.notify();
-                }
-            }
-            ThemeManagerToolbarButton::Edit => {
-                if let Some(row) = view.selected_row_ref() {
-                    if !row.builtin {
-                        let id = row.id.clone();
-                        self.theme_manager_emit(theme_manager_open_editor_action(&id), window, cx);
-                    }
-                }
-            }
-            ThemeManagerToolbarButton::Clone => {
+            ThemeManagerToolbarButton::New => {
                 if let Some(row) = view.selected_row_ref() {
                     let id = row.id.clone();
                     if self.theme_manager.begin_clone(&view, &status_text, now) {
@@ -2630,17 +3054,10 @@ impl ShellView {
                     }
                 }
             }
-            ThemeManagerToolbarButton::Delete => {
-                // Host-projected confirmation only; nothing is deleted here.
-                if let Some(row) = view.selected_row_ref() {
-                    if !row.builtin {
-                        let id = row.id.clone();
-                        self.theme_manager_emit(
-                            theme_manager_request_delete_action(&id),
-                            window,
-                            cx,
-                        );
-                    }
+            ThemeManagerToolbarButton::ApplyDefault => {
+                if self.theme_manager.begin_apply(&view, &status_text, now) {
+                    self.dispatch(theme_manager_apply_default_action(), window, cx);
+                    cx.notify();
                 }
             }
             ThemeManagerToolbarButton::Close => {
@@ -2985,6 +3402,10 @@ impl ShellView {
     ) {
         match intent {
             ThemeManagerKeyIntent::Ignore => {}
+            ThemeManagerKeyIntent::DismissRowMenu => {
+                self.theme_manager.close_row_menu();
+                cx.notify();
+            }
             ThemeManagerKeyIntent::CloseManager => self.theme_manager_request_close(window, cx),
             ThemeManagerKeyIntent::CancelConfirm => self.theme_manager_cancel_confirm(window, cx),
             ThemeManagerKeyIntent::CancelEditor => self.theme_manager_editor_cancel(window, cx),
@@ -3075,6 +3496,9 @@ impl ShellView {
         if !self.state().theme_manager.visible {
             return None;
         }
+        // Arm / drop the CLOSE_MS deadline for the row menu's fade-out ghost
+        // (no-op when nothing is fading; reduce_motion drops it immediately).
+        self.sync_theme_manager_menu_fade(cx);
         // Defensive sync: `set_state` already syncs, but a projection may land
         // between calls. Resolve pending / status and drafts before painting.
         self.observe_theme_manager_status();
@@ -3086,6 +3510,7 @@ impl ShellView {
                     "theme-manager-confirm-scrim",
                     card,
                     theme,
+                    theme_manager_subdialog_full_bleed(self.tool_kind.is_some()),
                     cx,
                     |this, window, cx| this.theme_manager_cancel_confirm(window, cx),
                 ))
@@ -3096,6 +3521,7 @@ impl ShellView {
                     "theme-editor-scrim",
                     card,
                     theme,
+                    theme_manager_subdialog_full_bleed(self.tool_kind.is_some()),
                     cx,
                     |this, window, cx| this.theme_manager_editor_cancel(window, cx),
                 ))
@@ -3104,17 +3530,219 @@ impl ShellView {
                 let card = self.theme_manager_manager_card(&view, theme, cx);
                 // Task-86: native Terminal Styles window shows the manager full-bleed;
                 // nested editor / delete-confirm sub-dialogs keep their modal layer.
-                Some(
-                    div()
-                        .id("theme-manager-scrim")
+                let mut root = div()
+                    .id("theme-manager-scrim")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .bg(theme.window_bg)
+                    .child(card);
+                let reduce_motion = self.state().settings.reduce_motion;
+                // Fade-out ghost of the row menu that just closed: card only
+                // (no scrim / listeners / occluder / a11y), pure opacity
+                // 1 → 0 over CLOSE_MS, painted below any newly opened menu.
+                if let Some(closing) = self.theme_manager.row_menu_closing.clone() {
+                    if !reduce_motion {
+                        root = root.child(self.theme_manager_row_menu(
+                            &view,
+                            &closing,
+                            theme,
+                            Some(self.theme_manager.row_menu_close_serial),
+                            cx,
+                        ));
+                    }
+                }
+                if let Some(menu) = self.theme_manager.row_menu.clone() {
+                    // Clicking anywhere outside the menu dismisses it without
+                    // touching the manager behind (the scrim only lives while
+                    // the menu is open).
+                    let scrim = div()
+                        .id("theme-manager-row-menu-scrim")
+                        .absolute()
+                        .inset_0()
                         .occlude()
-                        .flex()
-                        .flex_col()
-                        .size_full()
-                        .bg(theme.window_bg)
-                        .child(card),
-                )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.theme_manager.close_row_menu();
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.theme_manager.close_row_menu();
+                                cx.notify();
+                            }),
+                        );
+                    root = root
+                        .child(scrim)
+                        .child(self.theme_manager_row_menu(&view, &menu, theme, None, cx));
+                }
+                Some(root)
             }
+        }
+    }
+
+    /// Floating Edit / Duplicate / Delete menu for the right-clicked theme
+    /// row.
+    ///
+    /// `closing_serial == None` builds the live menu: occluder, row listeners
+    /// and a 140 ms pure-opacity fade-in. `Some(serial)` builds the
+    /// non-interactive fade-out ghost of a logically closed menu: same
+    /// visuals, no occluder / listeners / accessibility nodes, fading opacity
+    /// 1 → 0 over `CLOSE_MS` with a fresh animation key per close.
+    fn theme_manager_row_menu(
+        &self,
+        view: &ThemeManagerView,
+        menu: &ThemeManagerRowMenu,
+        theme: &Theme,
+        closing_serial: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let interactive = closing_serial.is_none();
+        let pending = self.theme_manager.pending.is_some();
+        let edit_enabled = theme_manager_row_menu_enabled(
+            view,
+            pending,
+            &menu.row_id,
+            ThemeManagerRowMenuAction::Edit,
+        );
+        let duplicate_enabled = theme_manager_row_menu_enabled(
+            view,
+            pending,
+            &menu.row_id,
+            ThemeManagerRowMenuAction::Duplicate,
+        );
+        let delete_enabled = theme_manager_row_menu_enabled(
+            view,
+            pending,
+            &menu.row_id,
+            ThemeManagerRowMenuAction::Delete,
+        );
+        let card = div()
+            .id(if interactive {
+                "theme-manager-row-menu"
+            } else {
+                "theme-manager-row-menu-closing"
+            })
+            .when(interactive, |el| {
+                el.occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+            })
+            .absolute()
+            .left(px(menu.anchor_x))
+            .top(px(menu.anchor_y))
+            .w(px(200.0))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.menu_border)
+            .bg(theme.menu_bg)
+            .shadow_lg();
+        let card = if interactive {
+            card.child(theme_manager_menu_item(
+                "theme-manager-menu-edit",
+                "edit",
+                theme_manager_tr("Edit"),
+                false,
+                edit_enabled,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.theme_manager_row_menu_action(ThemeManagerRowMenuAction::Edit, window, cx)
+                },
+            ))
+            .child(theme_manager_menu_item(
+                "theme-manager-menu-duplicate",
+                "copy",
+                theme_manager_tr("Duplicate"),
+                false,
+                duplicate_enabled,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.theme_manager_row_menu_action(
+                        ThemeManagerRowMenuAction::Duplicate,
+                        window,
+                        cx,
+                    )
+                },
+            ))
+            .child(div().h(px(1.0)).w_full().my_1().bg(theme.border))
+            .child(theme_manager_menu_item(
+                "theme-manager-menu-delete",
+                "trash",
+                theme_manager_tr("Delete"),
+                true,
+                delete_enabled,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.theme_manager_row_menu_action(
+                        ThemeManagerRowMenuAction::Delete,
+                        window,
+                        cx,
+                    )
+                },
+            ))
+        } else {
+            card.child(theme_manager_menu_item_visual(
+                "theme-manager-menu-edit",
+                "edit",
+                theme_manager_tr("Edit"),
+                false,
+                edit_enabled,
+                theme,
+            ))
+            .child(theme_manager_menu_item_visual(
+                "theme-manager-menu-duplicate",
+                "copy",
+                theme_manager_tr("Duplicate"),
+                false,
+                duplicate_enabled,
+                theme,
+            ))
+            .child(div().h(px(1.0)).w_full().my_1().bg(theme.border))
+            .child(theme_manager_menu_item_visual(
+                "theme-manager-menu-delete",
+                "trash",
+                theme_manager_tr("Delete"),
+                true,
+                delete_enabled,
+                theme,
+            ))
+        };
+        let reduce_motion = self.state().settings.reduce_motion;
+        match closing_serial {
+            // Menus only fade in (opacity, 140 ms), never slide / rise / scale.
+            // The key carries the close serial, so replacing an open menu
+            // replays the fade-in instead of reusing the old animation state.
+            None => {
+                let fade_id = format!(
+                    "theme-manager-row-menu-fade-{}",
+                    self.theme_manager.row_menu_close_serial
+                );
+                crate::view::motion::fade_popup_in(card, fade_id, reduce_motion)
+            }
+            Some(serial) => crate::view::motion::fade_popup_out(
+                card,
+                crate::view::motion::enter_id(format!("theme-manager-row-menu-fade-out-{serial}")),
+                reduce_motion,
+            ),
         }
     }
 
@@ -3126,7 +3754,7 @@ impl ShellView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let header = self.theme_manager_header(view, theme, cx);
+        let toolbar = self.theme_manager_toolbar(view, theme, cx);
         let list = self.theme_manager_list(view, theme, cx);
         let preview = self.theme_manager_preview_panel(view, theme);
         let footer = self.theme_manager_footer(view, theme, cx);
@@ -3146,7 +3774,7 @@ impl ShellView {
                     .shadow_none()
             })
             .when(self.tool_kind.is_none(), |el| el.w(px(960.0)).h(px(680.0)))
-            .when(self.tool_kind.is_none(), |el| el.child(header))
+            .child(toolbar)
             .child(
                 div()
                     .flex()
@@ -3164,58 +3792,63 @@ impl ShellView {
             .child(footer)
     }
 
-    /// Manager header: `终端样式` title, the Host-projected built-in / user
-    /// counts and ×.
-    fn theme_manager_header(
+    /// Manager toolbar: the icon-only New (`+`, accent) button with tooltip
+    /// and the Host-projected built-in / custom counts. In-shell (non native
+    /// tool window) it also carries the dialog title; the native tool window
+    /// relies on its OS titlebar only (no repeated title / ×). Close lives at
+    /// the bottom-right of the footer.
+    fn theme_manager_toolbar(
         &self,
         view: &ThemeManagerView,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
         let pending = self.theme_manager.pending.is_some();
-        let close = theme_manager_close_button(
-            "theme-manager-close",
-            theme_manager_tr("Close Terminal Styles"),
-            !pending,
+        let new_enabled =
+            theme_manager_toolbar_enabled(view, pending, ThemeManagerToolbarButton::New);
+        let new_button = theme_manager_toolbar_icon_button(
+            theme_manager_button_id(ThemeManagerToolbarButton::New),
+            "plus",
+            theme_manager_tr("New style"),
+            true,
+            new_enabled,
+            self.theme_manager.focus == ThemeManagerFocus::New,
             theme,
             cx,
-            |this, window, cx| this.theme_manager_request_close(window, cx),
+            |this, window, cx| {
+                this.theme_manager_activate_button(ThemeManagerToolbarButton::New, window, cx)
+            },
         );
         div()
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
             .gap_3()
             .w_full()
             .px_5()
             .pt_4()
             .pb_3()
+            .when(self.tool_kind.is_none(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(theme_manager_tr("Terminal Styles")),
+                )
+            })
+            .child(new_button)
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(theme_manager_tr("Terminal Styles")),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(theme_manager_counts_line(view))),
-                    ),
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(theme_manager_counts_line(view))),
             )
-            .child(close)
     }
 
     /// Left list: one clickable row per Host theme with its name, the
@@ -3338,6 +3971,19 @@ impl ShellView {
                         this.theme_manager_select_row(index_i32, window, cx);
                     }),
                 )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.theme_manager_open_row_menu(
+                            index_i32,
+                            ev.position.x.as_f32(),
+                            ev.position.y.as_f32(),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .child(
                     div()
                         .flex()
@@ -3371,51 +4017,11 @@ impl ShellView {
         list.child(rows)
     }
 
-    /// Right panel: the Host-rendered live preview frame, selected theme
-    /// summary, current default and the selected row's Host swatches.
+    /// Right panel: a short "no style selected" state, or the Host-rendered
+    /// live preview plus the selected theme's structured details (name,
+    /// badges, role / accent swatches). Short copy only — no long hints.
     fn theme_manager_preview_panel(&self, view: &ThemeManagerView, theme: &Theme) -> Stateful<Div> {
-        let surface = rgb_color(view.preview_background);
-        let preview_box = div()
-            .id("theme-manager-preview-box")
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w_full()
-            .h(px(THEME_PREVIEW_BOX_HEIGHT))
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .overflow_hidden()
-            .bg(surface);
-        let preview_box = match view.preview.as_ref().and_then(|frame| {
-            let image = theme_preview_image(frame)?;
-            let (width, height) =
-                theme_preview_fit(frame, THEME_PREVIEW_BOX_WIDTH, THEME_PREVIEW_BOX_HEIGHT)?;
-            Some((image, width, height))
-        }) {
-            Some((image, width, height)) => preview_box.child(
-                img(image)
-                    .w(px(width))
-                    .h(px(height))
-                    .object_fit(ObjectFit::Fill),
-            ),
-            None => preview_box.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(theme_manager_tr("No preview frame from the host.")),
-            ),
-        };
-        let selected = view.selected_row_ref();
-        let is_builtin = selected.is_some_and(|row| row.builtin);
-        let is_current = selected.is_some_and(|row| row.current)
-            || (selected.is_some() && view.selected_is_default);
-        let name = selected
-            .map(|row| row.name.trim())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| theme_manager_tr("No style selected"));
-        let mut panel = div()
+        let panel = div()
             .id("theme-manager-preview-panel")
             .flex()
             .flex_col()
@@ -3429,168 +4035,152 @@ impl ShellView {
             .border_color(theme.border)
             .bg(theme.surface_bg)
             .overflow_y_scroll()
-            .p_4()
-            .child(preview_box)
-            .child(
+            .p_4();
+        let Some(row) = view.selected_row_ref() else {
+            return panel.items_center().justify_center().child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w_full()
-                    .min_w_0()
-                    .flex_none()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(name.to_owned())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .w_full()
-                            .min_w_0()
-                            .when(selected.is_some(), |el| {
-                                el.child(theme_manager_badge(
-                                    if is_builtin {
-                                        theme_manager_tr("Built-in")
-                                    } else {
-                                        theme_manager_tr("Custom")
-                                    },
-                                    false,
-                                    theme,
-                                ))
-                            })
-                            .when(is_current, |el| {
-                                el.child(theme_manager_badge(
-                                    theme_manager_tr("Default"),
-                                    true,
-                                    theme,
-                                ))
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .child(SharedString::from(theme_manager_default_line(
-                        &view.default_name_text,
-                    ))),
+                    .whitespace_normal()
+                    .text_sm()
+                    .text_color(theme.text_muted)
+                    .child(theme_manager_tr("No style selected")),
             );
-        if let Some(row) = selected {
-            let roles = theme_row_role_swatches(&row.swatches);
-            let accents = theme_row_accent_swatches(&row.swatches);
-            if roles.is_empty() && accents.is_empty() {
-                panel = panel.child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(theme_manager_tr("No palette swatches for this style.")),
-                );
-            } else {
-                let mut role_line = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .w_full()
-                    .min_w_0()
-                    .flex_none();
-                for (position, rgb) in roles.iter().enumerate() {
-                    let label = ThemeEditorRole::ALL
-                        .get(position)
-                        .map(|role| role.label())
-                        .unwrap_or(theme_manager_tr("Color"));
-                    role_line = role_line.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .min_w_0()
-                            .child(theme_manager_swatch(*rgb, 18.0, 18.0, theme))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .child(label),
-                            ),
-                    );
-                }
-                let mut swatch_section = div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .w_full()
-                    .min_w_0()
-                    .flex_none();
-                if !roles.is_empty() {
-                    swatch_section = swatch_section
-                        .child(theme_manager_section_title(
-                            theme_manager_tr("Role colors"),
-                            theme,
-                        ))
-                        .child(role_line);
-                }
-                if !accents.is_empty() {
-                    let mut accent_line = div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden();
-                    for rgb in accents {
-                        accent_line =
-                            accent_line.child(theme_manager_swatch(*rgb, 18.0, 18.0, theme));
-                    }
-                    swatch_section = swatch_section
-                        .child(theme_manager_section_title(
-                            theme_manager_tr("Accent colors"),
-                            theme,
-                        ))
-                        .child(accent_line);
-                }
-                panel = panel.child(swatch_section);
-            }
-        }
-        let hint = if is_builtin {
-            theme_manager_tr(
-                "Built-in styles are read-only. Clone this style to make a custom copy.",
-            )
-        } else if selected.is_some() {
-            theme_manager_tr(
-                "Select a custom style to edit its colors, or clone a built-in style to make a custom copy.",
-            )
-        } else {
-            ""
         };
-        if !hint.is_empty() {
-            panel = panel.child(
+        let preview_box = theme_preview_box(view, theme, "theme-manager-preview-box", true);
+        let is_builtin = row.builtin;
+        let is_current = row.current || view.selected_is_default;
+        let name = row.name.trim();
+        let name = if name.is_empty() {
+            theme_manager_tr("No style selected")
+        } else {
+            name
+        };
+        let mut badges = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .min_w_0()
+            .child(theme_manager_badge(
+                if is_builtin {
+                    theme_manager_tr("Built-in")
+                } else {
+                    theme_manager_tr("Custom")
+                },
+                false,
+                theme,
+            ));
+        if is_builtin {
+            badges = badges.child(theme_manager_badge(
+                theme_manager_tr("Read-only"),
+                false,
+                theme,
+            ));
+        }
+        if is_current {
+            badges = badges.child(theme_manager_badge(
+                theme_manager_tr("Default"),
+                true,
+                theme,
+            ));
+        }
+        let mut panel = panel.child(preview_box).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(SharedString::from(name.to_owned())),
+                )
+                .child(badges),
+        );
+        let roles = theme_row_role_swatches(&row.swatches);
+        let accents = theme_row_accent_swatches(&row.swatches);
+        if roles.is_empty() && accents.is_empty() {
+            return panel.child(
                 div()
                     .flex_none()
                     .w_full()
-                    .min_w_0()
                     .whitespace_normal()
                     .text_xs()
                     .text_color(theme.text_muted)
-                    .child(hint),
+                    .child(theme_manager_tr("No palette swatches for this style.")),
             );
         }
+        let mut role_line = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .w_full()
+            .min_w_0()
+            .flex_none();
+        for (position, rgb) in roles.iter().enumerate() {
+            let label = ThemeEditorRole::ALL
+                .get(position)
+                .map(|role| role.label())
+                .unwrap_or(theme_manager_tr("Color"));
+            role_line = role_line.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .child(theme_manager_swatch(*rgb, 18.0, 18.0, theme))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .child(label),
+                    ),
+            );
+        }
+        let mut swatch_section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .flex_none();
+        if !roles.is_empty() {
+            swatch_section = swatch_section
+                .child(theme_manager_section_title(
+                    theme_manager_tr("Role colors"),
+                    theme,
+                ))
+                .child(role_line);
+        }
+        if !accents.is_empty() {
+            let mut accent_line = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .min_w_0();
+            for rgb in accents {
+                accent_line = accent_line.child(theme_manager_swatch(*rgb, 18.0, 18.0, theme));
+            }
+            swatch_section = swatch_section
+                .child(theme_manager_section_title(
+                    theme_manager_tr("Accent colors"),
+                    theme,
+                ))
+                .child(accent_line);
+        }
+        panel = panel.child(swatch_section);
         panel
     }
 
@@ -3623,30 +4213,18 @@ impl ShellView {
         if let Some(error) = inline {
             footer = footer.child(theme_manager_error_line(error, theme));
         }
+        // Only the global Apply as Default and the footer-right Close button
+        // remain here. Row-level Edit / Duplicate / Delete live in the row
+        // right-click context menu.
         let specs: [(
             &'static str,
             ThemeManagerButtonKind,
             ThemeManagerToolbarButton,
-        ); 5] = [
+        ); 2] = [
             (
                 theme_manager_tr("Apply as Default"),
                 ThemeManagerButtonKind::Primary,
                 ThemeManagerToolbarButton::ApplyDefault,
-            ),
-            (
-                theme_manager_tr("Edit..."),
-                ThemeManagerButtonKind::Secondary,
-                ThemeManagerToolbarButton::Edit,
-            ),
-            (
-                theme_manager_tr("Clone as Custom"),
-                ThemeManagerButtonKind::Secondary,
-                ThemeManagerToolbarButton::Clone,
-            ),
-            (
-                theme_manager_tr("Delete..."),
-                ThemeManagerButtonKind::Secondary,
-                ThemeManagerToolbarButton::Delete,
             ),
             (
                 theme_manager_tr("Close"),
@@ -3682,7 +4260,7 @@ impl ShellView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .whitespace_normal()
                         .text_xs()
                         .text_color(theme.text_secondary)
                         .child(SharedString::from(theme_manager_default_line(
@@ -3705,6 +4283,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pending = self.theme_manager.pending.is_some();
+        let full_bleed = theme_manager_subdialog_full_bleed(self.tool_kind.is_some());
         let title = theme_manager_tr("Delete Terminal Style");
         let message = theme_manager_remove_message(view);
         let close = theme_manager_close_button(
@@ -3715,6 +4294,19 @@ impl ShellView {
             cx,
             |this, window, cx| this.theme_manager_cancel_confirm(window, cx),
         );
+        let back = theme_manager_button(
+            "theme-manager-confirm-back",
+            theme_manager_tr("Back"),
+            ThemeManagerButtonKind::Secondary,
+            !pending,
+            false,
+            theme,
+            cx,
+            |this, window, cx| this.theme_manager_cancel_confirm(window, cx),
+        );
+        // In-shell sub-dialog keeps the compact ×; the native full-bleed
+        // sub-layer shows a visible "返回" control in its title row instead.
+        let header_control = if full_bleed { back } else { close };
         let cancel = theme_manager_button(
             "theme-manager-confirm-cancel",
             theme_manager_tr("Cancel"),
@@ -3752,12 +4344,11 @@ impl ShellView {
                     .gap_2()
                     .w_full()
                     .min_w_0()
-                    .child(
-                        div()
-                            .flex_none()
-                            .pt(px(1.0))
-                            .child(icons::icon("warning", 16.0, theme.critical)),
-                    )
+                    .child(div().flex_none().pt(px(1.0)).child(icons::icon(
+                        "warning",
+                        16.0,
+                        theme.critical,
+                    )))
                     .child(
                         div()
                             .flex_1()
@@ -3767,17 +4358,6 @@ impl ShellView {
                             .text_color(theme.text_primary)
                             .child(SharedString::from(message)),
                     ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(theme_manager_tr(
-                        "Enter and Space never confirm deletion. Click the red Delete button to confirm.",
-                    )),
             );
         if let Some(error) = self
             .theme_manager
@@ -3788,6 +4368,31 @@ impl ShellView {
         {
             body = body.child(theme_manager_error_line(error, theme));
         }
+        // Compact sub-layer title row: visible in-shell and in the native
+        // full-bleed tool window (native top-level manager still relies on the
+        // OS titlebar only).
+        let header = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .px_5()
+            .when(full_bleed, |el| el.pt_3().pb_2())
+            .when(!full_bleed, |el| el.pt_4().pb_2())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(title),
+            )
+            .child(header_control);
         theme_manager_card_shell("theme-manager-confirm-card", theme, cx)
             .role(Role::AlertDialog)
             .aria_label(title.to_owned())
@@ -3796,38 +4401,15 @@ impl ShellView {
             .max_w_full()
             .max_h_full()
             // Task-86: full-bleed native sub-dialog (OS titlebar only).
-            .when(self.tool_kind.is_some(), |el| {
+            .when(full_bleed, |el| {
                 el.size_full()
                     .bg(theme.window_bg)
                     .rounded(px(0.0))
                     .border_0()
                     .shadow_none()
             })
-            .when(self.tool_kind.is_none(), |el| el.w(px(480.0)))
-            .when(self.tool_kind.is_none(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .w_full()
-                        .px_5()
-                        .pt_4()
-                        .pb_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(title),
-                        )
-                        .child(close),
-                )
-            })
+            .when(!full_bleed, |el| el.w(px(480.0)))
+            .child(header)
             .child(body)
             .child(theme_manager_divider(theme))
             .child(
@@ -3859,6 +4441,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pending = self.theme_manager.pending.is_some();
+        let full_bleed = theme_manager_subdialog_full_bleed(self.tool_kind.is_some());
         let focus = self.theme_manager.editor_focus;
         let editable = theme_manager_editor_save_enabled(view, pending);
         let close = theme_manager_close_button(
@@ -3869,7 +4452,21 @@ impl ShellView {
             cx,
             |this, window, cx| this.theme_manager_editor_cancel(window, cx),
         );
+        let back = theme_manager_button(
+            "theme-editor-back",
+            theme_manager_tr("Back"),
+            ThemeManagerButtonKind::Secondary,
+            !pending,
+            false,
+            theme,
+            cx,
+            |this, window, cx| this.theme_manager_editor_cancel(window, cx),
+        );
+        // In-shell sub-dialog keeps the compact ×; the native full-bleed
+        // sub-layer shows a visible "返回" control in its title row instead.
+        let header_control = if full_bleed { back } else { close };
         let title = theme_manager_tr("Edit Terminal Style");
+        let title_size = if full_bleed { 15.0 } else { 16.0 };
         let badge_hint = if view.editor_builtin {
             theme_manager_tr("Built-in")
         } else {
@@ -3885,8 +4482,8 @@ impl ShellView {
             .gap_3()
             .w_full()
             .px_5()
-            .pt_4()
-            .pb_3()
+            .when(full_bleed, |el| el.pt_3().pb_2())
+            .when(!full_bleed, |el| el.pt_4().pb_3())
             .child(
                 div()
                     .flex()
@@ -3904,7 +4501,7 @@ impl ShellView {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(16.0))
+                                    .text_size(px(title_size))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .child(title),
@@ -3915,7 +4512,7 @@ impl ShellView {
                         el.child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .whitespace_normal()
                                 .font_family("Consolas")
                                 .text_xs()
                                 .text_color(theme.text_muted)
@@ -3926,8 +4523,30 @@ impl ShellView {
                         )
                     }),
             )
-            .child(close);
+            .child(header_control);
 
+        // Fixed live preview strip: the Host renders `theme_manager_preview`
+        // from the editor draft, so this box follows color edits while the
+        // name / role / ANSI fields scroll below it.
+        let preview = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .px_5()
+            .pt_4()
+            .pb_3()
+            .child(theme_manager_section_title(
+                theme_manager_tr("Preview"),
+                theme,
+            ))
+            .child(theme_preview_box(
+                view,
+                theme,
+                "theme-editor-preview-box",
+                false,
+            ));
         let mut body = div()
             .id("theme-editor-body")
             .flex()
@@ -3938,7 +4557,8 @@ impl ShellView {
             .w_full()
             .overflow_y_scroll()
             .px_5()
-            .py_4();
+            .pt_1()
+            .pb_4();
         // Name.
         body = body.child(
             div()
@@ -4072,16 +4692,17 @@ impl ShellView {
             .max_w_full()
             .max_h_full()
             // Task-86: full-bleed native sub-dialog (OS titlebar only).
-            .when(self.tool_kind.is_some(), |el| {
+            .when(full_bleed, |el| {
                 el.size_full()
                     .bg(theme.window_bg)
                     .rounded(px(0.0))
                     .border_0()
                     .shadow_none()
             })
-            .when(self.tool_kind.is_none(), |el| el.w(px(760.0)).h(px(680.0)))
-            .when(self.tool_kind.is_none(), |el| el.child(header))
+            .when(!full_bleed, |el| el.w(px(760.0)).h(px(680.0)))
+            .child(header)
             .child(theme_manager_divider(theme))
+            .child(preview)
             .child(body)
             .child(theme_manager_divider(theme))
             .child(footer)
@@ -4257,10 +4878,8 @@ impl ShellView {
 
 fn theme_manager_button_id(button: ThemeManagerToolbarButton) -> &'static str {
     match button {
+        ThemeManagerToolbarButton::New => "theme-manager-new",
         ThemeManagerToolbarButton::ApplyDefault => "theme-manager-apply-default",
-        ThemeManagerToolbarButton::Edit => "theme-manager-edit",
-        ThemeManagerToolbarButton::Clone => "theme-manager-clone",
-        ThemeManagerToolbarButton::Delete => "theme-manager-delete",
         ThemeManagerToolbarButton::Close => "theme-manager-toolbar-close",
     }
 }
@@ -4547,6 +5166,75 @@ mod tests {
         assert!(theme_preview_fit(&frame, 500.0, -1.0).is_none());
     }
 
+    #[test]
+    fn editor_layer_keeps_the_host_preview_frame_and_follows_draft_echoes() {
+        // Host projection with the editor open: the preview frame is the Host's
+        // draft render and is copied verbatim into the view (never cleared by
+        // the editor layer).
+        let mut projection = ShellProjection::default();
+        projection.theme_manager_visible = true;
+        projection.theme_manager_rows = vec![custom_row()];
+        projection.theme_manager_selected_index = 0;
+        projection.theme_manager_preview = Some(sample_frame());
+        projection.theme_manager_preview_background = [0x10, 0x20, 0x30];
+        projection.theme_editor_open = true;
+        projection.theme_editor_builtin = false;
+        projection.theme_editor_id = "my-theme".to_owned();
+        projection.theme_editor_name = "My Theme".to_owned();
+        projection.theme_editor_foreground = "#112233".to_owned();
+
+        let view = ThemeManagerView::from_projection(&projection);
+        assert_eq!(theme_manager_active_layer(&view), ThemeManagerLayer::Editor);
+        assert_eq!(theme_preview_frame(&view), Some(&sample_frame()));
+
+        let mut state = ThemeManagerState::default();
+        let now = Instant::now();
+        state.sync_at(&view, "Ready", now);
+        assert!(state.editor_editable(&view));
+
+        // A draft color echo carries a fresh Host frame while the editor stays
+        // open: the view mirrors it as-is and local editor sync keeps the layer.
+        let mut draft_frame = sample_frame();
+        draft_frame.rgba = vec![
+            0xaa, 0xbb, 0xcc, 0xff, 0x10, 0x20, 0x30, 0xff, 0x40, 0x50, 0x60, 0xff, 0x70, 0x80,
+            0x90, 0xff,
+        ];
+        projection.theme_editor_foreground = "#aabbcc".to_owned();
+        projection.theme_manager_preview = Some(draft_frame.clone());
+        let updated = ThemeManagerView::from_projection(&projection);
+        state.sync_at(&updated, "Ready", now);
+        assert_eq!(state.rendered_editor_id, "my-theme");
+        assert_eq!(
+            theme_manager_active_layer(&updated),
+            ThemeManagerLayer::Editor
+        );
+        assert_eq!(theme_preview_frame(&updated), Some(&draft_frame));
+
+        // The frame paints as a valid image fitted inside the fixed 500×150 box.
+        let frame = theme_preview_frame(&updated).expect("editor keeps the host frame");
+        let image = theme_preview_image(frame).expect("valid frame yields an image");
+        assert_eq!(image.as_bytes(0).expect("frame bytes").len(), 16);
+        let (width, height) =
+            theme_preview_fit(frame, THEME_PREVIEW_BOX_WIDTH, THEME_PREVIEW_BOX_HEIGHT)
+                .expect("frame fits the preview box");
+        assert!(width <= THEME_PREVIEW_BOX_WIDTH && height <= THEME_PREVIEW_BOX_HEIGHT);
+
+        // The editor preview does not depend on the manager row selection.
+        let mut editor_only = updated.clone();
+        editor_only.rows.clear();
+        editor_only.selected_index = -1;
+        assert_eq!(
+            theme_manager_active_layer(&editor_only),
+            ThemeManagerLayer::Editor
+        );
+        assert_eq!(theme_preview_frame(&editor_only), Some(&draft_frame));
+
+        // A hidden manager never paints a stale frame.
+        let mut hidden = updated.clone();
+        hidden.visible = false;
+        assert_eq!(theme_preview_frame(&hidden), None);
+    }
+
     // ---- Host action payloads ----------------------------------------------
 
     #[test]
@@ -4754,10 +5442,8 @@ mod tests {
     fn toolbar_enablement_follows_selection_default_builtin_layer_and_pending() {
         let view = populated_view(); // custom selected, non-default
         for button in [
+            ThemeManagerToolbarButton::New,
             ThemeManagerToolbarButton::ApplyDefault,
-            ThemeManagerToolbarButton::Edit,
-            ThemeManagerToolbarButton::Clone,
-            ThemeManagerToolbarButton::Delete,
             ThemeManagerToolbarButton::Close,
         ] {
             assert!(
@@ -4780,27 +5466,18 @@ mod tests {
         assert!(theme_manager_toolbar_enabled(
             &default_view,
             false,
-            ThemeManagerToolbarButton::Edit
+            ThemeManagerToolbarButton::New
         ));
 
-        // Built-in selected: Edit / Delete disabled, Clone stays available.
+        // Built-in selected: New stays available (duplicates as custom); the
+        // default stays disabled while it is the current default.
         let mut builtin_view = populated_view();
         builtin_view.selected_index = 0;
         assert!(builtin_view.selected_row_ref().unwrap().builtin);
-        assert!(!theme_manager_toolbar_enabled(
-            &builtin_view,
-            false,
-            ThemeManagerToolbarButton::Edit
-        ));
-        assert!(!theme_manager_toolbar_enabled(
-            &builtin_view,
-            false,
-            ThemeManagerToolbarButton::Delete
-        ));
         assert!(theme_manager_toolbar_enabled(
             &builtin_view,
             false,
-            ThemeManagerToolbarButton::Clone
+            ThemeManagerToolbarButton::New
         ));
         assert!(!theme_manager_toolbar_enabled(
             &builtin_view,
@@ -4815,7 +5492,7 @@ mod tests {
             ThemeManagerToolbarButton::ApplyDefault
         ));
 
-        // No selection: only Close.
+        // No selection: New / Apply disabled; Close stays available.
         let mut none_view = populated_view();
         none_view.selected_index = -1;
         for row in &mut none_view.rows {
@@ -4823,10 +5500,8 @@ mod tests {
         }
         assert!(none_view.selected_row_ref().is_none());
         for button in [
+            ThemeManagerToolbarButton::New,
             ThemeManagerToolbarButton::ApplyDefault,
-            ThemeManagerToolbarButton::Edit,
-            ThemeManagerToolbarButton::Clone,
-            ThemeManagerToolbarButton::Delete,
         ] {
             assert!(
                 !theme_manager_toolbar_enabled(&none_view, false, button),
@@ -4843,10 +5518,8 @@ mod tests {
         let mut layered = populated_view();
         layered.editor_open = true;
         for button in [
+            ThemeManagerToolbarButton::New,
             ThemeManagerToolbarButton::ApplyDefault,
-            ThemeManagerToolbarButton::Edit,
-            ThemeManagerToolbarButton::Clone,
-            ThemeManagerToolbarButton::Delete,
             ThemeManagerToolbarButton::Close,
         ] {
             assert!(
@@ -4856,17 +5529,97 @@ mod tests {
         }
         layered.editor_open = false;
         layered.remove_confirm_visible = true;
-        assert!(!theme_manager_toolbar_enabled(
+        for button in [
+            ThemeManagerToolbarButton::New,
+            ThemeManagerToolbarButton::ApplyDefault,
+            ThemeManagerToolbarButton::Close,
+        ] {
+            assert!(!theme_manager_toolbar_enabled(&layered, false, button));
+        }
+        layered.remove_confirm_visible = false;
+        layered.visible = false;
+        for button in [
+            ThemeManagerToolbarButton::New,
+            ThemeManagerToolbarButton::ApplyDefault,
+            ThemeManagerToolbarButton::Close,
+        ] {
+            assert!(!theme_manager_toolbar_enabled(&layered, false, button));
+        }
+    }
+
+    #[test]
+    fn row_menu_offers_edit_duplicate_delete_and_respects_builtin_layer_and_pending() {
+        let view = populated_view(); // custom selected
+        let custom = view.selected_row_ref().unwrap().id.clone();
+        for action in [
+            ThemeManagerRowMenuAction::Edit,
+            ThemeManagerRowMenuAction::Duplicate,
+            ThemeManagerRowMenuAction::Delete,
+        ] {
+            assert!(
+                theme_manager_row_menu_enabled(&view, false, &custom, action),
+                "{action:?}"
+            );
+            assert!(
+                !theme_manager_row_menu_enabled(&view, true, &custom, action),
+                "pending disables {action:?}"
+            );
+        }
+        // Built-in: Edit / Delete disabled, Duplicate stays available.
+        assert!(!theme_manager_row_menu_enabled(
+            &view,
+            false,
+            "default",
+            ThemeManagerRowMenuAction::Edit
+        ));
+        assert!(!theme_manager_row_menu_enabled(
+            &view,
+            false,
+            "default",
+            ThemeManagerRowMenuAction::Delete
+        ));
+        assert!(theme_manager_row_menu_enabled(
+            &view,
+            false,
+            "default",
+            ThemeManagerRowMenuAction::Duplicate
+        ));
+        // Unknown / empty ids and non-manager layers never enable an action.
+        assert!(!theme_manager_row_menu_enabled(
+            &view,
+            false,
+            "missing",
+            ThemeManagerRowMenuAction::Duplicate
+        ));
+        assert!(!theme_manager_row_menu_enabled(
+            &view,
+            false,
+            "",
+            ThemeManagerRowMenuAction::Duplicate
+        ));
+        let mut layered = view.clone();
+        layered.editor_open = true;
+        assert!(!theme_manager_row_menu_enabled(
             &layered,
             false,
-            ThemeManagerToolbarButton::Close
+            &custom,
+            ThemeManagerRowMenuAction::Duplicate
+        ));
+        layered.editor_open = false;
+        layered.remove_confirm_visible = true;
+        assert!(!theme_manager_row_menu_enabled(
+            &layered,
+            false,
+            &custom,
+            ThemeManagerRowMenuAction::Edit
         ));
         layered.remove_confirm_visible = false;
         layered.visible = false;
-        assert!(!theme_manager_toolbar_enabled(
+        assert!(!theme_manager_row_menu_enabled(
             &layered,
             false,
-            ThemeManagerToolbarButton::Close
+            &custom,
+            ThemeManagerRowMenuAction::Delete
         ));
     }
 
@@ -4893,38 +5646,72 @@ mod tests {
 
         assert_eq!(
             theme_manager_next_focus(ThemeManagerFocus::List, true),
-            ThemeManagerFocus::ApplyDefault
+            ThemeManagerFocus::New
         );
         assert_eq!(
             theme_manager_next_focus(ThemeManagerFocus::List, false),
             ThemeManagerFocus::Close
         );
         assert_eq!(
+            theme_manager_next_focus(ThemeManagerFocus::New, true),
+            ThemeManagerFocus::ApplyDefault
+        );
+        assert_eq!(
+            theme_manager_next_focus(ThemeManagerFocus::ApplyDefault, true),
+            ThemeManagerFocus::Close
+        );
+        assert_eq!(
             theme_manager_next_focus(ThemeManagerFocus::Close, true),
             ThemeManagerFocus::List
         );
-        assert_eq!(THEME_MANAGER_FOCUS_ORDER.len(), 6);
+        assert_eq!(THEME_MANAGER_FOCUS_ORDER.len(), 4);
+        assert_eq!(
+            THEME_MANAGER_FOCUS_ORDER,
+            [
+                ThemeManagerFocus::List,
+                ThemeManagerFocus::New,
+                ThemeManagerFocus::ApplyDefault,
+                ThemeManagerFocus::Close,
+            ]
+        );
+        assert_eq!(
+            ThemeManagerFocus::New.toolbar_button(),
+            Some(ThemeManagerToolbarButton::New)
+        );
         assert_eq!(
             ThemeManagerFocus::ApplyDefault.toolbar_button(),
             Some(ThemeManagerToolbarButton::ApplyDefault)
         );
         assert_eq!(
-            ThemeManagerFocus::Delete.toolbar_button(),
-            Some(ThemeManagerToolbarButton::Delete)
+            ThemeManagerFocus::Close.toolbar_button(),
+            Some(ThemeManagerToolbarButton::Close)
         );
         assert_eq!(ThemeManagerFocus::List.toolbar_button(), None);
         assert_eq!(
-            ThemeManagerFocus::from_button(ThemeManagerToolbarButton::Edit),
-            ThemeManagerFocus::Edit
+            ThemeManagerFocus::from_button(ThemeManagerToolbarButton::New),
+            ThemeManagerFocus::New
         );
         assert_eq!(
-            ThemeManagerFocus::from_button(ThemeManagerToolbarButton::Clone),
-            ThemeManagerFocus::Clone
+            ThemeManagerFocus::from_button(ThemeManagerToolbarButton::ApplyDefault),
+            ThemeManagerFocus::ApplyDefault
         );
         assert_eq!(
             ThemeManagerFocus::from_button(ThemeManagerToolbarButton::Close),
             ThemeManagerFocus::Close
         );
+    }
+
+    #[test]
+    fn subdialogs_are_full_bleed_only_in_the_native_tool_window() {
+        // In-shell overlays stay centred cards over the dimmed scrim.
+        assert!(!theme_manager_subdialog_full_bleed(false));
+        // Native tool-window editor / delete-confirm layers fill the window in
+        // normal flow (no scrim frame / rounded card) and keep a compact title
+        // row with a visible Back control.
+        assert!(theme_manager_subdialog_full_bleed(true));
+        assert_eq!(theme_manager_tr("Edit Terminal Style"), "编辑终端样式");
+        assert_eq!(theme_manager_tr("Delete Terminal Style"), "删除终端样式");
+        assert_eq!(theme_manager_tr("Back"), "返回");
     }
 
     #[test]
@@ -5032,6 +5819,10 @@ mod tests {
     fn local_copy_helpers_are_localized_and_count_from_host_fields() {
         assert_eq!(theme_manager_tr("Terminal Styles"), "终端样式");
         assert_eq!(theme_manager_tr("Apply as Default"), "应用为默认");
+        assert_eq!(theme_manager_tr("New style"), "新建样式");
+        assert_eq!(theme_manager_tr("Duplicate"), "复制为自定义");
+        assert_eq!(theme_manager_tr("No style selected"), "尚未选择主题");
+        assert_eq!(theme_manager_tr("No themes available."), "还没有自定义主题");
         assert_eq!(theme_manager_tr("Delete..."), "删除…");
         assert_eq!(theme_manager_tr("Save"), "保存");
         assert_eq!(theme_manager_tr("unknown-key"), "unknown-key");
@@ -5118,6 +5909,78 @@ mod tests {
             theme_manager_key_intent(&view, &state, "escape", None, false, ctrl),
             ThemeManagerKeyIntent::Ignore
         );
+    }
+
+    #[test]
+    fn row_context_menu_owns_keyboard_and_only_escape_dismisses_it() {
+        let view = populated_view();
+        let mut state = ThemeManagerState::default();
+        sync_now(&mut state, &view);
+        state.row_menu = Some(ThemeManagerRowMenu {
+            row_id: "my-theme".to_owned(),
+            anchor_x: 120.0,
+            anchor_y: 80.0,
+        });
+        for (key, ch) in [
+            ("enter", None),
+            ("return", None),
+            ("space", Some(" ")),
+            ("tab", None),
+            ("down", None),
+            ("up", None),
+            ("a", Some("a")),
+        ] {
+            assert_eq!(
+                theme_manager_key_intent(&view, &state, key, ch, false, mods()),
+                ThemeManagerKeyIntent::Ignore,
+                "{key} must not reach the manager behind the menu"
+            );
+        }
+        assert_eq!(
+            theme_manager_key_intent(&view, &state, "escape", None, false, mods()),
+            ThemeManagerKeyIntent::DismissRowMenu
+        );
+        assert_eq!(
+            theme_manager_key_intent(&view, &state, "esc", None, false, shift_mods()),
+            ThemeManagerKeyIntent::DismissRowMenu
+        );
+        // Pending still swallows Esc even with the menu open.
+        let t0 = Instant::now();
+        assert!(state.begin_clone(&view, "Ready", t0));
+        assert_eq!(
+            theme_manager_key_intent(&view, &state, "escape", None, false, mods()),
+            ThemeManagerKeyIntent::Ignore
+        );
+    }
+
+    #[test]
+    fn row_menu_is_dropped_when_layer_or_pending_changes() {
+        let t0 = Instant::now();
+        let view = populated_view();
+        let mut state = ThemeManagerState::default();
+        state.sync_at(&view, "Ready", t0);
+        let menu = || {
+            Some(ThemeManagerRowMenu {
+                row_id: "my-theme".to_owned(),
+                anchor_x: 10.0,
+                anchor_y: 20.0,
+            })
+        };
+        state.row_menu = menu();
+        let mut editing = view.clone();
+        editing.editor_open = true;
+        state.sync_at(&editing, "Ready", t0);
+        assert!(state.row_menu.is_none(), "editor layer dismisses the menu");
+
+        state.row_menu = menu();
+        state.sync_at(&view, "Ready", t0);
+        assert!(
+            state.row_menu.is_some(),
+            "manager layer keeps the local menu"
+        );
+        assert!(state.begin_clone(&view, "Ready", t0));
+        state.sync_at(&view, "Ready", t0);
+        assert!(state.row_menu.is_none(), "pending dismisses the menu");
     }
 
     #[test]
@@ -5967,7 +6830,7 @@ mod tests {
 
         // A stale state that has never rendered: fresh open resets everything.
         let mut stale = ThemeManagerState {
-            focus: ThemeManagerFocus::Delete,
+            focus: ThemeManagerFocus::New,
             pending: Some(ThemeManagerPending::Clone),
             pending_started: Some(t0),
             pending_target: "old".to_owned(),
@@ -6633,5 +7496,43 @@ mod text_edit_model_tests {
             theme_manager_key_intent(&builtin, &state, "c", Some("c"), false, ctrl),
             ThemeManagerKeyIntent::Ignore
         );
+    }
+
+    #[test]
+    fn closing_the_row_menu_keeps_a_non_interactive_fade_snapshot() {
+        let menu = ThemeManagerRowMenu {
+            row_id: "custom".to_owned(),
+            anchor_x: 120.0,
+            anchor_y: 64.0,
+        };
+        let mut state = ThemeManagerState::default();
+        state.open_row_menu(menu.clone());
+        assert_eq!(state.row_menu, Some(menu.clone()));
+        assert_eq!(state.row_menu_closing_serial(), None);
+
+        state.close_row_menu();
+        assert_eq!(state.row_menu, None);
+        assert_eq!(state.row_menu_closing, Some(menu.clone()));
+        let serial = state.row_menu_closing_serial().expect("close serial");
+        // Closing twice does not restart the fade.
+        state.close_row_menu();
+        assert_eq!(state.row_menu_closing_serial(), Some(serial));
+
+        // Replacing an open menu snapshots it with a fresh serial.
+        state.open_row_menu(menu.clone());
+        let other = ThemeManagerRowMenu {
+            row_id: "other".to_owned(),
+            anchor_x: 8.0,
+            anchor_y: 9.0,
+        };
+        state.open_row_menu(other.clone());
+        assert_eq!(state.row_menu, Some(other.clone()));
+        assert_eq!(state.row_menu_closing, Some(menu));
+        assert!(state.row_menu_closing_serial().expect("new serial") > serial);
+
+        // Dropping the ghost never touches the logically open menu.
+        state.clear_row_menu_closing();
+        assert_eq!(state.row_menu_closing, None);
+        assert_eq!(state.row_menu, Some(other));
     }
 }

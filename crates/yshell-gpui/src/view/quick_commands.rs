@@ -18,17 +18,24 @@
 //! characters. The Host re-validates the submitted label + command on Save.
 //!
 //! Interactions:
-//! * Toolbar `Add` → `open_quick_command_editor` (Host projects the editor).
+//! * Toolbar `Add` (icon + tooltip) → `open_quick_command_editor` (Host
+//!   projects the editor); `New group` is the second icon button.
 //! * Editor: label + command fields (click or Tab to focus; Enter saves; Esc
 //!   cancels; Backspace; Ctrl+V; every key is consumed while the dialog is
 //!   visible so nothing leaks to the terminal).
-//! * Row actions: Run (`run_quick_command`, enabled only when the Host
-//!   projects a connected focused terminal), Edit (`edit_quick_command`),
-//!   Duplicate (`duplicate_quick_command` — a Host-persisted copy inserted
-//!   after the source with a unique `Copy` label), Copy command (copies the
-//!   command text to the OS clipboard locally; no Host state changes), Delete
-//!   (`quick_command_request_delete` → red confirm), Move up/down
-//!   (`move_quick_command` with `-1` / `+1`).
+//! * Inline row action: only Run (`run_quick_command`, enabled only when the
+//!   Host projects a connected focused terminal). The row body right-clicks
+//!   into a local menu with Edit (`edit_quick_command`), Duplicate
+//!   (`duplicate_quick_command` — a Host-persisted copy inserted after the
+//!   source with a unique `Copy` label), Copy command (copies the command text
+//!   to the OS clipboard locally; no Host state changes), Move to group
+//!   (existing move picker), Move up/down (`move_quick_command` with `-1` /
+//!   `+1`) and Delete (`quick_command_request_delete` → red confirm).
+//! * Group headers keep the collapse toggle and one Add icon button; Rename /
+//!   Move group up/down / Delete group live in the persisted group header's
+//!   right-click menu. Menus fade in with opacity only, close on Esc (Esc
+//!   closes only the menu) or a left/right click on the transparent scrim,
+//!   and swallow every other key while open.
 //! * Panel entry: the View menu has a checkable `Quick Commands` item backed
 //!   by the Host `toggle_panel_visible(["quick_commands"])` call, the same
 //!   intent as the docking stripe / panel menu.
@@ -40,8 +47,8 @@
 //!   `language::localize_status`.
 
 use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton, Rgba,
-    Role, SharedString, Stateful, Window,
+    anchored, deferred, div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent,
+    MouseButton, Rgba, Role, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::projection::ShellProjection;
 
@@ -101,6 +108,26 @@ pub struct QuickCommandRow {
 pub struct QuickCommandGroup {
     pub id: String,
     pub name: String,
+}
+
+/// What a Quick Commands context menu targets. The menu is view-local and only
+/// remembers the Host row/group id, never a stale index or label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickCommandMenuKind {
+    Row { id: String },
+    Group { id: String },
+}
+
+/// Local right-click menu state: target + window-space anchor and viewport size
+/// (rounded pixels). Painted through `deferred` + `anchored` so the scrim and
+/// menu cover the whole window above the dock panel, with an opacity-only fade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickCommandMenu {
+    pub kind: QuickCommandMenuKind,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+    pub viewport_width: i32,
+    pub viewport_height: i32,
 }
 
 /// Everything the Quick Commands panel renders, mapped from the flat
@@ -183,6 +210,17 @@ pub struct QuickCommandsView {
     pub group_delete_focus: QuickDeleteFocus,
     /// Focus inside the move-to-group picker (default Cancel).
     pub move_focus: QuickMoveFocus,
+    /// Local row / group right-click menu. Never Host state.
+    pub row_menu: Option<QuickCommandMenu>,
+    /// Snapshot of the row menu that just closed, kept only for the
+    /// `CLOSE_MS` opacity fade-out. `row_menu` is already `None`; the ghost is
+    /// non-interactive and never receives input.
+    pub row_menu_closing: Option<QuickCommandMenu>,
+    /// Monotonic id for each row-menu fade-out (fresh animation key + stale
+    /// timer guard).
+    pub row_menu_close_serial: u64,
+    /// Serial whose detached `CLOSE_MS` cleanup timer is already armed.
+    pub row_menu_fade_armed: u64,
 }
 
 /// Sentinel key of the Ungrouped section in [`QuickCommandsView::collapsed_groups`].
@@ -391,6 +429,37 @@ fn flatten_single_line(text: &str) -> String {
 }
 
 impl QuickCommandsView {
+    /// Close the row menu logically while keeping its last geometry as the
+    /// non-interactive fade-out ghost for `CLOSE_MS`. Closing an already closed
+    /// menu does not restart the fade.
+    pub fn close_row_menu(&mut self) {
+        if let Some(menu) = self.row_menu.take() {
+            self.row_menu_close_serial = self.row_menu_close_serial.wrapping_add(1);
+            self.row_menu_closing = Some(menu);
+        }
+    }
+
+    /// Open the row menu for one row / group, replacing (and snapshotting for
+    /// its fade-out ghost) any menu that is already open.
+    pub fn open_row_menu(&mut self, menu: QuickCommandMenu) {
+        self.close_row_menu();
+        self.row_menu = Some(menu);
+    }
+
+    /// Serial of the fade-out ghost whose `CLOSE_MS` deadline should be
+    /// armed, if any.
+    #[must_use]
+    pub fn row_menu_closing_serial(&self) -> Option<u64> {
+        self.row_menu_closing
+            .is_some()
+            .then_some(self.row_menu_close_serial)
+    }
+
+    /// Drop the fade-out ghost (deadline reached, reduce_motion or fresh open).
+    pub fn clear_row_menu_closing(&mut self) {
+        self.row_menu_closing = None;
+    }
+
     /// Maps the Host projection into the panel view, preserving the local
     /// typing echo for the current editor dialog (echo-guarded like Quick
     /// Connect) and resetting drafts whenever the dialog opens/closes or
@@ -479,6 +548,43 @@ impl QuickCommandsView {
         } else {
             QuickMoveFocus::Cancel
         };
+        // The local context menu only survives while no Host dialog owns the
+        // panel and its target row / group still exists.
+        let dialog_visible = host_editor_visible
+            || projection.quick_command_delete_visible
+            || host_group_editor_visible
+            || projection.quick_command_group_delete_visible
+            || projection.quick_command_move_visible;
+        let mut row_menu = if dialog_visible {
+            None
+        } else {
+            previous.row_menu.clone()
+        };
+        let mut row_menu_dropped_stale = false;
+        if let Some(menu) = row_menu.as_ref() {
+            let alive = match &menu.kind {
+                QuickCommandMenuKind::Row { id } => host_rows.iter().any(|row| &row.id == id),
+                QuickCommandMenuKind::Group { id } => {
+                    host_groups.iter().any(|group| &group.id == id)
+                }
+            };
+            if !alive {
+                row_menu = None;
+                row_menu_dropped_stale = true;
+            }
+        }
+        // Closing ghost: a menu that closed locally (Esc / outside click /
+        // action) stays as a non-interactive opacity fade-out snapshot for
+        // `CLOSE_MS`. A Host dialog taking over the panel, or a menu whose
+        // target row / group disappeared, is dropped outright (nothing faithful
+        // left to paint).
+        let row_menu_closing = if dialog_visible || row_menu_dropped_stale {
+            None
+        } else {
+            previous.row_menu_closing.clone()
+        };
+        let row_menu_close_serial = previous.row_menu_close_serial;
+        let row_menu_fade_armed = previous.row_menu_fade_armed;
 
         let mut view = QuickCommandsView {
             rows: host_rows,
@@ -518,6 +624,10 @@ impl QuickCommandsView {
             delete_focus,
             group_delete_focus,
             move_focus,
+            row_menu,
+            row_menu_closing,
+            row_menu_close_serial,
+            row_menu_fade_armed,
         };
 
         // Group-name draft: echo-guarded exactly like the command editor.
@@ -909,15 +1019,23 @@ impl QuickCommandsView {
         self.collapsed_groups.contains(key)
     }
 
-    /// True while any Quick Commands dialog (command editor/delete, group
-    /// editor/delete, move picker) is visible — modal keyboard ownership and
-    /// terminal text-input gate.
-    pub fn modal_visible(&self) -> bool {
+    /// True while any Host Quick Commands dialog (command editor/delete, group
+    /// editor/delete, move picker) is visible. Used for enablement and inline
+    /// card rendering; the local row menu is tracked separately.
+    pub fn dialog_visible(&self) -> bool {
         self.editor_visible
             || self.delete_visible
             || self.group_editor_visible
             || self.group_delete_visible
             || self.move_visible
+    }
+
+    /// True while a Host dialog OR the local right-click menu is open. The
+    /// context menu owns the keyboard while open (Esc closes only the menu,
+    /// every other key is swallowed), so shell key routing must reach
+    /// [`ShellView::handle_quick_commands_key`] even with no Host dialog.
+    pub fn modal_visible(&self) -> bool {
+        self.dialog_visible() || self.row_menu.is_some()
     }
 
     /// Save is sent with the full local drafts so the Host validates exactly
@@ -1194,6 +1312,20 @@ fn tr(en: &'static str) -> &'static str {
                 en
             } else {
                 "新建分组"
+            }
+        }
+        "Add quick command" => {
+            if i18n::is_english() {
+                en
+            } else {
+                "添加快捷命令"
+            }
+        }
+        "Add a quick command." => {
+            if i18n::is_english() {
+                en
+            } else {
+                "添加一条快捷命令。"
             }
         }
         "Create a group for quick commands." => {
@@ -1583,299 +1715,116 @@ fn editor_field(
         .child(content)
 }
 
-/// Local icon-only action that copies one command's text to the OS clipboard.
-/// Purely local: no Host state changes and no optimistic row/chrome update.
-/// Disabled with the same honest hint as the other row actions while a dialog
-/// owns the panel.
-fn copy_command_icon_button(
-    id: SharedString,
-    label: SharedString,
-    hint: SharedString,
-    command: String,
-    theme: &Theme,
-    enabled: bool,
-    cx: &mut Context<ShellView>,
-) -> Stateful<Div> {
-    let accessible_label = label.clone();
-    let accessible_hint = hint.clone();
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .aria_description(hint)
-        .aria_disabled(!enabled)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(20.0))
-        .rounded(px(4.0))
-        .child(icons::icon(
-            "paste",
-            12.4,
-            if enabled {
-                theme.text_secondary
-            } else {
-                theme.text_disabled
-            },
-        ));
-    if enabled {
-        accessibility::with_tooltip(
-            base.cursor_pointer()
-                .hover(|style| style.bg(theme.hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |_this, _ev, _window, cx| {
-                        cx.stop_propagation();
-                        cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                    }),
-                ),
-            accessible_label,
-            theme,
-        )
-    } else {
-        accessibility::with_tooltip(
-            base.cursor_not_allowed().opacity(0.55),
-            accessible_hint,
-            theme,
-        )
+/// Visual separator of the local row / group context menu.
+fn quick_menu_separator(theme: &Theme) -> Div {
+    div().h(px(1.0)).w_full().my_1().bg(theme.border)
+}
+
+/// Whether the row / group a context menu targets still exists in the view.
+fn quick_command_menu_target_alive(view: &QuickCommandsView, menu: &QuickCommandMenu) -> bool {
+    match &menu.kind {
+        QuickCommandMenuKind::Row { id } => view.rows.iter().any(|row| &row.id == id),
+        QuickCommandMenuKind::Group { id } => view.groups.iter().any(|group| &group.id == id),
     }
+}
+
+/// One entry of the local Quick Commands row / group context menu. Disabled
+/// entries are dimmed with `aria_disabled` and carry no click handler.
+/// `interactive == false` builds the non-interactive fade-out ghost: same
+/// visuals, no tooltip / listeners / accessibility nodes / hover cursor.
+#[allow(clippy::too_many_arguments)]
+fn quick_menu_item(
+    id: &'static str,
+    label: String,
+    hint: SharedString,
+    enabled: bool,
+    interactive: bool,
+    danger: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let element_id: SharedString = if interactive {
+        SharedString::from(id)
+    } else {
+        SharedString::from(format!("quick-command-menu-closing-{id}"))
+    };
+    let base = div()
+        .id(element_id)
+        .when(interactive, |el| {
+            el.role(Role::Button)
+                .aria_label(SharedString::from(label.clone()))
+                .aria_description(hint.clone())
+                .aria_disabled(!enabled)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .h(px(26.0))
+        .flex_none()
+        .px_3()
+        .rounded_sm()
+        .text_xs()
+        .child(SharedString::from(label));
+    if !enabled {
+        let base = base.opacity(0.5).text_color(theme.text_disabled);
+        if !interactive {
+            return base;
+        }
+        return accessibility::with_tooltip(base.cursor_not_allowed(), hint, theme);
+    }
+    let base = base.text_color(if danger {
+        theme.critical
+    } else {
+        theme.text_primary
+    });
+    if !interactive {
+        return base;
+    }
+    accessibility::with_tooltip(
+        base.cursor_pointer()
+            .hover(|style| style.bg(theme.hover_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            ),
+        hint,
+        theme,
+    )
 }
 
 // ---------------------------------------------------------------------------
 // ShellView integration
 // ---------------------------------------------------------------------------
 
-/// One command row card with its real Host actions: Run / Edit / Duplicate /
-/// Copy command / Move to group (only when groups exist) / Delete / Move up /
-/// Move down. `index` and `row_count` are positions inside the row's own
-/// section (its group or Ungrouped), matching Host `move_quick_command`.
-#[allow(clippy::too_many_arguments)]
+/// One command row card. The row body is the right-click target; the only
+/// inline action is the primary Run icon button (icon + tooltip). Edit,
+/// Duplicate, Copy command, Move to group, Move up/down and Delete live in the
+/// row's context menu with the same enablement the old icon strip had.
 fn quick_command_row_card(
     row: &QuickCommandRow,
-    index: usize,
-    row_count: usize,
-    show_groups: bool,
     view: &QuickCommandsView,
     focused: Option<&accessibility::PanelStop>,
     theme: &Theme,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
-    let modal = view.modal_visible();
+    let modal = view.dialog_visible();
     let id = row.id.clone();
-    // E4b: keyboard focus target for each real row action (same ids as the
-    // mouse controls; only stops that `panel_stops` offers are matched).
     let run_focused = matches!(
         focused,
         Some(accessibility::PanelStop::QuickCommandRowRun(target)) if target == &id
     );
-    let edit_focused = matches!(
-        focused,
-        Some(accessibility::PanelStop::QuickCommandRowEdit(target)) if target == &id
-    );
-    let duplicate_focused = matches!(
-        focused,
-        Some(accessibility::PanelStop::QuickCommandRowDuplicate(target)) if target == &id
-    );
-    let copy_focused = matches!(
-        focused,
-        Some(accessibility::PanelStop::QuickCommandRowCopy(target)) if target == &id
-    );
-    let move_focused = matches!(
-        focused,
-        Some(accessibility::PanelStop::QuickCommandRowMove(target)) if target == &id
-    );
-    let delete_focused = matches!(
-        focused,
-        Some(accessibility::PanelStop::QuickCommandRowDelete(target)) if target == &id
-    );
-    let up_focused = matches!(
-        focused,
-        Some(accessibility::PanelStop::QuickCommandRowUp(target)) if target == &id
-    );
-    let down_focused = matches!(
-        focused,
-        Some(accessibility::PanelStop::QuickCommandRowDown(target)) if target == &id
-    );
-    let row_focused = run_focused
-        || edit_focused
-        || duplicate_focused
-        || copy_focused
-        || move_focused
-        || delete_focused
-        || up_focused
-        || down_focused;
     let can_run = view.run_enabled && !modal;
-    let can_modify = !modal;
     let run_hint: SharedString = if view.run_enabled {
         tr("Run this command in the focused terminal.").into()
     } else {
         tr("Open a connected terminal to run quick commands.").into()
     };
-    let modify_hint: SharedString = if modal {
-        tr("Finish the open dialog first.").into()
-    } else {
-        tr("Edit this quick command.").into()
-    };
-    let mut actions = div().flex().flex_row().items_center().gap_1().flex_none();
-    actions = actions.child(ShellView::focus_ring_wrap(
-        icon_action_button(
-            SharedString::from(format!("quick-command-run-{id}")),
-            "play",
-            tr("Run").into(),
-            run_hint,
-            theme,
-            can_run,
-            run_quick_command_action(&id),
-            None,
-            cx,
-            20.0,
-        ),
-        run_focused,
-        theme,
-    ));
-    actions = actions.child(ShellView::focus_ring_wrap(
-        icon_action_button(
-            SharedString::from(format!("quick-command-edit-{id}")),
-            "edit",
-            tr("Edit").into(),
-            modify_hint.clone(),
-            theme,
-            can_modify,
-            edit_quick_command_action(&id),
-            None,
-            cx,
-            20.0,
-        ),
-        edit_focused,
-        theme,
-    ));
-    let duplicate_hint: SharedString = if modal {
-        tr("Finish the open dialog first.").into()
-    } else {
-        tr("Duplicate this quick command.").into()
-    };
-    actions = actions.child(ShellView::focus_ring_wrap(
-        icon_action_button(
-            SharedString::from(format!("quick-command-duplicate-{id}")),
-            "copy",
-            tr("Duplicate").into(),
-            duplicate_hint,
-            theme,
-            can_modify,
-            duplicate_quick_command_action(&id),
-            None,
-            cx,
-            20.0,
-        ),
-        duplicate_focused,
-        theme,
-    ));
-    let copy_hint: SharedString = if modal {
-        tr("Finish the open dialog first.").into()
-    } else {
-        tr("Copy the command text to the clipboard.").into()
-    };
-    actions = actions.child(ShellView::focus_ring_wrap(
-        copy_command_icon_button(
-            SharedString::from(format!("quick-command-copy-{id}")),
-            tr("Copy command").into(),
-            copy_hint,
-            row.command.clone(),
-            theme,
-            can_modify,
-            cx,
-        ),
-        copy_focused,
-        theme,
-    ));
-    if show_groups {
-        let move_hint: SharedString = if modal {
-            tr("Finish the open dialog first.").into()
-        } else {
-            tr("Move this command to another group.").into()
-        };
-        actions = actions.child(ShellView::focus_ring_wrap(
-            icon_action_button(
-                SharedString::from(format!("quick-command-move-{id}")),
-                "folder",
-                tr("Move to group").into(),
-                move_hint,
-                theme,
-                can_modify,
-                open_quick_command_move_picker_action(&id),
-                None,
-                cx,
-                20.0,
-            ),
-            move_focused,
-            theme,
-        ));
-    }
-    actions = actions.child(ShellView::focus_ring_wrap(
-        icon_action_button(
-            SharedString::from(format!("quick-command-delete-{id}")),
-            "trash",
-            tr("Delete").into(),
-            modify_hint,
-            theme,
-            can_modify,
-            request_delete_quick_command_action(&id),
-            None,
-            cx,
-            20.0,
-        ),
-        delete_focused,
-        theme,
-    ));
-    let up_enabled = can_modify && index > 0;
-    let up_hint: SharedString = if can_modify && index > 0 {
-        tr("Move up").into()
-    } else if modal {
-        tr("Finish the open dialog first.").into()
-    } else {
-        tr("Already first.").into()
-    };
-    actions = actions.child(ShellView::focus_ring_wrap(
-        icon_action_button(
-            SharedString::from(format!("quick-command-up-{id}")),
-            "up",
-            tr("Move up").into(),
-            up_hint,
-            theme,
-            up_enabled,
-            move_quick_command_action(&id, -1),
-            None,
-            cx,
-            20.0,
-        ),
-        up_focused,
-        theme,
-    ));
-    let down_enabled = can_modify && index + 1 < row_count;
-    let down_hint: SharedString = if can_modify && index + 1 < row_count {
-        tr("Move down").into()
-    } else if modal {
-        tr("Finish the open dialog first.").into()
-    } else {
-        tr("Already last.").into()
-    };
-    actions = actions.child(ShellView::focus_ring_wrap(
-        icon_action_button(
-            SharedString::from(format!("quick-command-down-{id}")),
-            "download",
-            tr("Move down").into(),
-            down_hint,
-            theme,
-            down_enabled,
-            move_quick_command_action(&id, 1),
-            None,
-            cx,
-            20.0,
-        ),
-        down_focused,
-        theme,
-    ));
+    let menu_id = id.clone();
     div()
         .id(SharedString::from(format!("quick-command-row-{id}")))
         .flex()
@@ -1888,16 +1837,36 @@ fn quick_command_row_card(
         .py_1()
         .rounded_md()
         .border_1()
-        .border_color(if row_focused {
+        .border_color(if run_focused {
             theme.focus_ring
         } else {
             gpui::rgba(0x00000000)
         })
-        .bg(if row_focused {
+        .bg(if run_focused {
             theme.selection_bg
         } else {
             theme.window_bg
         })
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if this.state.quick_commands.dialog_visible() {
+                    return;
+                }
+                let viewport = window.viewport_size();
+                this.state.quick_commands.open_row_menu(QuickCommandMenu {
+                    kind: QuickCommandMenuKind::Row {
+                        id: menu_id.clone(),
+                    },
+                    anchor_x: ev.position.x.as_f32().round() as i32,
+                    anchor_y: ev.position.y.as_f32().round() as i32,
+                    viewport_width: viewport.width.as_f32().round() as i32,
+                    viewport_height: viewport.height.as_f32().round() as i32,
+                });
+                cx.notify();
+            }),
+        )
         .child(
             div()
                 .flex()
@@ -1923,13 +1892,27 @@ fn quick_command_row_card(
                         .child(SharedString::from(row.command.clone())),
                 ),
         )
-        .child(actions)
+        .child(ShellView::focus_ring_wrap(
+            icon_action_button(
+                SharedString::from(format!("quick-command-run-{id}")),
+                "play",
+                tr("Run").into(),
+                run_hint,
+                theme,
+                can_run,
+                run_quick_command_action(&id),
+                None,
+                cx,
+                20.0,
+            ),
+            run_focused,
+            theme,
+        ))
 }
-
 /// A group header (or the Ungrouped section header when `group_id` is `None`):
-/// local collapse toggle + name + command count + Host-backed group actions
-/// (Add command in group, Rename, Move up/down, Delete). The chevron toggles
-/// view-local collapse state only; it never touches persisted data.
+/// collapse toggle + name + command count + one Add icon button. Rename, Move
+/// up/down and Delete live in the persisted group's right-click menu; the
+/// Ungrouped sentinel has no menu (it is not a Host-persisted group).
 #[allow(clippy::too_many_arguments)]
 fn quick_command_group_header(
     key: &str,
@@ -1937,16 +1920,14 @@ fn quick_command_group_header(
     command_count: usize,
     collapsed: bool,
     group_id: Option<&str>,
-    index: usize,
-    group_count: usize,
     modal: bool,
     focused: Option<&accessibility::PanelStop>,
     theme: &Theme,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
     let toggle_key = key.to_owned();
-    // E4b: keyboard focus targets for the section toggle and its actions. `key`
-    // is the group id, or `__ungrouped` for the Ungrouped sentinel.
+    // E4b: keyboard focus targets for the section toggle and its Add button.
+    // `key` is the group id, or `__ungrouped` for the Ungrouped sentinel.
     let toggle_focused = matches!(
         focused,
         Some(accessibility::PanelStop::QuickCommandsGroupToggle(target)) if target == key
@@ -1955,28 +1936,7 @@ fn quick_command_group_header(
         focused,
         Some(accessibility::PanelStop::QuickCommandsGroupAdd(target)) if target == key
     );
-    let rename_focused = matches!(
-        focused,
-        Some(accessibility::PanelStop::QuickCommandsGroupRename(target)) if target == key
-    );
-    let up_focused = matches!(
-        focused,
-        Some(accessibility::PanelStop::QuickCommandsGroupUp(target)) if target == key
-    );
-    let down_focused = matches!(
-        focused,
-        Some(accessibility::PanelStop::QuickCommandsGroupDown(target)) if target == key
-    );
-    let delete_focused = matches!(
-        focused,
-        Some(accessibility::PanelStop::QuickCommandsGroupDelete(target)) if target == key
-    );
-    let header_focused = toggle_focused
-        || add_focused
-        || rename_focused
-        || up_focused
-        || down_focused
-        || delete_focused;
+    let header_focused = toggle_focused || add_focused;
     let collapse_label: SharedString = if collapsed {
         tr("Expand group").into()
     } else {
@@ -2091,130 +2051,62 @@ fn quick_command_group_header(
                 ),
         );
 
-    let mut actions = div().flex().flex_row().items_center().gap_1().flex_none();
-    if let Some(gid) = group_id {
-        actions = actions.child(ShellView::focus_ring_wrap(
-            icon_action_button(
-                SharedString::from(format!("quick-command-group-add-{gid}")),
-                "plus",
-                tr("Add quick command to this group").into(),
-                if modal {
-                    tr("Finish the open dialog first.").into()
-                } else {
-                    tr("Add a quick command to this group.").into()
-                },
-                theme,
-                !modal,
-                open_quick_command_editor_in_group_action(gid),
-                None,
-                cx,
-                20.0,
-            ),
-            add_focused,
-            theme,
-        ));
-        actions = actions.child(ShellView::focus_ring_wrap(
-            icon_action_button(
-                SharedString::from(format!("quick-command-group-rename-{gid}")),
-                "edit",
-                tr("Rename group").into(),
-                if modal {
-                    tr("Finish the open dialog first.").into()
-                } else {
-                    tr("Rename this group.").into()
-                },
-                theme,
-                !modal,
-                edit_quick_command_group_action(gid),
-                None,
-                cx,
-                20.0,
-            ),
-            rename_focused,
-            theme,
-        ));
-        let up_enabled = !modal && index > 0;
-        let up_hint: SharedString = if up_enabled {
-            tr("Move group up").into()
-        } else if modal {
-            tr("Finish the open dialog first.").into()
-        } else {
-            tr("Already first.").into()
-        };
-        actions = actions.child(ShellView::focus_ring_wrap(
-            icon_action_button(
-                SharedString::from(format!("quick-command-group-up-{gid}")),
-                "up",
-                tr("Move group up").into(),
-                up_hint,
-                theme,
-                up_enabled,
-                move_quick_command_group_action(gid, -1),
-                None,
-                cx,
-                20.0,
-            ),
-            up_focused,
-            theme,
-        ));
-        let down_enabled = !modal && index + 1 < group_count;
-        let down_hint: SharedString = if down_enabled {
-            tr("Move group down").into()
-        } else if modal {
-            tr("Finish the open dialog first.").into()
-        } else {
-            tr("Already last.").into()
-        };
-        actions = actions.child(ShellView::focus_ring_wrap(
-            icon_action_button(
-                SharedString::from(format!("quick-command-group-down-{gid}")),
-                "download",
-                tr("Move group down").into(),
-                down_hint,
-                theme,
-                down_enabled,
-                move_quick_command_group_action(gid, 1),
-                None,
-                cx,
-                20.0,
-            ),
-            down_focused,
-            theme,
-        ));
-        actions = actions.child(ShellView::focus_ring_wrap(
-            icon_action_button(
-                SharedString::from(format!("quick-command-group-delete-{gid}")),
-                "trash",
-                tr("Delete group").into(),
-                if modal {
-                    tr("Finish the open dialog first.").into()
-                } else {
-                    tr("Delete this group. Its commands are kept and moved to Ungrouped.").into()
-                },
-                theme,
-                !modal,
-                request_delete_quick_command_group_action(gid),
-                None,
-                cx,
-                20.0,
-            ),
-            delete_focused,
-            theme,
-        ));
+    let (add_id, add_label, add_hint, add_action) = if let Some(gid) = group_id {
+        // Right-click on a persisted group header opens its action menu.
+        let menu_gid = gid.to_owned();
+        header = header.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if this.state.quick_commands.dialog_visible() {
+                    return;
+                }
+                let viewport = window.viewport_size();
+                this.state.quick_commands.open_row_menu(QuickCommandMenu {
+                    kind: QuickCommandMenuKind::Group {
+                        id: menu_gid.clone(),
+                    },
+                    anchor_x: ev.position.x.as_f32().round() as i32,
+                    anchor_y: ev.position.y.as_f32().round() as i32,
+                    viewport_width: viewport.width.as_f32().round() as i32,
+                    viewport_height: viewport.height.as_f32().round() as i32,
+                });
+                cx.notify();
+            }),
+        );
+        (
+            format!("quick-command-group-add-{gid}"),
+            "Add quick command to this group",
+            "Add a quick command to this group.",
+            open_quick_command_editor_in_group_action(gid),
+        )
     } else {
-        actions = actions.child(ShellView::focus_ring_wrap(
+        (
+            "quick-command-group-add-ungrouped".to_owned(),
+            "Add quick command to Ungrouped",
+            "Add a quick command to Ungrouped.",
+            open_quick_command_editor_in_group_action(""),
+        )
+    };
+    let actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_none()
+        .child(ShellView::focus_ring_wrap(
             icon_action_button(
-                SharedString::from("quick-command-group-add-ungrouped"),
+                SharedString::from(add_id),
                 "plus",
-                tr("Add quick command to Ungrouped").into(),
+                tr(add_label).into(),
                 if modal {
                     tr("Finish the open dialog first.").into()
                 } else {
-                    tr("Add a quick command to Ungrouped.").into()
+                    tr(add_hint).into()
                 },
                 theme,
                 !modal,
-                open_quick_command_editor_in_group_action(""),
+                add_action,
                 None,
                 cx,
                 20.0,
@@ -2222,11 +2114,8 @@ fn quick_command_group_header(
             add_focused,
             theme,
         ));
-    }
-    header = header.child(actions);
-    header
+    header.child(actions)
 }
-
 /// Single-line group-name field: the group dialog has exactly one field, so
 /// it is always focused (caret) and keys are routed by
 /// [`ShellView::handle_quick_commands_key`]. Clicking the field is a no-op.
@@ -2406,8 +2295,11 @@ impl ShellView {
         focused: Option<&accessibility::PanelStop>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        // Arm (or clear) the fade-out ghost's deadline before snapshotting the
+        // view for this frame.
+        self.sync_quick_commands_menu_fade(cx);
         let view = self.state().quick_commands.clone();
-        let modal = view.modal_visible();
+        let modal = view.dialog_visible();
         // Stage E / E5b: while the Quick Commands dialog cards are hosted in
         // their own native `QuickCommands` window, the dock body in the main
         // window keeps its list/toolbar (with `modal` enablement intact) but
@@ -2459,29 +2351,33 @@ impl ShellView {
             .gap_1()
             .flex_none()
             .child(ShellView::focus_ring_wrap(
-                text_button(
+                icon_action_button(
                     SharedString::from("quick-command-add"),
-                    "Add",
-                    "Add a quick command.",
+                    "plus",
+                    tr("Add quick command").into(),
+                    tr("Add a quick command.").into(),
                     theme,
-                    ButtonTone::Accent,
                     add_enabled,
                     open_quick_command_editor_action(),
+                    None,
                     cx,
+                    22.0,
                 ),
                 add_focused,
                 theme,
             ))
             .child(ShellView::focus_ring_wrap(
-                text_button(
+                icon_action_button(
                     SharedString::from("quick-command-new-group"),
-                    "New group",
-                    "Create a group for quick commands.",
+                    "folder",
+                    tr("New group").into(),
+                    tr("Create a group for quick commands.").into(),
                     theme,
-                    ButtonTone::Neutral,
                     add_enabled,
                     open_quick_command_group_editor_action(),
+                    None,
                     cx,
+                    22.0,
                 ),
                 new_group_focused,
                 theme,
@@ -2963,7 +2859,6 @@ impl ShellView {
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap_1()
                         .flex_1()
                         .min_h_0()
                         .p_2()
@@ -2973,10 +2868,7 @@ impl ShellView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_secondary)
                                 .child(tr("No quick commands yet")),
-                        )
-                        .child(div().text_xs().text_color(theme.text_muted).child(tr(
-                            "Add a command you run often and launch it into the active terminal.",
-                        ))),
+                        ),
                 );
             }
         } else {
@@ -2991,11 +2883,8 @@ impl ShellView {
                 .overflow_y_scroll();
             if !view.has_groups() {
                 // Legacy flat list: every row in persisted order, no headers.
-                let row_count = view.rows.len();
-                for (index, row) in view.rows.iter().enumerate() {
-                    list = list.child(quick_command_row_card(
-                        row, index, row_count, false, &view, focused, theme, cx,
-                    ));
+                for row in view.rows.iter() {
+                    list = list.child(quick_command_row_card(row, &view, focused, theme, cx));
                 }
             } else {
                 // Grouped view: the Ungrouped section first, then the persisted
@@ -3012,29 +2901,17 @@ impl ShellView {
                     ungrouped_count,
                     ungrouped_collapsed,
                     None,
-                    0,
-                    view.groups.len(),
                     modal,
                     focused,
                     theme,
                     cx,
                 ));
                 if !ungrouped_collapsed {
-                    for (index, row) in ungrouped_rows.iter().enumerate() {
-                        list = list.child(quick_command_row_card(
-                            row,
-                            index,
-                            ungrouped_count,
-                            true,
-                            &view,
-                            focused,
-                            theme,
-                            cx,
-                        ));
+                    for row in ungrouped_rows.iter() {
+                        list = list.child(quick_command_row_card(row, &view, focused, theme, cx));
                     }
                 }
-                let group_count = view.groups.len();
-                for (group_index, group) in view.groups.iter().enumerate() {
+                for group in view.groups.iter() {
                     let collapsed = view.is_group_collapsed(&group.id);
                     let section_rows: Vec<QuickCommandRow> =
                         view.rows_in_group(&group.id).into_iter().cloned().collect();
@@ -3045,25 +2922,15 @@ impl ShellView {
                         section_count,
                         collapsed,
                         Some(&group.id),
-                        group_index,
-                        group_count,
                         modal,
                         focused,
                         theme,
                         cx,
                     ));
                     if !collapsed {
-                        for (index, row) in section_rows.iter().enumerate() {
-                            list = list.child(quick_command_row_card(
-                                row,
-                                index,
-                                section_count,
-                                true,
-                                &view,
-                                focused,
-                                theme,
-                                cx,
-                            ));
+                        for row in section_rows.iter() {
+                            list =
+                                list.child(quick_command_row_card(row, &view, focused, theme, cx));
                         }
                     }
                 }
@@ -3082,6 +2949,26 @@ impl ShellView {
                     .text_color(theme.text_muted)
                     .child(tr("Open a connected terminal to run quick commands.")),
             );
+        }
+
+        // Local row / group context menu: deferred so the transparent scrim
+        // and the menu paint above the whole window (not clipped by the dock).
+        // Fade-out ghost of the menu that just closed: card only (no scrim /
+        // listeners / occluder / a11y), pure opacity 1 → 0 over CLOSE_MS,
+        // painted below any newly opened menu.
+        if let Some(closing) = view.row_menu_closing.as_ref() {
+            if !self.state().settings.reduce_motion {
+                body = body.child(self.quick_command_menu_layer(
+                    closing,
+                    &view,
+                    theme,
+                    Some(view.row_menu_close_serial),
+                    cx,
+                ));
+            }
+        }
+        if let Some(menu) = view.row_menu.as_ref() {
+            body = body.child(self.quick_command_menu_layer(menu, &view, theme, None, cx));
         }
 
         body
@@ -3125,6 +3012,16 @@ impl ShellView {
             && matches!(keystroke.key.as_str(), "escape" | "esc");
 
         let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+
+        // Local row / group context menu owns the keyboard while open: Esc
+        // closes only the menu; every other key is swallowed.
+        if view.row_menu.is_some() {
+            if plain_escape {
+                self.state.quick_commands.close_row_menu();
+                cx.notify();
+            }
+            return true;
+        }
 
         // Destructive delete confirmation: Tab moves Cancel ↔ Delete; Enter /
         // Space activate only the focused button. The card opens on Cancel, so
@@ -3711,6 +3608,505 @@ impl ShellView {
         true
     }
 
+    /// Close the local Quick Commands row / group context menu.
+    fn quick_commands_close_row_menu(&mut self, cx: &mut Context<Self>) {
+        self.state.quick_commands.close_row_menu();
+        cx.notify();
+    }
+
+    /// Arm the `CLOSE_MS` deadline for the row-menu fade-out ghost. The menu is
+    /// already logically closed (`row_menu` is `None`); this only drops the
+    /// non-interactive snapshot at the deadline. A new close gets a fresh
+    /// serial; `reduce_motion` drops the snapshot immediately.
+    fn sync_quick_commands_menu_fade(&mut self, cx: &mut Context<Self>) {
+        let reduce_motion = self.state().settings.reduce_motion;
+        if reduce_motion {
+            self.state.quick_commands.clear_row_menu_closing();
+            self.state.quick_commands.row_menu_fade_armed = 0;
+            return;
+        }
+        let Some(serial) = self.state.quick_commands.row_menu_closing_serial() else {
+            return;
+        };
+        if self.state.quick_commands.row_menu_fade_armed == serial {
+            return;
+        }
+        self.state.quick_commands.row_menu_fade_armed = serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::view::motion::close_duration())
+                .await;
+            this.update(cx, |this, cx| {
+                if this.state.quick_commands.row_menu_closing_serial() == Some(serial) {
+                    this.state.quick_commands.clear_row_menu_closing();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Close the menu, then dispatch one of its existing Host actions.
+    fn quick_commands_row_menu_action(
+        &mut self,
+        action: ShellAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.quick_commands.close_row_menu();
+        self.dispatch(action, window, cx);
+        cx.notify();
+    }
+
+    /// Row-menu Copy command: local clipboard write only (no Host state).
+    fn quick_commands_copy_command(&mut self, command: String, cx: &mut Context<Self>) {
+        self.state.quick_commands.close_row_menu();
+        cx.write_to_clipboard(ClipboardItem::new_string(command));
+        cx.notify();
+    }
+
+    /// Build the deferred full-window layer for the local context menu:
+    /// a transparent left/right-click scrim, then the opacity-only fading card
+    /// anchored at the right-click position (window coordinates).
+    ///
+    /// `closing_serial == None` builds the live menu (scrim + fade-in).
+    /// `Some(serial)` builds only the non-interactive fade-out ghost of a
+    /// logically closed menu: no scrim / listeners / occluder / a11y.
+    fn quick_command_menu_layer(
+        &self,
+        menu: &QuickCommandMenu,
+        view: &QuickCommandsView,
+        theme: &Theme,
+        closing_serial: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let interactive = closing_serial.is_none();
+        if !interactive && !quick_command_menu_target_alive(view, menu) {
+            // The target row / group disappeared: there is nothing faithful
+            // left to paint for the ghost (the deadline still clears it).
+            return div().into_any_element();
+        }
+        let card = self.quick_command_menu_card(menu, view, theme, closing_serial, cx);
+        let menu_layer = deferred(
+            anchored()
+                .position(gpui::point(
+                    px(menu.anchor_x as f32),
+                    px(menu.anchor_y as f32),
+                ))
+                .child(card),
+        )
+        .with_priority(11);
+        if !interactive {
+            return menu_layer.into_any_element();
+        }
+        let scrim = div()
+            .id("quick-command-menu-scrim")
+            .occlude()
+            .w(px(menu.viewport_width.max(1) as f32))
+            .h(px(menu.viewport_height.max(1) as f32))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    this.quick_commands_close_row_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    this.quick_commands_close_row_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            );
+        let scrim_layer = deferred(
+            anchored()
+                .position(gpui::point(px(0.0), px(0.0)))
+                .child(scrim),
+        )
+        .with_priority(10);
+
+        div()
+            .child(scrim_layer)
+            .child(menu_layer)
+            .into_any_element()
+    }
+
+    /// Menu card for the right-clicked row or persisted group. Every entry
+    /// reuses the existing Host action builders and enablement rules; disabled
+    /// entries are dimmed with `aria_disabled` and carry no click handler.
+    /// `closing_serial == Some` builds the non-interactive fade-out ghost with
+    /// a fresh animation key per close.
+    fn quick_command_menu_card(
+        &self,
+        menu: &QuickCommandMenu,
+        view: &QuickCommandsView,
+        theme: &Theme,
+        closing_serial: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let interactive = closing_serial.is_none();
+        let modal = view.dialog_visible();
+        let can_modify = !modal;
+        let blocked_hint: SharedString = if modal {
+            tr("Finish the open dialog first.").into()
+        } else {
+            tr("Edit this quick command.").into()
+        };
+        let mut card = div()
+            .id(if interactive {
+                "quick-command-row-menu"
+            } else {
+                "quick-command-row-menu-closing"
+            })
+            .when(interactive, |el| {
+                el.occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+            })
+            .w(px(208.0))
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.menu_border)
+            .bg(theme.menu_bg)
+            .shadow_lg();
+        match &menu.kind {
+            QuickCommandMenuKind::Row { id } => {
+                let Some(row) = view.rows.iter().find(|row| &row.id == id) else {
+                    return card.into_any_element();
+                };
+                let (index, row_count, show_groups) = if view.has_groups() {
+                    let in_known_group = view.groups.iter().any(|group| group.id == row.group_id);
+                    let section: Vec<&QuickCommandRow> = if in_known_group {
+                        view.rows_in_group(&row.group_id)
+                    } else {
+                        view.ungrouped_rows()
+                    };
+                    let index = section
+                        .iter()
+                        .position(|candidate| candidate.id == row.id)
+                        .unwrap_or(0);
+                    (index, section.len(), true)
+                } else {
+                    let index = view
+                        .rows
+                        .iter()
+                        .position(|candidate| candidate.id == row.id)
+                        .unwrap_or(0);
+                    (index, view.rows.len(), false)
+                };
+                let row_id = row.id.clone();
+                let edit_id = row_id.clone();
+                let duplicate_id = row_id.clone();
+                let copy_command = row.command.clone();
+                let move_id = row_id.clone();
+                let up_id = row_id.clone();
+                let down_id = row_id.clone();
+                let delete_id = row_id.clone();
+                let edit_hint: SharedString = if modal {
+                    blocked_hint.clone()
+                } else {
+                    tr("Edit this quick command.").into()
+                };
+                let duplicate_hint: SharedString = if modal {
+                    blocked_hint.clone()
+                } else {
+                    tr("Duplicate this quick command.").into()
+                };
+                let copy_hint: SharedString = if modal {
+                    blocked_hint.clone()
+                } else {
+                    tr("Copy the command text to the clipboard.").into()
+                };
+                let move_hint: SharedString = if modal {
+                    blocked_hint.clone()
+                } else {
+                    tr("Move this command to another group.").into()
+                };
+                card = card
+                    .child(quick_menu_item(
+                        "quick-command-menu-edit",
+                        tr("Edit").to_owned(),
+                        edit_hint,
+                        can_modify,
+                        interactive,
+                        false,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.quick_commands_row_menu_action(
+                                edit_quick_command_action(&edit_id),
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(quick_menu_item(
+                        "quick-command-menu-duplicate",
+                        tr("Duplicate").to_owned(),
+                        duplicate_hint,
+                        can_modify,
+                        interactive,
+                        false,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.quick_commands_row_menu_action(
+                                duplicate_quick_command_action(&duplicate_id),
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(quick_menu_item(
+                        "quick-command-menu-copy",
+                        tr("Copy command").to_owned(),
+                        copy_hint,
+                        can_modify,
+                        interactive,
+                        false,
+                        theme,
+                        cx,
+                        move |this, _window, cx| {
+                            this.quick_commands_copy_command(copy_command.clone(), cx)
+                        },
+                    ));
+                if show_groups {
+                    card = card.child(quick_menu_item(
+                        "quick-command-menu-move",
+                        tr("Move to group").to_owned(),
+                        move_hint,
+                        can_modify,
+                        interactive,
+                        false,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.quick_commands_row_menu_action(
+                                open_quick_command_move_picker_action(&move_id),
+                                window,
+                                cx,
+                            )
+                        },
+                    ));
+                }
+                let up_enabled = can_modify && index > 0;
+                let up_hint: SharedString = if up_enabled {
+                    tr("Move up").into()
+                } else if modal {
+                    tr("Finish the open dialog first.").into()
+                } else {
+                    tr("Already first.").into()
+                };
+                let down_enabled = can_modify && index + 1 < row_count;
+                let down_hint: SharedString = if down_enabled {
+                    tr("Move down").into()
+                } else if modal {
+                    tr("Finish the open dialog first.").into()
+                } else {
+                    tr("Already last.").into()
+                };
+                card = card
+                    .child(quick_menu_separator(theme))
+                    .child(quick_menu_item(
+                        "quick-command-menu-up",
+                        tr("Move up").to_owned(),
+                        up_hint,
+                        up_enabled,
+                        interactive,
+                        false,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.quick_commands_row_menu_action(
+                                move_quick_command_action(&up_id, -1),
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(quick_menu_item(
+                        "quick-command-menu-down",
+                        tr("Move down").to_owned(),
+                        down_hint,
+                        down_enabled,
+                        interactive,
+                        false,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.quick_commands_row_menu_action(
+                                move_quick_command_action(&down_id, 1),
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(quick_menu_separator(theme))
+                    .child(quick_menu_item(
+                        "quick-command-menu-delete",
+                        tr("Delete").to_owned(),
+                        blocked_hint,
+                        can_modify,
+                        interactive,
+                        true,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.quick_commands_row_menu_action(
+                                request_delete_quick_command_action(&delete_id),
+                                window,
+                                cx,
+                            )
+                        },
+                    ));
+            }
+            QuickCommandMenuKind::Group { id } => {
+                let Some(index) = view.groups.iter().position(|group| &group.id == id) else {
+                    return card.into_any_element();
+                };
+                let group_count = view.groups.len();
+                let rename_id = id.clone();
+                let up_id = id.clone();
+                let down_id = id.clone();
+                let delete_id = id.clone();
+                let up_enabled = can_modify && index > 0;
+                let up_hint: SharedString = if up_enabled {
+                    tr("Move group up").into()
+                } else if modal {
+                    tr("Finish the open dialog first.").into()
+                } else {
+                    tr("Already first.").into()
+                };
+                let down_enabled = can_modify && index + 1 < group_count;
+                let down_hint: SharedString = if down_enabled {
+                    tr("Move group down").into()
+                } else if modal {
+                    tr("Finish the open dialog first.").into()
+                } else {
+                    tr("Already last.").into()
+                };
+                let rename_hint: SharedString = if modal {
+                    tr("Finish the open dialog first.").into()
+                } else {
+                    tr("Rename this group.").into()
+                };
+                let delete_hint: SharedString = if modal {
+                    tr("Finish the open dialog first.").into()
+                } else {
+                    tr("Delete this group. Its commands are kept and moved to Ungrouped.").into()
+                };
+                card = card
+                    .child(quick_menu_item(
+                        "quick-command-menu-rename-group",
+                        tr("Rename group").to_owned(),
+                        rename_hint,
+                        can_modify,
+                        interactive,
+                        false,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.quick_commands_row_menu_action(
+                                edit_quick_command_group_action(&rename_id),
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(quick_menu_item(
+                        "quick-command-menu-group-up",
+                        tr("Move group up").to_owned(),
+                        up_hint,
+                        up_enabled,
+                        interactive,
+                        false,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.quick_commands_row_menu_action(
+                                move_quick_command_group_action(&up_id, -1),
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(quick_menu_item(
+                        "quick-command-menu-group-down",
+                        tr("Move group down").to_owned(),
+                        down_hint,
+                        down_enabled,
+                        interactive,
+                        false,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.quick_commands_row_menu_action(
+                                move_quick_command_group_action(&down_id, 1),
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(quick_menu_separator(theme))
+                    .child(quick_menu_item(
+                        "quick-command-menu-delete-group",
+                        tr("Delete group").to_owned(),
+                        delete_hint,
+                        can_modify,
+                        interactive,
+                        true,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.quick_commands_row_menu_action(
+                                request_delete_quick_command_group_action(&delete_id),
+                                window,
+                                cx,
+                            )
+                        },
+                    ));
+            }
+        }
+        let reduce_motion = self.state.settings.reduce_motion;
+        match closing_serial {
+            // Menus only fade in (opacity, 140 ms), never slide / rise / scale.
+            // The key carries the close serial, so replacing an open menu
+            // replays the fade-in instead of reusing the old animation state.
+            None => crate::view::motion::fade_popup_in(
+                card,
+                format!(
+                    "quick-command-row-menu-fade-{}",
+                    self.state.quick_commands.row_menu_close_serial
+                ),
+                reduce_motion,
+            ),
+            Some(serial) => crate::view::motion::fade_popup_out(
+                card,
+                crate::view::motion::enter_id(format!("quick-command-row-menu-fade-out-{serial}")),
+                reduce_motion,
+            ),
+        }
+    }
+
     fn append_quick_command_text(
         &mut self,
         view: &QuickCommandsView,
@@ -4140,6 +4536,7 @@ mod tests {
             "Move down",
             "Already first.",
             "Already last.",
+            "Add quick command",
             "Add a quick command.",
             "Close the editor without saving.",
             "Keep this quick command.",
@@ -4159,6 +4556,146 @@ mod tests {
             "复制命令文本到剪贴板。"
         );
         assert_eq!(tr("Duplicate"), "复制");
+        assert_eq!(tr("Add quick command"), "添加快捷命令");
+    }
+
+    #[test]
+    fn row_menu_is_local_and_cleared_by_host_dialogs_and_stale_targets() {
+        let mut p = projection_with_commands();
+        p.quick_command_editor_visible = false;
+        let mut view = QuickCommandsView::from_projection(&p, &QuickCommandsView::default());
+        assert!(view.row_menu.is_none());
+        assert!(!view.modal_visible());
+        assert!(!view.dialog_visible());
+
+        let menu = QuickCommandMenu {
+            kind: QuickCommandMenuKind::Row {
+                id: "quick-command-10000001".to_owned(),
+            },
+            anchor_x: 100,
+            anchor_y: 120,
+            viewport_width: 800,
+            viewport_height: 600,
+        };
+        view.row_menu = Some(menu.clone());
+        // The menu owns the keyboard while open but is not a Host dialog: the
+        // inline Run button and menu entries stay enabled.
+        assert!(view.modal_visible());
+        assert!(!view.dialog_visible());
+
+        // Re-projection with the same rows keeps the menu open.
+        let same = QuickCommandsView::from_projection(&p, &view);
+        assert_eq!(same.row_menu.as_ref(), Some(&menu));
+
+        // A Host dialog taking over the panel closes the local menu.
+        let mut dialog = p.clone();
+        dialog.quick_command_editor_visible = true;
+        let opened = QuickCommandsView::from_projection(&dialog, &same);
+        assert!(opened.row_menu.is_none());
+        assert!(opened.row_menu_closing.is_none());
+        assert!(opened.modal_visible());
+        assert!(opened.dialog_visible());
+
+        // The targeted row disappearing closes the menu.
+        let mut removed = p.clone();
+        removed
+            .quick_command_rows
+            .retain(|row| row.id != "quick-command-10000001");
+        let gone = QuickCommandsView::from_projection(&removed, &same);
+        assert!(gone.row_menu.is_none());
+        assert!(gone.row_menu_closing.is_none());
+
+        // A group menu whose group no longer exists is dropped too.
+        let mut group_view = same.clone();
+        group_view.row_menu = Some(QuickCommandMenu {
+            kind: QuickCommandMenuKind::Group {
+                id: "missing-group".to_owned(),
+            },
+            anchor_x: 0,
+            anchor_y: 0,
+            viewport_width: 800,
+            viewport_height: 600,
+        });
+        let missing = QuickCommandsView::from_projection(&p, &group_view);
+        assert!(missing.row_menu.is_none());
+
+        // Delete / move / group-editor dialogs also dismiss the local menu.
+        for dialog in [
+            {
+                let mut q = p.clone();
+                q.quick_command_delete_visible = true;
+                q
+            },
+            {
+                let mut q = p.clone();
+                q.quick_command_move_visible = true;
+                q
+            },
+            {
+                let mut q = p.clone();
+                q.quick_command_group_editor_visible = true;
+                q
+            },
+            {
+                let mut q = p.clone();
+                q.quick_command_group_delete_visible = true;
+                q
+            },
+        ] {
+            let next = QuickCommandsView::from_projection(&dialog, &same);
+            assert!(next.row_menu.is_none());
+        }
+    }
+
+    #[test]
+    fn row_menu_close_keeps_a_ghost_snapshot_and_restarts_only_on_a_new_close() {
+        let mut p = projection_with_commands();
+        p.quick_command_editor_visible = false;
+        let mut view = QuickCommandsView::from_projection(&p, &QuickCommandsView::default());
+        let menu = QuickCommandMenu {
+            kind: QuickCommandMenuKind::Row {
+                id: "quick-command-10000001".to_owned(),
+            },
+            anchor_x: 100,
+            anchor_y: 120,
+            viewport_width: 800,
+            viewport_height: 600,
+        };
+        assert_eq!(view.row_menu_closing_serial(), None);
+        view.open_row_menu(menu.clone());
+        assert_eq!(view.row_menu.as_ref(), Some(&menu));
+        assert!(view.row_menu_closing.is_none());
+
+        view.close_row_menu();
+        assert!(view.row_menu.is_none(), "the logical menu is closed");
+        assert_eq!(view.row_menu_closing.as_ref(), Some(&menu));
+        let serial = view.row_menu_closing_serial().expect("close serial");
+        // Closing an already closed menu does not restart the fade.
+        view.close_row_menu();
+        assert_eq!(view.row_menu_closing_serial(), Some(serial));
+
+        // A Host projection in between carries the ghost + serial unchanged.
+        let carried = QuickCommandsView::from_projection(&p, &view);
+        assert_eq!(carried.row_menu_closing.as_ref(), Some(&menu));
+        assert_eq!(carried.row_menu_closing_serial(), Some(serial));
+
+        // Reopen + switch target: the old menu becomes the ghost and the new
+        // menu gets a fresh serial (new fade-in key).
+        view.open_row_menu(menu.clone());
+        let other = QuickCommandMenu {
+            anchor_x: 42,
+            anchor_y: 43,
+            ..menu.clone()
+        };
+        view.open_row_menu(other.clone());
+        assert_eq!(view.row_menu.as_ref(), Some(&other));
+        assert_eq!(view.row_menu_closing.as_ref(), Some(&menu));
+        assert!(view.row_menu_closing_serial().expect("new serial") > serial);
+
+        // Deadline reached / reduce_motion drops the ghost.
+        view.clear_row_menu_closing();
+        assert!(view.row_menu_closing.is_none());
+        assert_eq!(view.row_menu_closing_serial(), None);
     }
 
     fn projection_with_groups() -> ShellProjection {

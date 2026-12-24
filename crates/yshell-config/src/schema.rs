@@ -937,6 +937,15 @@ pub struct UiProfile {
     /// waits in the queue. `1` means "one transfer at a time".
     #[serde(default = "default_sftp_max_parallel_transfers")]
     pub sftp_max_parallel_transfers: usize,
+    /// Whether the SFTP workspace shows the local directory pane. When false
+    /// only the remote pane is shown and downloads land in
+    /// [`Self::sftp_download_directory`] (or the system Downloads folder).
+    #[serde(default = "default_true")]
+    pub sftp_show_local_directory: bool,
+    /// Default local directory for SFTP downloads while the local pane is
+    /// hidden. `None` (or an empty value) uses the system Downloads folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_download_directory: Option<String>,
 }
 
 impl Default for UiProfile {
@@ -966,6 +975,8 @@ impl Default for UiProfile {
             mcp_control_user_connections: false,
             mcp_auto_approve_control: false,
             sftp_max_parallel_transfers: default_sftp_max_parallel_transfers(),
+            sftp_show_local_directory: true,
+            sftp_download_directory: None,
         }
     }
 }
@@ -3006,6 +3017,37 @@ external_editor = "code"
         let reparsed = ConfigDocument::from_toml_str(&serialized).expect("reparse");
         assert_eq!(reparsed.ui, document.ui);
         assert_eq!(reparsed.sftp, document.sftp);
+    }
+
+    #[test]
+    fn sftp_local_directory_visibility_and_download_directory_round_trip() {
+        let defaulted = ConfigDocument::from_toml_str("schema_version = 2\n").expect("parse");
+        assert!(defaulted.ui.sftp_show_local_directory);
+        assert_eq!(defaulted.ui.sftp_download_directory, None);
+        assert!(UiProfile::default().sftp_show_local_directory);
+        assert_eq!(UiProfile::default().sftp_download_directory, None);
+
+        let document = ConfigDocument::from_toml_str(
+            r#"
+schema_version = 2
+
+[ui]
+sftp_show_local_directory = false
+sftp_download_directory = "D:\\Downloads\\yshell"
+"#,
+        )
+        .expect("parse");
+        assert!(!document.ui.sftp_show_local_directory);
+        assert_eq!(
+            document.ui.sftp_download_directory.as_deref(),
+            Some("D:\\Downloads\\yshell")
+        );
+
+        let serialized = document.to_toml_string().expect("serialize");
+        assert!(serialized.contains("sftp_show_local_directory = false"));
+        assert!(serialized.contains("sftp_download_directory = "));
+        let reparsed = ConfigDocument::from_toml_str(&serialized).expect("reparse");
+        assert_eq!(reparsed.ui, document.ui);
     }
 
     #[test]

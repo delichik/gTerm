@@ -2274,16 +2274,24 @@ impl ShellView {
             .occlude()
             .flex()
             .flex_col()
-            .w(px(760.0))
-            .h(px(640.0))
             .max_w_full()
             .max_h_full()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.overlay_bg)
-            .shadow_lg()
             .overflow_hidden()
+            // Task-86 follow-up: the native Folder Editor window is a
+            // full-page surface (OS titlebar only — no scrim moat, fixed
+            // 760×640 card, inner header/× or rounded shadow frame).
+            .when(self.tool_kind.is_some(), |el| {
+                el.size_full().bg(theme.window_bg)
+            })
+            .when(self.tool_kind.is_none(), |el| {
+                el.w(px(760.0))
+                    .h(px(640.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.overlay_bg)
+                    .shadow_lg()
+            })
             // Clicks inside the card (fields, segments, buttons) must never
             // count as a scrim click. Button listeners run first in the bubble
             // phase; this then stops the event before it reaches the scrim.
@@ -2299,10 +2307,22 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .child(header)
+            .when(self.tool_kind.is_none(), |el| el.child(header))
             .child(body)
             .child(footer);
 
+        if self.tool_kind.is_some() {
+            return Some(
+                div()
+                    .id("folder-editor-layer")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .bg(theme.window_bg)
+                    .child(card),
+            );
+        }
         let layer = div()
             .id("folder-editor-layer")
             .occlude()

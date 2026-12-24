@@ -47,20 +47,23 @@
 //! | Open SFTP | `open_selected_saved_session_sftp([])` (manager closes so the SFTP tab is visible) |
 //! | Close / × / Esc / scrim | none: local `open = false` |
 //!
-//! ## Session actions (Stage D / S6 parity)
+//! ## Context menus
 //!
-//! Edit / Duplicate / Delete / Open SFTP mirror the Slint
-//! `SessionManagerWindow` footer actions. They target the **Host-selected**
-//! saved session (`session_tree` row with `kind == "session"` and
-//! `selected == true`); they are disabled while no session is selected or
-//! while a Host call is in flight, and the action row explains why. The Host
-//! calls are the existing `*_selected_saved_session*` methods — the view
-//! never edits, copies or removes rows optimistically. Delete opens a local
-//! confirmation card first; only the explicit red Delete button dispatches
-//! the Host call (Enter / Space never confirm, Esc cancels back to the
-//! manager). Duplicate and Delete keep a local pending guard that resolves
-//! when the Host projection changes (tree, status) or after
-//! [`SESSION_ACTION_TIMEOUT`], with an honest timeout notice.
+//! Row-level actions live in local right-click menus (never a toolbar strip):
+//! session rows offer Connect / Open in New Tab / Edit Session / Rename /
+//! Duplicate / Open SFTP / Delete; folder rows offer New Session Here /
+//! New Folder… / Rename… / Delete… / Edit Folder Defaults…; the blank list
+//! area offers New Session / New Folder… / Expand All / Collapse All /
+//! Refresh. Right-click selects the row first through the existing Host
+//! select flow. Actions reuse the existing `ShellAction`s / Host calls and
+//! the local pending guards; Delete opens the existing confirmation layer
+//! (only the explicit red button dispatches the Host call). The menu is a pure
+//! opacity fade (`fade_popup_in` 140 ms, no travel); closing keeps a
+//! non-interactive ghost snapshot that fades out over `CLOSE_MS` (110 ms) and
+//! is dropped by a stale-safe timer. Esc closes only the menu, a left/right
+//! click on the transparent scrim closes it, and every key is swallowed while
+//! it is open. The toolbar keeps search plus icon-only New Session / New
+//! Folder buttons with tooltips.
 //!
 //! ## Keyboard (modal — every keydown is consumed)
 //!
@@ -75,10 +78,9 @@
 //!   `activate_saved_session_tree_node` and the manager stays open; a session
 //!   connects (Host selects + opens it in a tab) and the manager closes.
 //! * Tab / Shift+Tab walk every rendered, enabled stop in visual order:
-//!   search → clear × (when non-empty) → Refresh → Expand all → Collapse all
-//!   → New Session → New Folder → Rename → Edit → Duplicate → Delete → Open
-//!   SFTP → row list → Close → Connect → Connect All (wrap; disabled/hidden
-//!   stops are skipped). Space / Enter activate the focused button; in the
+//!   search → clear × (when non-empty) → New Session → New Folder → row list
+//!   → Connect → Connect All → Close (wrap; disabled/hidden stops are
+//!   skipped). Space / Enter activate the focused button; in the
 //!   delete-confirmation card Tab cycles Cancel ↔ Delete and Enter / Space
 //!   activate the focused button (default Cancel never deletes).
 //! * Esc closes the manager; a left click on the scrim closes it; clicks
@@ -93,6 +95,7 @@ use gpui::{
 use yshell_gpui_wire::projection::SavedSessionStatusRow;
 use yshell_gpui_wire::ShellProjection;
 
+use super::accessibility;
 use super::i18n;
 use super::icons;
 use super::shell::ShellView;
@@ -103,10 +106,12 @@ use crate::terminal_input::quick_connect_prefer_text;
 
 /// Dialog title / accessible name.
 pub const SESSIONS_MANAGER_TITLE: &str = "Sessions Manager";
-/// Card width in logical pixels (960-like manager).
-const MANAGER_CARD_WIDTH: f32 = 960.0;
-/// Card height in logical pixels (680-like manager); clamps to the window.
-const MANAGER_CARD_HEIGHT: f32 = 680.0;
+/// Card width in logical pixels (960-like manager). The native Sessions Manager
+/// window is exactly this size: full-bleed content with the same 16 px padding.
+pub(crate) const MANAGER_CARD_WIDTH: f32 = 960.0;
+/// Card height in logical pixels (680-like manager); clamps to the window. The
+/// native Sessions Manager window is exactly this size (full-bleed).
+pub(crate) const MANAGER_CARD_HEIGHT: f32 = 680.0;
 /// How long a `connect_all_saved_sessions` Host call may stay in flight
 /// before the local pending guard clears with an honest notice.
 pub const CONNECT_ALL_TIMEOUT: Duration = Duration::from_secs(6);
@@ -128,6 +133,8 @@ fn manager_tr(en: &'static str) -> &'static str {
     match en {
         "Sessions Manager" => "会话管理器",
         "Sessions Manager..." => "会话管理器…",
+        "No saved sessions yet." => "还没有保存的会话。",
+        "↑/↓ select · Enter connect · Esc close" => "↑/↓ 选择 · Enter 连接 · Esc 关闭",
         "Connect All did not complete. Try again." => "全部连接未完成，请重试。",
         "No sessions match the search." => "没有匹配搜索的已保存会话。",
         "Up/Down select · Enter connect · Tab search/list · Esc close" => {
@@ -157,6 +164,10 @@ fn manager_tr(en: &'static str) -> &'static str {
         "The action did not complete. Try again." => "操作未完成，请重试。",
         "Working…" => "处理中…",
         "Clear" => "清除",
+        "The folder no longer exists." => "文件夹已不存在。",
+        "Delete folder `{0}` and everything inside it? This cannot be undone." => {
+            "删除文件夹 `{0}` 及其中的所有内容？此操作无法撤销。"
+        }
         _ => i18n::t(en),
     }
 }
@@ -438,6 +449,17 @@ pub fn sessions_manager_delete_action() -> ShellAction {
     manager_ui_call("delete_selected_saved_session", vec![])
 }
 
+/// Delete one confirmed saved folder (and everything inside it):
+/// `delete_saved_folder([id])` — the same Host call the shell's
+/// `DeleteFolderPrompt` confirmation uses. Only dispatched after the explicit
+/// red Delete button in the manager's local confirmation card.
+pub fn sessions_manager_delete_folder_action(folder_id: &str) -> ShellAction {
+    manager_ui_call(
+        "delete_saved_folder",
+        vec![HostArg::Str(folder_id.to_owned())],
+    )
+}
+
 /// Open the Host-selected saved session as an SFTP tab:
 /// `open_selected_saved_session_sftp([])`.
 pub fn sessions_manager_open_sftp_action() -> ShellAction {
@@ -476,22 +498,13 @@ pub enum SessionsManagerFocus {
     List,
     /// The inline clear-search `×` (only while the query is non-empty).
     ClearSearch,
-    /// Toolbar icon buttons / buttons.
-    Refresh,
-    ExpandAll,
-    CollapseAll,
+    /// Toolbar icon buttons (New Session / New Folder).
     NewSession,
     NewFolder,
-    /// Session action row (only while enabled for the selected row).
-    Rename,
-    Edit,
-    Duplicate,
-    Delete,
-    OpenSftp,
     /// Footer buttons.
-    Close,
     Connect,
     ConnectAll,
+    Close,
 }
 
 impl SessionsManagerFocus {
@@ -510,10 +523,6 @@ impl SessionsManagerFocus {
 pub struct SessionsManagerTabScope {
     /// Clear-search `×` is rendered (query non-empty).
     pub clear_search: bool,
-    /// Rename is enabled for the cursor row.
-    pub rename: bool,
-    /// Edit / Duplicate / Delete / Open SFTP are enabled.
-    pub actions: bool,
     /// The list has at least one row.
     pub list: bool,
     /// Connect is enabled (a cursor target exists, no pending call).
@@ -523,23 +532,15 @@ pub struct SessionsManagerTabScope {
 }
 
 /// Tab order of every manager stop before optional/disabled filtering.
-pub const SESSIONS_MANAGER_TAB_ORDER: [SessionsManagerFocus; 16] = [
+pub const SESSIONS_MANAGER_TAB_ORDER: [SessionsManagerFocus; 8] = [
     SessionsManagerFocus::Search,
     SessionsManagerFocus::ClearSearch,
-    SessionsManagerFocus::Refresh,
-    SessionsManagerFocus::ExpandAll,
-    SessionsManagerFocus::CollapseAll,
     SessionsManagerFocus::NewSession,
     SessionsManagerFocus::NewFolder,
-    SessionsManagerFocus::Rename,
-    SessionsManagerFocus::Edit,
-    SessionsManagerFocus::Duplicate,
-    SessionsManagerFocus::Delete,
-    SessionsManagerFocus::OpenSftp,
     SessionsManagerFocus::List,
-    SessionsManagerFocus::Close,
     SessionsManagerFocus::Connect,
     SessionsManagerFocus::ConnectAll,
+    SessionsManagerFocus::Close,
 ];
 
 /// The stops offered in the current projection, in visual order.
@@ -549,18 +550,10 @@ pub fn sessions_manager_tab_stops(scope: SessionsManagerTabScope) -> Vec<Session
         .copied()
         .filter(|stop| match stop {
             SessionsManagerFocus::Search
-            | SessionsManagerFocus::Refresh
-            | SessionsManagerFocus::ExpandAll
-            | SessionsManagerFocus::CollapseAll
             | SessionsManagerFocus::NewSession
             | SessionsManagerFocus::NewFolder
             | SessionsManagerFocus::Close => true,
             SessionsManagerFocus::ClearSearch => scope.clear_search,
-            SessionsManagerFocus::Rename => scope.rename,
-            SessionsManagerFocus::Edit
-            | SessionsManagerFocus::Duplicate
-            | SessionsManagerFocus::Delete
-            | SessionsManagerFocus::OpenSftp => scope.actions,
             SessionsManagerFocus::List => scope.list,
             SessionsManagerFocus::Connect => scope.connect,
             SessionsManagerFocus::ConnectAll => scope.connect_all,
@@ -622,6 +615,7 @@ struct ConnectAllPending {
 pub enum SessionActionKind {
     Duplicate,
     Delete,
+    DeleteFolder,
     Rename,
 }
 
@@ -630,6 +624,20 @@ pub enum SessionActionKind {
 pub struct ConfirmDeleteSession {
     pub session_id: String,
     pub label: String,
+}
+
+/// The saved folder awaiting the local destructive delete confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmDeleteFolder {
+    pub folder_id: String,
+    pub label: String,
+}
+
+/// Which destructive confirmation card the manager currently shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteConfirmTarget {
+    Session(ConfirmDeleteSession),
+    Folder(ConfirmDeleteFolder),
 }
 
 /// Inline rename draft for one saved session / non-root folder row. Local
@@ -642,6 +650,26 @@ pub struct InlineRename {
     pub text: String,
     /// Caret + selection of the rename draft (char indices into `text`).
     pub caret: Caret,
+}
+
+/// Which row (or blank area) a Sessions Manager context menu targets. The
+/// menu is view-local; it only remembers the row id so a fresh Host
+/// projection can never make an action hit a different row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionsManagerRowMenuKind {
+    Session { id: String, label: String },
+    Folder { id: String, label: String },
+    Blank,
+}
+
+/// Local right-click menu state: target + window-space anchor (rounded
+/// pixels). The menu is a pure opacity fade (see `motion::fade_popup_in` /
+/// `motion::fade_popup_out`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionsManagerRowMenu {
+    pub kind: SessionsManagerRowMenuKind,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -681,10 +709,24 @@ pub struct SessionsManagerState {
     /// Local destructive confirmation for deleting the Host-selected saved
     /// session. `Some` while the confirmation card owns the manager.
     pub confirm_delete: Option<ConfirmDeleteSession>,
+    /// Local destructive confirmation for deleting a non-root saved folder.
+    pub confirm_delete_folder: Option<ConfirmDeleteFolder>,
     /// In-flight Duplicate / Delete Host call (double-dispatch guard + timeout).
     pending_action: Option<PendingSessionAction>,
     /// Inline rename draft (`Some` while a row name is being edited).
     pub rename: Option<InlineRename>,
+    /// Local right-click context menu (session / folder / blank). Closed by
+    /// Esc, an outside click or any action; never Host state.
+    pub row_menu: Option<SessionsManagerRowMenu>,
+    /// Snapshot of the row menu that just closed, kept only for the
+    /// `CLOSE_MS` opacity fade-out. `row_menu` is already `None`; the ghost is
+    /// non-interactive and never receives input.
+    pub row_menu_closing: Option<SessionsManagerRowMenu>,
+    /// Monotonic id for each row-menu fade-out (fresh animation key + stale
+    /// timer guard).
+    pub row_menu_close_serial: u64,
+    /// Serial whose detached `CLOSE_MS` cleanup timer is already armed.
+    pub row_menu_fade_armed: u64,
     /// Local transient notice (Connect All / session-action timeout, stale
     /// delete confirmation).
     pub notice: Option<String>,
@@ -703,14 +745,50 @@ impl Default for SessionsManagerState {
             cursor: None,
             connect_all_pending: None,
             confirm_delete: None,
+            confirm_delete_folder: None,
             pending_action: None,
             rename: None,
+            row_menu: None,
+            row_menu_closing: None,
+            row_menu_close_serial: 0,
+            row_menu_fade_armed: 0,
             notice: None,
         }
     }
 }
 
 impl SessionsManagerState {
+    /// Close the row menu logically while keeping its last geometry as the
+    /// non-interactive fade-out ghost for `CLOSE_MS`. Closing an already closed
+    /// menu does not restart the fade.
+    pub fn close_row_menu(&mut self) {
+        if let Some(menu) = self.row_menu.take() {
+            self.row_menu_close_serial = self.row_menu_close_serial.wrapping_add(1);
+            self.row_menu_closing = Some(menu);
+        }
+    }
+
+    /// Open the row menu for one row / blank area, replacing (and snapshotting
+    /// for its fade-out ghost) any menu that is already open.
+    pub fn open_row_menu(&mut self, menu: SessionsManagerRowMenu) {
+        self.close_row_menu();
+        self.row_menu = Some(menu);
+    }
+
+    /// Serial of the fade-out ghost whose `CLOSE_MS` deadline should be
+    /// armed, if any.
+    #[must_use]
+    pub fn row_menu_closing_serial(&self) -> Option<u64> {
+        self.row_menu_closing
+            .is_some()
+            .then_some(self.row_menu_close_serial)
+    }
+
+    /// Drop the fade-out ghost (deadline reached, reduce_motion or fresh open).
+    pub fn clear_row_menu_closing(&mut self) {
+        self.row_menu_closing = None;
+    }
+
     /// Open the manager seeded from the Host's current search query and tree.
     /// A fresh open clears stale pending markers and the timeout notice.
     pub fn open_seeded(&mut self, host_query: &str, tree: &[SessionTreeRow]) {
@@ -723,8 +801,11 @@ impl SessionsManagerState {
         self.cursor = initial_cursor(tree);
         self.connect_all_pending = None;
         self.confirm_delete = None;
+        self.confirm_delete_folder = None;
         self.pending_action = None;
         self.rename = None;
+        self.row_menu = None;
+        self.row_menu_closing = None;
         self.notice = None;
     }
 
@@ -735,8 +816,11 @@ impl SessionsManagerState {
         self.notice = None;
         self.connect_all_pending = None;
         self.confirm_delete = None;
+        self.confirm_delete_folder = None;
         self.pending_action = None;
         self.rename = None;
+        self.row_menu = None;
+        self.row_menu_closing = None;
     }
 
     /// Record that `query` is being committed to the Host.
@@ -806,6 +890,7 @@ impl SessionsManagerState {
         }
         self.notice = None;
         self.focus = SessionsManagerFocus::List;
+        self.close_row_menu();
         // Destructive Enter / Space never confirm until Tab explicitly moves
         // the ring from Cancel to Delete.
         self.delete_focus = DeleteConfirmFocus::Cancel;
@@ -821,6 +906,38 @@ impl SessionsManagerState {
     pub fn cancel_delete(&mut self) {
         if !self.delete_in_flight() {
             self.confirm_delete = None;
+        }
+    }
+
+    /// A folder delete is currently in flight (the confirmation card stays up
+    /// in its "Deleting…" state until the Host answers).
+    pub fn folder_delete_in_flight(&self) -> bool {
+        self.confirm_delete_folder.is_some()
+            && self.pending_action.as_ref().map(|pending| pending.kind)
+                == Some(SessionActionKind::DeleteFolder)
+    }
+
+    /// Open the local destructive confirmation for one non-root saved folder.
+    /// A Host call already in flight ignores the request.
+    pub fn request_delete_folder(&mut self, folder_id: &str, label: &str) {
+        if self.pending_action.is_some() {
+            return;
+        }
+        self.notice = None;
+        self.focus = SessionsManagerFocus::List;
+        self.close_row_menu();
+        self.delete_focus = DeleteConfirmFocus::Cancel;
+        self.confirm_delete_folder = Some(ConfirmDeleteFolder {
+            folder_id: folder_id.to_owned(),
+            label: label.to_owned(),
+        });
+    }
+
+    /// Cancel the folder delete confirmation. No Host call; an in-flight delete
+    /// cannot be recalled.
+    pub fn cancel_delete_folder(&mut self) {
+        if !self.folder_delete_in_flight() {
+            self.confirm_delete_folder = None;
         }
     }
 
@@ -841,6 +958,7 @@ impl SessionsManagerState {
             before_status: before_status.to_owned(),
             sent_at: now,
         });
+        self.close_row_menu();
         self.notice = None;
     }
 
@@ -870,10 +988,12 @@ impl SessionsManagerState {
             if answered {
                 self.pending_action = None;
                 self.confirm_delete = None;
+                self.confirm_delete_folder = None;
                 self.rename = None;
             } else if elapsed >= SESSION_ACTION_TIMEOUT {
                 self.pending_action = None;
                 self.confirm_delete = None;
+                self.confirm_delete_folder = None;
                 self.rename = None;
                 self.notice = Some(manager_tr(SESSION_ACTION_TIMEOUT_MESSAGE).to_owned());
             }
@@ -889,6 +1009,22 @@ impl SessionsManagerState {
                 self.connect_all_pending = None;
                 self.notice = Some(manager_tr(CONNECT_ALL_TIMEOUT_MESSAGE).to_owned());
             }
+        }
+        // A context menu only survives while its target row still exists and
+        // no Host dialog took over the manager.
+        let menu_stale = match self.row_menu.as_ref().map(|menu| &menu.kind) {
+            Some(SessionsManagerRowMenuKind::Session { id, .. })
+            | Some(SessionsManagerRowMenuKind::Folder { id, .. }) => {
+                !tree.iter().any(|row| &row.id == id)
+            }
+            Some(SessionsManagerRowMenuKind::Blank) | None => false,
+        };
+        if menu_stale
+            || self.confirm_delete.is_some()
+            || self.confirm_delete_folder.is_some()
+            || self.rename.is_some()
+        {
+            self.close_row_menu();
         }
         if !self.open {
             self.pending_query = None;
@@ -1095,6 +1231,31 @@ impl ShellView {
         cx.notify();
     }
 
+    /// Open the local right-click menu for a row (selecting that row first via
+    /// the existing Host select flow) or for the blank area (`row_index: None`).
+    fn sessions_manager_open_row_menu(
+        &mut self,
+        kind: SessionsManagerRowMenuKind,
+        row_index: Option<usize>,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sessions_manager.confirm_delete.is_some() || self.sessions_manager.rename.is_some()
+        {
+            return;
+        }
+        if let Some(index) = row_index {
+            self.sessions_manager_select_row(index, window, cx);
+        }
+        self.sessions_manager.open_row_menu(SessionsManagerRowMenu {
+            kind,
+            anchor_x: ev.position.x.as_f32().round() as i32,
+            anchor_y: ev.position.y.as_f32().round() as i32,
+        });
+        cx.notify();
+    }
+
     /// Mouse click on a row: folder = toggle (or activate on double click);
     /// session = select, or activate (connect) on double click.
     fn sessions_manager_click_row(
@@ -1181,25 +1342,11 @@ impl ShellView {
                 self.sessions_manager_activate_cursor(window, cx);
             }
             SessionsManagerFocus::ClearSearch => self.sessions_manager_clear_query(window, cx),
-            SessionsManagerFocus::Refresh => {
-                self.dispatch(ShellAction::RefreshSavedSessions, window, cx)
-            }
-            SessionsManagerFocus::ExpandAll => {
-                self.dispatch(ShellAction::ExpandAllSavedFolders, window, cx)
-            }
-            SessionsManagerFocus::CollapseAll => {
-                self.dispatch(ShellAction::CollapseAllSavedFolders, window, cx)
-            }
             SessionsManagerFocus::NewSession => self.sessions_manager_new_session(window, cx),
             SessionsManagerFocus::NewFolder => self.sessions_manager_new_folder(window, cx),
-            SessionsManagerFocus::Rename => self.sessions_manager_start_rename(cx),
-            SessionsManagerFocus::Edit => self.sessions_manager_edit_selected(window, cx),
-            SessionsManagerFocus::Duplicate => self.sessions_manager_duplicate_selected(window, cx),
-            SessionsManagerFocus::Delete => self.sessions_manager_request_delete_selected(cx),
-            SessionsManagerFocus::OpenSftp => self.sessions_manager_open_sftp_selected(window, cx),
-            SessionsManagerFocus::Close => self.close_sessions_manager(cx),
             SessionsManagerFocus::Connect => self.sessions_manager_connect_target(window, cx),
             SessionsManagerFocus::ConnectAll => self.sessions_manager_connect_all(window, cx),
+            SessionsManagerFocus::Close => self.close_sessions_manager(cx),
         }
     }
 
@@ -1251,33 +1398,163 @@ impl ShellView {
         self.dispatch(ShellAction::NewSession, window, cx);
     }
 
-    /// Edit the Host-selected saved session: the existing Host
-    /// `load_selected_saved_session_into_editor` call loads the profile into
-    /// the Host Session Editor. The manager closes locally so the Host-driven
-    /// editor modal is visible; nothing is opened optimistically (if the Host
-    /// rejects the call it reports the error in the status bar).
-    fn sessions_manager_edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !can_run_session_action(
-            &self.state.session_tree,
-            self.sessions_manager.action_pending(),
-        ) {
+    /// Close the local row context menu (Esc / outside click / action).
+    fn sessions_manager_close_row_menu(&mut self, cx: &mut Context<Self>) {
+        self.sessions_manager.close_row_menu();
+        cx.notify();
+    }
+
+    /// Arm the `CLOSE_MS` deadline for the row-menu fade-out ghost. The menu is
+    /// already logically closed (`row_menu` is `None`); this only drops the
+    /// non-interactive snapshot at the deadline. A new close gets a fresh
+    /// serial; `reduce_motion` drops the snapshot immediately.
+    fn sync_sessions_manager_menu_fade(&mut self, cx: &mut Context<Self>) {
+        let reduce_motion = self.state().settings.reduce_motion;
+        if reduce_motion {
+            self.sessions_manager.clear_row_menu_closing();
+            self.sessions_manager.row_menu_fade_armed = 0;
             return;
         }
-        self.dispatch(sessions_manager_edit_action(), window, cx);
+        let Some(serial) = self.sessions_manager.row_menu_closing_serial() else {
+            return;
+        };
+        if self.sessions_manager.row_menu_fade_armed == serial {
+            return;
+        }
+        self.sessions_manager.row_menu_fade_armed = serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::view::motion::close_duration())
+                .await;
+            this.update(cx, |this, cx| {
+                if this.sessions_manager.row_menu_closing_serial() == Some(serial) {
+                    this.sessions_manager.clear_row_menu_closing();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Close the local row menu and dispatch one of its non-row actions
+    /// (Refresh / Expand All / Collapse All / Edit Folder Defaults).
+    fn sessions_manager_menu_dispatch(
+        &mut self,
+        action: ShellAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions_manager.close_row_menu();
+        self.dispatch(action, window, cx);
+        cx.notify();
+    }
+
+    /// Whether a session row is still the one a context menu targets.
+    fn sessions_manager_menu_targets_session(&self, id: &str) -> bool {
+        self.state
+            .session_tree
+            .iter()
+            .any(|row| row.id == id && row.is_session())
+    }
+
+    /// Row-menu Connect: activate the right-clicked row and close the manager.
+    fn sessions_manager_menu_connect(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sessions_manager.connect_all_pending()
+            || self.sessions_manager.action_pending()
+            || !self.sessions_manager_menu_targets_session(id)
+        {
+            return;
+        }
+        self.sessions_manager.close_row_menu();
+        self.dispatch(sessions_manager_activate_action(id), window, cx);
         self.close_sessions_manager(cx);
     }
 
-    /// Duplicate the Host-selected saved session through
-    /// `duplicate_selected_saved_session`. The manager stays open with a local
-    /// pending guard; the Host selects the new copy and the next projection
-    /// shows it (never patched locally).
-    fn sessions_manager_duplicate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !can_run_session_action(
-            &self.state.session_tree,
-            self.sessions_manager.action_pending(),
-        ) {
+    /// Row-menu Open in New Tab: select the right-clicked row, then use the
+    /// existing Host `open_selected_saved_session_in_new_tab` action.
+    fn sessions_manager_menu_open_in_new_tab(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sessions_manager.connect_all_pending()
+            || self.sessions_manager.action_pending()
+            || !self.sessions_manager_menu_targets_session(id)
+        {
             return;
         }
+        self.sessions_manager.close_row_menu();
+        self.dispatch(
+            ShellAction::OpenSavedInNewTab { id: id.to_owned() },
+            window,
+            cx,
+        );
+        self.close_sessions_manager(cx);
+    }
+
+    /// Row-menu Edit: select the right-clicked row and load it into the Host
+    /// Session Editor (the manager closes so the editor is visible).
+    fn sessions_manager_menu_edit(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sessions_manager.connect_all_pending()
+            || self.sessions_manager.action_pending()
+            || !self.sessions_manager_menu_targets_session(id)
+        {
+            return;
+        }
+        self.sessions_manager.close_row_menu();
+        self.dispatch(
+            ShellAction::EditSavedSession { id: id.to_owned() },
+            window,
+            cx,
+        );
+        self.close_sessions_manager(cx);
+    }
+
+    /// Row-menu Rename: target the right-clicked row and start the existing
+    /// local inline-rename draft (committed only by Enter, never optimistically).
+    fn sessions_manager_menu_rename(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.sessions_manager.action_pending() || self.sessions_manager.connect_all_pending() {
+            return;
+        }
+        self.sessions_manager.close_row_menu();
+        if let Some(index) = self.state.session_tree.iter().position(|row| row.id == id) {
+            self.sessions_manager.cursor = Some(index);
+            self.sessions_manager_start_rename(cx);
+        }
+    }
+
+    /// Row-menu Duplicate: select the right-clicked row, keep the existing
+    /// local pending guard, then send `duplicate_selected_saved_session`.
+    fn sessions_manager_menu_duplicate(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sessions_manager.connect_all_pending()
+            || self.sessions_manager.action_pending()
+            || !self.sessions_manager_menu_targets_session(id)
+        {
+            return;
+        }
+        self.sessions_manager.close_row_menu();
+        self.dispatch(
+            ShellAction::SelectSavedSession { id: id.to_owned() },
+            window,
+            cx,
+        );
         self.sessions_manager.begin_action(
             SessionActionKind::Duplicate,
             &self.state.session_tree,
@@ -1288,17 +1565,179 @@ impl ShellView {
         cx.notify();
     }
 
-    /// Ask for the local destructive confirmation for the Host-selected saved
-    /// session. No Host call is sent until the explicit red Delete button is
-    /// clicked.
-    fn sessions_manager_request_delete_selected(&mut self, cx: &mut Context<Self>) {
-        if self.sessions_manager.action_pending() {
+    /// Row-menu Delete: select the right-clicked row, then open the existing
+    /// local destructive confirmation for that row. No Host delete is sent
+    /// until the explicit red Delete button is clicked.
+    fn sessions_manager_menu_delete(
+        &mut self,
+        id: &str,
+        label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sessions_manager.connect_all_pending()
+            || self.sessions_manager.action_pending()
+            || !self.sessions_manager_menu_targets_session(id)
+        {
             return;
         }
-        let Some((_, id, label)) = selected_session_row(&self.state.session_tree) else {
+        self.sessions_manager.close_row_menu();
+        self.dispatch(
+            ShellAction::SelectSavedSession { id: id.to_owned() },
+            window,
+            cx,
+        );
+        self.sessions_manager.request_delete(id, label);
+        cx.notify();
+    }
+
+    /// Row-menu Open SFTP: select the right-clicked row, then send the existing
+    /// `open_selected_saved_session_sftp` call and close the manager.
+    fn sessions_manager_menu_open_sftp(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sessions_manager.connect_all_pending()
+            || self.sessions_manager.action_pending()
+            || !self.sessions_manager_menu_targets_session(id)
+        {
+            return;
+        }
+        self.sessions_manager.close_row_menu();
+        self.dispatch(
+            ShellAction::SelectSavedSession { id: id.to_owned() },
+            window,
+            cx,
+        );
+        self.dispatch(sessions_manager_open_sftp_action(), window, cx);
+        self.close_sessions_manager(cx);
+    }
+
+    /// Folder-menu New Session Here: close the manager and ask the Host for the
+    /// Session Editor seeded with this folder.
+    fn sessions_manager_menu_new_session_here(
+        &mut self,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions_manager.close();
+        self.dispatch(
+            ShellAction::NewSessionHere {
+                folder_id: folder_id.to_owned(),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Folder-menu New Folder…: close the manager and open the existing local
+    /// folder-name prompt for a child of this folder.
+    fn sessions_manager_menu_new_folder_here(
+        &mut self,
+        folder_id: &str,
+        folder_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions_manager.close();
+        self.dispatch(
+            ShellAction::NewFolderIn {
+                parent_id: folder_id.to_owned(),
+                parent_name: folder_name.to_owned(),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Folder-menu Edit Folder Defaults…: Host `open_folder_editor([id])`. The
+    /// manager stays open; the Host projects the Folder Editor.
+    fn sessions_manager_menu_edit_folder_defaults(
+        &mut self,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions_manager.close_row_menu();
+        self.dispatch(
+            ShellAction::EditFolderDefaults {
+                folder_id: folder_id.to_owned(),
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Folder-menu Delete…: open the manager's local destructive confirmation
+    /// for this folder. Only its explicit red Delete button sends
+    /// `delete_saved_folder([id])`; the manager stays open in both in-shell and
+    /// native-window modes.
+    fn sessions_manager_menu_delete_folder(
+        &mut self,
+        folder_id: &str,
+        folder_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sessions_manager.connect_all_pending() || self.sessions_manager.action_pending() {
+            return;
+        }
+        if folder_id == "saved-sessions" {
+            return;
+        }
+        self.sessions_manager.close_row_menu();
+        self.sessions_manager
+            .request_delete_folder(folder_id, folder_name);
+        cx.notify();
+    }
+
+    /// Esc / Cancel on the folder delete confirmation: keep the folder and
+    /// return to the manager.
+    fn sessions_manager_cancel_delete_folder(&mut self, cx: &mut Context<Self>) {
+        self.sessions_manager.cancel_delete_folder();
+        cx.notify();
+    }
+
+    /// Explicit red Delete button on the folder confirmation: dispatch the
+    /// existing Host `delete_saved_folder([id])` call under the local pending
+    /// guard. The folder is only removed by the next Host projection.
+    fn sessions_manager_confirm_delete_folder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.sessions_manager.confirm_delete_folder.clone() else {
             return;
         };
-        self.sessions_manager.request_delete(&id, &label);
+        if self.sessions_manager.folder_delete_in_flight() {
+            return;
+        }
+        let still_present = self
+            .state
+            .session_tree
+            .iter()
+            .any(|row| row.id == pending.folder_id && row.is_folder());
+        if !still_present {
+            self.sessions_manager.cancel_delete_folder();
+            self.sessions_manager.notice =
+                Some(manager_tr("The folder no longer exists.").to_owned());
+            cx.notify();
+            return;
+        }
+        self.sessions_manager.begin_action(
+            SessionActionKind::DeleteFolder,
+            &self.state.session_tree,
+            &self.state.status.status_text,
+            Instant::now(),
+        );
+        self.dispatch(
+            sessions_manager_delete_folder_action(&pending.folder_id),
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -1337,20 +1776,6 @@ impl ShellView {
         );
         self.dispatch(sessions_manager_delete_action(), window, cx);
         cx.notify();
-    }
-
-    /// Open the Host-selected saved session as an SFTP tab
-    /// (`open_selected_saved_session_sftp`); the manager closes so the new tab
-    /// is visible. The two-column listing/connection is entirely Host-owned.
-    fn sessions_manager_open_sftp_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !can_run_session_action(
-            &self.state.session_tree,
-            self.sessions_manager.action_pending(),
-        ) {
-            return;
-        }
-        self.dispatch(sessions_manager_open_sftp_action(), window, cx);
-        self.close_sessions_manager(cx);
     }
 
     /// Start inline rename for the cursor / selected saved session or non-root
@@ -1494,24 +1919,51 @@ impl ShellView {
         let keystroke = &ev.keystroke;
         let modifiers = keystroke.modifiers;
 
+        // Local row context menu owns the keyboard while open: Esc closes only
+        // the menu (the manager and the Host selection stay), every other key
+        // is swallowed so it never reaches search, a row or the terminal.
+        if self.sessions_manager.row_menu.is_some() {
+            let plain_escape = !modifiers.control
+                && !modifiers.alt
+                && !modifiers.platform
+                && matches!(keystroke.key.as_str(), "escape" | "esc");
+            if plain_escape {
+                self.sessions_manager_close_row_menu(cx);
+            }
+            return true;
+        }
+
         // Destructive delete confirmation: Tab explicitly moves Cancel ↔
         // Delete; Enter / Space activate the focused button, so the default
         // Cancel never deletes and Delete only confirms after Tab moved the
         // ring onto it. Esc cancels back to the manager. While the Delete Host
         // call is in flight every key is swallowed; a pending Duplicate /
         // Rename keeps owning the keyboard too.
-        if self.sessions_manager.confirm_delete.is_some() || self.sessions_manager.action_pending()
-        {
-            // Delete-confirmation card: Tab cycles Cancel ↔ Delete. Enter /
-            // Space on the default Cancel keeps the session; the destructive
-            // action only runs after Tab explicitly moved the ring to Delete.
-            if self.sessions_manager.confirm_delete.is_some()
-                && !self.sessions_manager.delete_in_flight()
-            {
+        let session_confirm = self.sessions_manager.confirm_delete.is_some();
+        let folder_confirm = self.sessions_manager.confirm_delete_folder.is_some();
+        if session_confirm || folder_confirm || self.sessions_manager.action_pending() {
+            // Delete-confirmation card (session or folder): Tab cycles Cancel
+            // ↔ Delete. Enter / Space on the default Cancel keeps the item; the
+            // destructive action only runs after Tab explicitly moved the ring
+            // to Delete. In-flight deletes cannot be cancelled.
+            let confirm_editable = if session_confirm {
+                !self.sessions_manager.delete_in_flight()
+            } else if folder_confirm {
+                !self.sessions_manager.folder_delete_in_flight()
+            } else {
+                false
+            };
+            if confirm_editable {
                 let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
                 if plain {
                     match keystroke.key.as_str() {
-                        "escape" | "esc" => self.sessions_manager_cancel_delete(cx),
+                        "escape" | "esc" => {
+                            if session_confirm {
+                                self.sessions_manager_cancel_delete(cx);
+                            } else {
+                                self.sessions_manager_cancel_delete_folder(cx);
+                            }
+                        }
                         "tab" => {
                             self.sessions_manager.delete_focus =
                                 match self.sessions_manager.delete_focus {
@@ -1521,9 +1973,19 @@ impl ShellView {
                             cx.notify();
                         }
                         "enter" | "return" | "space" => match self.sessions_manager.delete_focus {
-                            DeleteConfirmFocus::Cancel => self.sessions_manager_cancel_delete(cx),
+                            DeleteConfirmFocus::Cancel => {
+                                if session_confirm {
+                                    self.sessions_manager_cancel_delete(cx);
+                                } else {
+                                    self.sessions_manager_cancel_delete_folder(cx);
+                                }
+                            }
                             DeleteConfirmFocus::Delete => {
-                                self.sessions_manager_confirm_delete(window, cx)
+                                if session_confirm {
+                                    self.sessions_manager_confirm_delete(window, cx);
+                                } else {
+                                    self.sessions_manager_confirm_delete_folder(window, cx);
+                                }
                             }
                         },
                         _ => {}
@@ -1536,9 +1998,11 @@ impl ShellView {
                 && !modifiers.platform
                 && matches!(keystroke.key.as_str(), "escape" | "esc");
             if is_escape {
-                if self.sessions_manager.confirm_delete.is_some() {
+                if session_confirm {
                     // No-op while the delete is in flight; cancels otherwise.
                     self.sessions_manager_cancel_delete(cx);
+                } else if folder_confirm {
+                    self.sessions_manager_cancel_delete_folder(cx);
                 } else {
                     self.close_sessions_manager(cx);
                 }
@@ -1726,12 +2190,8 @@ impl ShellView {
         // Which optional/disabled manager stops Tab may land on right now.
         let tree = self.state().session_tree.clone();
         let pending = self.sessions_manager.connect_all_pending();
-        let actions_working = pending || self.sessions_manager.action_pending();
         let scope = SessionsManagerTabScope {
             clear_search: !self.sessions_manager.query.is_empty(),
-            rename: !actions_working
-                && renameable_row(&tree, self.sessions_manager.cursor).is_some(),
-            actions: can_run_session_action(&tree, actions_working),
             list: !tree.is_empty(),
             connect: target_session_id(&tree, self.sessions_manager.cursor).is_some() && !pending,
             connect_all: can_connect_all(&tree, pending),
@@ -1824,27 +2284,49 @@ impl ShellView {
         true
     }
 
-    /// Destructive delete confirmation card for the Sessions Manager. Shown
-    /// **instead of** the manager card while `confirm_delete` is set, so no
-    /// row/toolbar control can be clicked behind it. Only the explicit red
-    /// Delete button dispatches `delete_selected_saved_session([])`; Cancel /
-    /// Esc / backdrop return to the manager without a Host call. While the
-    /// call is in flight both buttons are disabled and the card says
-    /// "Deleting…" until the Host projection answers (or the timeout clears
-    /// it with an honest notice on the manager).
+    /// Destructive delete confirmation card for the Sessions Manager (saved
+    /// session or saved folder). Shown **instead of** the manager card while
+    /// `confirm_delete` / `confirm_delete_folder` is set, so no row/toolbar
+    /// control can be clicked behind it. Only the explicit red Delete button
+    /// dispatches the Host call (`delete_selected_saved_session([])` /
+    /// `delete_saved_folder([id])`); Cancel / Esc / backdrop return to the
+    /// manager without a Host call. While the call is in flight both buttons
+    /// are disabled and the card says "Deleting…" until the Host projection
+    /// answers (or the timeout clears it with an honest notice on the manager).
     fn sessions_manager_delete_overlay(
         &mut self,
         theme: &Theme,
-        confirm: &ConfirmDeleteSession,
+        confirm: DeleteConfirmTarget,
         pending: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let label = confirm.label.clone();
+        // Native Sessions Manager window: the destructive confirmation is a
+        // full-bleed page too (native titlebar only; no scrim/card around it).
+        let embedded = self.tool_kind.is_some();
         let delete_focus = self.sessions_manager.delete_focus;
-        let title = manager_tr("Delete Saved Session");
-        let warning =
-            manager_tr("Delete saved session `{0}`? This cannot be undone.").replace("{0}", &label);
-        let tabs_note = manager_tr("Open tabs for `{0}` are closed too.").replace("{0}", &label);
+        let is_session = matches!(&confirm, DeleteConfirmTarget::Session(_));
+        let (title, warning, note) = match &confirm {
+            DeleteConfirmTarget::Session(confirm) => {
+                let label = confirm.label.as_str();
+                (
+                    manager_tr("Delete Saved Session"),
+                    manager_tr("Delete saved session `{0}`? This cannot be undone.")
+                        .replace("{0}", label),
+                    manager_tr("Open tabs for `{0}` are closed too.").replace("{0}", label),
+                )
+            }
+            DeleteConfirmTarget::Folder(confirm) => {
+                let label = confirm.label.as_str();
+                (
+                    manager_tr("Delete Folder"),
+                    manager_tr(
+                        "Delete folder `{0}` and everything inside it? This cannot be undone.",
+                    )
+                    .replace("{0}", label),
+                    String::new(),
+                )
+            }
+        };
         let mut card = div()
             .id("sessions-manager-delete-card")
             .role(Role::Dialog)
@@ -1853,14 +2335,23 @@ impl ShellView {
             .flex()
             .flex_col()
             .gap_3()
-            .w(px(480.0))
-            .max_w_full()
+            .min_h_0()
             .p_4()
-            .rounded_lg()
-            .bg(theme.overlay_bg)
-            .border_1()
-            .border_color(theme.critical)
-            .shadow_lg()
+            .when(embedded, |el| {
+                el.size_full()
+                    .min_w_0()
+                    .bg(theme.window_bg)
+                    .overflow_y_scroll()
+            })
+            .when(!embedded, |el| {
+                el.w(px(480.0))
+                    .max_w_full()
+                    .rounded_lg()
+                    .bg(theme.overlay_bg)
+                    .border_1()
+                    .border_color(theme.critical)
+                    .shadow_lg()
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
@@ -1901,14 +2392,16 @@ impl ShellView {
                     .text_color(theme.text_primary)
                     .child(SharedString::from(warning)),
             )
-            .child(
-                div()
-                    .w_full()
-                    .whitespace_normal()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(tabs_note)),
-            )
+            .when(!note.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(note)),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -1944,7 +2437,13 @@ impl ShellView {
                     !pending && delete_focus == DeleteConfirmFocus::Cancel,
                     theme,
                     cx,
-                    |this, _window, cx| this.sessions_manager_cancel_delete(cx),
+                    move |this, _window, cx| {
+                        if is_session {
+                            this.sessions_manager_cancel_delete(cx);
+                        } else {
+                            this.sessions_manager_cancel_delete_folder(cx);
+                        }
+                    },
                 ))
                 .child(manager_danger_button(
                     "sessions-manager-confirm-delete",
@@ -1953,9 +2452,26 @@ impl ShellView {
                     !pending && delete_focus == DeleteConfirmFocus::Delete,
                     theme,
                     cx,
-                    |this, window, cx| this.sessions_manager_confirm_delete(window, cx),
+                    move |this, window, cx| {
+                        if is_session {
+                            this.sessions_manager_confirm_delete(window, cx);
+                        } else {
+                            this.sessions_manager_confirm_delete_folder(window, cx);
+                        }
+                    },
                 )),
         );
+
+        if embedded {
+            return div()
+                .id("sessions-manager-delete-fullbleed")
+                .occlude()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(theme.window_bg)
+                .child(card);
+        }
 
         div()
             .id("sessions-manager-delete-scrim")
@@ -1969,9 +2485,13 @@ impl ShellView {
             .bg(theme.scrim)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, _window, cx| {
+                cx.listener(move |this, _ev, _window, cx| {
                     cx.stop_propagation();
-                    this.sessions_manager_cancel_delete(cx);
+                    if is_session {
+                        this.sessions_manager_cancel_delete(cx);
+                    } else {
+                        this.sessions_manager_cancel_delete_folder(cx);
+                    }
                 }),
             )
             .on_mouse_down(
@@ -1996,6 +2516,13 @@ impl ShellView {
         if !self.sessions_manager.open {
             return None;
         }
+        // Arm (or clear) the fade-out ghost's deadline before snapshotting the
+        // state for this frame.
+        self.sync_sessions_manager_menu_fade(cx);
+        // Native Sessions Manager window: full-bleed content, native titlebar is
+        // the only titlebar (no inner title/×, no scrim, no rounded card/shadow/
+        // black surround). The in-shell fallback keeps the centered card.
+        let embedded = self.tool_kind.is_some();
         let tree = self.state.session_tree.clone();
         let view = self.state.sessions_manager.clone();
         let query = self.sessions_manager.query.clone();
@@ -2011,18 +2538,26 @@ impl ShellView {
         if let Some(confirm) = self.sessions_manager.confirm_delete.clone() {
             return Some(self.sessions_manager_delete_overlay(
                 theme,
-                &confirm,
+                DeleteConfirmTarget::Session(confirm),
                 self.sessions_manager.delete_in_flight(),
                 cx,
             ));
         }
+        if let Some(confirm) = self.sessions_manager.confirm_delete_folder.clone() {
+            return Some(self.sessions_manager_delete_overlay(
+                theme,
+                DeleteConfirmTarget::Folder(confirm),
+                self.sessions_manager.folder_delete_in_flight(),
+                cx,
+            ));
+        }
         let action_pending = self.sessions_manager.action_pending();
-        let selected_row = selected_session_row(&tree);
-        let actions_working = pending || action_pending;
-        let action_enabled = can_run_session_action(&tree, actions_working);
         let rename = self.sessions_manager.rename.clone();
         let query_caret = self.sessions_manager.query_caret;
-        let rename_enabled = !actions_working && renameable_row(&tree, cursor).is_some();
+        let row_menu = self.sessions_manager.row_menu.clone();
+        let row_menu_closing = self.sessions_manager.row_menu_closing.clone();
+        let row_menu_close_serial = self.sessions_manager.row_menu_close_serial;
+        let reduce_motion = self.state.settings.reduce_motion;
 
         // --- Header ----------------------------------------------------------
         let header = div()
@@ -2213,6 +2748,9 @@ impl ShellView {
                 )
             });
 
+        // Toolbar: search + global create actions only (icon + tooltip). Row
+        // actions live in each row's right-click menu; Refresh / Expand /
+        // Collapse live in the blank-area right-click menu.
         let toolbar = div()
             .id("sessions-manager-toolbar")
             .flex()
@@ -2223,140 +2761,23 @@ impl ShellView {
             .flex_none()
             .child(field)
             .child(manager_icon_button(
-                "sessions-manager-refresh",
-                "refresh",
-                "Refresh saved sessions",
-                focus == SessionsManagerFocus::Refresh,
-                theme,
-                cx,
-                |this, window, cx| {
-                    this.dispatch(ShellAction::RefreshSavedSessions, window, cx);
-                },
-            ))
-            .child(manager_icon_button(
-                "sessions-manager-expand-all",
-                "chevron-down",
-                "Expand all folders",
-                focus == SessionsManagerFocus::ExpandAll,
-                theme,
-                cx,
-                |this, window, cx| {
-                    this.dispatch(ShellAction::ExpandAllSavedFolders, window, cx);
-                },
-            ))
-            .child(manager_icon_button(
-                "sessions-manager-collapse-all",
-                "chevron-right",
-                "Collapse all folders",
-                focus == SessionsManagerFocus::CollapseAll,
-                theme,
-                cx,
-                |this, window, cx| {
-                    this.dispatch(ShellAction::CollapseAllSavedFolders, window, cx);
-                },
-            ))
-            .child(manager_button(
                 "sessions-manager-new-session",
+                "plus",
                 "New Session",
-                false,
-                true,
                 focus == SessionsManagerFocus::NewSession,
                 theme,
                 cx,
                 |this, window, cx| this.sessions_manager_new_session(window, cx),
             ))
-            .child(manager_button(
+            .child(manager_icon_button(
                 "sessions-manager-new-folder",
+                "folder",
                 "New Folder",
-                false,
-                true,
                 focus == SessionsManagerFocus::NewFolder,
                 theme,
                 cx,
                 |this, window, cx| this.sessions_manager_new_folder(window, cx),
             ));
-
-        // --- Session actions: Edit / Duplicate / Delete / Open SFTP ---------
-        // All four mirror the Slint `SessionManagerWindow` footer actions and
-        // target the Host-selected saved session. Disabled until a session
-        // row is selected (or while a Host call is in flight) with an honest
-        // inline hint instead of a dead control.
-        let action_hint: String = match (&selected_row, actions_working) {
-            (Some((_, _, label)), false) => {
-                format!("{} {}", manager_tr("Selected:"), label)
-            }
-            (Some(_), true) => manager_tr("Working…").to_owned(),
-            (None, _) => manager_tr(
-                "Select a saved session to edit, rename, duplicate, delete or open SFTP.",
-            )
-            .to_owned(),
-        };
-        let action_row = div()
-            .id("sessions-manager-actions")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .child(manager_button(
-                "sessions-manager-rename",
-                "Rename",
-                false,
-                rename_enabled,
-                rename_enabled && focus == SessionsManagerFocus::Rename,
-                theme,
-                cx,
-                |this, _window, cx| this.sessions_manager_start_rename(cx),
-            ))
-            .child(manager_button(
-                "sessions-manager-edit",
-                "Edit",
-                false,
-                action_enabled,
-                action_enabled && focus == SessionsManagerFocus::Edit,
-                theme,
-                cx,
-                |this, window, cx| this.sessions_manager_edit_selected(window, cx),
-            ))
-            .child(manager_button(
-                "sessions-manager-duplicate",
-                "Duplicate",
-                false,
-                action_enabled,
-                action_enabled && focus == SessionsManagerFocus::Duplicate,
-                theme,
-                cx,
-                |this, window, cx| this.sessions_manager_duplicate_selected(window, cx),
-            ))
-            .child(manager_danger_button(
-                "sessions-manager-delete",
-                "Delete",
-                action_enabled,
-                action_enabled && focus == SessionsManagerFocus::Delete,
-                theme,
-                cx,
-                |this, _window, cx| this.sessions_manager_request_delete_selected(cx),
-            ))
-            .child(manager_button(
-                "sessions-manager-open-sftp",
-                "Open SFTP",
-                false,
-                action_enabled,
-                action_enabled && focus == SessionsManagerFocus::OpenSftp,
-                theme,
-                cx,
-                |this, window, cx| this.sessions_manager_open_sftp_selected(window, cx),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(action_hint)),
-            );
 
         // --- Rows ------------------------------------------------------------
         let mut list = div()
@@ -2391,16 +2812,26 @@ impl ShellView {
                     this.dispatch(sessions_manager_clear_selection_action(), window, cx);
                     cx.notify();
                 }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.sessions_manager_open_row_menu(
+                        SessionsManagerRowMenuKind::Blank,
+                        None,
+                        ev,
+                        window,
+                        cx,
+                    );
+                }),
             );
 
         if tree.is_empty() {
-            let (title, detail) = if !query.trim().is_empty() {
-                (
-                    "No sessions match the search.",
-                    manager_tr("No saved sessions matched `{0}`.").replace("{0}", query.trim()),
-                )
+            let title = if !query.trim().is_empty() {
+                "No sessions match the search."
             } else {
-                ("No saved sessions yet.", String::new())
+                "No saved sessions yet."
             };
             list = list.child(
                 div()
@@ -2410,22 +2841,14 @@ impl ShellView {
                     .min_h_0()
                     .items_center()
                     .justify_center()
-                    .gap_1()
                     .p_4()
                     .text_center()
                     .child(
                         div()
+                            .whitespace_normal()
                             .text_color(theme.text_secondary)
                             .child(manager_tr(title)),
-                    )
-                    .when(!detail.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(detail)),
-                        )
-                    }),
+                    ),
             );
         } else {
             for (index, row) in tree.iter().enumerate() {
@@ -2445,6 +2868,8 @@ impl ShellView {
                     let expanded = row.expanded;
                     let a11y_expand_id = row_id.clone();
                     let a11y_collapse_id = row_id.clone();
+                    let menu_id = row_id.clone();
+                    let menu_label = label.clone();
                     list = list.child(
                         div()
                             .id(SharedString::from(format!("sessions-manager-row-{index}")))
@@ -2478,6 +2903,22 @@ impl ShellView {
                                     this.sessions_manager_click_row(
                                         row_index,
                                         ev.click_count >= 2,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.sessions_manager_open_row_menu(
+                                        SessionsManagerRowMenuKind::Folder {
+                                            id: menu_id.clone(),
+                                            label: menu_label.clone(),
+                                        },
+                                        Some(row_index),
+                                        ev,
                                         window,
                                         cx,
                                     );
@@ -2604,6 +3045,8 @@ impl ShellView {
                 } else {
                     theme.text_secondary
                 };
+                let menu_id = row_id.clone();
+                let menu_label = label.clone();
                 let item = div()
                     .id(SharedString::from(format!("sessions-manager-row-{index}")))
                     // E4c: selectable session row -> ListItem (UIA SelectionItem).
@@ -2634,6 +3077,22 @@ impl ShellView {
                             this.sessions_manager_click_row(
                                 row_index,
                                 ev.click_count >= 2,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.sessions_manager_open_row_menu(
+                                SessionsManagerRowMenuKind::Session {
+                                    id: menu_id.clone(),
+                                    label: menu_label.clone(),
+                                },
+                                Some(row_index),
+                                ev,
                                 window,
                                 cx,
                             );
@@ -2761,6 +3220,7 @@ impl ShellView {
             summary_row = summary_row.child(
                 div()
                     .w_full()
+                    .whitespace_normal()
                     .text_xs()
                     .text_color(theme.text_secondary)
                     .child(SharedString::from(summary)),
@@ -2771,9 +3231,7 @@ impl ShellView {
             .flex_none()
             .text_xs()
             .text_color(theme.text_muted)
-            .child(manager_tr(
-                "Up/Down select · Enter connect · Tab search/list · Esc close",
-            ));
+            .child(manager_tr("↑/↓ select · Enter connect · Esc close"));
 
         // --- Footer -----------------------------------------------------------
         let footer = div()
@@ -2784,16 +3242,6 @@ impl ShellView {
             .gap_2()
             .w_full()
             .flex_none()
-            .child(manager_button(
-                "sessions-manager-close",
-                "Close",
-                false,
-                true,
-                focus == SessionsManagerFocus::Close,
-                theme,
-                cx,
-                |this, _window, cx| this.close_sessions_manager(cx),
-            ))
             .child(
                 div()
                     .flex()
@@ -2821,7 +3269,17 @@ impl ShellView {
                         cx,
                         |this, window, cx| this.sessions_manager_connect_all(window, cx),
                     )),
-            );
+            )
+            .child(manager_button(
+                "sessions-manager-close",
+                "Close",
+                false,
+                true,
+                focus == SessionsManagerFocus::Close,
+                theme,
+                cx,
+                |this, _window, cx| this.close_sessions_manager(cx),
+            ));
 
         // --- Card + scrim -----------------------------------------------------
         let card = div()
@@ -2832,18 +3290,26 @@ impl ShellView {
             .flex()
             .flex_col()
             .gap_3()
-            .w(px(MANAGER_CARD_WIDTH))
-            .h(px(MANAGER_CARD_HEIGHT))
-            .max_w_full()
-            .max_h_full()
             .min_h_0()
             .p_4()
-            .rounded_lg()
-            .bg(theme.overlay_bg)
-            .border_1()
-            .border_color(theme.menu_border)
-            .shadow_lg()
-            .overflow_hidden()
+            .when(embedded, |el| {
+                el.size_full()
+                    .min_w_0()
+                    .bg(theme.window_bg)
+                    .overflow_hidden()
+            })
+            .when(!embedded, |el| {
+                el.w(px(MANAGER_CARD_WIDTH))
+                    .h(px(MANAGER_CARD_HEIGHT))
+                    .max_w_full()
+                    .max_h_full()
+                    .rounded_lg()
+                    .bg(theme.overlay_bg)
+                    .border_1()
+                    .border_color(theme.menu_border)
+                    .shadow_lg()
+                    .overflow_hidden()
+            })
             // Button/row listeners run first in the bubble phase; this handler
             // then stops the event before it reaches the scrim's close click.
             .on_mouse_down(
@@ -2858,13 +3324,55 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .child(header)
+            // Native window: the title lives in the OS titlebar and the close
+            // affordance is the native OS ×; never duplicate them in content.
+            .when(!embedded, |el| el.child(header))
             .child(toolbar)
-            .child(action_row)
             .child(list)
             .child(summary_row)
             .child(hint)
             .child(footer);
+
+        if embedded {
+            let mut root = div()
+                .id("sessions-manager-fullbleed")
+                .occlude()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(theme.window_bg)
+                .child(card);
+            // Fade-out ghost of the row menu that just closed: card only (no
+            // scrim / listeners / occluder / a11y), pure opacity 1 → 0 over
+            // CLOSE_MS, painted below any newly opened menu.
+            if let Some(closing) = row_menu_closing.as_ref() {
+                if !reduce_motion {
+                    root = root.child(self.sessions_manager_row_menu(
+                        closing,
+                        pending,
+                        action_pending,
+                        theme,
+                        reduce_motion,
+                        Some(row_menu_close_serial),
+                        cx,
+                    ));
+                }
+            }
+            if let Some(menu) = row_menu.as_ref() {
+                let menu_scrim = manager_menu_scrim(cx);
+                let menu_card = self.sessions_manager_row_menu(
+                    menu,
+                    pending,
+                    action_pending,
+                    theme,
+                    reduce_motion,
+                    None,
+                    cx,
+                );
+                root = root.child(menu_scrim).child(menu_card);
+            }
+            return Some(root);
+        }
 
         let scrim = div()
             .id("sessions-manager-scrim")
@@ -2893,7 +3401,357 @@ impl ShellView {
             )
             .child(card);
 
-        Some(scrim)
+        let mut root = scrim;
+        if let Some(closing) = row_menu_closing.as_ref() {
+            if !reduce_motion {
+                root = root.child(self.sessions_manager_row_menu(
+                    closing,
+                    pending,
+                    action_pending,
+                    theme,
+                    reduce_motion,
+                    Some(row_menu_close_serial),
+                    cx,
+                ));
+            }
+        }
+        if let Some(menu) = row_menu.as_ref() {
+            let menu_scrim = manager_menu_scrim(cx);
+            let menu_card = self.sessions_manager_row_menu(
+                menu,
+                pending,
+                action_pending,
+                theme,
+                reduce_motion,
+                None,
+                cx,
+            );
+            root = root.child(menu_scrim).child(menu_card);
+        }
+
+        Some(root)
+    }
+
+    /// Floating row/folder/blank context menu.
+    ///
+    /// `closing_serial == None` builds the live menu: occluder, row listeners
+    /// and a 140 ms pure-opacity fade-in. `Some(serial)` builds the
+    /// non-interactive fade-out ghost of a logically closed menu: same
+    /// visuals, no occluder / listeners / accessibility nodes, fading opacity
+    /// 1 → 0 over `CLOSE_MS` with a fresh animation key per close.
+    #[allow(clippy::too_many_arguments)]
+    fn sessions_manager_row_menu(
+        &self,
+        menu: &SessionsManagerRowMenu,
+        pending: bool,
+        action_pending: bool,
+        theme: &Theme,
+        reduce_motion: bool,
+        closing_serial: Option<u64>,
+        cx: &mut Context<ShellView>,
+    ) -> gpui::AnyElement {
+        let interactive = closing_serial.is_none();
+        let mut card = div()
+            .id(if interactive {
+                "sessions-manager-row-menu"
+            } else {
+                "sessions-manager-row-menu-closing"
+            })
+            .when(interactive, |el| {
+                el.occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+            })
+            .absolute()
+            .left(px(menu.anchor_x as f32))
+            .top(px(menu.anchor_y as f32))
+            .w(px(220.0))
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.menu_border)
+            .bg(theme.menu_bg)
+            .shadow_lg();
+        match &menu.kind {
+            SessionsManagerRowMenuKind::Session { id, label } => {
+                let ready = !pending && !action_pending;
+                let (c_id, o_id, e_id, r_id, d_id, s_id, x_id) = (
+                    id.clone(),
+                    id.clone(),
+                    id.clone(),
+                    id.clone(),
+                    id.clone(),
+                    id.clone(),
+                    id.clone(),
+                );
+                let d_label = label.clone();
+                card = card
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-connect",
+                        "Connect",
+                        ready,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.sessions_manager_menu_connect(&c_id, window, cx)
+                        },
+                    ))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-open-new-tab",
+                        "Open in New Tab",
+                        ready,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.sessions_manager_menu_open_in_new_tab(&o_id, window, cx)
+                        },
+                    ))
+                    .child(manager_menu_separator(theme))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-edit",
+                        "Edit Session",
+                        ready,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, window, cx| this.sessions_manager_menu_edit(&e_id, window, cx),
+                    ))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-rename",
+                        "Rename",
+                        ready,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, _window, cx| this.sessions_manager_menu_rename(&r_id, cx),
+                    ))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-duplicate",
+                        "Duplicate",
+                        ready,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.sessions_manager_menu_duplicate(&d_id, window, cx)
+                        },
+                    ))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-open-sftp",
+                        "Open SFTP",
+                        ready,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.sessions_manager_menu_open_sftp(&s_id, window, cx)
+                        },
+                    ))
+                    .child(manager_menu_separator(theme))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-delete",
+                        "Delete...",
+                        ready,
+                        true,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.sessions_manager_menu_delete(&x_id, &d_label, window, cx)
+                        },
+                    ));
+            }
+            SessionsManagerRowMenuKind::Folder { id, label } => {
+                let is_root = id == "saved-sessions";
+                let ready = !pending && !action_pending;
+                let (ns_id, nf_id, rn_id, del_id, def_id) =
+                    (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+                let (nf_label, del_label) = (label.clone(), label.clone());
+                card = card
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-new-session-here",
+                        "New Session Here",
+                        true,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.sessions_manager_menu_new_session_here(&ns_id, window, cx)
+                        },
+                    ))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-new-folder-here",
+                        "New Folder...",
+                        true,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.sessions_manager_menu_new_folder_here(
+                                &nf_id, &nf_label, window, cx,
+                            )
+                        },
+                    ))
+                    .child(manager_menu_separator(theme))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-rename",
+                        "Rename...",
+                        ready && !is_root,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, _window, cx| this.sessions_manager_menu_rename(&rn_id, cx),
+                    ))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-delete-folder",
+                        "Delete...",
+                        ready && !is_root,
+                        true,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, _window, cx| {
+                            this.sessions_manager_menu_delete_folder(&del_id, &del_label, cx)
+                        },
+                    ))
+                    .child(manager_menu_separator(theme))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-edit-folder-defaults",
+                        "Edit Folder Defaults…",
+                        !is_root,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.sessions_manager_menu_edit_folder_defaults(&def_id, window, cx)
+                        },
+                    ));
+            }
+            SessionsManagerRowMenuKind::Blank => {
+                card = card
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-new-session",
+                        "New Session",
+                        true,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        |this, window, cx| {
+                            this.sessions_manager.close_row_menu();
+                            this.sessions_manager_new_session(window, cx);
+                        },
+                    ))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-new-folder",
+                        "New Folder...",
+                        true,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        |this, window, cx| {
+                            this.sessions_manager.close_row_menu();
+                            this.sessions_manager_new_folder(window, cx);
+                        },
+                    ))
+                    .child(manager_menu_separator(theme))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-expand-all",
+                        "Expand All",
+                        true,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        |this, window, cx| {
+                            this.sessions_manager_menu_dispatch(
+                                ShellAction::ExpandAllSavedFolders,
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-collapse-all",
+                        "Collapse All",
+                        true,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        |this, window, cx| {
+                            this.sessions_manager_menu_dispatch(
+                                ShellAction::CollapseAllSavedFolders,
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(manager_menu_separator(theme))
+                    .child(manager_menu_item(
+                        "sessions-manager-menu-refresh",
+                        "Refresh",
+                        true,
+                        false,
+                        interactive,
+                        theme,
+                        cx,
+                        |this, window, cx| {
+                            this.sessions_manager_menu_dispatch(
+                                ShellAction::RefreshSavedSessions,
+                                window,
+                                cx,
+                            )
+                        },
+                    ));
+            }
+        }
+        match closing_serial {
+            // Menus only fade in (opacity, 140 ms), never slide / rise / scale.
+            // The key carries the close serial, so replacing an open menu
+            // replays the fade-in instead of reusing the old animation state.
+            None => crate::view::motion::fade_popup_in(
+                card,
+                format!(
+                    "sessions-manager-row-menu-fade-{}",
+                    self.sessions_manager.row_menu_close_serial
+                ),
+                reduce_motion,
+            ),
+            Some(serial) => crate::view::motion::fade_popup_out(
+                card,
+                crate::view::motion::enter_id(format!(
+                    "sessions-manager-row-menu-fade-out-{serial}"
+                )),
+                reduce_motion,
+            ),
+        }
     }
 }
 
@@ -2901,7 +3759,101 @@ impl ShellView {
 // Local visual helpers (v2 neutral tokens, same vocabulary as Find / Settings)
 // ---------------------------------------------------------------------------
 
-/// Square icon-only toolbar button with an accessible name.
+fn manager_menu_separator(theme: &Theme) -> Div {
+    div().h(px(1.0)).w_full().my_1().bg(theme.border)
+}
+
+/// Transparent full-window scrim behind the local row menu: a left or right
+/// click outside the menu closes only the menu.
+fn manager_menu_scrim(cx: &mut Context<ShellView>) -> Stateful<Div> {
+    div()
+        .id("sessions-manager-row-menu-scrim")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.sessions_manager_close_row_menu(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.sessions_manager_close_row_menu(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+        )
+}
+
+/// One row of the local Sessions Manager context menu. Disabled entries are
+/// dimmed with `aria_disabled` and carry no click handler. `interactive ==
+/// false` builds the non-interactive fade-out ghost: same visuals, no
+/// occluder / listeners / accessibility nodes / hover cursor.
+#[allow(clippy::too_many_arguments)]
+fn manager_menu_item(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    danger: bool,
+    interactive: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let element_id: SharedString = if interactive {
+        SharedString::from(id)
+    } else {
+        SharedString::from(format!("sessions-manager-menu-closing-{id}"))
+    };
+    let base = div()
+        .id(element_id)
+        .when(interactive, |el| {
+            el.role(Role::Button)
+                .aria_label(manager_tr(label))
+                .aria_disabled(!enabled)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .h(px(26.0))
+        .flex_none()
+        .px_3()
+        .rounded_sm()
+        .text_xs()
+        .child(manager_tr(label));
+    if !enabled {
+        let base = base.opacity(0.5).text_color(theme.text_disabled);
+        if interactive {
+            return base.cursor_not_allowed();
+        }
+        return base;
+    }
+    let base = base.text_color(if danger {
+        theme.critical
+    } else {
+        theme.text_primary
+    });
+    if !interactive {
+        return base;
+    }
+    base.cursor_pointer()
+        .hover(|style| style.bg(theme.hover_bg))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }),
+        )
+}
+
 /// Inline rename field rendered in place of a row's label while the local
 /// rename draft targets that row (`rename.id == row.id`). Typing, Backspace,
 /// Ctrl+V, Enter (commit) and Esc (cancel) are routed by
@@ -2954,6 +3906,7 @@ fn inline_rename_field(
         ))
 }
 
+/// Square icon-only toolbar button with an accessible name and tooltip.
 fn manager_icon_button(
     id: &'static str,
     icon_name: &'static str,
@@ -2963,7 +3916,7 @@ fn manager_icon_button(
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
-    div()
+    let button = div()
         .id(id)
         .role(Role::Button)
         .aria_label(manager_tr(aria))
@@ -2988,7 +3941,8 @@ fn manager_icon_button(
                 on_click(this, window, cx);
             }),
         )
-        .child(icons::icon(icon_name, icons::ICON_MD, theme.text_secondary))
+        .child(icons::icon(icon_name, icons::ICON_MD, theme.text_secondary));
+    accessibility::with_tooltip(button, SharedString::from(manager_tr(aria)), theme)
 }
 
 /// Modal button. Primary = accent fill (Connect All); secondary = neutral
@@ -3122,7 +4076,7 @@ mod tests {
         }
     }
 
-    fn sample_tree() -> Vec<SessionTreeRow> {
+    pub(super) fn sample_tree() -> Vec<SessionTreeRow> {
         vec![
             tree_row("folder", 0, "Saved Sessions", "saved-sessions", false),
             tree_row("session", 1, "One", "saved-one", false),
@@ -4051,6 +5005,7 @@ mod tests {
 /// the Sessions Manager search buffer and inline-rename draft.
 #[cfg(test)]
 mod text_edit_model_tests {
+    use super::tests::sample_tree;
     use super::*;
 
     fn empty_manager_view() -> SessionsManagerView {
@@ -4166,8 +5121,6 @@ mod text_edit_model_tests {
     fn all_stops_scope() -> SessionsManagerTabScope {
         SessionsManagerTabScope {
             clear_search: true,
-            rename: true,
-            actions: true,
             list: true,
             connect: true,
             connect_all: true,
@@ -4198,23 +5151,19 @@ mod text_edit_model_tests {
 
     #[test]
     fn tab_order_skips_disabled_and_hidden_stops() {
-        // No query, nothing selected, empty list: only the always-on toolbar
-        // buttons + Close remain.
+        // No query, empty list: search + the two create icon buttons + Close.
         let scope = SessionsManagerTabScope::default();
         assert_eq!(
             sessions_manager_tab_stops(scope),
             vec![
                 SessionsManagerFocus::Search,
-                SessionsManagerFocus::Refresh,
-                SessionsManagerFocus::ExpandAll,
-                SessionsManagerFocus::CollapseAll,
                 SessionsManagerFocus::NewSession,
                 SessionsManagerFocus::NewFolder,
                 SessionsManagerFocus::Close,
             ]
         );
-        // From New Folder, forward skips all disabled stops and Close lands
-        // on Close; backward from Search wraps to Close.
+        // From New Folder, forward skips disabled List / Connect / Connect All
+        // and lands on Close; backward from Search wraps to Close.
         assert_eq!(
             sessions_manager_tab_step(SessionsManagerFocus::NewFolder, true, scope),
             SessionsManagerFocus::Close
@@ -4223,28 +5172,282 @@ mod text_edit_model_tests {
             sessions_manager_tab_step(SessionsManagerFocus::Search, false, scope),
             SessionsManagerFocus::Close
         );
-        // Stale focus on a now-disabled stop moves from its canonical position:
-        // Delete (disabled) forward -> List (disabled) -> Close.
-        assert_eq!(
-            sessions_manager_tab_step(SessionsManagerFocus::Delete, true, scope),
-            SessionsManagerFocus::Close
-        );
-        // With a selected row the action stops appear in place.
-        let selected = SessionsManagerTabScope {
+        // With a non-empty list + a cursor target, List and Connect appear in
+        // visual order; Connect All stays skipped while disabled.
+        let partial = SessionsManagerTabScope {
             clear_search: true,
-            rename: true,
-            actions: true,
             list: true,
             connect: true,
             connect_all: false,
         };
         assert_eq!(
-            sessions_manager_tab_step(SessionsManagerFocus::NewFolder, true, selected),
-            SessionsManagerFocus::Rename
+            sessions_manager_tab_stops(partial),
+            vec![
+                SessionsManagerFocus::Search,
+                SessionsManagerFocus::ClearSearch,
+                SessionsManagerFocus::NewSession,
+                SessionsManagerFocus::NewFolder,
+                SessionsManagerFocus::List,
+                SessionsManagerFocus::Connect,
+                SessionsManagerFocus::Close,
+            ]
         );
         assert_eq!(
-            sessions_manager_tab_step(SessionsManagerFocus::OpenSftp, true, selected),
+            sessions_manager_tab_step(SessionsManagerFocus::NewFolder, true, partial),
             SessionsManagerFocus::List
+        );
+        assert_eq!(
+            sessions_manager_tab_step(SessionsManagerFocus::Connect, true, partial),
+            SessionsManagerFocus::Close
+        );
+        assert_eq!(
+            sessions_manager_tab_step(SessionsManagerFocus::ClearSearch, false, partial),
+            SessionsManagerFocus::Search
+        );
+    }
+
+    #[test]
+    fn row_menu_state_is_local_and_cleared_by_actions_close_and_stale_projection() {
+        let tree = sample_tree();
+        let view = SessionsManagerView::default();
+        let now = Instant::now();
+        let mut state = SessionsManagerState::default();
+        assert!(state.row_menu.is_none());
+        state.open_seeded("", &tree);
+        assert!(state.row_menu.is_none());
+
+        let session_menu = SessionsManagerRowMenu {
+            kind: SessionsManagerRowMenuKind::Session {
+                id: "saved-prod-db".to_owned(),
+                label: "Prod DB".to_owned(),
+            },
+            anchor_x: 120,
+            anchor_y: 240,
+        };
+        state.row_menu = Some(session_menu.clone());
+        // A projection that still contains the target keeps the menu open.
+        state.sync(&view, "", "status", &tree, now);
+        assert_eq!(state.row_menu.as_ref(), Some(&session_menu));
+
+        // The target row disappears (Host refresh / delete answer): drop it.
+        let mut shrunk = tree.clone();
+        shrunk.retain(|row| row.id != "saved-prod-db");
+        state.sync(&view, "", "status", &shrunk, now);
+        assert!(state.row_menu.is_none());
+
+        // Folder and blank menus are local state only; opening a Host
+        // confirmation or starting a pending action closes the menu.
+        state.row_menu = Some(SessionsManagerRowMenu {
+            kind: SessionsManagerRowMenuKind::Folder {
+                id: "folder-prod".to_owned(),
+                label: "Prod".to_owned(),
+            },
+            anchor_x: 10,
+            anchor_y: 20,
+        });
+        state.request_delete("saved-prod-db", "Prod DB");
+        assert!(state.row_menu.is_none());
+        state.cancel_delete();
+
+        state.row_menu = Some(SessionsManagerRowMenu {
+            kind: SessionsManagerRowMenuKind::Blank,
+            anchor_x: 0,
+            anchor_y: 0,
+        });
+        state.begin_action(SessionActionKind::Duplicate, &tree, "status", now);
+        assert!(state.row_menu.is_none());
+        state.pending_action = None;
+
+        state.row_menu = Some(SessionsManagerRowMenu {
+            kind: SessionsManagerRowMenuKind::Blank,
+            anchor_x: 0,
+            anchor_y: 0,
+        });
+        state.close();
+        assert!(state.row_menu.is_none());
+
+        state.open_seeded("", &tree);
+        state.row_menu = Some(session_menu);
+        state.open_seeded("", &tree);
+        assert!(state.row_menu.is_none(), "a fresh open clears the menu");
+    }
+
+    #[test]
+    fn row_menu_close_keeps_a_ghost_snapshot_for_the_opacity_fade_out() {
+        let mut state = SessionsManagerState::default();
+        state.open_seeded("", &sample_tree());
+        assert_eq!(state.row_menu_closing_serial(), None);
+
+        let menu = SessionsManagerRowMenu {
+            kind: SessionsManagerRowMenuKind::Blank,
+            anchor_x: 12,
+            anchor_y: 34,
+        };
+        state.open_row_menu(menu.clone());
+        assert_eq!(state.row_menu.as_ref(), Some(&menu));
+        assert!(state.row_menu_closing.is_none());
+
+        state.close_row_menu();
+        assert!(state.row_menu.is_none(), "the logical menu is closed");
+        assert_eq!(state.row_menu_closing.as_ref(), Some(&menu));
+        let serial = state.row_menu_closing_serial().expect("close serial");
+        // Closing an already closed menu does not restart the fade.
+        state.close_row_menu();
+        assert_eq!(state.row_menu_closing_serial(), Some(serial));
+
+        // Replacing an open menu keeps the old one as the fade-out ghost and
+        // gets a fresh serial for the new fade.
+        state.open_row_menu(menu.clone());
+        let other = SessionsManagerRowMenu {
+            kind: SessionsManagerRowMenuKind::Blank,
+            anchor_x: 90,
+            anchor_y: 90,
+        };
+        state.open_row_menu(other.clone());
+        assert_eq!(state.row_menu.as_ref(), Some(&other));
+        assert_eq!(state.row_menu_closing.as_ref(), Some(&menu));
+        assert!(state.row_menu_closing_serial().expect("new serial") > serial);
+
+        // Deadline reached / reduce_motion / fresh open drops the ghost.
+        state.clear_row_menu_closing();
+        assert!(state.row_menu_closing.is_none());
+        assert_eq!(state.row_menu_closing_serial(), None);
+        state.close_row_menu();
+        assert!(state.row_menu_closing.is_some());
+        state.open_seeded("", &sample_tree());
+        assert!(state.row_menu_closing.is_none());
+    }
+
+    #[test]
+    fn short_empty_state_hint_and_menu_copy_are_localized() {
+        crate::view::i18n::set_active_language(crate::view::language::Language::ZhCn);
+        for en in [
+            "No saved sessions yet.",
+            "↑/↓ select · Enter connect · Esc close",
+            "Connect",
+            "Open in New Tab",
+            "Edit Session",
+            "Rename",
+            "Rename...",
+            "Duplicate",
+            "Open SFTP",
+            "Delete...",
+            "New Session Here",
+            "New Folder...",
+            "Edit Folder Defaults…",
+            "New Session",
+            "New Folder",
+            "Expand All",
+            "Collapse All",
+            "Refresh",
+        ] {
+            assert_ne!(manager_tr(en), en, "missing zh-CN copy for `{en}`");
+        }
+        assert_eq!(manager_tr("No saved sessions yet."), "还没有保存的会话。");
+        assert_eq!(
+            manager_tr("↑/↓ select · Enter connect · Esc close"),
+            "↑/↓ 选择 · Enter 连接 · Esc 关闭"
+        );
+        crate::view::i18n::set_active_language(crate::view::language::Language::EnUs);
+        assert_eq!(
+            manager_tr("No saved sessions yet."),
+            "No saved sessions yet."
+        );
+        assert_eq!(manager_tr("Connect"), "Connect");
+        crate::view::i18n::set_active_language(crate::view::language::Language::ZhCn);
+    }
+
+    #[test]
+    fn folder_delete_confirmation_is_local_and_pending_resolves_on_host_answer() {
+        let tree = sample_tree();
+        let now = Instant::now();
+        let mut state = SessionsManagerState::default();
+        state.open_seeded("", &tree);
+
+        // Requesting folder delete opens a local confirmation only: nothing is
+        // in flight, so no Host call can be dispatched yet.
+        state.request_delete_folder("folder-prod", "Prod");
+        assert_eq!(
+            state.confirm_delete_folder,
+            Some(ConfirmDeleteFolder {
+                folder_id: "folder-prod".to_owned(),
+                label: "Prod".to_owned(),
+            })
+        );
+        assert!(!state.action_pending());
+        assert!(!state.folder_delete_in_flight());
+        assert_eq!(state.delete_focus, DeleteConfirmFocus::Cancel);
+
+        // Cancel keeps the folder without any pending state.
+        state.cancel_delete_folder();
+        assert_eq!(state.confirm_delete_folder, None);
+
+        // Explicit red-button path: an in-flight folder delete keeps the card
+        // up and Esc / Cancel cannot recall it.
+        state.request_delete_folder("folder-prod", "Prod");
+        state.begin_action(SessionActionKind::DeleteFolder, &tree, "old status", now);
+        assert!(state.action_pending());
+        assert_eq!(
+            state.pending_action_kind(),
+            Some(SessionActionKind::DeleteFolder)
+        );
+        assert!(state.folder_delete_in_flight());
+        state.cancel_delete_folder();
+        assert!(state.confirm_delete_folder.is_some());
+
+        // Unchanged projection: still waiting.
+        let view = SessionsManagerView::default();
+        state.sync(
+            &view,
+            "",
+            "old status",
+            &tree,
+            now + Duration::from_millis(200),
+        );
+        assert!(state.folder_delete_in_flight());
+
+        // Host answer (the folder and its rows disappear) clears both the
+        // pending guard and the confirmation card; nothing was patched locally.
+        let mut deleted = tree.clone();
+        deleted.retain(|row| row.id != "folder-prod");
+        state.sync(
+            &view,
+            "",
+            "old status",
+            &deleted,
+            now + Duration::from_millis(300),
+        );
+        assert!(!state.action_pending());
+        assert_eq!(state.confirm_delete_folder, None);
+        assert_eq!(state.notice, None);
+
+        // Timeout clears the card with the same honest localized notice.
+        state.request_delete_folder("folder-prod", "Prod");
+        state.begin_action(SessionActionKind::DeleteFolder, &tree, "old status", now);
+        state.sync(&view, "", "old status", &tree, now + SESSION_ACTION_TIMEOUT);
+        assert!(!state.action_pending());
+        assert_eq!(state.confirm_delete_folder, None);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some(manager_tr(SESSION_ACTION_TIMEOUT_MESSAGE))
+        );
+
+        // The folder delete uses the existing Host call / argument shape.
+        assert_eq!(
+            sessions_manager_delete_folder_action("folder-prod"),
+            ShellAction::HostUiCall {
+                method: "delete_saved_folder",
+                args: vec![HostArg::Str("folder-prod".to_owned())],
+            }
+        );
+        assert_eq!(
+            manager_tr("Delete folder `{0}` and everything inside it? This cannot be undone.")
+                .replace("{0}", "Prod"),
+            "删除文件夹 `Prod` 及其中的所有内容？此操作无法撤销。"
+        );
+        assert_eq!(
+            manager_tr("The folder no longer exists."),
+            "文件夹已不存在。"
         );
     }
 

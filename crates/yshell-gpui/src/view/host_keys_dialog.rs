@@ -72,11 +72,14 @@
 //!
 //! Keyboard map (pure router: [`known_hosts_key_intent`]):
 //!
-//! * Manager: Tab / Shift+Tab cycle focus across the list and the seven
-//!   toolbar buttons; Up / Down move the Host-owned selection across every
-//!   entry (wrapping) via `select_host_key`; Enter / Space activate the
-//!   focused toolbar button (a disabled button does nothing; Remove / Clear
-//!   only open the local confirmation); Esc closes the manager.
+//! * Manager: Tab / Shift+Tab cycle focus across the list, the four icon
+//!   toolbar buttons and the footer Close; Up / Down move the Host-owned
+//!   selection across every entry (wrapping) via `select_host_key`; Enter /
+//!   Space activate the focused control (a disabled button does nothing;
+//!   Clear All only opens the local confirmation); Esc closes the manager.
+//! * Row context menu (right-click on a group header / key entry): the Host
+//!   selects that entry first; Edit / Remove act on it (Remove still opens the
+//!   local red confirmation). Esc dismisses only the menu.
 //! * Confirm: Esc cancels; Tab / Enter / Space / printable keys do nothing.
 //! * Add / Import / Export: typing / Space / Backspace / Ctrl+V edit the
 //!   single field; Enter submits when the field is non-empty; Esc cancels
@@ -94,8 +97,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton, Role,
-    SharedString, Stateful, Window,
+    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight, KeyDownEvent,
+    MouseButton, Role, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::projection::{HostKeyEntryData, HostKeyGroupData};
 use yshell_gpui_wire::ShellProjection;
@@ -135,6 +138,11 @@ fn host_keys_tr(en: &'static str) -> &'static str {
         "Export Known Hosts" => "导出已知主机",
         "Remove saved host key" => "移除已保存的主机密钥",
         "Clear all known hosts" => "清除全部已知主机",
+        // Icon-only toolbar tooltips.
+        "Add known host" => "添加已知主机",
+        "Import known hosts" => "导入已知主机",
+        "Export known hosts" => "导出已知主机",
+        "Clear all host keys" => "清空所有主机密钥",
         // Toolbar / buttons.
         "Add..." => "添加…",
         "Edit..." => "编辑…",
@@ -151,6 +159,8 @@ fn host_keys_tr(en: &'static str) -> &'static str {
         "Import" => "导入",
         "Export" => "导出",
         // Empty states / hints.
+        "No host keys saved yet" => "还没有保存的主机密钥",
+        "Select a key to view details" => "选择一项查看详情",
         "No host keys have been saved yet. They are recorded when you trust a host." => {
             "尚未保存任何主机密钥。当你信任一台主机时，密钥会记录在这里。"
         }
@@ -683,7 +693,8 @@ pub enum KnownHostsToolbarButton {
     Close,
 }
 
-/// Keyboard focus target inside the manager card (list + seven buttons).
+/// Keyboard focus target inside the manager card (list + icon toolbar / footer
+/// controls; Edit / Remove are row-context-menu actions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KnownHostsFocus {
     List,
@@ -696,15 +707,15 @@ pub enum KnownHostsFocus {
     Close,
 }
 
-/// Tab order over the list and the seven toolbar buttons.
-pub const KNOWN_HOSTS_FOCUS_ORDER: [KnownHostsFocus; 8] = [
+/// Tab order over the list, the visible toolbar buttons and the footer Close.
+/// Edit / Remove are row-context-menu actions (not toolbar buttons), so they
+/// are not part of the keyboard tab cycle.
+pub const KNOWN_HOSTS_FOCUS_ORDER: [KnownHostsFocus; 6] = [
     KnownHostsFocus::List,
     KnownHostsFocus::Add,
-    KnownHostsFocus::Edit,
-    KnownHostsFocus::Remove,
-    KnownHostsFocus::ClearAll,
     KnownHostsFocus::Import,
     KnownHostsFocus::Export,
+    KnownHostsFocus::ClearAll,
     KnownHostsFocus::Close,
 ];
 
@@ -862,6 +873,23 @@ impl KnownHostsPending {
     }
 }
 
+/// Local row context-menu state (right-click on a key entry): the target key
+/// and the window-space anchor point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KnownHostsRowMenu {
+    pub group: i32,
+    pub entry: i32,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+}
+
+/// Actions offered by the per-entry right-click menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownHostsRowMenuAction {
+    Edit,
+    Remove,
+}
+
 /// Local state for the Known Hosts manager modal: local confirmation, focus,
 /// pending Host call guard, inline errors and the three sub-dialog buffers.
 #[derive(Debug, Clone)]
@@ -870,6 +898,15 @@ pub struct KnownHostsState {
     pub rendered_open: bool,
     /// Local destructive confirmation (`Remove` / `ClearAll`), if pending.
     pub confirm: Option<KnownHostsConfirm>,
+    /// Right-click context menu for one key entry (Edit / Remove), if open.
+    pub row_menu: Option<KnownHostsRowMenu>,
+    /// Snapshot of the row menu that just closed, kept only for the
+    /// `CLOSE_MS` opacity fade-out. `row_menu` is already `None`; the ghost is
+    /// non-interactive and never receives input.
+    pub row_menu_closing: Option<KnownHostsRowMenu>,
+    /// Monotonic id for each row-menu fade-out (fresh animation key and
+    /// stale-timer guard).
+    pub row_menu_close_serial: u64,
     /// Keyboard focus inside the manager (list / toolbar button).
     pub focus: KnownHostsFocus,
     /// Host call currently in flight, if any.
@@ -916,6 +953,9 @@ impl Default for KnownHostsState {
         Self {
             rendered_open: false,
             confirm: None,
+            row_menu: None,
+            row_menu_closing: None,
+            row_menu_close_serial: 0,
             focus: KnownHostsFocus::List,
             pending: None,
             pending_started: None,
@@ -955,6 +995,8 @@ impl KnownHostsState {
             // Fresh open: drop every transient flag from a previous session.
             self.rendered_open = true;
             self.confirm = None;
+            self.row_menu = None;
+            self.row_menu_closing = None;
             self.focus = KnownHostsFocus::List;
             self.pending = None;
             self.pending_started = None;
@@ -1112,6 +1154,37 @@ impl KnownHostsState {
                 }
             }
         }
+    }
+
+    /// Close the row menu logically while keeping its last geometry as the
+    /// non-interactive fade-out ghost for `CLOSE_MS`. Closing an already
+    /// closed menu does not restart the fade.
+    pub fn close_row_menu(&mut self) {
+        if let Some(menu) = self.row_menu.take() {
+            self.row_menu_close_serial = self.row_menu_close_serial.wrapping_add(1);
+            self.row_menu_closing = Some(menu);
+        }
+    }
+
+    /// Open the row menu for one entry, replacing (and snapshotting for its
+    /// fade-out ghost) any menu that is already open.
+    pub fn open_row_menu(&mut self, menu: KnownHostsRowMenu) {
+        self.close_row_menu();
+        self.row_menu = Some(menu);
+    }
+
+    /// Serial of the fade-out ghost whose `CLOSE_MS` deadline should be
+    /// armed, if any.
+    #[must_use]
+    pub fn row_menu_closing_serial(&self) -> Option<u64> {
+        self.row_menu_closing
+            .is_some()
+            .then_some(self.row_menu_close_serial)
+    }
+
+    /// Drop the fade-out ghost (deadline reached, reduce_motion or close).
+    pub fn clear_row_menu_closing(&mut self) {
+        self.row_menu_closing = None;
     }
 
     /// Clear every buffer and transient flag (manager closed).
@@ -1415,6 +1488,8 @@ pub struct KnownHostsKeyMods {
 pub enum KnownHostsKeyIntent {
     /// Swallow the key, do nothing.
     Ignore,
+    /// Esc while the row context menu is open: close only the menu.
+    DismissRowMenu,
     /// Esc in the manager: `close_host_keys_manager`.
     CloseManager,
     /// Esc / cancel in the local destructive confirmation: no Host call.
@@ -1461,6 +1536,14 @@ pub fn known_hosts_key_intent(
 ) -> KnownHostsKeyIntent {
     if state.pending.is_some() {
         return KnownHostsKeyIntent::Ignore;
+    }
+    // Row context menu: only Esc dismisses it; it owns the keyboard while open
+    // so no key leaks to the manager behind it.
+    if state.row_menu.is_some() {
+        return match key {
+            "escape" | "esc" => KnownHostsKeyIntent::DismissRowMenu,
+            _ => KnownHostsKeyIntent::Ignore,
+        };
     }
     let confirmation = state.confirm.is_some();
     let subdialog = known_hosts_active_subdialog(view).is_some();
@@ -1801,6 +1884,144 @@ fn host_keys_button(
     accessibility::with_tooltip(button.child(label), SharedString::from(label), theme)
 }
 
+/// Square 28 px icon-only toolbar button with the same v2 styling, disabled
+/// semantics and delayed tooltip as [`host_keys_button`].
+#[allow(clippy::too_many_arguments)]
+fn host_keys_icon_button(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    kind: HostKeysButtonKind,
+    enabled: bool,
+    focused: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let (bg, fg, border) = match kind {
+        HostKeysButtonKind::Primary => (
+            theme.accent,
+            theme.accent_text,
+            if focused {
+                theme.focus_ring
+            } else {
+                theme.accent
+            },
+        ),
+        HostKeysButtonKind::Secondary => (
+            if focused && enabled {
+                theme.accent_soft
+            } else {
+                theme.control_bg
+            },
+            if focused && enabled {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            },
+            if focused && enabled {
+                theme.focus_ring
+            } else {
+                theme.border
+            },
+        ),
+        HostKeysButtonKind::Critical => (
+            theme.critical,
+            theme.accent_text,
+            if focused && enabled {
+                theme.focus_ring
+            } else {
+                theme.critical
+            },
+        ),
+    };
+    let mut button = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_disabled(!enabled)
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border_1()
+        .bg(bg)
+        .border_color(border)
+        .child(icons::icon(icon_name, 16.0, fg));
+    if enabled {
+        button = button
+            .cursor_pointer()
+            .hover(move |style| match kind {
+                HostKeysButtonKind::Primary => style.bg(theme.accent_hover),
+                HostKeysButtonKind::Secondary => style.bg(theme.control_hover_bg),
+                HostKeysButtonKind::Critical => style.opacity(0.9),
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        button = button.opacity(0.5).cursor_not_allowed();
+    }
+    // Delayed hover hint mirrors the localized accessible label.
+    accessibility::with_tooltip(button, SharedString::from(label), theme)
+}
+
+/// Visual body of one row-menu entry. It carries no role / a11y node, no
+/// hover style, no cursor and no listeners, so it can be reused by the
+/// non-interactive fade-out ghost without becoming hit-testable.
+fn host_keys_menu_item_visual(
+    id: &'static str,
+    label: &'static str,
+    danger: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .h(px(28.0))
+        .px_3()
+        .rounded_sm()
+        .text_xs()
+        .text_color(if danger {
+            theme.critical
+        } else {
+            theme.text_primary
+        })
+        .child(label)
+}
+
+fn host_keys_menu_item(
+    id: &'static str,
+    label: &'static str,
+    danger: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    host_keys_menu_item_visual(id, label, danger, theme)
+        .role(Role::MenuItem)
+        .aria_label(label)
+        .cursor_pointer()
+        .hover(move |style| style.bg(theme.hover_bg))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }),
+        )
+}
+
 fn host_keys_detail_row(label: &'static str, value: &str, mono: bool, theme: &Theme) -> Div {
     let value = div()
         .flex_1()
@@ -2038,7 +2259,75 @@ impl ShellView {
             return;
         }
         self.known_hosts.confirm = None;
+        self.known_hosts.close_row_menu();
         self.known_hosts_emit(close_known_hosts_manager_action(), window, cx);
+    }
+
+    /// Open the per-entry context menu (right-click) and select that key
+    /// through the Host so follow-up Edit / Remove target the same entry.
+    fn known_hosts_open_row_menu(
+        &mut self,
+        group: i32,
+        entry: i32,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.state().known_hosts.clone();
+        if self.known_hosts.pending.is_some()
+            || self.known_hosts.confirm.is_some()
+            || known_hosts_active_subdialog(&view).is_some()
+            || !view.has_entry_at(group, entry)
+        {
+            return;
+        }
+        self.known_hosts.focus = KnownHostsFocus::List;
+        self.known_hosts.open_row_menu(KnownHostsRowMenu {
+            group,
+            entry,
+            anchor_x,
+            anchor_y,
+        });
+        self.known_hosts_select(group, entry, window, cx);
+        cx.notify();
+    }
+
+    /// Execute one row context-menu action on the right-clicked key.
+    fn known_hosts_row_menu_action(
+        &mut self,
+        action: KnownHostsRowMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.known_hosts.row_menu else {
+            return;
+        };
+        self.known_hosts.close_row_menu();
+        cx.notify();
+        let view = self.state().known_hosts.clone();
+        if self.known_hosts.pending.is_some()
+            || self.known_hosts.confirm.is_some()
+            || known_hosts_active_subdialog(&view).is_some()
+            || !view.has_entry_at(menu.group, menu.entry)
+        {
+            return;
+        }
+        match action {
+            KnownHostsRowMenuAction::Edit => self.known_hosts_emit(
+                open_host_keys_edit_dialog_action(menu.group, menu.entry),
+                window,
+                cx,
+            ),
+            KnownHostsRowMenuAction::Remove => {
+                // The Host selection follows the right-click; the red
+                // confirmation still gates the actual remove call.
+                self.known_hosts_select(menu.group, menu.entry, window, cx);
+                self.known_hosts.inline_error = None;
+                self.known_hosts.confirm = Some(KnownHostsConfirm::Remove);
+                cx.notify();
+            }
+        }
     }
 
     /// Mouse click or keyboard activation of a manager toolbar button.
@@ -2356,6 +2645,12 @@ impl ShellView {
     ) {
         match intent {
             KnownHostsKeyIntent::Ignore => {}
+            KnownHostsKeyIntent::DismissRowMenu => {
+                if self.known_hosts.row_menu.is_some() {
+                    self.known_hosts.close_row_menu();
+                    cx.notify();
+                }
+            }
             KnownHostsKeyIntent::CloseManager => self.known_hosts_request_close(window, cx),
             KnownHostsKeyIntent::CancelConfirm => self.known_hosts_cancel_confirm(cx),
             KnownHostsKeyIntent::CancelSubdialog => self.known_hosts_cancel_subdialog(window, cx),
@@ -2464,9 +2759,18 @@ impl ShellView {
         let view = self.state().known_hosts.clone();
         self.known_hosts.sync(&view);
         let view = self.state().known_hosts.clone();
+        // Arm / drop the CLOSE_MS deadline for the row menu's fade-out ghost
+        // (no-op when nothing is fading; reduce_motion drops it immediately).
+        self.sync_known_hosts_menu_fade(cx);
 
         if let Some(kind) = known_hosts_active_subdialog(&view) {
             let card = self.known_hosts_subdialog_card(kind, &view, theme, cx);
+            // Native tool window: the sub-page card is already full-bleed
+            // (opaque window_bg, compact title inside); a scrim wrapper would
+            // leave a black moat around it and ignore the root top inset.
+            if self.tool_kind.is_some() {
+                return Some(card);
+            }
             return Some(host_keys_scrim(
                 "known-hosts-subdialog-scrim",
                 card,
@@ -2477,6 +2781,9 @@ impl ShellView {
         }
         if let Some(confirm) = self.known_hosts.confirm {
             let card = self.known_hosts_confirm_card(confirm, &view, theme, cx);
+            if self.tool_kind.is_some() {
+                return Some(card);
+            }
             return Some(host_keys_scrim(
                 "known-hosts-confirm-scrim",
                 card,
@@ -2489,16 +2796,164 @@ impl ShellView {
         // Task-86: the native Known Hosts window shows the manager full-bleed
         // (native titlebar only). Nested add/edit/import/export/confirm sub-dialogs
         // keep their centred modal layer inside this window for now.
-        Some(
-            div()
-                .id("known-hosts-scrim")
+        let mut root = div()
+            .id("known-hosts-scrim")
+            .occlude()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.window_bg)
+            .child(card);
+        let reduce_motion = self.state().settings.reduce_motion;
+        // Fade-out ghost of the row menu that just closed: card only (no
+        // scrim / listeners / occluder / a11y), pure opacity 1 → 0 over
+        // CLOSE_MS, painted below any newly opened menu.
+        if let Some(closing) = self.known_hosts.row_menu_closing {
+            if !reduce_motion {
+                root = root.child(self.known_hosts_row_menu(
+                    closing,
+                    theme,
+                    Some(self.known_hosts.row_menu_close_serial),
+                    cx,
+                ));
+            }
+        }
+        if let Some(menu) = self.known_hosts.row_menu {
+            // Clicking anywhere outside the menu dismisses it without
+            // touching the manager behind (the scrim only lives while open).
+            let scrim = div()
+                .id("known-hosts-row-menu-scrim")
+                .absolute()
+                .inset_0()
                 .occlude()
-                .flex()
-                .flex_col()
-                .size_full()
-                .bg(theme.window_bg)
-                .child(card),
-        )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.known_hosts.close_row_menu();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.known_hosts.close_row_menu();
+                        cx.notify();
+                    }),
+                );
+            root = root
+                .child(scrim)
+                .child(self.known_hosts_row_menu(menu, theme, None, cx));
+        }
+        Some(root)
+    }
+
+    /// Floating Edit / Remove menu for the right-clicked key entry.
+    ///
+    /// `closing_serial == None` builds the live menu: occluder, row listeners
+    /// and a 140 ms pure-opacity fade-in. `Some(serial)` builds the
+    /// non-interactive fade-out ghost of a logically closed menu: same
+    /// visuals, no occluder / listeners / accessibility nodes, fading opacity
+    /// 1 → 0 over `CLOSE_MS` with a fresh animation key per close.
+    fn known_hosts_row_menu(
+        &self,
+        menu: KnownHostsRowMenu,
+        theme: &Theme,
+        closing_serial: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let interactive = closing_serial.is_none();
+        let card = div()
+            .id(if interactive {
+                "known-hosts-row-menu"
+            } else {
+                "known-hosts-row-menu-closing"
+            })
+            .when(interactive, |el| {
+                el.occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+            })
+            .absolute()
+            .left(px(menu.anchor_x))
+            .top(px(menu.anchor_y))
+            .w(px(200.0))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.menu_border)
+            .bg(theme.menu_bg)
+            .shadow_lg();
+        let edit = if interactive {
+            host_keys_menu_item(
+                "known-hosts-menu-edit",
+                host_keys_tr("Edit..."),
+                false,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.known_hosts_row_menu_action(KnownHostsRowMenuAction::Edit, window, cx)
+                },
+            )
+        } else {
+            host_keys_menu_item_visual(
+                "known-hosts-menu-edit",
+                host_keys_tr("Edit..."),
+                false,
+                theme,
+            )
+        };
+        let remove = if interactive {
+            host_keys_menu_item(
+                "known-hosts-menu-remove",
+                host_keys_tr("Remove..."),
+                true,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.known_hosts_row_menu_action(KnownHostsRowMenuAction::Remove, window, cx)
+                },
+            )
+        } else {
+            host_keys_menu_item_visual(
+                "known-hosts-menu-remove",
+                host_keys_tr("Remove..."),
+                true,
+                theme,
+            )
+        };
+        let card = card
+            .child(edit)
+            .child(div().h(px(1.0)).w_full().my_1().bg(theme.border))
+            .child(remove);
+        let reduce_motion = self.state().settings.reduce_motion;
+        match closing_serial {
+            // Menus only fade in (opacity, 140 ms), never slide / rise / scale.
+            // The key carries the close serial, so replacing an open menu
+            // replays the fade-in instead of reusing the old animation state.
+            None => {
+                let fade_id = format!(
+                    "known-hosts-row-menu-fade-{}",
+                    self.known_hosts.row_menu_close_serial
+                );
+                crate::view::motion::fade_popup_in(card, fade_id, reduce_motion)
+            }
+            Some(serial) => crate::view::motion::fade_popup_out(
+                card,
+                crate::view::motion::enter_id(format!("known-hosts-row-menu-fade-out-{serial}")),
+                reduce_motion,
+            ),
+        }
     }
 
     fn known_hosts_manager_card(
@@ -2510,7 +2965,7 @@ impl ShellView {
         let header = self.known_hosts_header(view, theme, cx);
         let toolbar = self.known_hosts_toolbar(view, theme, cx);
         let body = self.known_hosts_body(view, theme, cx);
-        let footer = self.known_hosts_status_footer(view, theme);
+        let footer = self.known_hosts_status_footer(view, theme, cx);
         div()
             .id("known-hosts-card")
             .role(Role::Dialog)
@@ -2630,9 +3085,10 @@ impl ShellView {
             .child(close)
     }
 
-    /// Manager toolbar: Add… / Edit… / Remove… / Clear All… / Import… /
-    /// Export… + group/key count + Close. Styled like the other v2 footers;
-    /// enablement follows the Host selection/count and the pending guard.
+    /// Manager toolbar: icon-only Add / Import / Export / Clear All buttons +
+    /// group/key count. Edit / Remove live in the per-entry context menu and
+    /// Close sits in the footer; enablement follows the Host selection/count
+    /// and the pending guard.
     fn known_hosts_toolbar(
         &self,
         view: &KnownHostsView,
@@ -2641,42 +3097,30 @@ impl ShellView {
     ) -> Stateful<Div> {
         let pending = self.known_hosts.pending.is_some();
         let focus = self.known_hosts.focus;
-        let make =
-            |label: &'static str, kind: HostKeysButtonKind, button: KnownHostsToolbarButton| {
-                let enabled = known_hosts_toolbar_enabled(view, pending, button);
-                let focused = focus == KnownHostsFocus::from_button(button);
-                (label, kind, button, enabled, focused)
-            };
         let specs = [
-            make(
-                "Add...",
+            (
+                "plus",
+                "Add known host",
                 HostKeysButtonKind::Primary,
                 KnownHostsToolbarButton::Add,
             ),
-            make(
-                "Edit...",
-                HostKeysButtonKind::Secondary,
-                KnownHostsToolbarButton::Edit,
-            ),
-            make(
-                "Remove...",
-                HostKeysButtonKind::Secondary,
-                KnownHostsToolbarButton::Remove,
-            ),
-            make(
-                "Clear All...",
-                HostKeysButtonKind::Critical,
-                KnownHostsToolbarButton::ClearAll,
-            ),
-            make(
-                "Import...",
+            (
+                "upload",
+                "Import known hosts",
                 HostKeysButtonKind::Secondary,
                 KnownHostsToolbarButton::Import,
             ),
-            make(
-                "Export...",
+            (
+                "download",
+                "Export known hosts",
                 HostKeysButtonKind::Secondary,
                 KnownHostsToolbarButton::Export,
+            ),
+            (
+                "trash",
+                "Clear all host keys",
+                HostKeysButtonKind::Critical,
+                KnownHostsToolbarButton::ClearAll,
             ),
         ];
         let mut row = div()
@@ -2688,11 +3132,14 @@ impl ShellView {
             .w_full()
             .flex_none()
             .px_5()
-            .pb_3()
-            .flex_none();
-        for (label, kind, btn, enabled, focused) in specs {
-            row = row.child(host_keys_button(
+            .pt_1()
+            .pb_3();
+        for (icon_name, label, kind, btn) in specs {
+            let enabled = known_hosts_toolbar_enabled(view, pending, btn);
+            let focused = focus == KnownHostsFocus::from_button(btn);
+            row = row.child(host_keys_icon_button(
                 toolbar_button_id(btn),
+                icon_name,
                 host_keys_tr(label),
                 kind,
                 enabled,
@@ -2715,30 +3162,14 @@ impl ShellView {
                 view.displayed_key_count()
             )
         };
-        let close_enabled =
-            known_hosts_toolbar_enabled(view, pending, KnownHostsToolbarButton::Close);
-        let close_focused = focus == KnownHostsFocus::Close;
-        row.child(div().flex_1())
-            .child(
-                div()
-                    .id("known-hosts-count")
-                    .flex_none()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(count_label)),
-            )
-            .child(host_keys_button(
-                toolbar_button_id(KnownHostsToolbarButton::Close),
-                host_keys_tr("Close"),
-                HostKeysButtonKind::Secondary,
-                close_enabled,
-                close_focused,
-                theme,
-                cx,
-                |this, window, cx| {
-                    this.known_hosts_activate_button(KnownHostsToolbarButton::Close, window, cx)
-                },
-            ))
+        row.child(div().flex_1()).child(
+            div()
+                .id("known-hosts-count")
+                .flex_none()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(SharedString::from(count_label)),
+        )
     }
 
     /// Manager body: left groups/entries list + right details panel.
@@ -2797,9 +3228,7 @@ impl ShellView {
                     .text_center()
                     .text_sm()
                     .text_color(theme.text_muted)
-                    .child(host_keys_tr(
-                        "No host keys have been saved yet. They are recorded when you trust a host.",
-                    )),
+                    .child(host_keys_tr("No host keys saved yet")),
             );
         }
         let mut rows = div()
@@ -2843,6 +3272,20 @@ impl ShellView {
                     cx.listener(move |this, _ev, window, cx| {
                         cx.stop_propagation();
                         this.known_hosts_select_group(group_i32, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.known_hosts_open_row_menu(
+                            group_i32,
+                            0,
+                            ev.position.x.as_f32(),
+                            ev.position.y.as_f32(),
+                            window,
+                            cx,
+                        );
                     }),
                 )
                 .child(
@@ -2922,6 +3365,20 @@ impl ShellView {
                             this.known_hosts_select(group_i32, entry_i32, window, cx);
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.known_hosts_open_row_menu(
+                                group_i32,
+                                entry_i32,
+                                ev.position.x.as_f32(),
+                                ev.position.y.as_f32(),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -2955,9 +3412,10 @@ impl ShellView {
         list.child(rows)
     }
 
-    /// Right details panel: structured Host/Port/Algorithm/Fingerprint/Path
-    /// rows when a Host selection is active; `details_text` fallback when not.
-    /// The saved-key count and known-hosts path are always shown.
+    /// Right details panel: structured Host/Port/Algorithm/Fingerprint rows
+    /// when a Host selection is active; otherwise one short centered hint
+    /// (empty store vs. nothing selected). The path / count live in the header
+    /// and toolbar, so they are not repeated here.
     fn known_hosts_details(&self, view: &KnownHostsView, theme: &Theme) -> Stateful<Div> {
         let mut panel = div()
             .id("known-hosts-details")
@@ -3010,22 +3468,18 @@ impl ShellView {
                     theme,
                 ));
         } else {
-            let fallback = if view.details_text.trim().is_empty() {
-                host_keys_tr(if view.groups.is_empty() {
-                    "Import or add a known host first."
-                } else {
-                    "Select a host to see its key details."
-                })
-                .to_owned()
+            let hint = if view.groups.is_empty() {
+                host_keys_tr("No host keys saved yet")
             } else {
-                view.details_text.trim().to_owned()
+                host_keys_tr("Select a key to view details")
             };
-            panel = panel.child(
+            panel = panel.items_center().justify_center().child(
                 div()
                     .id("known-hosts-details-fallback")
                     .w_full()
                     .min_w_0()
                     .whitespace_normal()
+                    .text_center()
                     .flex_none()
                     .text_sm()
                     .text_color(if view.groups.is_empty() {
@@ -3033,46 +3487,21 @@ impl ShellView {
                     } else {
                         theme.text_secondary
                     })
-                    .child(SharedString::from(fallback)),
+                    .child(hint),
             );
         }
-        let path = view.display_path();
-        if !path.is_empty() {
-            panel = panel.child(host_keys_detail_row("Known hosts file", path, true, theme));
-        }
-        let count_label = format!("{}", view.displayed_key_count());
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap_3()
-                .w_full()
-                .min_w_0()
-                .flex_none()
-                .child(
-                    div()
-                        .w(px(84.0))
-                        .flex_none()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(host_keys_tr("Saved keys")),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_primary)
-                        .child(SharedString::from(count_label)),
-                ),
-        );
         panel
     }
 
     /// Footer: inline error (worker error / timeout) or the localized Host
-    /// inline status line. Empty when the Host reported neither.
-    fn known_hosts_status_footer(&self, view: &KnownHostsView, theme: &Theme) -> Stateful<Div> {
+    /// inline status line when present, then a divider and the right-aligned
+    /// Close button.
+    fn known_hosts_status_footer(
+        &self,
+        view: &KnownHostsView,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let inline = self
             .known_hosts
             .inline_error
@@ -3103,7 +3532,36 @@ impl ShellView {
                     .child(SharedString::from(host_status)),
             );
         }
+        let pending = self.known_hosts.pending.is_some();
+        let close_enabled =
+            known_hosts_toolbar_enabled(view, pending, KnownHostsToolbarButton::Close);
+        let close_focused = self.known_hosts.focus == KnownHostsFocus::Close;
         footer
+            .child(div().w_full().h(px(1.0)).flex_none().bg(theme.border))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .w_full()
+                    .child(host_keys_button(
+                        toolbar_button_id(KnownHostsToolbarButton::Close),
+                        host_keys_tr("Close"),
+                        HostKeysButtonKind::Secondary,
+                        close_enabled,
+                        close_focused,
+                        theme,
+                        cx,
+                        |this, window, cx| {
+                            this.known_hosts_activate_button(
+                                KnownHostsToolbarButton::Close,
+                                window,
+                                cx,
+                            )
+                        },
+                    )),
+            )
     }
 
     /// Local destructive confirmation card (Remove / Clear All). The red
@@ -3184,28 +3642,29 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(self.tool_kind.is_none(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .w_full()
-                        .px_5()
-                        .pt_4()
-                        .pb_2()
-                        .child(
-                            div()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(title),
-                        )
-                        .child(close),
-                )
-            })
+            // Native sub-page: keep the compact title (the OS titlebar still
+            // carries only "gTerm - Known Hosts"), but the footer Cancel /
+            // native titlebar close replace the in-card ×.
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .w_full()
+                    .px_5()
+                    .pt_4()
+                    .pb_2()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    )
+                    .when(self.tool_kind.is_none(), |el| el.child(close)),
+            )
             .child(
                 div()
                     .flex()
@@ -3487,28 +3946,27 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(self.tool_kind.is_none(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .w_full()
-                        .px_5()
-                        .pt_4()
-                        .pb_3()
-                        .child(
-                            div()
-                                .text_size(px(16.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(title),
-                        )
-                        .child(close),
-                )
-            })
+            // Same sub-page title rule as the confirm card.
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .w_full()
+                    .px_5()
+                    .pt_4()
+                    .pb_3()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    )
+                    .when(self.tool_kind.is_none(), |el| el.child(close)),
+            )
             .child(body)
             .child(div().flex_none().w_full().h(px(1.0)).bg(theme.border))
             .child(
@@ -3524,7 +3982,7 @@ impl ShellView {
                     .child(cancel)
                     .child(submit),
             );
-        if matches!(kind, KnownHostsSubdialog::Add) {
+        if matches!(kind, KnownHostsSubdialog::Add) && self.tool_kind.is_none() {
             card = card.h(px(400.0));
         }
         card
@@ -4085,10 +4543,20 @@ mod tests {
     fn sync_seeds_open_buffers_and_clears_all_when_manager_closes() {
         let mut view = populated_view();
         let mut state = KnownHostsState::default();
+        state.row_menu = Some(KnownHostsRowMenu {
+            group: 0,
+            entry: 0,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
+        });
         state.sync(&view);
         assert!(state.rendered_open);
         assert_eq!(state.focus, KnownHostsFocus::List);
         assert!(state.confirm.is_none());
+        assert!(
+            state.row_menu.is_none(),
+            "fresh open drops a stale row menu"
+        );
         assert!(state.pending.is_none());
         assert!(state.inline_error.is_none());
         // Sub-dialogs closed -> buffers empty.
@@ -4105,12 +4573,19 @@ mod tests {
         // Manager closes -> everything cleared (including a pending call).
         state.pending = Some(KnownHostsPending::Remove);
         state.confirm = Some(KnownHostsConfirm::Remove);
+        state.row_menu = Some(KnownHostsRowMenu {
+            group: 0,
+            entry: 0,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
+        });
         state.inline_error = Some("boom".to_owned());
         view.visible = false;
         state.sync(&view);
         assert!(!state.rendered_open);
         assert!(state.pending.is_none());
         assert!(state.confirm.is_none());
+        assert!(state.row_menu.is_none());
         assert!(state.inline_error.is_none());
         assert_eq!(state.add_text, "");
         assert!(!state.rendered_add_open);
@@ -4476,14 +4951,74 @@ mod tests {
     }
 
     #[test]
-    fn focus_order_cycles_list_and_the_seven_toolbar_buttons() {
+    fn row_context_menu_defaults_closed_and_only_escape_dismisses_it() {
+        let view = populated_view();
+        assert!(KnownHostsState::default().row_menu.is_none());
+        let menu_state = KnownHostsState {
+            row_menu: Some(KnownHostsRowMenu {
+                group: 0,
+                entry: 1,
+                anchor_x: 120.0,
+                anchor_y: 64.0,
+            }),
+            ..KnownHostsState::default()
+        };
+        let intent = |key: &str, mods: KnownHostsKeyMods| {
+            known_hosts_key_intent(&view, &menu_state, key, Some(key), false, mods)
+        };
+        assert_eq!(
+            intent("escape", mods(false)),
+            KnownHostsKeyIntent::DismissRowMenu
+        );
+        // The menu owns the keyboard: no navigation / activation leaks behind.
+        for key in ["enter", "space", "tab", "down", "up", "a"] {
+            assert_eq!(
+                intent(key, mods(false)),
+                KnownHostsKeyIntent::Ignore,
+                "{key}"
+            );
+        }
+        // A pending Host call still wins over the menu (Esc swallowed).
+        let pending_state = KnownHostsState {
+            pending: Some(KnownHostsPending::Remove),
+            ..menu_state
+        };
+        assert_eq!(
+            known_hosts_key_intent(
+                &view,
+                &pending_state,
+                "escape",
+                Some("escape"),
+                false,
+                mods(false)
+            ),
+            KnownHostsKeyIntent::Ignore
+        );
+    }
+
+    #[test]
+    fn focus_order_cycles_list_and_the_six_manager_controls() {
+        // Visual order: List -> Add -> Import -> Export -> ClearAll -> Close.
+        assert_eq!(
+            KNOWN_HOSTS_FOCUS_ORDER,
+            [
+                KnownHostsFocus::List,
+                KnownHostsFocus::Add,
+                KnownHostsFocus::Import,
+                KnownHostsFocus::Export,
+                KnownHostsFocus::ClearAll,
+                KnownHostsFocus::Close,
+            ]
+        );
         let mut focus = KnownHostsFocus::List;
         let mut seen = vec![focus];
-        for _ in 0..7 {
+        for _ in 0..KNOWN_HOSTS_FOCUS_ORDER.len() {
             focus = known_hosts_next_focus(focus, true);
             seen.push(focus);
         }
-        assert_eq!(seen, KNOWN_HOSTS_FOCUS_ORDER.to_vec());
+        let mut expected = KNOWN_HOSTS_FOCUS_ORDER.to_vec();
+        expected.push(KnownHostsFocus::List);
+        assert_eq!(seen, expected);
         assert_eq!(
             known_hosts_next_focus(KnownHostsFocus::Close, true),
             KnownHostsFocus::List
@@ -4492,6 +5027,9 @@ mod tests {
             known_hosts_next_focus(KnownHostsFocus::List, false),
             KnownHostsFocus::Close
         );
+        // Edit / Remove are row-context-menu actions, not tab stops.
+        assert!(!KNOWN_HOSTS_FOCUS_ORDER.contains(&KnownHostsFocus::Edit));
+        assert!(!KNOWN_HOSTS_FOCUS_ORDER.contains(&KnownHostsFocus::Remove));
         assert_eq!(KnownHostsFocus::List.toolbar_button(), None);
         assert_eq!(
             KnownHostsFocus::Remove.toolbar_button(),
@@ -4776,6 +5314,19 @@ mod tests {
             "从磁盘移除全部 0 个已保存的主机密钥？此操作无法撤销。"
         );
         assert_eq!(host_keys_tr("Cancel"), "取消");
+        // Icon-only toolbar tooltips and short empty-state / details hints.
+        assert_eq!(host_keys_tr("Add known host"), "添加已知主机");
+        assert_eq!(host_keys_tr("Import known hosts"), "导入已知主机");
+        assert_eq!(host_keys_tr("Export known hosts"), "导出已知主机");
+        assert_eq!(host_keys_tr("Clear all host keys"), "清空所有主机密钥");
+        assert_eq!(
+            host_keys_tr("No host keys saved yet"),
+            "还没有保存的主机密钥"
+        );
+        assert_eq!(
+            host_keys_tr("Select a key to view details"),
+            "选择一项查看详情"
+        );
 
         i18n::set_active_language(Language::EnUs);
         assert_eq!(
@@ -4820,6 +5371,18 @@ mod tests {
             "Remove all 0 saved host keys from disk? This cannot be undone."
         );
         assert_eq!(host_keys_tr("Cancel"), "Cancel");
+        assert_eq!(host_keys_tr("Add known host"), "Add known host");
+        assert_eq!(host_keys_tr("Import known hosts"), "Import known hosts");
+        assert_eq!(host_keys_tr("Export known hosts"), "Export known hosts");
+        assert_eq!(host_keys_tr("Clear all host keys"), "Clear all host keys");
+        assert_eq!(
+            host_keys_tr("No host keys saved yet"),
+            "No host keys saved yet"
+        );
+        assert_eq!(
+            host_keys_tr("Select a key to view details"),
+            "Select a key to view details"
+        );
         let mut view = KnownHostsView::default();
         view.status_kind_text = "host-keys-opened".to_owned();
         view.status_param_1_text = "3".to_owned();
@@ -5145,5 +5708,45 @@ mod text_menu_caps_tests {
         assert!(caps.editable && !caps.masked && caps.has_text);
         assert!(state.select_all(KnownHostsSubdialog::Export));
         assert!(state.text_menu_caps(&export_view).has_selection);
+    }
+
+    #[test]
+    fn closing_the_row_menu_keeps_a_non_interactive_fade_snapshot() {
+        let menu = KnownHostsRowMenu {
+            group: 0,
+            entry: 1,
+            anchor_x: 120.0,
+            anchor_y: 64.0,
+        };
+        let mut state = KnownHostsState::default();
+        state.open_row_menu(menu);
+        assert_eq!(state.row_menu, Some(menu));
+        assert_eq!(state.row_menu_closing_serial(), None);
+
+        state.close_row_menu();
+        assert_eq!(state.row_menu, None);
+        assert_eq!(state.row_menu_closing, Some(menu));
+        let serial = state.row_menu_closing_serial().expect("close serial");
+        // Closing twice does not restart the fade.
+        state.close_row_menu();
+        assert_eq!(state.row_menu_closing_serial(), Some(serial));
+
+        // Replacing an open menu snapshots it with a fresh serial.
+        state.open_row_menu(menu);
+        let other = KnownHostsRowMenu {
+            group: 1,
+            entry: 0,
+            anchor_x: 8.0,
+            anchor_y: 9.0,
+        };
+        state.open_row_menu(other);
+        assert_eq!(state.row_menu, Some(other));
+        assert_eq!(state.row_menu_closing, Some(menu));
+        assert!(state.row_menu_closing_serial().expect("new serial") > serial);
+
+        // Dropping the ghost never touches the logically open menu.
+        state.clear_row_menu_closing();
+        assert_eq!(state.row_menu_closing, None);
+        assert_eq!(state.row_menu, Some(other));
     }
 }

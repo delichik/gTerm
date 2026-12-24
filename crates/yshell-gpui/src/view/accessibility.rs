@@ -796,12 +796,10 @@ impl PanelStop {
 pub fn panel_stops(panel: DockPanel, state: &ShellState) -> Vec<PanelStop> {
     match panel {
         DockPanel::Sessions => {
-            let mut stops = vec![
-                PanelStop::Hide(panel),
-                PanelStop::SessionsRefresh,
-                PanelStop::SessionsExpandAll,
-                PanelStop::SessionsCollapseAll,
-            ];
+            // The dock is just the saved-session tree (root folder row first).
+            // Refresh / Expand All / Collapse All / New Folder / New Session
+            // are right-click menu actions, not persistent keyboard stops.
+            let mut stops = vec![PanelStop::Hide(panel)];
             stops.extend(
                 state
                     .session_tree
@@ -812,7 +810,6 @@ pub fn panel_stops(panel: DockPanel, state: &ShellState) -> Vec<PanelStop> {
                             .then_some(PanelStop::SessionsRow(index))
                     }),
             );
-            stops.push(PanelStop::SessionsNewFolder);
             stops
         }
         DockPanel::Tunnels => {
@@ -840,25 +837,11 @@ pub fn panel_stops(panel: DockPanel, state: &ShellState) -> Vec<PanelStop> {
             ];
             let push_rows = |stops: &mut Vec<PanelStop>,
                              rows: &[&crate::view::quick_commands::QuickCommandRow],
-                             show_groups: bool| {
-                let count = rows.len();
-                for (index, row) in rows.iter().enumerate() {
+                             _show_groups: bool| {
+                for row in rows.iter() {
                     let id = row.id.clone();
                     if view.run_enabled {
                         stops.push(PanelStop::QuickCommandRowRun(id.clone()));
-                    }
-                    stops.push(PanelStop::QuickCommandRowEdit(id.clone()));
-                    stops.push(PanelStop::QuickCommandRowDuplicate(id.clone()));
-                    stops.push(PanelStop::QuickCommandRowCopy(id.clone()));
-                    if show_groups {
-                        stops.push(PanelStop::QuickCommandRowMove(id.clone()));
-                    }
-                    stops.push(PanelStop::QuickCommandRowDelete(id.clone()));
-                    if index > 0 {
-                        stops.push(PanelStop::QuickCommandRowUp(id.clone()));
-                    }
-                    if index + 1 < count {
-                        stops.push(PanelStop::QuickCommandRowDown(id.clone()));
                     }
                 }
             };
@@ -875,20 +858,11 @@ pub fn panel_stops(panel: DockPanel, state: &ShellState) -> Vec<PanelStop> {
                     let rows = view.ungrouped_rows();
                     push_rows(&mut stops, &rows, true);
                 }
-                let group_count = view.groups.len();
-                for (group_index, group) in view.groups.iter().enumerate() {
+                for group in view.groups.iter() {
                     let gid = group.id.clone();
                     let collapsed = view.is_group_collapsed(&gid);
                     stops.push(PanelStop::QuickCommandsGroupToggle(gid.clone()));
                     stops.push(PanelStop::QuickCommandsGroupAdd(gid.clone()));
-                    stops.push(PanelStop::QuickCommandsGroupRename(gid.clone()));
-                    if group_index > 0 {
-                        stops.push(PanelStop::QuickCommandsGroupUp(gid.clone()));
-                    }
-                    if group_index + 1 < group_count {
-                        stops.push(PanelStop::QuickCommandsGroupDown(gid.clone()));
-                    }
-                    stops.push(PanelStop::QuickCommandsGroupDelete(gid.clone()));
                     if !collapsed {
                         let rows = view.rows_in_group(&gid);
                         push_rows(&mut stops, &rows, true);
@@ -2078,21 +2052,16 @@ mod tests {
     }
 
     #[test]
-    fn panel_stops_mirror_the_sessions_toolbar_rows_and_footer() {
+    fn panel_stops_mirror_the_sessions_tree_rows() {
         let mut state = ShellState::default();
-        // Empty Host tree: header hide, three toolbar buttons, New Folder.
+        // Empty Host tree: only the dock Hide button (plus the tree's own
+        // right-click menu, which has no persistent focus stops).
         assert_eq!(
             panel_stops(DockPanel::Sessions, &state),
-            vec![
-                PanelStop::Hide(DockPanel::Sessions),
-                PanelStop::SessionsRefresh,
-                PanelStop::SessionsExpandAll,
-                PanelStop::SessionsCollapseAll,
-                PanelStop::SessionsNewFolder,
-            ]
+            vec![PanelStop::Hide(DockPanel::Sessions)]
         );
-        // Rows enter between the toolbar and the footer; folder and session
-        // rows are included, unknown future kinds are omitted (read-only).
+        // Folder and session rows are included; unknown future kinds are
+        // omitted (read-only).
         state.session_tree = vec![
             session_row("folder", "f1"),
             session_row("session", "s1"),
@@ -2101,24 +2070,23 @@ mod tests {
         ];
         let stops = panel_stops(DockPanel::Sessions, &state);
         assert_eq!(
-            &stops[4..],
+            &stops[1..],
             &[
                 PanelStop::SessionsRow(0),
                 PanelStop::SessionsRow(1),
                 PanelStop::SessionsRow(3),
-                PanelStop::SessionsNewFolder,
             ]
         );
         assert!(stops.iter().all(|stop| stop.panel() == DockPanel::Sessions));
         // Walking wraps forward and backward; a stale row falls back to the
         // first/last rendered stop.
         assert_eq!(
-            panel_step(&stops, Some(&PanelStop::SessionsNewFolder), 1),
+            panel_step(&stops, Some(&PanelStop::SessionsRow(3)), 1),
             Some(PanelStop::Hide(DockPanel::Sessions))
         );
         assert_eq!(
             panel_step(&stops, Some(&PanelStop::Hide(DockPanel::Sessions)), -1),
-            Some(PanelStop::SessionsNewFolder)
+            Some(PanelStop::SessionsRow(3))
         );
         assert_eq!(
             panel_step(&stops, None, 1),
@@ -2126,7 +2094,7 @@ mod tests {
         );
         assert_eq!(
             panel_step(&stops, None, -1),
-            Some(PanelStop::SessionsNewFolder)
+            Some(PanelStop::SessionsRow(3))
         );
         assert_eq!(
             panel_step(&stops, Some(&PanelStop::SessionsRow(99)), 1),
@@ -2198,7 +2166,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_commands_stops_cover_toolbar_flat_rows_and_only_enabled_actions() {
+    fn quick_commands_stops_cover_toolbar_and_only_the_inline_run_action() {
         use crate::view::quick_commands::UNGROUPED_SECTION_KEY;
         let mut state = ShellState::default();
         // Empty panel: header hide + Add + New group are the actionable stops.
@@ -2211,9 +2179,9 @@ mod tests {
             ]
         );
         state.quick_commands.rows = vec![qc_row("c1", ""), qc_row("c2", "")];
-        // No connected terminal: Run is disabled in the renderer and omitted
-        // from the ring; no groups: Move is not rendered; Up/Down only where
-        // the row is not at its section edge.
+        // No connected terminal: the inline Run button is disabled, so no row
+        // stop is offered. Row actions live in the right-click menu and are
+        // never part of the F6/Tab ring.
         let stops = panel_stops(DockPanel::QuickCommands, &state);
         assert_eq!(
             stops,
@@ -2221,24 +2189,28 @@ mod tests {
                 PanelStop::Hide(DockPanel::QuickCommands),
                 PanelStop::QuickCommandsAdd,
                 PanelStop::QuickCommandsNewGroup,
-                PanelStop::QuickCommandRowEdit("c1".into()),
-                PanelStop::QuickCommandRowDuplicate("c1".into()),
-                PanelStop::QuickCommandRowCopy("c1".into()),
-                PanelStop::QuickCommandRowDelete("c1".into()),
-                PanelStop::QuickCommandRowDown("c1".into()),
-                PanelStop::QuickCommandRowEdit("c2".into()),
-                PanelStop::QuickCommandRowDuplicate("c2".into()),
-                PanelStop::QuickCommandRowCopy("c2".into()),
-                PanelStop::QuickCommandRowDelete("c2".into()),
-                PanelStop::QuickCommandRowUp("c2".into()),
             ]
         );
         assert!(stops
             .iter()
             .all(|stop| stop.panel() == DockPanel::QuickCommands));
+        // Connected terminal: Run enters the ring for every visible row; no
+        // old row-action stops remain.
+        state.quick_commands.run_enabled = true;
+        let stops = panel_stops(DockPanel::QuickCommands, &state);
+        assert_eq!(
+            stops,
+            vec![
+                PanelStop::Hide(DockPanel::QuickCommands),
+                PanelStop::QuickCommandsAdd,
+                PanelStop::QuickCommandsNewGroup,
+                PanelStop::QuickCommandRowRun("c1".into()),
+                PanelStop::QuickCommandRowRun("c2".into()),
+            ]
+        );
         assert_eq!(
             panel_step(&stops, Some(&PanelStop::Hide(DockPanel::QuickCommands)), -1),
-            Some(PanelStop::QuickCommandRowUp("c2".into())),
+            Some(PanelStop::QuickCommandRowRun("c2".into())),
             "backward from the first stop wraps to the last rendered control"
         );
         assert_eq!(
@@ -2246,14 +2218,20 @@ mod tests {
             Some(PanelStop::Hide(DockPanel::QuickCommands))
         );
         assert_eq!(
-            panel_step(&stops, Some(&PanelStop::QuickCommandRowUp("c2".into())), 1),
+            panel_step(&stops, Some(&PanelStop::QuickCommandRowRun("c2".into())), 1),
             Some(PanelStop::Hide(DockPanel::QuickCommands))
         );
-        // Connected terminal: Run enters the start of every row; a stale stop
-        // (e.g. a removed command) still falls back to the first stop.
-        state.quick_commands.run_enabled = true;
-        let stops = panel_stops(DockPanel::QuickCommands, &state);
-        assert_eq!(stops[3], PanelStop::QuickCommandRowRun("c1".into()));
+        assert!(!stops.iter().any(|stop| matches!(
+            stop,
+            PanelStop::QuickCommandRowEdit(_)
+                | PanelStop::QuickCommandRowDuplicate(_)
+                | PanelStop::QuickCommandRowCopy(_)
+                | PanelStop::QuickCommandRowMove(_)
+                | PanelStop::QuickCommandRowDelete(_)
+                | PanelStop::QuickCommandRowUp(_)
+                | PanelStop::QuickCommandRowDown(_)
+        )));
+        // A stale stop (e.g. a removed command) still falls back to the first stop.
         assert_eq!(
             panel_step(
                 &stops,
@@ -2262,16 +2240,28 @@ mod tests {
             ),
             Some(PanelStop::Hide(DockPanel::QuickCommands))
         );
-        // While any Quick Commands modal owns the keyboard the panel offers no
-        // stops (the modal handler routes every key).
-        for modal in 0..5 {
+        // While any Quick Commands modal (or the local context menu) owns the
+        // keyboard the panel offers no stops.
+        for modal in 0..6 {
             let mut modal_state = state.clone();
             match modal {
                 0 => modal_state.quick_commands.editor_visible = true,
                 1 => modal_state.quick_commands.delete_visible = true,
                 2 => modal_state.quick_commands.group_editor_visible = true,
                 3 => modal_state.quick_commands.group_delete_visible = true,
-                _ => modal_state.quick_commands.move_visible = true,
+                4 => modal_state.quick_commands.move_visible = true,
+                _ => {
+                    modal_state.quick_commands.row_menu =
+                        Some(crate::view::quick_commands::QuickCommandMenu {
+                            kind: crate::view::quick_commands::QuickCommandMenuKind::Row {
+                                id: "c1".into(),
+                            },
+                            anchor_x: 10,
+                            anchor_y: 10,
+                            viewport_width: 800,
+                            viewport_height: 600,
+                        });
+                }
             }
             assert!(panel_stops(DockPanel::QuickCommands, &modal_state).is_empty());
         }
@@ -2279,7 +2269,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_commands_grouped_stops_include_headers_actions_and_respect_collapse() {
+    fn quick_commands_grouped_stops_include_only_rendered_controls_and_respect_collapse() {
         use crate::view::quick_commands::UNGROUPED_SECTION_KEY;
         let mut state = ShellState::default();
         state.quick_commands.run_enabled = true;
@@ -2291,82 +2281,57 @@ mod tests {
             qc_row("b1", "g2"),
         ];
         let stops = panel_stops(DockPanel::QuickCommands, &state);
+        // Rendered order: toolbar icons, then each section's toggle + Add, and
+        // only the inline Run button for each visible row. Rename / Move up /
+        // Move down / Delete are context-menu entries, never focus stops.
         assert_eq!(
-            &stops[..7],
-            &[
+            stops,
+            vec![
                 PanelStop::Hide(DockPanel::QuickCommands),
                 PanelStop::QuickCommandsAdd,
                 PanelStop::QuickCommandsNewGroup,
                 PanelStop::QuickCommandsGroupToggle(UNGROUPED_SECTION_KEY.into()),
                 PanelStop::QuickCommandsGroupAdd(UNGROUPED_SECTION_KEY.into()),
                 PanelStop::QuickCommandRowRun("u1".into()),
-                PanelStop::QuickCommandRowEdit("u1".into()),
-            ]
-        );
-        // Ungrouped row u1: Run, Edit, Duplicate, Copy, Move, Delete (no Up/Down).
-        assert!(stops.contains(&PanelStop::QuickCommandRowMove("u1".into())));
-        assert!(!stops.contains(&PanelStop::QuickCommandRowUp("u1".into())));
-        // Group g1: first group has no Move-up, has Move-down, Rename, Delete.
-        let g1_toggle = stops
-            .iter()
-            .position(|stop| stop == &PanelStop::QuickCommandsGroupToggle("g1".into()))
-            .unwrap();
-        assert_eq!(
-            &stops[g1_toggle..g1_toggle + 6],
-            &[
                 PanelStop::QuickCommandsGroupToggle("g1".into()),
                 PanelStop::QuickCommandsGroupAdd("g1".into()),
-                PanelStop::QuickCommandsGroupRename("g1".into()),
-                PanelStop::QuickCommandsGroupDown("g1".into()),
-                PanelStop::QuickCommandsGroupDelete("g1".into()),
                 PanelStop::QuickCommandRowRun("a1".into()),
-            ]
-        );
-        // Both rows of g1: Up only on the second, Down only on the first.
-        assert!(stops.contains(&PanelStop::QuickCommandRowDown("a1".into())));
-        assert!(!stops.contains(&PanelStop::QuickCommandRowUp("a1".into())));
-        assert!(stops.contains(&PanelStop::QuickCommandRowUp("a2".into())));
-        assert!(!stops.contains(&PanelStop::QuickCommandRowDown("a2".into())));
-        // Group g2: last group has Move-up but no Move-down.
-        let g2_toggle = stops
-            .iter()
-            .position(|stop| stop == &PanelStop::QuickCommandsGroupToggle("g2".into()))
-            .unwrap();
-        assert_eq!(
-            &stops[g2_toggle..g2_toggle + 6],
-            &[
+                PanelStop::QuickCommandRowRun("a2".into()),
                 PanelStop::QuickCommandsGroupToggle("g2".into()),
                 PanelStop::QuickCommandsGroupAdd("g2".into()),
-                PanelStop::QuickCommandsGroupRename("g2".into()),
-                PanelStop::QuickCommandsGroupUp("g2".into()),
-                PanelStop::QuickCommandsGroupDelete("g2".into()),
                 PanelStop::QuickCommandRowRun("b1".into()),
             ]
         );
-        // Collapsing a section keeps its toggle/header actions but drops its
-        // rows from the ring; the next section still follows.
+        assert!(!stops.iter().any(|stop| matches!(
+            stop,
+            PanelStop::QuickCommandsGroupRename(_)
+                | PanelStop::QuickCommandsGroupUp(_)
+                | PanelStop::QuickCommandsGroupDown(_)
+                | PanelStop::QuickCommandsGroupDelete(_)
+        )));
+        // Collapsing a section keeps its toggle/Add but drops its rows; the
+        // next section still follows.
         state.quick_commands.collapsed_groups.insert("g1".into());
         let collapsed = panel_stops(DockPanel::QuickCommands, &state);
-        let g1_toggle = collapsed
-            .iter()
-            .position(|stop| stop == &PanelStop::QuickCommandsGroupToggle("g1".into()))
-            .unwrap();
         assert_eq!(
-            &collapsed[g1_toggle..g1_toggle + 6],
-            &[
+            collapsed,
+            vec![
+                PanelStop::Hide(DockPanel::QuickCommands),
+                PanelStop::QuickCommandsAdd,
+                PanelStop::QuickCommandsNewGroup,
+                PanelStop::QuickCommandsGroupToggle(UNGROUPED_SECTION_KEY.into()),
+                PanelStop::QuickCommandsGroupAdd(UNGROUPED_SECTION_KEY.into()),
+                PanelStop::QuickCommandRowRun("u1".into()),
                 PanelStop::QuickCommandsGroupToggle("g1".into()),
                 PanelStop::QuickCommandsGroupAdd("g1".into()),
-                PanelStop::QuickCommandsGroupRename("g1".into()),
-                PanelStop::QuickCommandsGroupDown("g1".into()),
-                PanelStop::QuickCommandsGroupDelete("g1".into()),
                 PanelStop::QuickCommandsGroupToggle("g2".into()),
+                PanelStop::QuickCommandsGroupAdd("g2".into()),
+                PanelStop::QuickCommandRowRun("b1".into()),
             ]
         );
         assert!(!collapsed
             .iter()
             .any(|stop| matches!(stop, PanelStop::QuickCommandRowRun(id) if id.starts_with('a'))));
-        assert!(collapsed.contains(&PanelStop::QuickCommandRowRun("u1".into())));
-        assert!(collapsed.contains(&PanelStop::QuickCommandRowRun("b1".into())));
         // Collapsing the Ungrouped sentinel keeps its toggle/Add but drops u1.
         state
             .quick_commands
@@ -2374,12 +2339,18 @@ mod tests {
             .insert(UNGROUPED_SECTION_KEY.into());
         let collapsed_ungrouped = panel_stops(DockPanel::QuickCommands, &state);
         assert_eq!(
-            &collapsed_ungrouped[3..7],
-            &[
+            collapsed_ungrouped,
+            vec![
+                PanelStop::Hide(DockPanel::QuickCommands),
+                PanelStop::QuickCommandsAdd,
+                PanelStop::QuickCommandsNewGroup,
                 PanelStop::QuickCommandsGroupToggle(UNGROUPED_SECTION_KEY.into()),
                 PanelStop::QuickCommandsGroupAdd(UNGROUPED_SECTION_KEY.into()),
                 PanelStop::QuickCommandsGroupToggle("g1".into()),
                 PanelStop::QuickCommandsGroupAdd("g1".into()),
+                PanelStop::QuickCommandsGroupToggle("g2".into()),
+                PanelStop::QuickCommandsGroupAdd("g2".into()),
+                PanelStop::QuickCommandRowRun("b1".into()),
             ]
         );
     }

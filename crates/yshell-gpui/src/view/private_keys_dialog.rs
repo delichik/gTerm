@@ -58,8 +58,8 @@
 //!   dispatches the negated projected value; the checked state is never
 //!   patched locally.
 //! * **Transport notes:** `open_private_keys_export_dialog` has a direct
-//!   runtime-dispatch entry, but the toolbar still uses the documented menu
-//!   pair (`prepare_private_key_context_menu([i])` → `export_private_key_from_menu`)
+//!   runtime-dispatch entry, but the row context menu still uses the documented
+//!   menu pair (`prepare_private_key_context_menu([i])` → `export_private_key_from_menu`)
 //!   so every row action has identical pending / selection semantics.
 //!   `request_private_key_remove` / `request_private_key_deploy` are not
 //!   dispatched directly; the same menu pair reaches them via
@@ -98,10 +98,13 @@
 //!
 //! Keyboard map (pure router [`private_keys_key_intent`]):
 //!
-//! * Manager: Tab / Shift+Tab cycle the list, passphrase field, two passphrase
-//!   buttons and the eight toolbar buttons; Up / Down move the Host selection
+//! * Manager: Tab / Shift+Tab cycle the list, the visible passphrase controls,
+//!   the two icon toolbar buttons and the footer Close (passphrase controls are
+//!   skipped when no key is selected); Up / Down move the Host selection
 //!   through `select_private_key([i])`; Enter / Space activate the focused
-//!   button (Enter in the passphrase field saves); Esc closes the manager.
+//!   button (Enter in the passphrase field saves); Esc closes the manager or
+//!   dismisses the row context menu. Row actions (Rename / Test / Export /
+//!   Deploy / Remove) live in the right-click menu on a key row.
 //! * Generate form: Tab cycles Algorithm → Label → Comment → Passphrase →
 //!   Confirm → Generate → Cancel; Left / Right / Up / Down (or Enter / Space on
 //!   the algorithm chip) cycle the Host algorithm; Enter in a text field
@@ -126,8 +129,8 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, rgba, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton,
-    Role, SharedString, Stateful, Window,
+    div, prelude::*, px, rgba, AnyElement, ClipboardItem, Context, Div, FontWeight, KeyDownEvent,
+    MouseButton, Role, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::projection::PrivateKeyRowData;
 use yshell_gpui_wire::ShellProjection;
@@ -196,6 +199,8 @@ fn private_keys_tr(en: &'static str) -> &'static str {
         "Close dialog" => "关闭对话框",
         "Dismiss" => "关闭",
         // Toolbar / buttons.
+        "Generate private key" => "生成私钥",
+        "Import private key" => "导入私钥",
         "Generate..." => "生成…",
         "Import..." => "导入…",
         "Rename..." => "重命名…",
@@ -205,6 +210,7 @@ fn private_keys_tr(en: &'static str) -> &'static str {
         "Deploy..." => "部署…",
         "Remove..." => "移除…",
         "Close" => "关闭",
+        "Back" => "返回",
         "Cancel" => "取消",
         "Save" => "保存",
         "Generate" => "生成",
@@ -242,6 +248,7 @@ fn private_keys_tr(en: &'static str) -> &'static str {
         "Deploy target" => "目标会话",
         "Deploy command" => "部署命令",
         "Deploy summary" => "部署摘要",
+        "Used by" => "引用会话",
         "Generated key" => "已生成的密钥",
         "Not tested yet." => "尚未测试。",
         "No public key." => "暂无公钥。",
@@ -258,6 +265,8 @@ fn private_keys_tr(en: &'static str) -> &'static str {
         "Passphrase for the selected key" => "所选私钥的口令",
         "Passphrase for the imported key" => "导入私钥的口令",
         // Empty states / hints / badges.
+        "No private keys saved yet" => "还没有私钥",
+        "Select a key to view details" => "尚未选择私钥",
         "No managed keys yet. Generate or import a private key." => {
             "尚未托管任何私钥。点击“生成…”或“导入…”添加。"
         }
@@ -572,6 +581,14 @@ impl PrivateKeysView {
             .and_then(|position| self.private_keys_rows.get(position))
     }
 
+    /// Whether `index` addresses a projected row.
+    #[must_use]
+    pub fn row_exists(&self, index: i32) -> bool {
+        usize::try_from(index)
+            .ok()
+            .is_some_and(|position| position < self.private_keys_rows.len())
+    }
+
     #[must_use]
     pub fn has_selection(&self) -> bool {
         self.selected_row().is_some()
@@ -825,6 +842,28 @@ pub fn private_keys_used_by_display(used_by: &str) -> String {
         format!("Referenced saved sessions: {trimmed}")
     } else {
         format!("引用的已保存会话：{trimmed}")
+    }
+}
+
+/// Short value for the structured "Used by" detail row.
+#[must_use]
+pub fn private_keys_used_by_value(used_by: &str) -> String {
+    let trimmed = used_by.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("no saved session") {
+        private_keys_tr("Unused by saved sessions").to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Short key-count label for the manager toolbar and modal header.
+#[must_use]
+pub fn private_keys_count_display(view: &PrivateKeysView) -> String {
+    let total = view.private_keys_rows.len();
+    if i18n::is_english() {
+        format!("{total} key(s)")
+    } else {
+        format!("{total} 个私钥")
     }
 }
 
@@ -1428,16 +1467,12 @@ pub fn update_private_keys_field_action(
 // Focus model
 // ---------------------------------------------------------------------------
 
-/// Manager toolbar buttons.
+/// Manager toolbar buttons (global actions only; row actions live in the
+/// per-row context menu).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivateKeysToolbarButton {
     Generate,
     Import,
-    Rename,
-    Test,
-    Export,
-    Deploy,
-    Remove,
     Close,
 }
 
@@ -1451,11 +1486,6 @@ pub enum PrivateKeysFocus {
     ForgetPassphrase,
     GenerateButton,
     ImportButton,
-    RenameButton,
-    TestButton,
-    ExportButton,
-    DeployButton,
-    RemoveButton,
     CloseButton,
     // Local rename prompt.
     RenameInput,
@@ -1500,11 +1530,6 @@ impl PrivateKeysFocus {
         match self {
             PrivateKeysFocus::GenerateButton => Some(PrivateKeysToolbarButton::Generate),
             PrivateKeysFocus::ImportButton => Some(PrivateKeysToolbarButton::Import),
-            PrivateKeysFocus::RenameButton => Some(PrivateKeysToolbarButton::Rename),
-            PrivateKeysFocus::TestButton => Some(PrivateKeysToolbarButton::Test),
-            PrivateKeysFocus::ExportButton => Some(PrivateKeysToolbarButton::Export),
-            PrivateKeysFocus::DeployButton => Some(PrivateKeysToolbarButton::Deploy),
-            PrivateKeysFocus::RemoveButton => Some(PrivateKeysToolbarButton::Remove),
             PrivateKeysFocus::CloseButton => Some(PrivateKeysToolbarButton::Close),
             _ => None,
         }
@@ -1515,11 +1540,6 @@ impl PrivateKeysFocus {
         match button {
             PrivateKeysToolbarButton::Generate => PrivateKeysFocus::GenerateButton,
             PrivateKeysToolbarButton::Import => PrivateKeysFocus::ImportButton,
-            PrivateKeysToolbarButton::Rename => PrivateKeysFocus::RenameButton,
-            PrivateKeysToolbarButton::Test => PrivateKeysFocus::TestButton,
-            PrivateKeysToolbarButton::Export => PrivateKeysFocus::ExportButton,
-            PrivateKeysToolbarButton::Deploy => PrivateKeysFocus::DeployButton,
-            PrivateKeysToolbarButton::Remove => PrivateKeysFocus::RemoveButton,
             PrivateKeysToolbarButton::Close => PrivateKeysFocus::CloseButton,
         }
     }
@@ -1549,20 +1569,25 @@ impl PrivateKeysFocus {
     }
 }
 
-/// Tab order inside the manager card: list, passphrase field, save / forget
-/// passphrase, then the eight toolbar buttons.
-pub const PRIVATE_KEYS_FOCUS_ORDER: [PrivateKeysFocus; 12] = [
+/// Tab order inside the manager card while a key is selected: list, passphrase
+/// field, save / forget passphrase, the two toolbar icon buttons and the
+/// footer Close. Row actions live in the context menu and are not tab stops.
+pub const PRIVATE_KEYS_FOCUS_ORDER: [PrivateKeysFocus; 7] = [
     PrivateKeysFocus::List,
     PrivateKeysFocus::PassphraseInput,
     PrivateKeysFocus::SavePassphrase,
     PrivateKeysFocus::ForgetPassphrase,
     PrivateKeysFocus::GenerateButton,
     PrivateKeysFocus::ImportButton,
-    PrivateKeysFocus::RenameButton,
-    PrivateKeysFocus::TestButton,
-    PrivateKeysFocus::ExportButton,
-    PrivateKeysFocus::DeployButton,
-    PrivateKeysFocus::RemoveButton,
+    PrivateKeysFocus::CloseButton,
+];
+
+/// Tab order inside the manager card with no selected key: the passphrase
+/// controls are hidden with the details panel, so the focus ring skips them.
+pub const PRIVATE_KEYS_EMPTY_FOCUS_ORDER: [PrivateKeysFocus; 4] = [
+    PrivateKeysFocus::List,
+    PrivateKeysFocus::GenerateButton,
+    PrivateKeysFocus::ImportButton,
     PrivateKeysFocus::CloseButton,
 ];
 
@@ -1634,7 +1659,13 @@ pub fn private_keys_focus_order(
     state: &PrivateKeysState,
 ) -> Vec<PrivateKeysFocus> {
     match private_keys_layer(view, state) {
-        PrivateKeysLayer::Manager => PRIVATE_KEYS_FOCUS_ORDER.to_vec(),
+        PrivateKeysLayer::Manager => {
+            if view.has_selection() {
+                PRIVATE_KEYS_FOCUS_ORDER.to_vec()
+            } else {
+                PRIVATE_KEYS_EMPTY_FOCUS_ORDER.to_vec()
+            }
+        }
         PrivateKeysLayer::Rename => PRIVATE_KEYS_RENAME_FOCUS_ORDER.to_vec(),
         PrivateKeysLayer::Generate => PRIVATE_KEYS_GENERATE_FOCUS_ORDER.to_vec(),
         PrivateKeysLayer::GenerateResult => PRIVATE_KEYS_GENERATE_RESULT_FOCUS_ORDER.to_vec(),
@@ -1707,8 +1738,7 @@ pub fn private_keys_focus_in_layer(
 // ---------------------------------------------------------------------------
 
 /// Enablement of one manager toolbar button. A pending call or a non-manager
-/// layer disables every manager control; row actions require a real Host
-/// selection.
+/// layer disables every manager control.
 #[must_use]
 pub fn private_keys_toolbar_enabled(
     view: &PrivateKeysView,
@@ -1720,13 +1750,18 @@ pub fn private_keys_toolbar_enabled(
     }
     match button {
         PrivateKeysToolbarButton::Generate | PrivateKeysToolbarButton::Import => true,
-        PrivateKeysToolbarButton::Rename
-        | PrivateKeysToolbarButton::Test
-        | PrivateKeysToolbarButton::Export
-        | PrivateKeysToolbarButton::Deploy
-        | PrivateKeysToolbarButton::Remove => view.has_selection(),
         PrivateKeysToolbarButton::Close => true,
     }
+}
+
+/// Enablement of the per-row context menu opened for `index`: the row must
+/// still exist and no call may be in flight.
+#[must_use]
+pub fn private_keys_row_menu_enabled(view: &PrivateKeysView, pending: bool, index: i32) -> bool {
+    if pending || view.active_layer() != PrivateKeysLayer::Manager {
+        return false;
+    }
+    view.row_exists(index)
 }
 
 /// Save passphrase is enabled only while a key is selected (Host-projected
@@ -2147,6 +2182,25 @@ pub struct PrivateKeysPendingBaseline {
     pub generate_label: String,
 }
 
+/// Local row context-menu state (right-click on a managed key row): the
+/// right-clicked row index and the window-space anchor point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrivateKeysRowMenu {
+    pub index: i32,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+}
+
+/// Actions offered by the per-row right-click menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateKeysRowMenuAction {
+    Rename,
+    Test,
+    Export,
+    Deploy,
+    Remove,
+}
+
 /// Local state for the Private Keys modal: focus, pending Host-call guard,
 /// inline failure, echo-guarded non-secret drafts, write-only masked buffers
 /// and copy feedback. Host-owned rows / selection / drafts / flags stay in
@@ -2161,6 +2215,16 @@ pub struct PrivateKeysState {
     pub rendered_selected_key: String,
     /// Focus inside the active layer.
     pub focus: PrivateKeysFocus,
+    /// Right-click context menu for one key row (Rename / Test / Export /
+    /// Deploy / Remove), if open.
+    pub row_menu: Option<PrivateKeysRowMenu>,
+    /// Snapshot of the row menu that just closed, kept only for the
+    /// `CLOSE_MS` opacity fade-out. `row_menu` is already `None`; the ghost is
+    /// non-interactive and never receives input.
+    pub row_menu_closing: Option<PrivateKeysRowMenu>,
+    /// Monotonic id for each row-menu fade-out (fresh animation key and
+    /// stale-timer guard).
+    pub row_menu_close_serial: u64,
     /// Host call currently in flight, if any.
     pub pending: Option<PrivateKeysPending>,
     /// When the in-flight call was dispatched (timeout anchor).
@@ -2231,6 +2295,9 @@ impl Default for PrivateKeysState {
             rendered_open: false,
             rendered_selected_key: String::new(),
             focus: PrivateKeysFocus::List,
+            row_menu: None,
+            row_menu_closing: None,
+            row_menu_close_serial: 0,
             pending: None,
             pending_started: None,
             inline_error: None,
@@ -2267,6 +2334,37 @@ impl Default for PrivateKeysState {
 }
 
 impl PrivateKeysState {
+    /// Close the row menu logically while keeping its last snapshot as the
+    /// non-interactive fade-out ghost for `CLOSE_MS`. Closing an already
+    /// closed menu does not restart the fade.
+    pub fn close_row_menu(&mut self) {
+        if let Some(menu) = self.row_menu.take() {
+            self.row_menu_close_serial = self.row_menu_close_serial.wrapping_add(1);
+            self.row_menu_closing = Some(menu);
+        }
+    }
+
+    /// Open (or replace) the row menu. Replacing an open menu snapshots the
+    /// old one for its fade-out ghost.
+    pub fn open_row_menu(&mut self, menu: PrivateKeysRowMenu) {
+        self.close_row_menu();
+        self.row_menu = Some(menu);
+    }
+
+    /// Serial of the fade-out ghost whose `CLOSE_MS` deadline should be
+    /// armed, if any.
+    #[must_use]
+    pub fn row_menu_closing_serial(&self) -> Option<u64> {
+        self.row_menu_closing
+            .is_some()
+            .then_some(self.row_menu_close_serial)
+    }
+
+    /// Drop the fade-out ghost (deadline reached, reduce_motion or close).
+    pub fn clear_row_menu_closing(&mut self) {
+        self.row_menu_closing = None;
+    }
+
     /// Synchronize local state with the Host projection.
     pub fn sync(&mut self, view: &PrivateKeysView) {
         self.sync_at(view, Instant::now());
@@ -2306,10 +2404,18 @@ impl PrivateKeysState {
             self.passphrase_caret = Caret::default();
             self.copy_feedback = false;
         }
+        // A row menu only lives on the manager layer. Leaving it (sub-dialog,
+        // rename prompt, pending Host call) or closing drops the menu.
+        if self.rename_prompt
+            || view.active_layer() != PrivateKeysLayer::Manager
+            || self.pending.is_some()
+        {
+            self.close_row_menu();
+        }
         // Restore manager focus after a Host sub-dialog / local prompt closed.
         if view.active_layer() == PrivateKeysLayer::Manager
             && !self.rename_prompt
-            && !PRIVATE_KEYS_FOCUS_ORDER.contains(&self.focus)
+            && !private_keys_focus_order(view, self).contains(&self.focus)
         {
             self.focus = PrivateKeysFocus::List;
         }
@@ -2714,6 +2820,7 @@ impl PrivateKeysState {
         self.rename_prompt = true;
         self.rename.clear();
         self.rename_caret = Caret::default();
+        self.close_row_menu();
         self.focus = PrivateKeysFocus::RenameInput;
         self.inline_error = None;
         self.copy_feedback = false;
@@ -3215,6 +3322,8 @@ pub struct PrivateKeysKeyMods {
 pub enum PrivateKeysKeyIntent {
     /// Swallow the key, do nothing.
     Ignore,
+    /// Esc while the row context menu is open: close only the menu.
+    DismissRowMenu,
     /// Esc in the manager: `close_private_keys_manager`.
     CloseManager,
     /// Esc / cancel in the remove layer: `cancel_private_key_remove`.
@@ -3271,6 +3380,15 @@ pub fn private_keys_key_intent(
 ) -> PrivateKeysKeyIntent {
     if state.pending.is_some() {
         return PrivateKeysKeyIntent::Ignore;
+    }
+    // Row context menu: only Esc dismisses it; it owns the keyboard while open
+    // so no key leaks to the manager behind it.
+    if state.row_menu.is_some() {
+        return if key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc") {
+            PrivateKeysKeyIntent::DismissRowMenu
+        } else {
+            PrivateKeysKeyIntent::Ignore
+        };
     }
     let layer = private_keys_layer(view, state);
     if layer == PrivateKeysLayer::Hidden {
@@ -3803,6 +3921,143 @@ fn pk_button(
     accessibility::with_tooltip(button.child(label.clone()), label, theme)
 }
 
+/// Square 28 px icon-only toolbar button with the same v2 styling, disabled
+/// semantics and delayed tooltip as [`pk_button`].
+#[allow(clippy::too_many_arguments)]
+fn pk_icon_button(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    kind: PrivateKeysButtonKind,
+    enabled: bool,
+    focused: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let (bg, fg, border) = match kind {
+        PrivateKeysButtonKind::Primary => (
+            theme.accent,
+            theme.accent_text,
+            if focused {
+                theme.focus_ring
+            } else {
+                theme.accent
+            },
+        ),
+        PrivateKeysButtonKind::Secondary => (
+            if focused && enabled {
+                theme.accent_soft
+            } else {
+                theme.control_bg
+            },
+            if focused && enabled {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            },
+            if focused && enabled {
+                theme.focus_ring
+            } else {
+                theme.border
+            },
+        ),
+        PrivateKeysButtonKind::Critical => (
+            theme.critical,
+            theme.accent_text,
+            if focused && enabled {
+                theme.focus_ring
+            } else {
+                theme.critical
+            },
+        ),
+    };
+    let mut button = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_disabled(!enabled)
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border_1()
+        .bg(bg)
+        .border_color(border)
+        .child(icons::icon(icon_name, 16.0, fg));
+    if enabled {
+        button = button
+            .cursor_pointer()
+            .hover(move |style| match kind {
+                PrivateKeysButtonKind::Primary => style.bg(theme.accent_hover),
+                PrivateKeysButtonKind::Secondary => style.bg(theme.control_hover_bg),
+                PrivateKeysButtonKind::Critical => style.opacity(0.9),
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        button = button.opacity(0.5).cursor_not_allowed();
+    }
+    accessibility::with_tooltip(button, SharedString::from(label), theme)
+}
+
+/// Visual body of one row-menu entry. It carries no role / a11y node, hover
+/// style, cursor or listeners, so the non-interactive fade-out ghost can
+/// reuse it without becoming hit-testable.
+fn pk_menu_item_visual(
+    id: &'static str,
+    label: &'static str,
+    danger: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .h(px(28.0))
+        .px_3()
+        .rounded_sm()
+        .text_xs()
+        .text_color(if danger {
+            theme.critical
+        } else {
+            theme.text_primary
+        })
+        .child(label)
+}
+
+fn pk_menu_item(
+    id: &'static str,
+    label: &'static str,
+    danger: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    pk_menu_item_visual(id, label, danger, theme)
+        .role(Role::MenuItem)
+        .aria_label(label)
+        .cursor_pointer()
+        .hover(move |style| style.bg(theme.hover_bg))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pk_chip(
     id: SharedString,
@@ -4023,6 +4278,14 @@ fn pk_key_block(text: &str, placeholder: &'static str, theme: &Theme) -> Div {
 }
 
 fn pk_kv_row(label: &'static str, value: &str, theme: &Theme) -> Div {
+    pk_kv_row_with_mono(label, value, false, theme)
+}
+
+fn pk_kv_row_mono(label: &'static str, value: &str, theme: &Theme) -> Div {
+    pk_kv_row_with_mono(label, value, true, theme)
+}
+
+fn pk_kv_row_with_mono(label: &'static str, value: &str, mono: bool, theme: &Theme) -> Div {
     div()
         .flex()
         .flex_row()
@@ -4045,6 +4308,7 @@ fn pk_kv_row(label: &'static str, value: &str, theme: &Theme) -> Div {
                 .whitespace_normal()
                 .text_xs()
                 .text_color(theme.text_primary)
+                .when(mono, |el| el.font_family("Consolas"))
                 .child(SharedString::from(value.to_owned())),
         )
 }
@@ -4054,8 +4318,22 @@ fn pk_scrim(
     card: Stateful<Div>,
     theme: &Theme,
     cx: &mut Context<ShellView>,
+    full_bleed: bool,
     on_backdrop: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
+    if full_bleed {
+        // Native tool window: the sub-dialog fills the window in normal flow
+        // (no absolute scrim ring, rounding or shadow) and keeps inner padding.
+        return div()
+            .id(id)
+            .occlude()
+            .flex()
+            .flex_col()
+            .size_full()
+            .p_3()
+            .bg(theme.window_bg)
+            .child(card);
+    }
     div()
         .id(id)
         .absolute()
@@ -4119,19 +4397,14 @@ fn private_keys_emit_sequence(
 }
 
 /// Plan one manager toolbar button activation: validate enablement against the
-/// Host rows / selection and the local pending guard, enter the pending state
-/// where the button starts an in-flight Host call, and return the exact actions
-/// to dispatch *in order*.
-///
-/// Row actions (Test / Export / Deploy / Remove) return their two-call
-/// `prepare_private_key_context_menu([selected_index])` → `*_from_menu` pair
-/// under one pending guard. Rename opens the local prompt and returns no Host
-/// call (nothing is renamed locally).
+/// Host projection and the local pending guard, and return the exact actions to
+/// dispatch *in order*. Row actions are planned by
+/// [`private_keys_row_menu_actions`].
 fn private_keys_button_actions(
     state: &mut PrivateKeysState,
     view: &PrivateKeysView,
     button: PrivateKeysToolbarButton,
-    now: Instant,
+    _now: Instant,
 ) -> Vec<ShellAction> {
     let pending = state.pending.is_some();
     if !private_keys_toolbar_enabled(view, pending, button) {
@@ -4140,55 +4413,72 @@ fn private_keys_button_actions(
     match button {
         PrivateKeysToolbarButton::Generate => vec![open_private_keys_generate_dialog_action()],
         PrivateKeysToolbarButton::Import => vec![open_private_keys_import_dialog_action()],
-        PrivateKeysToolbarButton::Rename => {
+        PrivateKeysToolbarButton::Close => vec![close_private_keys_manager_action()],
+    }
+}
+
+/// Plan one per-row context-menu action for the right-clicked row `index`.
+///
+/// Test / Export / Deploy / Remove return their two-call
+/// `prepare_private_key_context_menu([index])` → `*_from_menu` pair under one
+/// pending guard. Rename opens the local prompt and returns no Host call
+/// (nothing is renamed locally); if the Host selection has not caught up with
+/// the right-clicked row yet, it emits only `select_private_key([index])` so a
+/// rename prompt can never bind to the previous row.
+fn private_keys_row_menu_actions(
+    state: &mut PrivateKeysState,
+    view: &PrivateKeysView,
+    index: i32,
+    action: PrivateKeysRowMenuAction,
+    now: Instant,
+) -> Vec<ShellAction> {
+    if !private_keys_row_menu_enabled(view, state.pending.is_some(), index) {
+        return Vec::new();
+    }
+    match action {
+        PrivateKeysRowMenuAction::Rename => {
+            if view.selected_row_index() != Some(index) {
+                return vec![select_private_key_action(index)];
+            }
             state.open_rename_prompt(view);
             Vec::new()
         }
-        PrivateKeysToolbarButton::Test => {
-            let Some(index) = view.selected_row_index() else {
-                return Vec::new();
-            };
-            if !state.begin_test(view, now) {
+        PrivateKeysRowMenuAction::Test => {
+            if state.pending.is_some() {
                 return Vec::new();
             }
+            state.start_pending(PrivateKeysPending::Test, view, now);
             test_private_key_context_actions(index)
                 .into_iter()
                 .collect()
         }
-        PrivateKeysToolbarButton::Export => {
-            let Some(index) = view.selected_row_index() else {
-                return Vec::new();
-            };
-            if !state.begin_export_open(view, now) {
+        PrivateKeysRowMenuAction::Export => {
+            if state.pending.is_some() {
                 return Vec::new();
             }
+            state.start_pending(PrivateKeysPending::ExportOpen, view, now);
             export_private_key_context_actions(index)
                 .into_iter()
                 .collect()
         }
-        PrivateKeysToolbarButton::Deploy => {
-            let Some(index) = view.selected_row_index() else {
-                return Vec::new();
-            };
-            if !state.begin_deploy_request(view, now) {
+        PrivateKeysRowMenuAction::Deploy => {
+            if state.pending.is_some() {
                 return Vec::new();
             }
+            state.start_pending(PrivateKeysPending::DeployRequest, view, now);
             deploy_private_key_context_actions(index)
                 .into_iter()
                 .collect()
         }
-        PrivateKeysToolbarButton::Remove => {
-            let Some(index) = view.selected_row_index() else {
-                return Vec::new();
-            };
-            if !state.begin_remove_request(view, now) {
+        PrivateKeysRowMenuAction::Remove => {
+            if state.pending.is_some() {
                 return Vec::new();
             }
+            state.start_pending(PrivateKeysPending::RemoveRequest, view, now);
             remove_private_key_context_actions(index)
                 .into_iter()
                 .collect()
         }
-        PrivateKeysToolbarButton::Close => vec![close_private_keys_manager_action()],
     }
 }
 
@@ -4230,7 +4520,71 @@ impl ShellView {
         if self.private_keys.pending.is_some() {
             return;
         }
+        self.private_keys.close_row_menu();
         self.private_keys_emit(close_private_keys_manager_action(), window, cx);
+    }
+
+    /// Open the per-row context menu on right-click and select that row through
+    /// the Host when it is not already selected (`select_private_key([index])`).
+    fn private_keys_open_row_menu(
+        &mut self,
+        index: i32,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.state().private_keys.clone();
+        if self.private_keys.pending.is_some()
+            || view.active_layer() != PrivateKeysLayer::Manager
+            || !view.row_exists(index)
+        {
+            return;
+        }
+        self.private_keys.focus = PrivateKeysFocus::List;
+        self.private_keys.open_row_menu(PrivateKeysRowMenu {
+            index,
+            anchor_x,
+            anchor_y,
+        });
+        if view.selected_row_index() != Some(index) {
+            // Host owns the selection; the menu action planner re-checks it.
+            self.private_keys_select_row(index, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Execute one per-row context-menu action on the right-clicked row. The
+    /// menu closes first; the planner validates the target row and the pending
+    /// guard, then emits the prepare → from_menu pair (or opens the local
+    /// rename prompt without a Host call).
+    fn private_keys_row_menu_action(
+        &mut self,
+        action: PrivateKeysRowMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.private_keys.row_menu else {
+            return;
+        };
+        self.private_keys.close_row_menu();
+        cx.notify();
+        let view = self.state().private_keys.clone();
+        let actions = private_keys_row_menu_actions(
+            &mut self.private_keys,
+            &view,
+            menu.index,
+            action,
+            Instant::now(),
+        );
+        if actions.is_empty() {
+            return;
+        }
+        self.private_keys.inline_error = None;
+        self.private_keys.copy_feedback = false;
+        private_keys_emit_sequence(actions, |action| self.dispatch(action, window, cx));
+        cx.notify();
     }
 
     /// Mouse click or keyboard activation of a manager toolbar button. Plans
@@ -4246,9 +4600,6 @@ impl ShellView {
         let actions =
             private_keys_button_actions(&mut self.private_keys, &view, button, Instant::now());
         if actions.is_empty() {
-            if button == PrivateKeysToolbarButton::Rename && self.private_keys.rename_prompt {
-                cx.notify();
-            }
             return;
         }
         self.private_keys.inline_error = None;
@@ -4894,6 +5245,12 @@ impl ShellView {
         let view = self.state().private_keys.clone();
         match intent {
             PrivateKeysKeyIntent::Ignore => {}
+            PrivateKeysKeyIntent::DismissRowMenu => {
+                if self.private_keys.row_menu.is_some() {
+                    self.private_keys.close_row_menu();
+                    cx.notify();
+                }
+            }
             PrivateKeysKeyIntent::CloseManager => self.private_keys_request_close(window, cx),
             PrivateKeysKeyIntent::CancelRemove => self.private_keys_cancel_remove(window, cx),
             PrivateKeysKeyIntent::CancelDialog => self.private_keys_cancel_dialog(window, cx),
@@ -5023,24 +5380,69 @@ impl ShellView {
         let view = self.state().private_keys.clone();
         self.private_keys.sync(&view);
         let view = self.state().private_keys.clone();
+        // Arm / drop the CLOSE_MS deadline for the row menu's fade-out ghost
+        // (no-op when nothing is fading; reduce_motion drops it immediately).
+        self.sync_private_keys_menu_fade(cx);
 
         match private_keys_layer(&view, &self.private_keys) {
             PrivateKeysLayer::Hidden => None,
             PrivateKeysLayer::Manager => {
                 let card = self.private_keys_manager_card(&view, theme, cx);
-                // Task-86: native Private Keys window shows the manager full-bleed;
-                // nested generate/import/export/rename/remove sub-dialogs keep their
-                // centred modal layer inside this window for now.
-                Some(
-                    div()
-                        .id("private-keys-scrim")
+                // Task-86: native Private Keys window shows the manager full-bleed
+                // (native titlebar only); nested sub-dialogs are full-bleed too
+                // with a compact sub-layer title row (see `pk_scrim`).
+                let mut root = div()
+                    .id("private-keys-scrim")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .bg(theme.window_bg)
+                    .child(card);
+                let reduce_motion = self.state().settings.reduce_motion;
+                // Fade-out ghost of the row menu that just closed: card only
+                // (no scrim / listeners / occluder / a11y), pure opacity
+                // 1 → 0 over CLOSE_MS, painted below any newly opened menu.
+                if let Some(closing) = self.private_keys.row_menu_closing {
+                    if !reduce_motion {
+                        root = root.child(self.private_keys_row_menu(
+                            closing,
+                            theme,
+                            Some(self.private_keys.row_menu_close_serial),
+                            cx,
+                        ));
+                    }
+                }
+                if let Some(menu) = self.private_keys.row_menu {
+                    // Clicking anywhere outside the menu dismisses it without
+                    // touching the manager behind (the scrim only lives while
+                    // open).
+                    let scrim = div()
+                        .id("private-keys-row-menu-scrim")
+                        .absolute()
+                        .inset_0()
                         .occlude()
-                        .flex()
-                        .flex_col()
-                        .size_full()
-                        .bg(theme.window_bg)
-                        .child(card),
-                )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.private_keys.close_row_menu();
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.private_keys.close_row_menu();
+                                cx.notify();
+                            }),
+                        );
+                    root = root
+                        .child(scrim)
+                        .child(self.private_keys_row_menu(menu, theme, None, cx));
+                }
+                Some(root)
             }
             PrivateKeysLayer::Rename => {
                 let card = self.private_keys_rename_card(&view, theme, cx);
@@ -5049,6 +5451,7 @@ impl ShellView {
                     card,
                     theme,
                     cx,
+                    self.tool_kind.is_some(),
                     |this, window, cx| this.private_keys_cancel_dialog(window, cx),
                 ))
             }
@@ -5059,6 +5462,7 @@ impl ShellView {
                     card,
                     theme,
                     cx,
+                    self.tool_kind.is_some(),
                     |this, window, cx| this.private_keys_cancel_dialog(window, cx),
                 ))
             }
@@ -5069,6 +5473,7 @@ impl ShellView {
                     card,
                     theme,
                     cx,
+                    self.tool_kind.is_some(),
                     |this, window, cx| this.private_keys_cancel_dialog(window, cx),
                 ))
             }
@@ -5079,6 +5484,7 @@ impl ShellView {
                     card,
                     theme,
                     cx,
+                    self.tool_kind.is_some(),
                     |this, window, cx| this.private_keys_cancel_dialog(window, cx),
                 ))
             }
@@ -5089,6 +5495,7 @@ impl ShellView {
                     card,
                     theme,
                     cx,
+                    self.tool_kind.is_some(),
                     |this, window, cx| this.private_keys_cancel_dialog(window, cx),
                 ))
             }
@@ -5099,6 +5506,7 @@ impl ShellView {
                     card,
                     theme,
                     cx,
+                    self.tool_kind.is_some(),
                     |this, window, cx| this.private_keys_cancel_dialog(window, cx),
                 ))
             }
@@ -5109,9 +5517,163 @@ impl ShellView {
                     card,
                     theme,
                     cx,
+                    self.tool_kind.is_some(),
                     |this, window, cx| this.private_keys_cancel_remove(window, cx),
                 ))
             }
+        }
+    }
+
+    /// Floating Rename / Test / Export / Deploy / Remove menu for the
+    /// right-clicked key row.
+    ///
+    /// `closing_serial == None` builds the live menu: occluder, row listeners
+    /// and a 140 ms pure-opacity fade-in. `Some(serial)` builds the
+    /// non-interactive fade-out ghost of a logically closed menu: same
+    /// visuals, no occluder / listeners / accessibility nodes, fading opacity
+    /// 1 → 0 over `CLOSE_MS` with a fresh animation key per close.
+    fn private_keys_row_menu(
+        &self,
+        menu: PrivateKeysRowMenu,
+        theme: &Theme,
+        closing_serial: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let interactive = closing_serial.is_none();
+        let card = div()
+            .id(if interactive {
+                "private-keys-row-menu"
+            } else {
+                "private-keys-row-menu-closing"
+            })
+            .when(interactive, |el| {
+                el.occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+            })
+            .absolute()
+            .left(px(menu.anchor_x))
+            .top(px(menu.anchor_y))
+            .w(px(200.0))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.menu_border)
+            .bg(theme.menu_bg)
+            .shadow_lg();
+        let card = if interactive {
+            card.child(pk_menu_item(
+                "private-keys-menu-rename",
+                private_keys_tr("Rename..."),
+                false,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.private_keys_row_menu_action(PrivateKeysRowMenuAction::Rename, window, cx)
+                },
+            ))
+            .child(div().h(px(1.0)).w_full().my_1().bg(theme.border))
+            .child(pk_menu_item(
+                "private-keys-menu-test",
+                private_keys_tr("Test"),
+                false,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.private_keys_row_menu_action(PrivateKeysRowMenuAction::Test, window, cx)
+                },
+            ))
+            .child(pk_menu_item(
+                "private-keys-menu-export",
+                private_keys_tr("Export..."),
+                false,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.private_keys_row_menu_action(PrivateKeysRowMenuAction::Export, window, cx)
+                },
+            ))
+            .child(pk_menu_item(
+                "private-keys-menu-deploy",
+                private_keys_tr("Deploy..."),
+                false,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.private_keys_row_menu_action(PrivateKeysRowMenuAction::Deploy, window, cx)
+                },
+            ))
+            .child(div().h(px(1.0)).w_full().my_1().bg(theme.border))
+            .child(pk_menu_item(
+                "private-keys-menu-remove",
+                private_keys_tr("Remove..."),
+                true,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.private_keys_row_menu_action(PrivateKeysRowMenuAction::Remove, window, cx)
+                },
+            ))
+        } else {
+            card.child(pk_menu_item_visual(
+                "private-keys-menu-rename",
+                private_keys_tr("Rename..."),
+                false,
+                theme,
+            ))
+            .child(div().h(px(1.0)).w_full().my_1().bg(theme.border))
+            .child(pk_menu_item_visual(
+                "private-keys-menu-test",
+                private_keys_tr("Test"),
+                false,
+                theme,
+            ))
+            .child(pk_menu_item_visual(
+                "private-keys-menu-export",
+                private_keys_tr("Export..."),
+                false,
+                theme,
+            ))
+            .child(pk_menu_item_visual(
+                "private-keys-menu-deploy",
+                private_keys_tr("Deploy..."),
+                false,
+                theme,
+            ))
+            .child(div().h(px(1.0)).w_full().my_1().bg(theme.border))
+            .child(pk_menu_item_visual(
+                "private-keys-menu-remove",
+                private_keys_tr("Remove..."),
+                true,
+                theme,
+            ))
+        };
+        let reduce_motion = self.state().settings.reduce_motion;
+        match closing_serial {
+            // Menus only fade in (opacity, 140 ms), never slide or scale. The
+            // key carries the close serial, so replacing an open menu replays
+            // the fade-in instead of reusing the old animation state.
+            None => {
+                let fade_id = format!(
+                    "private-keys-row-menu-fade-{}",
+                    self.private_keys.row_menu_close_serial
+                );
+                crate::view::motion::fade_popup_in(card, fade_id, reduce_motion)
+            }
+            Some(serial) => crate::view::motion::fade_popup_out(
+                card,
+                crate::view::motion::enter_id(format!("private-keys-row-menu-fade-out-{serial}")),
+                reduce_motion,
+            ),
         }
     }
 
@@ -5121,7 +5683,7 @@ impl ShellView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let header = self.private_keys_header(view, theme, cx);
+        let header = self.private_keys_header(view, theme);
         let toolbar = self.private_keys_toolbar(view, theme, cx);
         let body = div()
             .flex()
@@ -5134,7 +5696,7 @@ impl ShellView {
             .pb_3()
             .child(self.private_keys_list(view, theme, cx))
             .child(self.private_keys_details_panel(view, theme, cx));
-        let footer = self.private_keys_footer(view, theme);
+        let footer = self.private_keys_footer(view, theme, cx);
         pk_card_mouse(
             div()
                 .id("private-keys-card")
@@ -5148,7 +5710,7 @@ impl ShellView {
                 .overflow_hidden()
                 // Task-86: full-page native window (OS titlebar only).
                 .when(self.tool_kind.is_some(), |el| {
-                    el.size_full().bg(theme.window_bg)
+                    el.flex_1().w_full().min_h_0().bg(theme.window_bg)
                 })
                 .when(self.tool_kind.is_none(), |el| {
                     el.w(px(PRIVATE_KEYS_MANAGER_WIDTH))
@@ -5167,22 +5729,10 @@ impl ShellView {
         )
     }
 
-    /// Manager header: `私钥` title, localized summary, ×.
-    fn private_keys_header(
-        &self,
-        view: &PrivateKeysView,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let pending = self.private_keys.pending.is_some();
-        let close = pk_close_button(
-            "private-keys-close",
-            private_keys_tr("Close Private Keys"),
-            !pending,
-            theme,
-            cx,
-            |this, window, cx| this.private_keys_request_close(window, cx),
-        );
+    /// Non-native manager header: `私钥` title + short key count. Native tool
+    /// windows use the OS titlebar only and hide this header; Close lives in
+    /// the footer's right side.
+    fn private_keys_header(&self, view: &PrivateKeysView, theme: &Theme) -> Div {
         div()
             .flex_none()
             .flex()
@@ -5214,13 +5764,14 @@ impl ShellView {
                             .text_xs()
                             .text_color(theme.text_muted)
                             .whitespace_normal()
-                            .child(SharedString::from(private_keys_summary_display(view))),
+                            .child(SharedString::from(private_keys_count_display(view))),
                     ),
             )
-            .child(close)
     }
 
-    /// Manager toolbar: 生成… / 导入… / 重命名… / 测试 / 导出… / 部署… / 移除… / 关闭.
+    /// Manager toolbar: icon-only Generate (accent plus) and Import (upload)
+    /// with tooltips, plus the key count. Row actions live in the per-row
+    /// context menu and Close sits in the footer.
     fn private_keys_toolbar(
         &self,
         view: &PrivateKeysView,
@@ -5232,56 +5783,23 @@ impl ShellView {
         let specs: [(
             &'static str,
             &'static str,
+            &'static str,
             PrivateKeysButtonKind,
             PrivateKeysToolbarButton,
-        ); 8] = [
+        ); 2] = [
             (
                 "private-keys-btn-generate",
-                "Generate...",
+                "plus",
+                "Generate private key",
                 PrivateKeysButtonKind::Primary,
                 PrivateKeysToolbarButton::Generate,
             ),
             (
                 "private-keys-btn-import",
-                "Import...",
+                "upload",
+                "Import private key",
                 PrivateKeysButtonKind::Secondary,
                 PrivateKeysToolbarButton::Import,
-            ),
-            (
-                "private-keys-btn-rename",
-                "Rename...",
-                PrivateKeysButtonKind::Secondary,
-                PrivateKeysToolbarButton::Rename,
-            ),
-            (
-                "private-keys-btn-test",
-                "Test",
-                PrivateKeysButtonKind::Secondary,
-                PrivateKeysToolbarButton::Test,
-            ),
-            (
-                "private-keys-btn-export",
-                "Export...",
-                PrivateKeysButtonKind::Secondary,
-                PrivateKeysToolbarButton::Export,
-            ),
-            (
-                "private-keys-btn-deploy",
-                "Deploy...",
-                PrivateKeysButtonKind::Secondary,
-                PrivateKeysToolbarButton::Deploy,
-            ),
-            (
-                "private-keys-btn-remove",
-                "Remove...",
-                PrivateKeysButtonKind::Secondary,
-                PrivateKeysToolbarButton::Remove,
-            ),
-            (
-                "private-keys-btn-close",
-                "Close",
-                PrivateKeysButtonKind::Secondary,
-                PrivateKeysToolbarButton::Close,
             ),
         ];
         let mut row = div()
@@ -5289,18 +5807,19 @@ impl ShellView {
             .flex_none()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .gap_2()
             .w_full()
             .px_5()
+            .pt_3()
             .pb_3();
-        for (id, label, kind, button) in specs {
+        for (id, icon_name, label, kind, button) in specs {
             let enabled = private_keys_toolbar_enabled(view, pending, button);
             let focused = focus == PrivateKeysFocus::from_button(button);
-            row = row.child(pk_button(
+            row = row.child(pk_icon_button(
                 id,
-                SharedString::from(private_keys_tr(label)),
+                icon_name,
+                private_keys_tr(label),
                 kind,
                 enabled,
                 focused,
@@ -5309,12 +5828,19 @@ impl ShellView {
                 move |this, window, cx| this.private_keys_activate_button(button, window, cx),
             ));
         }
-        row
+        row.child(div().flex_1()).child(
+            div()
+                .id("private-keys-count")
+                .flex_none()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(SharedString::from(private_keys_count_display(view))),
+        )
     }
 
-    /// Real rows from `private_keys_rows`: label, algorithm, fingerprint,
-    /// passphrase-stored badge, material-present badge, `used_by` reference
-    /// line, Host selected highlight. Click → `select_private_key([index])`.
+    /// Real rows from `private_keys_rows`: label + fingerprint summary and the
+    /// Host selected highlight. Left click → `select_private_key([index])`;
+    /// right click selects the row and opens the row context menu.
     fn private_keys_list(
         &self,
         view: &PrivateKeysView,
@@ -5322,46 +5848,19 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pending = self.private_keys.pending.is_some();
-        let mut list =
-            div()
-                .id("private-keys-list")
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w(px(400.0))
-                .h_full()
-                .min_w_0()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.surface_bg)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(private_keys_tr("Private key list")),
-                        )
-                        .child(div().text_xs().text_color(theme.text_muted).child(
-                            SharedString::from(if i18n::is_english() {
-                                format!("{} key(s)", view.private_keys_rows.len())
-                            } else {
-                                format!("{} 个", view.private_keys_rows.len())
-                            }),
-                        )),
-                );
+        let mut list = div()
+            .id("private-keys-list")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(360.0))
+            .h_full()
+            .min_w_0()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface_bg)
+            .overflow_hidden();
         if view.private_keys_rows.is_empty() {
             return list.child(
                 div()
@@ -5374,9 +5873,7 @@ impl ShellView {
                     .text_xs()
                     .text_color(theme.text_muted)
                     .whitespace_normal()
-                    .child(private_keys_tr(
-                        "No managed keys yet. Generate or import a private key.",
-                    )),
+                    .child(private_keys_tr("No private keys saved yet")),
             );
         }
         let mut rows = div()
@@ -5387,7 +5884,6 @@ impl ShellView {
             .min_h_0()
             .w_full()
             .overflow_y_scroll();
-        let list_focused = self.private_keys.focus == PrivateKeysFocus::List;
         for (index, row) in view.private_keys_rows.iter().enumerate() {
             let selected = view.row_is_selected(index, row);
             let label = if row.label.is_empty() {
@@ -5395,8 +5891,7 @@ impl ShellView {
             } else {
                 row.label.clone()
             };
-            let used_by = private_keys_used_by_display(&row.used_by);
-            let aria = format!("{label} · {used_by}");
+            let aria = format!("{label} · {}", row.fingerprint);
             let index_i32 = i32::try_from(index).unwrap_or(i32::MAX);
             let row_enabled = !pending && view.active_layer() == PrivateKeysLayer::Manager;
             let mut row_el = div()
@@ -5428,6 +5923,7 @@ impl ShellView {
                         .justify_between()
                         .gap_2()
                         .w_full()
+                        .min_w_0()
                         .child(
                             div()
                                 .flex_1()
@@ -5437,56 +5933,6 @@ impl ShellView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
                                 .child(SharedString::from(label)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(pk_badge_dyn(
-                                    private_keys_tr(if row.passphrase_stored {
-                                        "Stored"
-                                    } else {
-                                        "Not stored"
-                                    }),
-                                    row.passphrase_stored,
-                                    theme,
-                                ))
-                                .child(pk_badge_dyn(
-                                    private_keys_tr(if row.material_present {
-                                        "Material present"
-                                    } else {
-                                        "Material missing"
-                                    }),
-                                    false,
-                                    theme,
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .w_full()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(
-                            div()
-                                .flex_none()
-                                .child(SharedString::from(row.algorithm.clone())),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family("Consolas")
-                                .child(SharedString::from(row.fingerprint.clone())),
                         ),
                 )
                 .child(
@@ -5496,7 +5942,8 @@ impl ShellView {
                         .truncate()
                         .text_xs()
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(used_by)),
+                        .font_family("Consolas")
+                        .child(SharedString::from(row.fingerprint.clone())),
                 );
             if row_enabled {
                 row_el = row_el
@@ -5508,18 +5955,30 @@ impl ShellView {
                             cx.stop_propagation();
                             this.private_keys_select_row(index_i32, window, cx);
                         }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.private_keys_open_row_menu(
+                                index_i32,
+                                ev.position.x.as_f32(),
+                                ev.position.y.as_f32(),
+                                window,
+                                cx,
+                            );
+                        }),
                     );
             }
-            let _ = list_focused;
             rows = rows.child(row_el);
         }
         list = list.child(rows);
         list
     }
 
-    /// Right panel: Host details text, public key (monospace + copy), test
-    /// result, and passphrase management (masked input + stored badge + save /
-    /// forget under Host enablement).
+    /// Right panel: short empty state when nothing is selected; otherwise the
+    /// selected row's structured details, public key, test result and
+    /// passphrase management.
     fn private_keys_details_panel(
         &self,
         view: &PrivateKeysView,
@@ -5527,6 +5986,30 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pending = self.private_keys.pending.is_some();
+        let Some(row) = view.selected_row() else {
+            let empty = if view.private_keys_rows.is_empty() {
+                private_keys_tr("No private keys saved yet")
+            } else {
+                private_keys_tr("Select a key to view details")
+            };
+            return div()
+                .id("private-keys-details")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("private-keys-details-empty")
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(empty),
+                );
+        };
         let mut panel = div()
             .id("private-keys-details")
             .flex()
@@ -5536,27 +6019,56 @@ impl ShellView {
             .min_h_0()
             .gap_2()
             .overflow_y_scroll();
-        panel = panel.child(pk_section_title(private_keys_tr("Details"), theme));
-        if view.selected_row().is_none() {
-            panel = panel.child(pk_hint(
-                private_keys_tr("Select a key to view its details."),
+        let label = if row.label.is_empty() {
+            row.id.clone()
+        } else {
+            row.label.clone()
+        };
+        panel = panel
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .w_full()
+                    .flex_none()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(SharedString::from(label)),
+                    )
+                    .child(pk_badge_dyn(
+                        private_keys_tr(if row.material_present {
+                            "Material present"
+                        } else {
+                            "Material missing"
+                        }),
+                        row.material_present,
+                        theme,
+                    )),
+            )
+            .child(pk_kv_row(
+                private_keys_tr("Algorithm"),
+                &row.algorithm,
+                theme,
+            ))
+            .child(pk_kv_row_mono(
+                private_keys_tr("Fingerprint"),
+                &row.fingerprint,
+                theme,
+            ))
+            .child(pk_kv_row(
+                private_keys_tr("Used by"),
+                &private_keys_used_by_value(&row.used_by),
                 theme,
             ));
-        } else {
-            let details = private_keys_details_display(view);
-            if !details.is_empty() {
-                panel = panel.child(
-                    div()
-                        .id("private-keys-details-text")
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(SharedString::from(details)),
-                );
-            }
-        }
         let copy_enabled = !pending && !view.private_keys_public_key_text.is_empty();
         let copy_label = if self.private_keys.copy_feedback {
             private_keys_tr("Copied public key")
@@ -5649,12 +6161,6 @@ impl ShellView {
                 theme,
                 cx,
             ))
-            .child(pk_hint(
-                private_keys_tr(
-                    "Passphrase is kept only in the local write-only buffer and synced in full to the Host.",
-                ),
-                theme,
-            ))
             .child(
                 div()
                     .flex()
@@ -5683,47 +6189,65 @@ impl ShellView {
                         cx,
                         |this, window, cx| this.private_keys_forget_passphrase(window, cx),
                     )),
-            )
-            .child(pk_hint(
-                private_keys_tr("The passphrase is validated by the Host against the stored key."),
-                theme,
-            ));
+            );
         panel
     }
 
-    /// Footer: inline local failure + localized Host status kind/params.
-    fn private_keys_footer(&self, view: &PrivateKeysView, theme: &Theme) -> Stateful<Div> {
+    /// Footer: inline local failure + localized Host status kind/params on the
+    /// left, Close at the bottom right.
+    fn private_keys_footer(
+        &self,
+        view: &PrivateKeysView,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let pending = self.private_keys.pending.is_some();
         let status = private_keys_status_display(view);
-        let status = if status.is_empty() {
-            private_keys_tr("Ready.").to_owned()
-        } else {
-            status
-        };
-        let mut footer = div()
+        let mut info = div().flex().flex_col().flex_1().min_w_0().gap_1();
+        if let Some(error) = self.private_keys.inline_error.as_deref() {
+            info = info.child(pk_error_line(error, theme));
+        }
+        if !status.is_empty() {
+            info = info.child(
+                div()
+                    .id("private-keys-status")
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .child(SharedString::from(status)),
+            );
+        }
+        let close_enabled =
+            private_keys_toolbar_enabled(view, pending, PrivateKeysToolbarButton::Close);
+        let close_focused = self.private_keys.focus == PrivateKeysFocus::CloseButton;
+        div()
             .id("private-keys-footer")
             .flex_none()
             .flex()
-            .flex_col()
-            .gap_1()
+            .flex_row()
+            .items_center()
+            .gap_3()
             .w_full()
             .px_5()
             .py_2()
             .border_t_1()
             .border_color(theme.border)
-            .bg(theme.surface_bg);
-        if let Some(error) = self.private_keys.inline_error.as_deref() {
-            footer = footer.child(pk_error_line(error, theme));
-        }
-        footer.child(
-            div()
-                .id("private-keys-status")
-                .w_full()
-                .min_w_0()
-                .whitespace_normal()
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .child(SharedString::from(status)),
-        )
+            .bg(theme.surface_bg)
+            .child(info)
+            .child(pk_button(
+                "private-keys-btn-close",
+                SharedString::from(private_keys_tr("Close")),
+                PrivateKeysButtonKind::Secondary,
+                close_enabled,
+                close_focused,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.private_keys_activate_button(PrivateKeysToolbarButton::Close, window, cx)
+                },
+            ))
     }
 
     /// One labeled single-line input (masked for secrets: bullets only, never
@@ -5879,7 +6403,44 @@ impl ShellView {
         buttons: Stateful<Div>,
     ) -> Stateful<Div> {
         let pending = self.private_keys.pending.is_some();
-        let close = pk_close_button(close_id, close_aria, !pending, theme, cx, on_close);
+        let close = pk_close_button(close_id, close_aria, !pending, theme, cx, on_close.clone());
+        // Native tool window: a compact sub-layer title row (title + Back)
+        // instead of a second window titlebar. The OS titlebar stays the only
+        // window chrome.
+        let back = pk_button(
+            close_id,
+            SharedString::from(private_keys_tr("Back")),
+            PrivateKeysButtonKind::Secondary,
+            !pending,
+            false,
+            theme,
+            cx,
+            on_close,
+        );
+        let compact_header = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .px_5()
+            .pt_3()
+            .pb_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(title),
+            )
+            .child(back);
         pk_card_mouse(
             div()
                 .id(id)
@@ -5891,9 +6452,12 @@ impl ShellView {
                 .max_w_full()
                 .max_h_full()
                 .overflow_hidden()
-                // Task-86: full-bleed native sub-dialog (OS titlebar only).
+                // Task-86: full-bleed native sub-dialog (OS titlebar only,
+                // compact sub-layer title row above the body).
                 .when(self.tool_kind.is_some(), |el| {
-                    el.size_full()
+                    el.flex_1()
+                        .w_full()
+                        .min_h_0()
                         .bg(theme.window_bg)
                         .rounded(px(0.0))
                         .border_0()
@@ -5931,6 +6495,7 @@ impl ShellView {
                             .child(close),
                     )
                 })
+                .when(self.tool_kind.is_some(), |el| el.child(compact_header))
                 .child(
                     div()
                         .id("private-keys-dialog-body")
@@ -6965,6 +7530,44 @@ impl ShellView {
         let buttons = self.private_keys_dialog_buttons(theme, [cancel, remove]);
         let pending_label =
             pending && self.private_keys.pending == Some(PrivateKeysPending::RemoveConfirm);
+        let compact_title = if pending_label {
+            private_keys_tr("Removing...")
+        } else {
+            private_keys_tr("Remove Private Key")
+        };
+        let compact_header = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .px_5()
+            .pt_3()
+            .pb_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.critical)
+                    .child(compact_title),
+            )
+            .child(pk_button(
+                "private-keys-remove-close",
+                SharedString::from(private_keys_tr("Back")),
+                PrivateKeysButtonKind::Secondary,
+                !pending,
+                false,
+                theme,
+                cx,
+                |this, window, cx| this.private_keys_cancel_remove(window, cx),
+            ));
         let card = pk_card_mouse(
             div()
                 .id("private-keys-remove-card")
@@ -6976,9 +7579,12 @@ impl ShellView {
                 .max_w_full()
                 .max_h_full()
                 .overflow_hidden()
-                // Task-86: full-bleed native confirm (OS titlebar only).
+                // Task-86: full-bleed native confirm (OS titlebar only,
+                // compact sub-layer title row above the body).
                 .when(self.tool_kind.is_some(), |el| {
-                    el.size_full()
+                    el.flex_1()
+                        .w_full()
+                        .min_h_0()
                         .bg(theme.window_bg)
                         .rounded(px(0.0))
                         .border_0()
@@ -7027,6 +7633,7 @@ impl ShellView {
                             )),
                     )
                 })
+                .when(self.tool_kind.is_some(), |el| el.child(compact_header))
                 .child(body)
                 .child(div().flex_none().w_full().h(px(1.0)).bg(theme.border))
                 .child(buttons),
@@ -7861,30 +8468,30 @@ mod tests {
     }
 
     #[test]
-    fn row_action_buttons_emit_the_prepared_pair_for_the_host_selected_index() {
+    fn row_menu_actions_emit_the_prepared_pair_for_the_right_clicked_index() {
         let now = Instant::now();
         let mut view = manager_view();
-        // Host selects row 1; the pair must carry index 1 (not the old index 0).
+        // Host selects row 1; the right-clicked row's pair must carry index 1.
         view.private_keys_rows[0].selected = false;
         view.private_keys_rows[1].selected = true;
         view.private_keys_selected_index = 1;
-        for (button, second) in [
-            (PrivateKeysToolbarButton::Test, "test_private_key_from_menu"),
+        for (action, second) in [
+            (PrivateKeysRowMenuAction::Test, "test_private_key_from_menu"),
             (
-                PrivateKeysToolbarButton::Export,
+                PrivateKeysRowMenuAction::Export,
                 "export_private_key_from_menu",
             ),
             (
-                PrivateKeysToolbarButton::Deploy,
+                PrivateKeysRowMenuAction::Deploy,
                 "deploy_private_key_from_menu",
             ),
             (
-                PrivateKeysToolbarButton::Remove,
+                PrivateKeysRowMenuAction::Remove,
                 "remove_private_key_from_menu",
             ),
         ] {
             let mut state = synced(&view);
-            let actions = private_keys_button_actions(&mut state, &view, button, now);
+            let actions = private_keys_row_menu_actions(&mut state, &view, 1, action, now);
             assert_eq!(actions.len(), 2, "{second}: exactly two calls");
             assert_eq!(
                 method_and_args(&actions[0]),
@@ -7894,12 +8501,52 @@ mod tests {
             assert_eq!(method_and_args(&actions[1]), (second, Vec::new()));
             let pending = state.pending.expect("pending guard set");
             assert_eq!(pending.host_method(), second);
-            // Same pending guard: a second click / Enter cannot emit a pair.
+            // Same pending guard: a second activation cannot emit a pair.
             assert!(
-                private_keys_button_actions(&mut state, &view, button, now).is_empty(),
+                private_keys_row_menu_actions(&mut state, &view, 1, action, now).is_empty(),
                 "{second}: pending guard blocks double dispatch"
             );
         }
+        // An out-of-range menu target emits nothing.
+        let mut state = synced(&view);
+        assert!(private_keys_row_menu_actions(
+            &mut state,
+            &view,
+            9,
+            PrivateKeysRowMenuAction::Test,
+            now
+        )
+        .is_empty());
+        assert!(state.pending.is_none());
+        // Rename on a row the Host has not selected yet only re-selects it, so
+        // the prompt can never bind to the previous row.
+        let mut state = synced(&view);
+        let actions = private_keys_row_menu_actions(
+            &mut state,
+            &view,
+            0,
+            PrivateKeysRowMenuAction::Rename,
+            now,
+        );
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            method_and_args(&actions[0]),
+            ("select_private_key", vec![HostArg::Int(0)])
+        );
+        assert!(!state.rename_prompt);
+        // Rename opens only the local prompt (no Host call, no pending).
+        let mut state = synced(&view);
+        assert!(private_keys_row_menu_actions(
+            &mut state,
+            &view,
+            1,
+            PrivateKeysRowMenuAction::Rename,
+            now,
+        )
+        .is_empty());
+        assert!(state.rename_prompt);
+        assert!(state.pending.is_none());
+        assert_eq!(state.focus, PrivateKeysFocus::RenameInput);
     }
 
     // -----------------------------------------------------------------------
@@ -7923,29 +8570,30 @@ mod tests {
             assert!(enabled(&empty, false, button));
             assert!(!enabled(&empty, true, button), "pending disables all");
         }
-        for button in [
-            PrivateKeysToolbarButton::Rename,
-            PrivateKeysToolbarButton::Test,
-            PrivateKeysToolbarButton::Export,
-            PrivateKeysToolbarButton::Deploy,
-            PrivateKeysToolbarButton::Remove,
-        ] {
-            assert!(!enabled(&empty, false, button), "needs a selection");
-        }
+        // Row context-menu actions need a real row in the projection.
+        assert!(!private_keys_row_menu_enabled(&empty, false, 0));
         let view = manager_view();
         for button in [
             PrivateKeysToolbarButton::Generate,
             PrivateKeysToolbarButton::Import,
-            PrivateKeysToolbarButton::Rename,
-            PrivateKeysToolbarButton::Test,
-            PrivateKeysToolbarButton::Export,
-            PrivateKeysToolbarButton::Deploy,
-            PrivateKeysToolbarButton::Remove,
             PrivateKeysToolbarButton::Close,
         ] {
             assert!(enabled(&view, false, button));
             assert!(!enabled(&view, true, button));
         }
+        assert!(private_keys_row_menu_enabled(&view, false, 0));
+        assert!(
+            !private_keys_row_menu_enabled(&view, true, 0),
+            "pending blocks"
+        );
+        assert!(
+            private_keys_row_menu_enabled(&view, false, 1),
+            "row exists even before the selection projection catches up"
+        );
+        assert!(
+            !private_keys_row_menu_enabled(&view, false, 9),
+            "out of range"
+        );
         // Any non-manager layer disables the manager toolbar.
         for sub in [
             generate_view(),
@@ -7960,6 +8608,7 @@ mod tests {
             ] {
                 assert!(!enabled(&sub, false, button), "{:?}", sub.active_layer());
             }
+            assert!(!private_keys_row_menu_enabled(&sub, false, 0));
         }
 
         // Save passphrase: selection + non-empty write-only buffer + manager.
@@ -8067,7 +8716,7 @@ mod tests {
             private_keys_focus_order(&manager, &state),
             PRIVATE_KEYS_FOCUS_ORDER.to_vec()
         );
-        assert_eq!(PRIVATE_KEYS_FOCUS_ORDER.len(), 12);
+        assert_eq!(PRIVATE_KEYS_FOCUS_ORDER.len(), 7);
         assert_eq!(
             private_keys_next_focus(&manager, &state, true),
             Some(PrivateKeysFocus::PassphraseInput)
@@ -8086,11 +8735,6 @@ mod tests {
         for button in [
             PrivateKeysToolbarButton::Generate,
             PrivateKeysToolbarButton::Import,
-            PrivateKeysToolbarButton::Rename,
-            PrivateKeysToolbarButton::Test,
-            PrivateKeysToolbarButton::Export,
-            PrivateKeysToolbarButton::Deploy,
-            PrivateKeysToolbarButton::Remove,
             PrivateKeysToolbarButton::Close,
         ] {
             assert_eq!(
@@ -8101,12 +8745,42 @@ mod tests {
         }
         assert_eq!(PrivateKeysFocus::List.toolbar_button(), None);
         assert_eq!(PrivateKeysFocus::SavePassphrase.toolbar_button(), None);
+        assert_eq!(PrivateKeysFocus::PassphraseInput.toolbar_button(), None);
         assert_eq!(
             PrivateKeysFocus::PassphraseInput.text_field(),
             Some(PrivateKeysTextField::ManagerPassphrase)
         );
         assert!(PrivateKeysFocus::PassphraseInput.is_text());
         assert!(!PrivateKeysFocus::GenerateButton.is_text());
+        // Empty manager: passphrase controls are hidden, so the tab ring only
+        // contains the list, the two toolbar icons and the footer Close.
+        let empty = PrivateKeysView {
+            private_keys_modal_visible: true,
+            ..PrivateKeysView::default()
+        };
+        let empty_state = synced(&empty);
+        assert_eq!(
+            private_keys_focus_order(&empty, &empty_state),
+            PRIVATE_KEYS_EMPTY_FOCUS_ORDER.to_vec()
+        );
+        assert_eq!(PRIVATE_KEYS_EMPTY_FOCUS_ORDER.len(), 4);
+        assert_eq!(
+            private_keys_next_focus(&empty, &empty_state, true),
+            Some(PrivateKeysFocus::GenerateButton)
+        );
+        assert!(!private_keys_focus_in_layer(
+            &empty,
+            &empty_state,
+            PrivateKeysFocus::PassphraseInput
+        ));
+        let mut lost = synced(&manager);
+        lost.focus = PrivateKeysFocus::PassphraseInput;
+        lost.sync(&empty);
+        assert_eq!(
+            lost.focus,
+            PrivateKeysFocus::List,
+            "focus leaves controls hidden by the empty state"
+        );
 
         // Generate form.
         let gen = generate_view();
@@ -8299,6 +8973,33 @@ mod tests {
             intent(&view, &state, "escape"),
             PrivateKeysKeyIntent::CloseManager
         );
+        // Row context menu owns the keyboard: only Esc dismisses it.
+        let mut menu_state = synced(&view);
+        menu_state.row_menu = Some(PrivateKeysRowMenu {
+            index: 0,
+            anchor_x: 10.0,
+            anchor_y: 20.0,
+        });
+        assert_eq!(
+            intent(&view, &menu_state, "escape"),
+            PrivateKeysKeyIntent::DismissRowMenu
+        );
+        assert_eq!(
+            intent(&view, &menu_state, "enter"),
+            PrivateKeysKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent(&view, &menu_state, "down"),
+            PrivateKeysKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent(&view, &menu_state, "tab"),
+            PrivateKeysKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent(&view, &menu_state, "a"),
+            PrivateKeysKeyIntent::Ignore
+        );
         assert_eq!(intent(&view, &state, "enter"), PrivateKeysKeyIntent::Ignore);
         assert_eq!(intent(&view, &state, "a"), PrivateKeysKeyIntent::Ignore);
         assert_eq!(intent(&view, &state, "space"), PrivateKeysKeyIntent::Ignore);
@@ -8383,6 +9084,36 @@ mod tests {
             intent(&disabled, &state, "enter"),
             PrivateKeysKeyIntent::Ignore
         );
+    }
+
+    #[test]
+    fn row_menu_clears_when_layer_changes_pending_starts_or_manager_closes() {
+        let view = manager_view();
+        let menu = PrivateKeysRowMenu {
+            index: 0,
+            anchor_x: 12.0,
+            anchor_y: 24.0,
+        };
+        let mut state = synced(&view);
+        state.row_menu = Some(menu);
+        state.sync(&view);
+        assert!(state.row_menu.is_some(), "same manager projection keeps it");
+        // A Host sub-dialog opening closes the menu.
+        state.sync(&generate_view());
+        assert!(state.row_menu.is_none());
+        // A pending Host call closes it too.
+        let mut state = synced(&view);
+        state.row_menu = Some(menu);
+        state.pending = Some(PrivateKeysPending::Test);
+        state.sync(&view);
+        assert!(state.row_menu.is_none());
+        // Hiding the manager clears it.
+        let mut state = synced(&view);
+        state.row_menu = Some(menu);
+        let mut hidden = view.clone();
+        hidden.private_keys_modal_visible = false;
+        state.sync(&hidden);
+        assert!(state.row_menu.is_none());
     }
 
     #[test]
@@ -9602,9 +10333,15 @@ mod tests {
         let now = Instant::now();
         let view = manager_view();
         let mut state = synced(&view);
-        // Toolbar Remove → prepare + remove_from_menu pair (pending guarded).
-        let actions =
-            private_keys_button_actions(&mut state, &view, PrivateKeysToolbarButton::Remove, now);
+        // Row context-menu Remove → prepare + remove_from_menu pair (pending
+        // guarded).
+        let actions = private_keys_row_menu_actions(
+            &mut state,
+            &view,
+            0,
+            PrivateKeysRowMenuAction::Remove,
+            now,
+        );
         assert_eq!(actions.len(), 2);
         assert_eq!(
             method_and_args(&actions[0]),
@@ -9640,8 +10377,13 @@ mod tests {
         // A request timeout shows the inline failure on the manager; no
         // confirmation is fabricated.
         let mut state = synced(&view);
-        let actions =
-            private_keys_button_actions(&mut state, &view, PrivateKeysToolbarButton::Remove, now);
+        let actions = private_keys_row_menu_actions(
+            &mut state,
+            &view,
+            0,
+            PrivateKeysRowMenuAction::Remove,
+            now,
+        );
         assert_eq!(actions.len(), 2);
         state.observe_timeout(now + PRIVATE_KEYS_TIMEOUT);
         assert_eq!(state.pending, None);
@@ -9726,8 +10468,13 @@ mod tests {
         // Test: resolves when the Host projects a new test_result_text.
         let view = manager_view();
         let mut state = synced(&view);
-        let actions =
-            private_keys_button_actions(&mut state, &view, PrivateKeysToolbarButton::Test, now);
+        let actions = private_keys_row_menu_actions(
+            &mut state,
+            &view,
+            0,
+            PrivateKeysRowMenuAction::Test,
+            now,
+        );
         assert_eq!(actions.len(), 2);
         assert_eq!(state.pending, Some(PrivateKeysPending::Test));
         state.sync(&view);
@@ -9767,8 +10514,13 @@ mod tests {
         // Export open: resolves when keys_export_visible turns true; focus
         // moves to the Export path field.
         let mut state = synced(&view);
-        let actions =
-            private_keys_button_actions(&mut state, &view, PrivateKeysToolbarButton::Export, now);
+        let actions = private_keys_row_menu_actions(
+            &mut state,
+            &view,
+            0,
+            PrivateKeysRowMenuAction::Export,
+            now,
+        );
         assert_eq!(actions.len(), 2);
         assert_eq!(state.pending, Some(PrivateKeysPending::ExportOpen));
         let mut opened = view.clone();
@@ -9802,8 +10554,13 @@ mod tests {
 
         // Deploy request: resolves when private_keys_deploy_confirm_visible.
         let mut state = synced(&view);
-        let actions =
-            private_keys_button_actions(&mut state, &view, PrivateKeysToolbarButton::Deploy, now);
+        let actions = private_keys_row_menu_actions(
+            &mut state,
+            &view,
+            0,
+            PrivateKeysRowMenuAction::Deploy,
+            now,
+        );
         assert_eq!(actions.len(), 2);
         assert_eq!(state.pending, Some(PrivateKeysPending::DeployRequest));
         let mut opened = deploy_view();
@@ -10022,14 +10779,14 @@ mod tests {
             ..PrivateKeysView::default()
         };
         let mut state = synced(&empty);
-        for button in [
-            PrivateKeysToolbarButton::Rename,
-            PrivateKeysToolbarButton::Test,
-            PrivateKeysToolbarButton::Export,
-            PrivateKeysToolbarButton::Deploy,
-            PrivateKeysToolbarButton::Remove,
+        for action in [
+            PrivateKeysRowMenuAction::Rename,
+            PrivateKeysRowMenuAction::Test,
+            PrivateKeysRowMenuAction::Export,
+            PrivateKeysRowMenuAction::Deploy,
+            PrivateKeysRowMenuAction::Remove,
         ] {
-            assert!(private_keys_button_actions(&mut state, &empty, button, now).is_empty());
+            assert!(private_keys_row_menu_actions(&mut state, &empty, 0, action, now).is_empty());
             assert!(state.pending.is_none());
             assert!(!state.rename_prompt);
         }
@@ -10068,10 +10825,11 @@ mod tests {
         );
         // Rename opens only the local prompt, never a Host call.
         let mut state = synced(&manager_view());
-        assert!(private_keys_button_actions(
+        assert!(private_keys_row_menu_actions(
             &mut state,
             &manager_view(),
-            PrivateKeysToolbarButton::Rename,
+            0,
+            PrivateKeysRowMenuAction::Rename,
             now,
         )
         .is_empty());
@@ -10351,6 +11109,133 @@ mod tests {
         assert!(manager.contains(".child(toolbar)"));
         assert!(manager.contains(".child(body)"));
         assert!(manager.contains(".child(footer)"));
+    }
+
+    #[test]
+    fn manager_toolbar_is_icon_only_with_row_actions_in_faded_context_menu() {
+        let source = include_str!("private_keys_dialog.rs");
+        let region = |start: &str, end: &str| -> &str {
+            let begin = source
+                .find(start)
+                .unwrap_or_else(|| panic!("missing {start}"));
+            let rest = &source[begin..];
+            let finish = rest
+                .find(end)
+                .unwrap_or_else(|| panic!("missing end marker {end} after {start}"));
+            &rest[..finish]
+        };
+
+        // Toolbar: only Generate (accent plus) and Import (upload) icon buttons
+        // plus the key count; no row-action or Close text buttons.
+        let toolbar = region("fn private_keys_toolbar(", "fn private_keys_list(");
+        assert!(toolbar.contains("pk_icon_button("));
+        assert!(!toolbar.contains("pk_button("));
+        assert!(toolbar.contains("\"plus\""));
+        assert!(toolbar.contains("\"upload\""));
+        assert!(toolbar.contains("PrivateKeysButtonKind::Primary"));
+        assert!(toolbar.contains("private-keys-count"));
+        for removed in [
+            "Rename...",
+            "Test",
+            "Export...",
+            "Deploy...",
+            "Remove...",
+            "private-keys-btn-close",
+        ] {
+            assert!(
+                !toolbar.contains(removed),
+                "toolbar must not contain {removed}"
+            );
+        }
+
+        // Row context menu: all row-level actions, opacity-only fade.
+        let menu = region("fn private_keys_row_menu(", "fn private_keys_manager_card(");
+        for label in ["Rename...", "Test", "Export...", "Deploy...", "Remove..."] {
+            assert!(
+                menu.contains(&format!("private_keys_tr(\"{label}\")")),
+                "row menu is missing {label}"
+            );
+        }
+        assert!(menu.contains("crate::view::motion::fade_popup_in("));
+        assert!(menu.contains("crate::view::motion::fade_popup_out("));
+        assert!(menu.contains("private-keys-row-menu-fade-out-{serial}"));
+        assert!(!menu.contains("translate"));
+        assert!(!menu.contains(".scale("));
+
+        // Overlay: the menu sits above an outside-click scrim.
+        let overlay = region(
+            "pub(crate) fn private_keys_overlay(",
+            "fn private_keys_row_menu(",
+        );
+        assert!(overlay.contains("private-keys-row-menu-scrim"));
+        assert!(overlay.contains("private_keys_row_menu(menu, theme, None, cx)"));
+
+        // Details: short empty state; structured rows only with a selection.
+        let details = region("fn private_keys_details_panel(", "fn private_keys_footer(");
+        assert!(details.contains("No private keys saved yet"));
+        assert!(details.contains("Select a key to view details"));
+        assert!(details.contains("pk_kv_row("));
+        assert!(details.contains("pk_kv_row_mono("));
+        assert!(!details.contains("Passphrase is kept only"));
+        assert!(!details.contains("validated by the Host"));
+
+        // Close is the footer's right-side button.
+        let footer = region("fn private_keys_footer(", "fn private_keys_field(");
+        assert!(footer.contains("private-keys-btn-close"));
+        assert!(footer.contains("private_keys_tr(\"Close\")"));
+        assert!(footer.contains("PrivateKeysToolbarButton::Close"));
+        assert!(footer.contains(".child(info)"));
+        assert!(!footer.contains("Ready."));
+    }
+
+    #[test]
+    fn native_subdialogs_are_full_bleed_with_a_compact_title_row() {
+        let source = include_str!("private_keys_dialog.rs");
+        let region = |start: &str, end: &str| -> &str {
+            let begin = source
+                .find(start)
+                .unwrap_or_else(|| panic!("missing {start}"));
+            let rest = &source[begin..];
+            let finish = rest
+                .find(end)
+                .unwrap_or_else(|| panic!("missing end marker {end} after {start}"));
+            &rest[..finish]
+        };
+
+        // Native scrim branch: normal-flow full-bleed root with padding, no
+        // absolute 16 px scrim ring / rounding / shadow.
+        let scrim = region("fn pk_scrim(", "fn pk_card_mouse(");
+        let full_bleed = &scrim[..scrim.find(".absolute()").expect("scrim fallback")];
+        assert!(full_bleed.contains("if full_bleed {"));
+        assert!(full_bleed.contains(".size_full()"));
+        assert!(full_bleed.contains(".p_3()"));
+        assert!(full_bleed.contains(".bg(theme.window_bg)"));
+        assert!(!full_bleed.contains(".rounded"));
+        assert!(!full_bleed.contains(".shadow"));
+
+        // Native sub-dialog shell: compact title row (13 px title + Back) in
+        // addition to the OS titlebar, and a flex card without a fixed height.
+        let shell = region(
+            "fn private_keys_dialog_shell(",
+            "fn private_keys_dialog_buttons(",
+        );
+        assert!(shell.contains("let compact_header"));
+        assert!(shell.contains("private_keys_tr(\"Back\")"));
+        assert!(shell.contains("text_size(px(13.0))"));
+        assert!(shell.contains(".when(self.tool_kind.is_some(), |el| el.child(compact_header))"));
+        assert!(shell.contains("el.flex_1()"));
+        assert!(shell.contains(".min_h_0()"));
+        let remove = region("fn private_keys_remove_card(", "\n#[cfg(test)]");
+        assert!(remove.contains("let compact_header"));
+        assert!(remove.contains("private_keys_tr(\"Back\")"));
+        assert!(remove.contains(".when(self.tool_kind.is_some(), |el| el.child(compact_header))"));
+
+        // All sub-dialog layers pass the native flag into the scrim helper.
+        let overlay = region(
+            "pub(crate) fn private_keys_overlay(",
+            "fn private_keys_row_menu(",
+        );
+        assert_eq!(overlay.matches("self.tool_kind.is_some(),").count(), 7);
     }
 
     #[test]
@@ -11391,5 +12276,43 @@ mod text_edit_model_tests {
         assert!(head.contains(".flex_col()"));
         assert!(head.contains("else if let Some(error)"));
         assert!(!head.contains("existing.child(extra)"));
+    }
+
+    #[test]
+    fn closing_the_row_menu_keeps_a_non_interactive_fade_snapshot() {
+        let menu = PrivateKeysRowMenu {
+            index: 0,
+            anchor_x: 120.0,
+            anchor_y: 64.0,
+        };
+        let mut state = PrivateKeysState::default();
+        state.open_row_menu(menu);
+        assert_eq!(state.row_menu, Some(menu));
+        assert_eq!(state.row_menu_closing_serial(), None);
+
+        state.close_row_menu();
+        assert_eq!(state.row_menu, None);
+        assert_eq!(state.row_menu_closing, Some(menu));
+        let serial = state.row_menu_closing_serial().expect("close serial");
+        // Closing twice does not restart the fade.
+        state.close_row_menu();
+        assert_eq!(state.row_menu_closing_serial(), Some(serial));
+
+        // Replacing an open menu snapshots it with a fresh serial.
+        state.open_row_menu(menu);
+        let other = PrivateKeysRowMenu {
+            index: 1,
+            anchor_x: 8.0,
+            anchor_y: 9.0,
+        };
+        state.open_row_menu(other);
+        assert_eq!(state.row_menu, Some(other));
+        assert_eq!(state.row_menu_closing, Some(menu));
+        assert!(state.row_menu_closing_serial().expect("new serial") > serial);
+
+        // Dropping the ghost never touches the logically open menu.
+        state.clear_row_menu_closing();
+        assert_eq!(state.row_menu_closing, None);
+        assert_eq!(state.row_menu, Some(other));
     }
 }

@@ -140,8 +140,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton, Rgba,
-    Role, SharedString, Stateful, Toggled, Window,
+    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton,
+    PathPromptOptions, Rgba, Role, SharedString, Stateful, Toggled, Window,
 };
 use yshell_gpui_wire::ShellProjection;
 
@@ -174,6 +174,7 @@ const APPEARANCE_STATUS_SAVED: &str = "Saved the terminal appearance defaults.";
 const APPEARANCE_STATUS_HINT_PREFIX: &str = "Changes apply to terminals opened after saving";
 const SFTP_STATUS_SAVED: &str = "saved";
 const SFTP_STATUS_CUSTOM_EDITOR_PATH_REQUIRED: &str = "custom-editor-path-required";
+const SFTP_STATUS_DOWNLOAD_DIRECTORY_INVALID: &str = "download-directory-invalid";
 
 /// Scrollback ranges accepted by the Host (`runtime/panels.rs`:
 /// `SETTINGS_SCROLLBACK_LINES_MIN/MAX` and
@@ -291,6 +292,20 @@ fn settings_tr(en: &'static str) -> &'static str {
         "Terminal changes are Host drafts until Save; Reset defaults only reloads the form." => "终端更改在保存前只是 Host 草稿；重置默认值仅重新载入表单。",
         // SFTP.
         "Start new SFTP tabs with hidden files visible." => "新 SFTP 标签页默认显示隐藏文件。",
+        "Show local directory" => "显示本地目录",
+        "Show the local files pane in the SFTP workspace. When hidden, downloads go to the default download directory." => {
+            "在 SFTP 工作区显示本地文件面板。隐藏后，下载的文件会保存到默认下载目录。"
+        }
+        "Default download directory" => "默认下载目录",
+        "Where SFTP downloads are saved while the local directory is hidden. Empty uses the system Downloads folder." => {
+            "隐藏本地目录时 SFTP 下载的保存位置。留空则使用系统“下载”文件夹。"
+        }
+        "System Downloads folder" => "系统“下载”文件夹",
+        "Browse for a download directory" => "浏览默认下载目录",
+        "Clear download directory" => "清除默认下载目录",
+        "Choose a valid folder for the default download directory." => {
+            "请选择有效的文件夹作为默认下载目录。"
+        }
         "Conflict action" => "冲突处理",
         "What to do when a transferred file already exists." => "传输的文件已存在时的处理方式。",
         "Editor opened for remote files. Options are reported by the Host." => "用于打开远程文件的编辑器。选项由 Host 报告。",
@@ -559,6 +574,8 @@ pub struct SettingsView {
 
     // SFTP defaults.
     pub sftp_show_hidden: bool,
+    pub sftp_show_local_directory: bool,
+    pub sftp_download_directory_text: String,
     pub sftp_conflict_index: i32,
     pub sftp_editor_options: Vec<String>,
     pub sftp_editor_index: i32,
@@ -624,6 +641,11 @@ impl std::fmt::Debug for SettingsView {
             .field("scrollback_lines_text", &self.scrollback_lines_text)
             .field("scrollback_max_cells_text", &self.scrollback_max_cells_text)
             .field("sftp_show_hidden", &self.sftp_show_hidden)
+            .field("sftp_show_local_directory", &self.sftp_show_local_directory)
+            .field(
+                "sftp_download_directory_text",
+                &self.sftp_download_directory_text,
+            )
             .field("sftp_conflict_index", &self.sftp_conflict_index)
             .field("sftp_editor_options", &self.sftp_editor_options)
             .field("sftp_editor_index", &self.sftp_editor_index)
@@ -701,6 +723,8 @@ impl SettingsView {
             scrollback_lines_text: projection.settings_scrollback_lines_text.clone(),
             scrollback_max_cells_text: projection.settings_scrollback_max_cells_text.clone(),
             sftp_show_hidden: projection.settings_sftp_show_hidden,
+            sftp_show_local_directory: projection.settings_sftp_show_local_directory,
+            sftp_download_directory_text: projection.settings_sftp_download_directory_text.clone(),
             sftp_conflict_index: projection.settings_sftp_conflict_index,
             sftp_editor_options: projection.settings_sftp_editor_options.clone(),
             sftp_editor_index: projection.settings_sftp_editor_index,
@@ -778,7 +802,10 @@ impl SettingsView {
 
     /// Whether the projected SFTP status is a validation rejection.
     pub fn sftp_status_is_error(&self) -> bool {
-        self.sftp_status_kind_text.trim() == SFTP_STATUS_CUSTOM_EDITOR_PATH_REQUIRED
+        matches!(
+            self.sftp_status_kind_text.trim(),
+            SFTP_STATUS_CUSTOM_EDITOR_PATH_REQUIRED | SFTP_STATUS_DOWNLOAD_DIRECTORY_INVALID
+        )
     }
 
     /// Classify the Host projection for an in-flight `save_settings_all`.
@@ -940,6 +967,12 @@ pub enum SettingsEdit {
     TerminalWideLineMode(i32),
     TerminalResetDefaults,
     SftpShowHidden(bool),
+    /// `update_settings_sftp_show_local_directory([bool])`: show the local
+    /// directory pane in the SFTP workspace.
+    SftpShowLocalDirectory(bool),
+    /// `update_settings_sftp_download_directory([path])`: default download
+    /// directory while the local pane is hidden (`""` = system Downloads).
+    SftpDownloadDirectory(String),
     SftpConflictAction(i32),
     SftpExternalEditor(i32),
     McpEnabled(bool),
@@ -1038,6 +1071,14 @@ impl SettingsEdit {
             SettingsEdit::SftpShowHidden(value) => {
                 ("update_settings_sftp_show_hidden", vec![Bool(*value)])
             }
+            SettingsEdit::SftpShowLocalDirectory(value) => (
+                "update_settings_sftp_show_local_directory",
+                vec![Bool(*value)],
+            ),
+            SettingsEdit::SftpDownloadDirectory(path) => (
+                "update_settings_sftp_download_directory",
+                vec![Str(path.clone())],
+            ),
             SettingsEdit::SftpConflictAction(index) => (
                 "update_settings_sftp_conflict_action",
                 vec![Int(i64::from(*index))],
@@ -1345,6 +1386,9 @@ pub enum SettingsFocus {
     WideLineMode,
     TerminalReset,
     // SFTP
+    SftpShowLocalDirectory,
+    SftpDownloadDirectoryBrowse,
+    SftpDownloadDirectoryClear,
     SftpShowHidden,
     SftpConflict,
     SftpEditor(usize),
@@ -1428,6 +1472,11 @@ fn settings_focus_stops(dialog: &SettingsDialogState, view: &SettingsView) -> Ve
             ]);
         }
         SettingsTab::Sftp => {
+            stops.push(SftpShowLocalDirectory);
+            stops.push(SftpDownloadDirectoryBrowse);
+            if !view.sftp_download_directory_text.trim().is_empty() {
+                stops.push(SftpDownloadDirectoryClear);
+            }
             stops.push(SftpShowHidden);
             stops.push(SftpConflict);
             for index in 0..view.sftp_editor_options.len() {
@@ -2907,6 +2956,9 @@ fn settings_status_display(text: &str) -> String {
             settings_tr("Defaults apply to new SFTP tabs.").to_owned()
         }
         "Saved the SFTP defaults." => settings_tr("Saved the SFTP defaults.").to_owned(),
+        "Choose a valid folder for the default download directory." => {
+            settings_tr("Choose a valid folder for the default download directory.").to_owned()
+        }
         "Set" => settings_tr("Set").to_owned(),
         "Not set" => settings_tr("Not set").to_owned(),
         other => other.to_owned(),
@@ -3400,6 +3452,54 @@ impl ShellView {
             return;
         }
         self.apply_settings_edit(SettingsEdit::BackupFont(String::new()), window, cx);
+    }
+
+    /// SFTP default download directory **Browse**: open the native folder
+    /// picker (GPUI `prompt_for_paths` with `directories: true`) and feed the
+    /// chosen folder to the Host draft through
+    /// `update_settings_sftp_download_directory`. Cancel changes nothing.
+    fn settings_browse_download_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_dialog.save_pending || !self.settings_dialog.open {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            }
+            .map(|path| path.display().to_string());
+            this.update_in(cx, |this, window, cx| {
+                this.settings_download_dir_pick_finished(picked, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Foreground completion of the default-download-directory picker: dispatch
+    /// the picked folder only while the same Settings → SFTP draft is open.
+    fn settings_download_dir_pick_finished(
+        &mut self,
+        picked: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = picked {
+            if self.settings_dialog.open
+                && self.settings_dialog.tab == SettingsTab::Sftp
+                && !self.settings_dialog.save_pending
+            {
+                self.apply_settings_edit(SettingsEdit::SftpDownloadDirectory(path), window, cx);
+                return;
+            }
+        }
+        cx.notify();
     }
 
     /// Validate + commit the focused MCP text field (Enter inside a field).
@@ -4078,6 +4178,17 @@ impl ShellView {
             F::TerminalReset | F::AdvancedReset => {
                 self.apply_settings_edit(SettingsEdit::TerminalResetDefaults, window, cx);
             }
+            F::SftpShowLocalDirectory => self.apply_settings_edit(
+                SettingsEdit::SftpShowLocalDirectory(!view.sftp_show_local_directory),
+                window,
+                cx,
+            ),
+            F::SftpDownloadDirectoryBrowse => self.settings_browse_download_dir(window, cx),
+            F::SftpDownloadDirectoryClear => self.apply_settings_edit(
+                SettingsEdit::SftpDownloadDirectory(String::new()),
+                window,
+                cx,
+            ),
             F::SftpShowHidden => self.apply_settings_edit(
                 SettingsEdit::SftpShowHidden(!view.sftp_show_hidden),
                 window,
@@ -6003,10 +6114,125 @@ impl ShellView {
         cx: &mut Context<ShellView>,
     ) -> Div {
         let show_hidden = view.sftp_show_hidden;
+        let show_local = view.sftp_show_local_directory;
+        let download_dir = view.sftp_download_directory_text.trim().to_owned();
+        let download_dir_label = if download_dir.is_empty() {
+            settings_tr("System Downloads folder").to_owned()
+        } else {
+            download_dir.clone()
+        };
 
         let mut page = div().flex().flex_col().gap_4().w_full().flex_none();
 
         let mut group = settings_group(theme);
+        group = group.child(Self::settings_toggle_row(
+            "settings-sftp-show-local-directory",
+            "Show local directory",
+            "Show the local files pane in the SFTP workspace. When hidden, downloads go to the default download directory.",
+            show_local,
+            SettingsFocus::SftpShowLocalDirectory,
+            focus,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.apply_settings_edit(
+                    SettingsEdit::SftpShowLocalDirectory(!show_local),
+                    window,
+                    cx,
+                );
+            },
+        ));
+        group = group.child(settings_divider(theme));
+        // Default download directory: read-only Host draft value + native folder
+        // picker (GPUI `prompt_for_paths`, directories only) + Clear. The Host
+        // validates and persists it on Save; empty means the system Downloads
+        // folder. Shown regardless of the toggle so it can be prepared first.
+        let download_dir_row = div()
+            .id("settings-sftp-download-directory")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .flex_none()
+            .px_3()
+            .py_2p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_primary)
+                            .child(settings_tr("Default download directory")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .whitespace_normal()
+                            .child(settings_tr(
+                                "Where SFTP downloads are saved while the local directory is hidden. Empty uses the system Downloads folder.",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_none()
+                    .child(
+                        div()
+                            .id("settings-sftp-download-directory-current")
+                            .max_w(px(240.0))
+                            .truncate()
+                            .text_size(px(13.0))
+                            .text_color(if download_dir.is_empty() {
+                                theme.text_muted
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(SharedString::from(download_dir_label)),
+                    )
+                    .child(settings_small_button(
+                        SharedString::from("settings-sftp-download-directory-browse"),
+                        "Browse…",
+                        "Browse for a download directory",
+                        true,
+                        SettingsFocus::SftpDownloadDirectoryBrowse,
+                        focus,
+                        theme,
+                        cx,
+                        |this, window, cx| this.settings_browse_download_dir(window, cx),
+                    ))
+                    .when(!download_dir.is_empty(), |el| {
+                        el.child(settings_small_button(
+                            SharedString::from("settings-sftp-download-directory-clear"),
+                            "Clear",
+                            "Clear download directory",
+                            true,
+                            SettingsFocus::SftpDownloadDirectoryClear,
+                            focus,
+                            theme,
+                            cx,
+                            |this, window, cx| {
+                                this.apply_settings_edit(
+                                    SettingsEdit::SftpDownloadDirectory(String::new()),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ))
+                    }),
+            );
+        group = group.child(download_dir_row);
+        group = group.child(settings_divider(theme));
         group = group.child(Self::settings_toggle_row(
             "settings-sftp-show-hidden",
             "Show hidden files",
@@ -7127,6 +7353,8 @@ mod tests {
         p.settings_scrollback_lines_text = "10000".to_owned();
         p.settings_scrollback_max_cells_text = "2000000".to_owned();
         p.settings_sftp_show_hidden = true;
+        p.settings_sftp_show_local_directory = false;
+        p.settings_sftp_download_directory_text = "D:\\Downloads\\yshell".to_owned();
         p.settings_sftp_conflict_index = 2;
         p.settings_sftp_editor_options = vec![
             "System default".to_owned(),
@@ -7265,6 +7493,8 @@ mod tests {
         assert_eq!(view.scrollback_max_cells_text, "2000000");
         // SFTP.
         assert!(view.sftp_show_hidden);
+        assert!(!view.sftp_show_local_directory);
+        assert_eq!(view.sftp_download_directory_text, "D:\\Downloads\\yshell");
         assert_eq!(view.sftp_conflict_index, 2);
         assert_eq!(view.sftp_editor_options.len(), 3);
         assert_eq!(view.sftp_editor_index, 1);
@@ -7302,6 +7532,43 @@ mod tests {
         assert_eq!(view.save_outcome(), SaveOutcome::Pending);
         assert!(!view.appearance_status_is_error());
         assert!(!view.sftp_status_is_error());
+    }
+
+    #[test]
+    fn sftp_download_directory_status_and_clear_stop_follow_the_projection() {
+        i18n::set_active_language(crate::view::language::Language::ZhCn);
+        // An invalid download directory is an SFTP validation rejection.
+        let mut view = settled_view();
+        view.sftp_status_kind_text = SFTP_STATUS_DOWNLOAD_DIRECTORY_INVALID.to_owned();
+        view.sftp_status_text =
+            "Choose a valid folder for the default download directory.".to_owned();
+        assert!(view.sftp_status_is_error());
+        assert_eq!(
+            view.save_outcome(),
+            SaveOutcome::Failed(Some(SettingsTab::Sftp))
+        );
+        assert_eq!(
+            settings_status_display(&view.sftp_status_text),
+            "请选择有效的文件夹作为默认下载目录。"
+        );
+
+        // With a configured directory the Clear button is a focus stop; an
+        // empty value (system Downloads fallback) hides it.
+        let mut with_dir = focus_chain_view();
+        with_dir.sftp_download_directory_text = "D:\\Downloads\\yshell".to_owned();
+        let stops = stops_for(SettingsTab::Sftp, &with_dir, false);
+        assert!(stops.contains(&SettingsFocus::SftpDownloadDirectoryClear));
+        assert!(
+            stops
+                .iter()
+                .position(|stop| *stop == SettingsFocus::SftpDownloadDirectoryBrowse)
+                < stops
+                    .iter()
+                    .position(|stop| *stop == SettingsFocus::SftpDownloadDirectoryClear)
+        );
+        let empty = focus_chain_view();
+        assert!(!stops_for(SettingsTab::Sftp, &empty, false)
+            .contains(&SettingsFocus::SftpDownloadDirectoryClear));
     }
 
     #[test]
@@ -7714,6 +7981,16 @@ mod tests {
                 SettingsEdit::SftpShowHidden(false),
                 "update_settings_sftp_show_hidden",
                 vec![Bool(false)],
+            ),
+            (
+                SettingsEdit::SftpShowLocalDirectory(false),
+                "update_settings_sftp_show_local_directory",
+                vec![Bool(false)],
+            ),
+            (
+                SettingsEdit::SftpDownloadDirectory("D:\\Downloads\\yshell".to_owned()),
+                "update_settings_sftp_download_directory",
+                vec![Str("D:\\Downloads\\yshell".to_owned())],
             ),
             (
                 SettingsEdit::SftpConflictAction(3),
@@ -9393,6 +9670,8 @@ mod tests {
         assert_eq!(
             stops_for(SettingsTab::Sftp, &view, false),
             vec![
+                SftpShowLocalDirectory,
+                SftpDownloadDirectoryBrowse,
                 SftpShowHidden,
                 SftpConflict,
                 SftpEditor(0),

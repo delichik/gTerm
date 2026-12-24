@@ -1714,6 +1714,20 @@ pub fn localize_status(kind: &str, param_1: &str, param_2: &str, fallback: &str)
     localized.replace("{0}", &param_1).replace("{1}", &param_2)
 }
 
+/// Status-bar summary for the focused terminal selection.
+///
+/// `characters` is the Host-reported Unicode character count of the selected
+/// text (the same count as `terminal_selection_text().chars().count()`);
+/// `lines` is the number of display rows covered by the selection (inclusive,
+/// blank and soft-wrapped rows each count). Rendered in the active catalog
+/// language: `已选择 {0} 个字符 · {1} 行` / `Selected {0} characters · {1} lines`.
+#[must_use]
+pub fn selection_summary_text(characters: usize, lines: usize) -> String {
+    i18n::t("Selected {0} characters · {1} lines")
+        .replace("{0}", &characters.to_string())
+        .replace("{1}", &lines.to_string())
+}
+
 /// Number of primary status kinds covered by [`STATUS_TEMPLATES`].
 #[must_use]
 pub const fn covered_status_kind_count() -> usize {
@@ -2636,5 +2650,31 @@ mod tests {
             "The file name cannot contain `:`."
         );
         i18n::set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn selection_summary_text_formats_characters_and_lines_in_both_languages() {
+        zh(|| {
+            i18n::set_active_language(Language::ZhCn);
+            assert_eq!(selection_summary_text(123, 4), "已选择 123 个字符 · 4 行");
+            assert_eq!(selection_summary_text(0, 1), "已选择 0 个字符 · 1 行");
+            assert_eq!(selection_summary_text(1, 1), "已选择 1 个字符 · 1 行");
+
+            i18n::set_active_language(Language::EnUs);
+            assert_eq!(
+                selection_summary_text(123, 4),
+                "Selected 123 characters · 4 lines"
+            );
+            assert_eq!(
+                selection_summary_text(0, 1),
+                "Selected 0 characters · 1 lines"
+            );
+            assert_eq!(
+                selection_summary_text(1, 1),
+                "Selected 1 characters · 1 lines"
+            );
+        });
+        // The helper restores nothing itself; tests leave the catalog zh-CN.
+        assert_eq!(i18n::active_language(), Language::ZhCn);
     }
 }

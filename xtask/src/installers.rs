@@ -988,4 +988,39 @@ mod tests {
             "PORTABLE.txt must not document the legacy Slint Shell"
         );
     }
+
+    #[test]
+    fn gpui_shell_is_a_windows_gui_binary_with_icon_and_version_resources() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let main = fs::read_to_string(root.join("crates/yshell-gpui/src/main.rs"))
+            .expect("read crates/yshell-gpui/src/main.rs");
+        assert!(
+            main.contains("windows_subsystem = \"windows\""),
+            "gterm-ui-gpui must use the Windows GUI subsystem so no console window appears"
+        );
+
+        let build = fs::read_to_string(root.join("crates/yshell-gpui/build.rs"))
+            .expect("read crates/yshell-gpui/build.rs");
+        for needle in [
+            "winresource::WindowsResource::new()",
+            "gterm.ico",
+            "compile_for(\"gterm-ui-gpui\")",
+        ] {
+            assert!(
+                build.contains(needle),
+                "GPUI build.rs must embed the Windows resources ({needle})"
+            );
+        }
+        assert!(
+            root.join("assets/icons/gterm.ico").is_file(),
+            "the icon embedded as resource ID 1 must exist"
+        );
+
+        let manifest = fs::read_to_string(root.join("crates/yshell-gpui/Cargo.toml"))
+            .expect("read crates/yshell-gpui/Cargo.toml");
+        assert!(
+            manifest.contains("winresource"),
+            "yshell-gpui must declare the winresource build-dependency"
+        );
+    }
 }

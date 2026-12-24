@@ -1350,6 +1350,7 @@ static TABLE: &[(&str, &str)] = &[
     ("Terminal scrolled back {0} line(s) into scrollback.", "终端已向上滚动 {0} 行至回滚缓冲区。"),
     ("Selected {0} characters from the visible screen.", "已从可见屏幕选择 {0} 个字符。"),
     ("Selected {0} characters from the terminal.", "已从终端选择 {0} 个字符。"),
+    ("Selected {0} characters · {1} lines", "已选择 {0} 个字符 · {1} 行"),
     ("Copied {0} characters from the current line.", "已从当前行复制 {0} 个字符。"),
     ("Copied {0} characters from the terminal selection.", "已从终端选择内容复制 {0} 个字符。"),
     ("Copied {0} characters from the visible terminal view into the app clipboard.", "已从可见终端视图复制 {0} 个字符到应用剪贴板。"),
