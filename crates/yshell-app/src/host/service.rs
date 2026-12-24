@@ -21,7 +21,9 @@ use super::liveness::{current_pid, now_unix_ms};
 use super::lock::InstanceLock;
 use super::runtime_dispatch;
 use super::shell_inbox::{ShellCommand, ShellInbox};
-use super::shell_ipc::{capture_terminal_snapshot, projection_json, ShellRegistry};
+use super::shell_ipc::{
+    capture_pane_terminal_snapshot, capture_terminal_snapshot, projection_json, ShellRegistry,
+};
 use super::shell_jobs::{ShellJob, ShellJobInbox};
 use super::spawn::spawn_mcp_daemon;
 use super::HostWakeup;
@@ -361,12 +363,20 @@ impl HostService {
                 }
                 ChildRole::Shell => {
                     self.shell_spawn_pending = false;
-                    if self.shell_ever_attached {
-                        // The Host entry's GUI is gone (normal quit or crash):
-                        // there is nothing left to display, so shut down.
-                        let _ = self.dispatch(HostCommand::RequestShutdown);
-                    } else if self.shell_registry.shell_count() == 0 {
-                        self.shell_spawn_failed = true;
+                    match super::ensure::shell_exit_outcome(
+                        self.shell_ever_attached,
+                        self.shell_registry.shell_count(),
+                    ) {
+                        super::ensure::ShellExitOutcome::Shutdown => {
+                            // The Host entry's GUI is gone (normal quit or crash):
+                            // there is nothing left to display, so shut down.
+                            let _ = self.dispatch(HostCommand::RequestShutdown);
+                        }
+                        super::ensure::ShellExitOutcome::Ignore => {}
+                        super::ensure::ShellExitOutcome::Exhausted => {
+                            tracing::error!("GPUI GUI Shell exited before attaching to the Host");
+                            self.shell_spawn_failed = true;
+                        }
                     }
                 }
             }
@@ -391,34 +401,60 @@ impl HostService {
     }
 
     /// Spawns the GUI Shell child (Host entry path / window request without one).
+    ///
+    /// Only GPUI (`gterm-ui-gpui`) is launched. A missing GPUI sibling or a
+    /// spawn failure is a startup error (the legacy Slint `gterm-ui` is never
+    /// started); a GPUI process that exits before attaching marks
+    /// `shell_spawn_failed` from `poll_children` (see
+    /// [`super::ensure::shell_exit_outcome`]).
     pub fn spawn_shell_process(&mut self) -> AppResult<()> {
         if self.shell_registry.shell_count() > 0 || self.shell_spawn_pending {
             return Ok(());
         }
         self.shell_spawn_pending = true;
         self.shell_spawn_failed = false;
-        let child = match super::ensure::spawn_shell(&self.config_dir) {
-            Ok(child) => child,
+        let candidates = super::ensure::shell_launch_candidates();
+        let Some(candidate) = candidates.first() else {
+            self.shell_spawn_pending = false;
+            self.shell_spawn_failed = true;
+            let error = AppError::new(
+                "GUI Shell binary `gterm-ui-gpui` is missing next to the Host entry; \
+                 build the workspace binaries (`cargo xtask build`) or reinstall",
+            );
+            tracing::error!(%error, "GPUI GUI Shell is not available");
+            return Err(error);
+        };
+        match super::ensure::spawn_shell_candidate(&self.config_dir, candidate) {
+            Ok(child) => {
+                let pid = child.id();
+                if pid != current_pid() {
+                    let _ = self.track_child_pid(pid);
+                }
+                tracing::info!(
+                    pid,
+                    shell = ?candidate.kind,
+                    exe = %candidate.exe.display(),
+                    "spawned GPUI GUI Shell for a window request (no Shell was attached)"
+                );
+                self.children.push(TrackedChild {
+                    pid,
+                    child,
+                    role: ChildRole::Shell,
+                    session_id: None,
+                });
+                Ok(())
+            }
             Err(error) => {
                 self.shell_spawn_pending = false;
-                return Err(error);
+                self.shell_spawn_failed = true;
+                tracing::error!(
+                    exe = %candidate.exe.display(),
+                    %error,
+                    "failed to spawn the GPUI GUI Shell"
+                );
+                Err(error)
             }
-        };
-        let pid = child.id();
-        if pid != current_pid() {
-            let _ = self.track_child_pid(pid);
         }
-        tracing::info!(
-            pid,
-            "spawned GUI Shell for a window request (no Shell was attached)"
-        );
-        self.children.push(TrackedChild {
-            pid,
-            child,
-            role: ChildRole::Shell,
-            session_id: None,
-        });
-        Ok(())
     }
 
     /// Whether the spawned Shell died before attaching (Host entry startup error).
@@ -564,6 +600,15 @@ impl HostService {
                 } => {
                     let runtime = self.runtime.borrow();
                     let snap = capture_terminal_snapshot(&runtime, window_id, secondary);
+                    let _ = reply.send(Ok(snap));
+                }
+                ShellJob::GetPaneTerminalSnapshot {
+                    window_id,
+                    pane_id,
+                    reply,
+                } => {
+                    let runtime = self.runtime.borrow();
+                    let snap = capture_pane_terminal_snapshot(&runtime, window_id, pane_id);
                     let _ = reply.send(Ok(snap));
                 }
             }

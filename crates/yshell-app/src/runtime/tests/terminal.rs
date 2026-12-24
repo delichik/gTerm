@@ -567,4 +567,39 @@ fn poll_all_terminal_outputs_dirty_and_fast_terminal_helpers_work() {
     assert_eq!(word["selection_active"], true);
     assert_eq!(word["has_selection"], true);
     assert!(word["frame_id"].as_u64().expect("word frame_id") > frame_before);
+
+    // Triple-click (select whole line): the selection covers the full viewport
+    // row under the point, not just the word, and reports the fast state.
+    let line = runtime
+        .select_line_in_active_terminal_fast(1, top_row)
+        .expect("select line fast");
+    assert_eq!(line["selection_active"], true);
+    assert_eq!(line["has_selection"], true);
+    assert!(line["frame_id"].as_u64().expect("line frame_id") > frame_before);
+    let full_row = runtime
+        .projection()
+        .terminal_visible_lines
+        .first()
+        .cloned()
+        .expect("visible row");
+    assert_eq!(
+        runtime.active_terminal_selection_text().trim_end(),
+        full_row.trim_end(),
+        "triple-click must select the whole line, not a word"
+    );
+    assert!(
+        runtime
+            .active_terminal_selection_text()
+            .contains("received input")
+            || runtime.active_terminal_selection_text().trim_end() == full_row.trim_end(),
+        "line text comes from the terminal row"
+    );
+
+    // The non-fast entry point returns the full projection with the selection
+    // flag set (used by the worker/IPC path for non-fast Host callers).
+    let projection = runtime
+        .select_line_in_active_terminal(1, top_row)
+        .expect("select line projection");
+    assert!(projection.terminal_selection_active);
+    assert!(projection.terminal_has_selection);
 }

@@ -94,10 +94,14 @@ impl SelectionRange {
     }
 
     /// Copy a range whose rows are absolute lines (scrollback aware).
+    ///
+    /// Soft-wrapped rows inside the range are joined without a newline: a
+    /// logical line that wrapped over several rows copies back as the single
+    /// line the program printed.
     #[must_use]
     pub fn copy_text_absolute(self, grid: &TerminalGrid) -> String {
         let range = self.normalized();
-        let mut lines = Vec::new();
+        let mut lines: Vec<String> = Vec::new();
         for row in range.start.row..=range.end.row {
             let Some(cells) = grid.line_cells(usize::from(row)) else {
                 break;
@@ -119,17 +123,36 @@ impl SelectionRange {
             } else {
                 cells.len().saturating_sub(1)
             };
-            let line = cells
+            let raw = cells
                 .iter()
                 .enumerate()
                 .filter(|(column, cell)| {
                     *column >= start_column && *column <= end_column && !cell.wide_continuation
                 })
                 .map(|(_, cell)| cell.grapheme.as_str())
-                .collect::<String>()
-                .trim_end()
-                .to_owned();
-            lines.push(line);
+                .collect::<String>();
+            // Keep the full width of a row that continues into the next row of
+            // this selection (the next row's text follows directly); trim the
+            // trailing blanks only where the logical line ends.
+            let continues = row < range.end.row && grid.line_wraps_from_prev(usize::from(row) + 1);
+            let joined_to_previous =
+                row > range.start.row && grid.line_wraps_from_prev(usize::from(row));
+            if joined_to_previous {
+                if let Some(previous) = lines.last_mut() {
+                    previous.push_str(&raw);
+                    if !continues {
+                        let trimmed = previous.trim_end().to_owned();
+                        *previous = trimmed;
+                    }
+                }
+            } else {
+                let line = if continues {
+                    raw
+                } else {
+                    raw.trim_end().to_owned()
+                };
+                lines.push(line);
+            }
         }
         lines.join("\n")
     }
@@ -197,6 +220,44 @@ impl SelectionRange {
             end: GridPoint {
                 column: end_column,
                 row: point.row,
+            },
+        })
+    }
+
+    /// Select the whole logical line under a point on its absolute line.
+    ///
+    /// This is the triple-click gesture: the range starts at column 0 of the
+    /// first row of the logical line and ends at the last grid column of its
+    /// last row. A soft-wrapped logical line is merged: all rows that continue
+    /// the line above (and the rows the line continues into) are included, so
+    /// `copy_text_absolute` yields the full logical text with wrapped rows
+    /// joined and trailing blanks trimmed. Returns `None` when the grid has no
+    /// columns or the row is not addressable (out of range / zero-size grid).
+    #[must_use]
+    pub fn line_at(grid: &TerminalGrid, point: GridPoint) -> Option<Self> {
+        if grid.columns == 0 {
+            return None;
+        }
+        let row = usize::from(point.row);
+        if row >= grid.total_lines() {
+            return None;
+        }
+        let mut first = row;
+        while first > 0 && grid.line_wraps_from_prev(first) {
+            first -= 1;
+        }
+        let mut last = row;
+        while last + 1 < grid.total_lines() && grid.line_wraps_from_prev(last + 1) {
+            last += 1;
+        }
+        Some(Self {
+            start: GridPoint {
+                column: 0,
+                row: u16::try_from(first).unwrap_or(u16::MAX),
+            },
+            end: GridPoint {
+                column: grid.columns.saturating_sub(1),
+                row: u16::try_from(last).unwrap_or(u16::MAX),
             },
         })
     }
@@ -364,5 +425,114 @@ mod tests {
         };
         assert_eq!(range.copy_text(&grid), "你好b");
         assert_eq!(range.copy_text_absolute(&grid), "你好b");
+    }
+
+    #[test]
+    fn line_at_selects_the_whole_absolute_row_including_scrollback() {
+        let mut grid = TerminalGrid::with_scrollback_limit(16, 2, 8);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"first line\r\nsecond row\r\nthird");
+        assert_eq!(grid.scrollback_len(), 1);
+
+        let scrollback = SelectionRange::line_at(&grid, GridPoint { column: 4, row: 0 })
+            .expect("scrollback line");
+        assert_eq!(scrollback.start, GridPoint { column: 0, row: 0 });
+        assert_eq!(scrollback.end, GridPoint { column: 15, row: 0 });
+        assert_eq!(scrollback.copy_text_absolute(&grid), "first line");
+
+        let live =
+            SelectionRange::line_at(&grid, GridPoint { column: 7, row: 2 }).expect("live row");
+        assert_eq!(live.start, GridPoint { column: 0, row: 2 });
+        assert_eq!(live.end, GridPoint { column: 15, row: 2 });
+        assert_eq!(live.copy_text_absolute(&grid), "third");
+
+        let second = SelectionRange::line_at(&grid, GridPoint { column: 0, row: 1 })
+            .expect("second live row");
+        assert_eq!(second.copy_text_absolute(&grid), "second row");
+
+        // Out-of-range rows and zero-column grids never produce a range.
+        assert!(SelectionRange::line_at(&grid, GridPoint { column: 0, row: 9 }).is_none());
+        let empty = TerminalGrid::new(0, 0);
+        assert!(SelectionRange::line_at(&empty, GridPoint { column: 0, row: 0 }).is_none());
+    }
+
+    #[test]
+    fn line_at_keeps_wide_characters_whole_and_trims_trailing_blanks() {
+        let mut grid = TerminalGrid::new(8, 1);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, "你好 abc".as_bytes());
+        let line = SelectionRange::line_at(&grid, GridPoint { column: 4, row: 0 })
+            .expect("line under cursor");
+        assert_eq!(line.start, GridPoint { column: 0, row: 0 });
+        assert_eq!(line.end, GridPoint { column: 7, row: 0 });
+        assert_eq!(line.copy_text_absolute(&grid), "你好 abc");
+    }
+
+    #[test]
+    fn line_at_merges_a_soft_wrapped_logical_line_across_visible_and_scrollback_rows() {
+        // 10 columns, 3 rows: 25 chars fill row 0, 1 and half of row 2, then
+        // CRLF scrolls row 0 ("abcdefghij") into scrollback and leaves the
+        // wrapped tail ("klmnopqrst" + "uvwxy") on the visible screen.
+        let mut grid = TerminalGrid::new(10, 3);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"abcdefghijklmnopqrstuvwxy\r\ntail");
+        assert_eq!(grid.scrollback_len(), 1);
+        assert!(!grid.line_wraps_from_prev(0));
+        assert!(grid.line_wraps_from_prev(1));
+        assert!(grid.line_wraps_from_prev(2));
+        assert!(!grid.line_wraps_from_prev(3));
+        assert_eq!(grid.line_text_absolute(0).as_deref(), Some("abcdefghij"));
+        assert_eq!(grid.line_text_absolute(1).as_deref(), Some("klmnopqrst"));
+        assert_eq!(grid.line_text_absolute(2).as_deref(), Some("uvwxy"));
+        assert_eq!(grid.line_text_absolute(3).as_deref(), Some("tail"));
+
+        // The wrapped logical line starts on the scrollback row and continues
+        // through visible rows 0..=1: triple-clicking any of its rows selects
+        // absolute rows 0..=2, and copying joins the wrapped rows without a
+        // newline.
+        let logical = SelectionRange::line_at(&grid, GridPoint { column: 3, row: 2 })
+            .expect("logical line under the visible wrapped row");
+        assert_eq!(logical.start, GridPoint { column: 0, row: 0 });
+        assert_eq!(logical.end, GridPoint { column: 9, row: 2 });
+        assert_eq!(
+            logical.copy_text_absolute(&grid),
+            "abcdefghijklmnopqrstuvwxy"
+        );
+
+        let from_visible_middle = SelectionRange::line_at(&grid, GridPoint { column: 0, row: 1 })
+            .expect("logical line from a middle wrapped row");
+        assert_eq!(from_visible_middle, logical);
+        let from_scrollback = SelectionRange::line_at(&grid, GridPoint { column: 4, row: 0 })
+            .expect("logical line from its scrollback head row");
+        assert_eq!(from_scrollback, logical);
+
+        // The trailing "tail" line starts after a CRLF: it is a separate logical
+        // line and is never merged into the wrapped one.
+        let tail =
+            SelectionRange::line_at(&grid, GridPoint { column: 1, row: 3 }).expect("tail line");
+        assert_eq!(tail.start, GridPoint { column: 0, row: 3 });
+        assert_eq!(tail.end, GridPoint { column: 9, row: 3 });
+        assert_eq!(tail.copy_text_absolute(&grid), "tail");
+    }
+
+    #[test]
+    fn wrapped_logical_line_kept_in_scrollback_is_still_merged() {
+        // 5 columns, 2 rows: 12 chars wrap row 0 -> row 1 -> row 1 again after
+        // the scroll; the wrapped head sits in scrollback.
+        let mut grid = TerminalGrid::new(5, 2);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"abcdefghijkl");
+        assert_eq!(grid.scrollback_len(), 1);
+        assert_eq!(grid.line_text_absolute(0).as_deref(), Some("abcde"));
+        assert_eq!(grid.line_text_absolute(1).as_deref(), Some("fghij"));
+        assert_eq!(grid.line_text_absolute(2).as_deref(), Some("kl"));
+        assert!(grid.line_wraps_from_prev(1));
+        assert!(grid.line_wraps_from_prev(2));
+
+        let logical = SelectionRange::line_at(&grid, GridPoint { column: 0, row: 2 })
+            .expect("wrapped line reaching into scrollback");
+        assert_eq!(logical.start, GridPoint { column: 0, row: 0 });
+        assert_eq!(logical.end, GridPoint { column: 4, row: 2 });
+        assert_eq!(logical.copy_text_absolute(&grid), "abcdefghijkl");
     }
 }

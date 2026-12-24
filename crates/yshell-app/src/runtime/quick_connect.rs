@@ -350,6 +350,28 @@ impl AppRuntime {
         result
     }
 
+    /// 把 Quick Connect 目标解析回它代表的已保存会话 profile（若有）。
+    ///
+    /// Quick Connect 行本身不携带任何凭据：`saved` 行只是
+    /// `recent_saved_usage` 中某个已保存会话的投影，只显示规范化的
+    /// `[user@]host:port` 目标。因此点击 Saved 行（或手动输入同一个目标）时，
+    /// 必须回到已保存会话路径（[`Self::open_saved_session`]）：由它解析该
+    /// profile 的认证方式、密钥库/托管密钥、主机密钥策略、代理与隧道，并在
+    /// 服务端要求输入时挂起真实的密码 / 主机密钥 / AuthPrompt 弹窗。
+    /// 若仍按裸 Quick Connect 目标处理（仅 Agent 认证、无 profile 信息），
+    /// 需要凭据的已保存会话就会直接 failed 且没有任何提示。
+    ///
+    /// 顺序与 [`Self::quick_connect_row_data`] 一致：同一规范目标对应多个
+    /// profile 时取最近使用的那一个（即窗口中显示的那条 Saved 行）。
+    pub(crate) fn saved_profile_id_for_quick_connect_target(&self, target: &str) -> Option<String> {
+        self.recent_saved_usage.iter().find_map(|(profile_id, _)| {
+            let profile = self.config_document.find_session(profile_id)?;
+            let canonical =
+                canonical_target_text(profile.username.as_deref(), &profile.host, profile.port);
+            (canonical == target).then(|| profile_id.clone())
+        })
+    }
+
     /// 输入框下方的摘要（历史开关/条数/上限；回退文案，正式渲染走 `parts`）。
     pub(crate) fn quick_connect_summary_text(&self) -> String {
         let profile = &self.config_document.quick_connect;
@@ -403,11 +425,13 @@ impl AppRuntime {
     ///
     /// 相对时间在投影时拼装，没有新投影就一直是旧文案（"just now" 卡住不动）。
     /// 应用级 tick 调用这里：返回 true 表示该重新投影一次。
+    #[allow(dead_code)] // Legacy Slint Shell tick helper (not compiled).
     pub(crate) fn quick_connect_relative_time_due(&mut self) -> bool {
         self.quick_connect_relative_time_due_at(now_epoch_seconds())
     }
 
     /// [`Self::quick_connect_relative_time_due`] 的可测版本（显式传入"现在"）。
+    #[allow(dead_code)] // Legacy Slint Shell tick helper (not compiled).
     pub(crate) fn quick_connect_relative_time_due_at(&mut self, now: i64) -> bool {
         if !self.quick_connect_page_visible() {
             return false;
@@ -421,11 +445,13 @@ impl AppRuntime {
     }
 
     /// QC 页当前是否可见（任一窗口/叶子上的 New Tab 页）。
+    #[allow(dead_code)] // Legacy Slint Shell tick helper (not compiled).
     fn quick_connect_page_visible(&self) -> bool {
         self.tabs.iter().any(|tab| tab.is_new_tab())
     }
 
     /// 所有可见记录里，下一次相对时间文案变化的时刻（epoch 秒）。
+    #[allow(dead_code)] // Legacy Slint Shell tick helper (not compiled).
     fn next_relative_change_at(&self, now: i64) -> Option<i64> {
         let history = self
             .config_document
@@ -494,6 +520,7 @@ pub(crate) fn format_relative_time(timestamp: i64, now: i64) -> String {
 ///
 /// 文案按"秒 → 分 → 时 → 天"分段推进（桶宽 60s / 3600s / 86400s），所以下一次
 /// 变化落在当前桶的下一个整桶边界上，不必轮询比较文案本身。
+#[allow(dead_code)] // Legacy Slint Shell tick helper (not compiled).
 pub(crate) fn next_relative_change_at(timestamp: i64, now: i64) -> Option<i64> {
     if timestamp <= 0 {
         return None;

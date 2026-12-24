@@ -779,6 +779,19 @@ impl SessionRuntime {
         self.selection.is_some()
     }
 
+    /// Select the whole visual line under an absolute grid point (triple-click).
+    ///
+    /// The range covers the full absolute row (`0..=columns-1`), so it works
+    /// for both live and scrollback lines; an unaddressable point clears the
+    /// selection like a failed word selection does.
+    pub fn select_line_at(&mut self, point: GridPoint) -> bool {
+        self.selection_anchor = None;
+        self.selection_drag_moved = false;
+        self.selection = SelectionRange::line_at(&self.terminal_grid, point);
+        self.frame_id = self.frame_id.wrapping_add(1);
+        self.selection.is_some()
+    }
+
     pub fn select_all_terminal(&mut self) -> bool {
         self.selection_anchor = None;
         self.selection_drag_moved = false;
@@ -1512,6 +1525,69 @@ mod tests {
         assert!(runtime.terminal_selection_active());
         assert!(!runtime.select_word_at(GridPoint { column: 3, row: 0 }));
         assert!(!runtime.terminal_selection_active());
+    }
+
+    #[test]
+    fn line_selection_uses_absolute_lines_and_clears_previous_drag_state() {
+        let mut runtime = runtime_with_output(16, 2, "git commit\nsecond line\nthird row");
+        assert_eq!(runtime.terminal_viewport_metrics().top_absolute_row, 1);
+
+        // Triple-click on the live viewport row (absolute row 2).
+        assert!(runtime.select_line_at(GridPoint { column: 4, row: 2 }));
+        assert_eq!(runtime.terminal_selection_text(), "third row");
+        assert!(runtime.terminal_selection_active());
+        // The range covers the full row, including the blank tail.
+        let selection = runtime.selection.expect("selection");
+        assert_eq!(selection.start, GridPoint { column: 0, row: 2 });
+        assert_eq!(selection.end, GridPoint { column: 15, row: 2 });
+
+        // Triple-click on a scrollback row (absolute row 0).
+        assert!(runtime.select_line_at(GridPoint { column: 1, row: 0 }));
+        assert_eq!(runtime.terminal_selection_text(), "git commit");
+
+        // A finished word/line selection is not left armed as a drag anchor.
+        runtime.update_terminal_selection(GridPoint { column: 3, row: 0 });
+        assert_eq!(runtime.terminal_selection_text(), "git commit");
+        // Out-of-range row clears the selection instead of panicking.
+        assert!(!runtime.select_line_at(GridPoint { column: 0, row: 99 }));
+        assert!(!runtime.terminal_selection_active());
+    }
+
+    #[test]
+    fn line_selection_merges_a_wrapped_logical_line_across_scrollback() {
+        // 10 columns, 2 rows: 25 chars wrap over three rows. Writing the 21st
+        // char scrolls the wrapped head ("abcdefghij") into scrollback;
+        // "klmnopqrst" + "uvwxy" stay visible.
+        let mut runtime = runtime_with_output(10, 2, "abcdefghijklmnopqrstuvwxy");
+        assert_eq!(runtime.terminal_grid.scrollback_len(), 1);
+        assert!(runtime.terminal_grid.line_wraps_from_prev(1));
+        assert!(runtime.terminal_grid.line_wraps_from_prev(2));
+
+        // Triple-click on the last visible row (absolute row 2) selects the
+        // whole logical line: absolute rows 0..=2, not just the visual row.
+        assert!(runtime.select_line_at(GridPoint { column: 2, row: 2 }));
+        let selection = runtime.selection.expect("selection");
+        assert_eq!(selection.start, GridPoint { column: 0, row: 0 });
+        assert_eq!(selection.end, GridPoint { column: 9, row: 2 });
+        assert!(runtime.terminal_selection_active());
+        assert_eq!(
+            runtime.terminal_selection_text(),
+            "abcdefghijklmnopqrstuvwxy",
+            "wrapped rows copy back without inserted newlines"
+        );
+        // The viewport selection snapshot is clamped to the visible rows: the
+        // scrollback head is not painted, the visible wrapped rows 0..=1 are.
+        let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
+        let viewport = snapshot.selection.expect("viewport selection");
+        assert_eq!(viewport.start, GridPoint { column: 0, row: 0 });
+        assert_eq!(viewport.end, GridPoint { column: 9, row: 1 });
+
+        // A hard newline keeps the next logical line separate.
+        let mut runtime = runtime_with_output(8, 3, "abcdefghij\r\ntail");
+        assert!(runtime.select_line_at(GridPoint { column: 1, row: 2 }));
+        assert_eq!(runtime.terminal_selection_text(), "tail");
+        assert!(runtime.select_line_at(GridPoint { column: 1, row: 1 }));
+        assert_eq!(runtime.terminal_selection_text(), "abcdefghij");
     }
 
     #[test]

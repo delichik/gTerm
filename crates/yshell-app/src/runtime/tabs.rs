@@ -1457,6 +1457,35 @@ impl AppRuntime {
                 };
                 let sync_eligible = !tab_id.is_empty() && self.input_sync_tab_connected(&tab_id);
                 let sync_member = !tab_id.is_empty() && self.input_sync.is_member(&tab_id);
+                // Stage F: per-leaf scroll geometry for the leaf's own overlay
+                // scrollbar (each split leaf scrolls its own session).
+                let (scroll_offset, scrollback_lines, viewport_rows) = tab
+                    .filter(|tab| !tab.is_sftp())
+                    .and_then(|tab| tab.session_id())
+                    .and_then(|session_id| self.sessions.get(session_id))
+                    .map(|runtime| {
+                        let metrics = runtime.terminal_viewport_metrics();
+                        (
+                            runtime.viewport_offset() as u64,
+                            i32::try_from(
+                                metrics
+                                    .top_absolute_row
+                                    .saturating_add(metrics.viewport_offset)
+                                    .saturating_add(usize::from(metrics.rows)),
+                            )
+                            .unwrap_or(i32::MAX),
+                            i32::from(metrics.rows),
+                        )
+                    })
+                    .unwrap_or((0, 0, 0));
+                // Stage F（Q7）：该叶活动终端的帧号；Shell worker 据此判断
+                // 是否需要拉取该叶自己的终端快照（逐叶去重，避免每次 dirty
+                // 都对所有叶重发完整网格）。非终端 / 无会话 = 0。
+                let terminal_frame_id = tab
+                    .filter(|tab| !tab.is_sftp())
+                    .and_then(|tab| tab.session_id())
+                    .and_then(|session_id| self.sessions.get(session_id))
+                    .map_or(0, |runtime| runtime.frame_id());
                 WorkspacePaneLeafProjection {
                     pane_id: i32::try_from(leaf.pane_id).unwrap_or(0),
                     x: leaf.rect.x,
@@ -1479,6 +1508,10 @@ impl AppRuntime {
                     tabs: self.pane_tab_data(&leaf.pane),
                     sync_member,
                     sync_eligible,
+                    scroll_offset,
+                    scrollback_lines,
+                    viewport_rows,
+                    terminal_frame_id,
                 }
             })
             .collect::<Vec<_>>();
@@ -1554,7 +1587,6 @@ impl AppRuntime {
     }
 
     /// 分屏叶上活动会话（按 pane id）。
-    #[allow(dead_code)]
     pub(crate) fn window_pane_session(&self, window_id: u64, pane_id: u64) -> Option<&str> {
         let window = self.windows.get(&window_id)?;
         let split = window.split.as_ref()?;
@@ -1961,6 +1993,7 @@ impl AppRuntime {
             });
         }
         // 显式断开 shell（ssh2 session 随 runtime drop 关闭；这里保留现有清理语义）。
+        self.detach_tunnel_session(&session_id);
         if let Some(mut runtime) = self.sessions.remove(&session_id) {
             let _ = runtime.disconnect_shell();
         }
@@ -2103,6 +2136,7 @@ impl AppRuntime {
         if let Some(mut runtime) = self.sessions.remove(session_id) {
             let _ = runtime.disconnect_shell();
         }
+        self.detach_tunnel_session(session_id);
         self.recent_session_ids.retain(|id| id != session_id);
         if self.sftp_session.status_session_key() == session_id {
             self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
@@ -2484,6 +2518,7 @@ impl AppRuntime {
     }
 
     /// Drains "last tab closed → close the window" requests for the UI tick.
+    #[allow(dead_code)] // Legacy Slint Shell tick consumer (not compiled).
     pub(crate) fn take_requested_window_close(&mut self) -> Option<u64> {
         self.requested_window_close.take()
     }
@@ -2721,6 +2756,19 @@ pub struct WorkspacePaneLeafProjection {
     pub sync_member: bool,
     /// N9：活动标签是否可加入同步组（已连接 SSH；本地终端为 false）。
     pub sync_eligible: bool,
+    /// Stage F: 该叶活动终端当前距底部的滚动偏移（0 = 实时底部；非终端/无会话 = 0）。
+    #[serde(default)]
+    pub scroll_offset: u64,
+    /// Stage F: 该叶活动终端可寻址总行数（回滚 + 视口）；无终端 = 0。
+    #[serde(default)]
+    pub scrollback_lines: i32,
+    /// Stage F: 该叶活动终端视口行数；无终端 = 0。
+    #[serde(default)]
+    pub viewport_rows: i32,
+    /// Stage F（Q7）：该叶活动终端会话的 `frame_id`（逐叶快照去重键）；
+    /// 非终端 / 无会话 = 0。旧 payload 缺省为 0。
+    #[serde(default)]
+    pub terminal_frame_id: u64,
 }
 
 /// 分屏把手投影。

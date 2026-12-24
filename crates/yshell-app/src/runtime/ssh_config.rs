@@ -579,7 +579,7 @@ impl AppRuntime {
         let connected = shell.is_connected();
         let startup_output = shell.poll_output().map_err(AppError::from_error)?;
         shell.disconnect().map_err(AppError::from_error)?;
-        let startup_snippet = String::from_utf8_lossy(&startup_output)
+        let startup_snippet = strip_terminal_escapes(&String::from_utf8_lossy(&startup_output))
             .split_whitespace()
             .take(18)
             .collect::<Vec<_>>()
@@ -630,6 +630,8 @@ impl AppRuntime {
             bind_port,
             target_host,
             target_port,
+            socks5_username: None,
+            socks5_password: None,
         })
     }
 }
@@ -676,6 +678,18 @@ pub(crate) fn tunnel_forward_summary_body(forward: &TunnelForward) -> String {
 }
 
 pub(crate) fn tunnel_forward_to_config(forward: TunnelForward) -> TunnelConfig {
+    let socks5_auth = if forward.kind == TunnelForwardKind::Dynamic {
+        forward
+            .socks5_username
+            .clone()
+            .filter(|username| !username.trim().is_empty())
+            .map(|username| yshell_ssh::Socks5Auth {
+                username,
+                password: forward.socks5_password.clone().unwrap_or_default(),
+            })
+    } else {
+        None
+    };
     TunnelConfig {
         id: format!(
             "{}-{}-{}",
@@ -692,6 +706,8 @@ pub(crate) fn tunnel_forward_to_config(forward: TunnelForward) -> TunnelConfig {
         listen_port: forward.bind_port,
         target_host: forward.target_host,
         target_port: forward.target_port,
+        socks5_auth,
+        auto_start: forward.enabled,
     }
 }
 
@@ -708,5 +724,67 @@ pub(crate) fn tunnel_config_summary(config: &TunnelConfig) -> String {
             "remote {}:{} -> {}:{}",
             config.listen_host, config.listen_port, config.target_host, config.target_port
         ),
+    }
+}
+
+/// Remove terminal escape sequences from a short diagnostic snippet (for
+/// example the Auth Test startup banner). Keeps printable text, collapses
+/// other control characters to spaces; handles CSI (`ESC [` ... final byte),
+/// OSC (`ESC ]` ... BEL or ST) and simple two-byte escapes.
+fn strip_terminal_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if ch == '\r' || ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_terminal_escapes;
+
+    #[test]
+    fn startup_snippet_strips_sgr_and_control_sequences() {
+        let raw = "\u{1b}[1;36m==== fixture ====\u{1b}[0m\n\u{1b}[33mready\u{1b}[0m\u{07}";
+        assert_eq!(strip_terminal_escapes(raw), "==== fixture ==== ready");
+        assert!(!strip_terminal_escapes(raw).contains('\u{1b}'));
+    }
+
+    #[test]
+    fn startup_snippet_keeps_plain_text_and_drops_other_controls() {
+        assert_eq!(strip_terminal_escapes("plain  text\u{08}"), "plain  text");
+        assert_eq!(strip_terminal_escapes("a\u{1b}]0;title\u{07}b"), "ab");
     }
 }

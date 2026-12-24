@@ -1,0 +1,218 @@
+# 架构概览（当前实际）
+
+> 更新：2026-12-24（`spike/gpui-poc`，未 commit；**Stage F final identity-3 PASS-with-notes**；**D50：当前版本 GPUI-only；Slint 源码暂留磁盘但已移出编译、发布与启动链**；Stage E / Phase 20 终审 PASS-with-notes / 已签收（verifier-11 task-91，report-stage-e.md；BUG-E1 修复后定向复验 PASS）；Stage D/C/B/A 已签收）
+> 性质：**当前代码事实**的架构说明，不是旧愿景或目标蓝图。范围结论以 [`../product/yshell-current-status.md`](../product/yshell-current-status.md) 为准；GPUI 设计见 [`../design/`](../design/gpui-design-language.md)。  
+> 旧 `docs-old/prototypes/process-architecture.md` 等只作历史参考；与本文冲突时忽略旧文。
+
+---
+
+## 1. 一句话
+
+**Host 是唯一权威**：它拥有运行时、会话、终端网格、窗口注册表、配置落盘与清理权。Shell 只负责 UI：读 Host 投影与终端快照、发 `UiCall`，不直接连 SSH/SFTP、不解析终端、不写配置。当前版本（D50）**只发布/启动 GPUI `gterm-ui-gpui`**；Slint `gterm-ui` 的源码暂留磁盘，但已移出编译、发布包和启动链（没有 feature 开关）。所有窗口继续使用 OS 原生标题栏/窗口 chrome（D47）。
+
+---
+
+## 2. 进程/角色模型（D38，Stage C 更新）
+
+```
+                  ┌──────────────────────────────┐
+                  │ Host（gterm；--host / 默认入口）│
+                  │  AppRuntime 权威状态 / 会话     │
+                  │  窗口注册表 / 配置唯一落盘      │
+                  │  Shell 附着管理 / 清理权        │
+                  └───────┬───────────┬──────────┘
+             loopback IPC │           │ spawn（每连接）
+                          │           ▼
+                          │   ┌───────────────────────┐
+                          │   │ SessionWorker（1 连接 1 进程）│
+                          │   │ SSH/SFTP/PTY/终端解析/渲染 │
+                          │   └───────────────────────┘
+                          │   ┌───────────────────────┐
+                          │   │ McpDaemon（可选，单例）  │
+                          │   │ HTTP/SSE MCP 服务      │
+                          │   └───────────────────────┘
+                          ▼
+        ┌────────────────────────────────────────┐
+        │ Shell（纯 UI，GPUI-only）                │
+        │  GPUI `gterm-ui-gpui`                    │
+        │  原生 OS 窗口；多窗口/分屏；读投影+快照   │
+        └────────────────────────────────────────┘
+```
+
+| 角色 | 入口 | 职责 | 备注 |
+|---|---|---|---|
+| **Host** | `gterm`（默认即 Host 入口；`--host` 仅 Host；`--shell` ensure+attach；`--attach` attach-only） | 拥有 `AppRuntime`；会话/标签/终端网格/布局/Settings/保存会话/密钥/日志等权威状态；窗口注册表；spawn SessionWorker / McpDaemon / GUI Shell；唯一落盘者；零窗口 → 关机 | 一个 config dir 只有一个 Host（单实例锁）；默认入口先起 Host 并由 Host spawn GUI；二次启动请求已有 Host 开新窗后退出 |
+| **SessionWorker** | `gterm-session-worker --session-worker <id> ...`（Host spawn） | 一个连接一个进程；跑 SSH/SFTP/终端运行时；与 Host 走 session IPC；退出经投影变 Failed | Stage E 加 TunnelStart/Stop/Status 专属控制 tunnel thread（不改 shell/SFTP 主逻辑） |
+| **McpDaemon** | `gterm-mcp-daemon ...`（Host spawn，可选） | MCP HTTP/SSE（Streamable HTTP + Legacy SSE）；默认关闭；全局可见 session；`session_run`/blocker 等 | Settings → MCP 控制；不代填密码/host key |
+| **Shell（GPUI，唯一）** | `gterm-ui-gpui --config-dir <dir> --attach`（Host spawn） | 根 workspace 内的正式 UI；真实多窗口/分屏、每窗独立投影/终端快照；菜单/右键、19 个原生 D47 独立工具窗（Settings/Auth/Editor/SFTP/管理器/提示/prompts 等，Stage E D49 full-bleed/固定模态或 Find/SessionsManager/QuickCommands 无模式；旧 in-shell fallback 仍保留） 页面；读投影+快照、发 `UiCall` | 不自行启动 Host；只 Windows 实机验收 |
+| **Slint Shell（legacy，未编译）** | 无发布入口 | 源码（`bootstrap.rs`、`remote_shell.rs`、`dialog_windows.rs` 等与 `src/bin/gterm-ui.rs`）暂留磁盘作参考；已从 `yshell-app` 的 `Cargo.toml`/`lib.rs` 移除，不编译、不打包、不启动 | D50：不再有 fallback；全量删除源码可后续单独做 |
+
+- **发布 4 个二进制**：`gterm`（Host 入口）、`gterm-ui-gpui`（GPUI Shell）、`gterm-session-worker`、`gterm-mcp-daemon`。`gterm-ui`（Slint）不发布；`gterm-ui-gpui` 与 `gterm` 同目录（sibling lookup），安装器/portable 一并安装；没有 `gterm-host.exe`。
+- Host 死级联：Windows Job Object（`KILL_ON_JOB_CLOSE`）/ Linux `PR_SET_PDEATHSIG` / macOS parent-pid watchdog；子进程 IPC EOF/父进程存活检测自退；无持久 run-state。
+- **默认启动（GPUI-only）**：`gterm` 无参数 = 成为该 config dir 唯一 Host + spawn GUI。`host::ensure::shell_launch_candidates_for` 只返回 Host 同目录真实存在的 `gterm-ui-gpui`；GPUI sibling 缺失时返回空候选，Host 明确报错（`GUI Shell binary 'gterm-ui-gpui' is missing next to the Host entry...`）并退出；GPUI spawn 失败直接报错；GPUI 在附着前退出时 `HostService::poll_children` + `shell_exit_outcome` 标记 `shell_spawn_failed` 并报错。不再有 Slint fallback。`--host` 不 spawn Shell。Shell 已成功附着后退出仍沿原有规则请求 Host shutdown。
+- GPUI Shell 以 `--config-dir <dir> --attach` 接收协议参数；其 `main.rs` 读取 `--config-dir`，`--version` 不是其 CLI（因此 dist smoke 跳过它）。
+
+---
+
+## 3. Host 权威与边界
+
+| 边界 | 规则 |
+|---|---|
+| 状态 | 标签、活动标签、终端网格/选区、保存会话树、Tunnels 行、布局/dock 可见性、App theme/accent、状态文字、关闭确认、分屏/window 注册表等均由 Host 投影给出；GPUI 不本地改 Host 状态 |
+| 落盘 | 配置/会话/密钥/日志等只有 Host 写；Shell 无落盘权；Settings 草稿由 Shell 管理，Save/Close 仍走 Host `UiCall`（GPUI Stage B 起 Settings 原生独立工具窗的生命周期亦由 Host open/close 驱动） |
+| 终端 | Host 拥有 PTY/SSH 通道、终端解析、网格与 CPU 字节光栅化；GPUI 只把每窗/每叶快照交给 `yshell-terminal::TerminalRenderer` 生成位图并显示；终端颜色/字体来自 Host 快照/渲染器，不被 app theme 改写 |
+| 输入 | GPUI 不自行编码 VT：keydown/IME/paste 经 `map_key`/适配层转成 Host `UiCall`（`send_active_terminal_key_fast` / `send_active_terminal_input` / `paste_text_into_terminal*` / selection `*_fast` 等）；Host 负责最终编码/写入 PTY。分屏时仅聚焦叶接收输入 |
+| 窗口 | Host 维护窗口注册表 + 每窗口投影/活动标签/tabs；GPUI 以原生 OS 多窗口（File→New Window；tab Move to New Window/Main Window），主窗之外的空副窗自动关闭；窗口级关闭确认由 Host/Shell 决定（Enter/Space 不确认，仅鼠标/Esc 取消） |
+| 协议 | 不改：`host-bridge.json` + 现有 NDJSON 消息；`yshell-app` / `yshell-gpui-host` 之间协议形状不变；Stage A/B/C 扩展的字段在既有投影/`UiCall` 形状内 |
+| 清理 | Host 是唯一清理者；Shell 只发 `set_window_count(0)`/`detach`/`shutdown` 请求；3 次连续 tick 失败后 GPUI worker 只 `shutdown` 退出，不 redial、不 detach、不再发 UiCall |
+
+---
+
+## 4. Shell IPC（协议不改）
+
+- 发现：Host 在 `{config_dir}/host-bridge.json` 发布 `{ host, port, token, generation }`（仅监听后出现）；客户端 `connect_when_ready` 轮询（GPUI worker 可取消，每 50ms 查命令通道，最长 15s）。
+- 传输：loopback TCP + NDJSON（一行一条 JSON）；握手 `token\nshell\n`。
+- 消息（`crates/yshell-gpui-host/src/client.rs` 的 `ShellToHost` / `HostToShell`，与 `crates/yshell-app/src/host/shell_ipc.rs` 对齐）：
+  - `Attach { pid, window_count }` → `Attached { generation, host_pid }`；
+  - `UiCall { id, method, args }` → `UiCallResult`（Host 方法表见 `crates/yshell-app/src/host/runtime_dispatch.rs`）；
+  - `HostTick { id }` → `HostTickResult { dirty, window_count, shutdown }`；
+  - `GetProjection { id, window_id }` / `GetTerminalSnapshot { id, window_id, ... }`；
+  - `RegisterWindow` / `FocusWindow` / `AllocateWindow` / `ForgetWindow` / `MoveTabToNewWindow` / `MoveTabToMainWindow` / `RequestCloseWindow` / `ConfirmCloseWindow` 等窗口生命周期调用（Stage B multiwindow；见 `runtime_dispatch.rs`）；
+  - 单向：`SetWindowCount { count }`、`Heartbeat { window_count, ... }`、`Detach { ... }`；
+  - 异步通知：`OpenWindow`（可能先于任意回复到达；客户端在 Attach/请求期间跳过并 `take_open_window()` 暴露）。
+- 错误：Host 错误回复（`Err{message}`、超时等）**无 request id**，直接映射 `HostClientError::Remote`（不重试，保持连接）；reply id 不匹配为 `Protocol`（保持连接）；读写失败/解码失败/超时 → 重连 + 重新 Attach **一次**（用最后的 `window_count`）。
+- 客户端超时（与 Host 侧不同）：`ui_call` 60s（Host 等 120s）、`host_tick` 5s（Host 30s）、查询 15s、attach 10s；可 `connect_with_timeouts` 覆盖。
+- 设计：所有 IPC 在专用 I/O worker 线程（`host_worker.rs`），UI 线程不阻塞；`shutdown()` 不等待状态锁并关闭 socket 克隆句柄，让阻塞读写立即醒（`Closed`）。
+
+---
+
+## 5. GPUI 侧代码边界
+
+| 路径 | 职责 | 备注 |
+|---|---|---|
+| `crates/yshell-gpui/` | GPUI Shell 二进制 `gterm-ui-gpui`；**根 workspace 成员** | `gpui = "=0.3.0"` / `gpui_platform = "=0.3.0"`；根 `Cargo.toml` 的 `[patch.crates-io]` 指向 `crates/yshell-gpui/vendor/gpui` 与 `vendor/gpui-macros`；vendor gpui 将 `icu_segmenter` 放宽至 2.2.0（所用 segment API 不变；Slint 已移出编译） |
+| `src/main.rs` | 多窗口 registry/打开/关闭/迁窗、事件泵、window→host 映射、`ShellAction` → Host 调用、键盘/IME/滚轮/鼠标/剪贴板、原生工具窗生命周期（Stage B/C） | `host_call_for_action` 特判 bool/QC/剪贴板/Quit/分屏等；Settings `OpenSettings` 开独立 `gTerm - Settings` 原生窗口，并在打开前发 Host `open_settings_appearance` |
+| `src/host_worker.rs` | 唯一 IPC I/O 线程：连接、bootstrap、tick、重连、Host 重启检测、per-window 投影/主副快照、心跳、有界 shutdown、AutoCopySelection、CopySelection | 见 §7–§9 |
+| `src/terminal_frame.rs` | `ShellProjection` → `ShellState`；Host 终端快照 → `TerminalPainter`（`yshell-terminal` 渲染）→ `RenderImage`（BGRA）+ cell metrics + background | 运行时快照类型是 `yshell-gpui-host::wire::WireTerminalSnapshot`；Stage B 每窗/分屏副快照 |
+| `src/terminal_input.rs` | 纯键映射、AltGr/死键、剪贴板语义、滚轮步进、IME commit 适配、`claims_keydown`、paste UI call | 无 GPUI 依赖，可单测 |
+| `src/terminal_pointer.rs` | 纯指针几何与拖选/双击/三击/单击手势状态机（clamp 到网格/窗口） | 无 GPUI 依赖，可单测 |
+| `src/view/shell.rs` | `ShellView`：渲染主壳/工具窗/分屏/各管理器，键盘/指针/IME 路由与多层 overlay 优先级 | 主壳 v2 + Phase 4–17 已实现（含 Stage A/B 新页；Stage C 仅接入/清理 lint） |
+| `src/view/state.rs` | `ShellState` / `ShellAction` / `ShellFlags` / `DockState` / 分屏/窗口/工具状态 | `MenuId` 为旧遗留，菜单 v2 用 `menu.rs::TopMenu` |
+| `src/view/{theme.rs,icons.rs}`、`src/assets.rs` | v2 tokens、SVG 图标（`ui/icons/svg/*.svg`）、`Assets` 注册 | 颜色/间距/字号/圆角以 `view/theme.rs` 为准 |
+| `src/view/{menu.rs,split_workspace.rs,panel_drag.rs,tool_window.rs,window_manager.rs,accessibility.rs,language.rs,sync_input.rs,...}` | 菜单/分屏几何/D40 仅按钮拖拽/原生工具窗/关闭确认/AccessKit 模型/语言/同步输入与各管理器视图 | 纯模型尽量独立可单测 |
+| `crates/yshell-gpui-host/` | 阻塞式、仅传输层的 Host Shell IPC 客户端；根 workspace 成员 | `HostShellClient`、`AttachedHost`、attachment identity、可中断 shutdown、`local_socket` / `reattach_race` 测试、`examples/host_restart_probe.rs`；不依赖 Slint/GPUI/async |
+| `crates/yshell-gpui-wire/` | Host 投影/终端快照的 serde 只读切片（Stage A/B/C 的全部投影组）；根 workspace 成员 | 合同测试 40 + terminal 5 = 45；运行时投影经 `yshell-gpui-host::wire` 的 `ShellProjection`，`yshell-gpui-wire` 主要做合同/切片 |
+| `spikes/gpui-poc/` | 更早静态帧 PoC | **仅历史**，非产品代码 |
+
+- Stage C 的 `yshell-gpui` 根 workspace 集成后，测试用 `cargo test --offline --target-dir target -p yshell-gpui`（或 `-p yshell-gpui-wire -p yshell-gpui-host`）。源码设 `unsafe_code="deny"`（两处已文档化的 Win32 FFI 有局部允许）+ 文档化的 `dead_code="allow"` 与 21 个命名 clippy 风格 allow（没有 `allow(warnings)`）；`cargo clippy -p yshell-gpui -p yshell-gpui-wire -p yshell-gpui-host --all-targets --all-features -- -D warnings` 通过。
+- Stage A/B 新增的 Host 生产逻辑（SFTP 远端操作、Connect All、Quick Commands、Theme/Language、多窗、Settings Appearance open/close 等）已经在 `yshell-app` resolver; 其他未要求的路径不改；协议形状不变。
+
+---
+
+## 6. GPUI 数据流
+
+### 6.1 启动 bootstrap（当前按 window）
+
+`host_worker::spawn(config_dir)` 的 I/O 线程：`connect_when_ready(15s)` → attach → `prepare_desktop_startup_projection` / `prepare_desktop_startup_workspace` / `request_master_password_unlock` → `register_window(window_id)` → `focus_window(window_id)` → 首次 `get_projection(window_id)` + 主/副终端快照刷新 → tick 循环。首窗口走 window 0；Stage B 的多窗口/分屏按 Host 分配的 window id（每个 GPUI 原生窗一个）及每窗口 tabs/splitters 请求投影与快照；`window_count` 随主窗/副窗注册变化。
+
+### 6.2 渲染
+
+```
+Host get_projection(window_id) ──JSON──▶ HostShellClient ──▶ HostEvent::Projection
+  └─ terminal_frame::state_from_projection ──▶ ShellState ──▶ ShellView::render
+Host get_terminal_snapshot(window_id,false) ──▶ WireTerminalSnapshot
+  └─ TerminalPainter（yshell-terminal 解析/渲染）──▶ RenderImage + logical size + cell metrics + background
+     └─ TerminalSlot::Image ──▶ workspace 1:1 显示（不拉伸）；分屏时聚焦叶为主快照，其它叶使用 Host 副快照
+```
+
+- 投影/快照只在 worker 线程请求，经 channel 交 UI；UI 线程不阻塞。`ShellState` 是投影的只读映射；`ShellView` 用 GPUI 元素构建；主题由 Host app theme + OS 外观解析；快照无数据时 `TerminalSlot::Empty`。
+- Stage B 新增：多窗口各自状态/快照，workspace split leaves（每叶 tab strip、focus 蓝边、splitter 拖拽 `set_split_ratio`、Close Current Pane、Move to Pane N），每窗口关闭/退出确认；Settings as independent native window uses `gTerm - Settings` titlebar（D47）。
+- D40（用户修正 task-53）：仅 28×28 tool-stripe visibility button 可拖拽，PANE/header/body/edge 不可拖；目标高亮是与按钮同尺寸的 28×28 border-only accent outline（含空槽 placeholder），drop 发 `panel_action(move-<slot>)` 并持久化；旧 Host positional drag/大框/width-resize UI 不再被 GPUI 消费。
+
+### 6.3 输入
+
+- keydown → `terminal_input::map_key` → Host `send_active_terminal_key_fast` / `send_active_terminal_input`；`claims_keydown` 防 WM_CHAR 双打；Ctrl+C/V/Shift+Insert/滚轮/IME commit 等走既有 Host 语义。
+- `ShellView: EntityInputHandler`：commit → `send_active_terminal_input`；composition 只记 preedit 不发送；平台 paste → `paste_text_into_terminal`。真实微软拼音/日文 IME 仍未实机验证。
+- 鼠标选择/拖选/双击/三击/单击与 auto-copy 在 Stage 之前已迁；分屏聚焦叶才收键盘/终端事件；modal/overlay 优先级见 `main-shell.md`（Auth/Known Hosts/Proxies/Theme/Private Keys/Folder/Session Editor/Find/Logging/Settings 等）。Stage B 新增快捷键/焦点：Alt mnemonic chips、Ctrl+Tab、native tooltip；AccessKit roles/labels。
+- 每次 `UiCall` 后强制重新读投影；不乐观改 Host 状态；bool 参数（如 `confirm_close_tabs_with([bool])`、`toggle_private_keys_remember_import_passphrase([bool])`）必须 JSON bool，不能字符串。
+
+### 6.4 鼠标选择 / AutoCopy（既有）
+
+- 左键按下 → `*_selection_at_fast`；移动 → `update`（capture 阶段；拖出终端/窗口 clamp）；释放 → `finish`；双击 → `select_word_in_active_terminal_at_fast`；单击清除；三击普通 begin/end。`Finish` 后按 auto-copy 配置写 OS 剪贴板；关闭则只高亮。
+- 坐标：窗口逻辑像素 → 减 workspace origin → 乘 window scale → 除物理 cell size 得 Host 网格位置；多叶按 leaf rect。
+
+---
+
+## 7. 生命周期：tick、重连、Host 重启
+
+### 7.1 tick 循环（约 16ms）
+
+- `host_tick()`；`take_open_window()` → Host 转发的 `OpenWindow` 通知 → 多窗口情况下 open/allocate 原生窗；`tick.shutdown` → 退出循环并关闭。
+- `tick.dirty`、刷新失败后、任何 `UiCall` 后、tick 恢复后 → 刷新对应窗口的 `get_projection` + 终端快照。
+- 心跳：首个成功 tick 后约每 2s `heartbeat(window_count)`；连续 3 次 tick 失败 → `shutdown()` 并退出（Host 是唯一所有者，不 redial/detach/发 UiCall）。
+
+### 7.2 Host 重启 vs 同 Host 重连
+
+- 每次成功 tick 比较 `client.attached_host()`（`AttachedHost(generation, host_pid)`）与启动值；变化 = Host 重启 → 重跑 bootstrap（`prepare_*`、`request_master_password_unlock`、重新注册/聚焦窗口、刷新、`set_window_count`），同 Host 重连只 refresh；bootstrap 失败下 tick 重试。真实 Host 重启恢复测试在 `host_worker::tests`（ignored，手动跑）。
+
+### 7.3 attachment identity（重连竞态修复）
+
+- Host `ShellRegistry` 以 attach key 维护；旧连接 teardown 可能晚到。GPUI 客户端**每次 redial 使用独立 attachment identity**（首次用 OS pid），`Heartbeat`/`Detach` 携带当前 attachment；协议不改。测试 `reattach_race.rs` + 真实 Host 复现通过。长期更干净的 Host 按连接 id 去 detach 方案未改。
+
+---
+
+## 8. 有界 shutdown
+
+- 正常序列（worker 线程）：`stop_all_session_logging` → `set_window_count(0)` → `detach()` → `shutdown()`（关闭连接，退出 worker）。
+- `HostWorker::shutdown`：发 Shutdown 命令，最多等 1s；慢 UiCall 时直接关闭底层 client 让阻塞读写醒来；dial 在途再等最多 2.6s；重复调用/Drop 幂等。
+- 触发：关主窗（Stage B 多窗口：其他窗仍保留，最后主窗关闭才退出所有工具窗/worker）、Quit action / Ctrl+Q（立即退出；modal 例外仍是文档化边界）、3 次 tick 失败、HostEvent::Exited。
+- 实测：早期正常关窗约 2.1–2.2s；Stage B 多窗口关闭/退出确认（Enter/Space 不确认、Esc 取消、鼠标确认）与最后 connected 窗口的退出提示 + 取消/退出路径由 verifier-11 实测 PASS；无 panic/stderr。
+
+---
+
+## 9. Stage B/C 窗口、分屏与发布边界
+
+- 原生 OS 多窗口（Stage B）：File→New Window、每窗独立 Host window id 与 tabs/投影/快照、Tab→Move to New Window / Move to Main Window（空副窗自动关闭）、window-level close confirmation；**只有 Settings 是独立原生工具窗**（`gTerm - Settings`，单实例）。Logging/Find/Auth/Session Editor/Folder Editor/各 Tools 管理器仍为 in-shell modal（真实剩余缺口）。
+- 分屏（Stage B）：一窗内真实两叶布局，Host split APIs/rects/tabs/splitters，主副快照；边界：>2 叶共用副快照；sync banner 不逐叶；SFTP 叶 honest notice；splitter drag 无 Esc/无本地 ghost；无 tab drag-to-split；Move to Pane N 静态标签。
+- D40/拖拽：仅 28×28 显隐按钮可拖；不实现旧的 width resize/大蓝框；OS Explorer/应用内其它拖放、tab 拖出成新窗仍未迁。
+- i18n：静态 UI 实时 zh-CN/en-US + 48 primary status kinds；transfers/find/logging 动态中文与未知 Host 英文仍残留（未完整动态本地化）。
+- A11y：native tooltip (~400ms)、Alt+F/E/S/V/T/H + chips、Ctrl+Tab、AccessKit roles/labels/expanded/keyshortcuts；未做 UIA/NVDA 交互验证、无 aria-disabled、无完整 Tab 遍历、长菜单字母有限。
+- 发布（Stage C 历史）：根 workspace 16 members；`cargo xtask build/test/lint` 覆盖 GPUI；`cargo xtask dist --formats portable` 构建发布包，当时 5 个 exe + resources；`gterm` 默认 GPUI primary，Slint fallback（D50 已移除 Slint）；`--host` headless。**verifier-11 终审 PASS-with-notes / 已签收**（`report-stage-c.md`）：zip `515D376B…` 解包默认启动 GPUI release `BE92A533…` PASS、About 文案 BUG-C1 已修并复测关闭。
+
+---
+
+## 10. 安全、测试与验证事实
+
+- Host 只监听 loopback，使用 bridge 文件中的 token 握手；`--config-dir` 是唯一配置覆盖（不用 `YSHELL_*` 环境变量读配置；测试专用 `YSHELL_TEST_*` 才允许，Stage E guard 强制；legacy `YSHELL_TEST_INPROCESS_HOST` 已移除）。
+- 真实 SSH 验证：仓库 `tools/tests/ssh-sftp-fixture`（Go vendor，真实 x/crypto/ssh + pkg/sftp v3；仅 127.0.0.1；**不是**产品后端/OS PTY）；`cargo xtask fixture --selftest/--serve` 运行，runtime 只写 `target/fixture/`；test-only keys；其它人工/verifier evidence 放项目 `tmp/`（Stage E 用户临时文件规则；不新建 `%TEMP%`）。历史 `%TEMP%` 临时件清理中；Stage E 新验证 `YSHELL_TEST_TUNNEL_FIXTURE_PORT/ECHO_PORT` only test env guard；临时 RSA 客户端密钥 + ECDSA host key，fingerprint 预置临时 `known_hosts.toml`；真实 Host + GPUI Shell。夹具/脚本/密钥不入库。
+- 测试快照（Stage E，2026-12-22 14:35）：`yshell-gpui` **881 passed / 0 failed / 1 ignored**；`yshell-gpui-wire` **47**（42 projection + 5 terminal）；`yshell-gpui-host` **15**；Host full lib **594/0/0**；xtask **30**；`cargo xtask test/ci` **1978 passed / 0 failed / 2 ignored**；`cargo xtask check` PASS、`cargo xtask fixture --selftest` PASS；Host full lib Stage C 历史：`yshell-gpui-host` **15**（5 lib + 8 local_socket + 1 reattach_race + 1 doctest）；`xtask` **25**；Host `host::ensure::tests` 5；Host full lib **553 passed / 10 failed**（10 项为既有 HEAD 独立失败，非本轮引入）；GPUI clippy -D warnings 通过。GPUI 源码有 1 个文档化 `dead_code` allow + 21 个命名 clippy 风格 allow（无 allow(warnings)）。
+- 验收历史：Phase 4–15 等既有记录见 `docs/design/main-shell.md` §16、`crates/yshell-gpui/README.md`；Stage A 终审 PASS-with-notes (task-45)、Stage B 终审 PASS-with-notes (task-55, `report-stage-b-final.md`)；Stage C 唯一验收者报告见 `%TEMP%\verifier-11\report-stage-c.md`：**PASS-with-notes / SIGNED OFF**（BUG-C1 About 文案 fixed & closed；无未关闭产品 BUG）。Stage B 修复后的最终验证（`report-stage-b-final.md`）两次冷重启首开 Settings Appearance 显示 Consolas/18 + reduce ON，首次 Save 不覆盖配置，No panic/stderr。
+- 未验证/边界见 `docs/product/yshell-current-status.md` §3–§4；本机只 Windows GNU + fxc 实测；Linux/macOS build、混合 DPI、真实 IME、OS 拖放、部分 UIA 未验。
+
+---
+
+## 11. 文件索引（架构相关）
+
+| 关注点 | 文件 |
+|---|---|
+| 角色/启动/单实例/GPUI-only Shell 启动 | `crates/yshell-app/src/main.rs`、`cli.rs`、`launcher.rs`、`host/roles.rs`、`host/ensure.rs`、`host/service.rs`、`host/spawn.rs`、`host/lock.rs`、`host/liveness.rs`、`host/job.rs` |
+| Host 权威运行时/方法表 | `crates/yshell-app/src/host/service.rs`、`runtime_dispatch.rs`、`dialog_dispatch.rs`、`dialog_events.rs`、`session_runtime.rs`、`sftp_jobs.rs` |
+| Shell IPC（Host/客户端） | `crates/yshell-app/src/host/shell_ipc.rs`、`shell_jobs.rs`、`bridge.rs`；`crates/yshell-gpui-host/src/client.rs`、`wire.rs`、`error.rs`、`lib.rs` |
+| GPUI worker | `crates/yshell-gpui/src/host_worker.rs` |
+| 投影/快照模型 | `crates/yshell-gpui-wire/src/{projection.rs,terminal.rs}`、`crates/yshell-gpui/src/terminal_frame.rs` |
+| 终端渲染/输入 | `crates/yshell-gpui/src/{terminal_frame.rs,terminal_input.rs,terminal_pointer.rs}`、`crates/yshell-terminal/` |
+| UI 主壳/模型/分屏/工具窗/管理器 | `crates/yshell-gpui/src/view/{shell.rs,state.rs,menu.rs,theme.rs,icons.rs,split_workspace.rs,panel_drag.rs,tool_window.rs,window_manager.rs,accessibility.rs,language.rs,sync_input.rs,...}`、`src/assets.rs`、`ui/icons/svg/` |
+| 打包/发布/校验 | `xtask/src/{dist.rs,installers.rs,tasks.rs}`、`packaging/**`、`.github/workflows/**`、`Cargo.toml`、`Cargo.lock` |
+| 旧历史（只读） | `docs-old/prototypes/process-architecture.md`、`docs-old/product/yshell-current-status.md` |
+
+> 本文只描述当前分支实际；D50 后 Slint Shell 的窗口/对话框/远程投影源码（`bootstrap.rs`、`remote_shell.rs`、`dialog_windows.rs`、`remote_dialog_wire.rs`、`remote_dialogs.rs`、`win_chrome.rs`、`windows.rs`、`role_shell.rs`、`src/bin/gterm-ui.rs`）暂留磁盘作参考，但已不在 `lib.rs` 的模块树 / `[[bin]]` / 依赖中，不参与编译、发布或启动。需要 Slint 历史细节时直接读这些源码；旧 `docs-old/prototypes/process-architecture.md` 仅作历史。
+
+
+## Stage E / Phase 20 架构增补（终审 PASS-with-notes / 已签收（verifier-11 task-91，report-stage-e.md；BUG-E1 修复后定向复验 PASS））
+
+- **Tunnels**：`crates/yshell-ssh/src/tunnel.rs` non-blocking local/remote/dynamic forwarders over shared `ssh2::Session`；worker `session_ipc.rs` TunnelStart/Stop/Status + dedicated tunnel thread/WorkerTunnelHandle；`connect_jobs` routes status; Host `runtime/tunnels.rs` controller/lifecycle cleanup; wire `ShellProjection` TunnelRow detail_text; GPUI Tunnels Start/Stop button. 边界：in-process debug/SFTP-only 无 worker→unavailable；SOCKS5 no-auth CONNECT only；manual start/stop.
+- **SFTP/Transfer**：`yshell-sftp/src/real.rs` 16KiB chunk/whole-file staged `.yshell-part-<id>` + final backup rollback; `yshell-app/src/transfer_gate.rs` non-blocking; `sftp_jobs.rs` Parked/JobResumeState/handle.park/resume releasing worker thread+limiter; tree `TreeResumeState`; RemoteMove/Delete/Copy/Tree gates; Host terminal guard against late Failed/Parked.
+- **Host P2**：`yshell-ssh/src/real.rs` both `write_input` no longer call `channel.flush()` (libssh2 flush discards unread echo/underflows receive window→-43); Saved-row canonical target→recent_saved_usage→open_saved_session path; worker relinked.
+- **GPUI shared**：`view/text_edit.rs` single-line caret/selection model + `line_with_caret`; `view/text_context_menu.rs` shared Cut/Copy/Paste/Select All (Role::Menu/MenuItem, masked no copy/cut, own-window popup); `view/motion.rs` 160/140ms ease-out enter helpers respecting Reduce motion; `view/terminal_pointer.rs` middle/right policy; `terminal_scrollbar.rs` overlay/track/Host scroll line; `terminal_links.rs` URL detect/Ctrl-click/Open Link; `vendor/gpui_platform_windows` 0.3.0 dead-key patch + D49 `events.rs` WM_SYSCOMMAND guard/is_resizable/is_minimizable/Dialog owner; vendored `gpui/src/elements/div.rs` Action::Click UIA invoker.
+- **Native dialogs/D49**：`ToolWindowKind::is_modal` = all except Find/SessionsManager/QuickCommands; `open_tool_window` WindowKind::Dialog + is_resizable=false/is_minimizable=false for modal; vendor events.rs blocks SC_MAXIMIZE/SC_MINIMIZE; Dialog owner main EnableWindow disable + refocus on destroy; `content_size` per prompt (Auth password 580×320 etc); full-bleed embedded mode for cards/headers; nested subdialogs; native titlebar only. BUG-E1 fixed: SessionEditor internal discard/login-step/tunnel are now full-bleed pages in the same native window (no scrim/card/inner title/×; in-shell fallback unchanged; targeted recheck PASS 2026-12-24).
+- **Quality**：CI test matrix + fixture job; `tools/tests/ssh-sftp-fixture` repo fixture + `xtask/src/fixture.rs`; `tools/dist/verify-portable.ps1`; legacy in-process Host debug removed; gates §2.0 status. **Stage E dist zip 历史已重建 + verify PASS；D50 后尚未重建，旧 zip 仍是 Stage E（5 exe），发布前必须重建为 4 exe 并 verify**；hosted CI/MSVC/Linux/macOS/`xtask test --live`/installers 未跑；metadata accesskit_macos offline cache boundary；11 Slint @tr not extracted。

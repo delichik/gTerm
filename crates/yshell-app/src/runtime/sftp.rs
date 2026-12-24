@@ -533,6 +533,15 @@ impl AppRuntime {
     }
 
     pub(crate) fn record_sftp_refresh_status(&mut self, text: String) {
+        // A remote-edit save queues a listing refresh; when that listing
+        // completes it must not overwrite the fresh `sftp-remote-edit-saved`
+        // confirmation with generic `sftp-ready` text. The GPUI save-pending
+        // guard keys off that confirmation (BUG-A3). Navigating again after
+        // the save is allowed to update the status normally once remote edit
+        // is canceled / inactive.
+        if self.remote_edit_session.is_some() && self.status_kind == "sftp-remote-edit-saved" {
+            return;
+        }
         let ready = matches!(self.sftp_session, SftpSessionLifecycle::Ready { .. });
         let failed = matches!(self.sftp_session, SftpSessionLifecycle::Failed { .. });
         if ready {
@@ -1736,6 +1745,8 @@ pub struct SftpPaneProjection {
     pub local_selection_key: String,
     pub sftp_selection_key: String,
     pub column_ratio: f32,
+    /// Local pane collapsed flag (per-tab `local_pane.collapsed`).
+    pub local_collapsed: bool,
 }
 
 impl Default for SftpPaneProjection {
@@ -1779,6 +1790,7 @@ impl Default for SftpPaneProjection {
             local_selection_key: String::new(),
             sftp_selection_key: String::new(),
             column_ratio: 0.5,
+            local_collapsed: false,
         }
     }
 }
@@ -1931,6 +1943,7 @@ impl SftpPaneProjection {
                 .join("\n"),
             sftp_selection_key: selected_paths,
             column_ratio: state.column_ratio,
+            local_collapsed: state.local.collapsed,
         }
     }
 }

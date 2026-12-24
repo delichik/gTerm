@@ -787,6 +787,8 @@ fn saved_session_tunnel_profile_is_applied_to_runtime_shell_config() {
                 bind_port: 18080,
                 target_host: "service.internal".to_owned(),
                 target_port: 8080,
+                socks5_username: None,
+                socks5_password: None,
             },
             TunnelForward {
                 name: None,
@@ -796,6 +798,8 @@ fn saved_session_tunnel_profile_is_applied_to_runtime_shell_config() {
                 bind_port: 19050,
                 target_host: String::new(),
                 target_port: 0,
+                socks5_username: None,
+                socks5_password: None,
             },
         ],
     });
@@ -1603,15 +1607,16 @@ fn login_script_rearms_after_disconnect_and_preserves_unknown_plus_tokens() {
     runtime.disconnect_tab_session(&tab_id).expect("disconnect");
     assert!(!runtime.editor_login_script_tabs.contains(&tab_id));
 
-    if let Some(session) = runtime.sessions.get_mut(&sess_key) {
-        session.set_state(yshell_core::SessionState::Connected);
-    }
+    // 重连会释放旧 shell、清空旧网格并重新挂接一个新 shell。只有走真正的
+    // 重连路径（而不是只把状态改回 Connected）脚本才可能再次写入：重连后的
+    // 网格里出现的 "echo hi" 只能来自第二次执行。
+    runtime.reconnect_tab_session(&tab_id).expect("reconnect");
     assert!(runtime.pump_login_script());
     assert_eq!(
         runtime.sessions[&sess_key]
             .visible_text()
             .matches("received input: echo hi")
             .count(),
-        2
+        1
     );
 }

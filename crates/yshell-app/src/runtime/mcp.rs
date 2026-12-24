@@ -2042,6 +2042,25 @@ mod tests {
             1,
         );
         session.state = SessionState::Connected;
+        // Real disconnect updates the core dispatcher state and releases the
+        // live shell, so register the fixture session/tab like the app does.
+        let shell =
+            yshell_test_support::TestShellSession::open(&session.ssh_config).expect("test shell");
+        session.attach_shell_session(Box::new(shell));
+        runtime
+            .dispatcher
+            .dispatch(SessionCommand::OpenSession {
+                tab_id: yshell_core::TabId::new("tab-only"),
+                session_id: session.session_id().clone(),
+            })
+            .expect("open session in dispatcher");
+        runtime
+            .dispatcher
+            .dispatch(SessionCommand::SetSessionState {
+                session_id: session.session_id().clone(),
+                state: SessionState::Connected,
+            })
+            .expect("set connected state in dispatcher");
         runtime.sessions.insert(key.clone(), session);
         runtime
             .tabs

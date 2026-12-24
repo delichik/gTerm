@@ -1,27 +1,10 @@
 use std::process::Command;
 
 fn main() {
-    // Cargo runs build scripts on the platform's main-thread stack. On Windows
-    // MSVC that is ~1 MB, and slint-build's recursive parser/layout passes over
-    // the full UI tree can exhaust it (STATUS_STACK_OVERFLOW, 0xc00000fd).
-    // Give the build work a dedicated large stack so the host OS stack limit is
-    // irrelevant; the final binary's stack is configured separately below.
-    let result = std::thread::Builder::new()
-        .name("yshell-build-script".into())
-        .stack_size(32 * 1024 * 1024)
-        .spawn(run)
-        .expect("spawn yshell build-script thread")
-        .join();
-    if result.is_err() {
-        std::process::exit(1);
-    }
+    run();
 }
 
 fn run() {
-    // slint-build emits rerun-if-changed for the .slint files it compiles, but
-    // not for the .po files it embeds: without this, editing translations would
-    // leave a stale translation table in the binary.
-    println!("cargo:rerun-if-changed=../../translations");
     println!("cargo:rerun-if-changed=../../assets/icons");
     println!("cargo:rerun-if-changed=assets/open_source_licenses.txt");
     println!("cargo:rerun-if-env-changed=YSHELL_RELEASE_VERSION");
@@ -34,9 +17,9 @@ fn run() {
     println!("cargo:rustc-env=YSHELL_VERSION={version}");
     embed_windows_version_info(&version);
 
-    // Windows MSVC defaults the main thread to ~1MB; deep Slint trees (terminal
-    // split) can overflow it. Match the common 8MB Unix default as a safety net
-    // alongside conditional TerminalView mounting in workspace_split.slint.
+    // Windows MSVC defaults the main thread to ~1MB; deeply recursive UI /
+    // terminal layout can overflow it. Match the common 8MB Unix default as a
+    // safety net.
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
         if target_env == "msvc" {
@@ -44,25 +27,16 @@ fn run() {
         } else {
             // windows-gnu: the PE stack reserve comes from ld, not from a
             // rustc-emitted default; without this dev/GNU builds keep the 1 MB
-            // default and the Host/Slint main thread can overflow (the MSVC
+            // default and the Host/GPUI main thread can overflow (the MSVC
             // release build already gets /STACK).
             println!("cargo:rustc-link-arg=-Wl,--stack,16777216");
         }
     }
-
-    // Pin the widget style so the built-in controls (Button/LineEdit/...) do not
-    // drift with the host platform: the design language is WinUI 3 / Fluent 2.
-    // Bundle the gettext translations at compile time so the portable build can
-    // switch languages at runtime without any file IO.
-    let config = slint_build::CompilerConfiguration::new()
-        .with_style("fluent".into())
-        .with_bundled_translations("../../translations");
-    slint_build::compile_with_config("../../ui/main_window.slint", config)
-        .expect("compile Slint UI");
 }
 
-/// Compress the ~4.5 MB open-source licenses text at build time so `gterm-ui`
-/// embeds ~300 KB of zlib data instead of raw text in `.rodata`.
+/// Compress the ~4.5 MB open-source licenses text at build time into ~300 KB
+/// of zlib data instead of raw text in `.rodata` (used by the About/license
+/// view sources).
 fn compress_open_source_licenses() {
     use std::io::Write;
     let manifest_dir = std::path::PathBuf::from(
@@ -120,7 +94,7 @@ fn git_short_sha() -> Option<String> {
 
 /// Embed PE FileVersion / ProductVersion, a **role-specific FileDescription**,
 /// and a **role-specific icon** so Windows Task Manager / Explorer can tell the
-/// four binaries apart.
+/// three role binaries apart.
 /// Best-effort: skip quietly when the host has no `rc` / `windres`.
 fn embed_windows_version_info(version: &str) {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
@@ -135,12 +109,6 @@ fn embed_windows_version_info(version: &str) {
             "gTerm Host (process supervisor)",
             "gterm.exe",
             "../../assets/icons/gterm.ico",
-        ),
-        (
-            "gterm-ui",
-            "gTerm Desktop UI",
-            "gterm-ui.exe",
-            "../../assets/icons/gterm-ui.ico",
         ),
         (
             "gterm-session-worker",

@@ -1092,7 +1092,7 @@ impl DialogWindowManager {
             return Some(confirm_spec(
                 ConfirmKind::HostKeysRemove,
                 "Remove Host Keys",
-                "Remove all saved keys for the selected host:port? This deletes the entire group, not just the selected key.",
+                "Delete all saved keys for the selected host:port? This removes the whole group.",
                 "Remove",
                 true,
                 false,
@@ -1196,7 +1196,7 @@ impl DialogWindowManager {
             return Some(confirm_spec(
                 ConfirmKind::McpControl,
                 "Allow AI control of terminals",
-                "An AI agent wants control of gTerm terminal sessions: run commands, read the screen, and open or close tabs. It cannot fill passwords or accept host keys — those stay in this app. Allow?",
+                "Allow an AI agent to control gTerm sessions? It can run commands, read the screen and open or close tabs, but cannot fill passwords or accept host keys.",
                 "Allow",
                 false,
                 true,
@@ -4679,7 +4679,7 @@ pub(crate) fn sync_private_key_deploy(
     let summary = if target.is_empty() {
         "Open an SSH session to the target host first.".to_owned()
     } else {
-        format!("Append the public key to ~/.ssh/authorized_keys on {target} (idempotent; directory/file permissions are fixed).")
+        format!("Add the public key to ~/.ssh/authorized_keys on {target}. Safe to repeat; fixes permissions.")
     };
     w.set_target_text(target.into());
     w.set_summary_text(summary.into());
@@ -4691,9 +4691,9 @@ pub(crate) fn parse_private_key_remove_params(warning: &str) -> (String, String)
     let Some(rest) = warning.strip_prefix("Removing `") else {
         return (String::new(), String::new());
     };
-    let Some((label, tail)) = rest.split_once(
-        "` deletes its private key material and passphrase from the secret store. Used by: ",
-    ) else {
+    let Some((label, tail)) =
+        rest.split_once("` deletes its key and passphrase from the secret store. Used by: ")
+    else {
         return (String::new(), String::new());
     };
     let used_by = tail.strip_suffix('.').unwrap_or(tail);

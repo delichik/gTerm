@@ -77,6 +77,65 @@ fn palette_resolution_uses_named_theme_and_legacy_overrides() {
 }
 
 #[test]
+fn cold_restart_initial_settings_draft_matches_persisted_terminal_font() {
+    // BUG-B4-1: on a cold restart the first Settings Appearance open showed
+    // the default draft (DejaVu Sans Mono / 16) even though config + terminals
+    // were persisted Consolas/18; only closing/reopening Settings corrected it.
+    // The runtime must initialize its Appearance draft from persisted config.
+    let temp = tempdir().expect("tempdir");
+    let family = {
+        let mut runtime =
+            AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+        runtime.open_settings_appearance();
+        let family = runtime
+            .settings_appearance
+            .font_options()
+            .into_iter()
+            .find(|label| !label.eq_ignore_ascii_case("DejaVu Sans Mono"))
+            .expect("a selectable non-default font family");
+        runtime.update_settings_appearance_font_family(&family);
+        runtime.update_settings_appearance_font_size("18");
+        let saved = runtime.save_settings_all().expect("save settings");
+        assert!(!saved.settings_appearance_visible);
+        assert_eq!(saved.settings_appearance_font_size_text, "18");
+        assert_eq!(saved.settings_appearance_font_family_text, family);
+        family
+    };
+
+    let mut fresh = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+        .expect("cold restart runtime");
+    let projection = fresh.projection();
+    assert_eq!(projection.settings_appearance_font_size_text, "18");
+    assert_eq!(projection.settings_appearance_font_family_text, family);
+    let index = projection.settings_appearance_font_index;
+    assert!(
+        index >= 0,
+        "cold draft must select the persisted family index"
+    );
+    assert_eq!(
+        projection
+            .settings_appearance_font_options
+            .get(index as usize)
+            .map(String::as_str),
+        Some(family.as_str())
+    );
+    assert!(!projection.settings_appearance_visible);
+    // The very first open (no close/reopen cycle) must keep the persisted
+    // values and a plain Save must not overwrite them with defaults.
+    let opened = fresh.open_settings_appearance();
+    assert_eq!(opened.settings_appearance_font_size_text, "18");
+    assert_eq!(opened.settings_appearance_font_family_text, family);
+    let saved_again = fresh.save_settings_all().expect("save unchanged settings");
+    assert_eq!(saved_again.settings_appearance_font_size_text, "18");
+    assert_eq!(saved_again.settings_appearance_font_family_text, family);
+    assert_eq!(
+        fresh.config_document.terminal.font_family.as_deref(),
+        Some(family.as_str())
+    );
+    assert_eq!(fresh.config_document.terminal.font_size, Some(18));
+}
+
+#[test]
 fn migrate_inline_overrides_creates_user_theme() {
     let temp = tempdir().expect("tempdir");
     let store = ConfigStore::new(temp.path());
@@ -1689,4 +1748,722 @@ fn folder_editor_choice_rows_feed_the_combo_box() {
             .map(|logging| logging.format.as_str()),
         Some("sanitized")
     );
+}
+
+#[test]
+fn saving_a_theme_with_an_empty_name_is_rejected_and_keeps_the_editor_open() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    runtime.note_ui_scale_factor(1.0);
+    runtime.open_theme_manager();
+    let cloned = runtime.clone_color_theme("dracula").expect("clone");
+    let user_id = cloned
+        .theme_manager_rows
+        .iter()
+        .find(|row| row.selected)
+        .expect("selected clone")
+        .id
+        .clone();
+    assert!(cloned.theme_editor_open);
+
+    let _ = runtime.update_theme_editor_name("   ");
+    let error = runtime
+        .save_theme_editor()
+        .expect_err("empty theme name must be rejected");
+    assert!(
+        error.to_string().contains("theme name"),
+        "unexpected error: {error}"
+    );
+    let after = runtime.projection();
+    assert!(
+        after.theme_editor_open,
+        "editor must stay open for correction"
+    );
+    assert!(after
+        .theme_manager_rows
+        .iter()
+        .any(|row| { row.id == user_id && row.name == "Dracula Copy" && !row.builtin }));
+
+    let _ = runtime.update_theme_editor_name("Valid Theme Name");
+    let saved = runtime.save_theme_editor().expect("valid save");
+    assert!(!saved.theme_editor_open);
+    assert!(saved
+        .theme_manager_rows
+        .iter()
+        .any(|row| row.id == user_id && row.name == "Valid Theme Name"));
+}
+
+#[test]
+fn settings_save_applies_saved_font_size_and_family_to_already_open_terminals() {
+    let temp = tempdir().expect("tempdir");
+    let _store = tab_test_store(temp.path(), 2);
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    let _ = open_saved_tab(&mut runtime, "saved-0");
+    let first = runtime.active_session_id.clone().expect("active session");
+    let before = runtime
+        .sessions
+        .get(&first)
+        .expect("session")
+        .appearance()
+        .clone();
+    assert_eq!(before.font_size, 16.0);
+
+    // D17 still holds for direct config edits outside the Settings Save path:
+    // the open terminal keeps the appearance captured when it was created.
+    runtime.config_document.terminal.font_size = Some(40);
+    assert_eq!(
+        runtime
+            .sessions
+            .get(&first)
+            .expect("session")
+            .appearance()
+            .font_size,
+        16.0
+    );
+    runtime.config_document.terminal.font_size = Some(16);
+
+    // Settings -> Appearance draft + Save (the GPUI dialog's SaveAll path):
+    // the already-open terminal re-resolves the saved font size and family.
+    let options = runtime.settings_appearance.font_options();
+    let family = options
+        .iter()
+        .find(|label| !label.eq_ignore_ascii_case("DejaVu Sans Mono"))
+        .cloned();
+    runtime.open_settings_appearance();
+    runtime.update_settings_appearance_font_size("22");
+    if let Some(family) = family.as_deref() {
+        runtime.update_settings_appearance_font_family(family);
+    }
+    let saved = runtime.save_settings_all().expect("save settings");
+    assert!(!saved.settings_appearance_visible);
+    let after = runtime
+        .sessions
+        .get(&first)
+        .expect("session")
+        .appearance()
+        .clone();
+    assert_eq!(after.font_size, 22.0);
+    let expected = crate::runtime::theme::terminal_appearance(
+        &runtime.config_document.terminal,
+        &runtime.theme_catalog,
+    );
+    assert_eq!(after, expected);
+    assert!(
+        after.rejected_fonts.is_empty(),
+        "the selected Host preset must resolve to an existing font: {:?}",
+        after.rejected_fonts
+    );
+    if let Some(family) = family.as_deref() {
+        assert_eq!(
+            runtime.config_document.terminal.font_family.as_deref(),
+            Some(family)
+        );
+        assert_ne!(
+            after.font, before.font,
+            "the chosen non-default font family must replace the captured default face"
+        );
+        if let yshell_terminal::PrimaryFont::Family(faces) = &after.font.primary {
+            assert!(
+                faces.regular.is_file(),
+                "the resolved font face must exist on disk: {}",
+                faces.regular.display()
+            );
+        }
+    }
+    // Reopening Settings projects the persisted selection (text, option list
+    // and selected index) rather than a stale draft.
+    let reopened = runtime.open_settings_appearance();
+    assert_eq!(reopened.settings_appearance_font_size_text, "22");
+    let reopened_index = reopened.settings_appearance_font_index;
+    assert!(
+        reopened_index >= 0
+            && usize::try_from(reopened_index)
+                .ok()
+                .and_then(|index| reopened.settings_appearance_font_options.get(index))
+                .is_some(),
+        "reopened font index {reopened_index} must point into the projected options"
+    );
+    if let Some(family) = family.as_deref() {
+        assert_eq!(reopened.settings_appearance_font_family_text, family);
+        assert_eq!(
+            reopened
+                .settings_appearance_font_options
+                .get(reopened_index as usize)
+                .map(String::as_str),
+            Some(family)
+        );
+    }
+    let _ = runtime.close_settings_appearance();
+
+    // A terminal opened after saving resolves the same saved appearance.
+    let _ = open_saved_tab(&mut runtime, "saved-1");
+    let second = runtime.active_session_id.clone().expect("second session");
+    assert_eq!(
+        runtime
+            .sessions
+            .get(&second)
+            .expect("session")
+            .appearance()
+            .font_size,
+        22.0
+    );
+}
+
+#[test]
+fn cold_runtime_projects_persisted_appearance_on_first_open() {
+    let temp = tempdir().expect("tempdir");
+    {
+        let mut runtime =
+            AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+        runtime.open_settings_appearance();
+        runtime.update_settings_appearance_font_size("18");
+        runtime.update_settings_appearance_font_family("Consolas");
+        let saved = runtime.save_settings_all().expect("save settings");
+        assert!(!saved.settings_appearance_visible);
+        assert_eq!(saved.settings_appearance_font_size_text, "18");
+        assert_eq!(saved.settings_appearance_font_family_text, "Consolas");
+    }
+
+    // BUG-B4-1 regression: a freshly constructed runtime (cold Host start) must
+    // already carry the persisted Appearance draft, before any open/close cycle.
+    let mut cold =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("cold runtime");
+    let before_open = cold.projection();
+    assert_eq!(before_open.settings_appearance_font_size_text, "18");
+    assert_eq!(before_open.settings_appearance_font_family_text, "Consolas");
+    assert_eq!(before_open.settings_appearance_font_index, 0);
+
+    let first_open = cold.open_settings_appearance();
+    assert_eq!(first_open.settings_appearance_font_size_text, "18");
+    assert_eq!(first_open.settings_appearance_font_family_text, "Consolas");
+    assert_eq!(first_open.settings_appearance_font_index, 0);
+    assert!(first_open.settings_appearance_visible);
+
+    // Saving directly from the first-open draft must keep the persisted font
+    // rather than overwrite it with Default DejaVu/16.
+    let saved_again = cold.save_settings_all().expect("save first-open draft");
+    assert_eq!(saved_again.settings_appearance_font_size_text, "18");
+    assert_eq!(saved_again.settings_appearance_font_family_text, "Consolas");
+    let reloaded =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("reloaded");
+    assert_eq!(
+        reloaded.projection().settings_appearance_font_size_text,
+        "18"
+    );
+    assert_eq!(
+        reloaded.projection().settings_appearance_font_family_text,
+        "Consolas"
+    );
+}
+
+#[test]
+fn custom_font_file_and_backup_font_persist_and_apply_to_open_terminals() {
+    // S5: the GPUI Appearance Browse buttons dispatch the picked `.ttf`/`.otf`
+    // path through the existing Host draft actions
+    // (`update_settings_appearance_font_family` / `..._backup_font`). The Host
+    // validates the files on Save, persists them, projects the custom primary
+    // path as the selected font option, and re-resolves open terminals.
+    let temp = tempdir().expect("tempdir");
+    let asset = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("yshell-terminal")
+        .join("assets")
+        .join("DejaVuSansMono.ttf");
+    assert!(
+        asset.is_file(),
+        "bundled font asset must exist at {}",
+        asset.display()
+    );
+    let fonts_dir = temp.path().join("fonts with spaces");
+    std::fs::create_dir_all(&fonts_dir).expect("fonts dir");
+    let picked_primary = fonts_dir.join("Custom Primary.ttf");
+    let picked_backup = fonts_dir.join("Custom Fallback.otf");
+    std::fs::copy(&asset, &picked_primary).expect("copy primary font");
+    std::fs::copy(&asset, &picked_backup).expect("copy backup font");
+    let primary_text = picked_primary.display().to_string();
+    let backup_text = picked_backup.display().to_string();
+
+    let _store = tab_test_store(temp.path(), 2);
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    let _ = open_saved_tab(&mut runtime, "saved-0");
+    let first = runtime.active_session_id.clone().expect("active session");
+    runtime.open_settings_appearance();
+
+    let drafted_family = runtime.update_settings_appearance_font_family(&primary_text);
+    assert_eq!(
+        drafted_family.settings_appearance_font_family_text,
+        primary_text
+    );
+    let option_count = drafted_family.settings_appearance_font_options.len();
+    assert!(option_count > 0);
+    assert_eq!(
+        drafted_family
+            .settings_appearance_font_options
+            .last()
+            .map(String::as_str),
+        Some(primary_text.as_str()),
+        "the picked custom font path is appended as the selected Host option"
+    );
+    assert_eq!(
+        drafted_family.settings_appearance_font_index,
+        i32::try_from(option_count - 1).expect("index fits i32")
+    );
+    let drafted_backup = runtime.update_settings_appearance_backup_font(&backup_text);
+    assert_eq!(
+        drafted_backup.settings_appearance_backup_font_text,
+        backup_text
+    );
+
+    let saved = runtime.save_settings_all().expect("save settings");
+    assert!(!saved.settings_appearance_visible);
+    assert_eq!(saved.settings_appearance_font_family_text, primary_text);
+    assert_eq!(saved.settings_appearance_backup_font_text, backup_text);
+
+    // Persisted to config.toml as the existing primary/backup font fields.
+    let persisted = ConfigStore::new(temp.path())
+        .load_or_recover()
+        .expect("reload")
+        .document
+        .terminal;
+    assert_eq!(
+        persisted.font_family.as_deref(),
+        Some(primary_text.as_str())
+    );
+    assert_eq!(persisted.backup_font.as_deref(), Some(backup_text.as_str()));
+
+    // The already-open terminal re-resolved the picked custom primary font and
+    // the picked backup face; both real font files load without rejection.
+    let after = runtime
+        .sessions
+        .get(&first)
+        .expect("session")
+        .appearance()
+        .clone();
+    assert!(
+        after.rejected_fonts.is_empty(),
+        "valid picked fonts must load: {:?}",
+        after.rejected_fonts
+    );
+    assert_eq!(
+        after.font.primary,
+        yshell_terminal::PrimaryFont::File(picked_primary.clone())
+    );
+    assert_eq!(after.font.fallback_files, vec![picked_backup.clone()]);
+
+    // A cold runtime projects the custom paths again and resolves the same
+    // primary/fallback selection for terminals opened after the restart.
+    let reopened = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+        .expect("cold runtime after custom font save");
+    let projection = reopened.projection();
+    assert_eq!(
+        projection.settings_appearance_font_family_text,
+        primary_text
+    );
+    assert_eq!(projection.settings_appearance_backup_font_text, backup_text);
+    assert!(
+        projection
+            .settings_appearance_font_options
+            .iter()
+            .any(|option| option == &primary_text),
+        "the current imported font path must stay selectable after reopen"
+    );
+    let reopened_index = projection.settings_appearance_font_index;
+    assert!(reopened_index >= 0);
+    assert_eq!(
+        projection
+            .settings_appearance_font_options
+            .get(reopened_index as usize)
+            .map(String::as_str),
+        Some(primary_text.as_str())
+    );
+    let appearance = crate::runtime::theme::terminal_appearance(
+        &reopened.config_document.terminal,
+        &reopened.theme_catalog,
+    );
+    assert_eq!(
+        appearance.font.primary,
+        yshell_terminal::PrimaryFont::File(picked_primary.clone())
+    );
+    assert_eq!(appearance.font.fallback_files, vec![picked_backup.clone()]);
+    assert!(appearance.rejected_fonts.is_empty());
+
+    // Clear backup font (UI Clear → empty draft update + Save): only the
+    // backup path is removed; the custom primary font stays persisted and the
+    // open terminal drops its fallback files.
+    runtime.open_settings_appearance();
+    let cleared = runtime.update_settings_appearance_backup_font("");
+    assert_eq!(cleared.settings_appearance_backup_font_text, "");
+    let saved_clear = runtime.save_settings_all().expect("save cleared backup");
+    assert_eq!(saved_clear.settings_appearance_backup_font_text, "");
+    assert_eq!(runtime.config_document.terminal.backup_font, None);
+    assert_eq!(
+        runtime.config_document.terminal.font_family.as_deref(),
+        Some(primary_text.as_str())
+    );
+    let after_clear = runtime
+        .sessions
+        .get(&first)
+        .expect("session")
+        .appearance()
+        .clone();
+    assert!(after_clear.font.fallback_files.is_empty());
+    assert_eq!(
+        after_clear.font.primary,
+        yshell_terminal::PrimaryFont::File(picked_primary.clone())
+    );
+
+    // A path that is no longer a file is rejected by Save: Settings stays open
+    // with an inline font-family error and the persisted config is untouched.
+    runtime.open_settings_appearance();
+    let missing = temp.path().join("missing-font.ttf").display().to_string();
+    runtime.update_settings_appearance_font_family(&missing);
+    let rejected = runtime.save_settings_all().expect("save rejects missing");
+    assert!(rejected.settings_appearance_visible);
+    assert!(
+        rejected
+            .settings_appearance_status_text
+            .contains("appearance.font_family"),
+        "expected a font-family rejection, got {:?}",
+        rejected.settings_appearance_status_text
+    );
+    assert_eq!(
+        runtime.config_document.terminal.font_family.as_deref(),
+        Some(primary_text.as_str()),
+        "a rejected Save must keep the previously persisted custom font"
+    );
+}
+
+// ---- Stage E E9: font path validation / Windows Fonts protection ----------
+
+#[test]
+fn custom_font_path_validation_covers_extension_missing_directory_and_fonts_dir() {
+    use crate::runtime::theme::{validate_custom_font_path, validate_custom_font_path_against};
+
+    let temp = tempdir().expect("tempdir");
+    let asset = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("yshell-terminal")
+        .join("assets")
+        .join("DejaVuSansMono.ttf");
+    let picked = temp.path().join("picked");
+    std::fs::create_dir_all(&picked).expect("picked dir");
+
+    // A real `.ttf`/`.otf` outside the protected folders is accepted.
+    let ok_ttf = picked.join("Ok Mono.ttf");
+    let ok_otf = picked.join("Ok Mono.OTF");
+    std::fs::copy(&asset, &ok_ttf).expect("copy ttf");
+    std::fs::copy(&asset, &ok_otf).expect("copy otf");
+    assert_eq!(
+        validate_custom_font_path(&ok_ttf.display().to_string()),
+        Ok(())
+    );
+    assert_eq!(
+        validate_custom_font_path(&ok_otf.display().to_string()),
+        Ok(())
+    );
+
+    // Wrong extensions are rejected even when the file exists and is a real
+    // font: `.ttc`, `.woff2`, `.ttf.exe`, a directory and a bare file name.
+    for name in ["collection.ttc", "web.woff2", "double.ttf.exe", "readme"] {
+        let path = picked.join(name);
+        std::fs::copy(&asset, &path).expect("copy bad-extension font");
+        let error = validate_custom_font_path(&path.display().to_string())
+            .expect_err("unsupported extension must be rejected");
+        assert!(
+            error.contains(".ttf or .otf"),
+            "extension error should explain the supported formats: {error}"
+        );
+    }
+    let directory = picked.join("looks-like-font.ttf");
+    std::fs::create_dir_all(&directory).expect("directory named .ttf");
+    let error = validate_custom_font_path(&directory.display().to_string())
+        .expect_err("a directory named .ttf is not a font file");
+    assert!(
+        error.contains("directory"),
+        "directory error should be explicit: {error}"
+    );
+    let missing = picked.join("missing-font.otf");
+    let error = validate_custom_font_path(&missing.display().to_string())
+        .expect_err("a missing .ttf/.otf must be rejected");
+    assert!(
+        error.contains("was not found"),
+        "missing-file error should be explicit: {error}"
+    );
+    assert!(
+        validate_custom_font_path("   ").is_err(),
+        "an empty picked path is rejected"
+    );
+
+    // Windows Fonts directory protection, exercised with a temp folder that
+    // plays the role of `%WINDIR%\Fonts` on every target. A real `.ttf` inside
+    // it is rejected with the protected-folder explanation, including through
+    // `..` traversal and with mixed separators; a sibling `Fonts2` folder and
+    // files with a shared textual prefix but different component are NOT
+    // protected.
+    let protected = temp.path().join("Windows").join("Fonts");
+    std::fs::create_dir_all(&protected).expect("fake Fonts dir");
+    let protected_font = protected.join("segoe.ttf");
+    std::fs::copy(&asset, &protected_font).expect("copy protected font");
+    for candidate in [
+        protected_font.clone(),
+        temp.path()
+            .join("Windows")
+            .join("Fonts")
+            .join("..")
+            .join("Fonts")
+            .join("segoe.ttf"),
+    ] {
+        let error = validate_custom_font_path_against(
+            &candidate.display().to_string(),
+            std::slice::from_ref(&protected),
+        )
+        .expect_err("fonts inside the Windows Fonts directory must be rejected");
+        assert!(
+            error.contains("Windows Fonts directory") && error.contains("copy it"),
+            "protected-folder error should explain the rule: {error}"
+        );
+    }
+    let sibling_dir = temp.path().join("Windows").join("Fonts2");
+    std::fs::create_dir_all(&sibling_dir).expect("sibling dir");
+    let sibling_font = sibling_dir.join("segoe.ttf");
+    std::fs::copy(&asset, &sibling_font).expect("copy sibling font");
+    assert_eq!(
+        validate_custom_font_path_against(
+            &sibling_font.display().to_string(),
+            std::slice::from_ref(&protected)
+        ),
+        Ok(()),
+        "only a real path-component prefix counts as inside the protected folder"
+    );
+
+    // On Windows, a real installed system font from `%WINDIR%\Fonts` must be
+    // rejected by the production validation regardless of whether the temp
+    // folder test above runs. Skipped only if this machine has no consola.ttf.
+    #[cfg(windows)]
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        let real_system_font = PathBuf::from(windir).join("Fonts").join("consola.ttf");
+        if real_system_font.is_file() {
+            let error = validate_custom_font_path(&real_system_font.display().to_string())
+                .expect_err("real system font under Windows\\Fonts is protected");
+            assert!(
+                error.contains("Windows Fonts directory"),
+                "unexpected error for the real system font: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_save_rejects_backup_font_with_unsupported_extension_and_keeps_config() {
+    let temp = tempdir().expect("tempdir");
+    let asset = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("yshell-terminal")
+        .join("assets")
+        .join("DejaVuSansMono.ttf");
+    let temp_backup = temp.path().join("not-really-a-font.ttc");
+    std::fs::copy(&asset, &temp_backup).expect("copy font with bad extension");
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    let baseline = runtime.config_document.terminal.clone();
+    runtime.open_settings_appearance();
+    runtime.update_settings_appearance_backup_font(&temp_backup.display().to_string());
+    let rejected = runtime
+        .save_settings_all()
+        .expect("validation failure is projected, not an Err");
+    assert!(
+        rejected.settings_appearance_visible,
+        "Settings stays open so the inline error is visible"
+    );
+    assert_eq!(
+        rejected.settings_appearance_backup_font_text,
+        temp_backup.display().to_string()
+    );
+    assert!(
+        rejected
+            .settings_appearance_status_text
+            .contains("appearance.backup_font")
+            && rejected
+                .settings_appearance_status_text
+                .contains(".ttf or .otf"),
+        "expected an inline backup-font format rejection, got {:?}",
+        rejected.settings_appearance_status_text
+    );
+    assert_eq!(
+        runtime.config_document.terminal.backup_font, baseline.backup_font,
+        "a rejected Save must not persist the unsupported backup font"
+    );
+    assert_eq!(
+        runtime.config_document.terminal.font_family,
+        baseline.font_family
+    );
+    let reloaded = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+        .expect("cold runtime")
+        .projection();
+    assert_eq!(reloaded.settings_appearance_backup_font_text, "");
+}
+
+// ---- Stage E E9: every role + ANSI swatch round-trips through Save ---------
+
+#[test]
+fn all_role_and_ansi_swatches_save_reload_and_apply_as_default_after_restart() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    let baseline_scheme = runtime.config_document.terminal.color_scheme.clone();
+    runtime.open_theme_manager();
+    let cloned = runtime.clone_color_theme("dracula").expect("clone");
+    let user_id = cloned
+        .theme_manager_rows
+        .iter()
+        .find(|row| row.selected)
+        .expect("selected clone")
+        .id
+        .clone();
+    assert!(cloned.theme_editor_open);
+    assert_eq!(cloned.theme_editor_foreground, "#f8f8f2");
+    runtime.update_theme_editor_name("All Swatches E9");
+
+    // The four role colors: all four are editable, unknown role ids ignored.
+    let roles = [
+        ("foreground", "#0a1111"),
+        ("background", "#1b2222"),
+        ("cursor", "#2c3333"),
+        ("selection", "#3d4444"),
+    ];
+    for (role, hex) in roles {
+        let projected = runtime.update_theme_editor_role_color(role, hex);
+        match role {
+            "foreground" => assert_eq!(projected.theme_editor_foreground, hex),
+            "background" => assert_eq!(projected.theme_editor_background, hex),
+            "cursor" => assert_eq!(projected.theme_editor_cursor, hex),
+            "selection" => assert_eq!(projected.theme_editor_selection, hex),
+            _ => unreachable!(),
+        }
+    }
+    let bogus = runtime.update_theme_editor_role_color("bogus", "#ffffff");
+    assert_eq!(bogus.theme_editor_foreground, "#0a1111");
+    assert_eq!(bogus.theme_editor_selection, "#3d4444");
+
+    // All 16 ANSI indexes are editable; the list length stays exactly 16 and
+    // out-of-range indexes are ignored rather than panicking.
+    let ansi: Vec<String> = (0..16u8)
+        .map(|index| {
+            format!(
+                "#{:02x}{:02x}{:02x}",
+                0x40 + index,
+                0x80 + index,
+                0xc0 - index
+            )
+        })
+        .collect();
+    for (index, hex) in ansi.iter().enumerate() {
+        let projected = runtime.update_theme_editor_ansi_color(index as i32, hex);
+        assert_eq!(projected.theme_editor_ansi.len(), 16);
+        assert_eq!(projected.theme_editor_ansi[index], *hex);
+    }
+    let ignored_high = runtime.update_theme_editor_ansi_color(16, "#ffffff");
+    let ignored_low = runtime.update_theme_editor_ansi_color(-1, "#ffffff");
+    assert_eq!(ignored_high.theme_editor_ansi, ansi);
+    assert_eq!(ignored_low.theme_editor_ansi, ansi);
+
+    // A malformed hex typed in any field is rejected on Save and the editor
+    // stays open for correction; nothing is persisted.
+    runtime.update_theme_editor_ansi_color(15, "not-a-hex");
+    let bad = runtime
+        .save_theme_editor()
+        .expect_err("invalid hex must be rejected");
+    assert!(
+        bad.to_string().contains("invalid color"),
+        "unexpected validation error: {bad}"
+    );
+    assert!(runtime.projection().theme_editor_open);
+    runtime.update_theme_editor_ansi_color(15, &ansi[15]);
+
+    // Save (Save = save and close), then reopen the editor: every one of the 20
+    // colors comes back from the persisted user theme, and the default theme
+    // has not changed (Save never applies).
+    let saved = runtime.save_theme_editor().expect("save theme");
+    assert!(!saved.theme_editor_open);
+    assert_eq!(
+        runtime.config_document.terminal.color_scheme, baseline_scheme,
+        "saving a user theme must not silently change the global default"
+    );
+    let reopened = runtime.open_theme_editor(&user_id);
+    assert!(reopened.theme_editor_open && !reopened.theme_editor_builtin);
+    assert_eq!(reopened.theme_editor_id, user_id);
+    assert_eq!(reopened.theme_editor_name, "All Swatches E9");
+    assert_eq!(reopened.theme_editor_foreground, roles[0].1);
+    assert_eq!(reopened.theme_editor_background, roles[1].1);
+    assert_eq!(reopened.theme_editor_cursor, roles[2].1);
+    assert_eq!(reopened.theme_editor_selection, roles[3].1);
+    assert_eq!(reopened.theme_editor_ansi, ansi);
+    let closed = runtime.close_theme_editor();
+    assert!(!closed.theme_editor_open);
+
+    // Cold restart: the user theme file is re-read and every color survives.
+    let mut restarted =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("cold runtime");
+    let cold_manager = restarted.open_theme_manager();
+    assert!(cold_manager
+        .theme_manager_rows
+        .iter()
+        .any(|row| { row.id == user_id && row.name == "All Swatches E9" && !row.builtin }));
+    let cold_editor = restarted.open_theme_editor(&user_id);
+    assert_eq!(cold_editor.theme_editor_foreground, roles[0].1);
+    assert_eq!(cold_editor.theme_editor_background, roles[1].1);
+    assert_eq!(cold_editor.theme_editor_cursor, roles[2].1);
+    assert_eq!(cold_editor.theme_editor_selection, roles[3].1);
+    assert_eq!(cold_editor.theme_editor_ansi, ansi);
+    restarted.close_theme_editor();
+
+    // Apply the edited theme as the default (select row + apply), reopen the
+    // manager and check the preview palette reflects every edited swatch.
+    let row_index = cold_manager
+        .theme_manager_rows
+        .iter()
+        .position(|row| row.id == user_id)
+        .expect("user row");
+    let _ = restarted.select_theme_manager_row(row_index as i32);
+    let applied = restarted
+        .apply_theme_manager_selection()
+        .expect("apply theme");
+    assert_eq!(
+        restarted.config_document.terminal.color_scheme.as_deref(),
+        Some(user_id.as_str())
+    );
+    assert!(applied
+        .theme_manager_rows
+        .iter()
+        .any(|row| row.id == user_id && row.current && row.selected));
+    let expected = crate::runtime::theme::palette_from_color_theme(
+        restarted
+            .theme_catalog
+            .get_user(&user_id)
+            .expect("saved user theme"),
+    );
+    let actual =
+        crate::runtime::theme::lookup_scheme_palette(Some(&user_id), &restarted.theme_catalog);
+    assert_eq!(actual, expected);
+    let rgb = |color: TerminalColor| [color.red, color.green, color.blue];
+    assert_eq!(rgb(actual.foreground), [0x0a, 0x11, 0x11]);
+    assert_eq!(rgb(actual.background), [0x1b, 0x22, 0x22]);
+    assert_eq!(rgb(actual.cursor), [0x2c, 0x33, 0x33]);
+    assert_eq!(rgb(actual.selection), [0x3d, 0x44, 0x44]);
+    for (index, hex) in ansi.iter().enumerate() {
+        let color = actual.ansi(index as u8);
+        let expected_rgb = [
+            u8::from_str_radix(&hex[1..3], 16).expect("r"),
+            u8::from_str_radix(&hex[3..5], 16).expect("g"),
+            u8::from_str_radix(&hex[5..7], 16).expect("b"),
+        ];
+        assert_eq!(
+            rgb(color),
+            expected_rgb,
+            "ANSI {index} must reflect the edited swatch"
+        );
+    }
 }

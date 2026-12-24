@@ -779,6 +779,8 @@ mod tests {
                 bind_port: 8080,
                 target_host: "db.test".to_owned(),
                 target_port: 5432,
+                socks5_username: None,
+                socks5_password: None,
             }],
         });
         folder.login_script = Some(LoginScriptProfile {

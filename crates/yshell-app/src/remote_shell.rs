@@ -3391,6 +3391,10 @@ fn render_wire_snapshot(
                 hidden: wire.hidden,
                 strikethrough: wire.strikethrough,
                 wide_continuation: wire.wide_continuation,
+                hyperlink: wire
+                    .hyperlink_id
+                    .and_then(|id| snap.hyperlinks.get(id as usize))
+                    .map(|uri| Arc::<str>::from(uri.as_str())),
             });
         }
         while cells.len() < cols {

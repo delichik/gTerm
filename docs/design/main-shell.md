@@ -1,0 +1,662 @@
+# GPUI 主壳 v2 结构与交互规范
+
+> 更新：2026-12-24 09:45（`spike/gpui-poc`；**Stage E / Phase 20 终审 PASS-with-notes / 已签收（verifier-11 task-91，report-stage-e.md；首轮 FAIL 仅 BUG-E1 → 修复后定向复验 PASS，无剩余产品 BUG）**：Tunnels 真 -L/-R/-D、SFTP 16KiB/park/覆盖/RemoteMove-Delete、i18n 424 模板、a11y F6/UIA/Invoke/ListItem、19 原生 D47 工具窗与 D49 UX 返工（Auth full-bleed 580×320、原生 titlebar only、固定无 min/max/resize、模态禁主窗 vs Find/SessionsManager/QuickCommands 无模式、文本右键菜单、160/140ms 动效受 Reduce motion、文案简洁）、Quick Commands 分组/本地终端、Host 快速 -43/Saved auth、theme/font、IME/AltGr/dead key/text_edit 全单行字段、终端三击整行/滚动条/URL、SessionEditor nested discard/login-step/tunnel full-bleed（BUG-E1 修复）；GPUI **15:24:24 / 640,622,024 / `714FD3A5…`**、Host+worker+mcp+fallback **14:13:05**；GPUI 881/0/1、Host full 594/0/0、xtask test/ci 1978/0/2、xtask check/fixture PASS；Stage E dist `BB037870…` 35,705,006 B verify PASS；docs 152 图 = 132 既有 + 20 Stage E；Stage D/C/B/A 已签收）
+> 地位：主壳布局/交互/文案/启用规则的结构规范；视觉 token 与组件样式以 [`gpui-design-language.md`](gpui-design-language.md) 为唯一设计依据。  
+> 事实来源：`crates/yshell-gpui/src/view/{shell.rs,state.rs,menu.rs,theme.rs,icons.rs}`、`main.rs`、`host_worker.rs`、`terminal_frame.rs`；Host 方法表 `crates/yshell-app/src/host/runtime_dispatch.rs`。  
+> 注意：本文描述当前规范与已落地行为；§16 按 Phase 保留当时的增量记录，旧“未做/待补”若已被后续 Phase 实现，以最新 §16.23–§16.24 与 `docs/product/yshell-current-status.md` 为准。
+> **D50（2026-12-24）**：当前版本 GPUI-only；Slint 源码暂留磁盘但已移出编译/发布/启动链（无 feature 开关），无 Slint fallback。D50 后尚未重建新 final/dist、未 verifier 复验；Stage F final 仍为 identity-3。
+
+---
+
+## 1. 窗口骨架与层级
+
+```
+原生 OS 标题栏（gTerm；系统窗口按钮）
+├─ 菜单栏（30）：terminal 图标 + File Edit Session View Tools Help + … + gTerm <version>
+├─ body
+│  ├─ 左 Dock 列（Sessions 等；可隐藏）
+│  ├─ 中间 workspace 列
+│  │   ├─ 标签条（34）：标签（活动态/连接图标/AI 徽标/关闭）+ `+`；**只横跨中间列**
+│  │   ├─ workspace（终端位图 / Quick Connect / 空态）
+│  │        └─ 底部 Dock 行（如 SFTP/Transfers；可隐藏）
+│  └─ 右 Dock 列（Tunnels 等；可隐藏）
+└─ 状态栏（24）：● 连接态 目标 状态文字 … SYNC/REC · 尺寸 · 编码 · 后端
+```
+
+叠加层（从低到高）：Quick Connect（在 workspace 内）→ About（本地，整窗）→ 弹出菜单/右键菜单（整窗 scrim）→ 关闭确认 modal（Host，整窗）。  
+键盘归属与绘制顺序一致：**关闭确认 > About > 弹出菜单 > Quick Connect > 终端**（§13）。
+
+- 原生标题栏：不自绘 caption、无拖拽条、无 Mica（D43）。窗口标题 `gTerm`；窗口内不重复窗口标题，仅在菜单栏右侧显示 `gTerm <version>`。
+- **标签条归属 workspace 列（2026-12-19 用户纠正）**：标签条位于全宽菜单栏下方，但**只占中间 workspace 列**；它不横跨左右 Dock，不侵占 PANE 区域。左右 Dock 从菜单栏下方通高到状态栏；底部 Dock 仍夹在 workspace 下方。标签条由当前 pane leaf 渲染（分屏后每个 leaf 各自拥有标签条）。旧实现把标签条放在 `body` 之前整窗横贯，已修正。
+- 布局数据来自 Host 投影的 `layout`（左右/底 dock 面板列表与可见性）与本地 `ShellState`（`left_dock_width` / `right_dock_width` / `bottom_dock_height` 等）；视图不自己造 dock 行或面板。
+- **D40 工具条**在 body 最左/最右（36px）：左 Sessions/SFTP，右 Tunnels/Quick Commands/Transfers；点击 `TogglePanel` → Host `toggle_panel_visible`；active 由 resolved layout 决定；Focus 模式隐藏工具条与 dock。旧的 `Sessions / Docks / Focus` 标签条开关已移除（Focus 仍在 View 菜单）；`ToggleRightDock` 旧本地行为仅保留兼容。
+- `Docks` 面板：Sessions、Tunnels、**SFTP、Transfers** 均有真实投影内容（Phase 11 SFTP/Transfers：双栏本地/远程/上传下载/冲突/属性/Chmod、真实传输行/逐行与批量动作）；Quick Commands 仍是占位空态（not available yet，不显示假数据）。打开 SFTP 会触发 Host 真实 SFTP 连接；夹具无 SFTP 子系统时 Host 会把整个 runtime session 置 disconnected（`sftp.rs:1556-1574`），面板显示真实断开态与本地栏，关闭后双击重连恢复。
+
+---
+
+## 2. 状态来源与“真实数据”规则
+
+- `ShellState` 由 `terminal_frame::state_from_projection` 从 Host `get_projection(0)` 映射；每次 `UiCall`（成功或失败）后强制重新投影；视图不直接改 Host 状态。
+- 投影没有的：不编造。`ShellState::default()` 不产生 Host 数据；无会话树 → Sessions 空态；无 tunnels → Tunnels 按 `tunnels_summary_kind_text` 空态；无终端快照 → `Waiting for terminal`；无 tab → `No tabs open`。
+- 本地状态只有视图 chrome：弹出菜单、About 可见、`focus_mode`、dock 开关（由 Host 面板存在性决定是否改走 Host）、`dont_ask_again` 复选（随 Confirm 发送）。其余都来自 Host。
+- 菜单/右键的启用条件来自 `ShellFlags`（Host 投影字段的镜像）与本地状态（当前 tab、标签位置、dock 是否打开）；`menu.rs` 是纯函数模型，可单测。
+
+---
+
+## 3. 菜单栏（File / Edit / Session / View / Tools / Help）
+
+- 位置：原生标题栏下方、标签条上方；高 30（`MENU_BAR_H`）；左侧 accent `terminal` SVG + 六个标题；右侧版本文字（Host `app_version_text`，空则隐藏）。
+- 交互：左键点标题开/关；打开一个后再点另一个直接切换；打开态标题用 `selection_bg` + `text_primary`，hover 用 `menu_hover_bg`；点击外部（透明 scrim，从菜单栏下沿开始，不遮菜单栏）关闭；Esc 关闭；点击可用项 → 先关菜单 → dispatch；disabled 项无 hover、无 pointer、无 action。菜单/右键已支持 ↑/↓/Enter/Esc 导航、hover 更新选择、底部 hint footer（选中/悬停项 hint 显示）。`shortcut` 字段已接线的项显示真实快捷键（Ctrl+O/S/,/B、F5、F11、Ctrl+F、Ctrl+Shift+S）；未接线项不显示 shortcut。**仍缺 Alt 助记符与延迟 tooltip**。
+- **v2 第一批状态**：已实现并经真实 Host + SSH 夹具实测（10:29:03 build）：File→Quick Connect 打开真实 QC；View→Sessions 隐藏/恢复（终端 100×37 ↔ 74×37）；标签右键/终端右键/About/菜单切换/Esc 关闭正常；gpui stderr 空、无 panic。逐项证据与待补验证见 §14。
+- 菜单模型：`view/menu.rs::build_top_menu(TopMenu, &ShellState)`；每个 `MenuItem { label, shortcut, enabled, checked, action, hint, separator }`。
+- 动作映射：`ShellAction::suggested_host_call()` → `main.rs::host_call_for_action` → worker `HostCommand::UiCall`；Host 方法均已在 `runtime_dispatch.rs` 中确认存在。`Copy`/`Paste`/`Paste as Bracketed`/`Quit` 在 `main.rs` 特判（剪贴板、shutdown、app.quit）。
+
+### 3.1 File
+
+| 菜单项 | 启用条件 | 行为 / Host 调用 | 说明 |
+|---|---|---|---|
+| New Session... | 启用 | `start_new_saved_session_editor()` | Host 投影 `editor_modal_visible` → 六分区 Session Editor |
+| Sessions... | 始终禁用 | — | `"The session manager window is not migrated to GPUI yet."` |
+| Quick Connect | 启用 | `open_quick_connect()` | 打开 QC overlay（Host 投影驱动） |
+| Save Active Session | `flags.has_active_session` | `save_active_session()` | 无活动会话时禁用，hint `"Open a session before saving it."` |
+| Settings... | 启用 | **本地** `OpenSettings` → in-shell Settings（七分区，760×600） | `Ctrl+,`；MCP Port/API key 可编辑、Advanced 调试目录显示 |
+| Quit | 启用 | **本地**：`worker.shutdown()` + `app.quit()` | 不是 Host `ui_call`；Ctrl+Q 全局绑定同效 |
+
+### 3.2 Edit
+
+| 菜单项 | 启用条件 | 行为 / Host 调用 | 说明 |
+|---|---|---|---|
+| Copy | `flags.terminal_has_selection` | `HostCommand::CopySelection` | Host `copy_active_terminal_selection` + 读回文本；无选区禁用 |
+| Paste | `flags.has_active_session` | 读 OS 剪贴板 → `paste_text_into_terminal` | 无文本不发；无活动会话禁用 |
+| Paste as Bracketed | `flags.has_active_session && flags.active_session_connected` | 读 OS 剪贴板 → `paste_text_into_terminal_bracketed` | 包装 `CSI 200~/201~`；未连接禁用 |
+| Select All | `flags.has_active_session` | `select_all_active_terminal()` | — |
+| Clear Terminal | `flags.has_active_session` | `clear_active_terminal()` | 清可见屏 |
+| Clear Scrollback | `flags.terminal_has_scrollback` | `clear_active_terminal_scrollback()` | 无 scrollback 禁用 |
+| Find... | 启用 | **本地** `OpenFind` → 独立原生 `gTerm - Find` 窗口（720×620，Stage D；task-64 native Find PASS） | `Ctrl+F`；Host `terminal_search_*` 投影 |
+
+### 3.3 Session
+
+| 菜单项 | 启用条件 | 行为 / Host 调用 | 说明 |
+|---|---|---|---|
+| Connect | `flags.has_saved_selection` | `open_selected_saved_session()` | 连接 Sessions 中选中的保存会话 |
+| Disconnect | `flags.active_session_connected` | `disconnect_active_session()` | — |
+| Reconnect | `flags.has_active_session && !flags.active_session_connected` | `reconnect_active_session()` | 已连接时禁用 |
+| Duplicate Tab | 有 active tab 且 `has_active_session` | `duplicate_tab(tab_id)` | 用当前 active tab id |
+| Edit Session... | `flags.has_saved_selection` | `load_selected_saved_session_into_editor()` | 需先在 Sessions 选中保存会话；打开六分区编辑器 |
+| Tunnels（check） | 启用；勾选 = 右 dock 含 Tunnels | `toggle_panel_visible(["tunnels"])` | 与 View > Tunnels 同一动作 |
+
+### 3.4 View
+
+| 菜单项 | 启用条件 | 行为 / Host 调用 | 说明 |
+|---|---|---|---|
+| Sessions（check） | 启用；勾选 = 左 dock 含 Sessions | `toggle_panel_visible(["sessions"])` | 与标签条 `Sessions` 同效 |
+| Tunnels（check） | 启用；勾选 = 右 dock 含 Tunnels | `toggle_panel_visible(["tunnels"])` | — |
+| File Transfer (SFTP) | 启用；勾选 = `panel_active(Sftp)` | `TogglePanel(Sftp)` → Host `toggle_panel_visible(["sftp"])` | `Ctrl+Shift+S`；D40 BottomLeft dock |
+| Transfers | 启用；勾选 = `panel_active(Transfers)` | `TogglePanel(Transfers)` → Host `toggle_panel_visible(["transfers"])` | D40 BottomRight dock |
+| Split Right / Split Down | 始终禁用 | — | `"Split panes are not migrated to GPUI yet."` |
+| Full Screen | 启用 | **本地** `window.toggle_fullscreen()` | 不经过 Host |
+| Focus Mode（check） | 启用；勾选 = `state.focus_mode` | **本地** `focus_mode` 切换 | 隐藏 tool docks，保留 workspace + 状态栏 |
+
+### 3.5 Tools（全部已启用：Known Hosts / Proxies / Terminal Styles / Private Keys / Logging）
+
+| 菜单项 | 禁用原因（hint） |
+|---|---|
+| Known Hosts... | 启用 → `open_known_hosts_manager`（Host 投影已知主机管理器；880×640 in-shell modal，见 §16.18） |
+| Private Keys... | 启用 → `open_private_keys_manager`（Host 投影 Private Keys 管理器；960×680 in-shell modal，见 §16.20） |
+| Proxies... | 启用 → `open_proxies_manager`（Host 投影 Proxies 管理器；960×640 in-shell modal，见 §16.19） |
+| Terminal Styles... | 启用 → `open_theme_manager`（Host 投影主题/Terminal Styles 管理器；960×680 in-shell modal，见 §16.19） |
+| Logging... | 启用 → `OpenLogging`（Host `open_logging_dialog`，in-shell Logging modal） |
+
+### 3.6 Help
+
+| 菜单项 | 启用条件 | 行为 |
+|---|---|---|
+| About gTerm | 启用 | **本地** `ShellAction::About` → `about_visible = true`；不调 Host |
+
+---
+
+## 4. 弹出菜单 / 右键菜单通用交互
+
+- 打开方式：菜单栏标题左键；标签右键；终端右键（仅真实终端位图显示时）。同一时间只有一个 popup（`ShellView.popup: Option<PopupMenu>`：`Top` / `Tab` / `Terminal`）。
+- 关闭：Esc；点击透明 scrim（顶层菜单的 scrim 从 `MENU_BAR_H` 下方开始，故点另一个标题可直接切换）；点击可用项后先关再 dispatch；dispatch 任意非 `PrepareTabContextMenu` 动作都会清 popup；模态/About 出现时优先覆盖。
+- 定位：顶层菜单锚定在标题下方 `MENU_BAR_H + 2`；右键菜单锚定指针 `(x, y)`；按 viewport 估算高度 clamp，左右/上下留 8px，不出屏。
+- 键盘：popup 打开时除 Esc 外全部吞掉（`stop_propagation`），不落到终端/QC；**无方向键/Enter/助记符导航**。
+- 禁用项：`enabled=false` 或 `action=None` 即不响应；显示 `text_disabled`；不显示 hover；`hint` 字段已在模型中说明缺失能力，**tooltip 尚未接线**（当前菜单渲染不悬浮显示原因）。
+- **v2 第一批状态**：已实现并实测。实测：标签右键/终端右键打开正常、禁用态正确；菜单间切换与 Esc 关闭正常；标签右键同时调用 `prepare_tab_context_menu`。待补验证：点击外部关闭的 v2 实测记录、菜单打开时键盘不进入终端的 v2 记录、标签右键 Close 系 scope 逐项点击（见 §14）。
+
+---
+
+## 5. 标签条与标签右键
+
+### 5.1 标签条
+
+- 标签：高 26、最大宽 200、圆角 6；活动 `tab_active_bg` + `text_primary` + 1px border；空闲 `text_secondary`，hover `hover_bg`；前导 SVG 图标（`terminal` / `plus`），连接中的终端图标 `success` 着色、否则 `text_muted`（v2 用图标着色表达连接态，不再单独画圆点）；AI 来源显示 10px semibold `AI` 徽标（`accent_soft`）；关闭用 SVG `close` 按钮（20 热区，`stop_propagation` 不触发选标签）。
+- 左键点标签：`activate_tab(tab_id)`；中键：`request_close_tab(tab_id)`；关闭按钮：`request_close_tab(tab_id)`；`+`（SVG `plus`）：`handle_new_tab_default()`（按产品默认打开 QC）。
+- 面板控制：D40 左右工具条 + View 菜单（Sessions/Tunnels/Full Screen/Focus Mode）；旧的 `Sessions / Docks / Focus` 标签条按钮已移除。
+- 标签右键：先设本地 popup，再立即发 `prepare_tab_context_menu([tab_id])` 让 Host 的 sticky `tab_menu_tab_id` 指向该标签（此动作不清 popup，`dispatch` 特判）；后续关闭/重连/复制动作携带同一 tab id。
+
+### 5.2 标签右键菜单（`build_tab_context_menu(tab_id, state)`）
+
+| 菜单项 | 启用条件 | Host 调用 / 动作 |
+|---|---|---|
+| Close | 始终 | `request_close_tab(tab_id)` |
+| Close Others | `tabs.len() > 1` | `request_close_tabs(["others:<id>"])` |
+| Close Tabs to the Left | 该标签不是第一个 | `request_close_tabs(["left:<id>"])` |
+| Close Tabs to the Right | 该标签不是最后一个 | `request_close_tabs(["right:<id>"])` |
+| Close All | 有标签 | `request_close_tabs(["all"])` |
+| Close Disconnected Tabs | 存在 `mode=terminal && !connected` 的标签 | `request_close_tabs(["disconnected"])` |
+| Reconnect | `tab.mode != New && !tab.connected` | `reconnect_tab_session(tab_id)` |
+| Disconnect | `tab.mode != New && tab.connected` | `disconnect_tab_session(tab_id)` |
+| Duplicate Tab | 始终（对任意 tab） | `duplicate_tab(tab_id)` |
+| Rename... | 始终启用（对任意 tab） | 本地文本提示框（初值=当前标题）→ `rename_tab([tab_id, title])` |
+| Split Right / Split Down | 始终禁用 | — `"Split panes are not migrated to GPUI yet."` |
+| Move to New Window / Move to Main Window | 始终禁用 | — `"Multi-window is not migrated to GPUI yet."` |
+
+- `New` 标签不显示 Reconnect/Disconnect（`tab.mode != New` 条件）。
+- 关闭带活动连接的标签由 Host 决定是否弹关闭确认（`close_tabs_confirm_*`），GPUI 只按投影渲染 modal。
+- 未知 tab id → 空菜单（不 panic）。
+
+---
+
+## 6. 终端 workspace 与终端右键
+
+### 6.1 workspace 内容
+
+| `WorkspaceContent` | 显示 |
+|---|---|
+| `NoTabs` | 居中空态 `No tabs open` + `Open a new tab to start Quick Connect.` + `New tab` 按钮 |
+| `NewTab`（QC 已关） | `Quick Connect is closed` + `Open Quick Connect to enter a target or pick a recent connection.` + `Open Quick Connect` 按钮 |
+| `QuickConnect` | QC overlay（盖住 workspace） |
+| `Terminal` | Host 快照 → 位图；尚未有快照时 `Waiting for terminal` / `The Host has not sent a terminal snapshot for this tab yet.` |
+
+- 位图 1:1 逻辑尺寸、左上锚定；余量用 Host 渲染器返回的 surface 背景（`background`）或 `theme.terminal_bg`；不拉伸。
+- workspace 尺寸探测 canvas 记录逻辑宽高/scale/origin 并注册 `window.handle_input`（IME）与 capture 阶段鼠标监听（拖出窗口 clamp）；同时上报 `note_ui_scale_factor` / `note_terminal_viewport_size` / `sync_window_terminal_size`。
+
+### 6.2 鼠标
+
+- 仅当真实终端位图显示时启用：左键拖选（`begin/update/finish`，拖出终端/窗口 clamp）、双击选词（不自动复制）、单击清除、三击普通 begin/end；释放后 `auto_copy_terminal_selection` 受 Host 配置控制；无选区时 Ctrl+C 发 `^C`，有选区用 Host 复制接口；滚轮 ±3 行（由 Host 滚动）。QC/New/空态不启动选区、不滚动终端。
+- 右键（真实终端位图）→ 打开终端右键菜单（指针位置）；QC/New/空态不打开。
+
+### 6.3 终端右键菜单（`build_terminal_context_menu(state)`）
+
+| 菜单项 | 启用条件 | 动作 / Host 调用 |
+|---|---|---|
+| Copy | `terminal_has_selection` | `HostCommand::CopySelection` |
+| Paste | `has_active_session` | 读 OS 剪贴板 → `paste_text_into_terminal` |
+| Paste as Bracketed | `has_active_session && active_session_connected` | 读 OS 剪贴板 → `paste_text_into_terminal_bracketed` |
+| Select All | `has_active_session` | `select_all_active_terminal()` |
+| Clear Terminal | `has_active_session` | `clear_active_terminal()` |
+| Clear Scrollback | `terminal_has_scrollback` | `clear_active_terminal_scrollback()` |
+| Find... | 启用 | **本地** `OpenFind`（Ctrl+F） |
+| Transfer Files | `active_tab_can_switch_to_sftp || panel_active(Sftp)`；勾选 = SFTP active | `TogglePanel(Sftp)`（Host 规则，Ctrl+Shift+S）；SFTP 为 D40 dock 面板 |
+
+- 键盘输入：keydown → `map_key` → `send_active_terminal_key_fast` / `send_active_terminal_input`；`claims_keydown` 命中时 `stop_propagation` 防 WM_CHAR 双打；Ctrl+Shift+C / Ctrl+C（有选区）/ Ctrl+V / Shift+Insert；Ctrl+Q 留给全局 Quit。
+- IME：commit-only；`replace_text_in_range` → `send_active_terminal_input`；composition 不发送不绘制；平台 paste → `paste_text_into_terminal`；`accepts_text_input` 仅在终端拥有输入时为真（Terminal 内容、非 QC、非 modal、key handler 已设、shell focus 在本窗）。真实微软拼音/日文 IME 未实机验证；`bounds_for_range` 为占位 caret。
+
+---
+
+## 7. Sessions 面板与工具栏
+
+- 工具栏（v2 第一批**已实现并接线**）：左侧标题 `SAVED SESSIONS`；右侧 SVG 图标按钮：
+  - Refresh（`refresh_saved_sessions()`）→ Host 重新加载保存会话；
+  - Expand all（`expand_all_saved_folders()`）→ Host 展开全部文件夹；
+  - Collapse all（`collapse_all_saved_folders()`）→ Host 折叠全部文件夹。
+  - 三个动作都是真实 Host `UiCall`；点击后由 Host 重新投影；不本地改树。图标分别 `refresh` / `chevron-down` / `chevron-right`（22 热区）。
+  - 验证状态：模型/接线/截图已就位；本轮实测清单以菜单、右键、About、QC、View→Sessions 为主，**三按钮逐项点击的 Host 投影 E2E 证据待补**（见 §14）。
+- 树：`session_tree_rows` 扁平列表按显示顺序；按 `depth` 缩进（`6 + 10 × depth`）；文件夹行显示 `▾/▸` + label + 详情（会话数）；会话行 label + `user@host` 详情；`selected` 行 `accent_soft`；hover `hover_bg`。
+- 交互：单击文件夹 → `toggle_saved_folder(id)`；单击会话 → `select_saved_session_by_id(id)`；双击会话 → `activate_saved_session_tree_node(id)`（带保存认证可连接；Saved 行点击认证缺口见 status §4）；未知行类型只读展示。
+- 空态：`No session data` / `The Host has not reported saved sessions to this view yet.`；工具栏仍显示。
+- 行右键：根（New Folder / New Session / Refresh / Expand All / Collapse All）、文件夹（New Session Here / New Folder Here / Rename / Delete / **Folder Defaults… → `open_folder_editor([folder_id])`** / Expand All / Collapse All）、会话（Connect / Open in New Tab / Rename / Duplicate / Update from Active / Delete / Edit…）。仍缺：拖拽、搜索、Sessions Manager、Connect All。
+
+---
+
+## 8. Tunnels 面板（真实行，只读）
+
+- 数据：Host `tunnel_rows`（`id`、`name_text`、`kind_id`、`kind_text`、`summary_text`、`status_id`、`status_text`、`can_start`、`can_stop`）与 `tunnels_summary_kind_text`。
+- 行：名称 + endpoint 摘要 + 状态（Idle/Active/Error 色）；仅当 Host `can_start` / `can_stop` 为真才显示 Start/Stop 按钮，分别发 `start_tunnel(id)` / `stop_tunnel(id)`。**当前 Host 尚未 provision 转发** → 真实行 `can_start/can_stop=false`，不显示启停按钮（不伪造 Active）。
+- 空态：`shows_no_configured_tunnels()`（kind `none`）→ `No configured tunnels` / `No configured tunnels for the active session.`；`shows_no_active_session()`（其他/`no-active`）→ `No active session` / `Open a session with tunnel forwards to manage them here.`；`rows` 非空时显示行。
+- `Add tunnel` → `add_tunnel_from_dock_panel()`（真实 Host 调用；打开 Tunnel 编辑器窗口在 Slint，GPUI 迁移阶段尚无该窗口，按钮保持现有映射；若 Host 无法完成，不以 UI 伪造结果）。
+
+---
+
+## 9. 状态栏与 chips
+
+左侧（Host 投影）：
+
+- 6px 状态点：`Connected` → `success`；`Connecting`/`Pending` → `caution`；`Failed` → `critical`；`Disconnected` → `text_muted`；
+- 连接标签：Host `connection_text`，空则用枚举标签（`Connected` / `Disconnected` / …）；
+- `connection_target`（非空才显示，`text_muted`）；
+- `status_text`（非空才显示，`text_secondary`，截断）。
+
+右侧 chips（全部来自 Host flag / 字段，缺失不显示）：
+
+| Chip | 显示条件 | 形式 |
+|---|---|---|
+| `SYNC` | `flags.input_sync_active` | `accent_soft` 底、`accent` 文字；`input_sync_target_count > 0` 时附数字 |
+| `● REC` | `flags.logging_active` | `accent_soft` 底、`critical` 文字 |
+| 尺寸 `C×R` | `cols > 0 && rows > 0` | 文本，不伪造 80×24 |
+| encoding | 非空 | Host 文本 |
+| backend | 非空 | Host 文本（如 `native SSH`） |
+
+- 只有状态 chip 的读取，**没有**触发同步输入/日志的 UI（未迁）；不要从 chip 推断“可操作”。
+- 状态栏文字 12px 左右（`text_xs`），高 24；不换行；过长左区截断。
+- **v2 第一批状态**：SYNC/REC chips 已实现（`shell.rs::status_bar` 按 Host flag 渲染）；当前 docs 的 v2 截图未置位 SYNC/REC，**置位/清除的 E2E 截图与记录待补**（见 §14）。
+
+---
+
+## 10. About gTerm（本地弹窗）
+
+- 触发：Help > About gTerm（`ShellAction::About`）；本地 `about_visible`，**不调 Host**。
+- 形态：原生 About 工具窗（D49 full-bleed / native titlebar only）；标题 `About gTerm`（16 semibold）+ 关闭 ×；正文 `Native terminal and SFTP client.`；版本 `Version <app_version_text>`（Host 未报 → `Version not reported by the Host.`）；底部主按钮 `Close`。D50 起不再显示 Slint fallback 说明（当前版本 GPUI-only）。
+- 关闭：`Close` 按钮、标题 ×、点击遮罩、Esc → `CloseAbout`（本地）；不写 Host 状态。
+- 键盘：可见时只处理 Esc，其余吞掉；绘制在 body/status 之上、弹出菜单之下（实际 `about_overlay` 在 popup 之前渲染，但打开 About 会先关闭 popup）。
+- **v2 第一批状态**：已实现并经真实 Host 实测（Help→About 打开/关闭正常；截图 `shell-v2-about.png`，版本 `0.0.0-dev.c3cc6a8` 来自 Host）。
+
+---
+
+## 11. 关闭确认模态（Host 驱动）
+
+- 显隐：`state.close_tabs_confirm.visible`（Host `close_tabs_confirm_visible`）；不乐观隐藏——按钮发出后等 Host 投影清除。
+- 数据：`single`、`name_text`、`count`、`active_count`、`details: Vec<String>`、`note_text`；`dont_ask_again` 是 view-local（新弹窗重置，随 Confirm 发送）。
+- 文案（对齐 Slint `TextFormats`）：
+  - 标题：`single` → `Close Session`，否则 `Close Tabs`；
+  - 正文：单标签 ``Close `{name}`? Its active connection will be disconnected.``；批量 `Close {n} tab(s)  {n} of them has/have active connections and will be disconnected.`（两句之间两个空格；单复数按 count/active_count）；红色 `critical` 强调；
+  - `details` 逐条 `•`（critical 圆点 + `text_secondary` 文本）；`note_text` 非空显示；
+  - 复选 `Don't ask again`；footer：`Cancel`（次按钮）+ `Close`（`critical` 破坏性按钮）。
+- 交互（已由本机 + 独立 verifier 复测）：
+  - `Cancel` / 标题 × / Esc / 点击遮罩 → `cancel_close_tabs()`；
+  - `Close` → `confirm_close_tabs_with([dont_ask: bool])`（JSON bool，不是字符串）；
+  - 复选仅本地切换，不改 Host；未勾选时 Close 不持久化 `confirm_close_session`；
+  - **Enter 不确认**；其余按键（含可打印字符）全部吞掉，不进入终端/QC（`stop_propagation` 防 WM_CHAR）；
+  - 鼠标：卡片 `.occlude()` + `stop_propagation`；遮罩拦截点击；底层 hover 可能仍命中的已知边界见 status §4；
+  - 模态期间滚轮/终端鼠标/QC 输入失效；
+  - 单标签、批量（2 tabs：connected + QC New Tab）、QC + confirm 同屏均已验证；关闭后 Host 按 `all` 等语义重开 New Tab；`settings_confirm_close_session` 在勾选 + Close 后持久化为 `false`（实测后已恢复 true）。
+- 已知边界：全局 `Ctrl+Q` 仍触发 Quit；`dont_ask_again` 不持久化到投影；底层 hover 未完全屏蔽；`Close` 按钮的 Enter 激活被吞（设计如此）。
+
+---
+
+## 12. Quick Connect
+
+- 数据：Host 投影 `quick_connect.visible/input/error/history_enabled/rows`；`rows` 为 Recent/Saved 行（title/target/last_used/kind）；`pending_input` 是本地竞态缓冲（防 Host 回显延迟丢字符；提交/关闭/切换标签清空）。
+- 形态：覆盖 workspace 的居中卡片（宽 560；标题 `Quick Connect` + ×；输入区 36 高、accent 边框、占位 `user@host or saved session`；错误红字；`Connect` 主按钮 + 有输入时 `Clear` + 提示 `Enter to connect · Esc to close`；行列表 max-h 240 可滚动；空态区分 `History is off` 与 `No recent connections`）。
+- 键盘（QC 拥有键盘；`stop_propagation`）：
+  - 可打印字符/空格 → 追加输入（`QuickConnectInput` → `update_quick_connect_input`）；Backspace 删除；Enter → 提交（`QuickConnectSubmit` 在 view 内改写为 `QuickConnectSubmitTarget { target: 当前 input }` → `handle_quick_connect`）；Esc → `dismiss_quick_connect`；
+  - Ctrl+V → 读剪贴板、换行折成空格后追加；其他 Ctrl/Alt/Meta 组合吞掉；**Ctrl+Q 透传**全局 Quit；
+  - 死键/组合起始键（`prefer_character_input` 且非 AltGr）只消费不追加；AltGr 保留；
+  - 行点击 → `QuickConnectSubmitTarget { target: row.target }`（点击目标优先于输入框文字）；
+  - **无独立 IME commit 管线**：QC 仅 keydown 路径（composition 结果在后续 keydown 的 `key_char` 到达）；无内联 preedit。
+- 遮罩：点击只拦截、不关闭（`stop_propagation`，不 dismiss）；× 或 Esc 才关。
+- 提交后：Host 处理 `handle_quick_connect` → 新标签/连接；Host 投影决定 QC 关闭与 active tab；GPUI 不乐观切 tab。
+- 已知缺口：Saved 行点击若 Host 要求认证 → 无认证弹窗 → tab failed（status §4）。
+
+---
+
+## 13. 焦点、键盘归属与模态优先级
+
+| 优先级（高→低） | 层 | 键盘行为 | 鼠标/关闭 |
+|---|---|---|---|
+| 1 | 关闭确认 modal（Host） | 仅 Esc → `cancel_close_tabs`；Enter 与其余全部吞掉；`stop_propagation` | 遮罩/Cancel/× → cancel；Close → confirm；卡片 occlude |
+| 2 | About（本地） | Esc → 关闭；其余吞掉 | 遮罩/×/Close → 关闭 |
+| 3 | 弹出菜单 / 右键菜单 | Esc → 关闭；其余吞掉（不落到终端/QC） | 外部 scrim → 关闭；项点击 → dispatch 后关闭 |
+| 4 | Quick Connect | 输入/提交/Esc/Ctrl+V；其他命令吞掉；Ctrl+Q 透传 | 遮罩拦截不关闭；×/Esc 关闭；行点击提交 |
+| 5 | 终端 | key handler（`map_key` + `claims_keydown`）；否则 IME commit-only；Ctrl+Q 全局 | 终端鼠标选择/右键菜单/滚轮 |
+
+- 根 `on_key_down` 先按上表依次判断并 `return`；只有到第 5 层才调用终端 key handler。
+- `claims_keydown` 为真时 `stop_propagation`，避免 Windows `TranslateMessage → WM_CHAR` 二次提交；`accepts_text_input` 门禁确保 QC/modal/非终端不接 IME/平台 paste。
+- 模态期间（close confirm）不触发终端滚轮/选择/输入；QC 期间不触发终端滚轮/选择/输入。
+- **已知例外**：Ctrl+Q 是 App 级 key binding（`main.rs` 的 `Quit` action），关闭确认 modal 期间仍可触发 Quit；不是终端泄漏，但属于待修边界（status §4）。
+- 焦点：根视图 `track_focus`；GPUI 当前没有完整的 Tab 焦点链/菜单键盘导航；AccessKit 未迁。
+
+---
+
+## 14. 验收清单（主壳 v2 第一批）
+
+> 证据要求：真实 Host（`target/debug/gterm.exe --host`）+ 真实 SSH 夹具 + 当前构建的 `target/debug/gterm-ui-gpui.exe`；输入用真实窗口消息（`PostMessage`/`SendMessage` 或系统输入）；关键路径独立 verifier 复测；截图 `PrintWindow` 后裁掉不可见外圈黑边；记录 build 时间 / 配置目录 / 结果。仅单测不算 E2E 验收。
+
+### 14.0 本轮已取得证据（2026-12-19，v2 第一批）
+
+- **Build**：`target\debug\gterm-ui-gpui.exe` **10:29:03**（lead E2E）；verifier-3 第一轮 **10:41:51 / sha `31161287B20E4B33`**；修复 BUG-1/2 后最终构建 **11:09:02 / sha `C5D166116B9C706A`**（11:09 重跑 GPUI 测试仍 154 passed / 0 failed / 1 ignored）。真实 Host `target\debug\gterm.exe --host` + 真实 SSH 夹具（74×37）；隔离临时配置。
+- **已实测通过**：File→Quick Connect 打开真实 QC；View→Sessions 隐藏/恢复，终端 100×37 ↔ 74×37；终端右键 Select All→Copy 写入剪贴板 **223 字符**（原剪贴板已恢复）；标签右键菜单打开/禁用态正确；Help→About 正常；菜单间切换与 Esc 关闭正常；**gpui stderr 空、无 panic**。
+- **截图**：`crates/yshell-gpui/docs/shell-v2-{main,file-menu,tab-menu,terminal-menu,view-menu,about}.png`（1280×831，已裁不可见外框黑边，10:29–10:33）；同批原始证据在 `%TEMP%\yshell-gpui-e2e\out\v2-*.png`。v1 四张基线保留并标明。
+- **测试**：`yshell-gpui` 154 passed / 0 failed / 1 ignored；`yshell-gpui-host` 15 passed；`yshell-gpui-wire` 19 passed。GPUI 仍有 8 条编译 warning，未做 clippy `-D warnings` 门禁。
+- **verifier-3 独立复测（第一轮 10:41:51 build；第二轮 11:09:02 build）**：菜单 6 组打开/禁用/切换/外部点击/Esc、File→QC、View→Sessions/Tunnels/Focus、About（Esc/Close/×/遮罩、菜单栏与右键优先级、普通 keydown 不泄漏）、Session Duplicate/Disconnect/Reconnect、标签右键（prepare 后 Host 字段正确、非活动 tab 的 Duplicate/Disconnect/Close、确认框 Enter 不确认/Esc 取消/红色 Close 关的是右键的非活动 tab）、终端右键（无选区 Copy 禁用、Select All 223 字符、Copy 写剪贴板、Paste、Clear Terminal）、Edit Select All→Copy、Sessions 三按钮（Refresh/Expand all/Collapse all 逐项 Host 投影）、Save Active Session、普通键入+Enter 恰好一次 command、10 张截图 1280×831 无黑边、docs 链接/权威检查均通过。第一轮发现 BUG-1（popup/About 打开时 WM_CHAR/IME commit/平台 paste 写进终端）与 BUG-2（QC 打开时点菜单栏只高亮不弹 popup）；修复后第二轮通过（File/About 下 WM_CHAR x/y 不进终端、frame 不变；QC 上 File popup 500ms/1600ms 保持、popup 吞 w、Esc 只关 popup、再 Esc 关 QC、QC 输入 abc 正常；菜单/右键/Copy 回归通过；stderr 0、无残留、剪贴板恢复）。报告 `%TEMP%\verifier-3\report.md`、`report-r2.md`。  
+  **仍未覆盖**：Quit/Ctrl+Q、Full Screen、Close Others/Left/Right/All/Disconnected 逐项、Connect、Paste as Bracketed、Clear Scrollback（未造 scrollback）、SYNC/REC 置位/清除截图、浅色+非默认 accent 的 v2 截图、真实微软拼音/日文 IME 与平台 WM_PASTE、DPI、真实系统键鼠、中键/拖选回归。下方 14.1–14.7 中仍为 `[ ]` 的条目如在上段列为本轮已通过，以本段为准；其余 `[ ]` 为仍待补。
+
+### 14.1 菜单与 popup
+
+- [x] 六个顶层菜单按 `File Edit Session View Tools Help` 顺序显示；点标题打开/切换；Esc 关闭；同一时间只开一个 — 实测（10:29:03 build）。
+- [x] File→Quick Connect 打开真实 QC；View→Sessions 隐藏/恢复（100×37 ↔ 74×37）— 实测。
+- [x] Tools 全部禁用；New Session/Sessions/Settings/Edit Session/Find/Split/SFTP/Transfers 禁用 — 模型 + 截图（file/view/tab/terminal 菜单）。
+- [x] 菜单内不出现未接线的快捷键提示；`shortcut` 字段当前为空 — 截图 + 代码。
+- [ ] 点击外部空白 → 菜单关闭且不触发底层动作 — 已实现（scrim），v2 实测记录待补。
+- [ ] 菜单打开时键入字符不会进入终端 — 已实现（popup 吞键），v2 实测记录待补。
+- [ ] 每个可用项逐一点击 → 真实 Host `UiCall`/投影 — 已实测 File→QC、View→Sessions、终端 Select All→Copy；其余项同一映射，待逐项补测。
+- [x] 禁用项呈禁用态（`text_disabled`、无 hover/pointer 样式）— 截图；hint 已在模型写明缺失能力（tooltip 未接，不要求悬停可见）。点击无效由 `enabled=false`/`action=None` 保证，v2 逐项点击待补。
+- [ ] Quit → worker shutdown + 应用退出；Ctrl+Q 同效 — 代码路径存在，v2 点击/按键记录待补（v1 关窗已实测）。
+
+### 14.2 标签与右键菜单
+
+- [ ] 左键切标签/中键/关闭按钮/`+` 的 v2 逐项 E2E — v1 已验部分；v2 截图显示 SVG 图标与关闭按钮，待补点击记录。
+- [x] 标签右键打开、菜单项与禁用态正确、Host 收到 `prepare_tab_context_menu([tab_id])` — 实测（10:29:03 build）。
+- [ ] Close Others/Left/Right/All/Disconnected scope 逐项点击 — 模型单测覆盖启用条件/scope；v2 点击待补。
+- [x] New 标签不显示 Reconnect/Disconnect、已连接 tab 的 Reconnect 禁用等启用规则 — 单测 + 截图。
+- [x] Duplicate Tab → `duplicate_tab(tab_id)`；Rename/Split/Move 禁用 — verifier-3 实测 Duplicate/Disconnect/Close（非活动 tab）与禁用态通过。
+- [x] 点击外部关闭右键菜单；打开另一标签右键切换目标并再次 prepare — 已实测；注意 scrim 规则下需**两次右键**：第一次只关当前 popup，第二次才开新目标菜单并再次 prepare（verifier-3 观察，非 bug）。
+
+### 14.3 终端与终端右键
+
+- [x] 真实终端快照 1:1 显示/背景正确；QC/New 不显示旧位图 — v1/v2 截图与 E2E。
+- [x] 终端右键打开、菜单出现在指针附近、禁用态正确 — 实测（10:29:03 build）。
+- [x] Select All→Copy 写入剪贴板 223 字符（原剪贴板已恢复）— 实测；Copy 无选区禁用、Clear Scrollback 禁用、Find/Transfer Files 禁用见截图。
+- [ ] Paste / Paste as Bracketed / Clear Terminal / Clear Scrollback 的 v2 点击 → Host 投影 — 映射存在；v2 待补。
+- [ ] 菜单期间键盘不进入终端；Esc/点击外部关闭后输入恢复 — 已实现；v2 实测记录待补。
+- [x] 拖选/双击/三击/单击/auto-copy/clamp 回归 — v1 E2E（01:21 build）；v2 菜单改动未改指针路径。
+- [ ] IME commit/防双打/QC/modal 不泄漏的 v2 回归 — v1 已实测（01:21 build）；v2 待补回归。
+
+### 14.4 Sessions 工具栏与树
+
+- [ ] Refresh / Expand all / Collapse all 逐项点击 → Host 投影更新 — 已实现并接线（真实 Host 调用）；本轮证据清单未逐项记录，待补。
+- [ ] 文件夹单击/会话单击/双击激活/selected/缩进/未知行只读 — v1 行为；v2 待补回归。
+- [x] 空态真实、无假行、工具栏不遮挡/溢出 — 代码 + v2 截图（`SAVED SESSIONS` 工具栏与 SVG 图标可见）。
+
+### 14.5 状态栏 chips
+
+- [ ] SYNC/REC 置位显示、清除隐藏、目标计数、无 flag 不显示 — 已实现；当前 v2 截图未置位，置位/清除 E2E 截图待补。
+- [x] 尺寸仅在 `cols/rows>0` 时显示且与 Host 一致（v2 主图 74×37）；encoding/backend 空则隐藏 — v1/v2 截图 + 投影映射。
+- [x] 连接点颜色/连接态/target/status_text 来自 Host — v1/v2 截图与 E2E。
+
+### 14.6 About / 关闭确认 / Quick Connect
+
+- [x] About：Help→About 打开、版本来自 Host、Esc/遮罩/Close 关闭、不调 Host、键盘不泄漏 — 实测 + 截图（`shell-v2-about.png`）。
+- [ ] 关闭确认单标签/批量/QC 同屏的 v2 回归 — v1 独立 verifier 复测通过（00:46 build）；v2 待回归。
+- [ ] 关闭确认 v2 回归（菜单/标签右键 Close 系 → Host 确认模态；Enter 不确认等）— 待补。
+- [x] QC：v2 File→Quick Connect 实测打开真实 QC；v1 已实测输入/Enter/Connect/40ms 连打/行点击/空态（00:46 / 01:21 build），v2 输入回归待补。
+- [ ] 模态优先级 close confirm > About > popup > QC > terminal 的 v2 组合回归 — 逻辑保持；v2 待补。
+
+### 14.7 视觉与文档
+
+- [ ] 浅色 + 非默认 Host accent 下检查 v2 菜单/右键/About/chips/禁用态 — 主题切换 v1 已验（`shell-theme-accent.png`）；v2 截图均为深色，待补浅色/accent。
+- [x] 截图裁掉不可见窗口外圈黑边；v2 六张 + v1 四张基线已标明；v1 不冒充 v2。
+- [ ] 未验证项（真实微软拼音/日文 IME、DPI≠1、真实 AltGr、Ctrl/Shift/Alt 组合、多窗等）如实记录，不写成通过。
+
+---
+
+## 15. 明确未做 / 下一步（截至 Phase 12）
+
+- Alt 助记符、延迟 tooltip（含禁用项 hint 的悬停展示）、隐藏未实现占位项；完整快捷键表/菜单项全部接线（当前 6 个菜单快捷键 + Ctrl+F + Ctrl+Shift+S）。
+- Split Right/Down、多窗口/标签迁窗/窗口级关闭确认（标签重命名已由 Phase 10 文本提示框实现，非内联编辑）。
+- Sessions Manager / Connect All；Sessions 拖拽与搜索。（Folder Editor 已由 Phase 12 迁入 GPUI，文件夹右键 Folder Defaults… 可用。）
+- Tools 管理器均已迁移；Stage A（Phase 16）已实现 Sync Input/Quick Commands/SFTP 远端操作/Sessions Manager+Connect All/Auth 实机/Icon Browse/真实 in-flight 传输（整包验收 PASS-with-notes，已签收；首轮 BUG-A1/A3/D1/A2 修复后定向复验 PASS）；仍余：独立 OS 工具窗、D40 真实拖拽、Split/多窗/标签迁窗/窗口级关闭确认、Host 动态本地化/en-US、AccessKit、发布接入等 Stage B/C；Logging 的独立工具窗与少数边界。
+- Settings Security 管理器操作入口（Known Hosts / Private Keys / Proxies 计数仍只读；主密码 Set/Change/Remove/Reset 已由 Phase 13 实现）；Auth password-only/key-only/keyboard-interactive 实机；Remember 交互。
+- Session Editor / Folder Editor 的图标 Browse（无 rfd poller，中文 hint；自定义走文本路径）、单行末尾追加文本模型（无光标/选区/Home/End/IME preedit overlay）；Folder Editor 焦点行自动滚动跟随、Root/Session 菜单入口、独立工具窗。
+- SFTP：真实 Go SSH+SFTP 夹具已验远端列表/导航/下载/上传/冲突跳过/重命名/覆盖/属性/Chmod SETSTAT/Transfers 行/清除/逐行 remove/pause-resume-cancel 状态机；失败行 Retry/BUG-12 修复已定向复验 PASS；仍待驱动：远端 mkdir/delete/rename/edit、真正 in-flight 传输 pause/resume/cancel 与批量 on active、8 MiB 大传输、冲突取消；应用内/OS 拖放；fixture 在 `%TEMP%` 未入库。
+- 独立固定 OS 工具窗（Settings/Auth/Session Editor/Find/Logging 仍为 in-shell modal/scrim；近期过渡设计）。
+- AccessKit、完整焦点链、Host 动态 status/错误本地化、en-US 切换、Reduce motion、字体管理（Terminal Styles 管理器已由 Phase 14 迁移）、非 Windows 平台。
+- 浅色/DPI≠1/真实系统键鼠/真实微软拼音 IME；旧 Phase 4–10 截图（旧标签条布局）逐步重拍；真实拖拽与 verifier 全量复测。
+
+---
+
+## 16. Phase 4 增量（2026-12-19 11:30–12:25）
+
+> 设计史：`docs/design/design-history.md`。git 历史最后视觉是 WinUI/Fluent；用户本轮 D41/D43 覆盖视觉；D40 工具条/五面板/独立工具窗/中文/七分区 Settings/Auth 四场景等历史 IA 继续作为目标。
+
+### 16.1 D40 工具条与底部 dock
+
+- body 最左/最右各 36px **Tool Stripe**：左 `Sessions`（LeftTop）/ `SFTP`（BottomLeft）；右 `Tunnels`（RightTop）/ `Quick Commands`（RightBottom）/ `Transfers`（BottomRight）。按钮 28×28、SVG 16px；active 来自 resolved layout（`theme.accent_soft` + accent 图标）；点击 `TogglePanel(panel)` → Host `toggle_panel_visible`；Focus 模式隐藏整组工具条与 dock。
+- Bottom dock 已可渲染（SFTP/Transfers）；SFTP 打开会触发 Host 真实 SFTP 连接，测试 SSH 夹具不支持时状态显示 SFTP disconnected，面板显示占位空态（not available yet，不是 GPUI 崩溃/假数据）；注意 Host 会因 SFTP 失败把**整个 runtime session** 置 disconnected（`sftp.rs:1556-1574`），关闭 SFTP 后双击重连恢复。Quick Commands 仍空态。
+- **已移除 tab-bar 的 `Sessions / Docks / Focus` 重复开关**（Focus 仍在 View 菜单）；旧截图（tab/terminal/view/about）拍摄于 10:29 build，无工具条；`shell-v2-main.png`（12:44 单行版）、`file-menu`/`settings`/`tool-stripe-sftp` 为 12:04–12:44 build。
+- 未做：LeftBottom 槽按钮、拖拽换槽/Move to 菜单、比例拖拽/持久化、SFTP/Transfers/Quick Commands 真实内容。
+
+### 16.2 菜单快捷键 / 键盘导航 / hint footer
+
+- 已接线快捷键（菜单列只显示这些）：`Ctrl+O` Quick Connect、`Ctrl+S` Save Active Session（需 has_active_session）、`Ctrl+,` Settings、`Ctrl+B` Sessions toggle、`F5` Reconnect（需 has_active_session && !connected）、`F11` Full Screen。Ctrl+Q 仍由 App 全局 Quit binding 处理。
+- popup 打开时：↑/↓ 循环选择（跳过禁用/分隔）、Enter 激活、Esc 关闭、其它键吞掉；鼠标 hover 行更新选择；底部显示当前选中/悬停项的 `hint`（禁用原因可见）。模态（Auth > close-confirm > Settings > About > popup > QC > terminal）优先于快捷键。
+- 未做：Alt 助记符、Ctrl+N/F/L 等依赖未迁页面的快捷键、菜单隐藏未实现占位项（当前仍 disabled+hint）。
+
+### 16.3 Settings v1
+
+- File→Settings 或 `Ctrl+,`；整窗 scrim + 760×600 卡片；左导航 General / Appearance / Terminal / SFTP / Security；底部 Close / Save。
+- General：Confirm before closing tabs / Confirm before quitting / Debug logging（Host setter 立即落盘）；Language 只读。
+- Appearance：Theme mode System/Light/Dark（0/1/2，预览）；Accent 7 色块（index 0 follow system）；Font size −/+（6..=72，仅合法值）；Font family/Backup font 只读；Save 才持久化。
+- Terminal：Auto-copy on select；Middle click（Paste 0 / Do nothing 1）；Right click（Context menu 0 / Paste 1 / Do nothing 2）；Multi-line paste（Ask 0 / Paste 1 / Block 2）；Wide lines（Truncate 0 / Wrap 1）；Reset defaults（草稿，需 Save）；Scrollback 只读。
+- SFTP：Show hidden files；Conflict action（Ask 0 / Replace 1 / Skip 2 / Stop 3）；External editor（投影 options 逐项单选）；custom path 只读；状态文字。
+- Security：主密码状态 + 操作按钮（未设置→`设置主密码…`；已设置/已锁定→`更改主密码…`/`移除主密码…`/`重置主密码…`，经 Host 投影的 set/change/remove/reset 覆盖层对话框）；known hosts/private keys/proxies 计数仍只读。
+- Save：`save_settings_all` → Host 校验/落盘/关闭 appearance → `sync` 关闭本地；Close/Esc/遮罩：`close_settings_appearance` 丢弃草稿/回滚主题/关闭。失败时保持打开并跳对应 tab/显示 Host 状态；6s 超时兜底。
+- 未做：MCP / Advanced 分区（历史七分区）、字体族/滚动缓冲/自定义编辑器路径/语言编辑、Security 经理行操作入口（计数仍只读；主密码 Set/Change/Remove/Reset 已交付）；独立 1100×820/700 工具窗形态。
+
+### 16.4 Auth 弹窗
+
+- Password prompt：`password_prompt_visible` + host_text；本地遮蔽输入；Connect 空输入禁用；Enter/Connect → `submit_password([input])`；Esc/遮罩/×/Cancel → `cancel_password_prompt`。
+- Host Key：first-trust（Trust Once / Trust and Save / Cancel Connection / Copy Details）；changed（隐藏 Trust Once；critical MITM 警告；Expected/Presented；Replace and Trust / Copy Details / Cancel Connection；Enter 不信任）；Esc/遮罩/×/Cancel → `cancel_host_key_prompt`。
+- Master Password Unlock：错误 id 映射（wrong-current/not-set 等）；输入每次变化 → `update_master_password_unlock_password([text])`；Enter/Unlock 先 update 再 `submit_master_password_unlock`；Quit → `ShellAction::Quit`；Esc/遮罩/× → `dismiss_master_password_unlock`；Forgot password 暂隐藏（reset 子对话框 `settings_master_password_dialog_*` 未投影/渲染）。
+- 三模态整窗 scrim + 居中卡片（occlude/stop_propagation）、键盘全部消费；`terminal_content_accepts_keyboard` 已纳入 auth/settings/popup/about；WM_CHAR/IME/paste 不落终端。
+- 未做：`auth_prompt_*` 多方法 / Key-only / Challenge-only 四场景、ssh-agent、非末轮 Continue、reset 子对话框；独立固定 OS 工具窗形态。
+
+### 16.5 设计史核对结论
+
+- git 全历史（所有 refs/tag/stash/reflog）无 GPUI/Zed/原生标题栏/D41–D44 提交；最后视觉线为 WinUI3/Fluent 2（`9e896da`、`9622042`、`a8e4b42`），D40 六槽位工具条见 `d109769`/`panels.rs`；新 docs D40 原写反，已更正。
+- 用户本轮明确“放弃旧 UI（包括 WinUI3 设计）、直接用 GPUI 官方效果、不使用 Longbridge kit”（D41/D43），因此视觉保持中性 GPUI v2/原生标题栏；**历史 IA 仍继承**（D40 工具条/五面板、独立工具窗、中文主语言、七分区 Settings、Auth 四场景、隐藏占位、完整快捷键）。
+- 待补：i18n（当前英文硬编码）；独立工具窗（当前 in-shell modal）；Settings MCP/Advanced；Auth 四场景；D40 拖拽/持久化；菜单隐藏占位/完整快捷键；QC 回 new tab 页；按历史已交付补 Session Editor、Sessions Manager、SFTP/Transfers/Quick Commands、Find/Logging、Split/多窗等。
+
+### 16.6 Saved Sessions 行密度与 New Folder（2026-12-19 12:40–12:50）
+
+- **会话行单行**：Saved Sessions 树中 session 行从“标题 + 下一行 host”改为**一行**：标题左对齐 + `user@host:port` 以 muted 小字内联在右侧（`max_w 110` 截断）；行距约 32px（选中带约 29px；旧两行 pitch 56px）；文件夹行保持单行；提高信息密度。
+- **New Folder（根下创建）**：Sessions 面板 `SAVED SESSIONS` 工具栏下方新增 `New Folder` 按钮；点击打开本地模态（整窗 scrim + 380px 卡片）：输入框（过滤控制字符、最长 120 字符、Enter/Create 提交、Esc/Cancel/×/遮罩取消、空输入 Create 禁用；Ctrl+V 粘贴）。提交 `create_root_saved_folder([name])` → **在 Saved Sessions 根下创建文件夹**（不嵌套在已选文件夹/会话下）；Host 成功状态 `Created folder ... in the session tree root and persisted it under sessions/.`，投影刷新后出现根级文件夹（count 0）；不乐观伪造行。键盘门禁含 `folder_prompt_open`，WM_CHAR/IME/paste 不落终端。
+- E2E（12:44:17 build）：单行会话（`gpui-smoke  gpui-test@127.0...`）；New Folder 提示框；键入 `testf folder` + Enter → 根级 `testf folder`（count 0）；截图 `shell-v2-new-folder.png`、`shell-v2-sessions-oneline.png`、`shell-v2-main.png`。
+- 未做：右键 Saved Sessions 空白区菜单、文件夹内 New Folder Here、重命名/删除文件夹、拖拽；New Folder 错误态（Host 拒绝时目前仅状态栏提示，提示框关闭后需重开）。
+
+### 16.7 Saved Sessions 右键操作 + Settings 七分区（2026-12-19 12:55–13:15）
+
+- **Saved Sessions 右键**：根/空白区（New Folder / Refresh / Expand All / Collapse All；New Session 禁用）；文件夹（New Folder Here → `create_saved_folder_in_parent`；Rename → `rename_saved_folder`；Delete 确认 → `delete_saved_folder`；Expand/Collapse；New Session Here 禁用）；会话（Connect；Open in New Tab；Rename → `rename_saved_session`；Duplicate；Update from Active；Delete 确认；Edit 禁用）。先 `select_saved_session_by_id` 再调用依赖 selection 的 Host 方法（duplicate/open-in-new-tab/update-from-active/delete-selected）。
+- **本地提示框**：380px 文本提示（New Folder/New Folder Here/Rename Folder/Rename Session；明文输入、过滤控制字符、≤120、Enter/Create/Rename、Esc/Cancel/×/遮罩、空输入禁用、Ctrl+V）；440px 破坏性确认（Esc/Cancel/×/遮罩取消、Enter 不确认、红色 Delete 才提交）。`prompt_open` 纳入文本 gate；不乐观伪造行。
+- **E2E（13:07–13:11 build）**：文件夹右键、New Folder Here（`child` 在 `GPUI E2E` 下）、Rename Folder、Delete Folder、Rename Session、Duplicate Session 通过；Delete Session/Update from Active/Open in New Tab 已由 verifier-4 r3 独立验证（selection 链作用到右键 session；Enter 不确认 Delete；Update 只重写目标文件）。
+- **Settings 七分区（Phase 5 历史状态；Phase 11 已补 MCP Port/API key 输入与 Debug dir，见 §16.16）**：General / Appearance / Terminal / Security / MCP / Advanced / SFTP。MCP：Enable/Listen/View/Control/Auto-approve 立即落盘；Port 只读；API key 掩码只读 + Generate/Copy key；status kind→文案 + boundaries + host config 只读。Advanced：scrollback lines/cells −/+ 步进（100..=1,000,000 / 100,000..=100,000,000；草稿随 Save）；Reset defaults；Debug logging/Language 只读；Debug log dir 因 wire 缺字段仅脚注。未做：MCP Port/API key 文本输入、Debug log dir 绝对路径、独立 1100×820 工具窗。
+- **测试**：gpui **196 passed/0 failed/1 ignored**；wire 20；host 15；最终构建 **13:11:14**（sha `44490F22C9035BA0...`）。截图新增 `shell-v2-settings-mcp.png`、`shell-v2-settings-advanced.png`、`shell-v2-folder-menu.png`、`shell-v2-session-menu.png`、`shell-v2-delete-confirm.png`；`shell-v2-settings.png` 更新为七分区版；`shell-v2-new-folder.png` 更新为 Create 可见版。
+- **verifier-4 r3 独立复测（13:11:14 build）通过**：根/文件夹右键菜单与 hint；Open in New Tab/Update from Active/Delete Session（selection 链正确、Enter 不确认、Host 关闭被删 profile 的 tab 属预期）；MCP Enable/Listen/View/Control/Auto-approve 立即落盘、View↔Control 联动、Generate key（掩码/不泄明文）、Copy key（剪贴板 20 字符）、Enable off；Advanced 步进（10000→11000、2000000→2100000）、Save 落盘、Close 丢弃草稿、Reset defaults；19 张截图无黑边、docs 同步。**未验证/注意**：verifier-4 r3 时 `gterm-mcp-daemon.exe` 为 2026-11-27 旧构建，Enable 报 `Failed: MCP daemon exited unexpectedly`（失败态 UI 正常）；lead 已重建 daemon（13:29:21），Enable 能拉起进程，但快速检查 >10s 状态仍 `MCP enabled. Starting local endpoint…`（ready/端口占用未确认）；右键菜单 ↑/↓/Enter 本轮未点测；QC 打开时 Ctrl+, 被 QC 吞（既有设计，Esc 后可用 / File→Settings 不受影响）。
+
+---
+
+### 16.9 Phase 6：Auth 多方法提示四场景 + Session Editor v1（2026-12-19 14:45–15:15）
+
+- **Auth prompt**（`auth_prompt_*` 24 字段）：四场景 password-only / multi-method / key-only+ssh-agent / keyboard-interactive 多问题多轮；方法 chooser 仅 >1 可见方法显示；Password 本地遮蔽 buffer，逐键/提交前发完整值，本地非空决定 enabled；Public key key 列表/selected label/agent 开关（agent 时禁用 key/passphrase）/passphrase 遮蔽；Keyboard prompt（echo false 遮蔽/true 明文）、焦点 Tab/↑↓、Round N/M、Final round；**Continue/Connect 都走 `submit_auth_prompt_keyboard_round`**；Remember 只读（Host 无 toggle ui_call）、无 Browse；`has_usable_method=false` 显示 problem 且无提交；优先级 master > host-key > password prompt > auth prompt；Esc/遮罩/× → `cancel_auth_prompt`。auth-5 真实 E2E：multi-method password 错误→重试 hunter2→connected、Esc cancel；password-only/key-only/keyboard 纯单测未实机。
+- **Session Editor v1**：`view/session_editor.rs` 720×640 模态；New/Edit Session、Folder 只读、Name/Host/Port/Username、Auth method 4 段（Password/Private key/SSH agent/Keyboard-interactive）、Password 遮蔽 + stored 提示、托管 key 列表 + legacy key + passphrase、SSH agent 说明；本地校验（name/host、port、password/key、selected_key_missing）→ 全量 update + `save_editor_to_saved_session`；pending 防重复；只在 `editor_modal_visible=false` 关闭；失败/6s 超时保持打开可重试；Esc/×/遮罩/Cancel → `request_close_session_editor_modal`；dirty discard（`editor_discard_dialog_visible`）：Enter 不确认、红色 Discard、Esc/遮罩 → Cancel；键盘全消费、密码不渲染明文/aria masked/State Debug 脱敏。
+- **入口**：File→New Session（`NewSession`）；文件夹右键 New Session Here（`NewSessionHere`）；会话右键 Edit…（`EditSavedSession`：先 select 再 `load_selected_saved_session_into_editor`）；Session 菜单 Edit Session（`EditSelectedSavedSession`，has_saved_selection）。
+- **E2E**：editor-5 真实 Host+SSH：New Session 空字段 Save 禁用；键入 edtest/localhost/tester → 投影/dirty；Esc→Discard Changes?、Enter 不确认、Esc 回编辑；主编辑器 Enter→保存 `saved-session-86430916`、树/磁盘生成；Edit legacy-key 预填 + Private key 空态/legacy path/passphrase；Password 分段输入 hunter2 → 7 圆点 → Save（toml 仅 secret_key）；stored password 留空 Save 保留；Cancel/红色 Discard。lead 验证 File→New Session 与会话右键 Edit… 预填。
+- **未做/未验证**：托管 key 列表真实 E2E（夹具无 managed key）、Host 拒绝保存真实路径、Keyboard-interactive 保存、Agent 真实连接、多 key/小窗口滚动、Save & Connect/Auth Test、proxy/tunnels/login script/terminal style/icon/notes/folder 选择器；字段无光标移动/Home/End/Delete；key 列表无键盘导航。
+- **测试**：gpui **258 passed/0 failed/1 ignored**（+auth 25、+session_editor 37）；wire **22**（+2）；host 15；最终构建 **15:07:01 / sha `34C459757250BBDB...`**；截图 26 张（新增 auth-prompt*、editor-*）。
+---
+
+### 16.10 Phase 7：Find in Terminal v1 + Session Logging v1（2026-12-19 15:30–15:50）
+
+- **Find**（`view/find_dialog.rs`，31 tests）：Ctrl+F / Edit→Find… / 终端右键 Find… 打开本地 in-shell modal（560px；across 500px 高可滚动）；本地 query buffer、Enter/Search→`find_in_active_terminal`、F3/Shift+F3→`select_next/previous_terminal_match`、Next/Previous 按钮、Case sensitive/Whole word/Regular expression/Search all tabs 四个 setter、match count/current、error、across 行列表点击 `activate_terminal_find_across_match([i])`；Esc/遮罩/×/Close 本地关闭；pending 防旧 echo 回退；键盘全消费。E2E（15:41:14 build）：Ctrl+F、gpui→3 matches·1/3、F3→2/3、Esc；未 E2E：across 列表/regex error/大小写/整词/Ctrl+V/遮罩/不泄漏。v1 未做：独立 modeless Xshell 工具窗、输入即搜、光标移动、across 自动滚动、搜索历史、regex 帮助、IME preedit。
+- **Logging**（`view/logging_dialog.rs`，32 tests）：Tools→Logging…（OpenLogging→`open_logging_dialog`）、终端右键 Start/Stop Logging（`terminal_logging_start/stop`，按 ShellFlags）；600px modal：Directory/File name 本地 buffer、错误、file_exists 提示+Overwrite、Sanitized/Raw、Timestamp、Record input+确认、Start（directory→file_name→options→start）/Stop、Cancel/Close/Esc/遮罩→`close_logging_dialog`；`set_logging_dialog_options` 5 bool 顺序；Start/Stop pending 禁关闭/8s 超时/错误内联；Open File/Folder 未接（无 Host ui_call）。E2E（15:41:14 build）：`call open_logging_dialog`→卡片；Enter Start→logging=true/日志文件生成；`terminal_logging_stop`→logging=false；logging-6 另测 Tab 切字段/追加/Backspace/非法文件名错误。未 E2E：菜单/右键点击、覆盖确认、Raw、Record input、Stop 视图、Cancel/Esc/遮罩按钮、path error。
+- **测试**：gpui **321 passed/0 failed/1 ignored**（258→321：find +31、logging +32）；wire **24**（22→24）；host 15；fmt 通过。最终构建 **15:46:34 / sha `97C7A8417F89D839...`**；截图 **29** 张（新增 find、find-result、logging）。
+---
+
+### 16.11 Phase 7 独立验证补充 + Phase 8 i18n v1（2026-12-19 17:15–17:50）
+
+- **Phase 7 验证**：verifier-4 r5 与 verifier-5 接续独立验证，均因 QUOTA 中断（无最终报告）；证据 `%TEMP%\verifier-4\r5-*.json`/`shots-r5\`、`%TEMP%\verifier-5\p-*.json`/`shots\`。Find：Ctrl+F、gpui 3 matches、F3/Shift+F3、Next/Prev、Case/Whole/regex error、across 开关与行点击、Esc/×/Close/遮罩、输入不泄漏。Logging：Tools/上下文 Start/Stop、Start/Stop 主链路、日志落盘、Stop 视图、Raw/Timestamp/Record+确认/Start 门禁、Esc/×/Cancel/遮罩、非法文件名。仍未 E2E：Find Ctrl+V/IME/跨 tab across 自动退出；Logging file_exists 真实覆盖、path error、Stop 失败/超时、Open File/Folder（未接）、浅色/小窗滚动。verifier 的残留进程已停，剪贴板/日志已恢复；Phase 7 后续终端菜单与 i18n 为 lead 自测。
+- **i18n 基础设施**：`view/i18n.rs`；zh-CN `.po` 1229 条静态表（ordinal 排序 + binary search）+ `EXTRA` ~130 条 GPUI-only（菜单/按钮/空态/提示）；`t(en: &'static str) -> &'static str` 未知回退英文；3 tests。`settings_language_text` 未接切换，当前固定 zh-CN。
+- **已接中文**：菜单栏；顶部菜单/右键菜单 label+hint+禁用原因（`popup_layer` `t()`，菜单模型与测试不变）；`primary_button/critical_button/secondary_button/dynamic_secondary_button` 的 label/aria；dock 面板标题、Saved Sessions 工具栏、dock 空态、Quick Connect/About 标题。E2E（17:45:21 build）：File 菜单（新建会话…/会话管理器…/快速连接/保存活动会话/设置…/退出 + 中文 hint）；View 菜单（会话/隧道/文件传输（SFTP）/传输/向右分屏/向下分屏/全屏/专注模式 + 中文 hint）；面板 会话/隧道、已保存会话、新建文件夹、添加隧道（`shell-v2-i18n-file.png`、`i18n-view.png`）。
+- **未完成**：Settings/Auth/Editor/Find/Logging 卡片正文英文；状态栏 connected/Idle、Host 动态 status_text、部分 aria/tooltip 英文；无 en-US 切换；无独立 OS 工具窗。
+- **测试/构建**：gpui **324 passed/0 failed/1 ignored**（+3 i18n）；wire 24；host 15；最终构建 **17:45:21 / sha `E30277A443CB113E...`**；截图 **31** 张。
+- **团队清理**：所有 teammate 已 inactive（running=0）；verifier-4/5 QUOTA 中断；runtime 无删除已完成 agent 的 API，故不占用并发/不再运行；残留测试进程已停。后续由 lead 直接实现与自测。
+---
+
+### 16.12 Phase 9：i18n 静态 UI 完成 + 终端右键 Copy Current Line / Copy Screen / Select Screen（2026-12-19 18:00–18:35）
+
+- 并行 workmate：i18n-settings-6（Settings 99 条本地 tr + 57 catalog）、i18n-auth-editor-6（Auth 17 + Editor 28 本地 tr）、i18n-shell-6（Shell 28 本地 tr + 状态栏/关闭确认/QC/About/提示框模板）；lead 负责 i18n 基础设施、Find/Logging 本地化、菜单复制项、集成与统一验收。所有成员均已 inactive。
+- **i18n 静态 UI 完成**：菜单/按钮/面板标题/状态栏（已连接/连接中/等待中/失败/已断开、同步、● 录制）/QC/About/提示框/关闭确认/Settings 七分区/Auth 四场景/Session Editor/Find/Logging 全部中文；`view/i18n.rs` catalog 1229 + EXTRA，Find/Logging 汇总与行计数用中文模板，Settings/Auth/Editor 本地 tr + `{0}` 模板；Host 动态数据/错误 detail/Host 行 label/路径/品牌/技术标识保留英文；固定 zh-CN、无 en-US 切换。
+- **终端右键新增**：Copy Current Line（`copy_active_terminal_current_line`）、Copy Screen（`copy_active_terminal_visible_text`）、Select Screen（`select_screen_active_terminal`）；enabled 按 has_active_session；菜单 label/hint 中文；menu 单测映射通过；真实右键点击/剪贴板/选择已由 verifier-7/8 验收（见 §16.13）。
+- **统一验收（lead）**：gpui **328 passed/0 failed/1 ignored**；wire 24；host 15；fmt 通过；构建 **18:25:24 / sha `56A34E614DB10126...`**；E2E：中文 Settings 通用页七 tabs（通用/外观/终端/安全/MCP/高级/SFTP，关闭/保存）、中文 New Session（新建会话/名称/主机/端口/用户名/认证方式：密码/私钥/SSH 代理/键盘交互/取消/保存）、中文 Session Logging（会话日志/目标位置/目录/文件名/选项/格式 净化文本/原始/时间戳/记录输入/取消/开始记录）、中文 File/View 菜单、面板 会话/隧道/已保存会话/新建文件夹/添加隧道、状态栏 已连接；截图为 `shell-v2-i18n-settings.png`、`editor.png`、`logging.png`；截图 34 张。Find 中文截图后续已取得并覆盖旧英文图（`shell-v2-find.png`/`find-result.png`：`3 个匹配 · 1/3`；34 张总数不变）。
+- **已由 verifier-7（18:25:24 build）与 verifier-8（19:25:40 build）统一验收**：中文覆盖/残留、终端右键三项真实点击/剪贴板/选择、回归菜单/终端键入/Settings 保存关闭/Auth/Editor/Find/Logging 入口与门禁、截图/文档。
+### 16.13 Phase 9 验收修复：BUG-7-1 + i18n 残留 + 最终构建（2026-12-19 19:00–19:30）
+
+- verifier-7 统一独立验收（18:25:24 build）通过 i18n（高覆盖，无乱码/截断/溢出）、Select Screen、回归；发现 **BUG-7-1 P1**：Copy Current Line / Copy Screen 只更新 Host mirror、不写 OS 剪贴板。lead 修复：`host_worker.rs` `HostCommand::CopyCurrentLine/CopyVisibleText` + `copy_selection_with` 回读 `terminal_clipboard_text` → `HostEvent::Clipboard`；`main.rs` 拦截对应 `HostUiCall` 走新命令。19:18:42 实测 OS 剪贴板 17 字符/259 字符（Host 223 + CRLF）。Settings 外观/SFTP footer 与 Security `Not set/Set` 中文收口（`settings_status_display`，未知 Host 错误原文保留）。实际中文右键 label：复制屏幕内容/选择屏幕；补截图 `shell-v2-terminal-menu.png`。
+- 最终构建 **19:25:40 / sha `5F3EAB0E4E343474...`**；gpui **328 passed/0 failed/1 ignored**；wire 24；host 15；fmt 通过；截图 **34** 张；verifier-8 复验通过（report `%TEMP%\verifier-8\report.md`）。保留英文：Host 动态 status/错误 detail/Host 行 label/路径/品牌/技术标识；无 en-US 切换；无独立 OS 工具窗。
+---
+
+### 16.14 Phase 10：Tab rename + D40 六槽位真实渲染/面板菜单移动/持久化（2026-12-19 20:40–21:14，workmate tab-panel-7 + lead 文档 + verifier-9）
+
+- **Tab rename**（`rename_tab([tab_id,title])`）：tab 右键「重命名…」启用（hint "Rename this tab."）→ 共享 380px `TextPrompt`（`TextPromptKind::RenameTab{id}`；标题 重命名标签页/副标题 重命名此标签页。/placeholder 标签页标题/初值=当前标题；Enter→重命名、Esc/Cancel/×/遮罩、≤120/控制字符/Ctrl+V）→ `HostUiCall rename_tab([id,trimmed])`；不乐观改标题。E2E：smoke2→renamed（`Renamed tab to renamed.`、Host `tab-...:renamed`）；最终 build smoke2→final。**verifier-9 独立复核通过**：补测 Esc/Cancel/×/遮罩、清空与空白 Enter 不提交、控制字符、Ctrl+V（含 CJK/✅）、≤120 截断、CJK 标题提交、Enter 前不乐观；仅真实 IME 标题未测。
+- **D40 六槽位**：`terminal_frame` 映射 Host `layout.stripe_buttons[]`（panel_id/slot/active）→ `ShellState.panel_slots`；`DockLayout::for_state` 有 Host slots 时按六槽位（left_top/left_bottom/bottom_left/right_top/right_bottom/bottom_right）生成左/右/底 dock、共享槽位仅 active 渲染；tool stripe 图标按槽位归属左右条 + active 取 Host；无 stripe_buttons 回退旧固定槽位（旧单测全绿）；侧栏/右 dock/TogglePanel/View/Session checkmark 用有效槽位/active。
+- **面板菜单**：`PopupMenu::Panel` + `build_panel_context_menu`；stripe 右键 + dock 面板标题栏右键；Move to Left/Right/Bottom、Move to Left Top/Left Bottom/Bottom Left/Right Top/Right Bottom/Bottom Right、Collapse/Expand（`collapse-toggle`，label 随 Host active）、Hide（inactive 时禁用）；每项 `HostUiCall panel_action([host_id, action])`；不乐观；左键 TogglePanel 保持。
+- **E2E（20:32:35 build；`%TEMP%\tab-panel-7\report.md`，31 截图）**：Tunnels 移到左侧（左 dock、Sessions 隐藏、terminal 94×37、config active_slots.left_top=tunnels）→右侧→底部（bottom dock、左底角 Tunnels active、SFTP 上方、terminal 120×23）→右上；Sessions 折叠/展开/移右；**重启 Host+GPUI 后 Sessions 仍在右侧**；再移回左上；Tunnels 隐藏/展开、Sessions 折叠/展开；标题栏右键/Esc；左键 TogglePanel；SFTP 在 bottom dock 空态；最后 config.toml 与备份逐字节一致。未 E2E：移左底/右下/右底与其他面板菜单移动（单测 action/args）；Panel popup ↑↓/Enter/外部点击（复用 popup）；**真实拖拽未实现**。
+- **测试/构建**：gpui **340 passed/0 failed/1 ignored**（+12：menu 4、state 5、shell 2、terminal_frame 1）；wire 24；host 15；fmt 通过；最终 **20:32:35 / sha `AF037C5C40CA8517...`**；截图 **41** 张（+tab-rename-menu/prompt/renamed、panel-menu/moved-left/moved-bottom/persisted）。
+- **verifier-9 独立验收（20:32:35 build，报告 `%TEMP%\verifier-9\report.md`，PASS）**：Tab rename 真实右键/提示框/取消/Ctrl+V/CJK/≤120/控制字符/Enter 前不乐观；D40 面板菜单（stripe 与标题栏两种入口）、Tunnels 左/右/底/右上/左顶、Sessions 右→重启仍右→左、展开/折叠/隐藏、左键 TogglePanel、重启持久化、config 逐字节恢复、SFTP bottom dock 空态；回归终端键入恰好一次/Copy Current Line/Copy Screen/Settings 保存关闭/Saved Sessions/New Folder/Find/Editor/Logging/close-confirm 入口；stderr 0、无残留、剪贴板精确恢复。未测：真实拖拽、1 个低风险 slot 路径（单测覆盖）、真实 IME、SFTP 子系统。
+
+### 16.15 用户纠正：标签条归属 workspace 列（2026-12-19 22:40）
+
+- 原实现把 `tab_strip` 作为 root 子节点放在 `body` 之前：标签条横跨整个窗口，压在左右 Dock 之上，用户指出“tab 栏做错位置了，入侵到 PANE 的地方了”。
+- 修正：菜单栏仍全宽；`tab_strip` 移入中间 `workspace-column`，位于 `workspace` 之前；左右 Dock 从菜单栏下方通高到状态栏，底部 Dock 仍夹在 workspace 下方。与历史 IA（Workspace = TabBar + active content；每叶自有 TabBar）一致；`docs-old` 仅作历史参考。
+- 单测 `yshell-gpui` 439 passed；新构建 23:44:10 lead 真实 Host+SSH 截图/命中已验证；**verifier-10 独立验收 PASS**：像素几何（标签条只占中间列）、旧行真实点击/Dock ×/右键菜单/stripe/`+`/tab 选择+右键重命名、终端 66×37 与键入恰好一次均通过（`%TEMP%\verifier-10\report.md`）。
+
+### 16.16 Phase 11：标签条归位 + Settings MCP 文本输入 + Session Editor 高级六分区 + SFTP/Transfers 真实面板（2026-12-19 22:35–23:45，lead + wire-9 + editor-9 + sftp-9 + settings-9；verifier-10/11 独立验收 + verifier-11 定向复验）
+
+- **构建/测试**：`gterm-ui-gpui.exe` **2026-12-19 23:44:10 / 582,774,381 B / sha `1665EE424442C5E611E85B7B62EAF148F2DCA81531DBEC9F9E292253D6C2E732`**（BUG 修复未改 GPUI）；Host `gterm.exe` **2026-12-20 03:02:36 / 1,200,808,995 B / sha `41A2B5047207BDECF72F77BDD19B71F7525F0A989840BC44C0711D079448727E`**（含 BUG-11-1/2 修复）；`gterm-mcp-daemon.exe` 03:02:37 / sha `E50E0D0B…`；gpui **439 passed / 0 failed / 1 ignored**、wire **28**、gpui-host 15、fmt 干净；Host `cargo check -p yshell-app` 通过、`runtime::ssh_config::tests` 2 passed、`runtime::editor` 10 passed / 1 与本轮无关既有失败（`login_keys_expand_control_and_alt_modifiers`，Shift+Tab 期望 tab vs 实际 backtab）。截图 **49** 张（+8、替换 main/file-menu/settings-mcp/settings-advanced）。
+- **标签条位置**：`render` 不再 root child `tab_strip`；`workspace-column` 先 `tab_strip` 后 `workspace`；左/右 Dock 从菜单栏下方通高。lead 真实 Host+SSH E2E：首屏 QC 与连接后 66×37 终端均正确（`shell-v2-main.png`、`shell-v2-file-menu.png`）；**verifier-10 PASS**：像素几何 y=61..93 标签条只 x=296..963、底边框 y=94 只 x=295..964，左右 Dock 同 y 仍为 Dock 背景/标题栏；真实点击左/右标题 × 隐藏恢复、旧行空白无副作用、标题与 stripe 右键 D40 菜单、`+`(455,76)、tab 选择、右键重命名 `renamed`、终端 66×37/键入恰好一次；无泄漏。
+- **Settings**：MCP Port 本地校验（数字≤5、1..=65535）→ Enter/应用 `update_mcp_port`；API key 显式 masked 编辑/清除 → `update_mcp_api_key`（不渲染已存 key，Debug/aria 脱敏）；Advanced 显示 `settings_debug_log_dir_text` 真实只读目录；`settings-mcp.png`、`settings-mcp-key.png`、`settings-advanced.png` 已更新。lead E2E：端口 57402 Enter 落盘；API key 6 圆点→`abc123` 落盘→“已配置（隐藏）”；Advanced 真实 `...\config\logs`。**verifier-10 PASS**：字母/控制字符过滤、空/0/70000 红字且无 Host 调用、57422 Enter / 57423 Apply 落盘（前不乐观）、Ctrl+V `57a422`→`57422`、API key masked 16 圆点/空校验/取消/保存/清除、启用后 Generate/Copy、Save 不提交草稿、Close/Esc 丢弃、重开回原值、无明文日志/无泄漏。未构造：Settings 6s 超时与 Host error 注入（单测覆盖）。
+- **Session Editor**：六分区（通用/认证/登录脚本/代理/隧道/外观）；继承/父摘要；代理选项；隧道与登录脚本列表 + Host 投影子对话框 + 增删改复制排序/校验；三态外观字段（`editor_theme_field_action`/`update_editor_theme_field`）、配色方案、字体、图标预设/自定义文本/reset、Notes、Reset all；Test Connection；Save and Connect；dirty-discard + 键盘优先级 + 子对话框 Esc；图标 Browse 禁用以中文 hint（无 rfd poller）。Host `dialog_dispatch.rs` 增 5 个 UI-call 转发（调用既有 runtime 方法）。lead E2E：六分区/添隧道子对话框/放弃更改确认渲染；`shell-v2-editor-*.png` 5 张。**verifier-10 UI PASS**：两条入口、六分区、继承、隧道 local/remote/dynamic + 填值/编辑/复制/删除/清空、登录脚本 keys/wait 添加/编辑/复制/上下移/删除、三态/配色/字族/字号/回滚行/图标预设+自定义+reset/Notes、Auth Test 红失败横幅无伪造（smoke2 测试连接失败但 Save & Connect 同会话成功 → 见下边界）、Save & Connect 实连 fixture 66×37 body 223、dirty-discard Enter 不确认/Cancel/Esc/Discard 不写盘。**verifier-11 持久化 PASS**：新会话 `p11-verify` 密码 masked + secret_key only、3 隧道、Keys+Wait 登录脚本、代理 `Verify SOCKS` 托管重载、Tokyo Night/Consolas 17/backup font、icon server、notes 全落盘；重开预填；Auth Test success 真 `auth_ok(password)`；Save & Connect 真连接（74×35、主题/字体实际生效、登录脚本发 `hello`）、tunnels 面板 3 行；dirty-discard TOML 字节不变。**BUG-11-1**（Auth Test 启动摘要显示原始 ANSI）与 **BUG-11-2**（未显式 tri-state 保存重开变 explicit）已修 Host 并定向复验 PASS（见下）。
+- **SFTP/Transfers**：新 `view/sftp_panel.rs`、`view/transfers_panel.rs`；`ShellState::{sftp,transfers}` 从 wire 145 字段/8 新结构映射；SFTP 双栏本地/远程、导航/选择/排序/隐藏/刷新/上传下载（ask）/冲突/属性/Chmod；Transfers 真实行/进度/逐行/批量；`dock_focus` 键盘归属与滚轮边界；View/终端右键条目启用，Ctrl+Shift+S；真实空态“暂无传输任务”。lead E2E：SFTP 打开显示真实本地 Downloads 4 项、远程断开真实状态与中文禁用原因；Transfers 分栏空态；`shell-v2-sftp-panel.png`、`shell-v2-transfers-panel.png`。**verifier-11 PASS**：真实本地栏内容与磁盘一致（4 项）、父级 34 项/Users crumb、Home、隐藏切换 34↔54、排序升/降、滚轮、点击+Down 选择、折叠/展开；远端真实 `session-sftp-transport-closed`/`sync-disconnected`/`sftp_rows=[]`/`sftp_available=false`；禁用按钮点击无效果、无伪行/伪成功；关闭恢复 66×37/config；双击 saved 重连同 tab；无泄漏。Transfers 真实空态/计数 0/全部禁用不伪造/关闭。**边界**：夹具无 SFTP 子系统，真实远端列表/上传下载/冲突/属性/Chmod/传输进度仅单测+映射；非默认代理仅持久化/重载实测（未跑 SOCKS 服务）。`transfer_drawer_expanded` 为 Host show-only，关闭 Transfers 后保持 true 但 GPUI 不渲染。
+- **wire**：`projection.rs` 新 145 字段/8 结构（Session Editor 高级、SFTP/local、Transfers、conflict/properties/chmod、clipboard、`settings_debug_log_dir_text`），`lib.rs` re-export；wire tests 28（+4）。
+- **验收**：Phase 10 verifier-9 通过；**Phase 11 verifier-10（task-5）与 verifier-11（task-6）独立验收均 PASS-with-notes**（`%TEMP%\verifier-10\report.md`、`%TEMP%\verifier-11\report.md`）；两处低风险发现已完成：
+  - **BUG-11-1**：Host `runtime/ssh_config.rs` 对 Auth Test startup snippet 剥离 ANSI/控制序列（含 2 单测）；定向复验：projection `editor_auth_test_startup_text` 91 字符洁净夹具横幅、startup/status 无 ESC/`[1;36m`/`[0m`/控制字符、截图绿色成功横幅；`report-fixes.md` PASS。
+  - **BUG-11-2**：Host `ThemeDraft::from_resolved` 将 own 值等于 resolved 父值的字段视为 inherit；`SessionThemeDraft::new` 的 scrollback explicit 仅当 own != parent；定向复验：保存前 `scrollback_lines` explicit 20000 / `scrollback_max_cells` inherit 2000000 / `font_family`/`backup_font` inherit，保存重开后保持同样状态，scheme/size 仍 explicit；Save & Connect 回归 PASS（66×35、login script `hello` 执行、无 stderr/panic）；`report-fixes.md` PASS。
+  - 两处修复后 Host 重建为 2026-12-20 08:51:00 / EF20520B…，GPUI 二进制未变；AUTH Test 在 smoke2 与 p11-verify 结果差异按 Host auth-test/夹具边界记录（p11-verify 新密码会话 Auth Test success；smoke2 旧密钥会话测试失败但 Save & Connect 成功，GPUI 仅如实渲染投影）。
+
+### 16.17 Phase 12（历史）：Auth Forgot→Reset + Folder Editor + 真实 SFTP 夹具 E2E（2026-12-20 01:20–03:20，lead + wire-10 + auth-reset-10 + folder-editor-10 + sftp-fixture-10；verifier-10/11 独立验收 PASS-with-notes + 定向复验 PASS）
+
+- **Phase 12 验收构建（历史，已被 Phase 13 取代）**：GPUI `gterm-ui-gpui.exe` **2026-12-20 03:00:54 / 585,133,460 B / sha `69D9AB15474057FD76D6D3D90A20E5D5A06F41ADB691807BE5AD1BC662C2C2C6`**（警告文案修正后重建；当前构建见 §16.18）；Host `gterm.exe` **2026-12-20 03:02:36 / 1,200,808,995 B / sha `41A2B5047207BDECF72F77BDD19B71F7525F0A989840BC44C0711D079448727E`**（含 BUG-12-1/2/3 修复，与 Phase 13 同一 Host）；`gterm-mcp-daemon.exe` 03:02:37 / sha `E50E0D0BE85BA7D75F651BE763320594D074F5F0F41293D94FF37EEFA641B11B`。测试（Phase 12 当时）：gpui **471 passed / 0 failed / 1 ignored**；wire **31 passed**（26 projection + 5 terminal）；gpui-host **15**；Host `runtime::transfer` 9 / `runtime::sftp_ops` 3；截图 **56** 张（Phase 12 新增 auth-master-reset、folder-editor、folder-editor-saved、sftp-downloaded、sftp-conflict、sftp-properties、sftp-chmod；替换 sftp-panel/transfers-panel；auth-master-reset 已重拍新文案）。
+- **Auth Forgot→Reset（auth-reset-10；仅 `auth_dialogs.rs`）**：master unlock 卡片新增「忘记密码？」（id `auth-master-unlock-forgot`，aria `重置主密码`）→ `HostUiCall forgot_master_password`；投影 `settings_master_password_dialog_*` 5 字段映射；`kind_text=="reset"` 激活，其余 set/change/remove/空/未知只读忽略（不消费键/不提交）。Reset 确认卡为最高优先级 auth 卡：`重置主密码？` + 红色警告 **「重置将清除所有已保存的机密（如密码和口令），并移除主密码；会话、密钥条目和设置仍保留。此操作无法撤销。」** + 红色 `重置`（aria 清除所有已保存机密）/`取消`；无输入、无 secret 渲染。确认 → `submit_master_password_dialog([])`；取消/×/Esc/遮罩/`取消` → `close_master_password_dialog([])`，只取消 reset、保留 unlock 之下；**Enter/Space/字符/Ctrl+V/Tab/方向键全部消费且绝不确认**（`enter_actions` 为空）；pending 防重复 + 6s 超时 + Host error id（wrong-current/not-set/too-short/mismatch/current-required）中文化/未知透传/worker 错误 `submit_master_password_dialog: …`。lead 真实 E2E：启动显示 unlock+忘记密码；点击→reset 确认卡；Enter 后卡逐像素不变（sha 相同）；Esc 回 unlock；重新 Forgot→红按钮→`master-password.json` 被移除、unlock/reset 关闭、QC 恢复、状态 `Saved the master password setting.`；无 stderr/panic；新警告文案截图为 `shell-v2-auth-master-reset.png`（重拍）。**verifier-10 独立验收 PASS-with-notes**：Enter 后截图逐像素不变；字母/WM_CHAR/Ctrl+V/方向键无泄漏；Esc、取消、×、遮罩只关 reset（unlock 仍在、master sha 不变）；红重置→`master-password.json` 删除、reset/unlock 关、`set=false/locked=false`、status `Saved the master password setting.` kind master-password-reset、config/known_hosts/2 session 文件哈希不变、重启不再解锁；错误密码红框 `主密码不正确，请重试。`、正确密码按钮/Enter 解锁通过。**发现原警告称「清除会话和密钥」与 Host 实际不符**→改为当前准确文案；verifier-10 定向复验 PASS（report-fixes-phase12.md）。auth 模块 59 tests。
+- **Folder Editor（folder-editor-10；新 `view/folder_editor.rs` + state/terminal_frame/menu/shell）**：文件夹右键新增启用 `编辑文件夹默认值…`（`EditFolderDefaults { folder_id }` → Host `open_folder_editor([folder_id])`；Root/Session 不显示，Host 拒绝非 folder）。760×640 in-shell modal（Role::Dialog）：header 编辑文件夹 + folder name/path + ×；body 可滚动三组 外观/终端/日志（Heading + Host hint + 三态行：label、继承/显式/重置 segmented、来源行、色板、hint、choice chevrons；显式 text/number 输入；logging enabled/format/directory）；footer 全部重置/关闭/保存 + 内联状态/错误。Host 调用：`apply_folder_editor_field_action([key,"inherit"|"explicit"|"reset"])`（choice 行 Inherit→Explicit 走 `folder_editor_field_selected([key, selected])` 而不是通用显式，避免显示名误作 scheme id；chevron/箭头按投影 index）、`update_folder_editor_field([key, full_value])`、`folder_editor_field_toggled([key])`、`reset_all_folder_editor`、`save_folder_editor`、`close_folder_editor`。Save pending/错误/6s 超时、只在投影 `folder_editor_visible=false` 关闭；本地文本草稿防回显回滚；Esc/×/关闭/遮罩取消（pending 时 inert）。键盘：Tab/Shift+Tab 行→Reset All→Close→Save；←→/↑↓ cycle；Space 切换/输入/按钮；Enter 从行 Save、Close 按钮关闭、Reset All 焦点忽略；Ctrl+V 仅显式文本；所有键消费含 Ctrl+Q；terminal IME/paste/scroll/popup 门禁；overlay 在 Auth 下、Session Editor/Find/Logging/SFTP 子对话框上；键优先级 Auth > Folder Editor > Session Editor > Find > Logging > SFTP subdialogs > close-tabs > Settings > prompts > About > popup > QC > docks > terminal。lead 真实 E2E：右键 GPUI E2E 文件夹→编辑文件夹默认值→模态显示 3 组/继承来源/色板；字号 显式→清空输入 `18`→Save→`.folder.toml` `font_size=18`（其他值 materialized）、关闭、状态 `Saved folder defaults for `GPUI E2E`.`；重开显示字号显式 18、配色/字体族继承；`shell-v2-folder-editor.png`、`folder-editor-saved.png`。**verifier-10 独立验收 PASS-with-notes**：字号 18、配色 afterglow（显式→右 chevron，sel=0）、logging enabled/raw/directory `C:/logs/p12` 落盘、重开全预填；全部重置→保存回仅 id；关闭/Esc/×/遮罩不保存（TOML 哈希不变）；Root/Session 无 Folder Defaults；终端 z+Enter 恰好一次；**组语义（非 bug）**：终端任一字段显式保存后同组 `scrollback_lines/max_cells` materialize 为 explicit 10000/2000000，而 appearance 配色/字族/备用字体仍 inherit；文档不得写成“所有其他字段 inherit”。限制：焦点行不自动滚动跟随；append/Backspace 文本；无 IME preedit；choice 用 chevrons 非下拉；未测 pending/6s 超时/Host 错误注入/OS keychain 条目/键盘全表。
+- **真实 SFTP 夹具（sftp-fixture-10，task-9；仅 `%TEMP%\sftp-fixture-10` 未入库）**：Go 1.26 + `golang.org/x/crypto/ssh` + `github.com/pkg/sftp` v1.13.13 RequestServer；监听 127.0.0.1:57501，用户 gpui-test / hunter2（也接受测试 pubkey）；持久化 shell/PTY fixture + subsystem `sftp`，root=`root\`、localdir=`localdir\`，server.log JSONL；host key fingerprint `SHA256:HwKtzq78MLi+9cFo8PGPuqlZlxIMOrUmIS+4GVzRqVA`。**verifier-11 在新构建（02:11:09）上独立复测 PASS**：`smoke2` pubkey 连接 66×37；SFTP 打开 ready 不断连，`/` 6 行与磁盘/`sftp_listdir /` 一致；`/data` 4 行、`/upload` 空、root crumb；下载 notes/readme SHA 一致；上传 local notes v2 52B → `/upload/notes.txt` SHA 一致；冲突 **跳过**无写入但旧 Bug 生成 completed 0B（BUG-12-1）；**重命名** → `notes (1).txt` 52B，服务器日志 `sftp_open /upload/notes (1).txt`，原文件保留（旧 Bug 传输行目标仍显示 `/upload/notes.txt`，BUG-12-3）；local v3 60B **覆盖** → notes.txt 60B SHA 一致、renamed sibling 保留、transfer completed 100%；属性 60B/666/修改时间、Esc；Chmod 666→660 → `sftp_setstat perm=0660`（Windows os.Chmod 仅映射只读位，列表仍 666）；关闭/重开 SFTP 保持 connected 并重载 `/upload` 2 行；关闭 Transfers→66×23，关闭 SFTP→66×37；无终端键盘泄漏。**Transfers**：真实 9 行（6 completed 含 skip-zero、3 failed conflict 带错误），逐行 remove completed→total 9→8，清除已完成→`Cleared 5 completed transfer(s).` total→3，remove cancelled→2 failed；在 retry-stuck 行上 pause→paused、resume→running、cancel→cancelled 状态机响应正确；**失败行 Retry 旧实现只翻队列为 running 0 B、不提交 worker**（BUG-12-2，中）；均已被 lead 在 Host 修复（见下）。
+- **验收**：Phase 11 verifier-10/11 PASS-with-notes + 定向复验 PASS（`%TEMP%\verifier-10\report.md`、`verifier-11\report.md`、`report-fixes.md`）。**Phase 12 verifier-10（task-12）PASS-with-notes**（`%TEMP%\verifier-10\report-phase12.md`）：Auth Reset Enter 不确认/取消路径/重置实际文件效果/重启/错误&正确密码回归、Folder Editor 落盘/重开/重置/取消/菜单/无泄漏、回归通过；发现警告文案夸大→lead 修正，定向复验 PASS。**verifier-11（task-13）PASS-with-notes + BUG-12-1/2/3**（`%TEMP%\verifier-11\report-phase12.md`）：真实 SFTP/Transfers 核心通过。**BUG-12 修复（Host；lead）**：`runtime/transfer.rs` `retry_sftp_transfer` 使用 worker handle 保留的 `SftpJobSpec` 重新提交同一 id 并精确标 Running（无 spec → `transfer-retry-unavailable` 保持 failed）；`sftp_ops.rs` Failed 保留 spec、非 failed forget；`queue_task_state_for_report` 将 completed=0/failed 空/skipped>0 判 Cancelled（跳过不生成 completed 0B）；`TreeTransferReport.actual_destination` 单文件 Rename 写实际目标，`apply_sftp_tree_report` 回写 `task.destination_path`、Completed 摘要/状态用实际路径。`runtime::transfer` 9 tests（+retry_without retained spec/skip/actual destination）。定向复验由 verifier-11 在 08:51:00 Host 上进行中。wire 新增 5 master dialog + 10 folder_editor 字段（wire-10；wire tests 28→31）；无 commit。
+
+### 16.18 Phase 13（历史）：Known Hosts 管理器 + Settings Security 主密码 Set/Change/Remove/Reset（2026-12-20 03:20–04:10，lead + wire-11 + security-11 + known-hosts-11；verifier-10/11 独立验收 PASS（report-phase13.md））
+
+- **Phase 13 验收构建（历史，已被 Phase 14 新构建取代，见 §16.19）**：GPUI `gterm-ui-gpui.exe` **2026-12-20 03:58:51 / 588,065,092 B / sha `D8772D58CE805AADFB86FF018D57030F73FDE208C236AA6F64786E7368DB27DF`**；Host `gterm.exe` **2026-12-20 03:02:36 / 1,200,808,995 B / sha `41A2B5047207BDECF72F77BDD19B71F7525F0A989840BC44C0711D079448727E`**（Phase 13 未改 Host；沿用 Phase 12 修复后 Host）；`gterm-mcp-daemon.exe` 03:02:37 / sha `E50E0D0BE85BA7D75F651BE763320594D074F5F0F41293D94FF37EEFA641B11B`。测试（Phase 13 当时）：gpui **510 passed / 0 failed / 1 ignored**（+39：auth_dialogs 59→**72**，settings_dialog 34→**36**，新 host_keys_dialog **23**，terminal_frame +1）；wire **32 passed**（27 projection + 5 terminal；+1 Known Hosts contract）；gpui-host **15**；Host 定向 `runtime::transfer` 9 / `runtime::sftp_ops` 3。截图 **63** 张 `shell-v2-*.png`（全部 1280×831 无黑边；Phase 13 +7）。
+- **Known Hosts manager（known-hosts-11；新 `view/host_keys_dialog.rs` + mod/state/terminal_frame/menu/shell）**：wire-11 先新增 27 个 Host 投影字段 + `HostKeyGroupData{host,port,entries[{algorithm,fingerprint,key_line}]}`（`yshell_gpui_wire::projection`，serde default，port u16）。Tools→`已知主机...` 启用 → `open_host_keys_manager`；880×640 模态：header 已知主机 + path + ×；左侧按 `host:port` 分组 + 条目（算法/指纹及 Host selected 高亮），点击 → `select_host_key([g,e])`；右侧详情（主机/端口/算法/指纹/密钥文件/已保存密钥 + `details_text` fallback）；footer 本地化 status；工具栏 添加…/编辑…/移除…/清除全部…/导入…/导出…，`N 个主机 · M 个密钥`，关闭；列表/空态/selection 容错。Add/Edit Host 投影子对话框（`hosts_add_visible/text/error/edit_mode`；每次编辑同步 full text、保存/取消精确方法）；Import（`host_keys_import_visible` + `hosts_import_path_text/error_text` + `host_keys_import_text` 镜像）与 Export（`hosts_export_visible/path/error`）子对话框同模式；只读投影/不乐观关闭。**Remove/Clear 本地 AlertDialog**：整组删除警告；Enter/Space/Tab 不确认；Esc/×/取消/遮罩零 Host 调用；仅红色 `移除`/`清除全部` 鼠标点击发 `remove_selected_host_key`/`clear_all_host_keys`；pending 防重入/6s 超时/Host error/worker 错误解析。键盘 Tab/Shift+Tab/↑↓ 跨组/Enter/Space/Esc；所有键消费含 Ctrl+V；IME/paste/scroll 门禁；优先级 **Auth > Known Hosts > Folder Editor > Session Editor > Find > Logging > SFTP 子对话框 > close-tabs > Settings > prompts > About > popup > QC > docks > terminal**；overlay 紧邻 Auth 之下。lead 真实 Host E2E：Tools→已知主机（`%TEMP%\phase13-lead`，2 组/2 密钥）→模态与 known_hosts 一致；点击 `example.test:2222` 详情/状态更新；粘贴真实 OpenSSH 公钥行 `add.example:2222 ssh-rsa AAAA… gpui-e2e-access` → Enter 提交→known_hosts.toml 新增 `[entries."add.example:2222"]`、3 组/3 密钥、新组选中、状态已添加；Remove 确认窗 Enter 前后截图 sha 相同（未确认），红按钮后磁盘无 add.example、列表更新；无 stderr。测试 23 + terminal_frame 1。**限制**：无右键菜单（工具条操作）；Import/Export 手输/粘贴路径（无 rfd Browse）；文本末尾编辑无光标/选区/Delete；无 IME preedit；legacy `host_keys_import_text` 仅镜像不展示；同一错误文案重试可能等 6s 超时；未知状态/错误 detail 保留英文。
+- **Settings Security 主密码管理（security-11；仅 auth_dialogs.rs + settings_dialog.rs）**：将 Phase 12 reset-only 确认卡泛化为 `MasterDialogKind{Set,Change,Remove,Reset}` + `MasterDialogField{Current,New,Confirm}`，Host 投影 `settings_master_password_dialog_visible/kind_text/current_visible/new_visible/error_text` 驱动；**Auth 最高优先级覆盖层**保持，unlock Forgot→Reset 保留。`set`：标题设置主密码、New+Confirm 掩码、≥8 字符/一致本地校验、提示与不可恢复警告、accent `设置`；`change`：Current+New+Confirm、辅助说明、accent `更改`；`remove`：Current + 红色警告（保留会话文件但不再受主密码保护、备用密钥、无法撤销）、红色 `移除`；`reset`：原准确警告、红色 `重置`。本地缓冲只掩码存储、绝不从投影回填明文、隐藏/换 kind/成功清零、Debug/aria/render 脱敏；所有可见字段每次编辑同步 `update_master_password_field([current|new|confirm,value])`，提交前按 Host 顺序重同步后单次 `submit_master_password_dialog`；本地校验（空 Current→current-required、New<8→too-short、不一致→mismatch，计数不 trim）错误不发 Host；Host 错误 id 中文映射（wrong-current→密码不正确。等）、未知透传、Host 优先于 timeout/worker；pending 冻结编辑/Enter/Esc/Cancel/×/遮罩，6s 超时按 kind 文案；**Set/Change Enter 提交；Remove/Reset Enter/Space 永不确认**（空动作列表）；取消/×/Esc/遮罩→`close_master_password_dialog` 仅关子对话框（底层 Settings/unlock 保留）。Settings `settings_dialog.rs` Security 页：`未设置` + `设置主密码…`；`已设置/已设置·已锁定` + `更改主密码…`/`移除主密码…`/`重置主密码…` + Host status/说明（移除保留文件 fallback key；重置删除受保护数据）；按钮经 `SettingsEdit::OpenMasterPasswordDialog` → `open_master_password_dialog([kind])`，不伪造状态不缓存主密码；经理计数仍只读（提示“管理器操作在此版本仅显示计数。”）；锁定会话按钮仍启用以匹配 Host SecurityState（Current 校验在对话框内）。lead 真实 Host E2E（`%TEMP%\phase13-security` 无 master-password 副本）：Security 未设置→点击设置→Set 对话框置顶、输入 12 字符掩码×2、Tab/Enter→`master-password.json` 创建、Settings 留开显示已设置+三按钮、状态 Saved；Change→Current+New+Confirm→fingerprint 从 3385de65116ef891 轮换到 c38e7cf6aa34ba1a、对话框关闭/Settings 保留；无明文/无 stderr。测试：auth **72**（59→72，更新 2 个旧 “non-reset 忽略” 测试为新契约）、settings **36**（34→36）。**限制**：无 pending/6s/Host error 注入实测；verifier-10 独立复测 PASS（report-phase13.md）；old helper reset ids 兼容保留，通用取消/× id 改为 `auth-master-dialog-cancel/close`。
+- **验收**：Phase 11/12 verifier-10/11 PASS-with-notes + 定向复验 PASS。**Phase 13 verifier-10（task-19：Security 四类主密码 + 生命周期 + 回归/文档）PASS**（`%TEMP%\verifier-10\report-phase13.md`：四类对话框、弱/不一致/错误 current、错误/正确口令重启解锁、Remove/Reset 确认 Enter 不确认、取消四路径、fallback 文件、无明文/无泄漏；文档旧句已由 lead 修正后复核）；**verifier-11（task-20：Known Hosts 管理器 + 回归/文档）PASS**（`%TEMP%\verifier-11\report-phase13.md`：Add/Edit/Remove/Clear/Import/Export、真实指纹/TOML 落盘、Enter/Space 不确认、无泄漏；文档旧句已修）。**未测边界**：pending/6s/Host error 注入、OS keychain 条目值、Known Hosts 的 Tab/Shift+Tab 逐项焦点与右键菜单、Import/Export rfd Browse；其余 Tools 管理器（Private Keys/Proxies/Terminal Styles）未迁。wire-11 仅改 wire 三文件；无 commit。
+
+### 16.19 Phase 14（历史）：Proxies 管理器 + Terminal Styles（主题）管理器（2026-12-20 04:35–06:35，lead + wire-12 + proxies-12 + theme-12；verifier-10/11 独立验收 + 修复定向复验 PASS；验收构建为历史，当前 Phase 15 见 §16.20）
+
+- **Phase 14 验收构建（历史，见 §16.20）**：GPUI `gterm-ui-gpui.exe` **2026-12-20 06:23:13 / 593,522,920 B / sha `4121F0745207495898690BC0B19FEF481897FEDFAEE2518C2FB871C9630119D9`**；Host `gterm.exe` **2026-12-20 06:18:23 / 1,200,808,297 B / sha `73EEB890187931A76E1F97CF212262F611D28A0E71808812239FA84CC146793A`**（含 Phase 14 修复：proxies 清引用落盘、空主题名校验）；`gterm-mcp-daemon.exe` 06:18:23 / 1,200,603,314 B / sha `2F8C1AD6AFF9DC54DF9FB30061F6F5A7F8FA634AA1DB0BD5D52F835BF0847177`。gpui **574 passed / 0 failed / 1 ignored**（proxies_dialog **34**、theme_manager_dialog **28**、auth 72、settings 36、host_keys 23 等；terminal_frame +2）；wire **35 passed**（30 projection + 5 terminal）；gpui-host **15**；Host 定向 `runtime::tests::proxies` **5** / `runtime::tests::theme` **33** passed、`runtime::transfer` 9 / `runtime::sftp_ops` 3；fmt 3 crates clean；GPUI 20 条非阻断 dead-code/unused warning。截图 **72** 张 `shell-v2-*.png`（全部 1280×831；Phase 14 +9：proxies、proxies-editor、proxies-remove、proxies-test、proxies-error、terminal-styles、terminal-styles-editor（重拍为仅取消/保存）、terminal-styles-saved、terminal-styles-delete）。
+- **Wire（wire-12）**：`proxies_*` 27 字段 + `ProxyRowData{id,name,protocol,address,username,password_stored,dns_by_proxy,used_by,selected}`；`theme_manager_*` 12 + `theme_editor_*` 9 字段 + `ThemeManagerRowData{id,name,swatches,builtin,selected,current}` + `ThemePreviewFrame{width,height,cell_width,cell_height,rgba}`（忽略 Host `TerminalFrame.surface_background`）；serde default；`proxies_editor_password_text` Host 始终空；`proxies_editor_session_seq` i32 草稿重置；-1 空选中约定；+3 tests +82 wrong-type payloads（236 total）；无 lib 根 re-export。
+- **Proxies manager（proxies-12；新 `view/proxies_dialog.rs` ~5.5k 行 + mod/state/terminal_frame/menu/shell）**：960×640 管理器 `代理` header/summary/×；真实行表（名称、协议、address、用户名、已保存密码徽标、DNS 经代理、used-by/未引用、Host selected 高亮）+ 空态 + 本地化 Host status/test result footer；工具栏 新建…/编辑…/复制/测试（`proxies_test_in_flight`→“测试中…”禁用）/移除…/关闭（Host rows/selection/test flag + 本地 pending）；行点击→`select_proxy([i32])`。编辑器 640×440（显式高度）：新建/编辑标题、名称、协议 chips SOCKS4/SOCKS4a/SOCKS5/HTTP CONNECT（点击/←→→`select_proxy_editor_protocol([i32])`）、主机（占位符 127.0.0.1 不是值）、端口 digits-only、用户名、密码仅圆点只写（`update_proxy_editor_password([full])`、无 aria 明文/Debug 脱敏、session seq 变化清零、`password_stored` 提示）、DNS 经代理 toggle、Host 错误 `proxies_editor_error_text`、`editor_save_enabled`、Save→`save_proxy_editor`、取消/×/Esc/遮罩→`cancel_proxy_editor`；full-text echo 守卫；pending 冻结/6s 超时/worker 状态；不乐观。**复制/移除**用 Host 真实两调用 `prepare_proxy_context_menu([selected_index])`→`duplicate_proxy_from_menu()`/`remove_proxy_from_menu()`，同一 pending（`Duplicate`/`RemoveRequest`）防重入/超时/错误解析；选择索引先对真实 rows 断言。**移除确认** Host 投影：`proxies_remove_confirm_visible` 红警告“移除代理配置`name`？此操作无法撤销。”+取消/red 移除；**Enter/Space/Tab/字符永不确认**，仅红按钮 click→`confirm_proxy_remove`；取消/×/Esc/遮罩→`cancel_proxy_remove`。被引用：`proxies_remove_blocked` 阻止卡（`proxies_referencing_text` + `将引用会话改为不使用代理`→`set_referencing_sessions_to_no_proxy`；取消/×/Esc/遮罩→`dismiss_proxy_remove_warning`，无红确认按钮；Host 清 blocked 后需再次点移除）。键盘 Tab/↑↓/Enter/Space/Esc、typing/Backspace/Ctrl+V、协议 ←→/chips；所有键消费；优先级 **Auth > Known Hosts > Proxies（blocked/confirm > editor > manager）> … > terminal**；IME/paste/scroll 门禁；overlay 位于 Known Hosts 下。
+  - **BUG-14-1（lead 发现，中，已修）**：初版 Duplicate 先 `begin_duplicate` 设 pending 再 `emit_pair` 判 pending → 两调用永不派发（6s“复制未完成”）；Remove 未设 pending。已改为 `proxies_button_actions` planner + 无 pending 否决的 `proxies_emit_sequence`，新增 `RemoveRequest`；+6 tests（33→34 含下述）。lead 复测：复制→2 行/`p14a copy.toml`/selected copy/`proxies-duplicated`；移除 Enter 截图不变→红移除→copy 文件/行删除/`proxies-deleted`。
+  - **BUG-14-2（lead 发现，中，已修）**：自动高度编辑器卡 footer Save/Cancel 经 PostMessage 点击不命中（键盘 Enter 可保存；系统点击可保存）→显式 `.h(px(440.0))` 后鼠标点击命中；lead 复测鼠标保存/复制/移除成功。
+  - **BUG-14-B（verifier-10 发现，低-中，已修）**：h440 后 Host 保存错误行在滚动 form 底部被 footer 裁切（port 0/70000 只露上半行）→改为滚动区外独立 `proxies_editor_feedback`（`flex_none`，body 后、divider/footer 前），错误/测试 hint/测试结果总完整显示；`port must be greater than zero`→`端口必须大于 0`（本地化前缀 + Host detail，未知 detail 原文）；+1 test（34）。lead 复测 `%TEMP%\phase14-fix` port 0：投影错误 + 截图完整红行“⚠ 无法保存代理配置：端口必须大于 0”；DNS helper 底部可能被 body 滚动隐藏，但错误不被裁。
+  - **BUG-14-A（verifier-10 发现，Host 持久化，中，已修）**：`set_referencing_sessions_to_no_proxy` 只调用 `save_proxy_config()`，`clear_proxy_from_sessions` 仅改内存 → 清引用后 `sessions/…/smoke2.toml` 仍含 `proxy_profile_id`、移除后悬空引用、重启 summary 1 referenced 而 used_by 空。修复 `runtime/proxies.rs`：先收集引用 session profile 快照→清内存→逐 session `session_tree().update_session` 写盘→保存 proxies；失败投影 `proxies-clear-from-sessions-failed` 不显示成功。Host 测试加 reload/磁盘断言。**lead 复测新 Host（08:51:00）**：`%TEMP%\phase14-fix` session 根加 `proxy_profile_id="proxy-p14fix"` → manager `used_by=smoke2`/summary 1 referenced → 移除→blocked card→`将引用会话改为不使用代理`→session 文件无 `proxy_profile_id`、`used_by=""`/summary 0 referenced/status `proxies-cleared-from-sessions`→重启 Host 后 summary `1 profile(s) · 0 referenced`、used_by 空。**verifier-10 定向复验 PASS（report-fixes-phase14.md）**（含再移除确认全链路）。
+  - **lead E2E（修复前等价 05:40:40 构建，功能同除 BOM）**：Tools→代理空态→新建 `p14a`/实际键入 127.0.0.1/1080→鼠标保存→`proxies/p14a.toml`；复制/移除/真实测试失败 TcpConnect 10061 如上；无 stderr。截图：[proxies](../../crates/yshell-gpui/docs/shell-v2-proxies.png)、[proxies-editor](../../crates/yshell-gpui/docs/shell-v2-proxies-editor.png)、[proxies-remove](../../crates/yshell-gpui/docs/shell-v2-proxies-remove.png)、[proxies-test](../../crates/yshell-gpui/docs/shell-v2-proxies-test.png)、[proxies-error](../../crates/yshell-gpui/docs/shell-v2-proxies-error.png)。
+  - **verifier-10 结果（report-phase14.md）**：Proxies 其余全部 PASS（打开/空态/新建/编辑改名协议端口 DNS/取消/重复/测试/移除确认 Enter-Space 不确认/取消四路径/blocked 取消/掩码/无泄漏/回归）＋上述 BUG-14-A/B；两项已修，verifier-10 定向复验 PASS。未测：pending/6s/worker 注入、完整键盘全表、IME、复制带密码 profile 的 secret、SOCKS4 stale secret、OS keychain。
+- **Terminal Styles / theme manager（theme-12；新 `view/theme_manager_dialog.rs` ~5.4k 行 + mod/state/terminal_frame/menu/shell）**：Tools→`终端样式...` 启用→`open_theme_manager`；960×680：左 372px 可滚动列表（名称、内置/自定义、当前默认徽标、前 4 角色+≤8 强调色色块、选中高亮）；右侧真实 RGBA 终端预览（RGBA→BGRA RenderImage 适配 500×150，背景 Host `theme_manager_preview_background`，缺/坏帧只显示说明不伪造文本）；默认名/内置/自定义计数/角色色+强调色 chips；按钮 应用为默认/编辑…/复制为自定义/删除…/关闭（按 selected_is_default/builtin/selection/pending 启用）；行点击→`select_theme_manager_row([i32])`。**编辑器 760×680**：名称 + 4 角色色 hex（foreground/background/cursor/selection→`update_theme_editor_role_color([role,hex])`）+ 16 ANSI hex（`update_theme_editor_ansi_color([index,hex])`）+ 草稿色块；footer **仅 `取消` + accent `保存`**（保存→`save_theme_editor`；Enter 在字段/保存按钮）；取消/×/Esc/遮罩→`close_theme_editor`；builtin 只读；Host 校验/worker/6s 超时 inline；不乐观。**“保存并应用”按钮已移除**（verifier-11 BUG-14-A：Host `save_theme_editor_with_appearance` 只保存主题+appearance defaults，并不切换全局默认主题；默认切换仅由管理器 `应用为默认`→`apply_theme_manager_selection`）。**空主题名（verifier-11 BUG-14-B）**：Host `save_theme_editor` 增加 `theme name must not be empty`（trim 后空拒绝、editor 留开、原主题不被覆盖）；`runtime::tests::theme` +1（33）。**删除确认** Host `theme_manager_remove_confirm_visible`：红色警告（名称/引用数/删除后引用改默认样式）+ 明确 Enter/Space 不确认；仅红 `删除` 鼠标→`confirm_delete_color_theme`；取消/×/Esc/遮罩→`cancel_delete_color_theme`；内置不可删。优先级 **Auth > Known Hosts > Proxies > Theme Manager（delete confirm > editor > manager）> … > terminal**；overlay 在 Proxies/Known Hosts 上、Auth 下。
+  - **verifier-11 结果（report-phase14.md，PASS-with-notes + 2 非阻断 BUG，均已修）**：manager/preview（740×114 RGBA 与背景一致）/选 Afterglow→应用→`color_scheme="afterglow"`/恢复 gTerm Default 回原字节/内置 Edit·Delete no-op/克隆→user 主题→取消不写盘→改名称+前景+背景+ANSI1 保存写盘/重开预填/无效 hex `#zzzzzz` 留开红字“保存样式失败：theme has invalid color values”/应用自定义后真实终端像素=编辑背景/泄漏测试无/删除确认 Enter-Space 不改、Esc·取消·遮罩取消、红删除删文件并回退 `yshell-default`/回归通过。**新观察/限制**：列表不自动滚到当前选中/默认行（初始打开默认 gTerm Default index 27 也在折叠下；克隆保存/应用用户行同样；右预览/默认名正确）；仅 Tools 入口（Settings→Appearance 管理入口 Phase 15 已接，见 §16.20）；仅名称/hex 文本编辑（无 color picker/rfd Browse）；编辑器打开时替代管理器卡；未知状态/错误 detail fallback 英文；同一 plain 失败文案重试可能等 6s。**lead 复测修复后编辑器**：footer 仅 `取消`/`保存`（截图 `shell-v2-terminal-styles-editor.png` 已重拍）；空名由 Host 校验（单元测试）。**verifier-11 定向复验 PASS（report-fixes-phase14.md）**。
+  - **lead E2E（修复前构建）**：Tools→终端样式→28 内置/0 自定义/真实预览→复制→`themes/user-…toml`+编辑器→保存→user=1/rows=29→应用为默认→`color_scheme=user-…`→删除确认 Enter 截图不变→红删除→rows=28/user=0/default gTerm Default/`color_scheme="yshell-default"`。截图：[terminal-styles](../../crates/yshell-gpui/docs/shell-v2-terminal-styles.png)、[terminal-styles-editor](../../crates/yshell-gpui/docs/shell-v2-terminal-styles-editor.png)（修复后）、[terminal-styles-saved](../../crates/yshell-gpui/docs/shell-v2-terminal-styles-saved.png)、[terminal-styles-delete](../../crates/yshell-gpui/docs/shell-v2-terminal-styles-delete.png)。
+- **验收**：Phase 11–13 verifier-10/11 PASS + 定向复验 PASS。**Phase 14 verifier-10（task-25：Proxies）报告 2 BUG（BUG-14-A Host 清引用不落盘、BUG-14-B 错误行裁切）→ 均由 lead/agent 修复；verifier-11（task-26：Terminal Styles）PASS-with-notes + 2 非阻断 BUG（保存并应用不应用默认→按钮移除；空主题名可保存→Host 校验）→修复**。`%TEMP%\verifier-10\report-phase14.md`、`%TEMP%\verifier-11\report-phase14.md`。**定向复验（task-27/28）PASS**：verifier-10 复测 Host 清引用落盘/重启/再移除 + 编辑器错误行可见；verifier-11 复测编辑器仅取消/保存 + Host 空名拒绝/不写盘 + 回归。无 commit。
+### 16.20 Phase 15：Private Keys 管理器 + Settings→Appearance 管理终端样式入口（2026-12-20 06:45–09:00，lead + wire-13 + private-keys-15 + theme-12；verifier-10 核心 PASS-with-notes；verifier-11 最终复验 FAIL/未签收，BUG-15-C/D/E 源码已修随 Stage A 整包重建验收）
+
+- **最终构建/测试**：GPUI `gterm-ui-gpui.exe` **2026-12-20 08:53:08 / 597,978,433 B / sha `A59AC2A5EEF1EDDC4249878F9A3D77CA191A0FF899ACFC1D0A05F194F279D15F`**；Host `gterm.exe` **2026-12-20 08:51:00 / 1,201,338,421 B / sha `EF20520B77C8B25C7CE08E8C003F5194BC7F3C5186BF257FC8F09FDF708B9D5C`**（新增 `toggle_private_keys_remember_import_passphrase` dispatch）；`gterm-mcp-daemon.exe` 08:51:00 / 1,201,132,926 B / sha `FDC612508DBAD50A3C54DACE13C338E0F56942973D79061834E112A1949E0ABF`。gpui **612 passed / 0 failed / 1 ignored**（private_keys_dialog **34**、settings_dialog **38**、proxies_dialog 34、theme_manager_dialog 28、auth_dialogs 72、host_keys_dialog 23 等；terminal_frame +2、shell +1）；wire **39 passed**（34 projection + 5 terminal；Phase 15 +3 tests/48 字段 + PrivateKeyRowData；Phase 16 Sync +1 test/6 字段）；gpui-host **15**；Host 定向 `runtime::tests::proxies` 5 / `runtime::tests::theme` 33 / `runtime::transfer` 9 / `runtime::sftp_ops` 3；fmt 3 crates clean；GPUI 31 条非阻断 dead-code/unused warning。截图 **78** 张 `shell-v2-*.png`（全部 1280×831；Phase 15 +6：private-keys、private-keys-generate、private-keys-result、private-keys-remove、settings-appearance-manage、settings-theme-manager）。
+- **Wire（wire-13）**：48 个 Host 字段 1:1（`private_keys_*` 24、`keys_generate_*` 12、`keys_import_*` 4、`keys_export_*` 4、`keys_deploy_*` 4）+ `PrivateKeyRowData{id,label,algorithm,fingerprint,passphrase_stored,material_present,used_by,selected}`；`#[serde(default)]`；Host/wire 字段 diff 为 0；+3 tests（33 projection+5 terminal=38）；+62 wrong-type payload（总计 603）；`keys_import_tab` 0 file/1 paste；算法 options `["ED25519","RSA"]`；密钥/口令秘密字段 Host 投影恒空；无 lib 根 re-export；README 新节。
+- **Private Keys manager（private-keys-15；新 `view/private_keys_dialog.rs` ~9.4k 行含 34 tests + mod/state/terminal_frame/menu/shell）**：Tools→`私钥...` 启用（**全部 Tools 管理器无禁用项**）→ `open_private_keys_manager`。960×680 管理器：`私钥` header+summary+×；真实行列表（label、algorithm、fingerprint、口令已存/未保存徽标、材料存在、used_by/未被引用、Host selected 高亮）；详情区（Host `details_text` fallback + `public_key_text` 等宽显示 + 复制公钥/已复制反馈、`test_result_text`、status kind/params 本地化、inline error）；口令管理行（只写掩码 input→`update_private_keys_passphrase_input([full])`、`passphrase_stored` 徽标、保存口令→`save_selected_private_key_passphrase`/忘记口令→`forget_selected_private_key_passphrase`，按 manage_enabled 启用；仅圆点、无 aria 明文、Debug 脱敏、选择变更/关闭清空）。工具栏：生成…/导入…/重命名…/测试/导出…/部署…/移除…/关闭；**Test/Export/Deploy/Remove** 使用真实 Host 两调用 `prepare_private_key_context_menu([selected_index])`→`*_from_menu`（同一 pending，先断言 selected index，重复 Test 处理中间 selected 投影）；**Rename** 为本地 prompt（预填当前 label；trim 空/同名禁用；仅提交时 `rename_selected_private_key([label])`，不乐观）。键盘 Tab/Shift+Tab/↑↓ 选择、Enter/Space 激活、Esc 关闭；所有键在 modal 内消费；IME/paste/scroll 门禁；优先级 **Auth > Known Hosts > Proxies > Theme Manager > Private Keys（Remove > Deploy > Export > Import > GenerateResult > Generate > local Rename > Manager）> Folder Editor > Session Editor > Find > Logging > SFTP 子对话框 > close-tabs > Settings > prompts > About > popup > QC > docks > terminal**；overlay 在 Theme Manager 之上、Auth 之下。
+  - **生成表单 580×460**：算法 chips ED25519/RSA（`select_private_keys_generate_algorithm([i])`）；标签/注释/口令/确认（全量更新、口令/确认掩码只写）；错误 inline；生成→`generate_private_key_from_form`；pending 时“生成中…”禁用；**结果页 580×340**：标签/指纹/公钥等宽+复制、`finish_private_keys_generate_dialog`（完成）/close（丢弃? Host 语义：关闭对话框但密钥已生成）；生成约 3-4s，期间 pending 由结果投影/错误/6s 超时解决；不伪造成功。
+  - **导入 620×580**：文件/粘贴 tabs（`select_private_keys_import_tab([i])`）；文件页 label/path/passphrase（全量更新、passphrase 掩码只写）、**记住口令**为真实可交互 chip（`toggle_private_keys_remember_import_passphrase([bool])`；Host dispatch 由 lead 补）；`private_keys_import_enabled` 控提交；粘贴页 masked 多行只写区（无 aria 明文、Enter 换行、Ctrl+V 规范化 CRLF/过滤控制字符、本地非空 gating）；错误 `keys_import_error_text` inline；导入→`import_private_key_from_dialog` / 取消→`close_private_keys_import_dialog`；成功清缓冲并关闭。
+  - **导出 540×360**：公钥只读+复制；路径→`update_private_keys_export_path([text])`；`keys_export_error_text` inline；导出→`export_private_key_to_path`；取消→`close_private_keys_export_dialog`；pending/超时/错误；不乐观。
+  - **部署确认 600×500**：key label、`private_keys_deploy_summary_text`、目标 chips（`select_private_key_deploy_target([i])`）、命令预览 `private_keys_deploy_command_text`、`keys_deploy_error_text`、`confirm_private_key_deploy`/`close_private_keys_deploy_dialog`；显示 Host status；无假 deployed 状态（Host 真连接/追加）。
+  - **移除确认 520×250**：`private_keys_remove_warning_text` 红警告 + 红 `移除`；**Enter/Space/Tab/字符/Ctrl+V 永不确认**（只有 Esc 取消；仅红按钮鼠标 click→`confirm_private_key_remove`；pending 防重入、失败留卡+inline 错误）；取消/×/遮罩→`cancel_private_key_remove`；不乐观移除。
+  - **Lead 发现并修的 BUG（最终构建含）**：初版 Private Keys 所有子对话框自动高度（`private_keys_dialog_shell` 仅 `.w(px)`，无 `.h`）→footer 按钮鼠标点击不命中（Enter 可生成，鼠标点生成/完成无效）。修复：全部显式高度（manager 960×680、rename 520×260、generate 580×460、result 580×340、import 620×580、export 540×360、deploy 600×500、remove 520×250），shell 加 `height` 参数 `.h(px(height))`，body `flex_1/min_h_0/overflow_y_scroll` 包裹、header/divider/footer `flex_none`、footer 最后子元素；remove 卡显式 520×250、body 可滚；structural test 验证所有高度常量与 footer last-child；module tests 33→34。
+  - **Host dispatch 补齐（lead）**：`crates/yshell-app/src/host/dialog_dispatch.rs` 新增 `toggle_private_keys_remember_import_passphrase`（`arg_bool(args,0)`→runtime 方法）；重建 Host/mcp（见上）。原 `request_private_key_remove/deploy`、`open_private_keys_export_dialog` 等无直接 dispatch 的方法继续由 `prepare_private_key_context_menu`+`*_from_menu` 真实两调用覆盖。
+  - **lead 真实 Host E2E（新构建）**：Tools→私钥→空管理器（0 keys/0 passphrase/0 referenced，按钮禁用）；生成…→填标签 `p15mouse`（127.0.0.1占位等不涉及）→鼠标点生成（881,633）→“生成中…”→结果页（公钥 `ssh-ed25519 AAAA…`、指纹 `SHA256:9XvoMgoLZz5MfvppT3vi+WybYDTpQo0jmy/RX3rWrxk`、标签 p15mouse；`config/keys/p15mouse.toml` 259B）；manager 行 p15mouse（未保存口令/材料存在/指纹/未被引用）；移除…→Host 红确认（`Removing \`p15mouse\` deletes its private key material and passphrase…`）→Enter 前后截图 sha 相同→红移除（851,531）→约 3-5s 后 rows=0/文件删除/status `private-key-removed`。结果页“完成”鼠标点击需 verifier 复核时序（lead 一次点击未在 1.5s 内观察到关闭，后由 Host probe 完成；可能生成/完成异步延迟）。无 stderr。截图：[`shell-v2-private-keys.png`](../../crates/yshell-gpui/docs/shell-v2-private-keys.png)、[`shell-v2-private-keys-generate.png`](../../crates/yshell-gpui/docs/shell-v2-private-keys-generate.png)、[`shell-v2-private-keys-result.png`](../../crates/yshell-gpui/docs/shell-v2-private-keys-result.png)、[`shell-v2-private-keys-remove.png`](../../crates/yshell-gpui/docs/shell-v2-private-keys-remove.png)。
+  - **限制/未测**：无行右键菜单（工具栏/键盘同一 Host 两调用）；同一字节级失败投影重试可能等 6s；导入粘贴 masked 多行只写；复制公钥为本地 clipboard（来自投影文本）；部署确认可能耗时；Host 旧式 `save/keychain` 边界；导入记住口令真实生效、重命名/口令保存忘记/测试/完成鼠标/导出/部署等由 verifier-10/11 复测；无独立 OS 窗口。
+- **Settings→Appearance `管理终端样式…`（theme-12；仅 settings_dialog.rs）**：Appearance tab 新增 `终端样式` 组（位于强调色与排版组之间，仅 Appearance 显示；正文说明“打开宿主的‘终端样式’管理器，预览、编辑并选择默认终端配色。此处的更改由宿主保存。”；按钮 id `settings-appearance-terminal-styles`）。点击/键盘（Tab 聚焦 focus-ring、Enter/Return/Space）→ `SettingsEdit::ManageTerminalStyles` → `HostUiCall { method:"open_theme_manager", args:[] }`（经既有 settings dispatch；不写 Settings 值、不缓存主题状态）；`save_pending` 时按钮禁用/不可聚焦；离开 Appearance/关闭/保存完成清焦点；其他 tabs 不显示。设置/Security/MCP 等既有行为不变；settings 测试 36→**38**（`appearance_terminal_styles_entry_is_only_on_appearance_and_opens_host_theme_manager` 覆盖 tab-only、payload、Tab/Enter/Space/Shift+Tab/Esc/pending）。**Shell 只读核对**：Theme Manager 键处理器在 Settings 之前、overlay 在 settings 之后绘制，故 Esc 只关主题管理器；lead 实测鼠标及 Tab+Enter 两条路径均：打开后主题管理器盖住 Settings 外观页、单次 Esc 回 Settings 外观（保留焦点环）、再 Esc/关闭才关 Settings。截图：[`shell-v2-settings-appearance-manage.png`](../../crates/yshell-gpui/docs/shell-v2-settings-appearance-manage.png)、[`shell-v2-settings-theme-manager.png`](../../crates/yshell-gpui/docs/shell-v2-settings-theme-manager.png)。
+
+  - **verifier-10（task-32）结果：PASS-with-notes（核心通过；无阻断 BUG）**：入口/空态/行/详情/公钥；Rename 鼠标+Enter 成功（row/file id 保持）、空输入 no-op/Esc 取消；Test 真实结果 ~7.5s（`ssh-ed25519 · SHA256 · not encrypted · passphrase not-required`）；鼠标 Generate（ED25519 无口令）key 文件/结果投影/fp 正确；**Remove 完整复验**：520×250 确认卡、Enter/Space/Tab/字符/Ctrl+V 不确认、Esc 取消回管理器、重开确认卡与首次像素相同、鼠标红移除删文件/行；复制公钥剪贴板精确等于 80 字符公钥；Esc 关管理器→smoke2 Copy 真连接/终端 z+Enter 恰好一次/标签条中列；Settings Ctrl+, 开/关回归。**契约澄清**：Generate 空标签由 Host `private_key_label` 自动回退为 `key-<id>` 并成功（不是错误；文档据此记录）；未验口令管理/加密/Import/Export/Deploy/结果页完成/全表键盘。
+  - **verifier-11 首轮（task-33）FAIL/INCOMPLETE；最终复验 FAIL/未签收（`report-phase15-final.md`，bug 如下，C/D/E 修复待 Stage A 整包重建验收）**：
+    - **BUG-15-A（高，阻断）** 带口令 Generate 后 Host 无响应 >6min、CPU 持续攀升（结果页已出现/`keys/p15-gen-key.toml` 342B 已写，但所有 projection 超时；无 panic/stderr）。**根因**：`secret_value_exists` 用 `resolve_secret_value` 解密 AES-GCM 信封来判存在，而每个 projection 的 `private_key_entry_info` 对 material+passphrase 多次调用它；信封 KDF=PBKDF2-HMAC-SHA256 100k 次，debug 未优化下每次极慢，加密口令键多一次解密/每投影×多次 → Host 主线程忙到假死。**修复**：(1) 根 `Cargo.toml` dev/test profile 给 `pbkdf2`、`sha2`、`hmac`、`aes-gcm`、`ghash`（及早先 `bcrypt-pbkdf`/`blowfish`/`aes`/`ctr`/`rsa`）`opt-level=3`；(2) `runtime/auth.rs secret_value_exists` 改为仅查 keychain 原始非空记录、不解密（projection 无需解密）。Host 重建 **08:51:00 / 1,201,338,421 B / sha `EF20520B…B9D5C`**。lead 实测新 Host（`%TEMP%\p15crypto-test2` 新 config，经 probe）：加密 ED25519 Generate（p15enc/pass1234×2）**~1.1s**（旧 >6min），result=true、fp `SHA256:bG8W41…`、`keys/p15enc.toml` 299B、立即 dump 数百 ms 响应；无口令 Generate 仍正常。**RSA 加密 / 结果页完成鼠标 / 响应性由 verifier-11 最终复验**。
+    - **BUG-15-B（可能，键盘竞态）** 键盘 Tab+Enter/Tab+Space 打开主题管理器后，在 ShellState 尚未见到 `theme_manager_visible` 的往返窗口按 Esc 会命中 Settings 的 Esc 关闭（表现为第一 Esc 看似无效、第二 Esc 关主题管理器；之后再 Tab+Space 无法重开）。**修复（theme-12，仅 settings_dialog.rs）**：ManageTerminalStyles 在 dispatch 前清 `appearance_styles_focus` 并 arm **600ms opening guard**；guard 期间 Settings 消费全部键（含 Esc）；Theme Manager 可见时清 focus/opening 且消费全部键；overlay 渲染时清 stale focus；关闭后 Tab 可重新聚焦按钮、Enter/Space 重开；600ms 超时后正常 Esc 可关 Settings；`settings_key_layer_guard` + focus/opening状态机测试；settings 37→**38**。lead 旧构建键盘复测单 Esc 曾成功一次；**最终构建由 verifier-11 按“等 overlay 可见→单 Esc→Settings 仍在→Tab+Space 重开”重放**；若 >600ms 仍竞态需 shell 侧在途确认。
+    - **Export 语义纠正**：Host/UI 只导出**公钥**（`keys_export_public_key_text`，默认路径 `…<label>.pub`，UI 明示“仅导出所选托管私钥的公钥；私钥材料不会离开宿主”）；不导出私钥文件；之前任务/文档表述误作私钥导出，已更正。verifier 将按 public-key export 验证有效导出/无效路径/取消。
+    - **Import 有效样本**：verifier 的 `ssh-keygen` 被系统策略拦截；lead 用临时 Rust `ssh-key` helper 生成 `%TEMP%\verifier-11\p15\work\{open_ed25519_enc_pass1234,open_ed25519_unencrypted}`（OpenSSH 格式）供有效文件/粘贴导入 + remember on/off → `passphrase_stored` 验证；记住口令 chip 交互切换本身已 PASS；remember 在关闭/重开后保留（Host sticky 偏好；lead 已改成功/关闭复位）；首轮未验证有效导入，最终复验结果见下条。
+    - **其余未完成**：Export 有效/无效、Deploy（fixture 无 exec → 预期明确错误、无假成功）、终端 z+Enter/泄漏/其他 Tools/Settings 回归首轮待复验；最终复验结果见下条。
+  - **verifier-11 最终复验（单验收者，`%TEMP%\verifier-11\report-phase15-final.md`，09:08；build GPUI 08:53:08/A59AC2A5…、Host 08:51:00/EF20520B…、mcp FDC61250…；单栈 f15 无 bridge loss，清理完成）**：**FAIL / NOT SIGNED OFF**。
+    - **BUG-15-A**：ED25519 加密 Generate **PASS** — 填 `p15f-ed-enc`/pass1234 点击生成 → **1.11s** 出结果、fp `SHA256:/N7dYZ…`、`passphrase_stored=true`、keys 文件 304B 含 `passphrase_secret_ref`、鼠标 完成(886,574) 回管理器且 Host 全程响应。**RSA（BUG-15-C，高，阻断）失败**：选 RSA chip → `keys_generate_algorithm_index=1`；生成 poll 65s 返回错误 `Key generation failed: key generation failed: unknown algorithm`（不挂起），无 RSA 文件/row、错误对话框停留、Esc 仅关对话框；根因 `Algorithm::Rsa { hash: None }` 被 `PrivateKey::random` 拒绝。**lead 源码修复**：`runtime/auth.rs generate_private_key_material` → `Algorithm::Rsa { hash: Some(HashAlg::Sha256) }`；临时 helper 验证该算法可生成 RSA4096（release 1.3-2.4s，`ssh-rsa` 3357 chars）；待 Stage A 重建验证。
+    - **BUG-15-D（高，阻断）**：Import remember **ON**（加密 `open_ed25519_enc_pass1234` → `p15f-import-rem`）PASS：导入关闭、row `passphrase_stored=true`、文件 362B 含 `passphrase_secret_ref`、summary 2/2；remember **OFF**（chip 点击后 Host flag=false 确认；`p15f-import-norem`）仍 `passphrase_stored=true`、summary 2→3 saved、文件 364B 含 `passphrase_secret_ref`。根因：`import_private_key_from_dialog` 新路径硬编码 `import_private_key(..., true)`；成功也未复位 remember。**lead 源码修复**：传 `self.private_keys_remember_import_passphrase`；成功与 `close_private_keys_import_dialog` 复位 false；待 Stage A 重建验证。**其余 Import PASS**：unencrypted 文件空白 label→Host fallback `p15-import-unencrypted`、无口令 ref、`passphrase_stored=false`；paste 无效 OpenSSH→inline 错误留窗/无 row；paste 有效 unencrypted（剪贴板，无明文打印）→导入 `p15-import-unencrypted 2` 且无口令 ref、关闭；粘贴页 masked/write-only 投影 `''`。Minor：paste tab 有效文本后 `private_keys_import_enabled` 仍 false 但点击 导入 可提交（本地 gating 观察，待 Stage A 复核）；remember 在 ON/关闭后 sticky 旧行为已由 lead 改复位。（旧 BUG-15-D 对应端口注释见报告）
+    - **BUG-15-B PASS**：最终构建键盘 Tab→focus ring、Enter→theme_manager_visible 1.30s；等 overlay 可见（shots/23）→单 Esc→0.76s false；等 1.8s 后 shots/24 Settings Appearance 仍在且 focus ring 清空；Tab+Space 重开→单 Esc 关→shots/26 与 24 sha 相同；关闭(924,703)→Settings 关且终端仍连（out/49）。鼠标路径 click 管理终端样式…→overlay→单 Esc→Settings 保持→关闭 也 PASS（out/53-55）。未探 <600ms guard 窗口内 Esc（等待 overlay 再按，符合要求）。
+    - **Export（仅公钥）PASS**：打开 ~1.13s、默认路径 `…\p15-import-unencrypted 2.pub`、公钥文本匹配 row；有效导出关闭、status `private-key-exported`/`Exported the public key to …`；104B 文件一行 `ssh-ed25519 …`、**不含 PRIVATE KEY**、匹配投影（`exported-public-key.pub`）；无效路径（追加 `\no_such_dir\x.pub`）→ inline `Export failed: 系统找不到指定的路径。 (os error 3)`、留窗、无文件、Esc 只关导出。未测复制按钮/×/遮罩/覆盖。
+    - **Deploy**：确认 ~1.2s 打开、summary/command 预览正确（只公钥、umask/mkdir/grep/append 幂等）；**BUG-15-E（低显示）** target options 为 3 个完全相同 `gpui-test@127.0.0.1:57431:57431`（port 重复 + live 别名重复）。**lead 源码修复**：deploy target 标签改 `user@host_label`（host_label 已含 port），按标签去重保留首项；待 Stage A 重建验证。chip 切换 index=2 + status；点部署→1.15s 关确认，状态 `private-key-deploy-target-failed`，exact 错误 `Deploy failed on gpui-test@127.0.0.1:57431:57431: Authentication: native 'agent' authentication failed: … (server-auth-methods: password,publickey,agent)`；无假成功、rows 不变、错误在 status（`keys_deploy_error_text=''`，main status_kind 保持旧 export 值）；重开+Esc 仅取消确认。**Deploy 成功未验证**（鉴权先失败未到 exec；fixture 无 exec）。
+    - **回归 PASS**：终端 smoke2 66×37 body 223 全程不被生成/导入（含粘贴私钥到 masked textarea）/导出/部署影响；QC 输入始终空、无泄漏；关管理器/浮层后 `z`+Enter 一次 → body 223→296、`unknown command: z` 恰一次、fixture 恰一条 command z（cols=66 rows=37）；Tools 快速开/关 theme_manager/proxies/host_keys/logging 均 true→false 且终端仍连；无 panic、logs 干净。单栈无 bridge loss（上一轮 bridge 丢失源自多发 E2E/清理冲突；现在单验收者+隔离副本）。
+- **验收**：Phase 11–14 verifier-10/11 PASS + 定向复验 PASS。**Phase 15 verifier-10（task-32）PASS-with-notes**（%TEMP%\verifier-10\report-phase15.md）；**verifier-11（task-33）FAIL/INCOMPLETE**（%TEMP%\verifier-11\report-phase15.md：BUG-15-A/B 等，均已修）→ **单验收者 verifier-11 正在最终复验**（
+eport-phase15-final.md，同一阶段验收不并行）。无 commit。
+
+### 16.21 Phase 16 / Stage A：剩余交互功能整包（2026-12-20 09:15–10:40，lead + sftp-9 + sync-16 + sessions-16 + quick-16 + auth-browse-16 + edge-16；verifier-11 初轮 FAIL → 修复 → 终审 PASS-with-notes / 已签收（task-45））
+
+- **构建/测试（冻结，验收快照 `%TEMP%\verifier-11\stage-a\bin\`）**：GPUI **12:11:17 / 604,321,418 B / sha `F7483CE6654678729B7D8D94C4A8692027A0D0499F12B9673461F7E90A46F308`**；Host **12:14:33 / 1,212,772,650 B / sha `3B1A4E950CA3E1F195EEA2E87194C40F030828FAD5D94BC8A058559FB9499804`**；mcp **12:14:33 / 1,212,558,963 B / sha `DD91B7BBCDBE42CEE1F8939BB0CCC6F60173B638BBD696A7AD00B6A2DD9F9BE2`**。GPUI **661 passed / 0 failed / 1 ignored**；wire **41**（36 projection + 5 terminal）；gpui-host 15；yshell-sftp 19 lib + 13 tree；yshell-config 78；Host 定向全绿（sftp_jobs 11、transfer 10、quick_commands 5+inline1、sessions_manager 10、sessions 13、auth RSA/remember 2、OS keychain 1）；Host 全量 lib **541 passed / 10 failed**（既有 HEAD 测试失配，见 status 2.1，不属于 Stage A 回归）。GPUI 36 条非阻断 warning；GPUI/wire fmt clean；主要 Host 文件 fmt clean（`cargo fmt -p ... --check` 仍余少量既有/历史格式，不阻断验收）。新选 13 张 Stage A 截图入 docs（`shell-v2-stage-a-*.png`，共 **91 张**，1280×831）。
+- **Stage A 是整包验收单元**（`task-43`，报告 `report-stage-a.md`）：不再分切片验收。实现分工：sftp-9（SFTP 远端操作）、sync-16（Sync Input UI，wire-14 字段）、sessions-16（Sessions Manager/Connect All Host+wire+UI）、quick-16（Quick Commands Host/config/wire/UI）、auth-browse-16（Auth Remember 实机 + Icon Browse）、edge-16（真实 in-flight gate/8MiB/OS keychain/pending 检查），lead 负责 Host auth 修复、集成、构建冻结与文档。
+- **SFTP 远端操作**：`sftp_panel.rs` 次级工具栏 新建文件夹/重命名/删除/编辑远端文件（宽/紧凑/窄图标布局；禁用带中文 aria reason）；Host 四字段 `set_sftp_operation_inputs([local_path, remote_target, secondary_target, permissions])` → `create_sftp_directory` / `rename_sftp_path` / `delete_sftp_selected`（单文件）或 `delete_sftp_selection`（目录/多选递归批） / `start_sftp_remote_edit`；远端编辑条 loading/active（Host 路径/loading_text）→ `save_sftp_remote_edit` / `cancel_sftp_remote_edit`（pending/8s）；新建/重命名本地 prompt（输入/校验/Enter/Esc/Ctrl+V、空/空白拒绝、长度 255、重命名空初始+显示目标）；**红色删除确认**警告+路径列表（多选可滚）、Enter/Space/Tab/Esc/可打印键全部不确认，仅鼠标按钮；`delete_selection_still_matches` 防选择变化；冲突对话框 ×/Esc/遮罩→`cancel_sftp_conflict`（overwrite/rename/skip 仍），pending 防重复；`sftp_subdialog_visible`/键盘/IME/scroll 门禁；sftp_panel 27 tests（+10）。
+- **Sync Input 完整 UI**：wire-14 +6 字段（`input_sync_source_name_text`/`notice_kind`/`notice_param`、`terminal_sync_all/visible/stop_enabled`；Host vs wire 9=9；+1 projection test，wrong-type 612）。sync-16：新 `sync_input.rs`（view 映射 9 字段+leaves sync_member/eligible；chip/banner/tab badge/notice/actions/gates，8 tests）；`shell.rs` 40px banner（tab strip 与 workspace 之间；workspace probe 下移）、可点击 SYNC status chip（停止/清除残留 notice、暂停样式）、tab 18px sync badge（`sync_role_text`）、1 integration test；`menu.rs` Session 顶菜单 + 终端右键：Sync Input for This Session(checked/enabled by terminal_sync_*)/Pause/Resume/Stop（`start_input_sync_mode([toggle|pause|resume])`、`stop_input_sync_command([])`），tab 右键 Sync Input for This Tab（`toggle_tab_receives_key_input([tab_id])`）gated by tab_menu_receive_key_input_* + reason hint；2 tests；`i18n.rs` ~26 zh 键；`state.rs`/`terminal_frame.rs` 映射 + test；非模态、无新增文本/IME 路径/快捷键，popup 键盘跳过禁用 sync 行；全 GPUI tests 含 sync 52 相关通过。边界：split leaves 已映射/测试但未逐叶渲染 sync banner；tab 右键若在 prepare 回复前打开可能用旧 flags（既有 GPUI 模式）。
+- **Sessions Manager + Connect All + 搜索**：sessions-16。Host 新 `runtime/sessions_manager.rs`：`connect_all_saved_sessions()`（当前 saved-session 搜索范围；空搜索=全部）、`connect_saved_folder_sessions([folder_id])`、`SavedSessionStatusRow`、`saved_session_status_rows`、`connect_all_summary_text`、`connect_all_sequence`；批量逐个 `open_saved_session_in_new_tab`（正常连接作业/worker/host-key/password pipeline），已绑定 tab 跳过（含 failed/disconnected）、不重复开；逐会话真实失败统计（交互密码/host-key→失败并清半建 prompt、立即 Failed、worker unavailable 等），不中止整批、不假成功；summary 例如 `Connect All (all saved sessions): 1 started, 0 already open, 2 failed of 3 saved session(s). Failed: …`；dispatch `connect_all_saved_sessions`/`connect_saved_folder_sessions`。wire 新 `saved_session_count`/`saved_session_status_rows`/`connect_all_summary_text`/`connect_all_sequence`+`SavedSessionStatusRow`（serde default；contract test；36 projection）。GPUI 新 `view/sessions_manager.rs`（960×680 modal：header+saved count、搜索框 caret/clear/Refresh/Expand all/Collapse all/New Session/New Folder、树行真实状态点+标签（空闲/连接中/已连接/失败/需要认证/已断开）+错误行、空态/无匹配、Host summary、Close/Connect/Connect All；键盘 Tab/↑↓/Enter/Esc/×/scrim、搜索输入 echo guard、全部键消费、门禁/根键/滚轮纳入；Connect All pending 由 sequence/summary/status 解除、6s 超时诚实提示；16 tests）；菜单 File→Sessions…、Session→Sessions Manager…、Session→Connect All（enabled 仅当有可见 session rows，否则 disabled+hint）、folder 右键 Connect All；i18n EXTRA；Host 定向 6 + runtime::sessions 13。边界：不重复 Slint 窗口的 Edit/Duplicate/Delete/SFTP 按钮；Host summary/失败原因英文；真实夹具批量 E2E 待验收；`connect_all` `started` 为提交时计数，最终状态看 live rows/status。
+- **Quick Commands 真实内容**：quick-16。config `QuickCommandProfile{id,label,command}` `[[quick_commands]]`（空省略；load sanitize 去空/多行/超长、修 id；label≤80、command≤4096 单行）；Host 新 `runtime/quick_commands.rs`（editor/delete 状态；`open_quick_command_editor`/`edit_quick_command`/`update_quick_command_editor_field([field,value])`/`quick_command_editor_cancel`/`save_quick_command([id,label,command])`/`quick_command_request_delete`/`quick_command_cancel_delete`/`quick_command_confirm_delete`/`move_quick_command([id,delta])`/`run_quick_command([id])`；保存失败回滚+error；`run` 仅 connected focused terminal 经既有 `send_active_terminal_input` 发送 `command+"\n"`，否则 status no-active/not-connected；成功 `quick-command-sent`；绝不伪造）；dispatch 10 方法；Host/wire 11 字段+`QuickCommandRow`；GPUI 新 `view/quick_commands.rs`（右侧下 Quick Commands panel 真实行/计数/空态/不可运行 footer；Add/Edit inline 表单 click/Tab/输入/backspace/Ctrl+V/Enter save/Esc cancel/内联错误；红删除确认 Enter/Space 永不确认仅鼠标、Esc cancel；Run/Edit/Delete/↑↓ 真实 HostUiCall；echo-guarded drafts；全部键消费并纳入 keyboard/IME/scroll 门禁；8 tests）；Host 6+inline test + config 78；限制：无菜单新入口（用面板按钮/既有 tool stripe 切换可见性）、单行字段（长文本视觉截断）、无分组/复制/拖拽/剪贴板；旧文档中的 compose/broadcast/Send Key Input To 未做；持久化失败回滚未故障注入；E2E 待验收。
+- **Auth 实机 + Remember + Icon Browse**：auth-browse-16。新 dispatch `toggle_auth_prompt_remember_password([checked])`；`auth_dialogs.rs` Remember 行改为真实可交互（click/Space/Enter→exact bool→Host 投影 flag；focus/Tab、密码字段点击清焦点；hint“连接时保存。”；测试修/加，无 optimistic）。**实机证据（旧 08:51 Host + 09:38 GPUI，真实 Go fixture ports 61831-34）**：password-only 错密码→AuthPrompt（仅 Password/problem 文案）→Remember true→提交→连接→断开重开无 prompt；mixed 3 方法 chooser 切换+Remember→重开无 prompt；key-only 保存 RSA `gpui_e2e_access`→无 prompt 连接（fixture `auth_ok ssh-rsa`）；keyboard-interactive-only 2 真实 rounds×2 prompts：`submit_password hunter2` → `SingleSecretPrompter` 回复→`auth_ok keyboard-interactive rounds=2` 连接；**边界**：live per-round interactive keyboard-interactive prompts **未接**（`begin_keyboard_round` 仅测试、`challenge_prompts=[]`、`keyboard_submit_enabled=false`，需要 prompter 桥 connect worker↔Host/SessionWorker IPC，本轮判断过大不做，不伪造）；`set_auth_prompt_key_path` dispatch 仍缺。Remember 会写真实 OS keychain（`local://yshell/...`），测试用 fresh secret key 或仅删除自己的 test entries。**Icon Browse**：`session_editor.rs` 新 `icon_picker` 模块用 Win32 `GetOpenFileNameW`（GPUI `Cargo.toml` windows-sys 0.61 target features `Win32_Foundation`+`Win32_UI_Controls_Dialogs`，offline 已缓存）；Browse 仅 custom icon index 3 且 !pending/!in_flight 启用；点击 `cx.spawn_in`→`background_executor().spawn(icon_picker::pick)`→foreground `update_in`→填本地 `icon_custom`/focus IconCustom→既有 Host `update_editor_icon_custom(path)`（Save 持久化）；取消/关闭不改路径。初版同步调对话框导致 GPUI panic（RefCell borrowed in window.rs）→异步修复；实机：picked `…\fx\icons\picked.png`→对话框关闭→Host `editor_icon_custom_text` 路径→Save `saved sessions/icon-browse-e2e.toml` `icon = '…picked.png'`；取消不改路径；dialog 顶层无 owner，后台线程阻塞不影响 GPUI；启动器/测试无 panic。
+- **真实 in-flight 传输 / 稳健性**：edge-16。新 `yshell-sftp/src/transfer_gate.rs`（Condvar gate pause/resume/cancel、`checkpoint()`、thread-local active gate、byte sink）；`real.rs` 64KiB chunk 前后 checkpoint + progress，`tree.rs` per-file TransferCancelled 标记 cancelled+清理 partial、不记账 failure；`sftp_jobs.rs` job 携带 gate，`SftpJobHandle` pause/resume/cancel+wake+forget；worker 在/不在 limiter slot 都查 gate（paused queued 不取号直到 resume）；单文件 Progress（上传已知 total→%，下载 total=-1→bytes text 增长）；单文件+RemoteCopyFile cancel 清理目标并返回 Cancelled；`runtime/transfer.rs` pause/resume/pause_all/resume_all/cancel 到 worker gates，remove active row 先 cancel 再 forget（修复 orphan）。**真实 Host E2E 21/21（throttled fixture 2MiB/s，8MiB）**：上传 pause at 25%→paused 28%，remote 2,359,296B 与 % 4×350ms 冻结→resume→100% SHA 一致；下载 pause（local 630,000B 冻结）→resume→8,388,608B SHA 一致；cancel 中飞（5%→7% 后不再增，partial remote 删除）；两并发 active bulk pause/resume 冻结/完成 SHA 一致；真实 Ask conflict cancel（close、row failed、原 remote SHA 不变、`sftp-conflict-canceled`）；server log 同一 `sftp_open write=true` 跨 pause/resume。OS keychain 真条目测试（unique service，`gterm-enc:v1` envelope 不存明文、fresh OsKeychain 可读、resolve 解密、duplicate 第二 ref/entry、cleanup→NotFound）；`pending` GPUI 73 passed；边界：pause/cancel 在 64KiB chunk/tree-item 边界，不中断 connect/handshake/scan/mkdir/stat/rename/delete；paused job 保持线程；tree 进度 item 边界；RemoteMove/Delete 无 pause；cancel 后迟到 Failed 的稀有竞态；16 worker 池 >16 同时 paused 可能占满；已完成 tree items 不回滚、overwrite 截断不可恢复；既有 `secret-*.yshell` 条目保留。
+- **Phase 15 BUG-15-C/D/E 修复（lead；纳入本构建）**：(C) RSA 生成 `unknown algorithm` 根因双因：`Algorithm::Rsa{hash:None}` 被拒 + workspace `ssh-key` 缺 `"rsa"` feature；修为 `Rsa{hash:Some(HashAlg::Sha256)}` + root `Cargo.toml` ssh-key features 加 `rsa`；Host 单元 `generate_rsa_with_passphrase_produces_a_usable_managed_key` 通过（TLS? no—RSA4096+口令，优化后 10.53s；旧 52s 因 num-bigint-dig 未优化，root dev profile 追加 num-bigint-dig/num-integer/num-iter/num-traits/rand/rand_chacha/rand_core opt-level=3）。(D) `import_private_key_from_dialog` 使用 `self.private_keys_remember_import_passphrase`；成功及关闭对话框复位 false；单元 `import_dialog_honours_remember_flag_and_resets_it` 通过（off→无 ref/false；on→true/复位）。(E) 部署目标标签 `user@host_label`（host_label 已含 port），按标签 dedupe；删掉重复端口/重复 live 别名项。经 Stage A 终审 PASS：RSA enc 7.45s / plain 5.39s real OS keychain（分块）；remember OFF/ON 正确；deploy chips+summary 一致。
+- **验收**：Stage A 由唯一验收者 verifier-11 首轮（`task-43`，报告 `report-stage-a.md`）FAIL → 修复 → 终审 `task-45` / `report-stage-a-final.md` **PASS-with-notes / 已签收**。**Stage B 已实现；task-54 首轮 FAIL（仅 BUG-B4-1），修复快照已由 task-55 定向复验 PASS（§16.23）**。无 commit。
+
+### 16.22 Stage A 终审（verifier-11 task-45；`report-stage-a-final.md`；PASS-with-notes / 已签收）
+
+- **结论**：首轮 4 findings 均在新冻结快照（GPUI 12:11:17/604,321,418/`F7483CE6…`；Host 12:14:33/1,212,772,650/`3B1A4E95…`；mcp 12:14:33/1,212,558,963/`DD91B7BB…`）实测修复，回归通过；**PASS-with-notes，已签收**（单 stack fa1→fa2；25 shots/80 out；清理完成；无新 FAIL/BUG；notes：A1/A3/D1/A2 关闭；N1 auth prompt vs summary 0 needs-authentication 类别观察；历史 Phase15 行 wire39）。
+- **A1**：RSA 4096 带口令 7.45s、无口令 5.39s 真 OS keychain 生成/结果页/完成/重载/测试/删除全部 PASS；cmdkey 的 base manifest+chunks 真实存在；ED 加密 1.12s；3 keys fresh reload 与逐个删除清空通过。
+- **A3**：连续两次保存 141B/161B 均 ~1.15s、status `sftp-remote-edit-saved` 且 `(sftp-transfer-3)`→`(sftp-transfer-4)`、footer 取消可用；无需 hide/reopen；直接取消编辑清 temp、远端保留。
+- **D1**：全量 Connect All settled `4 connected, 2 failed of 6` + failed names/reasons；folder `2 connected,1 failed of 3`；无 already open/0 failed；rows/summary 一致；N1 非阻断。
+- **A2**：chips `57431/57501/57599`；每次 chip 选择 summary/status 同步且无重复端口；command 仅公钥；Esc 仅取消确认。
+- **回归**：ED 加密、Settings keyboard/mouse Esc layering、z+Enter 一次、无泄漏/panic、清理。
+- **截图**：docs `crates/yshell-gpui/docs/` 新增 13 张 `shell-v2-stage-a-*.png`（总数 **91**，全部 1280×831，README 引用 91/91）；完整 verifier 证据仍在 `%TEMP%\verifier-11\stage-a-final` / `stage-a`。**Stage A 完成（PASS-with-notes/签收）；Stage B 已实现、终审 PASS-with-notes / 已签收（task-55；BUG-B4-1 修复后两次冷重启实测 PASS）（§16.23，task-54）；Stage C 终审 PASS-with-notes / 已签收（verifier-11，report-stage-c.md）（§16.24）。**
+
+### 16.23 Phase 17 / Stage B：窗口/布局/平台整包（2026-12-20 21:00–22:50，lead + split-17 + desktop-17 + drag-17 + font-17 + i18n-17 + a11y-17；verifier-11 终审 PASS-with-notes / 已签收（task-55；首轮仅 BUG-B4-1，修复后两次冷重启实测 PASS））
+
+- **构建/测试（冻结，快照 `%TEMP%\verifier-11\stage-b-final\bin\`）**：GPUI **22:39:38 / 621,445,639 B / sha `B1B85717D9553361C5990ABFDB3A441165D32AE50B7A4C20257F2DDE009F19C6`**；Host **23:45:59 / 1,212,854,287 B / sha `50580BB53BEBC95D326925A5407BEFA5106911281041CEF86D3F38BFE2286DB4`**；mcp **23:45:59 / 1,212,640,600 B / sha `A6D3B327926AA97E387AA5A5AE2B39B5133C606B8A3357A5BDF24C835FC2A3E1`**。GPUI **730 passed/0 failed/1 ignored**；wire **45**（40 projection+5 terminal）；gpui-host **15**；Host full lib **548 passed/10 failed**（同既有 HEAD 基线）；Host 相关定向全绿（theme 34/settings 9/language 10 等）；yshell-secret 17/yshell-sftp 19+13 未变；fmt GPUI/wire/Host clean；GPUI **50** 条非阻断 warning。截图 **109 张**（106×1280×831 + 3×980×751 原生 Settings；Stage B 选入 18 张）。**Stage B 终审 PASS-with-notes / 已签收（task-55；首轮仅 BUG-B4-1，修复后两次冷重启实测 PASS）。**
+- **B1 分屏**：见 status §2.2；wire + tabs/splitters；`split_workspace.rs` + shell 真实两叶渲染、每叶 tab strip/主副终端帧/焦点/比例拖拽/Close Pane/Move to Pane/菜单；desktop-17 提供 secondary snapshot/pump/secondary painter/viewport sync；`SetSplitRatio` 映射。边界：>2 叶共用副快照；sync banner 不逐叶；SFTP 叶 honest notice；splitter drag 无 Esc/无本地 ghost；无 tab drag-to-split。
+- **B2 桌面窗口**：见 status §2.2；多窗口 registry + `host_worker` per-window projection/snapshot/secondary + 原生 close hook + WindowOpened/allocate/move/forget/close decision；`window_manager.rs` 关闭/退出确认；`tool_window.rs` 原生 titlebar Settings 独立单实例窗；File New Window + tab Move to New Window/Main Window；真实 E2E 由 desktop-17 完成（22:11 最终/21:57 同功能：多窗口、per-window tabs、迁移回主/自动关空窗、真实连接仅所属窗、非末窗/末窗关闭确认、Settings 独立窗/native X/单实例、无 panic）。边界：仅 Settings 独立 OS 工具窗；Logging/Find/managers in-shell；无 dont-ask-again；Ctrl+Q 立即退出；Settings Save-to-close 未 E2E；second launch OpenWindow 仅单测；混合 DPI 未测。
+- **B3 D40（用户修正 task-53）**：**仅 28×28 显隐按钮可拖；PANE 标题/边缘不可拖；目标 28×28 同尺寸蓝色描边框（含空槽占位）；无 Host 大蓝框/位置比例规则**；drop→`panel_action move-<slot>`；覆盖全部槽目标/空 LeftBottom 占位、Esc、点击 toggle、重启持久化（drag-17 t53 真实 E2E）；测试 730/0/1。边界：仅按钮拖动；无 width resize UI；wire layout 字段保留不消费；仅实测 LeftBottom 空槽/拖 Sessions。
+- **B4 字体/缩放/Reduce motion**：font-17；font chips Consolas/DejaVu、字号 16→18、保存后 recapture 已开终端、持久化、Reduce motion Host/wire 新字段 + toggle + Settings 140ms 淡入受控；Host theme/settings 窄改必要；边界 zoom=终端字号、无自定义字体 browse、Backup 只读、无 owner E2E。
+- **B5 i18n**：i18n-17；language.rs、i18n live zh/en、Settings General language segmented、48 status kinds 本地化、Host tests+wire；边界：动态中文残留 transfers/find/logging、未知 Host 英文、system 实机仅 zh-CN、非 Windows fallback zh-CN。
+- **B6 a11y**：a11y-17；native tooltip 400ms、Alt+F/E/S/V/T/H + 字母 chips、Ctrl+Tab/Ctrl+Shift+Tab、AccessKit 已内置并强化 roles/labels；边界：UIA 未交互验证、无 aria-disabled、长菜单字母有限、无 Tab 遍历、Alt 按放后不 arm、F10 未绑。
+- **验收**：task-54 首轮 FAIL（仅 BUG-B4-1）→ Host 修复 → task-55 终审 **PASS-with-notes / 已签收**（`report-stage-b-final.md`）；BUG-B4-1 两次冷重启实测关闭（首开即 Consolas/18+reduce ON，立即 Save 不覆盖，终端 cols94/rows32）；证据 `%TEMP%\verifier-11\stage-b-final`（主窗 1280×831 + 原生 Settings 980×751）与 `stage-b`（65 shots）；docs 总 109 张（106×1280×831 + 3×980×751），Stage B 18 张已选入。Stage C 终审 PASS-with-notes / 已签收（verifier-11，report-stage-c.md）（§16.24）。
+
+### 16.24 Phase 18 / Stage C：发布接入与最终总验收（2026-12-21，lead + release-stagec；verifier-11 终审 **PASS-with-notes / 已签收**，`report-stage-c.md`）
+
+- **实现（冻结）**：根 `Cargo.toml` 的 16 members/default-members 加入 `yshell-gpui`、`yshell-gpui-host`、`yshell-gpui-wire`；三个嵌套 `[workspace]` 移除；根 `[patch.crates-io]` 指向 `crates/yshell-gpui/vendor/{gpui,gpui-macros}`；根 `Cargo.lock` 统一离线生成（含 gpui 0.3.0 path packages）；vendor `gpui/Cargo.toml` 将 `icu_segmenter` 要求放宽为 2.2.0 与 Slint ICU 2.2 共存（LineSegmenter API 不变）。`crates/yshell-app/src/host/{ensure.rs,service.rs,roles.rs}`：候选 GPUI primary（仅 sibling 存在）→ Slint fallback（旧 role_exe 规则）；两者 `--config-dir <dir> --attach`；GPUI 缺失/spawn 失败/附着前退出→Slint；所有候选失败才 startup failure；已附着退出仍关 Host；`--host` headless；`YSHELL_TEST_INPROCESS_HOST` 调试保留 Slint。5 个 host::ensure 新单测通过。
+- **发布**：`xtask/src/dist.rs` ROLE_BINARY_NAMES 4 + gterm = **5 exe**（gterm-ui-gpui primary + gterm-ui fallback + worker + mcp）；dist 构建 `-p yshell-app -p yshell-gpui`；`--version` smoke 跳过无 metadata CLI 的 gterm-ui-gpui，其余 4 个仍 smoke；Windows WXS 新增 GTermUiGpuiExecutable；Linux spec/deb assets、macOS staging、PORTABLE.txt 均含两个 Shell；xtask 25 tests 通过。`cargo xtask dist --formats portable` 本地发布结果在收尾更新（见 status §2.3）。
+- **lint/质量**：`yshell-gpui` `unsafe_code=deny`（两处已文档化 Win32 FFI 局部 allow）+ `dead_code=allow` + 21 个命名 clippy 风格 allow（无 allow(warnings)）；wire/host 少量 clippy 风格修复；GPUI/wire/host `clippy --all-targets --all-features -- -D warnings` 通过。无新行为测试改动；GPUI 730/0/1、wire 45、gpui-host 15。
+- **当前冻结 debug 快照（`%TEMP%\verifier-11\stage-c\bin\`，官方文件名）**：GPUI **2026-12-21 01:37:47 / 614,157,221 B / `6F7098D08A83299D8535F860966ADC4BB484311C286AA0319523744C9D493488`**；Host **00:50:33 / 1,212,858,952 B / `8BC91C6C5C1178E4E21DB96E651C4EF7C36C6681FD05EFA746DFCC722F941736`**；mcp **00:50:33 / 1,212,646,801 / `718D0D24…`**；Slint 回退未改 21:38:42 / `76BE4A0A…`；worker 未改 `F0050C75…`。测试：GPUI 730/0/1、wire 45（40+5）、gpui-host 15（5+8+1 doctest）、xtask 25、host::ensure 5、Host full 553/10（10 项既有 HEAD 失败：editor login_keys/login_script、local_pane selection、mcp last-tab、sftp lifecycle、tabs×5+quick_connect）；`cargo metadata --offline --no-deps --locked` 16 members。
+- **验收（verifier-11，`report-stage-c.md`，PASS-with-notes / SIGNED OFF；54 shots/106 out/45 logs）**：默认 `gterm` 无 `--host` 真实 spawn `gterm-ui-gpui.exe` primary（Host 子进程/attach、真实 SSH connected cols94/rows32、z+Enter 恰一次）；缺失 GPUI sibling → `gterm-ui.exe` 回退可用；delayed-exit fake GPUI → 附着前退出回退 Slint；`--host` headless；Settings 首开 Consolas/18+reduce ON、立即 Save 不覆盖 config、单实例/重开/reduce/Esc；D40 蓝框 28×28 无大框、split 比例/Close Pane、第二窗口/退出确认回归通过（完整矩阵在初冻结 019ADAF6；最终 6F/BE92 复测变更相关 About/launch/connect/input/quit）。portable zip 01:40:24 / 35,291,644 B / `515D376B…` 解包默认启动 embedded release GPUI `BE92A533…` + About 正确 + 退出无 orphan；docs audit 19 files / 0 corrupt / 269 links / 115 shots / 0 missing/unreferenced。**BUG-C1（LOW）About 文案 stale → 修 `view/shell.rs` 并同步本文件 §5，最终 debug/release About 复测关闭；无其他未关闭产品 BUG。**
+- **截图**：Stage C 选入 6 张 1280×831 `shell-v2-stage-c-*`（primary-default / input-once / d40-mid-28 / split-down / second-window / quit-confirm）；docs 当前 **115 张**（112×1280×831 + 3×980×751 native Settings）。Stage C 证据 `%TEMP%\verifier-11\stage-c\` 含 fallback Slint 1440×892（未入 table 计数）。
+- **D48**：用户“继续完成 GPUI 迁移”授权 Stage C 默认切换：GPUI `gterm-ui-gpui` 为默认发布 Shell，Slint `gterm-ui` 保留自动回退并随包；`--host` 仍 headless。若未来恢复 Slint 默认需改候选顺序、重新构建验收并记录。
+
+
+
+### 16.24 Phase 19 / Stage D：发布后剩余缺口整包（2026-12-21 11:00–12:42；lead + desktop-18 + auth-19 + i18n-19 + a11y-19 + theme-19 + parity-19 + tests-19；verifier-11 **产品终审 PASS-with-notes**（task-64，`report-stage-d.md`，无产品 BUG；docs 修复后 docs-only 终审 PASS-with-notes / 已签收（task-66））
+
+- **构建/测试（实现冻结，快照 `%TEMP%\verifier-11\stage-d\bin\`）；产品终审 PASS-with-notes（docs 修复后 docs-only 终审 PASS-with-notes / 已签收（task-66））**：GPUI **12:40:57 / 619,617,963 B / sha `C8A22A4EB89DC44E8A53571F12F71EE6FBAD51FA91A2ED248495C4D8093D0519`**；Host **12:42:04 / 1,214,732,732 B / sha `63B111427BBE5B502590585FC1D6E68EC98DD8E716D72FBD535CAA8E7D03E090`**；mcp **12:42:04 / 1,214,514,949 B / sha `D8646F698CAB560B0146F19661AC5E58CD822FD3D8F200A47971C854CF1A86C4`**；Slint fallback **12:09:53 / 1,214,504,267 / `FFF2A66C…`**。GPUI **774 passed/0 failed/1 ignored**；wire **45**（40+5）；gpui-host 15；Host full lib **574 passed / 0 failed / 0 ignored（GREEN；原 553/10 为 stale test-only 修复）**；yshell-secret 17；yshell-sftp 19+13；`cargo xtask check`（fmt --all --check + clippy workspace all-targets/all-features --locked -D warnings）**PASSED**；fmt clean。`cargo xtask test`（workspace --all-features --locked offline）**PASS**（Host lib 574/0、status_kind_templates 3/0、ui_token_discipline 3/0、doc-tests；lead 补 Slint 14 个缺失 status 分支 + 15 个 AI-glow Theme token）。截图 **132 张（**121×1280×831** + **3 张 980×751 native Settings** + **8 张 varied native Stage D**：Known Hosts 980×771、Logging 760×711、Find 720×651、Sessions Manager/Terminal Styles/Session Delete Confirm 3×1040×791、Session Editor 800×751、Auth 760×671；Stage D 新选 17 张=9 主窗+8 原生）**；Stage D 新选 17 张见 §16.24/crates README §19.4。
+- **S1 原生工具窗/窗口平台（desktop-18）**：ToolWindowKind **11**（Settings/Logging/Find/Sessions Manager/Known Hosts/Proxies/Terminal Styles/Private Keys/Session Editor/Folder Editor/Auth）；全部原生 D47 titlebar、单实例；Host-projected 8 自动开/关（关窗等 projection 权威隐藏；Session Editor dirty-discard 保留；Auth 动态 close 顺序）；Find/Sessions loca路由 binary handler；Settings 保留 open_settings_appearance；主窗 hosted 时无重复 overlay/key、仍可用。真实 E2E：Known Hosts/Proxies/Terminal Styles/Private Keys/Sessions Manager/Find/Settings/Session Editor dirty Esc→discard/Auth password+multi-method/Logging；窗口关闭 `不再询问` checkbox→关闭→`config.confirm_close_session=false`、其它窗保留；Ctrl+Q 每窗口 `App::intercept_keystrokes` 仅拦 modal/prompt（tool windows 计；Settings 内不退出、main 正常退出、QC/dock 不阻）；second-launch worker OpenWindow 16/16 tests（独立进程未复跑）。边界：仍 in-shell=Quick Connect/About/简单 prompts/close-tabs 确认/window close+quit 确认/Quick Commands add-edit-delete/SFTP 局部 prompts/docks；Folder Editor 与 ThemeManager-from-Settings 未实机；mixed-DPI/第二屏；tool windows 无平台 IME handler。
+- **S2 Auth（auth-19）**：live 多轮 keyboard-interactive bridge（yshell-ssh prompter、connect_jobs relay/prompter、session_ipc KeyboardChallenge/Answer+Connect{interactive_keyboard}、runtime PendingAuthPrompt/live round/submit/cancel/watchdog）；Host-only live 2 轮（wrong W5→AuthPrompt→round1→round2→connected；fixture kbd_round 1/2+auth_ok rounds=2+pty_req/shell_ready）与 cancel PASS；GPUI typed rounds 被 fixture 接受（round1/2+auth_ok）但旧 30s libssh2 timeout 于 51s gap 断连→OtherMethodRequired；**source 修复** set_timeout(0) during interactive auth + clear last_problem 已入 Stage D build；**task-64 实测 GPUI fast typed rounds connected + slow 43.6s gap 仍 connected（旧 OtherMethodRequired 未出现），PASS**；key-path Browse 真 Win32 picker→full path/submit enabled→Cancel keeps path→key-only connected，PASS（此前失败为 harness 错窗/坐标）。in-process prompter 单测；out-of-process live Host-only PASS。
+- **S3 本地化（i18n-19）**：en-US 残余动态中文清除 transfers/find/logging/SFTP/Host Keys/Private Keys/Proxies；status templates 48→107 kinds+param；tests GPUI 774；边界：unknown/raw Host detail 英文；settings MCP validation/commit/appearance-SFTP + theme delete-confirm/fallback/role-color aria 硬编码中文未修（记录）。
+- **S4 a11y（a11y-19）**：F6/Shift+F6 roving 环 menu titles→tabs/NewTab→stripes→dock→terminal；Tab/arrows/Home/End/Enter/Space/Esc 真激活；F10 toggle、Alt tap-release arm、plain access letter 菜单、Alt+letter chord 不 arm；tooltip 尾部；AccessKit ids；**vendor GPUI aria_disabled**→popup rows 真 UIA IsEnabled=false；UIA live `%TEMP%\a11y-19\REPORT-a11y-19.md`（roles、disabled Edit/View rows、F10/Alt tap、F6 ring、Enter stripe opens SFTP、UIA TogglePattern、Settings）；边界：plain Tab/IME terminal 不变（F6 入环）；环不含 status chips/面板行/split per-leaf strips/dialogs/popups；UIA ExpandCollapse 不开 popup；aria_disabled 仅 popup rows；live en-US only。
+- **S5 主题/字体（theme-19）**：Theme Manager auto-scroll selected/default（open/selection/clone save/apply/delete/reopen）；role+ANSI chips→Win32 ChooseColorW 后台 executor→现有 Host draft actions/cancel no-op；主+Backup 字体原生 `.ttf/.otf` Browse/Clear→现有 Host draft；长 custom chip 只显文件名截断；Backup 可编辑。Host theme 37/0（含 custom+backup 持久/已开终端 PrimaryFont::File+fallback）；GPUI 9 tests；E2E `%TEMP%\theme19-s5-e2e` autoscroll/ChooseColorW `#12abff` 持久+ANSI cancel不变；custom font Browse 选取/option 追加（Save/reopen 未完成 live 仅 Host test）；Backup Browse 脚本未弹窗/旧遮挡已修未重 E2E。边界：非 Windows 不可用、ttf/otf only、Fonts 目录保护、ownerless 不存 palette；旧硬编码中文未全清。
+- **S6 parity（parity-19）**：Sessions Manager Edit/Duplicate/Delete(红确认 Enter/Space 不确认/Esc cancel/stale cancel/pending timeout)/Open SFTP；Quick Commands `duplicate_quick_command`（persist/rollback/unique Copy/Copy 2/≤80）+ Copy command clipboard + View checkable Quick Commands toggle；Tunnels 真实转发未 provision（无 Start/Stop、bound port 仍可 bind、honest statuses、tests 无 fake）边界；groups 扁平模型边界。Host quick_commands 8/0、tunnels 2/0、sessions_manager 10/0；GPUI filtered 54/0；full 774/0/1；owner 未实跑 E2E（recipe 已给）。
+- **S7 测试基线/门禁（tests-19）**：Host full lib 553/10 → **574/0/0**，全部 stale test/fixture 更新（editor CSI Z、local_pane Ctrl anchor、login-script reconnect、mcp fixture、sftp sync-disconnected、tabs×5 Close All New Tab/QC/background poll-error/QC in-place、quick_commands clippy init）；`YSHELL_TEST_GPUI_REAL_HOST_EXE` 改名+host README 更新；`cargo xtask check` PASS；`cargo xtask test`（offline workspace --all-features --locked）PASS；CI workflow 无 test job 为边界未改。
+- **验收**：task-64 整包交唯一验收者 verifier-11（`report-stage-d.md`）；**产品终审 PASS-with-notes（no product BUG）；首轮整包 FAIL 仅文档字符损坏（已修复）；docs-only 终审 PASS-with-notes / 已签收（task-66，report-stage-d-final.md）**；Stage D 17 张新图已入 docs（现 132：121×1280×831 + 3×980×751 + 8 varied native）。Stage C 保持最近已签收；Stage D 已签收（产品 task-64 + docs-only task-66）。Stage C 的 dist zip 未随 Stage D 重建（发布前需重打包）。无 commit。
+
+
+### 16.25 Phase 20 / Stage E：所有剩余缺口全量整包 + 用户原生对话框 UX 返工（2026-12-21 17:00–2026-12-24 09:35；lead + tunnel-20/sftp-20/i18n-20/a11y-20/desktop-20/parity-20/tests-20/hostfix-20/theme-20/input-20/term-20/fields-21/motion-21；**verifier-11 task-91 终审 PASS-with-notes / 已签收，report-stage-e.md；首轮仅 BUG-E1 → 修复后定向复验 PASS，无剩余产品 BUG**）
+
+- **Stage E portable dist**：**Stage E portable dist 已重建并 verify PASS（2026-12-22 16:01:58，after BUG-E1 fix）**：`dist\gterm-0.0.0-dev.c3cc6a8-windows-x86_64-portable.zip` **35,705,006 B / sha256 `BB0378702A34C8C32FBFFC7FA4BB8573EF2456840CCCFB290D2C20AB5250FD1A`**；`SHA256SUMS.txt` 已生成；`tools\dist\verify-portable.ps1` PASS（45 entries、5 exes byte-match release、4 个 CLI --version smoke、BUILD/README/PORTABLE 文档；GPUI smoke 故意跳过）；release exe sha256：`gterm.exe 3BE9DF1B…A6FB`、`gterm-ui-gpui.exe 36FE9043…4267`、`gterm-ui.exe 95358826…9B`、`gterm-session-worker.exe 419A244A…5222`、`gterm-mcp-daemon.exe 9E54BEF7…84EF`；日志 `tmp\stage-e-dist\dist-build-fix1.log`、`verify-portable.log`、`checksums.log`。旧 Stage C zip `515D376B…` 已被同名新 zip 替换（历史证据保留）。
+- **身份/门禁**：GPUI **2026-12-22 15:24:24 / 640,622,024 B / `714FD3A572DB2196548434D98B33371F421B7D55F56BD378476B0DF0272E3486`**；Host **14:13:05 / 1,216,325,754 / `981F027B8DF232C6EBBC7D62F5330DAE186E9A65D0585A943E8F0A91DB8AF68C`**；Slint fallback **14:13:05 / 1,216,097,747 / `0B590335…A259`**；worker **14:13:05 / 1,216,096,853 / `1CE5236F…B416`**；mcp **14:13:05 / 1,216,101,933 / `58ADC258…674D`**；快照 `D:\NewSpace\yshell\tmp\verifier-11\stage-e\bin\`。GPUI **881/0/1**、Host full **594/0/0**、wire 42+5、gpui-host15、xtask30、**xtask test/ci 1978/0/2**、`xtask check` PASS、`fixture --selftest` PASS、fmt clean、0 non-resource warnings。**Stage E dist zip 已重建 + verify PASS**。截图 152（132 既有 + 20 Stage E 新选；§20.4）。临时/证据在 `tmp\stage-e-evidence`、`tmp\ux-dialog`、`tmp\input-20\evidence`、`tmp\stage-e-gates` 等。
+- **用户 UX 返工（task-86，最高优先级）**：
+  - **原生对话框构成**：native OS titlebar 是唯一标题栏。Auth/About/TextPrompt/ConfirmPrompt/CloseTabsConfirm/WindowClose/Settings（full page）/Logging/KnownHosts/Proxies/ThemeManager/PrivateKeys/SessionEditor/FolderEditor/SFTP Host+local/QuickCommands/Find/SessionsManager 及嵌套子对话框均 full-bleed（正常 padding，无 scrim/黑底/小卡片边框阴影/内层 title/重复×）。Auth 按 prompt 内容定尺寸：password 580×320（outer ~586×349）、unlock 580×340、master 540×420、hostkey 620×460、multi 620×540（滚动）；helper 精简为 “Used for this connection only.”。
+  - **窗口能力**：modal kinds `WindowKind::Dialog` + `is_resizable=false` + `is_minimizable=false`；vendored `gpui_platform_windows/src/events.rs` 忽略 `!is_resizable` 的 `SC_MAXIMIZE` / `!is_minimizable` 的 `SC_MINIMIZE`（style CAPTION|SYSMENU|POPUP，无 THICKFRAME/MAXIMIZEBOX/MINIMIZEBOX，EX_DLGMODALFRAME）；SC_MAXIMIZE/SC_MINIMIZE/titlebar double-click/真实 main Help click 后 Auth rect 保持 (987,534,1573,883)=586×349 且非 iconic；`window.rs` Dialog outer 扩展保证 client==content（Settings outer 986×749/client 980×720）。
+  - **模态/无模式（按 legacy dialog_windows）**：无模式 = **Find、SessionsManager、QuickCommands**（owner main enabled，真实 Help click 可开菜单）；其余 aux 全模态（Auth/Settings/Logging/managers/editors/About/prompts/confirm/SFTP）：owner main `IsWindowEnabled=False`，真实 main click/menu/typing no-op；Esc 关 Auth → main enabled，真实 Help 开菜单；nested modal depth/退出恢复。
+  - **文本右键菜单**：`view/text_context_menu.rs` + `text_edit.rs`；Cut/Copy/Paste/Select All（短标签 zh/en，Role::Menu/MenuItem，aria_disabled/shortcuts，pointer clamped，Esc/click-outside/Up/Down/Enter）；wire Settings MCP、Find、Logging、Sessions search/rename、Theme name+hex、Quick Commands/group、Folder Editor、SFTP chmod/prompts、Auth all fields、KnownHosts 3、Proxies 5、PrivateKeys 10、SessionEditor all single-line；masked fields Cut/Copy disabled，无 secret copy/cut；Auth 右键菜单截图通过；Context menu 140ms popup motion。
+  - **动效**：`view/motion.rs` `enter/fade_in`：OPEN 160ms/POPUP 140ms/CLOSE 110ms(reserved)、ease_out_quint、opacity 0→1 + 位移（dialog 8/QC 8/popup 4/panel 6px）；popups/context menus/Quick Connect/dock panels/Settings/所有 native tool overlay wrapper；`reduce_motion` true 直接原样返回（立即、无帧）；关闭按 state unmount 无动画；hover/press 无 CSS transition（GPUI 0.3 Div 限制）→保留即时 hover；原生窗 chrome OS-owned 不动画。单元/GPUI 测试 + motion21 截图/recipe；verifier 未独立逐帧计时（见 report-stage-e.md notes）。
+  - **文案**：用户要求简洁人话；新增/改动的 Auth helper、About footnote、菜单/右键 labels/hints 已精简；不写过多技术解释。
+- **其余工作流 E1–E11**：详见 status §2.5、crates README §20、迁移 Phase 20 行。摘要：Tunnels real -L/-R/-D E2E；SFTP/transfer 16KiB/park/overwrite/RemoteMove-Delete/tree E2E；i18n 424+13；a11y F6/status/split/Quick/UIA Invoke/Expand/A11y、ListItem/aria_disabled/tooltip；19 native D47 windows + real second-process launch + DPI tests + tool IME；Quick Commands groups/full persistence + local terminal Ctrl+Shift+T + Sessions inline rename; Host -43 flush root cause + Saved-row auth; theme/font restart E2E/all-20; input vendor dead-key patch + real Pinyin/AltGr/paste + text_edit all single-line fields; terminal triple-click/middle/right policy/scrollbar/smooth wheel/URL links; CI test/fixture jobs + repo fixture + debug path removed.
+- **BUG-E1 修复（定向复验 PASS（BUG-E1 CLOSED））**：SessionEditor nested discard/login-step/tunnel 在 native SessionEditor 作为 full-bleed page（替换 editor 内容，no scrim/card/inner title/×；in-shell fallback unchanged）；live `tmp\verifier-11\stage-e\fix1-shots`；**剩余边界**：Tunnels in-process/SOCKS no-auth/manual start；SFTP connect/scan/stat/finalize non-interruptible & tree parked-cancel/tree pause not live；unknown/raw English / inline validation raw / 11 Slint @tr；NVDA/UIA voice、部分 longs；mixed-DPI/第二屏；theme color OK final build live；multiline PrivateHostKeys paste / Japanese IME；OSC8/single-pane scrollbar；hosted CI/MSVC/Linux/macOS/`xtask test --live`/installers；Stage E dist zip rebuilt + verify PASS；Stage A–D full matrices not all rerun。
+- **验收**：task-91 整包 verifier-11（`tmp\verifier-11\report-stage-e.md`）；**终审 PASS-with-notes / 已签收（2026-12-24 09:35；首轮 FAIL 仅 BUG-E1 → 修复后定向复验 PASS；无剩余产品 BUG）**；Stage E 新选入 docs **20** 张（总 **152**；crates README §20.4）。

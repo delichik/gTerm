@@ -65,16 +65,6 @@ msgctxt "MainWindow"
 msgid "Open a session before saving it."
 msgstr "请先打开一个会话再保存。"
 
-#: ui/main_window.slint:1394
-msgctxt "MainWindow"
-msgid "Import/Export"
-msgstr "导入/导出"
-
-#: ui/main_window.slint:1396
-msgctxt "MainWindow"
-msgid "Not in this version."
-msgstr "此版本不提供。"
-
 #: ui/main_window.slint:1398
 msgctxt "MainWindow"
 msgid "Settings..."
@@ -184,16 +174,6 @@ msgstr "复制标签"
 msgctxt "MainWindow"
 msgid "Edit Session"
 msgstr "编辑会话"
-
-#: ui/main_window.slint:1476 ui/main_window.slint:1809
-msgctxt "MainWindow"
-msgid "Open SFTP"
-msgstr "打开 SFTP"
-
-#: ui/main_window.slint:1480 ui/main_window.slint:1663
-msgctxt "MainWindow"
-msgid "Connect the terminal before switching to SFTP."
-msgstr "请先连接终端再切换为 SFTP。"
 
 #: ui/main_window.slint:1483 ui/main_window.slint:1490
 msgctxt "MainWindow"
@@ -320,16 +300,6 @@ msgctxt "MainWindow"
 msgid "Select Screen"
 msgstr "选择屏幕内容"
 
-#: ui/main_window.slint:1605
-msgctxt "MainWindow"
-msgid "Find Regex..."
-msgstr "正则查找…"
-
-#: ui/main_window.slint:1610
-msgctxt "MainWindow"
-msgid "Find Across SSH"
-msgstr "跨 SSH 查找"
-
 #: ui/main_window.slint:1617 ui/main_window.slint:1671
 msgctxt "MainWindow"
 msgid "Start Logging..."
@@ -394,11 +364,6 @@ msgstr "结束全部同步"
 msgctxt "MainWindow"
 msgid "Input sync is not active."
 msgstr "输入同步未启用。"
-
-#: ui/main_window.slint:1658 ui/main_window.slint:1786
-msgctxt "MainWindow"
-msgid "Switch to SFTP"
-msgstr "切换为 SFTP"
 
 #: ui/main_window.slint:1694 ui/text_formats.slint:1741
 msgctxt "MainWindow"
@@ -500,16 +465,6 @@ msgctxt "MainWindow"
 msgid "This tab is already in the main window."
 msgstr "此标签已在主窗口中。"
 
-#: ui/main_window.slint:1786
-msgctxt "MainWindow"
-msgid "Switch to Terminal"
-msgstr "切换为终端"
-
-#: ui/main_window.slint:1792
-msgctxt "MainWindow"
-msgid "Connect the session before switching modes."
-msgstr "请先连接会话再切换模式。"
-
 #: ui/main_window.slint:1804
 msgctxt "MainWindow"
 msgid "Open in New Tab"
@@ -524,26 +479,6 @@ msgstr "重命名"
 msgctxt "MainWindow"
 msgid "Duplicate"
 msgstr "复制"
-
-#: ui/main_window.slint:1830
-msgctxt "MainWindow"
-msgid "Favorite"
-msgstr "收藏"
-
-#: ui/main_window.slint:1831 ui/main_window.slint:1856 ui/main_window.slint:1864 ui/main_window.slint:1882
-msgctxt "MainWindow"
-msgid "Not available in this version."
-msgstr "此版本未提供。"
-
-#: ui/main_window.slint:1834
-msgctxt "MainWindow"
-msgid "Export Session"
-msgstr "导出会话"
-
-#: ui/main_window.slint:1835
-msgctxt "MainWindow"
-msgid "Exporting sessions is not available in this build."
-msgstr "此版本不提供会话导出。"
 
 #: ui/main_window.slint:1838 ui/main_window.slint:1863
 msgctxt "MainWindow"
@@ -565,45 +500,20 @@ msgctxt "MainWindow"
 msgid "New Folder..."
 msgstr "新建文件夹…"
 
-#: ui/main_window.slint:1867
-msgctxt "MainWindow"
-msgid "Connect All"
-msgstr "全部连接"
-
 #: ui/main_window.slint:1871
 msgctxt "MainWindow"
 msgid "Edit Folder Defaults…"
 msgstr "编辑文件夹默认值…"
-
-#: ui/main_window.slint:1886
-msgctxt "MainWindow"
-msgid "Import Config..."
-msgstr "导入配置…"
-
-#: ui/main_window.slint:1888
-msgctxt "MainWindow"
-msgid "Importing configuration files is not available in this build."
-msgstr "本版本暂不支持导入配置文件。"
 
 #: ui/main_window.slint:1891
 msgctxt "MainWindow"
 msgid "Expand All"
 msgstr "全部展开"
 
-#: ui/main_window.slint:1893
-msgctxt "MainWindow"
-msgid "Expand All is not available in this build."
-msgstr "本版本暂不支持全部展开。"
-
 #: ui/main_window.slint:1896
 msgctxt "MainWindow"
 msgid "Collapse All"
 msgstr "全部折叠"
-
-#: ui/main_window.slint:1898
-msgctxt "MainWindow"
-msgid "Collapse All is not available in this build."
-msgstr "本版本暂不支持全部折叠。"
 
 #: ui/main_window.slint:1901
 msgctxt "MainWindow"
@@ -641,11 +551,6 @@ msgstr "连接"
 msgctxt "AuthPromptDialog"
 msgid "Sign in to {0}"
 msgstr "登录到 {0}"
-
-#: ui/components/auth_prompt_dialog.slint:206
-msgctxt "AuthPromptDialog"
-msgid "Pick a method the server accepts. You can switch and retry without losing what you typed."
-msgstr "选择服务器接受的方式。可随时切换并重试，已输入的内容不会丢失。"
 
 #: ui/components/auth_prompt_dialog.slint:220
 msgctxt "AuthPromptDialog"
@@ -860,16 +765,6 @@ msgctxt "HostKeyDialog"
 msgid "Verify the host key before continuing."
 msgstr "继续前请验证主机密钥。"
 
-#: ui/components/host_key_dialog.slint:112
-msgctxt "HostKeyDialog"
-msgid "Compare the fingerprint with a trusted source, then trust once or save it for next time."
-msgstr "请与可信来源比对指纹，然后选择仅信任一次或保存以便下次使用。"
-
-#: ui/components/host_key_dialog.slint:122
-msgctxt "HostKeyDialog"
-msgid "The presented key does not match the stored key. This may indicate a man-in-the-middle attack. Replace and Trust will overwrite the stored key; do so only if you verified the new key elsewhere."
-msgstr "呈现的密钥与已保存的密钥不一致。这可能意味着中间人攻击。“替换并信任”会覆盖已保存的密钥；只有在其它渠道核实过新密钥后才这样做。"
-
 #: ui/components/host_key_dialog.slint:130
 msgctxt "HostKeyDialog"
 msgid "Known hosts"
@@ -1030,11 +925,6 @@ msgctxt "LoggingDialog"
 msgid "Starts from now — existing scrollback is not written."
 msgstr "从现在开始 — 已有的回滚内容不会写入。"
 
-#: ui/components/logging_dialog.slint:351
-msgctxt "LoggingDialog"
-msgid "Local input is written to the log in plain text, including passwords you type interactively. Confirm before enabling."
-msgstr "本地输入会以明文写入日志，包括你交互输入的密码。启用前请确认。"
-
 #: ui/components/logging_dialog.slint:354
 msgctxt "LoggingDialog"
 msgid "I understand local input will be recorded"
@@ -1106,41 +996,6 @@ msgctxt "PanelFrame"
 msgid "Panel options"
 msgstr "面板选项"
 
-#: ui/components/panel_frame.slint:262
-msgctxt "PanelFrame"
-msgid "Move to Left"
-msgstr "移到左侧"
-
-#: ui/components/panel_frame.slint:267
-msgctxt "PanelFrame"
-msgid "This panel is already on the left."
-msgstr "此面板已在左侧。"
-
-#: ui/components/panel_frame.slint:270
-msgctxt "PanelFrame"
-msgid "Move to Right"
-msgstr "移到右侧"
-
-#: ui/components/panel_frame.slint:275
-msgctxt "PanelFrame"
-msgid "This panel is already on the right."
-msgstr "此面板已在右侧。"
-
-#: ui/components/panel_frame.slint:278
-msgctxt "PanelFrame"
-msgid "Expand"
-msgstr "展开"
-
-#: ui/components/panel_frame.slint:278
-msgctxt "PanelFrame"
-msgid "Collapse"
-msgstr "折叠"
-
-#: ui/components/panel_frame.slint:283
-msgctxt "PanelFrame"
-msgid "This panel cannot be collapsed."
-msgstr "此面板无法折叠。"
-
 #: ui/components/panel_frame.slint:286
 msgctxt "PanelFrame"
 msgid "Hide"
@@ -1155,11 +1010,6 @@ msgstr "此面板无法隐藏。"
 msgctxt "PasswordPromptDialog"
 msgid "Password"
 msgstr "密码"
-
-#: ui/components/password_prompt_dialog.slint:62
-msgctxt "PasswordPromptDialog"
-msgid "Used for this connection only. It is not saved unless you choose to remember it elsewhere."
-msgstr "仅用于本次连接。除非你在别处选择记住，否则不会保存。"
 
 #: ui/components/password_prompt_dialog.slint:88
 msgctxt "PasswordPromptDialog"
@@ -1392,11 +1242,6 @@ msgctxt "SftpContextMenu"
 msgid "Root directory (/)"
 msgstr "根目录 (/)"
 
-#: ui/components/sftp_panel.slint:949 ui/components/sftp_panel.slint:972
-msgctxt "SftpContextMenu"
-msgid "Switch to Terminal"
-msgstr "切换为终端"
-
 #: ui/components/sftp_panel.slint:953
 msgctxt "SftpContextMenu"
 msgid "Download Selected"
@@ -1597,11 +1442,6 @@ msgctxt "SftpConflictDialog"
 msgid "Conflicting paths"
 msgstr "冲突路径"
 
-#: ui/components/sftp_panel.slint:1437
-msgctxt "SftpConflictDialog"
-msgid "Overwrite replaces them, Rename keeps both by adding a number, Skip leaves them untouched."
-msgstr "覆盖会替换目标；重命名会加序号保留两者；跳过则不做处理。"
-
 #: ui/components/sftp_panel.slint:1456 ui/components/sftp_panel.slint:1457
 msgctxt "SftpConflictDialog"
 msgid "Cancel"
@@ -1726,16 +1566,6 @@ msgstr "停止输入同步"
 msgctxt "StatusBar"
 msgid "Dismiss input sync notice"
 msgstr "关闭输入同步提示"
-
-#: ui/components/status_bar.slint:346
-msgctxt "StatusBar"
-msgid "Recording — open logging menu"
-msgstr "正在记录 — 打开日志菜单"
-
-#: ui/components/status_bar.slint:347
-msgctxt "StatusBar"
-msgid "Logging — open logging menu"
-msgstr "日志 — 打开日志菜单"
 
 #: ui/components/sync_input_banner.slint:52
 msgctxt "MainWindow"
@@ -2427,55 +2257,20 @@ msgctxt "ProxiesPage"
 msgid "Name"
 msgstr "名称"
 
-#: ui/pages/proxies.slint:425
-msgctxt "ProxiesPage"
-msgid "Proxy name"
-msgstr "代理名称"
-
 #: ui/pages/proxies.slint:431
 msgctxt "ProxiesPage"
 msgid "Protocol"
 msgstr "协议"
-
-#: ui/pages/proxies.slint:444
-msgctxt "ProxiesPage"
-msgid "Host"
-msgstr "主机"
-
-#: ui/pages/proxies.slint:449
-msgctxt "ProxiesPage"
-msgid "Proxy host"
-msgstr "代理主机"
-
-#: ui/pages/proxies.slint:455
-msgctxt "ProxiesPage"
-msgid "Port"
-msgstr "端口"
 
 #: ui/pages/proxies.slint:466
 msgctxt "ProxiesPage"
 msgid "Username"
 msgstr "用户名"
 
-#: ui/pages/proxies.slint:471
-msgctxt "ProxiesPage"
-msgid "Proxy username (optional)"
-msgstr "代理用户名（可选）"
-
 #: ui/pages/proxies.slint:477
 msgctxt "ProxiesPage"
 msgid "Password"
 msgstr "密码"
-
-#: ui/pages/proxies.slint:484
-msgctxt "ProxiesPage"
-msgid "Leave blank to keep the saved password"
-msgstr "留空以保留已保存的密码"
-
-#: ui/pages/proxies.slint:485
-msgctxt "ProxiesPage"
-msgid "Proxy password (optional)"
-msgstr "代理密码（可选）"
 
 #: ui/pages/proxies.slint:491 ui/pages/proxies.slint:495
 msgctxt "ProxiesPage"
@@ -2491,16 +2286,6 @@ msgstr "开"
 msgctxt "ProxiesPage"
 msgid "Off"
 msgstr "关"
-
-#: ui/pages/proxies.slint:556
-msgctxt "ProxiesPage"
-msgid "Cancel"
-msgstr "取消"
-
-#: ui/pages/proxies.slint:561
-msgctxt "ProxiesPage"
-msgid "Save"
-msgstr "保存"
 
 #: ui/pages/quick_connect.slint:141 ui/pages/quick_connect.slint:142
 msgctxt "QuickConnectRowItem"
@@ -2681,23 +2466,6 @@ msgstr "隧道"
 msgctxt "SessionEditor"
 msgid "Terminal Style"
 msgstr "终端样式"
-
-#. SFTP / 高级本版本无字段；Terminal scrollback 归全局 Settings；
-#. Logging 走会话树/终端右键。
-#: ui/pages/session_editor.slint:713
-msgctxt "SessionEditor"
-msgid "SFTP"
-msgstr "SFTP"
-
-#: ui/pages/session_editor.slint:716 ui/pages/session_editor.slint:722
-msgctxt "SessionEditor"
-msgid "Not in this version."
-msgstr "此版本不提供。"
-
-#: ui/pages/session_editor.slint:719
-msgctxt "SessionEditor"
-msgid "Advanced"
-msgstr "高级"
 
 #: ui/pages/session_editor.slint:761
 msgctxt "SessionEditor"
@@ -2884,11 +2652,6 @@ msgctxt "SessionEditor"
 msgid "No steps — use Keys / Wait above"
 msgstr "暂无步骤 — 请使用上方的“按键 / 等待”"
 
-#: ui/pages/session_editor.slint:1201
-msgctxt "SessionEditor"
-msgid "Inherited from the parent. Turn off Inherit to edit the steps for this session."
-msgstr "继承自上级。关闭“继承”后可为该会话编辑步骤。"
-
 #: ui/pages/session_editor.slint:1222
 msgctxt "SessionEditor"
 msgid "Profile"
@@ -2928,11 +2691,6 @@ msgstr "清空隧道"
 msgctxt "SessionEditor"
 msgid "No tunnels — use + above"
 msgstr "暂无隧道 — 请使用上方的 +"
-
-#: ui/pages/session_editor.slint:1430
-msgctxt "SessionEditor"
-msgid "Using {0} tunnel(s) from the parent. Turn off Inherit to edit them for this session."
-msgstr "正在使用上级的 {0} 个隧道。关闭“继承”后可为该会话编辑。"
 
 #: ui/pages/session_editor.slint:1451
 msgctxt "SessionEditor"
@@ -3009,16 +2767,6 @@ msgstr "高级"
 msgctxt "SettingsDialog"
 msgid "SFTP"
 msgstr "SFTP"
-
-#: ui/pages/settings.slint:410
-msgctxt "SettingsDialog"
-msgid "Shortcuts"
-msgstr "快捷键"
-
-#: ui/pages/settings.slint:413
-msgctxt "SettingsDialog"
-msgid "Not available in this version."
-msgstr "此版本未提供。"
 
 #: ui/pages/settings.slint:453
 msgctxt "SettingsDialog"
@@ -3159,26 +2907,6 @@ msgstr "回滚缓冲行数"
 msgctxt "SettingsDialog"
 msgid "Max cells"
 msgstr "最大单元格数"
-
-#: ui/pages/settings.slint:644
-msgctxt "SettingsDialog"
-msgid "Wide lines"
-msgstr "超宽行"
-
-#: ui/pages/settings.slint:648
-msgctxt "SettingsDialog"
-msgid "Truncate"
-msgstr "截断显示"
-
-#: ui/pages/settings.slint:648
-msgctxt "SettingsDialog"
-msgid "Wrap"
-msgstr "自动换行"
-
-#: ui/pages/settings.slint:657
-msgctxt "SettingsDialog"
-msgid "Choose whether wider historical output truncates or wraps to fit."
-msgstr "选择比当前窗口更宽的历史输出是截断显示还是自动换行。"
 
 #: ui/pages/settings.slint:645 ui/pages/settings.slint:646
 msgctxt "SettingsDialog"
@@ -3505,11 +3233,6 @@ msgctxt "SettingsDialog"
 msgid "Skip the control consent dialog."
 msgstr "跳过控制授权确认对话框。"
 
-#: ui/pages/settings.slint:1117
-msgctxt "SettingsDialog"
-msgid "Add this stdio server in your AI host; do not run it yourself."
-msgstr "在 AI 宿主中添加此 stdio 服务器；不要自行运行它。"
-
 #: ui/pages/settings.slint:1145 ui/pages/settings.slint:1151
 msgctxt "SettingsDialog"
 msgid "Debug logging"
@@ -3799,11 +3522,6 @@ msgstr "密钥库已禁用。"
 msgctxt "MainWindow"
 msgid "Run Auth Test to validate the current editor fields without saving."
 msgstr "运行认证测试可在不保存的情况下校验编辑器当前字段。"
-
-#: ui/text_formats.slint:133 ui/text_formats.slint:1184
-msgctxt "MainWindow"
-msgid "Loaded saved session into the editor. Run Auth Test before saving if you want to validate the current form."
-msgstr "已将已保存会话载入编辑器。如需校验当前表单，请在保存前运行认证测试。"
 
 #: ui/text_formats.slint:136 ui/text_formats.slint:1193
 msgctxt "MainWindow"
@@ -4273,11 +3991,6 @@ msgstr "请先打开一个会话再开始终端日志。"
 msgctxt "MainWindow"
 msgid "Quick Connect error: {0}"
 msgstr "快速连接错误：{0}"
-
-#: ui/text_formats.slint:451
-msgctxt "MainWindow"
-msgid "Saved active runtime session as profile `{0}`. Config now contains {1} saved session(s)."
-msgstr "已将活动运行时会话保存为配置 `{0}`。配置中现有 {1} 个已保存会话。"
 
 #: ui/text_formats.slint:454
 msgctxt "MainWindow"
@@ -5250,11 +4963,6 @@ msgctxt "MainWindow"
 msgid "Created a runtime-backed session draft."
 msgstr "已创建由运行时支持的会话草稿。"
 
-#: ui/text_formats.slint:1088
-msgctxt "MainWindow"
-msgid "Canceled host key confirmation. No changes were written and the connection was not started."
-msgstr "已取消主机密钥确认。未写入任何更改，也未启动连接。"
-
 #: ui/text_formats.slint:1091
 msgctxt "MainWindow"
 msgid "Canceled the password prompt. The connection was not started."
@@ -5590,11 +5298,6 @@ msgctxt "MainWindow"
 msgid "Connect the session before starting tunnel `{0}`."
 msgstr "请先连接会话再启动隧道 `{0}`。"
 
-#: ui/text_formats.slint:1319
-msgctxt "MainWindow"
-msgid "Tunnel `{0}` is configured, but SSH port forwarding is not provisioned by the runtime yet."
-msgstr "隧道 `{0}` 已配置，但运行时尚未提供 SSH 端口转发。"
-
 #: ui/text_formats.slint:1322
 msgctxt "MainWindow"
 msgid "Tunnel `{0}` is not running; port forwarding is not provisioned yet."
@@ -5734,11 +5437,6 @@ msgstr "已保存代理配置更改；所有引用该配置的会话将使用新
 msgctxt "MainWindow"
 msgid "Confirm deleting proxy profile `{0}`."
 msgstr "确认删除代理配置 `{0}`。"
-
-#: ui/text_formats.slint:1410
-msgctxt "MainWindow"
-msgid "Cannot delete `{0}`: it is used by saved sessions: {1}. Set those sessions to No Proxy first."
-msgstr "无法删除 `{0}`：以下已保存会话正在使用它：{1}。请先将这些会话设为无代理。"
 
 #: ui/text_formats.slint:1413
 msgctxt "MainWindow"
@@ -6071,11 +5769,6 @@ msgstr "会话日志：`{0}` 不是 `on` 或 `off`。"
 msgctxt "MainWindow"
 msgid "Format: format must be `raw` or `sanitized`."
 msgstr "格式：格式必须是 `raw` 或 `sanitized`。"
-
-#: ui/text_formats.slint:1621
-msgctxt "MainWindow"
-msgid "Saved folder defaults for `{0}`. New terminals use them; open terminals keep their theme."
-msgstr "已保存 `{0}` 的文件夹默认值。新终端将使用这些默认值；已打开的终端保留其主题。"
 
 #: ui/text_formats.slint:1625
 msgctxt "MainWindow"
@@ -6620,11 +6313,6 @@ msgctxt "MainWindow"
 msgid "Select a managed key to remove."
 msgstr "请选择要移除的托管密钥。"
 
-#: ui/text_formats.slint:2044
-msgctxt "MainWindow"
-msgid "Removing `{0}` deletes its private key material and passphrase from the secret store. Used by: {1}."
-msgstr "移除 `{0}` 会从密钥库中删除其私钥材料和口令。当前使用者：{1}。"
-
 #: ui/text_formats.slint:2047
 msgctxt "MainWindow"
 msgid "none"
@@ -6649,11 +6337,6 @@ msgstr "确定删除“{0}”？此操作会删除用户主题文件且无法撤
 msgctxt "MainWindow"
 msgid "Remove every saved host key from disk? This cannot be undone."
 msgstr "确定从磁盘移除所有已保存的主机密钥？此操作无法撤销。"
-
-#: ui/text_formats.slint:2070
-msgctxt "MainWindow"
-msgid "Remove all saved keys for the selected host:port? This deletes the entire group, not just the selected key."
-msgstr "确定移除所选主机:端口的全部已保存密钥？此操作会删除整组密钥，而不仅是选中的单个密钥。"
 
 #: ui/text_formats.slint:2073
 msgctxt "MainWindow"
@@ -6680,11 +6363,6 @@ msgstr "仍有活动会话，确定退出应用？"
 msgctxt "MainWindow"
 msgid "Quit gTerm now? Active runtime sessions will be disconnected."
 msgstr "确定立即退出 gTerm？活动中的运行时会话将被断开。"
-
-#: ui/text_formats.slint:2090
-msgctxt "MainWindow"
-msgid "An AI agent wants control of gTerm terminal sessions: run commands, read the screen, and open or close tabs. It cannot fill passwords or accept host keys — those stay in this app. Allow?"
-msgstr "某个 AI 代理请求控制 gTerm 终端会话：运行命令、读取屏幕以及打开或关闭标签页。它无法填写密码或接受主机密钥——这些操作仅限在本应用内完成。是否允许？"
 
 #: ui/text_formats.slint:2106
 msgctxt "MainWindow"
@@ -6761,20 +6439,10 @@ msgctxt "MainWindow"
 msgid "This directory is empty."
 msgstr "此目录为空。"
 
-#: ui/text_formats.slint:2175
-msgctxt "MainWindow"
-msgid "Append the public key to ~/.ssh/authorized_keys on {0} (idempotent; directory/file permissions are fixed)."
-msgstr "将公钥追加到 {0} 上的 ~/.ssh/authorized_keys（幂等操作，并会自动修复目录与文件权限）。"
-
 #: ui/text_formats.slint:2178
 msgctxt "MainWindow"
 msgid "Open an SSH session to the target host first."
 msgstr "请先打开到目标主机的 SSH 会话。"
-
-#: ui/text_formats.slint:2181
-msgctxt "MainWindow"
-msgid "Open a session to the target host first; the key is appended idempotently with permission fixes."
-msgstr "请先打开到目标主机的会话；公钥将以幂等方式追加并自动修复权限。"
 
 #: ui/windows/about_window.slint:14 ui/windows/about_window.slint:61
 msgctxt "AboutWindow"
@@ -7010,11 +6678,6 @@ msgstr "标记"
 msgctxt "LoginStepKeysWindow"
 msgid "Type special keys as {{…}} (case-insensitive); double the braces for a literal brace."
 msgstr "特殊按键写作 {{…}}（不区分大小写）；如需字面量花括号，请双写。"
-
-#: ui/windows/login_step_keys.slint:142
-msgctxt "LoginStepKeysWindow"
-msgid "{{Enter}} / {{Return}} · {{Tab}} · {{Esc}} · {{Space}} · {{Backspace}} · {{Delete}} · {{Up}} {{Down}} {{Left}} {{Right}} · {{Home}} {{End}} · {{Ctrl+C}} {{Ctrl+D}} {{Ctrl+Z}} · {{Alt+…}} {{Shift+…}} · {{ {{ }} }}"
-msgstr "{{Enter}} / {{Return}} · {{Tab}} · {{Esc}} · {{Space}} · {{Backspace}} · {{Delete}} · {{Up}} {{Down}} {{Left}} {{Right}} · {{Home}} {{End}} · {{Ctrl+C}} {{Ctrl+D}} {{Ctrl+Z}} · {{Alt+…}} {{Shift+…}} · {{ {{ }} }}"
 
 #: ui/windows/login_step_keys.slint:150
 msgctxt "LoginStepKeysWindow"
@@ -7686,11 +7349,6 @@ msgctxt "TunnelEditorWindow"
 msgid "Disabled"
 msgstr "已禁用"
 
-#: ui/windows/tunnel_editor_window.slint:168
-msgctxt "TunnelEditorWindow"
-msgid "Tunnels are saved with the session; forwarding starts when the tunnel engine is available."
-msgstr "隧道随会话保存；隧道引擎可用时开始转发。"
-
 #: ui/windows/tunnel_editor_window.slint:180
 msgctxt "TunnelEditorWindow"
 msgid "Cancel"
@@ -7700,11 +7358,6 @@ msgstr "取消"
 msgctxt "TunnelEditorWindow"
 msgid "Save"
 msgstr "保存"
-
-#: ui/components/session_tree.slint:103
-msgctxt "SessionTreeRow"
-msgid "Saved Sessions"
-msgstr "已保存会话"
 
 msgctxt "MainWindow"
 msgid "Sessions..."
@@ -7822,110 +7475,497 @@ msgctxt "MainWindow"
 msgid "Built-in root folder cannot be deleted."
 msgstr "内置根文件夹不可删除。"
 
+#: ui/components/panel_frame.slint:270
+msgctxt "PanelFrame"
+msgid "Move to Left Top"
+msgstr "移到左上"
+
+#: ui/components/panel_frame.slint:278
+msgctxt "PanelFrame"
+msgid "Move to Left Bottom"
+msgstr "移到左下"
+
+#: ui/components/panel_frame.slint:286
+msgctxt "PanelFrame"
+msgid "Move to Bottom Left"
+msgstr "移到底部左侧"
+
+#: ui/components/panel_frame.slint:294
+msgctxt "PanelFrame"
+msgid "Move to Right Top"
+msgstr "移到右上"
+
+#: ui/components/panel_frame.slint:302
+msgctxt "PanelFrame"
+msgid "Move to Right Bottom"
+msgstr "移到右下"
+
+#: ui/components/panel_frame.slint:310
+msgctxt "PanelFrame"
+msgid "Move to Bottom Right"
+msgstr "移到底部右侧"
+
+#: ui/components/session_tree.slint:103
+msgctxt "SessionTreeRowItem"
+msgid "Saved Sessions"
+msgstr "已保存会话"
+
+#: ui/components/sftp_panel.slint:727 ui/components/sftp_panel.slint:787
+msgctxt "SftpPanel"
+msgid "Loading…"
+msgstr "加载中…"
+
+#: ui/main_window.slint:1495
+msgctxt "MainWindow"
+msgid "File Transfer"
+msgstr "文件传输"
+
+#: ui/main_window.slint:1500
+msgctxt "MainWindow"
+msgid "Connect an SSH terminal before opening File Transfer."
+msgstr "请先连接 SSH 终端再打开文件传输。"
+
+#: ui/main_window.slint:1510
+msgctxt "MainWindow"
+msgid "File Transfer (SFTP)"
+msgstr "文件传输（SFTP）"
+
+#: ui/main_window.slint:1512
+msgctxt "MainWindow"
+msgid "Toggle the SFTP file transfer dock panel."
+msgstr "显示或隐藏 SFTP 文件传输面板。"
+
+#: ui/main_window.slint:1664
+msgctxt "MainWindow"
+msgid "Transfer Files"
+msgstr "传输文件"
+
+#: ui/main_window.slint:1670
+msgctxt "MainWindow"
+msgid "Connect an SSH terminal before transferring files."
+msgstr "请先连接 SSH 终端再传输文件。"
+
+#: ui/pages/private_keys.slint:497 ui/pages/private_keys.slint:498
+msgctxt "PrivateKeysPage"
+msgid "Save passphrase"
+msgstr "保存口令"
+
+#: ui/pages/proxies.slint:189 ui/pages/proxies.slint:492
 msgctxt "ProxiesPage"
 msgid "Edit"
 msgstr "编辑"
 
-msgctxt "ProxiesPage"
-msgid "Address"
-msgstr "地址"
-
+#: ui/pages/proxies.slint:416
 msgctxt "ProxiesPage"
 msgid "No proxy selected."
 msgstr "未选择代理。"
 
+#: ui/pages/proxies.slint:417
 msgctxt "ProxiesPage"
 msgid "Select a proxy to see details."
 msgstr "选择一个代理以查看详情。"
 
+#: ui/pages/proxies.slint:425
 msgctxt "ProxiesPage"
 msgid "Create a proxy first."
 msgstr "请先创建一个代理。"
 
+#: ui/pages/proxies.slint:461
 msgctxt "ProxiesPage"
-msgid "Saved"
-msgstr "已保存"
+msgid "Address"
+msgstr "地址"
 
+#: ui/pages/proxies.slint:468 ui/pages/proxies.slint:473 ui/pages/proxies.slint:483
 msgctxt "ProxiesPage"
 msgid "None"
 msgstr "无"
 
+#: ui/pages/proxies.slint:473
 msgctxt "ProxiesPage"
-msgid "Close"
-msgstr "关闭"
+msgid "Saved"
+msgstr "已保存"
 
+#: ui/pages/proxies.slint:482
 msgctxt "ProxiesPage"
 msgid "Used by"
 msgstr "被引用会话"
 
+#: ui/pages/proxies.slint:497
 msgctxt "ProxiesPage"
 msgid "Testing…"
 msgstr "测试中…"
 
-msgctxt "ProxyEditorWindow"
-msgid "New Proxy"
-msgstr "新建代理"
+#: ui/pages/proxies.slint:549
+msgctxt "ProxiesPage"
+msgid "Close"
+msgstr "关闭"
 
+#: ui/pages/session_editor.slint:1053 ui/pages/session_editor.slint:1054
+msgctxt "SessionEditor"
+msgid "Edit"
+msgstr "编辑"
+
+#: ui/pages/session_editor.slint:1061 ui/pages/session_editor.slint:1062
+msgctxt "SessionEditor"
+msgid "Move Up"
+msgstr "上移"
+
+#: ui/pages/session_editor.slint:1069 ui/pages/session_editor.slint:1070
+msgctxt "SessionEditor"
+msgid "Move Down"
+msgstr "下移"
+
+#: ui/pages/session_editor.slint:1077 ui/pages/session_editor.slint:1078
+msgctxt "SessionEditor"
+msgid "Delete"
+msgstr "删除"
+
+#: ui/pages/session_editor.slint:1278
+msgctxt "SessionEditor"
+msgid "Inherited from the parent. Editing any step will turn off Inherit for this session."
+msgstr "继承自上级。编辑任一步骤将为此会话关闭“继承”。"
+
+#: ui/pages/session_editor.slint:1507
+msgctxt "SessionEditor"
+msgid "Using {0} tunnel(s) from the parent. Editing will turn off Inherit for this session."
+msgstr "正在使用上级的 {0} 个隧道。编辑将为此会话关闭“继承”。"
+
+#: ui/pages/settings.slint:650
+msgctxt "SettingsDialog"
+msgid "Wide lines"
+msgstr "超宽行"
+
+#: ui/pages/settings.slint:654
+msgctxt "SettingsDialog"
+msgid "Truncate"
+msgstr "截断显示"
+
+#: ui/pages/settings.slint:654
+msgctxt "SettingsDialog"
+msgid "Wrap"
+msgstr "自动换行"
+
+#: ui/pages/settings.slint:664
+msgctxt "SettingsDialog"
+msgid "Choose whether wider historical output truncates or wraps to fit."
+msgstr "选择比当前窗口更宽的历史输出是截断显示还是自动换行。"
+
+#: ui/pages/settings.slint:1148
+msgctxt "SettingsDialog"
+msgid "Connect your AI host via Streamable HTTP (/mcp) or SSE (/sse)."
+msgstr "通过 Streamable HTTP（/mcp）或 SSE（/sse）连接你的 AI 宿主。"
+
+#: ui/text_formats.slint:543
+msgctxt "MainWindow"
+msgid "The connection attempt to {0} timed out."
+msgstr "连接到 {0} 的尝试已超时。"
+
+#: ui/text_formats.slint:546
+msgctxt "MainWindow"
+msgid "Connect All finished: {0} active, {1} failed."
+msgstr "“全部连接”已完成：{0} 个活动，{1} 个失败。"
+
+#: ui/text_formats.slint:549
+msgctxt "MainWindow"
+msgid "Quick command not found."
+msgstr "未找到快捷命令。"
+
+#: ui/text_formats.slint:552
+msgctxt "MainWindow"
+msgid "Quick command group not found."
+msgstr "未找到快捷命令分组。"
+
+#: ui/text_formats.slint:555
+msgctxt "MainWindow"
+msgid "Could not save quick command groups: {0}"
+msgstr "无法保存快捷命令分组：{0}"
+
+#: ui/text_formats.slint:558
+msgctxt "MainWindow"
+msgid "Moved group `{0}`."
+msgstr "已移动分组 `{0}`。"
+
+#: ui/text_formats.slint:561
+msgctxt "MainWindow"
+msgid "Deleted group `{0}`. {1} quick command(s) moved to Ungrouped."
+msgstr "已删除分组 `{0}`。{1} 个快捷命令已移至未分组。"
+
+#: ui/text_formats.slint:564
+msgctxt "MainWindow"
+msgid "Quick command `{0}` is already in `{1}`."
+msgstr "快捷命令 `{0}` 已在 `{1}` 中。"
+
+#: ui/text_formats.slint:567
+msgctxt "MainWindow"
+msgid "Could not save quick command `{0}`: {1}"
+msgstr "无法保存快捷命令 `{0}`：{1}"
+
+#: ui/text_formats.slint:570
+msgctxt "MainWindow"
+msgid "Duplicated quick command as `{0}`."
+msgstr "已将快捷命令复制为 `{0}`。"
+
+#: ui/text_formats.slint:573
+msgctxt "MainWindow"
+msgid "Deleted quick command `{0}`."
+msgstr "已删除快捷命令 `{0}`。"
+
+#: ui/text_formats.slint:576
+msgctxt "MainWindow"
+msgid "Moved quick command `{0}`."
+msgstr "已移动快捷命令 `{0}`。"
+
+#: ui/text_formats.slint:579
+msgctxt "MainWindow"
+msgid "Open a connected terminal before running quick command `{0}`."
+msgstr "请先打开已连接的终端再运行快捷命令 `{0}`。"
+
+#: ui/text_formats.slint:582
+msgctxt "MainWindow"
+msgid "Connect the terminal before running quick command `{0}`."
+msgstr "请先连接终端再运行快捷命令 `{0}`。"
+
+#: ui/text_formats.slint:585
+msgctxt "MainWindow"
+msgid "Ran quick command `{0}`."
+msgstr "已运行快捷命令 `{0}`。"
+
+#: ui/text_formats.slint:588
+msgctxt "MainWindow"
+msgid "Failed to run quick command `{0}`: {1}"
+msgstr "运行快捷命令 `{0}` 失败：{1}"
+
+#: ui/text_formats.slint:591
+msgctxt "MainWindow"
+msgid "Transfer `{0}` has no retained job details, so it was not retried."
+msgstr "传输 `{0}` 没有保留的任务详情，因此未重试。"
+
+#: ui/text_formats.slint:594
+msgctxt "MainWindow"
+msgid "Could not retry transfer `{0}`: the transfer worker is unavailable."
+msgstr "无法重试传输 `{0}`：传输工作进程不可用。"
+
+#: ui/text_formats.slint:1383
+msgctxt "MainWindow"
+msgid "Could not start tunnel `{0}`: {1}"
+msgstr "无法启动隧道 `{0}`：{1}"
+
+#: ui/text_formats.slint:1386
+msgctxt "MainWindow"
+msgid "Could not stop tunnel `{0}`: {1}"
+msgstr "无法停止隧道 `{0}`：{1}"
+
+#: ui/text_formats.slint:1392
+msgctxt "MainWindow"
+msgid "Tunnel `{0}` is already running."
+msgstr "隧道 `{0}` 已在运行。"
+
+#: ui/text_formats.slint:1395
+msgctxt "MainWindow"
+msgid "Starting tunnel `{0}`; waiting for the forwarder to listen."
+msgstr "正在启动隧道 `{0}`；正在等待转发器监听。"
+
+#: ui/text_formats.slint:1398
+msgctxt "MainWindow"
+msgid "Stopping tunnel `{0}` ..."
+msgstr "正在停止隧道 `{0}`……"
+
+#: ui/windows/login_step_keys.slint:122
+msgctxt "LoginStepKeysWindow"
+msgid "Expand session tokens ({{host}}, {{username}})"
+msgstr "展开会话令牌（{{host}}、{{username}}）"
+
+#: ui/windows/login_step_keys.slint:151
+msgctxt "LoginStepKeysWindow"
+msgid "{{Enter}} / {{Return}} · {{Tab}} · {{Esc}} · {{Space}} · {{Backspace}} · {{Delete}}"
+msgstr "{{Enter}} / {{Return}} · {{Tab}} · {{Esc}} · {{Space}} · {{Backspace}} · {{Delete}}"
+
+#: ui/windows/login_step_keys.slint:159
+msgctxt "LoginStepKeysWindow"
+msgid "{{Up}} {{Down}} {{Left}} {{Right}} · {{Home}} {{End}} · {{Ctrl+C}} {{Ctrl+D}} {{Ctrl+Z}} · {{Alt+…}} {{Shift+…}}"
+msgstr "{{Up}} {{Down}} {{Left}} {{Right}} · {{Home}} {{End}} · {{Ctrl+C}} {{Ctrl+D}} {{Ctrl+Z}} · {{Alt+…}} {{Shift+…}}"
+
+#: ui/windows/proxy_editor_window.slint:26 ui/windows/proxy_editor_window.slint:82
 msgctxt "ProxyEditorWindow"
 msgid "Edit Proxy"
 msgstr "编辑代理"
 
+#: ui/windows/proxy_editor_window.slint:26 ui/windows/proxy_editor_window.slint:82
+msgctxt "ProxyEditorWindow"
+msgid "New Proxy"
+msgstr "新建代理"
+
+#: ui/windows/proxy_editor_window.slint:110
 msgctxt "ProxyEditorWindow"
 msgid "Name"
 msgstr "名称"
 
+#: ui/windows/proxy_editor_window.slint:114
 msgctxt "ProxyEditorWindow"
 msgid "e.g. Corp SOCKS"
 msgstr "例如 Corp SOCKS"
 
+#: ui/windows/proxy_editor_window.slint:121
 msgctxt "ProxyEditorWindow"
 msgid "Protocol"
 msgstr "协议"
 
+#: ui/windows/proxy_editor_window.slint:135
 msgctxt "ProxyEditorWindow"
 msgid "Host"
 msgstr "主机"
 
+#: ui/windows/proxy_editor_window.slint:146
 msgctxt "ProxyEditorWindow"
 msgid "Port"
 msgstr "端口"
 
+#: ui/windows/proxy_editor_window.slint:158
 msgctxt "ProxyEditorWindow"
 msgid "Username"
 msgstr "用户名"
 
+#: ui/windows/proxy_editor_window.slint:162 ui/windows/proxy_editor_window.slint:176
 msgctxt "ProxyEditorWindow"
 msgid "Optional"
 msgstr "可选"
 
+#: ui/windows/proxy_editor_window.slint:169
 msgctxt "ProxyEditorWindow"
 msgid "Password"
 msgstr "密码"
 
+#: ui/windows/proxy_editor_window.slint:175
 msgctxt "ProxyEditorWindow"
 msgid "Leave empty to keep saved password"
 msgstr "留空以保留已保存的密码"
 
+#: ui/windows/proxy_editor_window.slint:183 ui/windows/proxy_editor_window.slint:186
 msgctxt "ProxyEditorWindow"
 msgid "DNS via proxy"
 msgstr "通过代理解析 DNS"
 
+#: ui/windows/proxy_editor_window.slint:185
 msgctxt "ProxyEditorWindow"
 msgid "On"
 msgstr "开"
 
+#: ui/windows/proxy_editor_window.slint:185
 msgctxt "ProxyEditorWindow"
 msgid "Off"
 msgstr "关"
 
+#: ui/windows/proxy_editor_window.slint:223
 msgctxt "ProxyEditorWindow"
 msgid "Cancel"
 msgstr "取消"
 
+#: ui/windows/proxy_editor_window.slint:228
+msgctxt "ProxyEditorWindow"
+msgid "Save"
+msgstr "保存"
+
+#: ui/windows/proxy_editor_window.slint:228
 msgctxt "ProxyEditorWindow"
 msgid "Create"
 msgstr "创建"
 
-msgctxt "ProxyEditorWindow"
-msgid "Save"
-msgstr "保存"
+#: ui/components/auth_prompt_dialog.slint:206
+msgctxt "AuthPromptDialog"
+msgid "Pick a method the server accepts. Switching and retrying keeps what you typed."
+msgstr "选择服务器接受的方式。切换并重试会保留已输入内容。"
+
+#: ui/components/host_key_dialog.slint:112
+msgctxt "HostKeyDialog"
+msgid "Compare the fingerprint with a trusted source before trusting."
+msgstr "信任前请先与可信来源核对指纹。"
+
+#: ui/text_formats.slint:133 ui/text_formats.slint:1242
+msgctxt "MainWindow"
+msgid "Saved session loaded. Run Auth Test to check the current form before saving."
+msgstr "已将已保存会话载入编辑器。保存前可运行认证测试校验当前表单。"
+
+#: ui/components/host_key_dialog.slint:122
+msgctxt "HostKeyDialog"
+msgid "Key mismatch: possible man-in-the-middle attack. Only Replace and Trust if you verified the new key elsewhere; it overwrites the stored key."
+msgstr "密钥不匹配：可能存在中间人攻击。仅在已通过其它渠道核实新密钥后才选择“替换并信任”，它会覆盖已保存的密钥。"
+
+#: ui/components/logging_dialog.slint:351
+msgctxt "LoggingDialog"
+msgid "Local input (including passwords) is logged in plain text. Confirm before enabling."
+msgstr "本地输入（包括口令）会以明文写入日志。启用前请确认。"
+
+#: ui/components/password_prompt_dialog.slint:62
+msgctxt "PasswordPromptDialog"
+msgid "Used for this connection only; not saved unless you choose to remember it."
+msgstr "仅用于本次连接；除非选择记住，否则不会保存。"
+
+#: ui/components/sftp_panel.slint:1454
+msgctxt "SftpConflictDialog"
+msgid "Overwrite replaces, Rename keeps both, Skip leaves them as-is."
+msgstr "覆盖会替换，重命名会保留两者，跳过则保持原样。"
+
+#: ui/text_formats.slint:451
+msgctxt "MainWindow"
+msgid "Saved active runtime session as `{0}`. Config now has {1} saved session(s)."
+msgstr "已将活动运行时会话保存为 `{0}`。配置中现有 {1} 个已保存会话。"
+
+#: ui/text_formats.slint:540
+msgctxt "MainWindow"
+msgid "Connected to {0}, but the shell is not live. Reconnect or check the worker log."
+msgstr "已连接到 {0}，但 shell 未在线。请重连或检查工作进程日志。"
+
+#: ui/text_formats.slint:1146
+msgctxt "MainWindow"
+msgid "Canceled host key confirmation. Nothing was saved or connected."
+msgstr "已取消主机密钥确认。未保存任何更改，也未连接。"
+
+#: ui/text_formats.slint:1377
+msgctxt "MainWindow"
+msgid "Tunnel `{0}` is configured, but port forwarding is not available."
+msgstr "隧道 `{0}` 已配置，但端口转发当前不可用。"
+
+#: ui/text_formats.slint:1389
+msgctxt "MainWindow"
+msgid "No live SessionWorker connection for this session; SSH port forwarding is unavailable."
+msgstr "此会话没有可用的 SessionWorker 连接，无法使用 SSH 端口转发。"
+
+#: ui/text_formats.slint:1486
+msgctxt "MainWindow"
+msgid "Cannot delete `{0}`: used by saved sessions {1}. Set them to No Proxy first."
+msgstr "无法删除 `{0}`：已保存会话 {1} 正在使用它。请先将这些会话设为无代理。"
+
+#: ui/text_formats.slint:1697
+msgctxt "MainWindow"
+msgid "Saved folder defaults for `{0}`. New terminals use them; open ones keep their theme."
+msgstr "已保存 `{0}` 的文件夹默认值。新终端将使用这些默认值；已打开的保留原主题。"
+
+#: ui/text_formats.slint:2120
+msgctxt "MainWindow"
+msgid "Removing `{0}` deletes its key and passphrase from the secret store. Used by: {1}."
+msgstr "移除 `{0}` 会从密钥库删除其私钥和口令。使用者：{1}。"
+
+#: ui/text_formats.slint:2146
+msgctxt "MainWindow"
+msgid "Delete all saved keys for the selected host:port? This removes the whole group."
+msgstr "确定删除所选主机:端口的全部已保存密钥？将移除整组密钥。"
+
+#: ui/text_formats.slint:2166
+msgctxt "MainWindow"
+msgid "Allow an AI agent to control gTerm sessions? It can run commands, read the screen and open or close tabs, but cannot fill passwords or accept host keys."
+msgstr "允许 AI 代理控制 gTerm 会话？它可以运行命令、读取屏幕以及打开或关闭标签页，但无法填写密码或接受主机密钥。"
+
+#: ui/text_formats.slint:2251
+msgctxt "MainWindow"
+msgid "Add the public key to ~/.ssh/authorized_keys on {0}. Safe to repeat; fixes permissions."
+msgstr "将公钥添加到 {0} 上的 ~/.ssh/authorized_keys。可重复执行，并会修复权限。"
+
+#: ui/text_formats.slint:2257
+msgctxt "MainWindow"
+msgid "Connect to the target host first. The key is added safely; permissions are fixed."
+msgstr "请先连接目标主机。公钥将安全追加并修复权限。"
+
+#: ui/windows/tunnel_editor_window.slint:170
+msgctxt "TunnelEditorWindow"
+msgid "Tunnels are saved with the session and start when it connects."
+msgstr "隧道随会话保存，连接时自动启动。"

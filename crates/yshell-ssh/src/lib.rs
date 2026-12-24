@@ -12,6 +12,7 @@ pub mod proxy_socks4;
 pub mod proxy_socks5;
 pub mod pty;
 pub mod real;
+pub mod tunnel;
 
 pub use auth::{
     AuthAttempt, AuthAttemptKind, AuthMethod, AuthMethods, AuthProblemKind,
@@ -23,7 +24,7 @@ pub use client::{
     ExecOutput, ShellAdapter, ShellClient, SshAdapter, SshClient, SshConnectionConfig,
 };
 pub use error::{HostKeyProblem, SshError, SshErrorKind, SshResult};
-pub use forwarding::{ForwardingKind, TunnelConfig, TunnelState};
+pub use forwarding::{ForwardingKind, Socks5Auth, TunnelConfig, TunnelState};
 pub use host_key::{
     legacy_key_blob_hex, normalize_host_key_fingerprint, openssh_sha256_fingerprint,
     HostKeyDecision, HostKeyFingerprint, HostKeyPolicy, KnownHosts,
@@ -38,4 +39,10 @@ pub use real::{
     RealConnectionSnapshot, RealConnectionStage, RealShellSessionPlaceholder, RealSshAdapter,
     RealTransportAction, RealTransportActionOutcome, RealTransportActionRecord,
     RealTransportExecutionReport, SshTransport,
+};
+pub use ssh2::Session as SshSession;
+pub use tunnel::{
+    parse_socks5_greeting, parse_socks5_request, parse_socks5_userpass, SocksAuthOutcome,
+    SocksGreetingOutcome, SocksRequestOutcome, TunnelManager, TunnelPhase, TunnelStatus,
+    REMOTE_FORWARD_REFUSED_PREFIX,
 };

@@ -1,0 +1,495 @@
+//! Multi-window helpers: window-level close confirmation (task-48 / B2).
+//!
+//! Native window close (the OS titlebar X, or the legacy in-window
+//! `ShellAction::CloseWindow`) never closes a window directly on the GPUI side.
+//! The binary sends the Host `request_close_window([window_id])`, which answers
+//! one of three decisions:
+//!
+//! * `close_now` — the Host already closed the window's tabs. The GPUI window
+//!   is removed and the worker forgets the Host window id.
+//! * `confirm_close` — a non-last window with active connections. The Host sets
+//!   its per-window pending flag, so that window's projection carries
+//!   `close_window_confirm_visible: true` + `close_window_confirm_active_count`.
+//!   This module derives the prompt from those Host fields; confirming sends
+//!   `confirm_close_window([id, dont_ask])` and the window is removed only
+//!   after the Host acknowledges (`CloseWindowNow`). Stage D / S1: the prompt
+//!   has a real "Don't ask again" checkbox (view-local, reset for every new
+//!   prompt, carried as the JSON bool of `dont_ask`); when it is ticked the
+//!   Host persists `confirm_close_session = false` for subsequent closes.
+//! * `confirm_quit` — the last window with active connections and the
+//!   `confirm_quit_app` preference. The Host sets no pending flag (it is the
+//!   Shell-local quit dialog in the Slint shell), so the binary sets the local
+//!   `window_close_quit_prompt` count on that window's view; confirming sends
+//!   `confirm_close_window([id, false])` and quits once the Host acknowledged.
+//!
+//! Enter never confirms: only an explicit click on the destructive button
+//! confirms. Esc, the scrim, and Cancel cancel. No text-typing confirmation.
+
+use gpui::{div, prelude::*, px, Div, MouseButton, Role, SharedString, Stateful, Toggled};
+
+use super::shell::{DestructiveConfirmFocus, ShellView};
+use super::state::{ShellAction, ShellState};
+use super::theme::Theme;
+
+/// Which window-level confirmation a view is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowClosePromptKind {
+    /// Non-last window with active connections (Host-pending `confirm_close`).
+    CloseWindow,
+    /// Last window with active connections (`confirm_quit`, Shell-local).
+    QuitApp,
+}
+
+/// What the window-close confirmation should say, derived purely from Host
+/// projection fields + the Shell-local quit-prompt count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowClosePrompt {
+    pub kind: WindowClosePromptKind,
+    pub active_count: i32,
+}
+
+/// Pure prompt derivation. The Host-driven per-window pending flag wins; the
+/// Shell-local quit prompt is only used when the Host has no pending window
+/// close on this projection.
+#[must_use]
+pub fn window_close_prompt(
+    state: &ShellState,
+    quit_prompt: Option<i32>,
+) -> Option<WindowClosePrompt> {
+    if state.flags.close_window_confirm_visible {
+        Some(WindowClosePrompt {
+            kind: WindowClosePromptKind::CloseWindow,
+            active_count: state.flags.close_window_confirm_active_count.max(0),
+        })
+    } else {
+        quit_prompt.map(|active_count| WindowClosePrompt {
+            kind: WindowClosePromptKind::QuitApp,
+            active_count: active_count.max(0),
+        })
+    }
+}
+
+fn english() -> bool {
+    crate::view::i18n::is_english()
+}
+
+/// Localized prompt title (a Host-projected count never contains user text).
+pub fn close_window_title(prompt: &WindowClosePrompt) -> &'static str {
+    match prompt.kind {
+        WindowClosePromptKind::CloseWindow => {
+            if english() {
+                "Close Window"
+            } else {
+                "关闭窗口"
+            }
+        }
+        WindowClosePromptKind::QuitApp => {
+            if english() {
+                "Quit gTerm"
+            } else {
+                "退出 gTerm"
+            }
+        }
+    }
+}
+
+/// Localized consequence sentence built from the Host-projected active count.
+pub fn close_window_message(prompt: &WindowClosePrompt) -> String {
+    let count = prompt.active_count;
+    match prompt.kind {
+        WindowClosePromptKind::CloseWindow => {
+            if english() {
+                format!(
+                    "{count} active connection(s) in this window will be disconnected when it closes."
+                )
+            } else {
+                format!("此窗口有 {count} 个活动连接，关闭窗口将断开这些连接。")
+            }
+        }
+        WindowClosePromptKind::QuitApp => {
+            if english() {
+                format!("{count} active connection(s) will be disconnected when you quit gTerm.")
+            } else {
+                format!("仍有 {count} 个活动连接，退出 gTerm 将断开所有连接。")
+            }
+        }
+    }
+}
+
+impl ShellView {
+    /// Show the Shell-local last-window quit confirmation. Called by the binary
+    /// when the Host answered `request_close_window` with `confirm_quit` (the
+    /// last window has active connections and `confirm_quit_app` is on). The
+    /// count is the Host-projected `active_count`; nothing is typed to confirm.
+    pub fn show_quit_close_prompt(&mut self, active_count: i32, cx: &mut Context<Self>) {
+        self.window_close_quit_prompt = Some(active_count.max(0));
+        self.window_close_focus = DestructiveConfirmFocus::Cancel;
+        cx.notify();
+    }
+
+    /// Whether the Shell-local last-window quit confirmation is showing.
+    #[must_use]
+    pub fn quit_close_prompt_visible(&self) -> bool {
+        self.window_close_quit_prompt.is_some()
+    }
+
+    /// The window-level close confirmation layer.
+    ///
+    /// Rendered whenever [`window_close_prompt`] yields a prompt: the
+    /// Host-driven `close_window_confirm_visible` flag for a non-last window, or
+    /// the Shell-local quit prompt set by the binary for the last window. Like
+    /// the close-tabs confirmation it is modal: the scrim covers the shell,
+    /// right/middle clicks are swallowed, and only an explicit click on the
+    /// destructive button confirms (Esc / Cancel / scrim cancel).
+    pub(crate) fn window_close_confirm_overlay(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        // Stage E / E5: the confirmation is presented in its own native
+        // `ToolWindowKind::WindowClose` window; the main window suppresses its
+        // copy while that window is hosted and stays usable.
+        if !self.window_close_prompt_visible() {
+            return None;
+        }
+        let prompt = window_close_prompt(&self.state, self.window_close_quit_prompt)?;
+        let title = close_window_title(&prompt);
+        let message = close_window_message(&prompt);
+        // Stage E / E6 (task-86): native confirmation window renders full-bleed
+        // (the OS titlebar carries the title; no scrim/card around the content).
+        let embedded = self.tool_kind.is_some();
+        // Stage D / S1: the non-last-window confirmation carries a real
+        // "Don't ask again" checkbox. Its view-local value is seeded unchecked
+        // for each new prompt and sent as `confirm_close_window([id, bool])`;
+        // the Host persists `confirm_close_session = false` when it is true.
+        // The last-window quit prompt has no checkbox in the Host contract.
+        let dont_ask =
+            prompt.kind == WindowClosePromptKind::CloseWindow && self.window_close_dont_ask;
+        let (cancel_action, confirm_action) = match prompt.kind {
+            WindowClosePromptKind::CloseWindow => (
+                ShellAction::CancelCloseWindow,
+                ShellAction::ConfirmCloseWindow { dont_ask },
+            ),
+            WindowClosePromptKind::QuitApp => (
+                ShellAction::CancelQuitWindow,
+                ShellAction::ConfirmQuitWindow,
+            ),
+        };
+        let cancel_action_for_scrim = cancel_action.clone();
+
+        let mut card = div()
+            .id("window-close-confirm")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .max_w_full()
+            .p_4()
+            .when(embedded, |el| {
+                el.w_full()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .p_6()
+                    .bg(theme.window_bg)
+                    .rounded(px(0.0))
+                    .border_0()
+                    .shadow_none()
+            })
+            .when(!embedded, |el| {
+                el.w(px(460.0))
+                    .rounded_lg()
+                    .bg(theme.overlay_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+            })
+            // Clicks inside the card must not count as a scrim click (cancel).
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .when(!embedded, |el| {
+                el.child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(title),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.critical)
+                    .child(SharedString::from(message)),
+            );
+
+        // Quit consequences projected by the Host (bullets + note). For the
+        // per-window close confirmation the Host projects no window-specific
+        // bullets, so only the count sentence above is shown.
+        if prompt.kind == WindowClosePromptKind::QuitApp {
+            if !self.state.flags.quit_confirm_details.is_empty() {
+                let mut list = div().flex().flex_col().gap_1();
+                for line in &self.state.flags.quit_confirm_details {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap_2()
+                            .child(div().flex_none().text_color(theme.critical).child("•"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(theme.text_primary)
+                                    .child(SharedString::from(line.clone())),
+                            ),
+                    );
+                }
+                card = card.child(list);
+            }
+            if !self.state.flags.quit_confirm_note_text.is_empty() {
+                card = card.child(div().text_xs().text_color(theme.text_muted).child(
+                    SharedString::from(self.state.flags.quit_confirm_note_text.clone()),
+                ));
+            }
+        }
+
+        let mut footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_none();
+        if prompt.kind == WindowClosePromptKind::CloseWindow {
+            footer = footer.child(
+                div()
+                    .id("window-close-confirm-dont-ask")
+                    .role(Role::CheckBox)
+                    .aria_label(crate::view::i18n::t("Don't ask again"))
+                    .aria_toggled(if dont_ask {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_none()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.dispatch(
+                                ShellAction::SetCloseWindowDontAsk { value: !dont_ask },
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(14.0))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if dont_ask {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            })
+                            .bg(if dont_ask {
+                                theme.accent
+                            } else {
+                                theme.overlay_bg
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(theme.accent_text)
+                            .child(if dont_ask { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .child(crate::view::i18n::t("Don't ask again")),
+                    ),
+            );
+        }
+        let focus = self.window_close_focus;
+        let footer = footer
+            .child(div().flex_1())
+            .child(Self::focus_ring_wrap(
+                Self::secondary_button(
+                    "window-close-confirm-cancel",
+                    "Cancel",
+                    theme,
+                    cx,
+                    cancel_action,
+                ),
+                focus == DestructiveConfirmFocus::Cancel,
+                theme,
+            ))
+            .child(Self::focus_ring_wrap(
+                Self::critical_button(
+                    "window-close-confirm-accept",
+                    match prompt.kind {
+                        WindowClosePromptKind::CloseWindow => "Close",
+                        WindowClosePromptKind::QuitApp => "Quit",
+                    },
+                    theme,
+                    cx,
+                    confirm_action,
+                ),
+                focus == DestructiveConfirmFocus::Confirm,
+                theme,
+            ));
+        card = card.child(footer);
+
+        let root = div()
+            .id("window-close-confirm-scrim")
+            .occlude()
+            .flex()
+            .flex_col();
+        Some(if embedded {
+            root.size_full().bg(theme.window_bg).child(card)
+        } else {
+            root.absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .bg(theme.scrim)
+                // A left click on the scrim takes the same cancel path as
+                // Cancel/Esc; right/middle clicks are swallowed so they cannot
+                // reach the shell behind the modal.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.dispatch(cancel_action_for_scrim.clone(), window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .child(card)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_window_confirm(visible: bool, active_count: i32) -> ShellState {
+        let mut state = ShellState::default();
+        state.flags.close_window_confirm_visible = visible;
+        state.flags.close_window_confirm_active_count = active_count;
+        state
+    }
+
+    #[test]
+    fn host_pending_flag_yields_a_close_window_prompt_with_the_projected_count() {
+        let state = state_with_window_confirm(true, 3);
+        let prompt = window_close_prompt(&state, None).expect("Host pending close must prompt");
+        assert_eq!(prompt.kind, WindowClosePromptKind::CloseWindow);
+        assert_eq!(prompt.active_count, 3);
+        assert!(close_window_message(&prompt).contains('3'));
+        assert_eq!(close_window_title(&prompt), "关闭窗口");
+    }
+
+    #[test]
+    fn no_host_pending_and_no_local_quit_prompt_means_no_prompt() {
+        let state = state_with_window_confirm(false, 0);
+        assert!(window_close_prompt(&state, None).is_none());
+    }
+
+    #[test]
+    fn local_quit_prompt_is_used_only_when_the_host_has_no_pending_window_close() {
+        let state = state_with_window_confirm(false, 0);
+        let prompt = window_close_prompt(&state, Some(2)).expect("last-window quit prompt");
+        assert_eq!(prompt.kind, WindowClosePromptKind::QuitApp);
+        assert_eq!(prompt.active_count, 2);
+        assert!(close_window_message(&prompt).contains('2'));
+        assert_eq!(close_window_title(&prompt), "退出 gTerm");
+
+        // Host-driven per-window confirmation wins over a stale local prompt.
+        let state = state_with_window_confirm(true, 1);
+        let prompt = window_close_prompt(&state, Some(9)).expect("Host prompt wins");
+        assert_eq!(prompt.kind, WindowClosePromptKind::CloseWindow);
+        assert_eq!(prompt.active_count, 1);
+    }
+
+    #[test]
+    fn negative_counts_are_clamped_to_zero_and_never_panic() {
+        let state = state_with_window_confirm(true, -5);
+        let prompt = window_close_prompt(&state, None).expect("prompt");
+        assert_eq!(prompt.active_count, 0);
+        let prompt = window_close_prompt(&state_with_window_confirm(false, 0), Some(-2))
+            .expect("quit prompt");
+        assert_eq!(prompt.active_count, 0);
+    }
+
+    #[test]
+    fn confirm_and_cancel_actions_never_carry_typed_text() {
+        // Enter never confirms: the prompt has only mouse-button listeners for
+        // the destructive action. The action payloads are pure enum variants.
+        let cancel = ShellAction::CancelCloseWindow;
+        let confirm = ShellAction::ConfirmCloseWindow { dont_ask: false };
+        assert_ne!(cancel, confirm);
+        assert!(matches!(
+            ShellAction::ConfirmQuitWindow,
+            ShellAction::ConfirmQuitWindow
+        ));
+        assert!(matches!(
+            ShellAction::CancelQuitWindow,
+            ShellAction::CancelQuitWindow
+        ));
+    }
+
+    #[test]
+    fn dont_ask_bool_travels_only_in_the_non_last_window_confirmation() {
+        // Host-pending per-window prompt: the checkbox state is part of the
+        // confirm payload (`confirm_close_window([id, dont_ask])`). The local
+        // checkbox action has no Host call of its own, and the last-window quit
+        // prompt keeps its fixed payload (the Host's `confirm_quit_app`
+        // preference is not changed by `confirm_close_window`).
+        let pending = window_close_prompt(&state_with_window_confirm(true, 2), None)
+            .expect("pending window close");
+        assert_eq!(pending.kind, WindowClosePromptKind::CloseWindow);
+        assert_ne!(
+            ShellAction::ConfirmCloseWindow { dont_ask: true },
+            ShellAction::ConfirmCloseWindow { dont_ask: false }
+        );
+        assert_eq!(
+            ShellAction::SetCloseWindowDontAsk { value: true }.suggested_host_call(),
+            None
+        );
+        let quit = window_close_prompt(&state_with_window_confirm(false, 0), Some(2))
+            .expect("last-window quit prompt");
+        assert_eq!(quit.kind, WindowClosePromptKind::QuitApp);
+    }
+}

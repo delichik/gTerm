@@ -348,7 +348,7 @@ export component LoggingDialog inherits Rectangle {
 
                     if root.include-input : WinInfoBar {
                         severity: "warning";
-                        text: @tr("Local input is written to the log in plain text, including passwords you type interactively. Confirm before enabling.");
+                        text: @tr("Local input (including passwords) is logged in plain text. Confirm before enabling.");
 
                         WinSwitch {
                             text: @tr("I understand local input will be recorded");

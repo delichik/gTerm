@@ -13,6 +13,15 @@ use crate::quick_connect::{parse_quick_connect, QuickConnectError};
 ///   overrides, and optional terminal theme fields.
 pub const SCHEMA_VERSION: u32 = 2;
 
+/// Maximum Quick Command label length (Unicode scalar values).
+pub const QUICK_COMMAND_LABEL_MAX_CHARS: usize = 80;
+/// Maximum Quick Command text length (Unicode scalar values).
+pub const QUICK_COMMAND_COMMAND_MAX_CHARS: usize = 4096;
+/// Maximum Quick Command group name length (Unicode scalar values).
+pub const QUICK_COMMAND_GROUP_NAME_MAX_CHARS: usize = 80;
+/// Maximum number of persisted Quick Command groups.
+pub const QUICK_COMMAND_GROUPS_MAX: usize = 64;
+
 /// Root TOML document persisted by the configuration store.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigDocument {
@@ -61,6 +70,48 @@ pub struct ConfigDocument {
     /// Still deserialized from legacy inline TOML for migration.
     #[serde(default, skip_serializing)]
     pub keys: Vec<KeyProfile>,
+    /// User-managed Quick Command groups (display order = persisted order).
+    ///
+    /// Persisted inline in `config.toml` as `[[quick_command_groups]]`; omitted
+    /// when empty so flat/legacy configuration files stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_command_groups: Vec<QuickCommandGroupProfile>,
+    /// User-managed Quick Commands (`label` + terminal `command` text, plus an
+    /// optional `group_id` association; empty = ungrouped).
+    ///
+    /// Persisted inline in `config.toml` as `[[quick_commands]]`; omitted when
+    /// empty so existing configuration files stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_commands: Vec<QuickCommandProfile>,
+}
+
+/// One Quick Command group stored in `config.toml` (`[[quick_command_groups]]`).
+///
+/// Groups are a flat, ordered list; a command references its group through
+/// [`QuickCommandProfile::group_id`]. An empty/unknown `group_id` means the
+/// command is ungrouped, which is also how legacy flat configs load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickCommandGroupProfile {
+    /// Opaque stable identifier (`quick-command-group-XXXXXXXX`).
+    pub id: String,
+    /// Display name shown as the group header.
+    pub name: String,
+}
+
+/// One user-managed Quick Command row stored in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickCommandProfile {
+    /// Opaque stable identifier (`quick-command-XXXXXXXX`).
+    pub id: String,
+    /// Short display label shown on the Quick Commands panel row.
+    pub label: String,
+    /// Single-line terminal command text sent to the active terminal.
+    pub command: String,
+    /// Owning group id; empty means ungrouped. Optional for backward
+    /// compatibility: flat configs without groups deserialize with `""` and
+    /// keep every row.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group_id: String,
 }
 
 impl Default for ConfigDocument {
@@ -78,6 +129,8 @@ impl Default for ConfigDocument {
             ui: UiProfile::default(),
             quick_connect: QuickConnectProfile::default(),
             keys: Vec::new(),
+            quick_command_groups: Vec::new(),
+            quick_commands: Vec::new(),
         }
     }
 }
@@ -461,6 +514,14 @@ pub struct TunnelForward {
     pub bind_port: u16,
     pub target_host: String,
     pub target_port: u16,
+    /// Dynamic (`-D`) only: SOCKS5 username for RFC 1929 authentication.
+    /// When set, the SOCKS5 listener requires username/password and rejects
+    /// no-auth clients. Stored in the config file (plain text), not a keychain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks5_username: Option<String>,
+    /// Dynamic (`-D`) only: SOCKS5 password paired with `socks5_username`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks5_password: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1549,6 +1610,74 @@ impl ConfigDocument {
             let prefix = format!("folders[{}]", folder.id);
             sanitize_folder(folder, &prefix, &mut warnings);
         }
+        // Quick Command groups: normalize on load. Blank, multi-line or
+        // over-long names are dropped; missing/duplicate ids are repaired;
+        // entries beyond the group cap are dropped. Groups are independent of
+        // rows so legacy flat configs (no group table, no `group_id` field)
+        // load unchanged with every command ungrouped.
+        let mut seen_quick_command_group_ids = std::collections::BTreeSet::new();
+        self.quick_command_groups.retain_mut(|group| {
+            group.name = group.name.trim().to_owned();
+            if group.name.is_empty()
+                || group.name.chars().any(|ch| ch == '\n' || ch == '\r')
+                || group.name.chars().count() > QUICK_COMMAND_GROUP_NAME_MAX_CHARS
+            {
+                return false;
+            }
+            if group.id.trim().is_empty() || !seen_quick_command_group_ids.insert(group.id.clone())
+            {
+                group.id = crate::ids::generate_opaque_id("quick-command-group");
+                seen_quick_command_group_ids.insert(group.id.clone());
+            }
+            true
+        });
+        if self.quick_command_groups.len() > QUICK_COMMAND_GROUPS_MAX {
+            warnings.push(ConfigWarning::StorageNotice {
+                message: format!(
+                    "quick_commands: dropped {} group(s) beyond the maximum of {QUICK_COMMAND_GROUPS_MAX}",
+                    self.quick_command_groups.len() - QUICK_COMMAND_GROUPS_MAX
+                ),
+            });
+            self.quick_command_groups.truncate(QUICK_COMMAND_GROUPS_MAX);
+            seen_quick_command_group_ids = self
+                .quick_command_groups
+                .iter()
+                .map(|group| group.id.clone())
+                .collect();
+        }
+        // Quick Commands: normalize on load. Empty label/command rows cannot
+        // be run or edited meaningfully and are dropped; missing or duplicate
+        // ids are replaced so every row has a stable CRUD identity. Unknown
+        // group ids (deleted group / hand-edited TOML) fall back to ungrouped
+        // rather than dropping the command.
+        let mut seen_quick_command_ids = std::collections::BTreeSet::new();
+        self.quick_commands.retain_mut(|entry| {
+            entry.label = entry.label.trim().to_owned();
+            entry.command = entry.command.trim().to_owned();
+            entry.group_id = entry.group_id.trim().to_owned();
+            // The editor accepts single-line values only; rows hand-edited into
+            // a multi-line or over-long shape are dropped on load just like
+            // blank rows, so the persisted list always matches what the panel
+            // can edit and run.
+            if entry.label.is_empty()
+                || entry.command.is_empty()
+                || entry.label.chars().any(|ch| ch == '\n' || ch == '\r')
+                || entry.command.chars().any(|ch| ch == '\n' || ch == '\r')
+                || entry.label.chars().count() > QUICK_COMMAND_LABEL_MAX_CHARS
+                || entry.command.chars().count() > QUICK_COMMAND_COMMAND_MAX_CHARS
+            {
+                return false;
+            }
+            if entry.id.trim().is_empty() || !seen_quick_command_ids.insert(entry.id.clone()) {
+                entry.id = crate::ids::generate_opaque_id("quick-command");
+                seen_quick_command_ids.insert(entry.id.clone());
+            }
+            if !entry.group_id.is_empty() && !seen_quick_command_group_ids.contains(&entry.group_id)
+            {
+                entry.group_id.clear();
+            }
+            true
+        });
 
         warnings
     }
@@ -1915,6 +2044,17 @@ fn sanitize_tunnel_profile(profile: &mut TunnelProfile) {
             .take()
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+        forward.socks5_username = forward
+            .socks5_username
+            .take()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if forward.socks5_username.is_none() || forward.kind != TunnelForwardKind::Dynamic {
+            // Credentials only make sense for a Dynamic SOCKS5 listener and a
+            // password without a username can never authenticate.
+            forward.socks5_username = None;
+            forward.socks5_password = None;
+        }
     }
 }
 
@@ -2909,6 +3049,8 @@ external_editor = "code"
                 bind_port: 8080,
                 target_host: "db.test".to_owned(),
                 target_port: 5432,
+                socks5_username: None,
+                socks5_password: None,
             }],
         });
         folder.login_script = Some(LoginScriptProfile {
@@ -3038,6 +3180,74 @@ forwards = [{ name = "  ", enabled = true, kind = "local", bind_host = "127.0.0.
         let session_tunnel = session.tunnel.as_ref().expect("session tunnel");
         assert!(session_tunnel.forwards[0].name.is_none());
         assert!(session_tunnel.forwards[0].enabled);
+    }
+
+    #[test]
+    fn tunnel_socks5_credentials_are_kept_only_for_dynamic_forwards_and_trimmed() {
+        let input = r##"
+schema_version = 2
+
+[[folders]]
+id = "f"
+name = "F"
+
+[folders.tunnel]
+forwards = [
+  { name = "socks", enabled = true, kind = "dynamic", bind_host = "127.0.0.1", bind_port = 1080, target_host = "", target_port = 0, socks5_username = "  alice  ", socks5_password = " p@ss word " },
+  { name = "local", enabled = true, kind = "local", bind_host = "127.0.0.1", bind_port = 8080, target_host = "db.test", target_port = 5432, socks5_username = "bob", socks5_password = "x" },
+  { name = "noauth", enabled = true, kind = "dynamic", bind_host = "127.0.0.1", bind_port = 1081, target_host = "", target_port = 0, socks5_username = "   ", socks5_password = "orphan" },
+]
+
+[[folders.sessions]]
+id = "s"
+name = "S"
+host = "h"
+"##;
+        let document = ConfigDocument::from_toml_str(input).expect("parse");
+        let forwards = &document.folders[0]
+            .tunnel
+            .as_ref()
+            .expect("tunnel")
+            .forwards;
+        assert_eq!(forwards[0].socks5_username.as_deref(), Some("alice"));
+        assert_eq!(
+            forwards[0].socks5_password.as_deref(),
+            Some(" p@ss word "),
+            "passwords are kept verbatim (spaces may be part of the secret)"
+        );
+        assert_eq!(forwards[1].socks5_username, None, "auth is Dynamic-only");
+        assert_eq!(forwards[1].socks5_password, None);
+        assert_eq!(
+            forwards[2].socks5_username, None,
+            "blank username = no auth"
+        );
+        assert_eq!(forwards[2].socks5_password, None);
+
+        // Session files serialize through the session store; verify the
+        // forward's own TOML keeps configured credentials and omits absent /
+        // orphaned ones (old configs without these fields stay unchanged).
+        let socks_toml = toml::to_string(&forwards[0]).expect("serialize socks forward");
+        assert!(socks_toml.contains("socks5_username = \"alice\""));
+        assert!(socks_toml.contains("socks5_password = \" p@ss word \""));
+        let local_toml = toml::to_string(&forwards[1]).expect("serialize local forward");
+        assert!(!local_toml.contains("socks5"), "{local_toml}");
+        let noauth_toml = toml::to_string(&forwards[2]).expect("serialize noauth forward");
+        assert!(!noauth_toml.contains("socks5"), "{noauth_toml}");
+        assert!(!noauth_toml.contains("orphan"), "{noauth_toml}");
+        // Legacy forwards without the auth fields still parse as no-auth.
+        let legacy = r#"kind = "dynamic"
+bind_host = "127.0.0.1"
+bind_port = 1080
+target_host = ""
+target_port = 0
+"#;
+        let parsed: TunnelForward = toml::from_str(legacy).expect("legacy forward");
+        assert_eq!(parsed.socks5_username, None);
+        assert_eq!(parsed.socks5_password, None);
+        assert!(
+            parsed.enabled,
+            "legacy forwards keep the default On-connect flag"
+        );
     }
 
     #[test]

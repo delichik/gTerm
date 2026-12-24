@@ -1630,8 +1630,15 @@ impl RealNativeShellSession {
         }
         // 会话始终是非阻塞的（`open_shell` 里 `set_blocking(false)`）。这里不要
         // 临时切到 `set_blocking(true)`：底层 socket 仍是非阻塞，libssh2 在"阻塞
-        // 模式"下排空 incoming 时会直接失败（`Failure while draining incoming flow`），
-        // 表现为交互输入第二个字符就断流。改为 WouldBlock 重试，保持全非阻塞。
+        // 模式"下排空 incoming 时会直接失败（`Failure while draining incoming flow`）。
+        // 也绝不要调用 `channel.flush()`：ssh2 的 `Write::flush` 映射到
+        // libssh2 的 channel flush API（stream 0），它不是刷新发送缓冲，而是**丢弃**
+        // 该通道尚未读取的 stdout 数据，并按 `packet->data_len - 13` 退还接收窗口；
+        // 对小于 13 字节的短包（例如单字符回显）该减法下溢成一个约 4 GiB 的
+        // window-adjust，服务端判为非法窗口更新并关闭连接，客户端随后看到
+        // `transport read ([Session(-43)] transport read)`（写路径里则是
+        // `Failure while draining incoming flow`）。`libssh2_channel_write_ex`
+        // 已经同步送出数据，无需（也不应）flush。
         let mut remaining = bytes;
         let mut retries = 0u32;
         while !remaining.is_empty() {
@@ -1667,35 +1674,8 @@ impl RealNativeShellSession {
                 }
             }
         }
-        // 按键包很小，不 flush 时 libssh2 可能攒在发送缓冲里；配合 Nagle 会把
-        // 交互延迟拉到几十毫秒，体感明显慢于 Xshell。flush 同样按非阻塞重试。
-        retries = 0;
-        loop {
-            match self.channel.flush() {
-                Ok(()) => {
-                    self.last_activity = Instant::now();
-                    return Ok(());
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    retries += 1;
-                    if retries > 500 {
-                        return Err(SshError::new(
-                            SshErrorKind::Io,
-                            "SSH shell flush stalled while waiting for backpressure to clear"
-                                .to_owned(),
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => {
-                    self.mark_closed_after_transport_error();
-                    return Err(SshError::new(
-                        SshErrorKind::Io,
-                        format!("failed to flush bytes into SSH shell: {error}"),
-                    ));
-                }
-            }
-        }
+        self.last_activity = Instant::now();
+        Ok(())
     }
 
     fn resize_pty(&mut self, size: PtySize) -> SshResult<()> {
@@ -1799,6 +1779,34 @@ impl SshTransport {
         })
     }
 
+    /// Like [`Self::connect`], but a configured keyboard-interactive method is
+    /// answered live through `prompter` (one `respond` call per server
+    /// challenge round) instead of the single-secret prompter.
+    ///
+    /// This is the connect primitive behind per-round interactive
+    /// keyboard-interactive prompts: the server's `SSH_MSG_USERAUTH_INFO_REQUEST`
+    /// rounds arrive sequentially on the connecting thread, each `respond` call
+    /// may block until the user submits that round, and cancelling aborts the
+    /// authentication flow. Other authentication methods behave exactly like
+    /// [`Self::connect`] (the prompter is only consulted for
+    /// `AuthMethod::KeyboardInteractive`).
+    pub fn connect_with_interactive_keyboard(
+        config: &SshConnectionConfig,
+        prompter: &mut dyn KeyboardInteractivePrompter,
+    ) -> SshResult<Self> {
+        config.validate()?;
+        let plan = RealSshAdapter.plan_connection(config)?;
+        let mut attempt = RealConnectionAttempt::prepared(plan);
+        let session = connect_authenticated_native_session_with_prompter(&mut attempt, prompter)?;
+        session.set_timeout(session_timeout_ms(config.connect_timeout));
+        Ok(Self {
+            session,
+            connect_timeout: config.connect_timeout,
+            closed: Arc::new(AtomicBool::new(false)),
+            shell_attached: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
     /// Wraps an already-authenticated session (tests / future connection sharing).
     pub fn from_session(session: Session, connect_timeout: Duration) -> Self {
         Self {
@@ -1812,6 +1820,14 @@ impl SshTransport {
     #[must_use]
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// A cloned handle to the same live SSH session (`ssh2::Session` is
+    /// `Clone + Send + Sync` and internally synchronized). Used by the real
+    /// tunnel engine, which runs over the same connection as the shell.
+    #[must_use]
+    pub fn session_handle(&self) -> Session {
+        self.session.clone()
     }
 
     #[must_use]
@@ -2117,34 +2133,15 @@ impl ShellSession for SshTransportShellSession {
                 }
             }
         }
-        retries = 0;
-        loop {
-            match self.channel.flush() {
-                Ok(()) => {
-                    self.last_activity = Instant::now();
-                    return Ok(());
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    retries += 1;
-                    if retries > 500 {
-                        return Err(SshError::new(
-                            SshErrorKind::Io,
-                            "SSH shell flush stalled while waiting for backpressure to clear"
-                                .to_owned(),
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => {
-                    self.closed = true;
-                    self.transport.mark_closed();
-                    return Err(SshError::new(
-                        SshErrorKind::Io,
-                        format!("failed to flush bytes into SSH shell: {error}"),
-                    ));
-                }
-            }
-        }
+        // Do NOT call `channel.flush()` here: see the note in
+        // `RealNativeShellSession::write_input`. ssh2 maps `Write::flush` to
+        // libssh2's channel flush API, which discards unread stdout and emits a
+        // corrupt ~4 GiB receive-window refund for short echo packets, making
+        // the server drop the connection (`transport read [Session(-43)]`).
+        // `channel.write` already transmits synchronously; WouldBlock is
+        // retried above while staying non-blocking.
+        self.last_activity = Instant::now();
+        Ok(())
     }
 
     fn resize_pty(&mut self, size: PtySize) -> SshResult<()> {
@@ -2186,6 +2183,15 @@ impl ShellSession for SshTransportShellSession {
 fn connect_authenticated_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Session> {
     let session = establish_native_session(attempt)?;
     authenticate_native_session(&session, attempt)?;
+    Ok(session)
+}
+
+fn connect_authenticated_native_session_with_prompter(
+    attempt: &mut RealConnectionAttempt,
+    prompter: &mut dyn KeyboardInteractivePrompter,
+) -> SshResult<Session> {
+    let session = establish_native_session(attempt)?;
+    authenticate_native_session_with_prompter(&session, attempt, prompter)?;
     Ok(session)
 }
 
@@ -2678,6 +2684,40 @@ fn authenticate_native_session(
         kind,
         call,
         detail,
+    )
+}
+
+/// Configured auth, except that `keyboard-interactive` is driven by the live
+/// per-round `prompter` instead of [`SingleSecretPrompter`].
+fn authenticate_native_session_with_prompter(
+    session: &Session,
+    attempt: &mut RealConnectionAttempt,
+    prompter: &mut dyn KeyboardInteractivePrompter,
+) -> SshResult<()> {
+    let AuthMethod::KeyboardInteractive { username, .. } = &attempt.plan.auth else {
+        return authenticate_native_session(session, attempt);
+    };
+    let username = username.clone();
+    // Interactive rounds are typed by a human, so a gap between two server
+    // challenges can exceed the connect timeout. libssh2's socket timeout
+    // would otherwise elapse while the prompter waits for the user (observed:
+    // a >30 s pause before submitting round 2 made a server-accepted
+    // keyboard-interactive auth return OtherMethodRequired). Disable the
+    // timeout for the interactive auth call; the caller restores
+    // `config.connect_timeout` once the transport is authenticated, and the
+    // Host's connect-job watchdog / cancel path still bounds the attempt.
+    session.set_timeout(0);
+    let call = native_keyboard_interactive_call(session, &username, prompter);
+    finish_native_auth_call(
+        session,
+        attempt,
+        RealTransportAction::Authenticate {
+            username: username.clone(),
+            strategy: RealAuthStrategy::KeyboardInteractive,
+        },
+        AuthAttemptKind::KeyboardInteractive,
+        call,
+        format!("native keyboard-interactive authentication succeeded as `{username}`"),
     )
 }
 
@@ -3237,6 +3277,8 @@ mod tests {
                 listen_port: 15432,
                 target_host: "db.internal".to_owned(),
                 target_port: 5432,
+                socks5_auth: None,
+                auto_start: false,
             },
             TunnelConfig {
                 id: "dynamic-socks".to_owned(),
@@ -3245,6 +3287,8 @@ mod tests {
                 listen_port: 19050,
                 target_host: String::new(),
                 target_port: 0,
+                socks5_auth: None,
+                auto_start: false,
             },
         ];
 
@@ -3802,5 +3846,40 @@ mod tests {
             queue.pop_front().as_deref(),
             Some(b"fatal message\n".as_slice())
         );
+    }
+
+    /// Regression (Stage E / P2 -43): `write_input` must never call
+    /// `channel.flush()` on an interactive shell channel.
+    ///
+    /// ssh2's `Write::flush` maps to `libssh2_channel_flush_ex(stream 0)`,
+    /// which is not a send-buffer flush: it discards unread stdout packets
+    /// and refunds the receive window with `packet->data_len - 13`. For short
+    /// echo packets (< 13 bytes) that subtracts below zero, wraps to a ~4 GiB
+    /// window adjustment, and the peer closes the connection with an invalid
+    /// window update -- surfacing as `transport read ([Session(-43)])` or
+    /// `Failure while draining incoming flow` during rapid per-key typing.
+    ///
+    /// Both shell implementations are guarded: `RealNativeShellSession`
+    /// (in-process) and `SshTransportShellSession` (SessionWorker). The
+    /// production half of this source file (everything before `mod tests`)
+    /// must not reference `self.channel.flush()` or `libssh2_channel_flush_ex`.
+    #[test]
+    fn shell_write_input_never_flushes_the_received_stream() {
+        let source = include_str!("real.rs");
+        let production = source
+            .split_once("#[cfg(test)]")
+            .map_or(source, |(production, _)| production);
+        assert!(
+            !production.contains("self.channel.flush()"),
+            "channel.flush() discards received stdout and corrupts the receive window"
+        );
+        assert!(
+            !production.contains("libssh2_channel_flush"),
+            "libssh2_channel_flush_ex is not a send-buffer flush; never call it on the shell channel"
+        );
+        // Sanity: the guard really is looking at production code, which must
+        // contain both write_input implementations.
+        assert!(production.contains("impl ShellSession for RealShellSessionPlaceholder"));
+        assert!(production.contains("impl ShellSession for SshTransportShellSession"));
     }
 }

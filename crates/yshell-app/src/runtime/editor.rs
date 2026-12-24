@@ -860,15 +860,24 @@ impl SessionThemeDraft {
         catalog: &ThemeCatalog,
     ) -> Self {
         let current = own.unwrap_or(&parent);
+        // The saved `TerminalProfile` has plain integers for both scrollback
+        // fields (no explicit flags). Treat an own value equal to the resolved
+        // parent as inherited so an untouched field round-trips as Inherit
+        // instead of becoming an explicit override after Save + reopen
+        // (BUG-11-2).
+        let lines_explicit =
+            own.is_some_and(|profile| profile.scrollback_lines != parent.scrollback_lines);
+        let cells_explicit =
+            own.is_some_and(|profile| profile.scrollback_max_cells != parent.scrollback_max_cells);
         Self {
             theme: ThemeDraft::from_resolved(&parent, own, catalog),
             scrollback_lines: ThemeFieldDraft {
                 text: current.scrollback_lines.to_string(),
-                explicit: own.is_some(),
+                explicit: lines_explicit,
             },
             scrollback_max_cells: ThemeFieldDraft {
                 text: current.scrollback_max_cells.to_string(),
-                explicit: own.is_some(),
+                explicit: cells_explicit,
             },
             sources,
             parent,
@@ -1188,7 +1197,7 @@ impl EditorAuthTestStatus {
                 "Run Auth Test to validate the current editor fields without saving.".to_owned()
             }
             Self::LoadedHint => {
-                "Loaded saved session into the editor. Run Auth Test before saving if you want to validate the current form."
+                "Saved session loaded. Run Auth Test to check the current form before saving."
                     .to_owned()
             }
             Self::Success {
@@ -1198,9 +1207,7 @@ impl EditorAuthTestStatus {
                 if startup_snippet.is_empty() {
                     format!("Auth test succeeded for {host_label}.")
                 } else {
-                    format!(
-                        "Auth test succeeded for {host_label}. Startup: {startup_snippet}"
-                    )
+                    format!("Auth test succeeded for {host_label}. Startup: {startup_snippet}")
                 }
             }
             Self::Failed { error } => format!("Auth test failed: {error}"),
@@ -1575,6 +1582,10 @@ pub(crate) struct EditorTunnelDialog {
     pub(crate) target_port_text: String,
     /// On connect：连接后自动启动该转发。
     pub(crate) enabled: bool,
+    /// Dynamic SOCKS5 用户名（RFC 1929；为空表示无认证）。当前仅配置文件可写。
+    pub(crate) socks5_username: String,
+    /// Dynamic SOCKS5 密码（随 `socks5_username`；仅编辑时保留，不投影）。
+    pub(crate) socks5_password: String,
 }
 
 impl EditorTunnelDialog {
@@ -1588,6 +1599,8 @@ impl EditorTunnelDialog {
             target_host: String::new(),
             target_port_text: String::new(),
             enabled: true,
+            socks5_username: String::new(),
+            socks5_password: String::new(),
         }
     }
 
@@ -1601,6 +1614,8 @@ impl EditorTunnelDialog {
             target_host: forward.target_host.clone(),
             target_port_text: forward.target_port.to_string(),
             enabled: forward.enabled,
+            socks5_username: forward.socks5_username.clone().unwrap_or_default(),
+            socks5_password: forward.socks5_password.clone().unwrap_or_default(),
         }
     }
 }
@@ -2408,6 +2423,16 @@ fn build_tunnel_forward_from_dialog(dialog: &EditorTunnelDialog) -> AppResult<Tu
         (host.to_owned(), port)
     };
     let name = dialog.name.trim();
+    let socks5_username = dialog.socks5_username.trim();
+    let (socks5_username, socks5_password) =
+        if dialog.kind == TunnelForwardKind::Dynamic && !socks5_username.is_empty() {
+            (
+                Some(socks5_username.to_owned()),
+                Some(dialog.socks5_password.clone()),
+            )
+        } else {
+            (None, None)
+        };
     Ok(TunnelForward {
         name: if name.is_empty() {
             None
@@ -2420,6 +2445,8 @@ fn build_tunnel_forward_from_dialog(dialog: &EditorTunnelDialog) -> AppResult<Tu
         bind_port,
         target_host,
         target_port,
+        socks5_username,
+        socks5_password,
     })
 }
 
@@ -2902,6 +2929,7 @@ impl AppRuntime {
         self.editor_icon_browse_requested = true;
     }
 
+    #[allow(dead_code)] // Legacy Slint Shell tick consumer (not compiled).
     pub(crate) fn take_editor_icon_browse_request(&mut self) -> bool {
         std::mem::take(&mut self.editor_icon_browse_requested)
     }
@@ -2977,9 +3005,10 @@ mod session_editor_tests {
             login_keys_to_bytes("{Alt+x}", false, &tokens),
             b"\x1bx".to_vec()
         );
+        // `{Shift+Tab}` is the xterm back-tab sequence (CSI Z), not a plain Tab.
         assert_eq!(
             login_keys_to_bytes("{Shift+Tab}", false, &tokens),
-            b"\t".to_vec()
+            b"\x1b[Z".to_vec()
         );
     }
 

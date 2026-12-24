@@ -519,6 +519,76 @@ impl AppRuntime {
         Ok(self.active_terminal_fast_state())
     }
 
+    /// Stage F: scroll the active terminal of one split leaf (`pane_id`) to an
+    /// absolute top line. Per-leaf scrollbar drag/track clicks use this so a
+    /// non-focused pane scrolls its own session without stealing focus.
+    fn scroll_pane_terminal_to_line_inner(
+        &mut self,
+        window_id: u64,
+        pane_id: u64,
+        line_from_top: i32,
+    ) -> AppResult<()> {
+        let Some(session_key) = self
+            .window_pane_session(window_id, pane_id)
+            .map(str::to_owned)
+        else {
+            self.set_status_kind(
+                "terminal-scroll-none",
+                "No active terminal to scroll.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            return Ok(());
+        };
+        let Some(current_top) = self
+            .sessions
+            .get(&session_key)
+            .map(|runtime| runtime.terminal_viewport_metrics().top_absolute_row)
+        else {
+            return Err(AppError::new("pane runtime session is missing"));
+        };
+        let target = usize::try_from(line_from_top.max(0)).unwrap_or(usize::MAX);
+        let delta = if target >= current_top {
+            -i32::try_from(target - current_top).unwrap_or(i32::MAX)
+        } else {
+            i32::try_from(current_top - target).unwrap_or(i32::MAX)
+        };
+        let runtime = self
+            .sessions
+            .get_mut(&session_key)
+            .ok_or_else(|| AppError::new("pane runtime session is missing"))?;
+        let changed = runtime.scroll_terminal(delta);
+        let offset = runtime.viewport_offset();
+        if offset == 0 {
+            self.set_status_kind(
+                "terminal-scrolled-bottom",
+                "Terminal scrolled to the live bottom.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+        } else if changed {
+            self.set_status_kind(
+                "terminal-scrolled-back",
+                format!("Terminal scrolled back {offset} line(s) into scrollback."),
+                offset.to_string(),
+                String::new(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Stage F: per-leaf scrollbar drag/track (`scroll_pane_terminal_to_line`'s
+    /// fast counterpart). Args from the Shell: `[window_id, pane_id, line]`.
+    pub fn scroll_pane_terminal_to_line_fast(
+        &mut self,
+        window_id: u64,
+        pane_id: u64,
+        line_from_top: i32,
+    ) -> AppResult<serde_json::Value> {
+        self.scroll_pane_terminal_to_line_inner(window_id, pane_id, line_from_top)?;
+        Ok(self.active_terminal_fast_state())
+    }
+
     fn scroll_active_terminal_to_bottom_inner(&mut self) -> AppResult<()> {
         let Some(session_key) = self.active_session_id.clone() else {
             self.set_status_kind(
@@ -594,6 +664,17 @@ impl AppRuntime {
     ) -> AppResult<AppProjection> {
         self.update_active_terminal_selection_with(column, absolute_row, |runtime, point| {
             runtime.select_word_at(point)
+        })
+    }
+
+    /// Triple-click: select the whole visual line under the absolute grid point.
+    pub fn select_line_in_active_terminal(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+    ) -> AppResult<AppProjection> {
+        self.update_active_terminal_selection_with(column, absolute_row, |runtime, point| {
+            runtime.select_line_at(point)
         })
     }
 
@@ -752,6 +833,19 @@ impl AppRuntime {
     ) -> AppResult<serde_json::Value> {
         self.update_active_terminal_selection_inner(column, absolute_row, |runtime, point| {
             runtime.select_word_at(point)
+        })?;
+        Ok(self.active_terminal_fast_state())
+    }
+
+    /// Triple-click fast variant: select the whole line and return the quick
+    /// state (`frame_id`, scroll geometry, selection flags) for the next paint.
+    pub fn select_line_in_active_terminal_fast(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+    ) -> AppResult<serde_json::Value> {
+        self.update_active_terminal_selection_inner(column, absolute_row, |runtime, point| {
+            runtime.select_line_at(point)
         })?;
         Ok(self.active_terminal_fast_state())
     }

@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::runtime::AppRuntime;
+use crate::runtime::{AppRuntime, ThemeFieldAction};
 
 use super::runtime_dispatch::{arg_bool, arg_i32, arg_str, arg_u64};
 use super::shell_ipc::projection_json;
@@ -171,6 +171,12 @@ fn dispatch_inner(runtime: &mut AppRuntime, method: &str, args: &Value) -> Resul
             let a0 = arg_str(args, 0)?;
             Ok(projection_json(
                 &runtime.update_private_keys_import_passphrase(&a0),
+            ))
+        }
+        "toggle_private_keys_remember_import_passphrase" => {
+            let a0 = arg_bool(args, 0)?;
+            Ok(projection_json(
+                &runtime.toggle_private_keys_remember_import_passphrase(a0),
             ))
         }
         "update_private_keys_import_paste_text" => {
@@ -416,6 +422,14 @@ fn dispatch_inner(runtime: &mut AppRuntime, method: &str, args: &Value) -> Resul
             let a0 = arg_i32(args, 0)?;
             Ok(projection_json(&runtime.select_auth_prompt_key(a0)))
         }
+        // AuthPrompt "Browse…" for a private key file: the native picker runs
+        // in the GPUI Shell and sends the chosen absolute path here. The Host
+        // owns the draft: it stores the path and clears any managed-key
+        // selection so `submit_auth_prompt` / key-only uses this file.
+        "set_auth_prompt_key_path" => {
+            let a0 = arg_str(args, 0)?;
+            Ok(projection_json(&runtime.set_auth_prompt_key_path(&a0)))
+        }
         "update_auth_prompt_passphrase" => {
             let a0 = arg_str(args, 0)?;
             Ok(projection_json(&runtime.update_auth_prompt_passphrase(&a0)))
@@ -477,6 +491,33 @@ fn dispatch_inner(runtime: &mut AppRuntime, method: &str, args: &Value) -> Resul
             let a0 = arg_str(args, 0)?;
             Ok(projection_json(&runtime.update_editor_notes(&a0)))
         }
+        "update_editor_icon_custom" => {
+            let a0 = arg_str(args, 0)?;
+            Ok(projection_json(&runtime.update_editor_icon_custom(&a0)))
+        }
+        "editor_theme_field_action" => {
+            let key = arg_str(args, 0)?;
+            let action = match arg_str(args, 1)?.as_str() {
+                "inherit" => ThemeFieldAction::SetInherit,
+                "explicit" => ThemeFieldAction::SetExplicit,
+                _ => ThemeFieldAction::Reset,
+            };
+            Ok(projection_json(
+                &runtime.editor_theme_field_action(&key, action),
+            ))
+        }
+        "update_editor_theme_field" => {
+            let key = arg_str(args, 0)?;
+            let value = arg_str(args, 1)?;
+            Ok(projection_json(
+                &runtime.update_editor_theme_field(&key, &value),
+            ))
+        }
+        "select_editor_font_index" => {
+            let a0 = arg_i32(args, 0)?;
+            Ok(projection_json(&runtime.select_editor_font_index(a0)))
+        }
+        "reset_all_editor_theme" => Ok(projection_json(&runtime.reset_all_editor_theme())),
         "set_editor_auth_method_private_key" => Ok(projection_json(
             &runtime.set_editor_auth_method_private_key(),
         )),

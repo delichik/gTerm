@@ -266,7 +266,19 @@ impl AppRuntime {
     }
 
     pub(crate) fn secret_value_exists(&self, secret_key: &str) -> bool {
-        self.resolve_secret_value(secret_key).is_ok()
+        // Projection only needs to know whether a non-empty secret *record*
+        // exists. Do not decrypt the envelope here: every read runs a 100k
+        // iteration PBKDF2 KDF, and projections call this repeatedly (once per
+        // key for material and passphrase). Decrypting on each projection made
+        // encrypted key generation look like a Host hang (BUG-15-A).
+        let Some(keychain) = self.keychain.as_ref() else {
+            return false;
+        };
+        keychain
+            .0
+            .get(&SecretRef::new(secret_key))
+            .map(|secret| !secret.expose_secret().is_empty())
+            .unwrap_or(false)
     }
 
     /// 导入私钥材料（OpenSSH 文本）：解析 → 派生公钥/指纹 → 材料（与可选口令）
@@ -1449,16 +1461,15 @@ impl AppRuntime {
             .map(|(session_key, session)| {
                 (
                     session_key.clone(),
-                    format!(
-                        "{}@{}:{}",
-                        session.username_label(),
-                        session.host_label(),
-                        session.ssh_config.port
-                    ),
+                    format!("{}@{}", session.username_label(), session.host_label()),
                 )
             })
             .collect::<Vec<_>>();
         targets.sort_by(|left, right| left.1.cmp(&right.1));
+        // Multiple live tab aliases can point at the same endpoint. Show each
+        // deploy target once (first session key wins) instead of repeating an
+        // identical `user@host:port` label in the target chips.
+        targets.dedup_by(|left, right| left.1 == right.1);
         targets
     }
 
@@ -1551,12 +1562,7 @@ impl AppRuntime {
             return self.projection();
         }
         let ssh_config = session.ssh_config.clone();
-        let target = format!(
-            "{}@{}:{}",
-            session.username_label(),
-            session.host_label(),
-            ssh_config.port
-        );
+        let target = format!("{}@{}", session.username_label(), session.host_label());
         match self.deploy_authorized_keys_over_backend(&ssh_config, &deployment) {
             Ok(output) if output.exit_status == 0 => {
                 self.private_keys_deploy_confirm_visible = false;
@@ -2710,7 +2716,12 @@ impl AppRuntime {
     ) -> AppResult<String> {
         let algorithm = match algorithm_index {
             0 => Algorithm::Ed25519,
-            1 => Algorithm::Rsa { hash: None },
+            // `PrivateKey::random` rejects a hashless RSA algorithm; OpenSSH
+            // RSA keys normally advertise rsa-sha2-512/256. Use SHA-256 as the
+            // advertised hash so RSA 4096 generation yields a usable key.
+            1 => Algorithm::Rsa {
+                hash: Some(HashAlg::Sha256),
+            },
             other => {
                 return Err(AppError::new(format!(
                     "unsupported key algorithm index {other}"
@@ -2757,6 +2768,7 @@ impl AppRuntime {
         self.keys_import_visible = false;
         self.keys_import_paste_text.clear();
         self.private_keys_import_passphrase.clear();
+        self.private_keys_remember_import_passphrase = false;
         self.projection()
     }
 
@@ -2815,7 +2827,8 @@ impl AppRuntime {
         } else {
             Some(passphrase.as_str())
         };
-        match self.import_private_key(&label, &material, passphrase, true) {
+        let remember = self.private_keys_remember_import_passphrase;
+        match self.import_private_key(&label, &material, passphrase, remember) {
             Ok(entry) => {
                 self.private_keys_selected_id = Some(entry.id.clone());
                 self.keys_import_visible = false;
@@ -2823,6 +2836,7 @@ impl AppRuntime {
                 self.private_keys_import_label.clear();
                 self.private_keys_import_path.clear();
                 self.private_keys_import_passphrase.clear();
+                self.private_keys_remember_import_passphrase = false;
                 let detail = format!("{} · {}", entry.algorithm, entry.fingerprint);
                 let text = format!("Imported `{}` ({detail}).", entry.label);
                 self.set_status_kind(
@@ -3698,5 +3712,78 @@ mod tests {
         let projection = runtime.projection();
         assert!(projection.theme_manager_visible);
         assert!(!projection.themes_font_options.is_empty());
+    }
+
+    #[test]
+    fn generate_rsa_with_passphrase_produces_a_usable_managed_key() {
+        // Regression: Algorithm::Rsa { hash: None } was rejected by
+        // ssh-key's PrivateKey::random ("unknown algorithm"), leaving the RSA
+        // generate form stuck on an error. A hash-qualified RSA 4096 key must
+        // generate, store its passphrase, and show the result page.
+        let (_temp, mut runtime) = test_runtime_with_keychain();
+        let _ = runtime.open_private_keys_manager();
+        let _ = runtime.open_private_keys_generate_dialog();
+        let selected = runtime.select_private_keys_generate_algorithm(1);
+        assert_eq!(selected.keys_generate_algorithm_index, 1);
+        let _ = runtime.update_private_keys_generate_label("rsa-pass");
+        let _ = runtime.update_private_keys_generate_passphrase("pass1234");
+        let _ = runtime.update_private_keys_generate_confirm("pass1234");
+        let projection = runtime.generate_private_key_from_form();
+        assert_eq!(projection.keys_generate_error_text, "");
+        assert!(projection.keys_generate_result_visible);
+        assert_eq!(projection.keys_generate_result_label_text, "rsa-pass");
+        assert!(projection
+            .keys_generate_fingerprint_text
+            .starts_with("SHA256:"));
+        assert!(projection
+            .keys_generate_public_key_text
+            .starts_with("ssh-rsa "));
+        assert_eq!(projection.private_keys_rows.len(), 1);
+        assert!(projection.private_keys_rows[0].passphrase_stored);
+        let material = runtime
+            .private_key_material(&projection.private_keys_rows[0].id)
+            .expect("RSA material");
+        assert!(material.contains("BEGIN OPENSSH PRIVATE KEY"));
+    }
+
+    #[test]
+    fn import_dialog_honours_remember_flag_and_resets_it() {
+        let (_temp, mut runtime) = test_runtime_with_keychain();
+        let _ = runtime.open_private_keys_manager();
+        let _ = runtime.open_private_keys_import_dialog();
+        let _ = runtime.select_private_keys_import_tab(1);
+        let _ = runtime.update_private_keys_import_paste_text(ED25519_LOCKED);
+        let _ = runtime.update_private_keys_import_label("no-remember");
+        let _ = runtime.update_private_keys_import_passphrase(ED25519_LOCKED_PASSPHRASE);
+        let off = runtime.toggle_private_keys_remember_import_passphrase(false);
+        assert!(!off.private_keys_remember_import_passphrase);
+        let projection = runtime.import_private_key_from_dialog();
+        assert!(!projection.keys_import_visible);
+        assert_eq!(projection.private_keys_rows.len(), 1);
+        assert!(!projection.private_keys_rows[0].passphrase_stored);
+        assert!(!projection.private_keys_remember_import_passphrase);
+        let first_file = runtime
+            .config_store
+            .keys_dir()
+            .join(format!("{}.toml", projection.private_keys_rows[0].label));
+        let body = std::fs::read_to_string(&first_file).expect("key metadata");
+        assert!(!body.contains("passphrase_secret_ref"));
+
+        // ON must store the passphrase and then reset the toggle so the next
+        // Import starts with an explicit choice again.
+        let _ = runtime.open_private_keys_import_dialog();
+        let _ = runtime.select_private_keys_import_tab(1);
+        let _ = runtime.update_private_keys_import_paste_text(ED25519_LOCKED);
+        let _ = runtime.update_private_keys_import_label("with-remember");
+        let _ = runtime.update_private_keys_import_passphrase(ED25519_LOCKED_PASSPHRASE);
+        let on = runtime.toggle_private_keys_remember_import_passphrase(true);
+        assert!(on.private_keys_remember_import_passphrase);
+        let projection = runtime.import_private_key_from_dialog();
+        assert!(!projection.keys_import_visible);
+        assert!(projection
+            .private_keys_rows
+            .iter()
+            .any(|row| row.label == "with-remember" && row.passphrase_stored));
+        assert!(!projection.private_keys_remember_import_passphrase);
     }
 }

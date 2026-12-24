@@ -38,7 +38,7 @@ session manager, terminal tabs, SFTP browser, tunnels and quick commands.
 # gterm is the Host entry; role binaries are spawned as children and must live
 # beside it in /usr/bin (sibling lookup).
 install -D -m 0755 %{_sourcedir}/gterm %{buildroot}/usr/bin/gterm
-install -D -m 0755 %{_sourcedir}/gterm-ui %{buildroot}/usr/bin/gterm-ui
+install -D -m 0755 %{_sourcedir}/gterm-ui-gpui %{buildroot}/usr/bin/gterm-ui-gpui
 install -D -m 0755 %{_sourcedir}/gterm-session-worker %{buildroot}/usr/bin/gterm-session-worker
 install -D -m 0755 %{_sourcedir}/gterm-mcp-daemon %{buildroot}/usr/bin/gterm-mcp-daemon
 install -D -m 0644 %{_sourcedir}/gterm.desktop %{buildroot}/usr/share/applications/gterm.desktop
@@ -55,7 +55,7 @@ cp -a %{_sourcedir}/themes/. %{buildroot}/usr/share/gterm/themes/ || true
 
 %files
 /usr/bin/gterm
-/usr/bin/gterm-ui
+/usr/bin/gterm-ui-gpui
 /usr/bin/gterm-session-worker
 /usr/bin/gterm-mcp-daemon
 /usr/share/applications/gterm.desktop

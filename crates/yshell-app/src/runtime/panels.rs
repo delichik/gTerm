@@ -14,8 +14,6 @@ use yshell_config::{
     DockSlot, LayoutProfile, MiddleClickAction, MultiLinePastePolicy, PanelId, PanelSide,
     RightClickAction, TerminalProfile, WideLineMode,
 };
-use yshell_core::SessionState;
-use yshell_ssh::{ForwardingKind, TunnelConfig};
 use yshell_terminal::{DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS};
 
 use super::*;
@@ -423,78 +421,6 @@ impl AppRuntime {
             }
             None => ("no-active", String::new()),
         }
-    }
-
-    /// Live tunnel rows for the dock Tunnels panel (active session config).
-    pub(crate) fn tunnel_rows(&self) -> Vec<TunnelRowData> {
-        let Some(session) = self
-            .active_session_id
-            .as_ref()
-            .and_then(|id| self.sessions.get(id))
-        else {
-            return Vec::new();
-        };
-        session
-            .ssh_config
-            .tunnels
-            .iter()
-            .map(tunnel_row_data)
-            .collect()
-    }
-
-    /// Start/Open a configured tunnel. Runtime does not provision forwards yet;
-    /// surfaces a clear status so the dock action is wired for a future API.
-    pub fn start_tunnel(&mut self, tunnel_id: &str) -> AppProjection {
-        let lookup = self
-            .active_session_id
-            .as_ref()
-            .and_then(|id| self.sessions.get(id))
-            .map(|session| {
-                let summary = session
-                    .ssh_config
-                    .tunnels
-                    .iter()
-                    .find(|tunnel| tunnel.id == tunnel_id)
-                    .map(tunnel_config_summary);
-                (summary, session.state)
-            });
-        let (kind, text, param) = match lookup {
-            None => (
-                "tunnel-no-active-session",
-                "No active session to start a tunnel on.".to_owned(),
-                String::new(),
-            ),
-            Some((None, _)) => (
-                "tunnel-unknown",
-                format!("Unknown tunnel `{tunnel_id}`."),
-                tunnel_id.to_owned(),
-            ),
-            Some((Some(summary), state)) if state != SessionState::Connected => (
-                "tunnel-connect-first",
-                format!("Connect the session before starting tunnel `{summary}`."),
-                summary,
-            ),
-            Some((Some(summary), _)) => (
-                "tunnel-not-provisioned",
-                format!(
-                    "Tunnel `{summary}` is configured, but SSH port forwarding is not provisioned by the runtime yet."
-                ),
-                summary,
-            ),
-        };
-        self.set_status_kind(kind, text, param, String::new());
-        self.projection()
-    }
-
-    /// Stop/Close a tunnel. No live forwarder state exists yet.
-    pub fn stop_tunnel(&mut self, tunnel_id: &str) -> AppProjection {
-        self.set_status_kind(
-            "tunnel-not-running",
-            format!("Tunnel `{tunnel_id}` is not running; port forwarding is not provisioned yet."),
-            tunnel_id.to_owned(),
-            String::new(),
-        );
-        self.projection()
     }
 
     pub(crate) fn resolved_terminal_profile_for_runtime(
@@ -1231,68 +1157,6 @@ const fn other_side(side: PanelSide) -> PanelSide {
     match side {
         PanelSide::Left => PanelSide::Right,
         PanelSide::Right | PanelSide::Bottom => PanelSide::Left,
-    }
-}
-
-/// One dock Tunnels-panel row (Slint `TunnelRow` mirror).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TunnelRowData {
-    pub id: String,
-    pub name_text: String,
-    pub kind_id: String,
-    pub kind_text: String,
-    pub summary_text: String,
-    pub status_id: String,
-    pub status_text: String,
-    pub can_start: bool,
-    pub can_stop: bool,
-}
-
-fn tunnel_kind_id(kind: ForwardingKind) -> &'static str {
-    match kind {
-        ForwardingKind::Local => "local",
-        ForwardingKind::Remote => "remote",
-        ForwardingKind::Dynamic => "dynamic",
-    }
-}
-
-fn tunnel_kind_display(kind: ForwardingKind) -> &'static str {
-    match kind {
-        ForwardingKind::Local => "Local",
-        ForwardingKind::Remote => "Remote",
-        ForwardingKind::Dynamic => "Dynamic",
-    }
-}
-
-fn tunnel_endpoint_summary(config: &TunnelConfig) -> String {
-    match config.kind {
-        ForwardingKind::Dynamic => {
-            format!("{}:{}", config.listen_host, config.listen_port)
-        }
-        ForwardingKind::Local | ForwardingKind::Remote => format!(
-            "{}:{} → {}:{}",
-            config.listen_host, config.listen_port, config.target_host, config.target_port
-        ),
-    }
-}
-
-fn tunnel_row_data(config: &TunnelConfig) -> TunnelRowData {
-    let kind_id = tunnel_kind_id(config.kind);
-    let kind_text = tunnel_kind_display(config.kind);
-    let status_id = "idle";
-    let status_text = "Idle";
-    let can_start = false;
-    let can_stop = false;
-    TunnelRowData {
-        id: config.id.clone(),
-        name_text: format!("{kind_text} :{}", config.listen_port),
-        kind_id: kind_id.to_owned(),
-        kind_text: kind_text.to_owned(),
-        summary_text: tunnel_endpoint_summary(config),
-        status_id: status_id.to_owned(),
-        status_text: status_text.to_owned(),
-        can_start,
-        can_stop,
     }
 }
 

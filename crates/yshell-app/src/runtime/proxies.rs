@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use yshell_config::{FolderProfile, ProxyProfile, ProxyProtocol};
+use yshell_config::{FolderProfile, ProxyProfile, ProxyProtocol, SessionProfile};
 use yshell_ssh::{probe_proxy_connectivity, ProxyConfig, ProxyProbeReport};
 
 use crate::error::{AppError, AppResult};
@@ -548,7 +548,7 @@ impl AppRuntime {
             let referencing = references.join(", ");
             self.proxies_referencing_text = referencing.clone();
             let status_text = format!(
-                "Cannot delete `{}`: it is used by {} saved session(s): {}. Set those sessions to No Proxy first.",
+                "Cannot delete `{}`: used by {} saved session(s): {}. Set them to No Proxy first.",
                 profile.name,
                 references.len(),
                 referencing
@@ -625,6 +625,17 @@ impl AppRuntime {
         let Some(profile) = self.selected_proxy_profile() else {
             return self.projection();
         };
+        // Snapshot the affected sessions before clearing so each cleared
+        // profile can be written back to `sessions/` below (BUG-14-A).
+        let mut cleared_profiles = Vec::new();
+        collect_sessions_referencing_proxy(
+            &self.config_document.folders,
+            profile.id.as_str(),
+            &mut cleared_profiles,
+        );
+        for session in &mut cleared_profiles {
+            session.proxy_profile_id = None;
+        }
         let cleared =
             clear_proxy_from_sessions(&mut self.config_document.folders, profile.id.as_str());
         if cleared == 0 {
@@ -637,7 +648,15 @@ impl AppRuntime {
             self.proxies_remove_blocked = false;
             return self.projection();
         }
-        match self.save_proxy_config() {
+        let persist_result: AppResult<()> = (|| {
+            let tree = self.config_store.session_tree();
+            for session in &cleared_profiles {
+                tree.update_session(&mut self.config_document.folders, session.clone())
+                    .map_err(AppError::from_error)?;
+            }
+            self.save_proxy_config()
+        })();
+        match persist_result {
             Ok(()) => {
                 self.proxies_remove_blocked = false;
                 self.proxies_referencing_text.clear();
@@ -1057,6 +1076,22 @@ fn clear_proxy_from_sessions(folders: &mut [FolderProfile], proxy_id: &str) -> u
         cleared += clear_proxy_from_sessions(&mut folder.folders, proxy_id);
     }
     cleared
+}
+
+/// Collects clones of every session still referencing `proxy_id`.
+fn collect_sessions_referencing_proxy(
+    folders: &[FolderProfile],
+    proxy_id: &str,
+    out: &mut Vec<SessionProfile>,
+) {
+    for folder in folders {
+        for session in &folder.sessions {
+            if session.proxy_profile_id.as_deref() == Some(proxy_id) {
+                out.push(session.clone());
+            }
+        }
+        collect_sessions_referencing_proxy(&folder.folders, proxy_id, out);
+    }
 }
 
 // --- managers-dialogs ---

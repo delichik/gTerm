@@ -1,5 +1,7 @@
 //! Terminal screen cell model.
 
+use std::sync::Arc;
+
 use crate::color::CellColor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +17,10 @@ pub struct TerminalCell {
     pub hidden: bool,
     pub strikethrough: bool,
     pub wide_continuation: bool,
+    /// OSC 8 hyperlink URI active when this cell was printed (`None` = plain
+    /// text). The URI is shared between every cell of one hyperlink run so
+    /// cloning / snapshotting cells stays cheap.
+    pub hyperlink: Option<Arc<str>>,
 }
 
 impl TerminalCell {
@@ -32,6 +38,7 @@ impl TerminalCell {
             hidden: style.hidden,
             strikethrough: style.strikethrough,
             wide_continuation: false,
+            hyperlink: None,
         }
     }
 }

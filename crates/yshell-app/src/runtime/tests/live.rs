@@ -342,3 +342,65 @@ fn live_native_shell_typing_after_sftp_smoke_when_env_target_is_set() {
         "marker missing"
     );
 }
+
+/// Regression/stress (Stage E / P2 -43): rapid per-key typing must not drop a
+/// live shell.
+///
+/// Before the `yshell-ssh` fix, every `write_input` called `channel.flush()`
+/// (ssh2 `Write::flush` -> libssh2's channel flush API), which discarded
+/// unread stdout and emitted a corrupt ~4 GiB receive-window refund for short
+/// echo packets. The server then closed the connection and the shell failed
+/// with `transport read ([Session(-43)])`. This sends a marker one key at a
+/// time (one `write_input` per char) and requires the shell to stay connected
+/// with the echo/response visible for every round.
+#[test]
+fn live_rapid_per_key_typing_keeps_shell_connected_when_env_target_is_set() {
+    let Some(target) = std::env::var("YSHELL_LIVE_SSH_TARGET").ok() else {
+        return;
+    };
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+    runtime.force_real_ssh_in_tests = true;
+    runtime.set_host_key_policy_override_for_testing(HostKeyPolicy::AcceptAnyForTesting);
+    let projection = runtime
+        .handle_quick_connect(&target)
+        .expect("live quick connect");
+    assert_eq!(projection.tab_state_text, "connected");
+
+    for round in 0..8u32 {
+        let marker = format!("__RAPID_{round}__");
+        // One `write_input` call per character, no sleep between keys: this is
+        // the rapid-typing pattern that used to flush unread echo packets.
+        for ch in marker.chars() {
+            runtime
+                .send_active_terminal_key_fast(&ch.to_string(), false, false, false, false)
+                .unwrap_or_else(|error| panic!("rapid key {ch:?} in round {round}: {error}"));
+        }
+        runtime
+            .send_active_terminal_key_fast("\n", false, false, false, false)
+            .unwrap_or_else(|error| panic!("rapid Enter in round {round}: {error}"));
+        let mut projection = runtime.projection();
+        for _ in 0..80 {
+            if projection.terminal_body_text.contains(&marker)
+                || !projection.active_session_connected
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+            projection = runtime
+                .poll_active_terminal_output()
+                .expect("poll live output after rapid typing");
+        }
+        assert!(
+            projection.active_session_connected,
+            "rapid per-key typing dropped the shell in round {round}: status={:?} error={:?}",
+            projection.status_text, projection.connection_overlay_error_text
+        );
+        assert_eq!(projection.tab_state_text, "connected");
+        assert!(
+            projection.terminal_body_text.contains(&marker),
+            "missing echo for {marker} after rapid per-key typing in round {round}"
+        );
+    }
+    let _ = runtime.send_active_terminal_input("exit\n");
+}

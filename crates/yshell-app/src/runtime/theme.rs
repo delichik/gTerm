@@ -178,6 +178,143 @@ pub(crate) fn is_font_preset_label(name: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Custom font file path validation (Stage E E9)
+// ---------------------------------------------------------------------------
+
+/// Windows font folders managed by the OS: a picked custom primary/backup
+/// font must never point inside them. They hold installed system fonts (also
+/// exposed as presets) and are protected from arbitrary user file access; the
+/// Settings picker therefore has to reject them with an inline explanation.
+///
+/// On non-Windows targets this list is empty: validation still requires an
+/// existing `.ttf`/`.otf` file, while the Settings UI has no native file
+/// picker (Browse stays disabled there and the Host presets are the fallback).
+fn protected_font_dirs() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut dirs = Vec::new();
+        let system_root = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        dirs.push(system_root.join("Fonts"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
+        }
+        dirs
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Lexically normalized path components, case-folded on Windows (whose file
+/// systems are case-insensitive). `.` is dropped and `..` pops the previous
+/// component; a path that climbs above its root keeps `..` as a literal marker.
+fn lexical_path_components(path: &Path) -> Vec<String> {
+    use std::path::Component;
+    let mut out: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.last().map(String::as_str), Some("..")) || out.is_empty() {
+                    out.push("..".to_owned());
+                } else {
+                    out.pop();
+                }
+            }
+            other => {
+                let text = other.as_os_str().to_string_lossy();
+                #[cfg(windows)]
+                out.push(text.to_ascii_lowercase());
+                #[cfg(not(windows))]
+                out.push(text.into_owned());
+            }
+        }
+    }
+    out
+}
+
+/// True when `candidate` is the protected directory itself or a path below
+/// it. Existing paths are compared after `canonicalize` so junctions, short
+/// names and `..` segments resolve the same way; if either path cannot be
+/// canonicalized the normalized lexical components are compared instead.
+fn path_is_protected_font_location(candidate: &Path, protected_dirs: &[PathBuf]) -> bool {
+    for dir in protected_dirs {
+        if let (Ok(canonical_candidate), Ok(canonical_dir)) =
+            (candidate.canonicalize(), dir.canonicalize())
+        {
+            if canonical_candidate.starts_with(&canonical_dir) {
+                return true;
+            }
+        }
+        let candidate_components = lexical_path_components(candidate);
+        let dir_components = lexical_path_components(dir);
+        if candidate_components.len() >= dir_components.len()
+            && candidate_components[..dir_components.len()] == dir_components[..]
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `path` has a renderer-supported font extension: `.ttf` / `.otf`
+/// (case-insensitive, exactly one extension; `.ttc`, `.woff2`, `x.ttf.exe`
+/// etc. are rejected).
+pub(crate) fn custom_font_file_extension_supported(path: &str) -> bool {
+    Path::new(path.trim())
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("ttf") || extension.eq_ignore_ascii_case("otf")
+        })
+}
+
+/// Validates a picked/custom font path against an explicit list of protected
+/// font folders. Returns a user-facing reason on rejection. The Settings form
+/// calls [`validate_custom_font_path`]; the injected list keeps the Windows
+/// Fonts-directory rule unit-testable with temp folders on every target.
+pub(crate) fn validate_custom_font_path_against(
+    path: &str,
+    protected_dirs: &[PathBuf],
+) -> Result<(), String> {
+    let path = path.trim();
+    if !custom_font_file_extension_supported(path) {
+        return Err(format!("font file `{path}` must be a .ttf or .otf file"));
+    }
+    let candidate = Path::new(path);
+    if path_is_protected_font_location(candidate, protected_dirs) {
+        return Err(format!(
+            "font file `{path}` is inside a Windows Fonts directory; copy it to another folder and choose it there"
+        ));
+    }
+    if candidate.is_dir() {
+        return Err(format!(
+            "font file `{path}` is a directory, not a font file"
+        ));
+    }
+    if !candidate.is_file() {
+        return Err(format!("font file `{path}` was not found"));
+    }
+    Ok(())
+}
+
+/// Validates a custom primary/backup font path on Save: `.ttf`/`.otf` only,
+/// must be an existing regular file, and on Windows must not live inside an
+/// OS-managed Fonts directory (`%WINDIR%\Fonts` or the per-user
+/// `%LOCALAPPDATA%\Microsoft\Windows\Fonts`).
+pub(crate) fn validate_custom_font_path(path: &str) -> Result<(), String> {
+    validate_custom_font_path_against(path, &protected_font_dirs())
+}
+
+// ---------------------------------------------------------------------------
 // Appearance resolution
 // ---------------------------------------------------------------------------
 
@@ -723,8 +860,14 @@ impl ThemeDraft {
     ) -> Self {
         let merge = |own: Option<String>, resolved: String| -> ThemeFieldDraft {
             match own {
-                Some(value) => ThemeFieldDraft::value(value, true),
-                None => ThemeFieldDraft::value(resolved, false),
+                // A terminal profile does not persist per-field explicit flags.
+                // Untouched fields are materialised into the saved profile with
+                // the inherited value, so on reload an own value that equals the
+                // resolved parent value is an inherited field, not an override.
+                // Otherwise every tri-state field would come back as explicit
+                // after the first save (BUG-11-2).
+                Some(value) if value != resolved => ThemeFieldDraft::value(value, true),
+                _ => ThemeFieldDraft::value(resolved, false),
             }
         };
         let own = own.cloned().unwrap_or_default();
@@ -1243,6 +1386,31 @@ impl AppRuntime {
             .and_then(|key| self.sessions.get(key))
             .map(|runtime| runtime.appearance().clone())
     }
+
+    /// Re-resolve the frozen appearance of every open terminal session.
+    ///
+    /// The Settings → Appearance Save path already persists the new font
+    /// family / size / palette; without this the *open* terminal kept the
+    /// snapshot appearance captured when its session was created and only
+    /// terminals opened afterwards showed the change. Re-resolving through
+    /// [`Self::appearance_for_runtime`] keeps each session's own overrides:
+    /// the newly saved global defaults are merged exactly like a new terminal
+    /// would resolve them. `configure_appearance` bumps the session frame id
+    /// so the next Host snapshot carries the new appearance and the GPUI
+    /// renderer repaints/re-measures the grid. Direct config edits outside the
+    /// Save path still leave open sessions untouched (D17).
+    pub(crate) fn recapture_open_session_appearances(&mut self) {
+        let appearances: Vec<(String, TerminalAppearance)> = self
+            .sessions
+            .iter()
+            .map(|(key, runtime)| (key.clone(), self.appearance_for_runtime(runtime)))
+            .collect();
+        for (key, appearance) in appearances {
+            if let Some(runtime) = self.sessions.get_mut(&key) {
+                runtime.configure_appearance(appearance);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1382,22 +1550,15 @@ impl SettingsAppearanceDraft {
             }
         };
         if let Some(name) = font_family.as_deref() {
-            if !is_font_preset_label(name) && !Path::new(name).is_file() {
-                return Err(ThemeFieldError::new(
-                    "appearance.font_family",
-                    format!("font file `{name}` was not found"),
-                ));
+            if !is_font_preset_label(name) {
+                validate_custom_font_path(name)
+                    .map_err(|message| ThemeFieldError::new("appearance.font_family", message))?;
             }
         }
         let backup_font = normalize_backup_font(&self.backup_font_text);
-        if let Some(missing) = backup_font
-            .as_deref()
-            .filter(|path| !Path::new(path).is_file())
-        {
-            return Err(ThemeFieldError::new(
-                "appearance.backup_font",
-                format!("font file `{missing}` was not found"),
-            ));
+        if let Some(path) = backup_font.as_deref() {
+            validate_custom_font_path(path)
+                .map_err(|message| ThemeFieldError::new("appearance.backup_font", message))?;
         }
         Ok(SettingsAppearanceTheme {
             color_scheme: self.color_scheme.clone(),
@@ -1749,6 +1910,9 @@ impl AppRuntime {
             return Err(AppError::new(
                 "built-in themes cannot be modified; clone first",
             ));
+        }
+        if editor.name.trim().is_empty() {
+            return Err(AppError::new("theme name must not be empty"));
         }
         let theme = editor.to_color_theme();
         if !theme.colors_valid() {

@@ -250,7 +250,7 @@ impl AppRuntime {
         self.set_status_kind(
             "session-saved",
             format!(
-                "Saved active runtime session as profile `{profile_id}`. Session tree now contains {saved_count} saved session(s)."
+                "Saved active runtime session as `{profile_id}`. Config now has {saved_count} saved session(s)."
             ),
             profile_id,
             saved_count,
@@ -267,6 +267,8 @@ impl AppRuntime {
         let runtime = SessionRuntime::from_profile(&profile, self.allocate_runtime_ordinal());
         // 活动标签已经断开/未连接时直接占用它（不新开标签）。
         let reuse_tab_id = self.reusable_active_tab_id();
+        // A manual open supersedes any earlier Connect All start failure.
+        self.connect_all_failures.remove(profile_id);
         self.activate_runtime_session_bound(runtime, reuse_tab_id)
     }
 
@@ -327,6 +329,7 @@ impl AppRuntime {
             .cloned()
             .ok_or_else(|| AppError::new(format!("saved session `{profile_id}` was not found")))?;
         let runtime = SessionRuntime::from_profile(&profile, self.allocate_runtime_ordinal());
+        self.connect_all_failures.remove(profile_id);
         self.activate_runtime_session_bound(runtime, None)
     }
 

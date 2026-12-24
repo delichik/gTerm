@@ -134,9 +134,13 @@ fn reduce_motion_setting_persists_to_the_config_file() {
     let mut runtime =
         AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
     assert!(!runtime.config_document.ui.reduce_motion);
+    assert!(!runtime.projection().settings_reduce_motion);
 
-    let _ = runtime.set_reduce_motion(true).expect("save reduce motion");
+    let reduced = runtime.set_reduce_motion(true).expect("save reduce motion");
     assert!(runtime.config_document.ui.reduce_motion);
+    // The GPUI Shell reads the persisted preference from this projection
+    // field (and mirrors it into `gpui::App::set_reduce_motion`).
+    assert!(reduced.settings_reduce_motion);
     // `[ui] reduce_motion` is the only source (no environment variable).
     let toml = fs::read_to_string(temp.path().join("config.toml")).expect("read config");
     assert!(toml.contains("reduce_motion = true"), "{toml}");
@@ -144,6 +148,13 @@ fn reduce_motion_setting_persists_to_the_config_file() {
     let reloaded =
         AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("reloaded runtime");
     assert!(reloaded.config_document.ui.reduce_motion);
+    assert!(reloaded.projection().settings_reduce_motion);
+
+    let mut runtime = reloaded;
+    let motion = runtime.set_reduce_motion(false).expect("allow motion");
+    assert!(!motion.settings_reduce_motion);
+    let toml = fs::read_to_string(temp.path().join("config.toml")).expect("read config");
+    assert!(toml.contains("reduce_motion = false"), "{toml}");
 }
 
 #[test]

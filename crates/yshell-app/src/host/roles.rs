@@ -1,7 +1,12 @@
 //! Process-role entrypoints (`--host`, `--shell`, `--session-worker`, `--mcp-daemon`).
+//!
+//! The GUI Shell launched by the current release is the GPUI `gterm-ui-gpui`
+//! binary (see [`super::ensure`]). `ProcessRole::Shell` / the `gterm-ui` name
+//! below belong to the legacy Slint Shell, which is kept buildable for
+//! development only and is no longer shipped or launched by the Host.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,6 +51,7 @@ pub struct McpDaemonArgs {
 pub fn role_exe_name(role: ProcessRole) -> &'static str {
     match role {
         ProcessRole::Host => "gterm",
+        // Legacy Slint Shell binary (dev-only; not shipped or launched by the Host).
         ProcessRole::Shell => "gterm-ui",
         ProcessRole::SessionWorker => "gterm-session-worker",
         ProcessRole::McpDaemon => "gterm-mcp-daemon",
@@ -55,14 +61,25 @@ pub fn role_exe_name(role: ProcessRole) -> &'static str {
 /// Executable that should run `role`.
 ///
 /// Release bundles ship one thin executable per role next to the user-facing
-/// `yshell` entry, so a sibling lookup keeps every role in the same directory
+/// `gterm` entry, so a sibling lookup keeps every role in the same directory
 /// (fonts / themes are resolved relative to the executable directory). When the
 /// sibling is missing — unit tests, `cargo run`, partial builds — fall back to
 /// the current executable, which still understands every role argv flag.
+///
+/// The Host's GUI launch path does not use this helper: it resolves only the
+/// GPUI sibling via [`super::ensure::shell_launch_candidates_for`]. Resolving
+/// `ProcessRole::Shell` here still targets the legacy Slint `gterm-ui` binary
+/// for development use.
 #[must_use]
 pub fn role_exe(role: ProcessRole) -> PathBuf {
-    let current = std::env::current_exe().ok();
-    if let Some(current) = &current {
+    role_exe_for(role, std::env::current_exe().ok().as_deref())
+}
+
+/// Pure form of [`role_exe`]: resolve `role` relative to a given current
+/// executable (or the bare role name when there is none).
+#[must_use]
+pub fn role_exe_for(role: ProcessRole, current: Option<&Path>) -> PathBuf {
+    if let Some(current) = current {
         if let Some(dir) = current.parent() {
             // Mirror the current executable's extension (`.exe` on Windows).
             let file_name = match current.extension() {
@@ -79,7 +96,9 @@ pub fn role_exe(role: ProcessRole) -> PathBuf {
     }
     // Last resort: the current executable (or, if even that is unavailable,
     // the role name so spawning fails with the OS error for the right file).
-    current.unwrap_or_else(|| PathBuf::from(role_exe_name(role)))
+    current
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(role_exe_name(role)))
 }
 
 /// Headless Host supervisor loop — owns AppRuntime (D38 Phase 4).
@@ -117,7 +136,11 @@ pub fn run_host_headless(config_dir: PathBuf, spawn_shell: bool) -> AppResult<()
     // and supervise it. The Job Object (Win) / PDEATHSIG (Linux) / parent-pid
     // watchdog (macOS) guarantee that the Shell dies with the Host.
     if spawn_shell {
-        host.borrow_mut().spawn_shell_process()?;
+        if let Err(error) = host.borrow_mut().spawn_shell_process() {
+            tracing::error!(%error, "failed to start the GPUI GUI Shell");
+            let _ = host.borrow_mut().begin_shutdown();
+            return Err(error);
+        }
     }
     let shell_deadline = if spawn_shell {
         Some(Instant::now() + Duration::from_secs(30))
@@ -144,17 +167,17 @@ pub fn run_host_headless(config_dir: PathBuf, spawn_shell: bool) -> AppResult<()
         // must not leave a headless Host lingering.
         if !saw_shell {
             if host.borrow().shell_spawn_failed() {
-                tracing::error!("GUI Shell exited before attaching to the Host");
+                tracing::error!("GPUI GUI Shell exited before attaching to the Host");
                 let _ = host.borrow_mut().begin_shutdown();
                 return Err(AppError::new(
-                    "GUI Shell exited before attaching to the Host",
+                    "GPUI GUI Shell exited before attaching to the Host",
                 ));
             }
             if shell_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                tracing::error!("GUI Shell did not attach within 30s");
+                tracing::error!("GPUI GUI Shell did not attach within 30s");
                 let _ = host.borrow_mut().begin_shutdown();
                 return Err(AppError::new(
-                    "timed out waiting for the GUI Shell to attach",
+                    "timed out waiting for the GPUI GUI Shell to attach",
                 ));
             }
         }

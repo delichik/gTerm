@@ -1,5 +1,7 @@
 //! ANSI/VT terminal parser backed by the `vte` state machine.
 
+use std::sync::Arc;
+
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
@@ -16,6 +18,10 @@ pub struct TerminalParser {
     last_printed: Option<char>,
     g0_line_drawing: bool,
     pending_responses: Vec<Vec<u8>>,
+    /// OSC 8 hyperlink currently open in the output stream. Persists across
+    /// `advance` calls because the opening OSC, the link text and the closing
+    /// OSC routinely arrive in different chunks.
+    current_hyperlink: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for TerminalParser {
@@ -44,6 +50,7 @@ impl TerminalParser {
             last_printed: None,
             g0_line_drawing: false,
             pending_responses: Vec::new(),
+            current_hyperlink: None,
         }
     }
 
@@ -59,6 +66,7 @@ impl TerminalParser {
             last_printed: &mut self.last_printed,
             g0_line_drawing: &mut self.g0_line_drawing,
             pending_responses: &mut self.pending_responses,
+            current_hyperlink: &mut self.current_hyperlink,
         };
         self.vte.advance(&mut performer, bytes);
     }
@@ -94,6 +102,7 @@ struct Performer<'a> {
     last_printed: &'a mut Option<char>,
     g0_line_drawing: &'a mut bool,
     pending_responses: &'a mut Vec<Vec<u8>>,
+    current_hyperlink: &'a mut Option<Arc<str>>,
 }
 
 impl Perform for Performer<'_> {
@@ -132,6 +141,26 @@ impl Perform for Performer<'_> {
             return;
         };
         match code.trim() {
+            // OSC 8 ; params ; URI ST — opens (non-empty URI) or closes (empty
+            // URI) a hyperlink. The params field is ignored (ids/grouping are
+            // not rendered); cells printed while the URI is open carry it.
+            "8" => {
+                let uri = params
+                    .get(2..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|part| std::str::from_utf8(part).ok())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                let next = if uri.is_empty() {
+                    None
+                } else {
+                    Some(Arc::<str>::from(uri.as_str()))
+                };
+                *self.current_hyperlink = next;
+                self.grid
+                    .set_active_hyperlink(self.current_hyperlink.clone());
+            }
             "11" => {
                 if let Some(spec_bytes) = params.get(1) {
                     if let Ok(spec) = std::str::from_utf8(spec_bytes) {
@@ -165,6 +194,8 @@ impl Perform for Performer<'_> {
                 *self.style = CellStyle::default();
                 *self.g0_line_drawing = false;
                 *self.last_printed = None;
+                *self.current_hyperlink = None;
+                self.grid.set_active_hyperlink(None);
             }
             ([b'('], b'0') => *self.g0_line_drawing = true,
             ([b'('], b'B') => *self.g0_line_drawing = false,
@@ -915,5 +946,161 @@ mod tests {
         // Full reset (RIS) also clears default background.
         parser.advance(&mut grid, b"\x1b]11;#445566\x07\x1bc");
         assert_eq!(grid.default_background(), None);
+    }
+}
+
+#[cfg(test)]
+mod osc8_tests {
+    use super::*;
+    use crate::TerminalGrid;
+
+    fn cell_uri(grid: &TerminalGrid, column: u16, row: u16) -> Option<String> {
+        grid.cell(column, row)
+            .and_then(|cell| cell.hyperlink.as_deref())
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn osc8_stamps_cells_between_open_and_close_and_clears_on_close() {
+        let mut grid = TerminalGrid::new(20, 2);
+        let mut parser = TerminalParser::new();
+        parser.advance(
+            &mut grid,
+            b"\x1b]8;id=7;https://example.test/a?b=1\x1b\\go \x1b]8;;\x07plain",
+        );
+        // "go " at columns 0..=2 is the hyperlink; "plain" at 3..=7 is not.
+        assert_eq!(
+            cell_uri(&grid, 0, 0).as_deref(),
+            Some("https://example.test/a?b=1")
+        );
+        assert_eq!(
+            cell_uri(&grid, 2, 0).as_deref(),
+            Some("https://example.test/a?b=1")
+        );
+        assert_eq!(cell_uri(&grid, 3, 0), None);
+        assert_eq!(cell_uri(&grid, 7, 0), None);
+        assert_eq!(parser.style(), CellStyle::default());
+        assert_eq!(grid.line_text(0), "go plain");
+    }
+
+    #[test]
+    fn osc8_state_survives_chunk_boundaries_and_spans_rows_while_open() {
+        let mut grid = TerminalGrid::new(8, 3);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"\x1b]8;;https://example.test/x\x07ab");
+        // Next chunk: text, hard newline, more text (hyperlink still open).
+        parser.advance(&mut grid, b"cd\r\nef");
+        assert_eq!(
+            cell_uri(&grid, 0, 0).as_deref(),
+            Some("https://example.test/x")
+        );
+        assert_eq!(
+            cell_uri(&grid, 3, 0).as_deref(),
+            Some("https://example.test/x")
+        );
+        assert_eq!(
+            cell_uri(&grid, 0, 1).as_deref(),
+            Some("https://example.test/x")
+        );
+        assert_eq!(
+            cell_uri(&grid, 1, 1).as_deref(),
+            Some("https://example.test/x")
+        );
+        assert_eq!(cell_uri(&grid, 2, 1), None);
+        // Closing OSC in a third chunk stops stamping.
+        parser.advance(&mut grid, b"\x1b]8;;\x1b\\gh");
+        assert_eq!(
+            cell_uri(&grid, 1, 1).as_deref(),
+            Some("https://example.test/x")
+        );
+        assert_eq!(cell_uri(&grid, 2, 1), None);
+        assert_eq!(cell_uri(&grid, 3, 1), None);
+        assert_eq!(cell_uri(&grid, 4, 1), None);
+    }
+
+    #[test]
+    fn osc8_hyperlink_survives_scrollback_and_reflow_round_trip() {
+        let mut grid = TerminalGrid::with_scrollback_limit(8, 2, 16);
+        let mut parser = TerminalParser::new();
+        // Open a link, print 3 lines (row 0 scrolls into scrollback), close it.
+        parser.advance(
+            &mut grid,
+            b"\x1b]8;;https://scrollback.test/\x1b\\one\r\ntwo\r\nthree\x1b]8;;\x07 tail",
+        );
+        assert_eq!(grid.scrollback_len(), 2);
+        let scroll = grid.line_cells(0).expect("scrollback line");
+        assert_eq!(
+            scroll[0].hyperlink.as_deref(),
+            Some("https://scrollback.test/")
+        );
+        assert!(scroll[1].hyperlink.as_deref() == Some("https://scrollback.test/"));
+        assert!(scroll[2].hyperlink.as_deref() == Some("https://scrollback.test/"));
+        // Row 1 of the scrollback ("two") is fully linked too.
+        let second = grid.line_cells(1).expect("second scrollback line");
+        assert_eq!(
+            second[0].hyperlink.as_deref(),
+            Some("https://scrollback.test/")
+        );
+        assert_eq!(
+            second[2].hyperlink.as_deref(),
+            Some("https://scrollback.test/")
+        );
+        assert!(second[3].hyperlink.is_none());
+        // Visible lines keep their link; " tail" after the close does not.
+        let visible = grid.line_cells(2).expect("first visible line");
+        assert_eq!(
+            visible[0].hyperlink.as_deref(),
+            Some("https://scrollback.test/")
+        );
+        assert_eq!(
+            visible[4].hyperlink.as_deref(),
+            Some("https://scrollback.test/")
+        );
+        assert!(visible[5].hyperlink.is_none());
+        assert!(visible[6].hyperlink.is_none());
+        // Existing cells not covered by the link stay plain.
+        assert!(scroll[7].hyperlink.is_none());
+
+        // Resize reflow (wrap_on_resize) rebuilds the compressed lines and keeps
+        // the hyperlink metadata on the wrapped chunks.
+        grid.set_wrap_on_resize(true);
+        grid.resize(4, 4);
+        assert!(grid.scrollback_len() >= 1);
+        let scroll_len = grid.scrollback_len();
+        let mut linked = 0usize;
+        for absolute in 0..grid.total_lines() {
+            let cells = grid.line_cells(absolute).expect("reambled line");
+            for cell in cells {
+                if cell.hyperlink.as_deref() == Some("https://scrollback.test/") {
+                    linked += 1;
+                }
+            }
+        }
+        assert!(linked > 0, "hyperlinks survive scrollback reflow");
+        // "three ta" reflows to "thre" + "e ta"; the continuation row keeps the
+        // hyperlink on the linked cell and leaves the plain tail unlinked.
+        let continuation = grid
+            .line_cells(scroll_len + 2)
+            .expect("wrapped continuation");
+        assert_eq!(
+            continuation[0].hyperlink.as_deref(),
+            Some("https://scrollback.test/")
+        );
+        assert!(continuation[3].hyperlink.is_none());
+    }
+
+    #[test]
+    fn osc8_does_not_leak_into_erased_cells_or_through_ris() {
+        let mut grid = TerminalGrid::new(10, 2);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"\x1b]8;;https://e.test/\x07abc\x1b[K");
+        // EL erases from the cursor to the end; the printed cells stay linked.
+        assert!(grid.cell(0, 0).unwrap().hyperlink.is_some());
+        assert!(grid.cell(9, 0).unwrap().hyperlink.is_none());
+        // RIS resets the open hyperlink: text after it is plain.
+        parser.advance(&mut grid, b"\x1bcxy");
+        assert_eq!(grid.line_text(0), "xy");
+        assert!(grid.cell(0, 0).unwrap().hyperlink.is_none());
+        assert!(grid.active_hyperlink().is_none());
     }
 }

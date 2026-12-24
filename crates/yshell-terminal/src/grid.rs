@@ -1,6 +1,7 @@
 //! Terminal screen grid and scrollback.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use unicode_width::UnicodeWidthChar;
 
@@ -20,6 +21,14 @@ struct StyleSpan {
     style: CellStyle,
 }
 
+/// A run of columns that share one OSC 8 hyperlink inside a [`ScrollbackLine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HyperlinkSpan {
+    start: u16,
+    len: u16,
+    uri: Arc<str>,
+}
+
 /// One scrollback line in compressed form.
 ///
 /// Glyphs are stored in column order inside `text`. `glyph_lens` holds each
@@ -37,6 +46,7 @@ struct ScrollbackLine {
     glyph_lens: Vec<u8>,
     glyph_widths: Vec<u8>,
     spans: Vec<StyleSpan>,
+    links: Vec<HyperlinkSpan>,
 }
 
 impl ScrollbackLine {
@@ -57,6 +67,7 @@ impl ScrollbackLine {
             glyph_lens: Vec::new(),
             glyph_widths: Vec::new(),
             spans: compress_spans(cells),
+            links: compress_links(cells),
         };
         // Blank cells at the end never enter `text`; only their styles (kept
         // by `spans`) matter, so stop before they grow the arrays.
@@ -143,6 +154,13 @@ impl ScrollbackLine {
                 }
             }
         }
+        for link in &self.links {
+            let start = usize::from(link.start).min(cells.len());
+            let end = start.saturating_add(usize::from(link.len)).min(cells.len());
+            for cell in &mut cells[start..end] {
+                cell.hyperlink = Some(Arc::clone(&link.uri));
+            }
+        }
         cells
     }
 
@@ -158,7 +176,29 @@ impl ScrollbackLine {
             + self.glyph_lens.capacity()
             + self.glyph_widths.capacity()
             + self.spans.capacity() * std::mem::size_of::<StyleSpan>()
+            + self.links.capacity() * std::mem::size_of::<HyperlinkSpan>()
     }
+}
+
+fn compress_links(cells: &[TerminalCell]) -> Vec<HyperlinkSpan> {
+    let mut spans: Vec<HyperlinkSpan> = Vec::new();
+    let mut column = 0usize;
+    while column < cells.len() {
+        let Some(uri) = cells[column].hyperlink.as_ref() else {
+            column += 1;
+            continue;
+        };
+        let start = column;
+        while column < cells.len() && cells[column].hyperlink.as_ref() == Some(uri) {
+            column += 1;
+        }
+        spans.push(HyperlinkSpan {
+            start: u16::try_from(start).unwrap_or(u16::MAX),
+            len: u16::try_from(column - start).unwrap_or(u16::MAX),
+            uri: Arc::clone(uri),
+        });
+    }
+    spans
 }
 
 fn compress_spans(cells: &[TerminalCell]) -> Vec<StyleSpan> {
@@ -320,6 +360,7 @@ struct SavedCursor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MainScreenBackup {
     cells: Vec<TerminalCell>,
+    wrap_flags: Vec<bool>,
     columns: u16,
     rows: u16,
     cursor_column: u16,
@@ -349,6 +390,13 @@ pub struct TerminalGrid {
     saved_cursor: Option<SavedCursor>,
     alt_saved_main: Option<MainScreenBackup>,
     default_background: Option<TerminalColor>,
+    /// OSC 8 hyperlink currently open in the output stream; stamped onto cells
+    /// printed from now on (like SGR style, but kept on the grid so
+    /// [`Self::write_grapheme`] does not need another argument).
+    active_hyperlink: Option<Arc<str>>,
+    /// Per visible row: `true` when this row is a soft-wrapped continuation of
+    /// the row above (the logical line started on an earlier row).
+    wrap_flags: Vec<bool>,
 }
 
 impl TerminalGrid {
@@ -390,6 +438,8 @@ impl TerminalGrid {
             saved_cursor: None,
             alt_saved_main: None,
             default_background: None,
+            active_hyperlink: None,
+            wrap_flags: vec![false; usize::from(rows)],
         }
     }
 
@@ -400,6 +450,18 @@ impl TerminalGrid {
 
     pub fn set_default_background(&mut self, color: Option<TerminalColor>) {
         self.default_background = color;
+    }
+
+    /// Set (or close, with `None`) the active OSC 8 hyperlink. Cells printed
+    /// while a hyperlink is open carry its URI.
+    pub fn set_active_hyperlink(&mut self, uri: Option<Arc<str>>) {
+        self.active_hyperlink = uri;
+    }
+
+    /// The OSC 8 hyperlink currently open in the output stream.
+    #[must_use]
+    pub fn active_hyperlink(&self) -> Option<&Arc<str>> {
+        self.active_hyperlink.as_ref()
     }
 
     #[must_use]
@@ -699,6 +761,25 @@ impl TerminalGrid {
             }
             _ => {}
         }
+        match mode {
+            0 => {
+                let start = usize::from(self.cursor_row) + usize::from(self.cursor_column > 0);
+                for flag in self.wrap_flags.iter_mut().skip(start) {
+                    *flag = false;
+                }
+            }
+            1 => {
+                for flag in self
+                    .wrap_flags
+                    .iter_mut()
+                    .take(usize::from(self.cursor_row) + 1)
+                {
+                    *flag = false;
+                }
+            }
+            2 | 3 => self.wrap_flags.fill(false),
+            _ => {}
+        }
         self.debug_assert_shape();
     }
 
@@ -826,13 +907,26 @@ impl TerminalGrid {
         if !self.modes.alternate_screen && top == 0 && bottom + 1 == usize::from(self.rows) {
             for r in 0..n {
                 let line = self.cells[r * cols..(r + 1) * cols].to_vec();
-                self.push_scrollback_line(line);
+                let wrapped_from_prev = self.wrap_flags.get(r).copied().unwrap_or(false);
+                self.push_scrollback_line_with_wrap(line, wrapped_from_prev, false);
             }
         }
         let row_start = top * cols;
         let row_end = (bottom + 1) * cols;
         self.cells[row_start..row_end].rotate_left(n * cols);
         self.cells[row_end - n * cols..row_end].fill(TerminalCell::blank_with_style(style));
+        let mut flags: Vec<bool> = (top..=bottom)
+            .map(|r| self.wrap_flags.get(r).copied().unwrap_or(false))
+            .collect();
+        flags.rotate_left(n);
+        for flag in flags.iter_mut().skip(region_len - n) {
+            *flag = false;
+        }
+        for (offset, flag) in flags.into_iter().enumerate() {
+            if let Some(slot) = self.wrap_flags.get_mut(top + offset) {
+                *slot = flag;
+            }
+        }
         self.debug_assert_shape();
     }
 
@@ -853,6 +947,18 @@ impl TerminalGrid {
         let row_end = (bottom + 1) * cols;
         self.cells[row_start..row_end].rotate_right(n * cols);
         self.cells[row_start..row_start + n * cols].fill(TerminalCell::blank_with_style(style));
+        let mut flags: Vec<bool> = (top..=bottom)
+            .map(|r| self.wrap_flags.get(r).copied().unwrap_or(false))
+            .collect();
+        flags.rotate_right(n);
+        for flag in flags.iter_mut().take(n) {
+            *flag = false;
+        }
+        for (offset, flag) in flags.into_iter().enumerate() {
+            if let Some(slot) = self.wrap_flags.get_mut(top + offset) {
+                *slot = flag;
+            }
+        }
         self.debug_assert_shape();
     }
 
@@ -893,6 +999,19 @@ impl TerminalGrid {
         let row_end = (bot + 1) * cols;
         self.cells[row_start..row_end].rotate_left(n * cols);
         self.cells[row_end - n * cols..row_end].fill(TerminalCell::blank_with_style(style));
+        let region_len = bot - cur + 1;
+        let mut flags: Vec<bool> = (cur..=bot)
+            .map(|r| self.wrap_flags.get(r).copied().unwrap_or(false))
+            .collect();
+        flags.rotate_left(n);
+        for flag in flags.iter_mut().skip(region_len - n) {
+            *flag = false;
+        }
+        for (offset, flag) in flags.into_iter().enumerate() {
+            if let Some(slot) = self.wrap_flags.get_mut(cur + offset) {
+                *slot = flag;
+            }
+        }
         self.cursor_column = 0;
         self.debug_assert_shape();
     }
@@ -1010,6 +1129,7 @@ impl TerminalGrid {
                         usize::from(self.columns) * usize::from(self.rows)
                     ],
                 ),
+                wrap_flags: std::mem::take(&mut self.wrap_flags),
                 columns: self.columns,
                 rows: self.rows,
                 cursor_column: self.cursor_column,
@@ -1020,6 +1140,7 @@ impl TerminalGrid {
                 scroll_bottom: self.scroll_bottom,
             };
             self.alt_saved_main = Some(backup);
+            self.wrap_flags = vec![false; usize::from(self.rows)];
             self.modes.alternate_screen = true;
             self.scroll_top = 0;
             self.scroll_bottom = self.rows.saturating_sub(1);
@@ -1030,6 +1151,7 @@ impl TerminalGrid {
             }
         } else if clear {
             self.cells.fill(TerminalCell::default());
+            self.wrap_flags.fill(false);
             self.cursor_column = 0;
             self.cursor_row = 0;
             self.pending_wrap = false;
@@ -1046,6 +1168,7 @@ impl TerminalGrid {
         let target_rows = usize::from(self.rows);
         if main.columns == self.columns && main.rows == self.rows {
             self.cells = main.cells;
+            self.wrap_flags = main.wrap_flags;
             self.scroll_top = main.scroll_top.min(self.rows.saturating_sub(1));
             self.scroll_bottom = main
                 .scroll_bottom
@@ -1070,6 +1193,13 @@ impl TerminalGrid {
                 normalize_line_width(line, target_cols);
             }
             self.cells = lines.into_iter().flatten().collect();
+            let mut flags = main.wrap_flags;
+            if flags.len() > target_rows {
+                let extra = flags.len() - target_rows;
+                flags.drain(0..extra);
+            }
+            flags.resize(target_rows, false);
+            self.wrap_flags = flags;
             self.scroll_top = 0;
             self.scroll_bottom = self.rows.saturating_sub(1);
         }
@@ -1091,6 +1221,8 @@ impl TerminalGrid {
             let _ = self.leave_alternate_screen(false);
         }
         self.cells.fill(TerminalCell::default());
+        self.wrap_flags.fill(false);
+        self.active_hyperlink = None;
         self.cursor_column = 0;
         self.cursor_row = 0;
         self.modes = TerminalModes::default();
@@ -1111,6 +1243,11 @@ impl TerminalGrid {
             if self.modes.auto_wrap {
                 self.cursor_column = 0;
                 self.linefeed(style);
+                if let Some(flag) = self.wrap_flags.get_mut(
+                    usize::from(self.cursor_row).min(usize::from(self.rows.saturating_sub(1))),
+                ) {
+                    *flag = true;
+                }
             } else {
                 self.cursor_column = self.columns.saturating_sub(1);
             }
@@ -1126,6 +1263,11 @@ impl TerminalGrid {
                 }
                 self.cursor_column = 0;
                 self.linefeed(style);
+                if let Some(flag) = self.wrap_flags.get_mut(
+                    usize::from(self.cursor_row).min(usize::from(self.rows.saturating_sub(1))),
+                ) {
+                    *flag = true;
+                }
             } else if self.columns < 2 {
                 return;
             }
@@ -1136,6 +1278,7 @@ impl TerminalGrid {
         self.clear_wide_overlap(col, row);
         let mut cell = TerminalCell::blank_with_style(style);
         cell.grapheme = grapheme;
+        cell.hyperlink = self.active_hyperlink.clone();
         if let Some(idx) = self.index(col, row) {
             self.cells[idx] = cell;
         }
@@ -1144,6 +1287,7 @@ impl TerminalGrid {
             self.clear_wide_overlap(col + 1, row);
             let mut continuation = TerminalCell::blank_with_style(style);
             continuation.wide_continuation = true;
+            continuation.hyperlink = self.active_hyperlink.clone();
             if let Some(idx) = self.index(col + 1, row) {
                 self.cells[idx] = continuation;
             }
@@ -1229,6 +1373,32 @@ impl TerminalGrid {
         self.cells.get(start..start + columns)
     }
 
+    /// Whether absolute line `absolute_line` is a soft-wrapped continuation of
+    /// the line above it (the logical line started on an earlier row).
+    #[must_use]
+    pub fn line_wraps_from_prev(&self, absolute_line: usize) -> bool {
+        if absolute_line < self.scrollback.len() {
+            return self
+                .scrollback
+                .get(absolute_line)
+                .is_some_and(|line| line.wrapped_from_prev);
+        }
+        let row = absolute_line - self.scrollback.len();
+        if row >= usize::from(self.rows) {
+            return false;
+        }
+        self.wrap_flags.get(row).copied().unwrap_or(false)
+    }
+
+    /// Whether absolute line `absolute_line` soft-wraps into the next line.
+    #[must_use]
+    pub fn line_wraps_to_next(&self, absolute_line: usize) -> bool {
+        if absolute_line.saturating_add(1) >= self.total_lines() {
+            return false;
+        }
+        self.line_wraps_from_prev(absolute_line + 1)
+    }
+
     /// Text of a line by absolute index, trimmed like [`Self::line_text`].
     #[must_use]
     pub fn line_text_absolute(&self, absolute_line: usize) -> Option<String> {
@@ -1280,22 +1450,27 @@ impl TerminalGrid {
                     .collect()
             };
             let mut cursor_row_after = usize::from(self.cursor_row);
+            let mut alt_flags = std::mem::take(&mut self.wrap_flags);
+            alt_flags.resize(visible.len(), false);
             if visible.len() > new_rows {
                 let extra = visible.len() - new_rows;
                 let drop_top = extra.min(cursor_row_after);
                 if drop_top > 0 {
                     visible.drain(0..drop_top);
+                    alt_flags.drain(0..drop_top);
                     cursor_row_after = cursor_row_after.saturating_sub(drop_top);
                 }
                 visible.truncate(new_rows);
             }
             visible.resize_with(new_rows, || vec![TerminalCell::default(); new_columns]);
+            alt_flags.resize(new_rows, false);
             for line in &mut visible {
                 normalize_line_width(line, new_columns);
             }
             self.columns = columns;
             self.rows = rows;
             self.cells = visible.into_iter().flatten().collect();
+            self.wrap_flags = alt_flags;
             self.cursor_row = u16::try_from(cursor_row_after)
                 .unwrap_or(u16::MAX)
                 .min(rows.saturating_sub(1));
@@ -1328,6 +1503,7 @@ impl TerminalGrid {
             let mut cursor_placed = false;
 
             for (row_idx, row_cells) in visible.into_iter().enumerate() {
+                let row_wrapped_from_prev = self.wrap_flags.get(row_idx).copied().unwrap_or(false);
                 let active_end = if row_idx == cursor_row {
                     content_end(&row_cells).max(cursor_col.min(row_cells.len()))
                 } else {
@@ -1349,7 +1525,11 @@ impl TerminalGrid {
                         cursor_placed = true;
                     }
                     normalize_line_width(&mut chunk, new_columns);
-                    wrapped_visible.push((chunk, chunk_idx > 0, trailing_pad));
+                    wrapped_visible.push((
+                        chunk,
+                        chunk_idx > 0 || (chunk_idx == 0 && row_wrapped_from_prev),
+                        trailing_pad,
+                    ));
                 }
             }
 
@@ -1404,6 +1584,10 @@ impl TerminalGrid {
 
             self.columns = columns;
             self.rows = rows;
+            let new_flags: Vec<bool> = wrapped_visible
+                .iter()
+                .map(|(_, wrapped_from_prev, _)| *wrapped_from_prev)
+                .collect();
             self.cells = wrapped_visible
                 .into_iter()
                 .flat_map(|(mut line, _, _)| {
@@ -1411,6 +1595,7 @@ impl TerminalGrid {
                     line
                 })
                 .collect();
+            self.wrap_flags = new_flags;
             self.cursor_row = u16::try_from(cursor_row_after)
                 .unwrap_or(u16::MAX)
                 .min(rows.saturating_sub(1));
@@ -1425,12 +1610,14 @@ impl TerminalGrid {
         }
 
         let mut cursor_row_after = cursor_row;
+        let mut resize_flags = std::mem::take(&mut self.wrap_flags);
 
         if new_rows >= old_rows {
             let growth = new_rows - old_rows;
             let pulled = growth.min(self.scrollback.len());
             if pulled > 0 {
                 let mut restored = Vec::with_capacity(pulled + visible.len());
+                let mut pulled_flags = Vec::with_capacity(pulled);
                 for _ in 0..pulled {
                     let Some(line) = self.scrollback.pop_back() else {
                         break;
@@ -1438,8 +1625,12 @@ impl TerminalGrid {
                     self.scrollback_cells = self
                         .scrollback_cells
                         .saturating_sub(usize::from(line.columns));
+                    pulled_flags.push(line.wrapped_from_prev);
                     restored.push(line.materialize());
                 }
+                pulled_flags.reverse();
+                pulled_flags.extend(resize_flags);
+                resize_flags = pulled_flags;
                 // `pop_back` yields the newest line first; the screen is ordered
                 // oldest-first, so the pulled block has to be flipped back.
                 restored.reverse();
@@ -1455,7 +1646,12 @@ impl TerminalGrid {
                     break;
                 }
                 let line = visible.remove(0);
-                self.push_scrollback_line(line);
+                let wrapped_from_prev = if resize_flags.is_empty() {
+                    false
+                } else {
+                    resize_flags.remove(0)
+                };
+                self.push_scrollback_line_with_wrap(line, wrapped_from_prev, false);
                 cursor_row_after = cursor_row_after.saturating_sub(1);
             }
             visible.truncate(new_rows);
@@ -1475,6 +1671,8 @@ impl TerminalGrid {
         self.columns = columns;
         self.rows = rows;
         self.cells = visible.into_iter().flatten().collect();
+        resize_flags.resize(new_rows, false);
+        self.wrap_flags = resize_flags;
         self.cursor_row = u16::try_from(cursor_row_after)
             .unwrap_or(u16::MAX)
             .min(rows.saturating_sub(1));
@@ -1524,10 +1722,6 @@ impl TerminalGrid {
             .chunks(usize::from(self.columns))
             .map(<[TerminalCell]>::to_vec)
             .collect()
-    }
-
-    fn push_scrollback_line(&mut self, cells: Vec<TerminalCell>) {
-        self.push_scrollback_line_with_wrap(cells, false, false);
     }
 
     fn push_scrollback_line_with_wrap(

@@ -6,7 +6,7 @@ and no system-wide files. Extract it anywhere and run the binary.
 
 Contents
   gterm / gterm.exe     Main application binary (Host entry).
-  gterm-ui*             GUI process binary spawned by `gterm`.
+  gterm-ui-gpui*        GPUI GUI Shell binary spawned by `gterm`.
   gterm-session-worker* Isolated session worker binary spawned by `gterm`.
   gterm-mcp-daemon*     Standalone MCP listener binary spawned by `gterm`.
   fonts/                Product-shipped open-source terminal fonts (not

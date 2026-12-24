@@ -542,7 +542,7 @@ impl AppRuntime {
         self.set_folder_editor_status(
             "folder-defaults-saved-detail",
             format!(
-                "Saved folder defaults for `{folder_name}`. New terminals use them; open terminals keep their theme."
+                "Saved folder defaults for `{folder_name}`. New terminals use them; open ones keep their theme."
             ),
             folder_name.clone(),
             String::new(),

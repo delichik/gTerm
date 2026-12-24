@@ -1,0 +1,4487 @@
+//! Host-driven **Folder Editor** modal (N5 Phase 12): per-folder defaults for
+//! Appearance (theme reference + fonts), Terminal (scrollback limits) and
+//! Logging (enabled / format / directory).
+//!
+//! ## Host ownership
+//!
+//! Everything shown here is a 1:1 mirror of the wire projection's
+//! `folder_editor_*` fields (`folder_editor_visible`, name/path, status
+//! templates, and three [`TriStateFieldData`](yshell_gpui_wire::TriStateFieldData)
+//! slices). The Host projects those slices even while the modal is hidden, so
+//! **every** consumer gates on `folder_editor_visible`:
+//!
+//! * rendering ([`ShellView::folder_editor_overlay`]),
+//! * the root key handler (`ShellView::on_key_down` → `handle_folder_editor_key`),
+//! * terminal platform text input / IME / paste ownership
+//!   (`terminal_content_owns_keyboard`) and terminal wheel scrolling.
+//!
+//! The view never edits a row value locally and never closes the modal on its
+//! own after Save: each control dispatches one `ui_call` from the Host's
+//! `dialog_dispatch.rs` / `runtime_dispatch.rs` table and the next projection
+//! is authoritative:
+//!
+//! * tri-state state: `apply_folder_editor_field_action([key, action])` with
+//!   `action` = `"inherit"` / `"explicit"` / `"reset"` (Host maps anything else
+//!   to Reset). For `choice` rows an Inherit → Explicit flip goes through
+//!   `folder_editor_field_selected([key, selected])` instead: the inherited
+//!   value of `appearance.color_scheme` is a *display name*, not the stable
+//!   scheme id, so the generic `"explicit"` action would persist a display
+//!   label and fail Host validation (`unknown-scheme`). This mirrors the
+//!   Host-tested Session Editor tri-state semantics.
+//! * text / number edits: `update_folder_editor_field([key, full_value])` on
+//!   every edit (full value, never per-key deltas). Editing sets the field
+//!   explicit on the Host.
+//! * boolean logging row: `folder_editor_field_toggled([key])`; choice rows
+//!   (scheme / font / log format): `folder_editor_field_selected([key, index])`
+//!   with the Host-projected option index (a JSON integer).
+//! * `reset_all_folder_editor`, `save_folder_editor`, `close_folder_editor`.
+//!
+//! ## Save / pending / errors
+//!
+//! `Save` marks a pending save, dispatches `save_folder_editor` and only
+//! clears the pending state when the Host answers:
+//!
+//! * success: the projection reports `folder_editor_visible == false`; the
+//!   next `sync` clears every local buffer.
+//! * Host validation failure: `save_folder_editor` returns `Ok(projection)`
+//!   with a fresh `folder_editor_status_*` error template while the modal
+//!   stays visible; `sync` resolves the pending state from the changed
+//!   projection status and the footer renders the Host status text.
+//! * transport / persistence failure: the worker emits
+//!   `HostEvent::Error("save_folder_editor: <detail>")` → `status.status_text`;
+//!   `observe_status` captures it as an inline footer error. If neither
+//!   arrives within [`FOLDER_SAVE_TIMEOUT`], the pending state fails closed
+//!   with a generic inline message. Nothing is ever assumed saved.
+//!
+//! While the save is pending every control, Close / Esc / × / backdrop and
+//! keyboard input are ignored (the modal stays open until the Host closes it).
+//!
+//! ## Keyboard / focus order
+//!
+//! Modal stack (rendering + root key priority): **auth dialogs > Folder Editor
+//! > Session Editor > Find > Logging > SFTP sub-dialogs > close-tabs
+//! confirmation > Settings > local prompts > About > popup > Quick Connect >
+//! docks > terminal**. The Folder Editor is a Host modal like the Session
+//! Editor; it paints above the Session Editor / Find / Logging / SFTP
+//! sub-dialog overlays (directly below the auth dialogs) and claims every
+//! keydown while visible, so nothing leaks to the terminal, Quick Connect or
+//! the menus behind it.
+//!
+//! Like the Session Editor's own text fields, the Folder Editor text rows are
+//! rendered in-window and receive typing / Ctrl+V through this key handler
+//! (there is no inline IME preedit pipeline for local modal fields); the
+//! terminal's IME / platform text-input ownership is gated off while the
+//! modal is visible.
+//!
+//! Keyboard map (pure router: [`folder_key_intent`]):
+//!
+//! * Tab / Shift+Tab: next / previous focusable (all field rows, then Reset
+//!   All, Close, Save; wrapping).
+//! * Up / Down: previous / next focus on non-choice rows; on a choice row
+//!   (scheme, font, log format) Up/Left cycles to the previous option and
+//!   Down/Right to the next option (wrapping), dispatching the Host select
+//!   call.
+//! * Space: on a choice row toggles Inherit ↔ Explicit; on the logging toggle
+//!   row flips logging through `folder_editor_field_toggled`; on an explicit
+//!   text row types a space; on a focused button activates it.
+//! * Enter: Save from any row / Save button; Close from the Close button;
+//!   deliberately ignored on the focused Reset All button (Enter never
+//!   triggers the bulk reset; Reset All is click or Space-only, and is not a
+//!   data wipe — it clears the folder draft overrides, Save still persists).
+//! * Esc: close (`close_folder_editor`), ignored while a save is pending.
+//! * Ctrl+V: paste into the focused explicit text row (newlines / control
+//!   characters filtered, numbers keep digits only).
+//! * printable text / Backspace: explicit text rows only. Dead keys and
+//!   compose starts are swallowed (`quick_connect_prefer_text`), never typed
+//!   literally.
+//!
+//! ## Module map
+//!
+//! * view model + pure action/focus/key/status rules: this file's top half;
+//! * local buffers, pending save and `sync`: [`FolderEditorState`];
+//! * `ShellView` overlay/key handlers + visual helpers: bottom half;
+//! * projection → `ShellState`: `terminal_frame::state_from_projection`;
+//! * menu entry: `menu::build_sessions_context_menu` (`Edit Folder Defaults…`).
+//!
+//! The visual idioms (28 px buttons, focus ring, accent-soft selected
+//! segments, surface/input tokens, palette swatches) mirror the existing v2
+//! `session_editor.rs` without editing or duplicating that module.
+
+use std::time::{Duration, Instant};
+
+use std::rc::Rc;
+
+use gpui::{
+    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton, Rgba,
+    Role, SharedString, Stateful, Window,
+};
+use yshell_gpui_wire::{ShellProjection, TriStateFieldData};
+
+use super::accessibility;
+use super::i18n;
+use super::icons;
+use super::shell::ShellView;
+use super::state::{HostArg, ShellAction};
+use super::text_edit::{self, Caret, Motion};
+use super::theme::Theme;
+use crate::terminal_input::quick_connect_prefer_text;
+
+/// Stable field keys projected by the Host (see `runtime/theme.rs`).
+pub const KEY_COLOR_SCHEME: &str = "appearance.color_scheme";
+pub const KEY_FONT_FAMILY: &str = "appearance.font_family";
+pub const KEY_FONT_SIZE: &str = "appearance.font_size";
+pub const KEY_BACKUP_FONT: &str = "appearance.backup_font";
+pub const KEY_SCROLLBACK_LINES: &str = "terminal.scrollback_lines";
+pub const KEY_SCROLLBACK_MAX_CELLS: &str = "terminal.scrollback_max_cells";
+pub const KEY_LOGGING_ENABLED: &str = "logging.enabled";
+pub const KEY_LOGGING_FORMAT: &str = "logging.format";
+pub const KEY_LOGGING_DIRECTORY: &str = "logging.directory";
+
+/// How long a pending `save_folder_editor` waits for the Host projection to
+/// close the modal (or for a fresh status / worker error) before failing
+/// closed with an inline message. Same budget as the Session Editor.
+pub const FOLDER_SAVE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Generic inline failure text when the Host rejected the save but no detail
+/// reached the view.
+pub const FOLDER_SAVE_TIMEOUT_MESSAGE: &str =
+    "Save did not complete. Check the fields and try again.";
+
+/// Prefix of the worker's `HostEvent::Error` text for a rejected
+/// `save_folder_editor` call: `format!("{method}: {error}")`.
+const FOLDER_SAVE_ERROR_PREFIX: &str = "save_folder_editor";
+const FOLDER_SAVE_ERROR_EN: &str = "Could not save the folder defaults";
+
+/// Localized Chinese for Folder Editor strings the shared `i18n` catalog does
+/// not cover. Catalog-backed strings fall through to `i18n::t` (and unknown
+/// strings fall back to English).
+fn folder_tr(en: &'static str) -> &'static str {
+    if crate::view::i18n::is_english() {
+        return en;
+    }
+    match en {
+        "Edit Folder Defaults" => "编辑文件夹",
+        "Close Folder Defaults" => "关闭文件夹默认值",
+        "Saving…" => "正在保存…",
+        "Save did not complete. Check the fields and try again." => {
+            "保存未完成。请检查字段后重试。"
+        }
+        "Could not save the folder defaults: {0}" => "无法保存文件夹默认值：{0}",
+        "Named theme (built-in or user)" => "命名主题（内置或用户）",
+        "System mono preset, bundled DejaVu, or an imported file" => {
+            "系统等宽字体预设、内置 DejaVu 或导入的字体文件"
+        }
+        "Override for this folder" => "此文件夹覆盖",
+        "Value" => "值",
+        "Per session" => "按会话生效",
+        "No options are available." => "没有可用选项。",
+        "No settings reported by the Host." => "Host 未报告任何设置。",
+        _ => i18n::t(en),
+    }
+}
+
+/// `folder_tr` for `{0}` / `{1}` template sentences.
+fn folder_fmt(en: &'static str, args: &[&str]) -> String {
+    let mut text = folder_tr(en).to_owned();
+    for (index, value) in args.iter().enumerate() {
+        text = text.replace(&format!("{{{index}}}"), value);
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// View model (pure mirror of the wire projection)
+// ---------------------------------------------------------------------------
+
+/// One tri-state override row shared by the three Folder Editor groups
+/// (`TriStateFieldData` on the wire).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderTriStateField {
+    pub key: String,
+    pub label: String,
+    pub hint: String,
+    /// `text` | `number` | `hex` | `toggle` | `choice`.
+    pub kind: String,
+    /// `inherit` | `explicit`.
+    pub state: String,
+    /// Draft / resolved value as Host text.
+    pub value: String,
+    /// `builtin` | `global` | `folder` | `scheme` | `local-folder` | `local-session`.
+    pub source_kind: String,
+    pub source_param: String,
+    /// Choice labels (`kind == "choice"`); empty otherwise.
+    pub options: Vec<String>,
+    /// Selected choice index; `-1` when unused.
+    pub selected: i32,
+    /// Palette role swatches (`[r, g, b]`) for the color-scheme row.
+    pub swatches: Vec<[u8; 3]>,
+}
+
+impl FolderTriStateField {
+    pub fn is_explicit(&self) -> bool {
+        self.state == "explicit"
+    }
+
+    pub fn is_choice(&self) -> bool {
+        self.kind == "choice"
+    }
+
+    pub fn is_toggle(&self) -> bool {
+        self.kind == "toggle"
+    }
+
+    /// Only explicit `text` / `number` rows accept keyboard input. Choice,
+    /// toggle and `hex` rows are driven by the controls instead (the Slint
+    /// Folder Editor never allows free text on hex rows either).
+    pub fn accepts_text(&self) -> bool {
+        matches!(self.kind.as_str(), "text" | "number")
+    }
+
+    pub fn selected_option_label(&self) -> Option<&str> {
+        usize::try_from(self.selected)
+            .ok()
+            .and_then(|index| self.options.get(index))
+            .map(String::as_str)
+    }
+
+    /// Selected option label for choice rows, raw value otherwise.
+    pub fn display_value(&self) -> String {
+        if self.is_choice() {
+            self.selected_option_label()
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.value.clone())
+        } else {
+            self.value.clone()
+        }
+    }
+
+    /// `Inherit` / `Explicit` label (localized by the renderer).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn state_label(&self) -> &'static str {
+        if self.is_explicit() {
+            "Explicit"
+        } else {
+            "Inherit"
+        }
+    }
+}
+
+fn folder_field_from_wire(row: &TriStateFieldData) -> FolderTriStateField {
+    FolderTriStateField {
+        key: row.key.clone(),
+        label: row.label.clone(),
+        hint: row.hint.clone(),
+        kind: row.kind.clone(),
+        state: row.state.clone(),
+        value: row.value.clone(),
+        source_kind: row.source_kind.clone(),
+        source_param: row.source_param.clone(),
+        options: row.options.clone(),
+        selected: row.selected,
+        swatches: row.swatches.clone(),
+    }
+}
+
+/// Projection mirror of the Host Folder Editor (`folder_editor_*`).
+///
+/// The three row slices are copied verbatim in Host order; missing fields and
+/// slices decode as empty / defaults. Visibility is Host-owned: callers gate
+/// on `visible`, because the Host projects rows even while it is false.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderEditorView {
+    pub visible: bool,
+    pub name_text: String,
+    pub path_text: String,
+    pub status_text: String,
+    pub status_kind_text: String,
+    pub status_param_1_text: String,
+    pub status_param_2_text: String,
+    pub appearance_fields: Vec<FolderTriStateField>,
+    pub terminal_fields: Vec<FolderTriStateField>,
+    pub logging_fields: Vec<FolderTriStateField>,
+}
+
+impl FolderEditorView {
+    pub fn from_projection(projection: &ShellProjection) -> Self {
+        Self {
+            visible: projection.folder_editor_visible,
+            name_text: projection.folder_editor_name_text.clone(),
+            path_text: projection.folder_editor_path_text.clone(),
+            status_text: projection.folder_editor_status_text.clone(),
+            status_kind_text: projection.folder_editor_status_kind_text.clone(),
+            status_param_1_text: projection.folder_editor_status_param_1_text.clone(),
+            status_param_2_text: projection.folder_editor_status_param_2_text.clone(),
+            appearance_fields: projection
+                .folder_editor_appearance_fields
+                .iter()
+                .map(folder_field_from_wire)
+                .collect(),
+            terminal_fields: projection
+                .folder_editor_terminal_fields
+                .iter()
+                .map(folder_field_from_wire)
+                .collect(),
+            logging_fields: projection
+                .folder_editor_logging_fields
+                .iter()
+                .map(folder_field_from_wire)
+                .collect(),
+        }
+    }
+
+    /// All rows in Host group order: Appearance, Terminal, Logging.
+    pub fn all_fields(&self) -> impl Iterator<Item = &FolderTriStateField> {
+        self.appearance_fields
+            .iter()
+            .chain(self.terminal_fields.iter())
+            .chain(self.logging_fields.iter())
+    }
+
+    pub fn field(&self, key: &str) -> Option<&FolderTriStateField> {
+        self.all_fields().find(|field| field.key == key)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Localized labels / hints / sources / status
+// ---------------------------------------------------------------------------
+
+fn folder_label_for_key(key: &str) -> Option<&'static str> {
+    match key {
+        KEY_COLOR_SCHEME => Some("Color scheme"),
+        "appearance.foreground" => Some("Foreground"),
+        "appearance.background" => Some("Background"),
+        "appearance.cursor" => Some("Cursor"),
+        "appearance.selection" => Some("Selection"),
+        KEY_FONT_FAMILY => Some("Font family"),
+        KEY_FONT_SIZE => Some("Font size"),
+        KEY_BACKUP_FONT => Some("Fallback font"),
+        KEY_SCROLLBACK_LINES => Some("Scrollback lines"),
+        KEY_SCROLLBACK_MAX_CELLS => Some("Scrollback memory cap"),
+        KEY_LOGGING_ENABLED => Some("Session logging"),
+        KEY_LOGGING_FORMAT => Some("Format"),
+        KEY_LOGGING_DIRECTORY => Some("Directory"),
+        _ => None,
+    }
+}
+
+fn folder_hint_for_key(key: &str) -> Option<&'static str> {
+    match key {
+        KEY_COLOR_SCHEME => Some("Named theme (built-in or user)"),
+        "appearance.foreground"
+        | "appearance.background"
+        | "appearance.cursor"
+        | "appearance.selection" => Some("Hex color"),
+        KEY_FONT_FAMILY => Some("System mono preset, bundled DejaVu, or an imported file"),
+        KEY_FONT_SIZE => Some("Logical pixels"),
+        KEY_BACKUP_FONT => Some("One optional font file tried before the bundled CJK face"),
+        KEY_SCROLLBACK_LINES => Some("Per session"),
+        KEY_SCROLLBACK_MAX_CELLS => Some("Cells kept per session"),
+        KEY_LOGGING_ENABLED => Some("Write sessions to disk"),
+        KEY_LOGGING_FORMAT => Some("Raw keeps escape sequences"),
+        KEY_LOGGING_DIRECTORY => Some("Log output directory"),
+        _ => None,
+    }
+}
+
+/// Localized row label by stable key, falling back to the Host label / key.
+pub fn folder_field_label(field: &FolderTriStateField) -> String {
+    if let Some(en) = folder_label_for_key(&field.key) {
+        return folder_tr(en).to_owned();
+    }
+    let label = field.label.trim();
+    if label.is_empty() {
+        field.key.clone()
+    } else {
+        label.to_owned()
+    }
+}
+
+/// Localized hint by stable key, falling back to the Host hint.
+pub fn folder_field_hint(field: &FolderTriStateField) -> String {
+    if let Some(en) = folder_hint_for_key(&field.key) {
+        return folder_tr(en).to_owned();
+    }
+    field.hint.trim().to_owned()
+}
+
+/// Localized field name for status templates; unknown keys stay verbatim.
+pub fn folder_field_name(key: &str) -> String {
+    match folder_label_for_key(key) {
+        Some(en) => folder_tr(en).to_owned(),
+        None => key.to_owned(),
+    }
+}
+
+/// "Where this value comes from" line: explicit rows say the override lives
+/// in this folder; inherited rows localize the Host `source_kind`/`param`.
+pub fn folder_source_label(field: &FolderTriStateField) -> String {
+    if field.is_explicit() {
+        return folder_tr("Override for this folder").to_owned();
+    }
+    match field.source_kind.as_str() {
+        "builtin" => folder_tr("Built-in default").to_owned(),
+        "global" => folder_tr("From global settings").to_owned(),
+        "folder" => folder_fmt("From folder: {0}", &[&field.source_param]),
+        "scheme" => folder_fmt("From color scheme: {0}", &[&field.source_param]),
+        "local-folder" => folder_tr("Set in this folder").to_owned(),
+        "local-session" => folder_tr("Set for this session").to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Resolved value shown for an inherited row (and for non-editable explicit
+/// rows). Toggle values are localized; an empty value renders as an em dash.
+pub fn folder_value_display(field: &FolderTriStateField) -> String {
+    if field.is_toggle() {
+        return match field.value.trim() {
+            "on" => folder_tr("Enabled").to_owned(),
+            "off" => folder_tr("Disabled").to_owned(),
+            "" => "—".to_owned(),
+            other => other.to_owned(),
+        };
+    }
+    let value = if field.is_choice() && field.is_explicit() {
+        field.display_value()
+    } else {
+        field.value.clone()
+    };
+    if value.trim().is_empty() {
+        "—".to_owned()
+    } else {
+        value
+    }
+}
+
+/// Host status kinds that represent field validation errors (rendered in the
+/// critical colour). Everything else is neutral informational status.
+pub fn folder_status_is_error(kind: &str) -> bool {
+    matches!(
+        kind,
+        "folder-defaults-unknown-scheme"
+            | "folder-defaults-not-number"
+            | "folder-defaults-out-of-range"
+            | "folder-defaults-invalid-field"
+            | "folder-defaults-logging-toggle-invalid"
+            | "folder-defaults-logging-format-invalid"
+    )
+}
+
+/// Render the Host inline status from its stable template kind + parameters,
+/// mirroring Slint `TextFormats.status-message` for the folder-defaults kinds.
+/// Unknown kinds fall back to `folder_editor_status_text` verbatim (English
+/// Host fallback or a worker message); empty kind + empty text yields "".
+pub fn folder_status_display(view: &FolderEditorView) -> String {
+    let kind = view.status_kind_text.trim();
+    let p1 = view.status_param_1_text.as_str();
+    let p2 = view.status_param_2_text.as_str();
+    match kind {
+        "folder-defaults-editing" => folder_fmt(
+            "Editing defaults for `{0}`. Changes apply to terminals opened afterwards.",
+            &[p1],
+        ),
+        "folder-defaults-reset" => {
+            folder_tr("Cleared every override for this folder; Save persists the reset.").to_owned()
+        }
+        "folder-defaults-unknown-scheme" => folder_fmt("Unknown color scheme id `{0}`.", &[p1]),
+        "folder-defaults-not-number" => {
+            folder_fmt("{0} must be a whole number.", &[&folder_field_name(p1)])
+        }
+        "folder-defaults-out-of-range" => {
+            folder_fmt("{0} must be between {1}.", &[&folder_field_name(p1), p2])
+        }
+        "folder-defaults-invalid-field" => folder_fmt("{0}: {1}", &[&folder_field_name(p1), p2]),
+        "folder-defaults-logging-toggle-invalid" => {
+            folder_fmt("Session logging: `{0}` is not `on` or `off`.", &[p1])
+        }
+        "folder-defaults-logging-format-invalid" => {
+            folder_tr("Format: format must be `raw` or `sanitized`.").to_owned()
+        }
+        "folder-defaults-saved-detail" => folder_fmt(
+            "Saved folder defaults for `{0}`. New terminals use them; open ones keep their theme.",
+            &[p1],
+        ),
+        "folder-defaults-saved" => folder_fmt("Saved folder defaults for `{0}`.", &[p1]),
+        "folder-defaults-opened" => folder_fmt("Opened folder defaults for `{0}`.", &[p1]),
+        _ => view.status_text.clone(),
+    }
+}
+
+/// Localized dialog aria label (Host folder name kept verbatim).
+pub fn folder_dialog_label(view: &FolderEditorView) -> String {
+    let name = view.name_text.trim();
+    if name.is_empty() {
+        folder_tr("Folder Defaults").to_owned()
+    } else {
+        folder_fmt("Folder Defaults — {0}", &[name])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host actions (exact method names + JSON argument types)
+// ---------------------------------------------------------------------------
+
+fn folder_ui_call(method: &'static str, args: Vec<HostArg>) -> ShellAction {
+    ShellAction::HostUiCall { method, args }
+}
+
+fn folder_action(method: &'static str) -> ShellAction {
+    folder_ui_call(method, Vec::new())
+}
+
+fn folder_str_action(method: &'static str, key: &str) -> ShellAction {
+    folder_ui_call(method, vec![HostArg::Str(key.to_owned())])
+}
+
+/// `apply_folder_editor_field_action([key, action])`; `action` is one of
+/// `"inherit"`, `"explicit"`, `"reset"` (Host maps unknown strings to Reset).
+fn folder_field_action(key: &str, action: &str) -> ShellAction {
+    folder_ui_call(
+        "apply_folder_editor_field_action",
+        vec![
+            HostArg::Str(key.to_owned()),
+            HostArg::Str(action.to_owned()),
+        ],
+    )
+}
+
+/// `update_folder_editor_field([key, full_value])` — full value, never deltas.
+fn folder_text_action(key: &str, value: &str) -> ShellAction {
+    folder_ui_call(
+        "update_folder_editor_field",
+        vec![HostArg::Str(key.to_owned()), HostArg::Str(value.to_owned())],
+    )
+}
+
+/// `folder_editor_field_toggled([key])` — Host flips logging on/off and marks
+/// the row explicit.
+fn folder_toggle_action(key: &str) -> ShellAction {
+    folder_str_action("folder_editor_field_toggled", key)
+}
+
+/// `folder_editor_field_selected([key, index])` — a JSON integer index into
+/// the row's Host-projected `options` (scheme id, font preset, log format).
+fn folder_select_action(key: &str, index: i32) -> ShellAction {
+    folder_ui_call(
+        "folder_editor_field_selected",
+        vec![HostArg::Str(key.to_owned()), HostArg::Int(i64::from(index))],
+    )
+}
+
+/// `reset_all_folder_editor` — clears every override in the Host draft; the
+/// reset only becomes persistent when Save is pressed afterwards.
+pub fn folder_reset_all_action() -> ShellAction {
+    folder_action("reset_all_folder_editor")
+}
+
+/// `save_folder_editor` — validates + persists the folder defaults. The Host
+/// closes the modal (`visible = false`) only on success.
+pub fn folder_save_action() -> ShellAction {
+    folder_action("save_folder_editor")
+}
+
+/// `close_folder_editor` — cancel / Esc / × / backdrop.
+pub fn folder_close_action() -> ShellAction {
+    folder_action("close_folder_editor")
+}
+
+/// A tri-state target of one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderFieldState {
+    Inherit,
+    Explicit,
+    Reset,
+}
+
+/// The index passed to `folder_editor_field_selected` when flipping a choice
+/// row to Explicit: the Host-projected selection when valid, else the first
+/// option. `None` when the Host offered no options at all.
+fn choice_selected_index(field: &FolderTriStateField) -> Option<i32> {
+    let len = i32::try_from(field.options.len()).ok()?;
+    if len <= 0 {
+        return None;
+    }
+    if field.selected >= 0 && field.selected < len {
+        Some(field.selected)
+    } else {
+        Some(0)
+    }
+}
+
+/// Map one tri-state target to the exact Host call, or `None` when it would
+/// be a no-op (already in that state / Reset on an inherited row / no choices).
+pub fn folder_field_state_action(
+    field: &FolderTriStateField,
+    target: FolderFieldState,
+) -> Option<ShellAction> {
+    match target {
+        FolderFieldState::Inherit => field
+            .is_explicit()
+            .then(|| folder_field_action(&field.key, "inherit")),
+        FolderFieldState::Reset => field
+            .is_explicit()
+            .then(|| folder_field_action(&field.key, "reset")),
+        FolderFieldState::Explicit => {
+            if field.is_explicit() {
+                return None;
+            }
+            if field.is_choice() {
+                // Never send the inherited display name as a scheme / font
+                // value: select the Host-projected option by index instead.
+                choice_selected_index(field).map(|index| folder_select_action(&field.key, index))
+            } else {
+                Some(folder_field_action(&field.key, "explicit"))
+            }
+        }
+    }
+}
+
+/// Cycle a choice row's option index by `delta`, wrapping. `None` when the
+/// row is not a choice or has no options.
+fn cycle_choice_index(field: &FolderTriStateField, delta: i32) -> Option<i32> {
+    if !field.is_choice() {
+        return None;
+    }
+    let len = i32::try_from(field.options.len()).ok()?;
+    if len <= 0 {
+        return None;
+    }
+    let current = if field.selected < 0 || field.selected >= len {
+        if delta >= 0 {
+            -1
+        } else {
+            len
+        }
+    } else {
+        field.selected
+    };
+    Some((current + delta).rem_euclid(len))
+}
+
+/// Cycling a choice row always goes through `folder_editor_field_selected`,
+/// which marks the row explicit on the Host.
+pub fn folder_choice_cycle_action(field: &FolderTriStateField, delta: i32) -> Option<ShellAction> {
+    let index = cycle_choice_index(field, delta)?;
+    Some(folder_select_action(&field.key, index))
+}
+
+// ---------------------------------------------------------------------------
+// Focus + pure keyboard router
+// ---------------------------------------------------------------------------
+
+/// One keyboard-focusable target of the Folder Editor.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FolderFocus {
+    #[default]
+    None,
+    /// A tri-state row, keyed by `field.key`.
+    Row(String),
+    ResetAll,
+    Close,
+    Save,
+}
+
+/// Tab order: every field row in Host group order, then Reset All, Close and
+/// Save.
+pub fn folder_focusables(view: &FolderEditorView) -> Vec<FolderFocus> {
+    let mut focusables: Vec<FolderFocus> = view
+        .all_fields()
+        .map(|field| FolderFocus::Row(field.key.clone()))
+        .collect();
+    focusables.push(FolderFocus::ResetAll);
+    focusables.push(FolderFocus::Close);
+    focusables.push(FolderFocus::Save);
+    focusables
+}
+
+/// Next / previous focusable (wrapping). `None` starts at the first row (or
+/// Reset All when the Host reported no rows); backward from `None` lands on
+/// Save.
+pub fn folder_next_focus(
+    view: &FolderEditorView,
+    current: &FolderFocus,
+    forward: bool,
+) -> Option<FolderFocus> {
+    let focusables = folder_focusables(view);
+    if focusables.is_empty() {
+        return None;
+    }
+    let len = focusables.len();
+    let position = focusables.iter().position(|focus| focus == current);
+    let index = match position {
+        Some(index) if forward => (index + 1) % len,
+        Some(index) => (index + len - 1) % len,
+        None if forward => 0,
+        None => len - 1,
+    };
+    Some(focusables[index].clone())
+}
+
+fn folder_initial_focus(view: &FolderEditorView) -> FolderFocus {
+    folder_next_focus(view, &FolderFocus::None, true).unwrap_or(FolderFocus::None)
+}
+
+/// Whether the focused row is an editable explicit text / number input.
+pub fn folder_focus_is_text(view: &FolderEditorView, focus: &FolderFocus) -> bool {
+    match focus {
+        FolderFocus::Row(key) => view
+            .field(key)
+            .is_some_and(|field| field.accepts_text() && field.is_explicit()),
+        _ => false,
+    }
+}
+
+/// One keyboard / modifier snapshot for the pure key-intent router.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderKeyMods {
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub platform: bool,
+}
+
+/// Pure intent produced by [`folder_key_intent`]. Every key is consumed by the
+/// caller while the modal is visible, including `Ignore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderKeyIntent {
+    Ignore,
+    CloseRequest,
+    Save,
+    ResetAll,
+    FocusNext,
+    FocusPrev,
+    /// Cycle the focused choice row by `delta`.
+    CycleOption(i32),
+    /// Space on a focused row: choice → toggle Inherit/Explicit; logging
+    /// toggle → flip logging; text → type a space (via `Append`).
+    ToggleRow,
+    Append(String),
+    Backspace,
+    /// Delete forward in the focused explicit text / number row.
+    DeleteForward,
+    /// Move the caret of the focused text / number row; `true` = keep the
+    /// selection anchor (Shift held).
+    MoveCaret(Motion, bool),
+    /// Ctrl+A on the focused text / number row.
+    SelectAll,
+    /// Ctrl+C: copy the focused row's selection.
+    CopySelection,
+    /// Ctrl+X: cut the focused row's selection.
+    CutSelection,
+    Paste,
+}
+
+fn escape_key(lower: &str) -> bool {
+    matches!(lower, "escape" | "esc")
+}
+
+fn is_space_key(key: &str, key_char: Option<&str>) -> bool {
+    key == "space" || key == " " || key_char == Some(" ")
+}
+
+/// Extract typed text for a non-modifier key. Named navigation keys are never
+/// typed as their key names.
+fn printable_key_text(key: &str, key_char: Option<&str>) -> Option<String> {
+    if is_space_key(key, key_char) {
+        return Some(" ".to_owned());
+    }
+    if let Some(text) =
+        key_char.filter(|text| !text.is_empty() && !text.chars().any(|ch| ch.is_control()))
+    {
+        return Some(text.to_owned());
+    }
+    if key.chars().count() == 1 && !key.chars().any(|ch| ch.is_control()) {
+        return Some(key.to_owned());
+    }
+    None
+}
+
+/// Pure keyboard router for the Folder Editor (unit-tested without a GPUI
+/// window). The caller consumes every keydown while the modal is visible.
+///
+/// Priority: pending save (swallow everything) > dead-key / compose policy >
+/// modifier chords (only Ctrl+V on an editable text row) > Escape > Tab >
+/// Enter > focused control.
+pub fn folder_key_intent(
+    view: &FolderEditorView,
+    state: &FolderEditorState,
+    key: &str,
+    key_char: Option<&str>,
+    prefer_character: bool,
+    mods: FolderKeyMods,
+) -> FolderKeyIntent {
+    let lower = key.to_ascii_lowercase();
+    let is_escape = escape_key(&lower);
+    let is_enter = matches!(lower.as_str(), "enter" | "return");
+    let is_tab = lower == "tab";
+    let is_backspace = matches!(lower.as_str(), "backspace" | "bs");
+    let is_up = matches!(lower.as_str(), "up" | "arrowup" | "arrow_up");
+    let is_down = matches!(lower.as_str(), "down" | "arrowdown" | "arrow_down");
+    let is_left = matches!(lower.as_str(), "left" | "arrowleft" | "arrow_left");
+    let is_right = matches!(lower.as_str(), "right" | "arrowright" | "arrow_right");
+    let is_home = lower == "home";
+    let is_end = lower == "end";
+    let is_delete = matches!(lower.as_str(), "delete" | "del");
+    let is_v = lower == "v" || key_char.is_some_and(|ch| ch.eq_ignore_ascii_case("v"));
+    let is_a = lower == "a" || key_char.is_some_and(|ch| ch.eq_ignore_ascii_case("a"));
+    let is_c = lower == "c" || key_char.is_some_and(|ch| ch.eq_ignore_ascii_case("c"));
+    let is_x = lower == "x" || key_char.is_some_and(|ch| ch.eq_ignore_ascii_case("x"));
+
+    // 1. While a save is in flight every key is swallowed (including Esc and
+    //    Enter) so no close request can race the Host's save.
+    if state.save_pending {
+        return FolderKeyIntent::Ignore;
+    }
+
+    // 2. Dead keys / compose starts follow the auth dialogs / Quick Connect.
+    if prefer_character {
+        return match quick_connect_prefer_text(true, mods.control, mods.alt, key_char) {
+            Some(Some(text)) => FolderKeyIntent::Append(text.to_owned()),
+            _ => FolderKeyIntent::Ignore,
+        };
+    }
+
+    // 3. Modifier chords: on an editable text row Ctrl+V / Ctrl+A / Ctrl+C /
+    //    Ctrl+X and Ctrl+←/→/Home/End edit the caret / selection; every other
+    //    chord (including Ctrl+Q) is swallowed by the modal.
+    if mods.control || mods.alt || mods.platform {
+        if mods.control && !mods.alt && !mods.platform && folder_focus_is_text(view, &state.focus) {
+            let motion = if is_left {
+                Some(Motion::WordLeft)
+            } else if is_right {
+                Some(Motion::WordRight)
+            } else if is_home {
+                Some(Motion::Home)
+            } else if is_end {
+                Some(Motion::End)
+            } else {
+                None
+            };
+            if let Some(motion) = motion {
+                return FolderKeyIntent::MoveCaret(motion, mods.shift);
+            }
+            if is_v {
+                return FolderKeyIntent::Paste;
+            }
+            if is_a {
+                return FolderKeyIntent::SelectAll;
+            }
+            if is_c {
+                return FolderKeyIntent::CopySelection;
+            }
+            if is_x {
+                return FolderKeyIntent::CutSelection;
+            }
+        }
+        return FolderKeyIntent::Ignore;
+    }
+
+    // 4. Global modal keys.
+    if is_escape {
+        return FolderKeyIntent::CloseRequest;
+    }
+    if is_tab {
+        return if mods.shift {
+            FolderKeyIntent::FocusPrev
+        } else {
+            FolderKeyIntent::FocusNext
+        };
+    }
+    if is_enter {
+        return match &state.focus {
+            // Enter must never trigger the bulk reset; use Space or a click.
+            FolderFocus::ResetAll => FolderKeyIntent::Ignore,
+            FolderFocus::Close => FolderKeyIntent::CloseRequest,
+            FolderFocus::Save | FolderFocus::Row(_) | FolderFocus::None => FolderKeyIntent::Save,
+        };
+    }
+
+    // 5. Focused control.
+    match &state.focus {
+        FolderFocus::Row(field_key) => {
+            let Some(field) = view.field(field_key) else {
+                return FolderKeyIntent::Ignore;
+            };
+            if field.is_choice() {
+                if is_left || is_up {
+                    return FolderKeyIntent::CycleOption(-1);
+                }
+                if is_right || is_down {
+                    return FolderKeyIntent::CycleOption(1);
+                }
+                if is_space_key(key, key_char) {
+                    return FolderKeyIntent::ToggleRow;
+                }
+                return FolderKeyIntent::Ignore;
+            }
+            if field.is_toggle() {
+                if is_space_key(key, key_char) {
+                    return FolderKeyIntent::ToggleRow;
+                }
+                if is_up {
+                    return FolderKeyIntent::FocusPrev;
+                }
+                if is_down {
+                    return FolderKeyIntent::FocusNext;
+                }
+                return FolderKeyIntent::Ignore;
+            }
+            if is_up {
+                return FolderKeyIntent::FocusPrev;
+            }
+            if is_down {
+                return FolderKeyIntent::FocusNext;
+            }
+            if folder_focus_is_text(view, &state.focus) {
+                if is_backspace {
+                    return FolderKeyIntent::Backspace;
+                }
+                if is_delete {
+                    return FolderKeyIntent::DeleteForward;
+                }
+                if is_left {
+                    return FolderKeyIntent::MoveCaret(Motion::Left, mods.shift);
+                }
+                if is_right {
+                    return FolderKeyIntent::MoveCaret(Motion::Right, mods.shift);
+                }
+                if is_home {
+                    return FolderKeyIntent::MoveCaret(Motion::Home, mods.shift);
+                }
+                if is_end {
+                    return FolderKeyIntent::MoveCaret(Motion::End, mods.shift);
+                }
+                if let Some(text) = printable_key_text(key, key_char) {
+                    return FolderKeyIntent::Append(text);
+                }
+            }
+            FolderKeyIntent::Ignore
+        }
+        FolderFocus::ResetAll => {
+            if is_space_key(key, key_char) {
+                FolderKeyIntent::ResetAll
+            } else {
+                FolderKeyIntent::Ignore
+            }
+        }
+        FolderFocus::Close => {
+            if is_space_key(key, key_char) {
+                FolderKeyIntent::CloseRequest
+            } else {
+                FolderKeyIntent::Ignore
+            }
+        }
+        FolderFocus::Save => {
+            if is_space_key(key, key_char) {
+                FolderKeyIntent::Save
+            } else {
+                FolderKeyIntent::Ignore
+            }
+        }
+        FolderFocus::None => {
+            if is_up {
+                FolderKeyIntent::FocusPrev
+            } else if is_down {
+                FolderKeyIntent::FocusNext
+            } else {
+                FolderKeyIntent::Ignore
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local input state (text draft, focus, save pending / failure)
+// ---------------------------------------------------------------------------
+
+/// Local draft of the focused explicit text / number input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderTextDraft {
+    pub key: String,
+    pub value: String,
+}
+
+/// Local state for the Host-driven Folder Editor modal. Host rows are always
+/// read from the projection; this only keeps the focused text draft (so a
+/// late echo of an older prefix cannot roll back typing), the focus target
+/// and the save pending / error bookkeeping.
+#[derive(Debug, Clone, Default)]
+pub struct FolderEditorState {
+    pub focus: FolderFocus,
+    pub text_draft: Option<FolderTextDraft>,
+    /// Caret + selection of the focused text / number draft (char indices
+    /// into `text_draft.value`).
+    pub text_caret: Caret,
+    /// A `save_folder_editor` call is in flight: controls, Close and every
+    /// key are ignored until the Host projection answers (or timeout).
+    pub save_pending: bool,
+    /// When the pending save was dispatched (timeout anchor).
+    pub save_started: Option<Instant>,
+    /// `state.status.status_text` observed when Save was dispatched; only a
+    /// fresh status text can be a worker failure for this call.
+    pub save_status_baseline: String,
+    /// Signature of the projected `folder_editor_status_*` when Save was
+    /// dispatched: a changed projection status resolves the pending state
+    /// (e.g. Host validation error) and lets the footer show the Host text.
+    pub projection_status_baseline: String,
+    /// Inline failure text for the last save attempt (cleared on the next
+    /// edit / control action, the next save attempt or when the modal closes).
+    pub save_error: Option<String>,
+    /// Whether the previous `sync` saw the modal open.
+    rendered_open: bool,
+    /// `(name_text, path_text)` the focus / draft were initialized for.
+    rendered_target: Option<(String, String)>,
+}
+
+fn folder_view_status_signature(view: &FolderEditorView) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        view.status_kind_text, view.status_param_1_text, view.status_param_2_text, view.status_text
+    )
+}
+
+fn filter_single_line_input(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
+
+/// Filter text for a tri-state input: `number` keeps ASCII digits only;
+/// text keeps single-line printable characters (spaces and non-ASCII kept).
+fn filter_folder_input(kind: &str, text: &str) -> String {
+    match kind {
+        "number" => text.chars().filter(|ch| ch.is_ascii_digit()).collect(),
+        _ => filter_single_line_input(text),
+    }
+}
+
+const FOLDER_NUMBER_MAX_CHARS: usize = 9;
+
+/// Extract the worker failure detail from `<prefix>: <error>` (only a fresh
+/// status text with that exact prefix is a failure for the save call).
+fn save_error_from_status_for(status_text: &str, prefix: &str) -> Option<String> {
+    let rest = status_text.trim().strip_prefix(prefix)?;
+    let detail = rest.strip_prefix(':')?.trim();
+    if detail.is_empty() {
+        Some(FOLDER_SAVE_TIMEOUT_MESSAGE.to_owned())
+    } else {
+        Some(format!("{FOLDER_SAVE_ERROR_EN}: {detail}"))
+    }
+}
+
+/// Localized inline save-failure text for the footer. The stored
+/// `save_error` keeps its English form (unit-tested); the Host failure detail
+/// after the colon stays verbatim.
+fn folder_save_error_display(error: &str) -> String {
+    if let Some(detail) = error.strip_prefix("Could not save the folder defaults: ") {
+        folder_fmt("Could not save the folder defaults: {0}", &[detail])
+    } else if error == FOLDER_SAVE_TIMEOUT_MESSAGE {
+        folder_tr(FOLDER_SAVE_TIMEOUT_MESSAGE).to_owned()
+    } else {
+        error.to_owned()
+    }
+}
+
+impl FolderEditorState {
+    /// Synchronize local state with the Host projection.
+    ///
+    /// * `visible == false`: clear every local buffer / pending / error.
+    /// * Opening or a changed folder target: initialize the focus to the first
+    ///   row (or Reset All when there are no rows), clear drafts / pending.
+    /// * Still open on the same folder: keep the local text draft while its
+    ///   row stays an explicit text row; Host state (rows, value echoes,
+    ///   status) is always read from the projection on render. A changed
+    ///   projected status resolves a pending save (Host validation error or
+    ///   other answer while still visible); success closes the modal above.
+    pub fn sync(&mut self, view: &FolderEditorView) {
+        if !view.visible {
+            *self = Self::default();
+            return;
+        }
+        let target = (view.name_text.clone(), view.path_text.clone());
+        if !self.rendered_open || self.rendered_target.as_ref() != Some(&target) {
+            self.focus = folder_initial_focus(view);
+            self.text_draft = None;
+            self.text_caret = Caret::default();
+            self.save_pending = false;
+            self.save_started = None;
+            self.save_status_baseline.clear();
+            self.projection_status_baseline.clear();
+            self.save_error = None;
+            self.rendered_open = true;
+            self.rendered_target = Some(target);
+            return;
+        }
+        if self.save_pending
+            && folder_view_status_signature(view) != self.projection_status_baseline
+        {
+            // The Host answered the pending save while keeping the modal open
+            // (validation error): release the pending guard so the footer can
+            // show the Host status and the user can fix the field.
+            self.save_pending = false;
+            self.save_started = None;
+        }
+        if let Some(draft) = &self.text_draft {
+            let still_editable = view
+                .field(&draft.key)
+                .is_some_and(|field| field.accepts_text() && field.is_explicit());
+            if !still_editable {
+                self.text_draft = None;
+                self.text_caret = Caret::default();
+            }
+        }
+        self.normalize_focus(view);
+    }
+
+    /// Keep the focus on a row that still exists; an empty focus (or a row
+    /// hidden by a new projection) returns to the first focusable control.
+    fn normalize_focus(&mut self, view: &FolderEditorView) {
+        match &self.focus {
+            FolderFocus::None => self.focus = folder_initial_focus(view),
+            FolderFocus::Row(key) if view.field(key).is_none() => {
+                self.focus = folder_initial_focus(view);
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark a `save_folder_editor` call as in flight.
+    pub fn begin_save(&mut self, view: &FolderEditorView, status_text: &str, now: Instant) {
+        self.save_pending = true;
+        self.save_started = Some(now);
+        self.save_status_baseline = status_text.to_owned();
+        self.projection_status_baseline = folder_view_status_signature(view);
+        self.save_error = None;
+    }
+
+    /// Resolve a pending save from the current worker status text and the
+    /// clock:
+    ///
+    /// * a fresh `save_folder_editor: <error>` status text fails it at once;
+    /// * otherwise it is held until [`FOLDER_SAVE_TIMEOUT`], then fails closed
+    ///   with the generic inline message;
+    /// * success / Host validation errors arrive through the projection and
+    ///   are handled by [`Self::sync`] (modal closed or status changed).
+    pub fn observe_status(&mut self, status_text: &str, now: Instant) {
+        if !self.save_pending {
+            return;
+        }
+        let fresh_status = status_text.trim() != self.save_status_baseline.trim();
+        let failure = if fresh_status {
+            save_error_from_status_for(status_text, FOLDER_SAVE_ERROR_PREFIX)
+        } else {
+            None
+        };
+        let failure = failure.or_else(|| {
+            let expired = self.save_started.is_none_or(|started| {
+                now.saturating_duration_since(started) >= FOLDER_SAVE_TIMEOUT
+            });
+            expired.then(|| FOLDER_SAVE_TIMEOUT_MESSAGE.to_owned())
+        });
+        if let Some(message) = failure {
+            self.save_pending = false;
+            self.save_started = None;
+            self.save_error = Some(message);
+        }
+    }
+
+    /// Displayed value of a text / number row: the focused local draft when
+    /// present, otherwise the Host-projected value.
+    pub fn text_value<'a>(&'a self, view: &'a FolderEditorView, key: &str) -> &'a str {
+        if let Some(draft) = &self.text_draft {
+            if draft.key == key {
+                return &draft.value;
+            }
+        }
+        view.field(key)
+            .map(|field| field.value.as_str())
+            .unwrap_or("")
+    }
+
+    /// Caret used to paint row `key`: the live caret when the focused draft
+    /// belongs to it, otherwise a collapsed caret at the end of the displayed
+    /// value.
+    #[must_use]
+    pub fn text_caret_for(&self, view: &FolderEditorView, key: &str) -> Caret {
+        if self
+            .text_draft
+            .as_ref()
+            .is_some_and(|draft| draft.key == key)
+        {
+            let mut caret = self.text_caret;
+            caret.clamp(self.text_value(view, key));
+            caret
+        } else {
+            Caret::end_of(self.text_value(view, key))
+        }
+    }
+
+    /// Create the local draft for the focused explicit text row if it is not
+    /// already there; a new draft starts with the caret at the end of the Host
+    /// value.
+    fn ensure_text_draft(&mut self, field: &FolderTriStateField, key: &str) {
+        if !self
+            .text_draft
+            .as_ref()
+            .is_some_and(|draft| draft.key == key)
+        {
+            self.text_draft = Some(FolderTextDraft {
+                key: key.to_owned(),
+                value: field.value.clone(),
+            });
+            self.text_caret = Caret::end_of(&field.value);
+        }
+    }
+
+    /// Insert typed / pasted / IME-committed text at the focused explicit text
+    /// row's caret, replacing any selection. Returns `true` when the draft
+    /// changed (the caller then dispatches the full value).
+    pub fn append_to_focus(&mut self, view: &FolderEditorView, text: &str) -> bool {
+        let FolderFocus::Row(key) = self.focus.clone() else {
+            return false;
+        };
+        let Some(field) = view.field(&key) else {
+            return false;
+        };
+        if !field.accepts_text() || !field.is_explicit() {
+            return false;
+        }
+        let kind = field.kind.clone();
+        let filtered = filter_folder_input(&kind, text);
+        if filtered.is_empty() {
+            return false;
+        }
+        self.ensure_text_draft(field, &key);
+        let draft = self
+            .text_draft
+            .as_mut()
+            .expect("text draft initialized above");
+        let mut caret = self.text_caret;
+        caret.clamp(&draft.value);
+        let len = draft.value.chars().count();
+        let selected = caret
+            .selected_range()
+            .map_or(0, |(start, end)| end.saturating_sub(start));
+        let addition: String = match kind.as_str() {
+            "number" => {
+                let room = FOLDER_NUMBER_MAX_CHARS.saturating_sub(len.saturating_sub(selected));
+                filtered.chars().take(room).collect()
+            }
+            _ => filtered,
+        };
+        if addition.is_empty() {
+            return false;
+        }
+        if !text_edit::insert(&mut draft.value, &mut caret, &addition) {
+            return false;
+        }
+        self.text_caret = caret;
+        true
+    }
+
+    /// Backspace the focused explicit text row (selection first, else the
+    /// character before the caret). Returns `true` when the draft changed.
+    pub fn backspace_focus(&mut self, view: &FolderEditorView) -> bool {
+        let FolderFocus::Row(key) = self.focus.clone() else {
+            return false;
+        };
+        let Some(field) = view.field(&key) else {
+            return false;
+        };
+        if !field.accepts_text() || !field.is_explicit() {
+            return false;
+        }
+        let field = field.clone();
+        self.ensure_text_draft(&field, &key);
+        let draft = self
+            .text_draft
+            .as_mut()
+            .expect("text draft initialized above");
+        let mut caret = self.text_caret;
+        caret.clamp(&draft.value);
+        if !text_edit::backspace(&mut draft.value, &mut caret) {
+            return false;
+        }
+        self.text_caret = caret;
+        true
+    }
+
+    /// Delete forward in the focused explicit text row (selection first).
+    pub fn delete_focus(&mut self, view: &FolderEditorView) -> bool {
+        let FolderFocus::Row(key) = self.focus.clone() else {
+            return false;
+        };
+        let Some(field) = view.field(&key) else {
+            return false;
+        };
+        if !field.accepts_text() || !field.is_explicit() {
+            return false;
+        }
+        let field = field.clone();
+        self.ensure_text_draft(&field, &key);
+        let draft = self
+            .text_draft
+            .as_mut()
+            .expect("text draft initialized above");
+        let mut caret = self.text_caret;
+        caret.clamp(&draft.value);
+        if !text_edit::delete(&mut draft.value, &mut caret) {
+            return false;
+        }
+        self.text_caret = caret;
+        true
+    }
+
+    /// Move the focused text row's caret (Left / Right / Home / End / word
+    /// jumps); with `extend` (Shift held) the selection anchor is kept. Local
+    /// only: the draft text does not change.
+    pub fn move_focus_caret(
+        &mut self,
+        view: &FolderEditorView,
+        motion: Motion,
+        extend: bool,
+    ) -> bool {
+        let FolderFocus::Row(key) = self.focus.clone() else {
+            return false;
+        };
+        let Some(field) = view.field(&key) else {
+            return false;
+        };
+        if !field.accepts_text() || !field.is_explicit() {
+            return false;
+        }
+        let field = field.clone();
+        self.ensure_text_draft(&field, &key);
+        let draft = self
+            .text_draft
+            .as_mut()
+            .expect("text draft initialized above");
+        let mut caret = self.text_caret;
+        caret.clamp(&draft.value);
+        if text_edit::move_caret(&draft.value, &mut caret, motion, extend) {
+            self.text_caret = caret;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Select all of the focused text row (Ctrl+A). Local only.
+    pub fn select_all_focus(&mut self, view: &FolderEditorView) -> bool {
+        let FolderFocus::Row(key) = self.focus.clone() else {
+            return false;
+        };
+        let Some(field) = view.field(&key) else {
+            return false;
+        };
+        if !field.accepts_text() || !field.is_explicit() {
+            return false;
+        }
+        let field = field.clone();
+        self.ensure_text_draft(&field, &key);
+        let draft = self
+            .text_draft
+            .as_mut()
+            .expect("text draft initialized above");
+        let mut caret = self.text_caret;
+        caret.clamp(&draft.value);
+        if text_edit::select_all(&draft.value, &mut caret) {
+            self.text_caret = caret;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Selected text of the focused draft (Ctrl+C), if any.
+    #[must_use]
+    pub fn copy_focus_selection(&self, _view: &FolderEditorView) -> Option<String> {
+        let FolderFocus::Row(key) = &self.focus else {
+            return None;
+        };
+        let draft = self.text_draft.as_ref().filter(|draft| &draft.key == key)?;
+        let mut caret = self.text_caret;
+        caret.clamp(&draft.value);
+        caret.selection(&draft.value).map(str::to_owned)
+    }
+
+    /// Cut the focused draft's selection (Ctrl+X): returns the removed text.
+    pub fn cut_focus_selection(&mut self, view: &FolderEditorView) -> Option<String> {
+        let FolderFocus::Row(key) = self.focus.clone() else {
+            return None;
+        };
+        let field = view.field(&key)?;
+        if !field.accepts_text() || !field.is_explicit() {
+            return None;
+        }
+        let field = field.clone();
+        self.ensure_text_draft(&field, &key);
+        let draft = self
+            .text_draft
+            .as_mut()
+            .expect("text draft initialized above");
+        let mut caret = self.text_caret;
+        caret.clamp(&draft.value);
+        let cut = text_edit::cut(&mut draft.value, &mut caret)?;
+        self.text_caret = caret;
+        Some(cut)
+    }
+
+    /// The `update_folder_editor_field` call for the current draft, when the
+    /// focused row has one.
+    pub fn focus_edit_action(&self, view: &FolderEditorView) -> Option<ShellAction> {
+        let FolderFocus::Row(key) = &self.focus else {
+            return None;
+        };
+        let draft = self.text_draft.as_ref()?;
+        if &draft.key != key {
+            return None;
+        }
+        let field = view.field(key)?;
+        (field.accepts_text() && field.is_explicit()).then(|| folder_text_action(key, &draft.value))
+    }
+}
+
+impl FolderEditorState {
+    /// Right-click context-menu capability snapshot for the focused explicit
+    /// text / number row.
+    #[must_use]
+    pub(crate) fn text_menu_caps(
+        &self,
+        view: &FolderEditorView,
+    ) -> crate::view::text_context_menu::TextMenuCaps {
+        let FolderFocus::Row(key) = &self.focus else {
+            return crate::view::text_context_menu::TextMenuCaps::default();
+        };
+        let Some(field) = view.field(key) else {
+            return crate::view::text_context_menu::TextMenuCaps::default();
+        };
+        if !field.accepts_text() || !field.is_explicit() {
+            return crate::view::text_context_menu::TextMenuCaps::default();
+        }
+        crate::view::text_context_menu::TextMenuCaps {
+            has_selection: self.text_caret_for(view, key).has_selection(),
+            has_text: !self.text_value(view, key).is_empty(),
+            editable: !self.save_pending,
+            masked: false,
+            paste_available: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Visual helpers (v2 Theme; same idiom as the Session Editor / Settings cards)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderButtonKind {
+    Primary,
+    Secondary,
+}
+
+/// One dialog button in the shell's v2 idiom: 28 px tall, 4 px radius, accent
+/// fill for the primary action and neutral `control_bg` for secondary.
+/// Disabled buttons have no hover / click handler and a dimmed fill.
+fn folder_button(
+    id: &'static str,
+    label: &'static str,
+    kind: FolderButtonKind,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let label = folder_tr(label);
+    let mut button = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        // E4: real AccessKit disabled state while the action is gated.
+        .aria_disabled(!enabled)
+        .h(px(28.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px_3()
+        .rounded_md()
+        .text_xs();
+    button = match kind {
+        FolderButtonKind::Primary => button
+            .bg(theme.accent)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.accent_text),
+        FolderButtonKind::Secondary => button.bg(theme.control_bg).text_color(theme.text_secondary),
+    };
+    if enabled {
+        button = button
+            .cursor_pointer()
+            .hover(move |style| match kind {
+                FolderButtonKind::Primary => style.bg(theme.accent_hover),
+                FolderButtonKind::Secondary => style
+                    .bg(theme.control_hover_bg)
+                    .text_color(theme.text_primary),
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        button = button.opacity(0.5).cursor_not_allowed();
+    }
+    // E4: delayed hover hint mirrors the localized accessible label.
+    accessibility::with_tooltip(button.child(label), SharedString::from(label), theme)
+}
+
+/// A small chevron button for choice cycling (prev / next).
+fn folder_chevron(
+    id: SharedString,
+    icon_name: &'static str,
+    aria_label: &'static str,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let mut el = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(aria_label)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.0))
+        .rounded(px(4.0))
+        .text_color(theme.text_secondary);
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        el = el.opacity(0.35).cursor_not_allowed();
+    }
+    el.child(icons::icon(icon_name, 14.0, theme.text_secondary))
+}
+
+/// One segment of the tri-state Inherit / Explicit / Reset control. The
+/// active segment is accent-soft; inactive actionable segments get a hover
+/// surface and a click handler; no-op / pending segments stay inert.
+fn folder_segment(
+    id: SharedString,
+    label: &'static str,
+    selected: bool,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let label = folder_tr(label);
+    let mut el = div()
+        .id(id)
+        // E4c: selectable choice chip -> ListItem (UIA SelectionItem).
+        .role(Role::ListItem)
+        .aria_label(label)
+        .aria_selected(selected)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(22.0))
+        .px_2()
+        .rounded(px(4.0))
+        .text_xs()
+        .text_color(if selected {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        })
+        .when(selected, |el| {
+            el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
+        });
+    if enabled && !selected {
+        el = el
+            .cursor_pointer()
+            .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else if !selected {
+        el = el.opacity(0.45).cursor_not_allowed();
+    }
+    el.child(label)
+}
+
+/// Switch-like toggle pill for the explicit `logging.enabled` row (Enabled /
+/// Disabled). Clicking flips logging through the Host; the checked state is
+/// rendered from the Host projection only.
+#[allow(clippy::too_many_arguments)]
+fn folder_toggle_pill(
+    id: SharedString,
+    label: &'static str,
+    aria_label: SharedString,
+    checked: bool,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let label = folder_tr(label);
+    let mut el = div()
+        .id(id)
+        .role(Role::CheckBox)
+        .aria_label(aria_label)
+        // E4c: CheckBox maps to UIA Toggle when `aria-toggled` is present;
+        // `aria-selected` on a CheckBox exposed no usable UIA pattern.
+        .aria_toggled(if checked {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .flex_none()
+        .h(px(30.0))
+        .px_2p5()
+        .rounded_md()
+        .border_1()
+        .border_color(if checked {
+            theme.accent
+        } else {
+            theme.input_border
+        })
+        .when(checked, |el| el.bg(theme.accent_soft))
+        .text_xs()
+        .text_color(if checked {
+            theme.accent
+        } else {
+            theme.text_secondary
+        })
+        .child(
+            div()
+                .size(px(8.0))
+                .rounded_full()
+                .flex_none()
+                .bg(if checked {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                }),
+        )
+        .child(label);
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(move |style| {
+                style.bg(if checked {
+                    theme.accent_soft
+                } else {
+                    theme.hover_bg
+                })
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        el = el.opacity(0.5).cursor_not_allowed();
+    }
+    el
+}
+
+/// Focus callback for [`folder_input`]: sets the row's keyboard focus.
+type FolderFocusCallback = Rc<dyn Fn(&mut ShellView, &mut Window, &mut Context<ShellView>)>;
+
+/// One explicit text / number input row. The value is the local draft when
+/// present, otherwise the Host value; clicking focuses the row.
+fn folder_input(
+    id: SharedString,
+    aria_label: SharedString,
+    value: &str,
+    caret: Caret,
+    active: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_focus: FolderFocusCallback,
+) -> Stateful<Div> {
+    let placeholder = folder_tr("Value");
+    let mut el = div()
+        .id(id)
+        .role(Role::TextInput)
+        .aria_label(aria_label)
+        .aria_placeholder(placeholder);
+    if !value.is_empty() {
+        el = el.aria_value(SharedString::from(value.to_owned()));
+    }
+    let mut el = el
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .w_full()
+        .min_h(px(32.0))
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(theme.input_bg)
+        .border_1()
+        .border_color(if active {
+            theme.focus_ring
+        } else {
+            theme.input_border
+        })
+        .cursor_text()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener({
+                let on_focus = on_focus.clone();
+                move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_focus(this, window, cx);
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                on_focus(this, window, cx);
+                this.open_text_context_menu(
+                    crate::view::text_context_menu::TextMenuTarget::FolderEditor,
+                    ev.position.x.as_f32(),
+                    ev.position.y.as_f32(),
+                    cx,
+                );
+            }),
+        );
+    // Stage F / task-4: a focused empty field keeps its caret row while an
+    // inline IME preedit is painted, so composing text is visible.
+    let painting_preedit = super::ime_preedit::is_painting();
+    if value.is_empty() && !(active && painting_preedit) {
+        el = el.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .text_color(theme.text_muted)
+                .child(placeholder),
+        );
+        if active {
+            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+        }
+    } else if active {
+        el = el.child(text_edit::line_with_caret(
+            value,
+            caret,
+            14.0,
+            theme.text_primary,
+            theme.accent,
+            Rgba {
+                a: 0.32,
+                ..theme.accent
+            },
+        ));
+    } else {
+        el = el.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .text_color(theme.text_primary)
+                .child(SharedString::from(value.to_owned())),
+        );
+    }
+    el
+}
+
+// ---------------------------------------------------------------------------
+// ShellView integration
+// ---------------------------------------------------------------------------
+
+impl ShellView {
+    /// The Host owns `folder_editor_visible`; rows are projected even while
+    /// hidden, so every render / key / input gate checks this flag.
+    pub(crate) fn folder_editor_visible(&self) -> bool {
+        self.state().folder_editor.visible
+    }
+
+    /// Resolve a pending save from the latest worker status text and clock
+    /// (also called from `set_state`, render and the key handler).
+    pub(crate) fn observe_folder_editor_status(&mut self) {
+        let status_text = self.state().status.status_text.clone();
+        self.folder_editor
+            .observe_status(&status_text, Instant::now());
+    }
+
+    fn folder_editor_focus_row(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        let focus = FolderFocus::Row(key.to_owned());
+        if self.folder_editor.focus != focus {
+            self.folder_editor.focus = focus;
+            cx.notify();
+        }
+    }
+
+    /// Dispatch one Folder Editor Host action, clearing a stale inline save
+    /// error first and ignoring everything while a save is pending.
+    fn folder_editor_emit(
+        &mut self,
+        action: ShellAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        self.folder_editor.save_error = None;
+        self.dispatch(action, window, cx);
+        cx.notify();
+    }
+
+    /// Apply one tri-state target (Inherit / Explicit / Reset) to a row.
+    fn folder_editor_set_field_state(
+        &mut self,
+        key: &str,
+        target: FolderFieldState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        let view = self.state().folder_editor.clone();
+        let Some(field) = view.field(key).cloned() else {
+            return;
+        };
+        // The row's value is replaced by the Host's resolved value on a state
+        // flip; drop a focused local draft so the next render shows it.
+        if self
+            .folder_editor
+            .text_draft
+            .as_ref()
+            .is_some_and(|draft| draft.key == key)
+        {
+            self.folder_editor.text_draft = None;
+            self.folder_editor.text_caret = Caret::default();
+        }
+        self.folder_editor.focus = FolderFocus::Row(key.to_owned());
+        match folder_field_state_action(&field, target) {
+            Some(action) => self.folder_editor_emit(action, window, cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// Space / click on a row control: choice rows toggle Inherit ↔ Explicit
+    /// (never sending a display label as a scheme id); the logging toggle row
+    /// flips logging through `folder_editor_field_toggled`.
+    fn folder_editor_toggle_control(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        let view = self.state().folder_editor.clone();
+        let Some(field) = view.field(key).cloned() else {
+            return;
+        };
+        if field.is_choice() {
+            let target = if field.is_explicit() {
+                FolderFieldState::Inherit
+            } else {
+                FolderFieldState::Explicit
+            };
+            self.folder_editor_set_field_state(key, target, window, cx);
+        } else if field.is_toggle() {
+            self.folder_editor.focus = FolderFocus::Row(key.to_owned());
+            self.folder_editor_emit(folder_toggle_action(key), window, cx);
+        } else {
+            self.folder_editor.focus = FolderFocus::Row(key.to_owned());
+            cx.notify();
+        }
+    }
+
+    /// Cycle a choice row by `delta`, focusing it. Always selects the new
+    /// Host option index (which marks the row explicit).
+    fn folder_editor_cycle_choice(
+        &mut self,
+        key: &str,
+        delta: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        let view = self.state().folder_editor.clone();
+        let Some(field) = view.field(key).cloned() else {
+            return;
+        };
+        let Some(action) = folder_choice_cycle_action(&field, delta) else {
+            return;
+        };
+        if self
+            .folder_editor
+            .text_draft
+            .as_ref()
+            .is_some_and(|draft| draft.key == key)
+        {
+            self.folder_editor.text_draft = None;
+        }
+        self.folder_editor.focus = FolderFocus::Row(key.to_owned());
+        self.folder_editor_emit(action, window, cx);
+    }
+
+    fn folder_editor_focus_edit(
+        &mut self,
+        view: &FolderEditorView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.folder_editor.save_error = None;
+        if let Some(action) = self.folder_editor.focus_edit_action(view) {
+            self.dispatch(action, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn folder_editor_append_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        let view = self.state().folder_editor.clone();
+        if self.folder_editor.append_to_focus(&view, text) {
+            self.folder_editor_focus_edit(&view, window, cx);
+        }
+    }
+
+    fn folder_editor_backspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        let view = self.state().folder_editor.clone();
+        if self.folder_editor.backspace_focus(&view) {
+            self.folder_editor_focus_edit(&view, window, cx);
+        }
+    }
+
+    /// Delete forward in the focused text row and dispatch the full value.
+    fn folder_editor_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        let view = self.state().folder_editor.clone();
+        if self.folder_editor.delete_focus(&view) {
+            self.folder_editor_focus_edit(&view, window, cx);
+        }
+    }
+
+    /// Move the focused text row's caret (local only; no Host call).
+    fn folder_editor_move_caret(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        let view = self.state().folder_editor.clone();
+        if self.folder_editor.move_focus_caret(&view, motion, extend) {
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+A: select the focused text row's whole value (local only).
+    fn folder_editor_select_all(&mut self, cx: &mut Context<Self>) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        let view = self.state().folder_editor.clone();
+        if self.folder_editor.select_all_focus(&view) {
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+C: copy the focused text row's selection to the clipboard.
+    fn folder_editor_copy(&mut self, cx: &mut Context<Self>) {
+        let view = self.state().folder_editor.clone();
+        if let Some(text) = self.folder_editor.copy_focus_selection(&view) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Ctrl+X: cut the focused text row's selection and dispatch the value.
+    fn folder_editor_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        let view = self.state().folder_editor.clone();
+        if let Some(text) = self.folder_editor.cut_focus_selection(&view) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.folder_editor_focus_edit(&view, window, cx);
+        }
+    }
+
+    /// Reset All: clear the focused draft and ask the Host to drop every
+    /// override from its draft (`reset_all_folder_editor`). No confirmation is
+    /// required: only the draft is cleared and Save still persists the reset.
+    fn folder_editor_reset_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        self.folder_editor.text_draft = None;
+        self.folder_editor.text_caret = Caret::default();
+        self.folder_editor_emit(folder_reset_all_action(), window, cx);
+    }
+
+    /// Save button / Enter: mark the pending guard, then dispatch
+    /// `save_folder_editor`. The modal closes only when the Host projection
+    /// reports `folder_editor_visible == false`; validation errors, worker
+    /// errors and timeouts keep it open with an inline message and no field
+    /// is patched optimistically.
+    fn folder_editor_submit_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        let view = self.state().folder_editor.clone();
+        let status_text = self.state().status.status_text.clone();
+        self.folder_editor
+            .begin_save(&view, &status_text, Instant::now());
+        self.dispatch(folder_save_action(), window, cx);
+        cx.notify();
+    }
+
+    /// Esc / × / backdrop / Close. Ignored while a save is in flight so a
+    /// close request cannot race the Host's save.
+    fn folder_editor_request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folder_editor.save_pending {
+            return;
+        }
+        self.folder_editor.save_error = None;
+        self.folder_editor.text_draft = None;
+        self.folder_editor.text_caret = Caret::default();
+        self.dispatch(folder_close_action(), window, cx);
+        cx.notify();
+    }
+
+    /// Execute one pure key intent. The caller already consumed the key.
+    fn folder_editor_apply_intent(
+        &mut self,
+        intent: FolderKeyIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match intent {
+            FolderKeyIntent::Ignore => {}
+            FolderKeyIntent::CloseRequest => self.folder_editor_request_close(window, cx),
+            FolderKeyIntent::Save => self.folder_editor_submit_save(window, cx),
+            FolderKeyIntent::ResetAll => self.folder_editor_reset_all(window, cx),
+            FolderKeyIntent::FocusNext | FolderKeyIntent::FocusPrev => {
+                if self.folder_editor.save_pending {
+                    return;
+                }
+                let view = self.state().folder_editor.clone();
+                let forward = matches!(intent, FolderKeyIntent::FocusNext);
+                if let Some(next) = folder_next_focus(&view, &self.folder_editor.focus, forward) {
+                    if self.folder_editor.focus != next {
+                        self.folder_editor.focus = next;
+                        cx.notify();
+                    }
+                }
+            }
+            FolderKeyIntent::CycleOption(delta) => {
+                if let FolderFocus::Row(key) = self.folder_editor.focus.clone() {
+                    self.folder_editor_cycle_choice(&key, delta, window, cx);
+                }
+            }
+            FolderKeyIntent::ToggleRow => {
+                if let FolderFocus::Row(key) = self.folder_editor.focus.clone() {
+                    self.folder_editor_toggle_control(&key, window, cx);
+                }
+            }
+            FolderKeyIntent::Append(text) => self.folder_editor_append_text(&text, window, cx),
+            FolderKeyIntent::Backspace => self.folder_editor_backspace(window, cx),
+            FolderKeyIntent::DeleteForward => self.folder_editor_delete(window, cx),
+            FolderKeyIntent::MoveCaret(motion, extend) => {
+                self.folder_editor_move_caret(motion, extend, cx)
+            }
+            FolderKeyIntent::SelectAll => self.folder_editor_select_all(cx),
+            FolderKeyIntent::CopySelection => self.folder_editor_copy(cx),
+            FolderKeyIntent::CutSelection => self.folder_editor_cut(window, cx),
+            FolderKeyIntent::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.folder_editor_append_text(&text, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Keyboard routing while the Folder Editor is visible. Returns `true`
+    /// (and the caller stops propagation) for every key while visible — every
+    /// intent including `Ignore` is consumed, so nothing leaks behind the
+    /// modal.
+    pub(crate) fn handle_folder_editor_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.state().folder_editor.visible {
+            return false;
+        }
+        self.observe_folder_editor_status();
+        let view = self.state().folder_editor.clone();
+        let keystroke = &ev.keystroke;
+        let modifiers = keystroke.modifiers;
+        let mods = FolderKeyMods {
+            control: modifiers.control,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            platform: modifiers.platform,
+        };
+        let intent = folder_key_intent(
+            &view,
+            &self.folder_editor,
+            &keystroke.key,
+            keystroke.key_char.as_deref(),
+            ev.prefer_character_input,
+            mods,
+        );
+        self.folder_editor_apply_intent(intent, window, cx);
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overlay rendering
+// ---------------------------------------------------------------------------
+
+fn folder_scrim(card: Stateful<Div>, theme: &Theme, cx: &mut Context<ShellView>) -> Stateful<Div> {
+    div()
+        .id("folder-editor-scrim")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .bg(theme.scrim)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, window, cx| {
+                cx.stop_propagation();
+                this.folder_editor_request_close(window, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+        )
+        .child(card)
+}
+
+impl ShellView {
+    /// Folder Editor overlay: full-window scrim + centered card with header
+    /// (title + folder name/path + ×), scrollable three-group body and a
+    /// footer with inline status / save error, Reset All, Close and Save.
+    /// Painted above the Session Editor, below the auth dialogs, and only
+    /// while the Host projects `folder_editor_visible == true`.
+    pub(crate) fn folder_editor_overlay(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if !self.state().folder_editor.visible {
+            return None;
+        }
+        // Resolve a pending save / worker error from the latest status before
+        // rendering (never assumes success).
+        self.observe_folder_editor_status();
+
+        let view = self.state().folder_editor.clone();
+        let header = self.folder_editor_header(&view, theme, cx);
+        let footer = self.folder_editor_footer(&view, theme, cx);
+        let aria_label = folder_dialog_label(&view);
+
+        let mut body = div()
+            .id("folder-editor-body")
+            .flex()
+            .flex_col()
+            .gap_4()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px_5()
+            .py_4()
+            .overflow_y_scroll();
+        body = body.child(self.folder_editor_group(
+            &view,
+            "Appearance",
+            "Colors and font for new terminals opened in this folder and its subfolders.",
+            &view.appearance_fields,
+            theme,
+            cx,
+        ));
+        body = body.child(self.folder_editor_group(
+            &view,
+            "Terminal",
+            "Scrollback limits applied when a terminal is created for this folder.",
+            &view.terminal_fields,
+            theme,
+            cx,
+        ));
+        body = body.child(self.folder_editor_group(
+            &view,
+            "Logging",
+            "Session logging defaults for this folder.",
+            &view.logging_fields,
+            theme,
+            cx,
+        ));
+
+        let card = div()
+            .id("folder-editor-card")
+            .role(Role::Dialog)
+            .aria_label(aria_label)
+            .occlude()
+            .flex()
+            .flex_col()
+            .w(px(760.0))
+            .h(px(640.0))
+            .max_w_full()
+            .max_h_full()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.overlay_bg)
+            .shadow_lg()
+            .overflow_hidden()
+            // Clicks inside the card (fields, segments, buttons) must never
+            // count as a scrim click. Button listeners run first in the bubble
+            // phase; this then stops the event before it reaches the scrim.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .child(header)
+            .child(body)
+            .child(footer);
+
+        let layer = div()
+            .id("folder-editor-layer")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .child(folder_scrim(card, theme, cx));
+        Some(layer)
+    }
+
+    /// Header: `编辑文件夹` title, folder name/path meta line and the close ×.
+    fn folder_editor_header(
+        &self,
+        view: &FolderEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let pending = self.folder_editor.save_pending;
+        let title = folder_tr("Edit Folder Defaults");
+        let name = view.name_text.trim();
+        let path = view.path_text.trim();
+        let has_meta = !name.is_empty() || !path.is_empty();
+
+        let mut meta = div().flex().flex_row().items_center().gap_2().min_w_0();
+        if has_meta {
+            meta = meta.child(div().flex_none().child(icons::icon(
+                "folder",
+                13.0,
+                theme.text_muted,
+            )));
+            if !name.is_empty() {
+                meta = meta.child(
+                    div()
+                        .flex_none()
+                        .max_w(px(220.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .child(SharedString::from(name.to_owned())),
+                );
+            }
+            if !path.is_empty() && path != name {
+                meta = meta.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(path.to_owned())),
+                );
+            }
+        }
+
+        let mut close = div()
+            .id("folder-editor-close")
+            .role(Role::Button)
+            .aria_label(folder_tr("Close Folder Defaults"))
+            .size(px(24.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .text_color(theme.text_muted)
+            .child("×");
+        if pending {
+            close = close.opacity(0.35).cursor_not_allowed();
+        } else {
+            close = close
+                .cursor_pointer()
+                .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.folder_editor_request_close(window, cx);
+                    }),
+                );
+        }
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .px_5()
+            .pt_4()
+            .pb_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    )
+                    .when(has_meta, |el| el.child(meta)),
+            )
+            .child(close)
+    }
+
+    /// One group (Appearance / Terminal / Logging): heading, Host hint and
+    /// one tri-state row per Host-projected field.
+    fn folder_editor_group(
+        &self,
+        view: &FolderEditorView,
+        title: &'static str,
+        hint: &'static str,
+        fields: &[FolderTriStateField],
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(folder_tr(title)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(folder_tr(hint)),
+            );
+        if fields.is_empty() {
+            col = col.child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(folder_tr("No settings reported by the Host.")),
+            );
+        } else {
+            for field in fields {
+                col = col.child(self.folder_editor_row(view, field, theme, cx));
+            }
+        }
+        col
+    }
+
+    /// One tri-state override row: label + Inherit/Explicit/Reset segments,
+    /// source line (+ palette swatches), value control (read-only resolved
+    /// value while inherited; choice cycler / toggle / text input while
+    /// explicit) and the Host hint.
+    fn folder_editor_row(
+        &self,
+        view: &FolderEditorView,
+        field: &FolderTriStateField,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Stateful<Div> {
+        let pending = self.folder_editor.save_pending;
+        let key = field.key.clone();
+        let explicit = field.is_explicit();
+        let focused = self.folder_editor.focus == FolderFocus::Row(key.clone());
+        let row_label = SharedString::from(folder_field_label(field));
+
+        let inherit_key = key.clone();
+        let explicit_key = key.clone();
+        let reset_key = key.clone();
+        let inherit_seg = folder_segment(
+            SharedString::from(format!("folder-editor-{key}-inherit")),
+            "Inherit",
+            !explicit,
+            !pending && explicit,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.folder_editor_set_field_state(
+                    &inherit_key,
+                    FolderFieldState::Inherit,
+                    window,
+                    cx,
+                )
+            },
+        );
+        let explicit_seg = folder_segment(
+            SharedString::from(format!("folder-editor-{key}-explicit")),
+            "Explicit",
+            explicit,
+            !pending && !explicit,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.folder_editor_set_field_state(
+                    &explicit_key,
+                    FolderFieldState::Explicit,
+                    window,
+                    cx,
+                )
+            },
+        );
+        let reset_seg = folder_segment(
+            SharedString::from(format!("folder-editor-{key}-reset")),
+            "Reset",
+            false,
+            !pending && explicit,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.folder_editor_set_field_state(&reset_key, FolderFieldState::Reset, window, cx)
+            },
+        );
+        let segments = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .flex_none()
+            .p(px(2.0))
+            .rounded_md()
+            .border_1()
+            .border_color(theme.input_border)
+            .bg(theme.control_bg)
+            .child(inherit_seg)
+            .child(explicit_seg)
+            .child(reset_seg);
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .truncate()
+                    .child(row_label.clone()),
+            )
+            .child(segments);
+
+        let source_text = folder_source_label(field);
+        let mut source_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .when(!source_text.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(if explicit {
+                            theme.accent
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(SharedString::from(source_text)),
+                )
+            });
+        if !field.swatches.is_empty() {
+            let mut swatches = div().flex().flex_row().items_center().gap_1().flex_none();
+            for rgb in field.swatches.iter().take(8) {
+                swatches = swatches.child(
+                    div()
+                        .size(px(11.0))
+                        .rounded(px(2.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(gpui::Rgba {
+                            r: rgb[0] as f32 / 255.0,
+                            g: rgb[1] as f32 / 255.0,
+                            b: rgb[2] as f32 / 255.0,
+                            a: 1.0,
+                        }),
+                );
+            }
+            source_row = source_row.child(swatches);
+        }
+
+        let value_el: Div = if !explicit {
+            // Inherited: the Host-resolved value and source are read-only.
+            let display = folder_value_display(field);
+            let empty = display == "—";
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.0))
+                        .text_color(if empty {
+                            theme.text_muted
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(SharedString::from(display)),
+                )
+        } else if field.is_choice() {
+            let option_count = field.options.len();
+            let enabled = !pending && option_count > 0;
+            let current_label = if option_count == 0 {
+                folder_tr("No options are available.").to_owned()
+            } else {
+                folder_value_display(field)
+            };
+            let center_key = key.clone();
+            let mut center = div()
+                .id(SharedString::from(format!("folder-editor-{key}-value")))
+                .role(Role::Button)
+                .aria_label(row_label.clone())
+                .aria_value(SharedString::from(current_label.clone()))
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .px_1()
+                .rounded(px(4.0))
+                .text_size(px(13.0))
+                .text_color(if option_count == 0 {
+                    theme.text_muted
+                } else {
+                    theme.text_primary
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(SharedString::from(current_label)),
+                );
+            if !pending {
+                center = center
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(theme.hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            cx.stop_propagation();
+                            this.folder_editor_focus_row(&center_key, cx);
+                        }),
+                    );
+            }
+            let prev_key = key.clone();
+            let next_key = key.clone();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .flex_none()
+                .h(px(32.0))
+                .rounded_md()
+                .border_1()
+                .border_color(if focused {
+                    theme.focus_ring
+                } else {
+                    theme.input_border
+                })
+                .bg(theme.input_bg)
+                .child(folder_chevron(
+                    SharedString::from(format!("folder-editor-{key}-prev")),
+                    "chevron-left",
+                    folder_tr("Previous"),
+                    enabled,
+                    theme,
+                    cx,
+                    move |this, window, cx| {
+                        this.folder_editor_cycle_choice(&prev_key, -1, window, cx)
+                    },
+                ))
+                .child(center)
+                .child(folder_chevron(
+                    SharedString::from(format!("folder-editor-{key}-next")),
+                    "chevron-right",
+                    folder_tr("Next"),
+                    enabled,
+                    theme,
+                    cx,
+                    move |this, window, cx| {
+                        this.folder_editor_cycle_choice(&next_key, 1, window, cx)
+                    },
+                ))
+        } else if field.is_toggle() {
+            let checked = field.value.trim() == "on";
+            let toggle_key = key.clone();
+            let pill = folder_toggle_pill(
+                SharedString::from(format!("folder-editor-{key}-toggle")),
+                if checked { "Enabled" } else { "Disabled" },
+                row_label.clone(),
+                checked,
+                !pending,
+                theme,
+                cx,
+                move |this, window, cx| this.folder_editor_toggle_control(&toggle_key, window, cx),
+            );
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(pill)
+        } else if field.accepts_text() {
+            let focus_key = key.clone();
+            let value = self.folder_editor.text_value(view, &key);
+            let caret = self.folder_editor.text_caret_for(view, &key);
+            let input = folder_input(
+                SharedString::from(format!("folder-editor-{key}")),
+                row_label.clone(),
+                value,
+                caret,
+                focused,
+                theme,
+                cx,
+                Rc::new(move |this, _window, cx| this.folder_editor_focus_row(&focus_key, cx)),
+            );
+            div().w_full().flex_none().child(input)
+        } else {
+            // `hex` or an unknown Host kind: explicit value is read-only.
+            let display = folder_value_display(field);
+            div()
+                .w_full()
+                .flex_none()
+                .text_size(px(13.0))
+                .text_color(theme.text_secondary)
+                .child(SharedString::from(display))
+        };
+
+        let hint = folder_field_hint(field);
+        let mut row = div()
+            .id(SharedString::from(format!("folder-editor-row-{key}")))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .w_full()
+            .flex_none()
+            .p_2p5()
+            .rounded_md()
+            .border_1()
+            .border_color(if focused {
+                theme.focus_ring
+            } else {
+                theme.border
+            })
+            .bg(theme.surface_bg)
+            .child(header)
+            .child(source_row)
+            .child(value_el);
+        if !hint.is_empty() {
+            row = row.child(
+                div()
+                    .w_full()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(hint)),
+            );
+        }
+        row
+    }
+
+    /// Footer: inline pending / save error / Host status on the left; Reset
+    /// All, Close and Save on the right. Save and Close are disabled (no
+    /// handler, dimmed) while a save is in flight.
+    fn folder_editor_footer(
+        &self,
+        view: &FolderEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let pending = self.folder_editor.save_pending;
+        let mut left = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_w_0();
+        if pending {
+            left = left.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(folder_tr("Saving…")),
+            );
+        } else if let Some(error) = &self.folder_editor.save_error {
+            left = left
+                .child(
+                    div()
+                        .flex_none()
+                        .child(icons::icon("warning", 14.0, theme.critical)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.critical)
+                        .child(SharedString::from(folder_save_error_display(error))),
+                );
+        } else {
+            let display = folder_status_display(view);
+            if !display.is_empty() {
+                let is_error = folder_status_is_error(view.status_kind_text.trim());
+                if is_error {
+                    left = left.child(div().flex_none().child(icons::icon(
+                        "warning",
+                        14.0,
+                        theme.critical,
+                    )));
+                }
+                left = left.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(if is_error {
+                            theme.critical
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(SharedString::from(display)),
+                );
+            }
+        }
+
+        let reset = folder_button(
+            "folder-editor-reset-all",
+            "Reset All",
+            FolderButtonKind::Secondary,
+            !pending,
+            theme,
+            cx,
+            |this, window, cx| this.folder_editor_reset_all(window, cx),
+        );
+        let close = folder_button(
+            "folder-editor-cancel",
+            "Close",
+            FolderButtonKind::Secondary,
+            !pending,
+            theme,
+            cx,
+            |this, window, cx| this.folder_editor_request_close(window, cx),
+        );
+        let save = folder_button(
+            "folder-editor-save",
+            if pending { "Saving…" } else { "Save" },
+            FolderButtonKind::Primary,
+            !pending,
+            theme,
+            cx,
+            |this, window, cx| this.folder_editor_submit_save(window, cx),
+        );
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .px_5()
+            .py_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(left)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_none()
+                    .child(reset)
+                    .child(close)
+                    .child(save),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn assert_call(action: &ShellAction, method: &'static str, expected: Vec<HostArg>) {
+        match action {
+            ShellAction::HostUiCall {
+                method: actual,
+                args,
+            } => {
+                assert_eq!(*actual, method);
+                assert_eq!(args, &expected);
+            }
+            other => panic!("unexpected non-Host action: {other:?}"),
+        }
+    }
+
+    fn row(key: &str, kind: &str, state: &str, value: &str) -> FolderTriStateField {
+        FolderTriStateField {
+            key: key.to_owned(),
+            kind: kind.to_owned(),
+            state: state.to_owned(),
+            value: value.to_owned(),
+            source_kind: "local-folder".to_owned(),
+            selected: -1,
+            ..FolderTriStateField::default()
+        }
+    }
+
+    fn with_options(
+        mut field: FolderTriStateField,
+        options: &[&str],
+        selected: i32,
+    ) -> FolderTriStateField {
+        field.options = options.iter().map(|option| (*option).to_owned()).collect();
+        field.selected = selected;
+        field
+    }
+
+    fn with_source(mut field: FolderTriStateField, kind: &str, param: &str) -> FolderTriStateField {
+        field.source_kind = kind.to_owned();
+        field.source_param = param.to_owned();
+        field
+    }
+
+    fn with_swatches(mut field: FolderTriStateField, swatches: &[[u8; 3]]) -> FolderTriStateField {
+        field.swatches = swatches.to_vec();
+        field
+    }
+
+    fn field_mut<'a>(view: &'a mut FolderEditorView, key: &str) -> &'a mut FolderTriStateField {
+        for field in view
+            .appearance_fields
+            .iter_mut()
+            .chain(view.terminal_fields.iter_mut())
+            .chain(view.logging_fields.iter_mut())
+        {
+            if field.key == key {
+                return field;
+            }
+        }
+        panic!("missing test field `{key}`");
+    }
+
+    /// Open Folder Editor view with the same shape the Host projects:
+    /// Appearance (scheme + font choices, font size / fallback text),
+    /// Terminal (scrollback rows), Logging (toggle, format choice, directory).
+    fn open_view() -> FolderEditorView {
+        FolderEditorView {
+            visible: true,
+            name_text: "Prod".to_owned(),
+            path_text: "Root / Prod".to_owned(),
+            status_text:
+                "Editing defaults for `Prod`. Changes apply to terminals opened afterwards."
+                    .to_owned(),
+            status_kind_text: "folder-defaults-editing".to_owned(),
+            status_param_1_text: "Prod".to_owned(),
+            status_param_2_text: String::new(),
+            appearance_fields: vec![
+                with_swatches(
+                    with_source(
+                        with_options(
+                            row(KEY_COLOR_SCHEME, "choice", "inherit", "gTerm Default"),
+                            &["gTerm Default", "Solarized"],
+                            0,
+                        ),
+                        "builtin",
+                        "",
+                    ),
+                    &[[10, 20, 30], [200, 100, 50]],
+                ),
+                with_source(
+                    with_options(
+                        row(KEY_FONT_FAMILY, "choice", "inherit", "DejaVu Sans Mono"),
+                        &["DejaVu Sans Mono", "Consolas"],
+                        0,
+                    ),
+                    "builtin",
+                    "",
+                ),
+                row(KEY_FONT_SIZE, "number", "explicit", "14"),
+                row(KEY_BACKUP_FONT, "text", "explicit", ""),
+            ],
+            terminal_fields: vec![
+                row(KEY_SCROLLBACK_LINES, "number", "explicit", "5000"),
+                with_source(
+                    row(KEY_SCROLLBACK_MAX_CELLS, "number", "inherit", "2000000"),
+                    "global",
+                    "",
+                ),
+            ],
+            logging_fields: vec![
+                with_source(
+                    row(KEY_LOGGING_ENABLED, "toggle", "inherit", "off"),
+                    "global",
+                    "",
+                ),
+                with_source(
+                    with_options(
+                        row(KEY_LOGGING_FORMAT, "choice", "inherit", "raw"),
+                        &["raw", "sanitized"],
+                        0,
+                    ),
+                    "builtin",
+                    "",
+                ),
+                row(KEY_LOGGING_DIRECTORY, "text", "explicit", "C:\\logs"),
+            ],
+        }
+    }
+
+    fn intent(
+        view: &FolderEditorView,
+        state: &FolderEditorState,
+        key: &str,
+        key_char: Option<&str>,
+    ) -> FolderKeyIntent {
+        folder_key_intent(view, state, key, key_char, false, FolderKeyMods::default())
+    }
+
+    fn status_view(kind: &str, param_1: &str, param_2: &str, fallback: &str) -> FolderEditorView {
+        let mut view = open_view();
+        view.status_kind_text = kind.to_owned();
+        view.status_param_1_text = param_1.to_owned();
+        view.status_param_2_text = param_2.to_owned();
+        view.status_text = fallback.to_owned();
+        view
+    }
+
+    #[test]
+    fn projection_maps_every_folder_editor_field_and_stays_empty_when_absent() {
+        let empty = FolderEditorView::from_projection(&ShellProjection::default());
+        assert!(!empty.visible);
+        assert!(empty.name_text.is_empty());
+        assert!(empty.path_text.is_empty());
+        assert!(empty.status_text.is_empty());
+        assert!(empty.status_kind_text.is_empty());
+        assert!(empty.appearance_fields.is_empty());
+        assert!(empty.terminal_fields.is_empty());
+        assert!(empty.logging_fields.is_empty());
+        assert_eq!(empty.all_fields().count(), 0);
+
+        let projection = ShellProjection::from_value(serde_json::json!({
+            "folder_editor_visible": true,
+            "folder_editor_name_text": "Prod",
+            "folder_editor_path_text": "Root / Prod",
+            "folder_editor_status_text": "Editing defaults for `Prod`.",
+            "folder_editor_status_kind_text": "folder-defaults-editing",
+            "folder_editor_status_param_1_text": "Prod",
+            "folder_editor_status_param_2_text": "extra",
+            "folder_editor_appearance_fields": [{
+                "key": "appearance.color_scheme",
+                "label": "Color scheme",
+                "hint": "Named theme (built-in or user)",
+                "kind": "choice",
+                "state": "inherit",
+                "value": "gTerm Default",
+                "source_kind": "builtin",
+                "source_param": "",
+                "options": ["gTerm Default", "Solarized"],
+                "selected": 0,
+                "swatches": [[1, 2, 3], [4, 5, 6]]
+            }],
+            "folder_editor_terminal_fields": [
+                {"key": "terminal.scrollback_lines", "kind": "number", "state": "explicit", "value": "5000"},
+                {"key": "terminal.scrollback_max_cells", "kind": "number", "state": "inherit", "value": "2000000", "source_kind": "global"}
+            ],
+            "folder_editor_logging_fields": [
+                {"key": "logging.enabled", "kind": "toggle", "state": "inherit", "value": "off"},
+                {"key": "logging.format", "kind": "choice", "state": "inherit", "value": "raw", "options": ["raw", "sanitized"], "selected": 0}
+            ],
+            "unrelated_host_field": 42
+        }))
+        .expect("folder editor projection decodes");
+        let view = FolderEditorView::from_projection(&projection);
+        assert!(view.visible);
+        assert_eq!(view.name_text, "Prod");
+        assert_eq!(view.path_text, "Root / Prod");
+        assert_eq!(view.status_text, "Editing defaults for `Prod`.");
+        assert_eq!(view.status_kind_text, "folder-defaults-editing");
+        assert_eq!(view.status_param_1_text, "Prod");
+        assert_eq!(view.status_param_2_text, "extra");
+        assert_eq!(view.appearance_fields.len(), 1);
+        assert_eq!(view.terminal_fields.len(), 2);
+        assert_eq!(view.logging_fields.len(), 2);
+        let scheme = view.field(KEY_COLOR_SCHEME).unwrap();
+        assert_eq!(scheme.label, "Color scheme");
+        assert_eq!(scheme.hint, "Named theme (built-in or user)");
+        assert!(scheme.is_choice());
+        assert!(!scheme.is_explicit());
+        assert_eq!(scheme.value, "gTerm Default");
+        assert_eq!(scheme.options, ["gTerm Default", "Solarized"]);
+        assert_eq!(scheme.selected, 0);
+        assert_eq!(scheme.swatches, [[1, 2, 3], [4, 5, 6]]);
+        assert_eq!(
+            view.all_fields()
+                .map(|row| row.key.as_str())
+                .collect::<Vec<_>>(),
+            [
+                KEY_COLOR_SCHEME,
+                KEY_SCROLLBACK_LINES,
+                KEY_SCROLLBACK_MAX_CELLS,
+                KEY_LOGGING_ENABLED,
+                KEY_LOGGING_FORMAT,
+            ]
+        );
+        // Row slices are tolerant: a projection with only one slice leaves
+        // the others empty rather than reusing stale rows.
+        let partial = ShellProjection::from_value(serde_json::json!({
+            "folder_editor_visible": true,
+            "folder_editor_terminal_fields": [{"key": "terminal.scrollback_lines", "kind": "number", "state": "inherit", "value": "1000"}]
+        }))
+        .unwrap();
+        let partial = FolderEditorView::from_projection(&partial);
+        assert!(partial.appearance_fields.is_empty());
+        assert_eq!(partial.terminal_fields.len(), 1);
+        assert!(partial.logging_fields.is_empty());
+    }
+
+    #[test]
+    fn field_classification_and_display_values_follow_the_wire_shape() {
+        let view = open_view();
+        let scheme = view.field(KEY_COLOR_SCHEME).unwrap();
+        assert!(scheme.is_choice());
+        assert!(!scheme.is_toggle());
+        assert!(!scheme.is_explicit());
+        assert!(!scheme.accepts_text());
+        assert_eq!(scheme.state_label(), "Inherit");
+        assert_eq!(scheme.display_value(), "gTerm Default");
+        assert_eq!(scheme.selected_option_label(), Some("gTerm Default"));
+        let mut invalid = scheme.clone();
+        invalid.selected = 99;
+        assert_eq!(invalid.selected_option_label(), None);
+        assert_eq!(invalid.display_value(), "gTerm Default");
+
+        let size = view.field(KEY_FONT_SIZE).unwrap();
+        assert!(size.accepts_text());
+        assert!(size.is_explicit());
+        assert_eq!(size.state_label(), "Explicit");
+        assert_eq!(size.display_value(), "14");
+        let toggle = view.field(KEY_LOGGING_ENABLED).unwrap();
+        assert!(toggle.is_toggle());
+        assert!(!toggle.is_choice());
+        assert!(!toggle.accepts_text());
+        // `hex` stays read-only in the Folder Editor (no Host row uses it
+        // today, but the Slint reference treats it as non-text).
+        let hex = row("custom.color", "hex", "explicit", "#ff00aa");
+        assert!(!hex.accepts_text());
+        assert!(!hex.is_choice());
+        assert!(!hex.is_toggle());
+        assert_eq!(folder_value_display(&hex), "#ff00aa");
+
+        assert_eq!(
+            folder_value_display(view.field(KEY_COLOR_SCHEME).unwrap()),
+            "gTerm Default"
+        );
+        assert_eq!(
+            folder_value_display(view.field(KEY_LOGGING_ENABLED).unwrap()),
+            "已禁用"
+        );
+        let mut on = view.field(KEY_LOGGING_ENABLED).unwrap().clone();
+        on.value = "on".to_owned();
+        assert_eq!(folder_value_display(&on), "已启用");
+        assert_eq!(
+            folder_value_display(view.field(KEY_BACKUP_FONT).unwrap()),
+            "—"
+        );
+    }
+
+    #[test]
+    fn labels_hints_sources_and_field_names_localize_with_host_fallbacks() {
+        let view = open_view();
+        assert_eq!(
+            folder_field_label(view.field(KEY_SCROLLBACK_LINES).unwrap()),
+            "回滚缓冲行数"
+        );
+        assert_eq!(
+            folder_field_hint(view.field(KEY_SCROLLBACK_LINES).unwrap()),
+            "按会话生效"
+        );
+        assert_eq!(
+            folder_field_label(view.field(KEY_LOGGING_ENABLED).unwrap()),
+            "会话日志"
+        );
+        assert_eq!(
+            folder_field_hint(view.field(KEY_LOGGING_FORMAT).unwrap()),
+            "原始格式保留转义序列"
+        );
+        assert_eq!(
+            folder_field_hint(view.field(KEY_COLOR_SCHEME).unwrap()),
+            "命名主题（内置或用户）"
+        );
+        assert_eq!(
+            folder_field_hint(view.field(KEY_FONT_FAMILY).unwrap()),
+            "系统等宽字体预设、内置 DejaVu 或导入的字体文件"
+        );
+        assert_eq!(
+            folder_field_hint(view.field(KEY_COLOR_SCHEME).unwrap()),
+            folder_tr("Named theme (built-in or user)")
+        );
+        let mut custom = row("x.custom", "text", "inherit", "");
+        custom.label = "Custom label".to_owned();
+        custom.hint = "Custom hint".to_owned();
+        assert_eq!(folder_field_label(&custom), "Custom label");
+        assert_eq!(folder_field_hint(&custom), "Custom hint");
+        custom.label.clear();
+        custom.hint.clear();
+        assert_eq!(folder_field_label(&custom), "x.custom");
+        assert_eq!(folder_field_hint(&custom), "");
+        assert_eq!(
+            folder_field_name(KEY_SCROLLBACK_MAX_CELLS),
+            "回滚缓冲内存上限"
+        );
+        assert_eq!(folder_field_name("x.custom"), "x.custom");
+
+        // Source line: explicit rows say the override is at this folder;
+        // inherited rows localize the Host source kind / parameter.
+        let mut explicit = view.field(KEY_FONT_SIZE).unwrap().clone();
+        explicit.source_kind = "builtin".to_owned();
+        assert_eq!(folder_source_label(&explicit), "此文件夹覆盖");
+        let mut field = row("x.source", "text", "inherit", "v");
+        field.source_kind = "builtin".to_owned();
+        assert_eq!(folder_source_label(&field), "内置默认值");
+        field.source_kind = "global".to_owned();
+        assert_eq!(folder_source_label(&field), "来自全局设置");
+        field.source_kind = "folder".to_owned();
+        field.source_param = "Ops".to_owned();
+        assert_eq!(folder_source_label(&field), "来自文件夹：Ops");
+        field.source_kind = "scheme".to_owned();
+        field.source_param = "Solarized".to_owned();
+        assert_eq!(folder_source_label(&field), "来自配色方案：Solarized");
+        field.source_kind = "local-folder".to_owned();
+        assert_eq!(folder_source_label(&field), "在此文件夹中设置");
+        field.source_kind = "local-session".to_owned();
+        assert_eq!(folder_source_label(&field), "为此会话设置");
+        field.source_kind = "unknown".to_owned();
+        assert_eq!(folder_source_label(&field), "");
+    }
+
+    #[test]
+    fn status_display_localizes_every_folder_defaults_kind_and_falls_back() {
+        let editing = status_view("folder-defaults-editing", "Prod", "", "fallback");
+        assert_eq!(
+            folder_status_display(&editing),
+            "正在编辑 `Prod` 的默认值。更改将应用于之后打开的终端。"
+        );
+        let reset = status_view("folder-defaults-reset", "", "", "fallback");
+        assert_eq!(
+            folder_status_display(&reset),
+            "已清除此文件夹的所有覆盖项；保存后重置才会生效。"
+        );
+        let unknown_scheme =
+            status_view("folder-defaults-unknown-scheme", "ghost", "msg", "fallback");
+        assert_eq!(
+            folder_status_display(&unknown_scheme),
+            "未知配色方案 id `ghost`。"
+        );
+        let not_number = status_view(
+            "folder-defaults-not-number",
+            KEY_SCROLLBACK_LINES,
+            "msg",
+            "fallback",
+        );
+        assert_eq!(
+            folder_status_display(&not_number),
+            "回滚缓冲行数 必须为整数。"
+        );
+        let out_of_range = status_view(
+            "folder-defaults-out-of-range",
+            KEY_SCROLLBACK_MAX_CELLS,
+            "0 and 5000000",
+            "fallback",
+        );
+        let display = folder_status_display(&out_of_range);
+        assert!(display.contains("回滚缓冲内存上限"), "{display}");
+        assert!(display.contains("0 and 5000000"), "{display}");
+        let invalid = status_view(
+            "folder-defaults-invalid-field",
+            KEY_SCROLLBACK_LINES,
+            "value must be a number",
+            "fallback",
+        );
+        assert_eq!(
+            folder_status_display(&invalid),
+            "回滚缓冲行数：value must be a number"
+        );
+        let toggle = status_view(
+            "folder-defaults-logging-toggle-invalid",
+            "maybe",
+            "",
+            "fallback",
+        );
+        assert_eq!(
+            folder_status_display(&toggle),
+            "会话日志：`maybe` 不是 `on` 或 `off`。"
+        );
+        let format = status_view("folder-defaults-logging-format-invalid", "", "", "fallback");
+        assert_eq!(
+            folder_status_display(&format),
+            "格式：格式必须是 `raw` 或 `sanitized`。"
+        );
+        let saved_detail = status_view("folder-defaults-saved-detail", "Prod", "", "fallback");
+        let detail = folder_status_display(&saved_detail);
+        assert!(detail.contains("已保存 `Prod` 的文件夹默认值"), "{detail}");
+        assert!(detail.contains("新终端将使用这些默认值"), "{detail}");
+        let saved = status_view("folder-defaults-saved", "Prod", "", "fallback");
+        assert_eq!(
+            folder_status_display(&saved),
+            "已保存 `Prod` 的文件夹默认值。"
+        );
+        let opened = status_view("folder-defaults-opened", "Prod", "", "fallback");
+        assert_eq!(
+            folder_status_display(&opened),
+            "已打开 `Prod` 的文件夹默认值。"
+        );
+        // Unknown / empty kinds fall back to the Host English status text.
+        let unknown = status_view("folder-defaults-other", "x", "y", "Host fallback text");
+        assert_eq!(folder_status_display(&unknown), "Host fallback text");
+        let empty = status_view("", "", "", "");
+        assert_eq!(folder_status_display(&empty), "");
+        let only_text = status_view("", "", "", "worker detail");
+        assert_eq!(folder_status_display(&only_text), "worker detail");
+
+        for kind in [
+            "folder-defaults-unknown-scheme",
+            "folder-defaults-not-number",
+            "folder-defaults-out-of-range",
+            "folder-defaults-invalid-field",
+            "folder-defaults-logging-toggle-invalid",
+            "folder-defaults-logging-format-invalid",
+        ] {
+            assert!(folder_status_is_error(kind), "{kind} is an error");
+        }
+        for kind in [
+            "folder-defaults-editing",
+            "folder-defaults-reset",
+            "folder-defaults-saved",
+            "folder-defaults-opened",
+            "folder-defaults-saved-detail",
+            "",
+        ] {
+            assert!(!folder_status_is_error(kind), "{kind} is not an error");
+        }
+    }
+
+    #[test]
+    fn action_payloads_use_exact_host_methods_and_argument_types() {
+        assert_call(
+            &folder_toggle_action(KEY_LOGGING_ENABLED),
+            "folder_editor_field_toggled",
+            vec![HostArg::Str(KEY_LOGGING_ENABLED.to_owned())],
+        );
+        assert_call(
+            &folder_text_action(KEY_FONT_SIZE, "16"),
+            "update_folder_editor_field",
+            vec![
+                HostArg::Str(KEY_FONT_SIZE.to_owned()),
+                HostArg::Str("16".to_owned()),
+            ],
+        );
+        assert_call(
+            &folder_text_action(KEY_LOGGING_DIRECTORY, ""),
+            "update_folder_editor_field",
+            vec![
+                HostArg::Str(KEY_LOGGING_DIRECTORY.to_owned()),
+                HostArg::Str(String::new()),
+            ],
+        );
+        assert_call(
+            &folder_reset_all_action(),
+            "reset_all_folder_editor",
+            vec![],
+        );
+        assert_call(&folder_save_action(), "save_folder_editor", vec![]);
+        assert_call(&folder_close_action(), "close_folder_editor", vec![]);
+        // The index of a select / cycle call is a JSON integer, not a string.
+        assert_call(
+            &folder_select_action(KEY_LOGGING_FORMAT, 1),
+            "folder_editor_field_selected",
+            vec![HostArg::Str(KEY_LOGGING_FORMAT.to_owned()), HostArg::Int(1)],
+        );
+    }
+
+    #[test]
+    fn tri_state_actions_follow_host_semantics_and_never_send_display_names_as_ids() {
+        let view = open_view();
+        let scheme = view.field(KEY_COLOR_SCHEME).unwrap();
+        // Inherited choice row -> Explicit must select the Host-projected
+        // option index, never send the inherited display name as an id.
+        assert_call(
+            &folder_field_state_action(scheme, FolderFieldState::Explicit).unwrap(),
+            "folder_editor_field_selected",
+            vec![HostArg::Str(KEY_COLOR_SCHEME.to_owned()), HostArg::Int(0)],
+        );
+        assert!(folder_field_state_action(scheme, FolderFieldState::Inherit).is_none());
+        assert!(folder_field_state_action(scheme, FolderFieldState::Reset).is_none());
+
+        let mut explicit_scheme = scheme.clone();
+        explicit_scheme.state = "explicit".to_owned();
+        explicit_scheme.selected = 1;
+        assert_call(
+            &folder_field_state_action(&explicit_scheme, FolderFieldState::Inherit).unwrap(),
+            "apply_folder_editor_field_action",
+            vec![
+                HostArg::Str(KEY_COLOR_SCHEME.to_owned()),
+                HostArg::Str("inherit".to_owned()),
+            ],
+        );
+        assert_call(
+            &folder_field_state_action(&explicit_scheme, FolderFieldState::Reset).unwrap(),
+            "apply_folder_editor_field_action",
+            vec![
+                HostArg::Str(KEY_COLOR_SCHEME.to_owned()),
+                HostArg::Str("reset".to_owned()),
+            ],
+        );
+        assert!(folder_field_state_action(&explicit_scheme, FolderFieldState::Explicit).is_none());
+
+        // Invalid / missing selection falls back to the first option; no
+        // options at all is a no-op rather than a generic explicit write.
+        let mut invalid_selection = scheme.clone();
+        invalid_selection.selected = -1;
+        assert_call(
+            &folder_field_state_action(&invalid_selection, FolderFieldState::Explicit).unwrap(),
+            "folder_editor_field_selected",
+            vec![HostArg::Str(KEY_COLOR_SCHEME.to_owned()), HostArg::Int(0)],
+        );
+        let mut no_options = scheme.clone();
+        no_options.options.clear();
+        no_options.selected = -1;
+        assert!(folder_field_state_action(&no_options, FolderFieldState::Explicit).is_none());
+        let mut format_selected = view.field(KEY_LOGGING_FORMAT).unwrap().clone();
+        format_selected.selected = 1;
+        assert_call(
+            &folder_field_state_action(&format_selected, FolderFieldState::Explicit).unwrap(),
+            "folder_editor_field_selected",
+            vec![HostArg::Str(KEY_LOGGING_FORMAT.to_owned()), HostArg::Int(1)],
+        );
+
+        // Toggle / text rows use the generic action ids.
+        let toggle = view.field(KEY_LOGGING_ENABLED).unwrap();
+        assert_call(
+            &folder_field_state_action(toggle, FolderFieldState::Explicit).unwrap(),
+            "apply_folder_editor_field_action",
+            vec![
+                HostArg::Str(KEY_LOGGING_ENABLED.to_owned()),
+                HostArg::Str("explicit".to_owned()),
+            ],
+        );
+        let number = view.field(KEY_SCROLLBACK_MAX_CELLS).unwrap();
+        assert_call(
+            &folder_field_state_action(number, FolderFieldState::Explicit).unwrap(),
+            "apply_folder_editor_field_action",
+            vec![
+                HostArg::Str(KEY_SCROLLBACK_MAX_CELLS.to_owned()),
+                HostArg::Str("explicit".to_owned()),
+            ],
+        );
+        let size = view.field(KEY_FONT_SIZE).unwrap();
+        assert_call(
+            &folder_field_state_action(size, FolderFieldState::Inherit).unwrap(),
+            "apply_folder_editor_field_action",
+            vec![
+                HostArg::Str(KEY_FONT_SIZE.to_owned()),
+                HostArg::Str("inherit".to_owned()),
+            ],
+        );
+        assert_call(
+            &folder_field_state_action(size, FolderFieldState::Reset).unwrap(),
+            "apply_folder_editor_field_action",
+            vec![
+                HostArg::Str(KEY_FONT_SIZE.to_owned()),
+                HostArg::Str("reset".to_owned()),
+            ],
+        );
+        assert!(folder_field_state_action(size, FolderFieldState::Explicit).is_none());
+    }
+
+    #[test]
+    fn choice_cycling_wraps_and_dispatches_a_json_integer_index() {
+        let view = open_view();
+        // 2-option scheme selected 0: both directions select index 1.
+        let scheme = view.field(KEY_COLOR_SCHEME).unwrap();
+        for delta in [-1, 1] {
+            assert_call(
+                &folder_choice_cycle_action(scheme, delta).unwrap(),
+                "folder_editor_field_selected",
+                vec![HostArg::Str(KEY_COLOR_SCHEME.to_owned()), HostArg::Int(1)],
+            );
+        }
+        let three = with_options(
+            row("x.choice", "choice", "explicit", "b"),
+            &["a", "b", "c"],
+            1,
+        );
+        assert_call(
+            &folder_choice_cycle_action(&three, -1).unwrap(),
+            "folder_editor_field_selected",
+            vec![HostArg::Str("x.choice".to_owned()), HostArg::Int(0)],
+        );
+        assert_call(
+            &folder_choice_cycle_action(&three, 1).unwrap(),
+            "folder_editor_field_selected",
+            vec![HostArg::Str("x.choice".to_owned()), HostArg::Int(2)],
+        );
+        let last = with_options(
+            row("x.choice", "choice", "explicit", "c"),
+            &["a", "b", "c"],
+            2,
+        );
+        assert_call(
+            &folder_choice_cycle_action(&last, 1).unwrap(),
+            "folder_editor_field_selected",
+            vec![HostArg::Str("x.choice".to_owned()), HostArg::Int(0)],
+        );
+        let none_selected = with_options(
+            row("x.choice", "choice", "inherit", "a"),
+            &["a", "b", "c"],
+            -1,
+        );
+        assert_call(
+            &folder_choice_cycle_action(&none_selected, 1).unwrap(),
+            "folder_editor_field_selected",
+            vec![HostArg::Str("x.choice".to_owned()), HostArg::Int(0)],
+        );
+        assert_call(
+            &folder_choice_cycle_action(&none_selected, -1).unwrap(),
+            "folder_editor_field_selected",
+            vec![HostArg::Str("x.choice".to_owned()), HostArg::Int(2)],
+        );
+        // Font family and log format go through the same generic select call.
+        assert_call(
+            &folder_choice_cycle_action(view.field(KEY_FONT_FAMILY).unwrap(), 1).unwrap(),
+            "folder_editor_field_selected",
+            vec![HostArg::Str(KEY_FONT_FAMILY.to_owned()), HostArg::Int(1)],
+        );
+        assert_call(
+            &folder_choice_cycle_action(view.field(KEY_LOGGING_FORMAT).unwrap(), 1).unwrap(),
+            "folder_editor_field_selected",
+            vec![HostArg::Str(KEY_LOGGING_FORMAT.to_owned()), HostArg::Int(1)],
+        );
+        // Non-choice rows / empty option lists never cycle.
+        assert!(folder_choice_cycle_action(view.field(KEY_FONT_SIZE).unwrap(), 1).is_none());
+        assert!(folder_choice_cycle_action(view.field(KEY_LOGGING_ENABLED).unwrap(), 1).is_none());
+        let mut no_options = scheme.clone();
+        no_options.options.clear();
+        assert!(folder_choice_cycle_action(&no_options, 1).is_none());
+    }
+
+    #[test]
+    fn focusables_walk_rows_then_buttons_and_tab_wraps() {
+        let view = open_view();
+        let focusables = folder_focusables(&view);
+        assert_eq!(
+            focusables,
+            vec![
+                FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()),
+                FolderFocus::Row(KEY_FONT_FAMILY.to_owned()),
+                FolderFocus::Row(KEY_FONT_SIZE.to_owned()),
+                FolderFocus::Row(KEY_BACKUP_FONT.to_owned()),
+                FolderFocus::Row(KEY_SCROLLBACK_LINES.to_owned()),
+                FolderFocus::Row(KEY_SCROLLBACK_MAX_CELLS.to_owned()),
+                FolderFocus::Row(KEY_LOGGING_ENABLED.to_owned()),
+                FolderFocus::Row(KEY_LOGGING_FORMAT.to_owned()),
+                FolderFocus::Row(KEY_LOGGING_DIRECTORY.to_owned()),
+                FolderFocus::ResetAll,
+                FolderFocus::Close,
+                FolderFocus::Save,
+            ]
+        );
+        // Opening starts on the first row; tab wraps rows → buttons → rows.
+        assert_eq!(
+            folder_next_focus(&view, &FolderFocus::None, true),
+            Some(FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()))
+        );
+        assert_eq!(
+            folder_next_focus(&view, &FolderFocus::None, false),
+            Some(FolderFocus::Save)
+        );
+        assert_eq!(
+            folder_next_focus(&view, &FolderFocus::Save, true),
+            Some(FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()))
+        );
+        assert_eq!(
+            folder_next_focus(&view, &FolderFocus::ResetAll, false),
+            Some(FolderFocus::Row(KEY_LOGGING_DIRECTORY.to_owned()))
+        );
+        assert_eq!(
+            folder_next_focus(&view, &FolderFocus::ResetAll, true),
+            Some(FolderFocus::Close)
+        );
+        assert_eq!(
+            folder_next_focus(&view, &FolderFocus::Close, true),
+            Some(FolderFocus::Save)
+        );
+
+        // An empty projection still exposes the three buttons.
+        let empty = FolderEditorView {
+            visible: true,
+            ..FolderEditorView::default()
+        };
+        assert_eq!(
+            folder_focusables(&empty),
+            vec![FolderFocus::ResetAll, FolderFocus::Close, FolderFocus::Save]
+        );
+        assert_eq!(
+            folder_next_focus(&empty, &FolderFocus::None, true),
+            Some(FolderFocus::ResetAll)
+        );
+
+        // Only explicit text / number rows are editable text targets.
+        assert!(folder_focus_is_text(
+            &view,
+            &FolderFocus::Row(KEY_FONT_SIZE.to_owned())
+        ));
+        assert!(folder_focus_is_text(
+            &view,
+            &FolderFocus::Row(KEY_BACKUP_FONT.to_owned())
+        ));
+        assert!(!folder_focus_is_text(
+            &view,
+            &FolderFocus::Row(KEY_COLOR_SCHEME.to_owned())
+        ));
+        assert!(!folder_focus_is_text(
+            &view,
+            &FolderFocus::Row(KEY_LOGGING_ENABLED.to_owned())
+        ));
+        assert!(!folder_focus_is_text(&view, &FolderFocus::Save));
+        let mut inherited = view.clone();
+        field_mut(&mut inherited, KEY_FONT_SIZE).state = "inherit".to_owned();
+        assert!(!folder_focus_is_text(
+            &inherited,
+            &FolderFocus::Row(KEY_FONT_SIZE.to_owned())
+        ));
+    }
+
+    #[test]
+    fn key_intent_covers_tab_arrows_space_typing_paste_and_pending() {
+        let view = open_view();
+        let mut state = FolderEditorState::default();
+        state.sync(&view);
+        assert_eq!(state.focus, FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()));
+
+        // Inherited choice row: arrows cycle, Space toggles state, Enter saves.
+        assert_eq!(
+            intent(&view, &state, "left", None),
+            FolderKeyIntent::CycleOption(-1)
+        );
+        assert_eq!(
+            intent(&view, &state, "arrowup", None),
+            FolderKeyIntent::CycleOption(-1)
+        );
+        assert_eq!(
+            intent(&view, &state, "right", None),
+            FolderKeyIntent::CycleOption(1)
+        );
+        assert_eq!(
+            intent(&view, &state, "arrowdown", None),
+            FolderKeyIntent::CycleOption(1)
+        );
+        assert_eq!(
+            intent(&view, &state, "space", Some(" ")),
+            FolderKeyIntent::ToggleRow
+        );
+        assert_eq!(intent(&view, &state, "enter", None), FolderKeyIntent::Save);
+        assert_eq!(
+            intent(&view, &state, "escape", None),
+            FolderKeyIntent::CloseRequest
+        );
+        assert_eq!(
+            intent(&view, &state, "tab", None),
+            FolderKeyIntent::FocusNext
+        );
+        assert_eq!(
+            folder_key_intent(
+                &view,
+                &state,
+                "tab",
+                None,
+                false,
+                FolderKeyMods {
+                    shift: true,
+                    ..FolderKeyMods::default()
+                }
+            ),
+            FolderKeyIntent::FocusPrev
+        );
+        assert_eq!(
+            intent(&view, &state, "a", Some("a")),
+            FolderKeyIntent::Ignore
+        );
+        // Ctrl+V only pastes into an editable text row; Ctrl+Q etc. are
+        // swallowed, not forwarded to the app / terminal.
+        assert_eq!(
+            folder_key_intent(
+                &view,
+                &state,
+                "v",
+                None,
+                false,
+                FolderKeyMods {
+                    control: true,
+                    ..FolderKeyMods::default()
+                }
+            ),
+            FolderKeyIntent::Ignore
+        );
+        assert_eq!(
+            folder_key_intent(
+                &view,
+                &state,
+                "q",
+                None,
+                false,
+                FolderKeyMods {
+                    control: true,
+                    ..FolderKeyMods::default()
+                }
+            ),
+            FolderKeyIntent::Ignore
+        );
+
+        // Explicit number row: typing, space, backspace, arrows and paste.
+        state.focus = FolderFocus::Row(KEY_FONT_SIZE.to_owned());
+        assert_eq!(
+            intent(&view, &state, "7", Some("7")),
+            FolderKeyIntent::Append("7".to_owned())
+        );
+        assert_eq!(
+            intent(&view, &state, "space", Some(" ")),
+            FolderKeyIntent::Append(" ".to_owned())
+        );
+        assert_eq!(
+            intent(&view, &state, "backspace", None),
+            FolderKeyIntent::Backspace
+        );
+        assert_eq!(
+            intent(&view, &state, "up", None),
+            FolderKeyIntent::FocusPrev
+        );
+        assert_eq!(
+            intent(&view, &state, "down", None),
+            FolderKeyIntent::FocusNext
+        );
+        assert_eq!(
+            folder_key_intent(
+                &view,
+                &state,
+                "v",
+                None,
+                false,
+                FolderKeyMods {
+                    control: true,
+                    ..FolderKeyMods::default()
+                }
+            ),
+            FolderKeyIntent::Paste
+        );
+        assert_eq!(
+            folder_key_intent(
+                &view,
+                &state,
+                "c",
+                None,
+                false,
+                FolderKeyMods {
+                    control: true,
+                    ..FolderKeyMods::default()
+                }
+            ),
+            FolderKeyIntent::CopySelection
+        );
+        // Other command chords stay swallowed on a text row.
+        assert_eq!(
+            folder_key_intent(
+                &view,
+                &state,
+                "b",
+                None,
+                false,
+                FolderKeyMods {
+                    control: true,
+                    ..FolderKeyMods::default()
+                }
+            ),
+            FolderKeyIntent::Ignore
+        );
+
+        // Toggle row: Space flips logging, arrows move focus, text is ignored.
+        state.focus = FolderFocus::Row(KEY_LOGGING_ENABLED.to_owned());
+        assert_eq!(
+            intent(&view, &state, "space", Some(" ")),
+            FolderKeyIntent::ToggleRow
+        );
+        assert_eq!(
+            intent(&view, &state, "up", None),
+            FolderKeyIntent::FocusPrev
+        );
+        assert_eq!(
+            intent(&view, &state, "down", None),
+            FolderKeyIntent::FocusNext
+        );
+        assert_eq!(
+            intent(&view, &state, "x", Some("x")),
+            FolderKeyIntent::Ignore
+        );
+
+        // Inherited text row is read-only: no typing / space / backspace.
+        let mut inherited = view.clone();
+        field_mut(&mut inherited, KEY_BACKUP_FONT).state = "inherit".to_owned();
+        state.focus = FolderFocus::Row(KEY_BACKUP_FONT.to_owned());
+        assert_eq!(
+            intent(&inherited, &state, "a", Some("a")),
+            FolderKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent(&inherited, &state, "space", Some(" ")),
+            FolderKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent(&inherited, &state, "backspace", None),
+            FolderKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent(&inherited, &state, "up", None),
+            FolderKeyIntent::FocusPrev
+        );
+        assert_eq!(
+            intent(&inherited, &state, "down", None),
+            FolderKeyIntent::FocusNext
+        );
+
+        // While a save is pending every key is swallowed (including Esc).
+        state.save_pending = true;
+        for (key, key_char) in [
+            ("escape", None),
+            ("enter", None),
+            ("tab", None),
+            ("space", Some(" ")),
+            ("a", Some("a")),
+            ("backspace", None),
+        ] {
+            assert_eq!(
+                intent(&view, &state, key, key_char),
+                FolderKeyIntent::Ignore,
+                "pending save must swallow `{key}`"
+            );
+        }
+    }
+
+    #[test]
+    fn key_intent_buttons_never_trigger_reset_on_enter() {
+        let view = open_view();
+        let mut state = FolderEditorState::default();
+        state.sync(&view);
+        state.focus = FolderFocus::ResetAll;
+        assert_eq!(
+            intent(&view, &state, "enter", None),
+            FolderKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent(&view, &state, "space", Some(" ")),
+            FolderKeyIntent::ResetAll
+        );
+        assert_eq!(
+            intent(&view, &state, "escape", None),
+            FolderKeyIntent::CloseRequest
+        );
+        assert_eq!(
+            intent(&view, &state, "tab", None),
+            FolderKeyIntent::FocusNext
+        );
+        state.focus = FolderFocus::Close;
+        assert_eq!(
+            intent(&view, &state, "enter", None),
+            FolderKeyIntent::CloseRequest
+        );
+        assert_eq!(
+            intent(&view, &state, "space", Some(" ")),
+            FolderKeyIntent::CloseRequest
+        );
+        state.focus = FolderFocus::Save;
+        assert_eq!(intent(&view, &state, "enter", None), FolderKeyIntent::Save);
+        assert_eq!(
+            intent(&view, &state, "space", Some(" ")),
+            FolderKeyIntent::Save
+        );
+    }
+
+    #[test]
+    fn key_intent_dead_keys_and_altgr_follow_the_shared_policy() {
+        let view = open_view();
+        let mut state = FolderEditorState::default();
+        state.sync(&view);
+        state.focus = FolderFocus::Row(KEY_BACKUP_FONT.to_owned());
+        // Dead key / compose start: swallowed, never typed literally.
+        assert_eq!(
+            folder_key_intent(
+                &view,
+                &state,
+                "^",
+                Some("^"),
+                true,
+                FolderKeyMods::default()
+            ),
+            FolderKeyIntent::Ignore
+        );
+        assert_eq!(
+            folder_key_intent(
+                &view,
+                &state,
+                "e",
+                Some("é"),
+                true,
+                FolderKeyMods::default()
+            ),
+            FolderKeyIntent::Ignore
+        );
+        // AltGr (Ctrl+Alt) prefers the produced character.
+        assert_eq!(
+            folder_key_intent(
+                &view,
+                &state,
+                "^",
+                Some("^"),
+                true,
+                FolderKeyMods {
+                    control: true,
+                    alt: true,
+                    ..FolderKeyMods::default()
+                }
+            ),
+            FolderKeyIntent::Append("^".to_owned())
+        );
+    }
+
+    #[test]
+    fn append_and_backspace_only_edit_explicit_text_rows_with_full_value_actions() {
+        let view = open_view();
+        let mut state = FolderEditorState::default();
+        state.sync(&view);
+
+        // Explicit number row: digits only, capped at 9 chars, full value
+        // sent through `update_folder_editor_field`.
+        state.focus = FolderFocus::Row(KEY_FONT_SIZE.to_owned());
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "14");
+        assert!(state.append_to_focus(&view, "0"));
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "140");
+        assert!(!state.append_to_focus(&view, "abc xyz"));
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "140");
+        assert!(state.append_to_focus(&view, "123456789"));
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "140123456");
+        assert!(!state.append_to_focus(&view, "9"));
+        let action = state.focus_edit_action(&view).expect("draft update action");
+        assert_call(
+            &action,
+            "update_folder_editor_field",
+            vec![
+                HostArg::Str(KEY_FONT_SIZE.to_owned()),
+                HostArg::Str("140123456".to_owned()),
+            ],
+        );
+        assert!(state.backspace_focus(&view));
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "14012345");
+        let action = state.focus_edit_action(&view).expect("draft update action");
+        assert_call(
+            &action,
+            "update_folder_editor_field",
+            vec![
+                HostArg::Str(KEY_FONT_SIZE.to_owned()),
+                HostArg::Str("14012345".to_owned()),
+            ],
+        );
+
+        // Explicit text row: spaces kept, control characters filtered.
+        state.focus = FolderFocus::Row(KEY_LOGGING_DIRECTORY.to_owned());
+        assert!(state.append_to_focus(&view, " /new\nline\t"));
+        assert_eq!(
+            state.text_value(&view, KEY_LOGGING_DIRECTORY),
+            "C:\\logs /newline"
+        );
+
+        // Inherited row is read-only.
+        let mut inherited = view.clone();
+        field_mut(&mut inherited, KEY_SCROLLBACK_MAX_CELLS).state = "inherit".to_owned();
+        state.focus = FolderFocus::Row(KEY_SCROLLBACK_MAX_CELLS.to_owned());
+        assert!(!state.append_to_focus(&inherited, "5"));
+        assert!(state.focus_edit_action(&inherited).is_none());
+        assert!(!state.backspace_focus(&inherited));
+        assert_eq!(
+            state.text_value(&inherited, KEY_SCROLLBACK_MAX_CELLS),
+            "2000000"
+        );
+
+        // Choice / toggle / button rows never accept text edits.
+        for focus in [
+            FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()),
+            FolderFocus::Row(KEY_LOGGING_ENABLED.to_owned()),
+            FolderFocus::ResetAll,
+            FolderFocus::Save,
+            FolderFocus::None,
+        ] {
+            state.focus = focus;
+            assert!(!state.append_to_focus(&view, "x"));
+            assert!(!state.backspace_focus(&view));
+            assert!(state.focus_edit_action(&view).is_none());
+        }
+
+        // Backspace on an empty explicit field initializes an empty draft and
+        // reports no change (nothing to send).
+        state.focus = FolderFocus::Row(KEY_BACKUP_FONT.to_owned());
+        state.text_draft = None;
+        assert!(!state.backspace_focus(&view));
+        assert_eq!(state.text_value(&view, KEY_BACKUP_FONT), "");
+        assert!(state.focus_edit_action(&view).is_some());
+    }
+
+    #[test]
+    fn sync_initializes_focus_keeps_draft_while_open_and_clears_on_close() {
+        let view = open_view();
+        let mut state = FolderEditorState::default();
+        state.sync(&view);
+        assert_eq!(state.focus, FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()));
+        assert!(state.text_draft.is_none());
+        assert!(!state.save_pending);
+
+        // Typing into an explicit text row keeps the local draft while open:
+        // a late echo of an older Host value must not roll back the input.
+        state.focus = FolderFocus::Row(KEY_FONT_SIZE.to_owned());
+        assert!(state.append_to_focus(&view, "5"));
+        let mut stale_echo = view.clone();
+        field_mut(&mut stale_echo, KEY_FONT_SIZE).value = "14".to_owned();
+        state.sync(&stale_echo);
+        assert_eq!(state.text_value(&stale_echo, KEY_FONT_SIZE), "145");
+        assert_eq!(state.focus, FolderFocus::Row(KEY_FONT_SIZE.to_owned()));
+        // Host echoes the new value: still the same local draft.
+        let mut echo = view.clone();
+        field_mut(&mut echo, KEY_FONT_SIZE).value = "145".to_owned();
+        state.sync(&echo);
+        assert_eq!(state.text_value(&echo, KEY_FONT_SIZE), "145");
+
+        // Host flips the row to Inherit (e.g. a reset): the draft is dropped
+        // and the Host-resolved value is shown again.
+        let mut reset = view.clone();
+        field_mut(&mut reset, KEY_FONT_SIZE).state = "inherit".to_owned();
+        field_mut(&mut reset, KEY_FONT_SIZE).value = "12".to_owned();
+        state.sync(&reset);
+        assert!(state.text_draft.is_none());
+        assert_eq!(state.text_value(&reset, KEY_FONT_SIZE), "12");
+        assert_eq!(state.focus, FolderFocus::Row(KEY_FONT_SIZE.to_owned()));
+
+        // A focused row hidden by a new projection returns focus to the first
+        // focusable control instead of editing an invisible row.
+        state.focus = FolderFocus::Row(KEY_LOGGING_DIRECTORY.to_owned());
+        let mut cleared = view.clone();
+        cleared.logging_fields.clear();
+        state.sync(&cleared);
+        assert_eq!(state.focus, FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()));
+
+        // Retargeting the modal to another folder reinitializes focus / draft
+        // and drops transient pending / error state.
+        state.focus = FolderFocus::Row(KEY_FONT_SIZE.to_owned());
+        assert!(state.append_to_focus(&view, "9"));
+        state.save_pending = true;
+        state.save_error = Some("old".to_owned());
+        let mut other = view.clone();
+        other.name_text = "Ops".to_owned();
+        other.path_text = "Root / Ops".to_owned();
+        state.sync(&other);
+        assert_eq!(state.focus, FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()));
+        assert!(state.text_draft.is_none());
+        assert!(!state.save_pending);
+        assert!(state.save_error.is_none());
+
+        // Closing clears every local buffer / transient flag.
+        state.focus = FolderFocus::Row(KEY_FONT_SIZE.to_owned());
+        assert!(state.append_to_focus(&other, "1"));
+        state.save_error = Some("failed".to_owned());
+        let closed = FolderEditorView {
+            visible: false,
+            ..view.clone()
+        };
+        state.sync(&closed);
+        assert_eq!(state.focus, FolderFocus::None);
+        assert!(state.text_draft.is_none());
+        assert!(state.save_error.is_none());
+        assert!(!state.save_pending);
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "14");
+        // Reopening after close starts fresh on the first row.
+        state.sync(&view);
+        assert_eq!(state.focus, FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()));
+        assert!(state.text_draft.is_none());
+    }
+
+    #[test]
+    fn save_pending_resolves_from_projection_status_worker_error_and_timeout() {
+        let view = open_view();
+        let baseline = "Ready";
+        let t0 = Instant::now();
+        let mut state = FolderEditorState::default();
+        state.sync(&view);
+        state.begin_save(&view, baseline, t0);
+        assert!(state.save_pending);
+        assert!(state.save_error.is_none());
+
+        // An unrelated fresh status text is not this call's failure, and the
+        // stale baseline text never fails it either.
+        state.observe_status(
+            "Opened folder defaults for `Prod`.",
+            t0 + Duration::from_millis(500),
+        );
+        assert!(state.save_pending);
+        state.observe_status(baseline, t0 + Duration::from_millis(1000));
+        assert!(state.save_pending);
+        state.observe_status("save_other_call: boom", t0 + Duration::from_millis(1200));
+        assert!(state.save_pending);
+        // Timeout fails closed with the generic message; modal stays open
+        // because the projection still reports visible.
+        state.observe_status(baseline, t0 + FOLDER_SAVE_TIMEOUT);
+        assert!(!state.save_pending);
+        assert_eq!(
+            state.save_error.as_deref(),
+            Some(FOLDER_SAVE_TIMEOUT_MESSAGE)
+        );
+
+        // Fresh worker error (`save_folder_editor: <detail>`) fails at once.
+        state.begin_save(&view, baseline, t0);
+        assert!(state.save_error.is_none());
+        state.observe_status(
+            "save_folder_editor: disk full",
+            t0 + Duration::from_millis(100),
+        );
+        assert!(!state.save_pending);
+        assert_eq!(
+            state.save_error.as_deref(),
+            Some("Could not save the folder defaults: disk full")
+        );
+        // Prefix without detail falls back to the generic message.
+        state.begin_save(&view, baseline, t0);
+        state.observe_status("save_folder_editor:", t0 + Duration::from_millis(50));
+        assert!(!state.save_pending);
+        assert_eq!(
+            state.save_error.as_deref(),
+            Some(FOLDER_SAVE_TIMEOUT_MESSAGE)
+        );
+
+        // Host validation error: the projection stays visible but changes
+        // `folder_editor_status_*`; the next sync releases the pending guard
+        // with no transport error, and the footer renders the Host template.
+        state.begin_save(&view, baseline, t0);
+        let mut invalid = view.clone();
+        invalid.status_kind_text = "folder-defaults-not-number".to_owned();
+        invalid.status_param_1_text = KEY_SCROLLBACK_LINES.to_owned();
+        invalid.status_text = "terminal.scrollback_lines: value must be a number".to_owned();
+        state.sync(&invalid);
+        assert!(!state.save_pending);
+        assert!(state.save_error.is_none());
+        assert_eq!(folder_status_display(&invalid), "回滚缓冲行数 必须为整数。");
+        assert!(folder_status_is_error(invalid.status_kind_text.trim()));
+
+        // A projection that changed before the save (baseline signature) does
+        // not release the pending guard.
+        state.begin_save(&invalid, baseline, t0);
+        state.sync(&invalid);
+        assert!(state.save_pending);
+        // Success: Host closes the modal; the next sync clears pending + error.
+        let closed = FolderEditorView {
+            visible: false,
+            ..view.clone()
+        };
+        state.sync(&closed);
+        assert!(!state.save_pending);
+        assert!(state.save_error.is_none());
+        assert_eq!(state.focus, FolderFocus::None);
+        assert!(state.text_draft.is_none());
+    }
+
+    #[test]
+    fn save_error_display_localizes_prefix_and_timeout_but_keeps_host_detail() {
+        assert_eq!(
+            folder_save_error_display("Could not save the folder defaults: disk full"),
+            "无法保存文件夹默认值：disk full"
+        );
+        assert_eq!(
+            folder_save_error_display(FOLDER_SAVE_TIMEOUT_MESSAGE),
+            "保存未完成。请检查字段后重试。"
+        );
+        // Unrelated worker text is shown verbatim (no invented translation).
+        assert_eq!(folder_save_error_display("weird failure"), "weird failure");
+    }
+
+    #[test]
+    fn dialog_label_title_and_local_tr_fallbacks_keep_host_data() {
+        let view = open_view();
+        assert_eq!(folder_dialog_label(&view), "文件夹默认值 — Prod");
+        assert_eq!(folder_tr("Edit Folder Defaults"), "编辑文件夹");
+        assert_eq!(folder_tr("Close Folder Defaults"), "关闭文件夹默认值");
+        assert_eq!(folder_tr("Saving…"), "正在保存…");
+        assert_eq!(folder_tr("Override for this folder"), "此文件夹覆盖");
+        // Catalog-backed strings still resolve through `i18n::t`.
+        assert_eq!(folder_tr("Reset All"), "全部重置");
+        assert_eq!(folder_tr("Save"), "保存");
+        assert_eq!(folder_tr("Close"), "关闭");
+        assert_eq!(folder_tr("Appearance"), "外观");
+        assert_eq!(folder_tr("Terminal"), "终端");
+        assert_eq!(folder_tr("Logging"), "日志");
+        assert_eq!(
+            folder_tr(
+                "Colors and font for new terminals opened in this folder and its subfolders."
+            ),
+            "在此文件夹及其子文件夹中新建终端时使用的颜色与字体。"
+        );
+        // Unknown strings stay verbatim; no translation is invented.
+        assert_eq!(
+            folder_tr("a GPUI-only folder string"),
+            "a GPUI-only folder string"
+        );
+        let mut unnamed = view.clone();
+        unnamed.name_text.clear();
+        unnamed.path_text.clear();
+        assert_eq!(folder_dialog_label(&unnamed), "文件夹默认值");
+        let named = folder_fmt("Folder Defaults — {0}", &["Ops"]);
+        assert_eq!(named, "文件夹默认值 — Ops");
+    }
+}
+
+/// Stage E / E10c: shared single-line [`text_edit`] caret / selection model in
+/// the Folder Editor explicit text / number rows.
+#[cfg(test)]
+mod text_edit_model_tests {
+    use super::*;
+
+    fn text_row(key: &str, kind: &str, value: &str) -> FolderTriStateField {
+        FolderTriStateField {
+            key: key.to_owned(),
+            label: key.to_owned(),
+            kind: kind.to_owned(),
+            state: "explicit".to_owned(),
+            value: value.to_owned(),
+            ..FolderTriStateField::default()
+        }
+    }
+
+    /// Two explicit rows: a number (`font_size` = "14") and a text directory.
+    fn local_view() -> FolderEditorView {
+        FolderEditorView {
+            visible: true,
+            name_text: "Prod".to_owned(),
+            path_text: "Root / Prod".to_owned(),
+            terminal_fields: vec![
+                text_row(KEY_FONT_SIZE, "number", "14"),
+                text_row(KEY_LOGGING_DIRECTORY, "text", "C:\\logs"),
+            ],
+            ..FolderEditorView::default()
+        }
+    }
+
+    fn plain_mods() -> FolderKeyMods {
+        FolderKeyMods::default()
+    }
+
+    #[test]
+    fn folder_number_row_edits_at_caret_counts_cap_and_replaces_selection() {
+        let view = local_view();
+        let mut state = FolderEditorState::default();
+        state.focus = FolderFocus::Row(KEY_FONT_SIZE.to_owned());
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "14");
+        assert_eq!(state.text_caret_for(&view, KEY_FONT_SIZE), Caret::at(2));
+        // Home then insert a digit at the caret: "1" + "14" = "114".
+        assert!(state.move_focus_caret(&view, Motion::Home, false));
+        assert!(state.append_to_focus(&view, "1"));
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "114");
+        assert_eq!(state.text_caret_for(&view, KEY_FONT_SIZE), Caret::at(1));
+        // The 9-digit number cap applies to the inserted text: 8 more fit.
+        assert!(state.append_to_focus(&view, "23456789"));
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "123456714");
+        assert!(!state.append_to_focus(&view, "0"));
+        // Ctrl+A + Shift-free Home then Shift+End selects all; Ctrl+C copies
+        // the selection and Ctrl+X cuts it out of the draft.
+        assert!(state.select_all_focus(&view));
+        assert_eq!(
+            state
+                .text_caret_for(&view, KEY_FONT_SIZE)
+                .selection("123456714"),
+            Some("123456714")
+        );
+        assert_eq!(
+            state.copy_focus_selection(&view).as_deref(),
+            Some("123456714")
+        );
+        let cut = state.cut_focus_selection(&view).expect("cut selection");
+        assert_eq!(cut, "123456714");
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "");
+        assert_eq!(state.text_caret_for(&view, KEY_FONT_SIZE), Caret::at(0));
+        assert!(state.append_to_focus(&view, "7"));
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "7");
+        // Delete at the end is a no-op; Home + Delete removes it.
+        assert!(!state.delete_focus(&view));
+        assert!(state.move_focus_caret(&view, Motion::Home, false));
+        assert!(state.delete_focus(&view));
+        assert_eq!(state.text_value(&view, KEY_FONT_SIZE), "");
+        assert!(!state.backspace_focus(&view));
+        // Replacing a selected digit frees one slot for the number cap.
+        state.text_draft = None;
+        assert!(state.select_all_focus(&view));
+        let mut capped = FolderEditorState::default();
+        capped.focus = FolderFocus::Row(KEY_FONT_SIZE.to_owned());
+        capped.text_draft = Some(FolderTextDraft {
+            key: KEY_FONT_SIZE.to_owned(),
+            value: "14".to_owned(),
+        });
+        capped.text_caret = Caret::at(0);
+        assert!(capped.move_focus_caret(&view, Motion::Right, true));
+        assert_eq!(capped.copy_focus_selection(&view).as_deref(), Some("1"));
+        assert!(capped.append_to_focus(&view, "123456789"));
+        assert_eq!(capped.text_value(&view, KEY_FONT_SIZE), "123456784");
+    }
+
+    #[test]
+    fn folder_text_row_caret_ime_commit_and_control_filters() {
+        let view = local_view();
+        let mut state = FolderEditorState::default();
+        state.focus = FolderFocus::Row(KEY_LOGGING_DIRECTORY.to_owned());
+        assert_eq!(state.text_value(&view, KEY_LOGGING_DIRECTORY), "C:\\logs");
+        assert_eq!(
+            state.text_caret_for(&view, KEY_LOGGING_DIRECTORY),
+            Caret::at(7)
+        );
+        // Ctrl+Left word jump lands at the start of the path (the backslash is
+        // not whitespace), then a multi-char IME commit inserts there.
+        assert!(state.move_focus_caret(&view, Motion::WordLeft, false));
+        assert_eq!(
+            state.text_caret_for(&view, KEY_LOGGING_DIRECTORY),
+            Caret::at(0)
+        );
+        assert!(state.append_to_focus(&view, "我的"));
+        assert_eq!(
+            state.text_value(&view, KEY_LOGGING_DIRECTORY),
+            "我的C:\\logs"
+        );
+        // Control characters are still filtered at the caret.
+        assert!(!state.append_to_focus(&view, "\r\n\t"));
+        assert_eq!(
+            state.text_value(&view, KEY_LOGGING_DIRECTORY),
+            "我的C:\\logs"
+        );
+        // Ctrl+A then a multi-char "paste"/IME replaces the whole selection.
+        assert!(state.select_all_focus(&view));
+        assert!(state.append_to_focus(&view, "D:\\新的"));
+        assert_eq!(state.text_value(&view, KEY_LOGGING_DIRECTORY), "D:\\新的");
+        assert_eq!(
+            state.text_caret_for(&view, KEY_LOGGING_DIRECTORY),
+            Caret::at(5)
+        );
+        // Backspace removes the last scalar ("的" is one caret step).
+        assert!(state.backspace_focus(&view));
+        assert_eq!(state.text_value(&view, KEY_LOGGING_DIRECTORY), "D:\\新");
+        // Enter/choice rows are untouched: a non-text row has no editable draft.
+        state.focus = FolderFocus::Row(KEY_COLOR_SCHEME.to_owned());
+        assert!(!state.append_to_focus(&view, "x"));
+        assert!(!state.move_focus_caret(&view, Motion::Left, false));
+        assert!(state.copy_focus_selection(&view).is_none());
+    }
+
+    #[test]
+    fn folder_key_router_maps_caret_delete_and_clipboard_keys() {
+        let view = local_view();
+        let mut state = FolderEditorState::default();
+        state.focus = FolderFocus::Row(KEY_FONT_SIZE.to_owned());
+        let shift = FolderKeyMods {
+            shift: true,
+            ..plain_mods()
+        };
+        let ctrl = FolderKeyMods {
+            control: true,
+            ..plain_mods()
+        };
+        let intent = |key: &str, mods: FolderKeyMods| {
+            folder_key_intent(&view, &state, key, None, false, mods)
+        };
+        for (key, motion) in [
+            ("left", Motion::Left),
+            ("right", Motion::Right),
+            ("home", Motion::Home),
+            ("end", Motion::End),
+        ] {
+            assert_eq!(
+                intent(key, plain_mods()),
+                FolderKeyIntent::MoveCaret(motion, false),
+                "{key}"
+            );
+            assert_eq!(
+                intent(key, shift),
+                FolderKeyIntent::MoveCaret(motion, true),
+                "Shift+{key}"
+            );
+        }
+        assert_eq!(
+            intent("delete", plain_mods()),
+            FolderKeyIntent::DeleteForward
+        );
+        assert_eq!(
+            intent("backspace", plain_mods()),
+            FolderKeyIntent::Backspace
+        );
+        assert_eq!(intent("up", plain_mods()), FolderKeyIntent::FocusPrev);
+        assert_eq!(intent("down", plain_mods()), FolderKeyIntent::FocusNext);
+        assert_eq!(intent("c", ctrl), FolderKeyIntent::CopySelection);
+        assert_eq!(intent("x", ctrl), FolderKeyIntent::CutSelection);
+        assert_eq!(intent("a", ctrl), FolderKeyIntent::SelectAll);
+        assert_eq!(intent("v", ctrl), FolderKeyIntent::Paste);
+        assert_eq!(
+            intent(
+                "left",
+                FolderKeyMods {
+                    control: true,
+                    shift: true,
+                    ..plain_mods()
+                }
+            ),
+            FolderKeyIntent::MoveCaret(Motion::WordLeft, true)
+        );
+        assert_eq!(
+            intent("right", ctrl),
+            FolderKeyIntent::MoveCaret(Motion::WordRight, false)
+        );
+        assert_eq!(intent("b", ctrl), FolderKeyIntent::Ignore);
+        // Choice rows keep their own controls: arrows cycle, clipboard is inert.
+        let mut choice_view = view.clone();
+        choice_view.terminal_fields.push(FolderTriStateField {
+            key: KEY_COLOR_SCHEME.to_owned(),
+            kind: "choice".to_owned(),
+            state: "explicit".to_owned(),
+            value: "gTerm Default".to_owned(),
+            options: vec!["gTerm Default".to_owned(), "Solarized".to_owned()],
+            selected: 0,
+            ..FolderTriStateField::default()
+        });
+        state.focus = FolderFocus::Row(KEY_COLOR_SCHEME.to_owned());
+        let choice_intent = |key: &str, mods: FolderKeyMods| {
+            folder_key_intent(&choice_view, &state, key, None, false, mods)
+        };
+        assert_eq!(
+            choice_intent("left", plain_mods()),
+            FolderKeyIntent::CycleOption(-1)
+        );
+        assert_eq!(
+            choice_intent("right", plain_mods()),
+            FolderKeyIntent::CycleOption(1)
+        );
+        assert_eq!(choice_intent("c", ctrl), FolderKeyIntent::Ignore);
+        assert_eq!(
+            choice_intent("delete", plain_mods()),
+            FolderKeyIntent::Ignore
+        );
+    }
+}

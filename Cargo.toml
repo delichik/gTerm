@@ -12,6 +12,9 @@ members = [
     "crates/yshell-local",
     "crates/yshell-mcp",
     "crates/yshell-test-support",
+    "crates/yshell-gpui",
+    "crates/yshell-gpui-host",
+    "crates/yshell-gpui-wire",
     "xtask",
 ]
 # Keep the build tool out of plain `cargo build`/`cargo test` runs.
@@ -28,6 +31,9 @@ default-members = [
     "crates/yshell-local",
     "crates/yshell-mcp",
     "crates/yshell-test-support",
+    "crates/yshell-gpui",
+    "crates/yshell-gpui-host",
+    "crates/yshell-gpui-wire",
 ]
 resolver = "2"
 
@@ -53,15 +59,87 @@ strip = "symbols"
 [profile.release.package.yshell-terminal]
 opt-level = 3
 
+# OpenSSH encrypted-key generation/serialization runs bcrypt-pbkdf and the
+# AES/blowfish primitives. In an unoptimized debug Host build those pure-Rust
+# crates can make a single passphrase-protected Generate/Import take minutes
+# (the UI then looks hung). Optimize just these crypto dependencies in dev/test
+# builds; no runtime behavior changes.
+[profile.dev.package.bcrypt-pbkdf]
+opt-level = 3
+
+[profile.dev.package.blowfish]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.ctr]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
+
+# RSA 4096 key generation is dominated by big-integer arithmetic and RNG.
+# Optimizing the rsa crate alone still left num-bigint-dig unoptimized in dev
+# builds (~50s per RSA form submit); optimize its hot dependencies too.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.num-integer]
+opt-level = 3
+
+[profile.dev.package.num-iter]
+opt-level = 3
+
+[profile.dev.package.num-traits]
+opt-level = 3
+
+[profile.dev.package.rand]
+opt-level = 3
+
+[profile.dev.package.rand_chacha]
+opt-level = 3
+
+[profile.dev.package.rand_core]
+opt-level = 3
+
+# Secret envelopes use PBKDF2-HMAC-SHA256 (100k iterations) + AES-256-GCM for
+# every secret read/write. Unoptimized debug builds made encrypted key
+# generation / projection look like a hang; optimize these KDF/AEAD crates too.
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
 [workspace.dependencies]
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tempfile = "3"
 time = { version = "0.3.47", features = ["local-offset", "formatting", "macros"] }
 swash = "0.2.10"
-rfd = { version = "0.17.2", default-features = false }
-ssh-key = { version = "0.6.7", default-features = false, features = ["std", "encryption", "ecdsa", "ed25519", "getrandom"] }
+ssh-key = { version = "0.6.7", default-features = false, features = ["std", "encryption", "ecdsa", "ed25519", "rsa", "getrandom"] }
 regex = "1"
 vte = "0.15"
 flate2 = "1"
 base64 = "0.22"
+
+# gpui-macros 0.3.0 uses str::trim_prefix, which is unstable on the GNU stable
+# toolchain used for local Windows builds. The vendored copy replaces it with an
+# identical stable call; gpui's vendored source carries the same fix pattern.
+# Stage E / E10: vendored gpui_platform_windows 0.3.0 carries a one-file
+# dead-key fix (keydown ToUnicode flag 0 so dead accents compose; see
+# crates/yshell-gpui/vendor/gpui_platform_windows/PATCHES.md).
+[patch.crates-io]
+gpui-macros = { path = "crates/yshell-gpui/vendor/gpui-macros" }
+gpui = { path = "crates/yshell-gpui/vendor/gpui" }
+gpui_platform_windows = { path = "crates/yshell-gpui/vendor/gpui_platform_windows" }

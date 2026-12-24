@@ -24,10 +24,7 @@ pub use api::{HostCommand, HostEvent, ProcessRole};
 pub use bridge::try_notify_existing_instance;
 #[allow(unused_imports)] // used by ensure_host_process; re-export for tests / tooling
 pub use ensure::spawn_host;
-pub use ensure::{
-    connect_shell_client, connect_shell_client_attached, ensure_host_process,
-    inprocess_host_requested, spawn_shell,
-};
+pub use ensure::{connect_shell_client, connect_shell_client_attached, ensure_host_process};
 #[allow(unused_imports)] // re-exported for callers / future IPC wiring
 pub use liveness::{current_pid, force_terminate_pid, process_is_alive, terminate_pid};
 pub use roles::{

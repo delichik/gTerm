@@ -2,11 +2,13 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    sync::mpsc::RecvTimeoutError,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ssh2::{
@@ -18,6 +20,7 @@ use crate::{
     client::SftpBackend,
     error::{SftpError, SftpErrorKind, SftpResult},
     fs_entry::{DirectoryListing, FsEntry, FsEntryKind},
+    transfer_gate::{self, GateStatus},
 };
 
 const FILE_TYPE_MASK: u32 = 0o170000;
@@ -25,6 +28,11 @@ const FILE_TYPE_DIRECTORY: u32 = 0o040000;
 const FILE_TYPE_FILE: u32 = 0o100000;
 const FILE_TYPE_SYMLINK: u32 = 0o120000;
 const FILE_PERMISSIONS_MASK: u32 = 0o7777;
+
+/// Copy granularity between cooperative pause/cancel checks. Deliberately
+/// smaller than the old 64 KiB chunk so a pause or cancel takes effect within
+/// a few milliseconds even on a throttled link.
+const COPY_CHUNK_BYTES: usize = 16 * 1024;
 
 /// One authenticated SSH + SFTP channel kept alive across operations.
 ///
@@ -48,6 +56,10 @@ enum SftpConnectionSource {
 pub struct RealSftpBackend {
     source: SftpConnectionSource,
     live: RefCell<Option<LiveSftp>>,
+    /// Directories this backend has successfully listed. On a reconnect the
+    /// backend best-effort sweeps crash orphans (`.yshell-part-*` /
+    /// `.yshell-bak-*` / `.yshell-stage-*`) in those directories.
+    known_dirs: RefCell<BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for RealSftpBackend {
@@ -71,6 +83,7 @@ impl RealSftpBackend {
         Self {
             source: SftpConnectionSource::Config(Box::new(config)),
             live: RefCell::new(None),
+            known_dirs: RefCell::new(BTreeSet::new()),
         }
     }
 
@@ -81,6 +94,7 @@ impl RealSftpBackend {
         Self {
             source: SftpConnectionSource::Shared(transport),
             live: RefCell::new(None),
+            known_dirs: RefCell::new(BTreeSet::new()),
         }
     }
 
@@ -89,10 +103,22 @@ impl RealSftpBackend {
         *self.live.borrow_mut() = None;
     }
 
+    /// Best-effort cleanup of crash orphans in `dir`: entries named
+    /// `<dest>.yshell-{part,bak,stage}-<key>` whose key is not an active job of
+    /// this process and whose mtime is older than
+    /// [`transfer_gate::ORPHAN_GRACE`]. Active/parked jobs and freshly written
+    /// staging siblings are never removed.
+    pub fn sweep_staged_orphans(&self, dir: &str) -> SftpResult<usize> {
+        self.with_sftp_client("sweep stale staging files", |sftp| {
+            sweep_orphans_with_sftp(sftp, dir)
+        })
+    }
+
     fn ensure_connected(&self, operation: &str) -> SftpResult<()> {
         if self.live.borrow().is_some() {
             return Ok(());
         }
+        gate_check("SFTP connect")?;
         match &self.source {
             SftpConnectionSource::Shared(transport) => {
                 if !transport.is_connected() {
@@ -107,6 +133,7 @@ impl RealSftpBackend {
                         format!("shared SSH transport is unusable: {error}"),
                     )
                 })?;
+                gate_check("open shared SFTP channel")?;
                 let sftp = transport.session().sftp().map_err(|error| {
                     SftpError::new(
                         SftpErrorKind::Backend,
@@ -122,9 +149,13 @@ impl RealSftpBackend {
                 Ok(())
             }
             SftpConnectionSource::Config(config) => {
-                config.validate().map_err(map_ssh_error)?;
-                let tcp = connect_tcp_stream(config)?;
-                let session = connect_session(config, tcp)?;
+                // TCP connect + SSH handshake + host-key check + authentication
+                // run on a helper thread while the worker waits on the transfer
+                // gate. A pause/cancel returns to the pool immediately; the
+                // detached helper finishes (bounded by `connect_timeout`) and
+                // drops the unused session, closing its socket.
+                let session = connect_interruptible(config)?;
+                gate_check("open SFTP channel")?;
                 let sftp = session.sftp().map_err(|error| {
                     SftpError::new(
                         SftpErrorKind::Backend,
@@ -154,6 +185,15 @@ impl RealSftpBackend {
                     .as_ref()
                     .expect("ensure_connected must populate live SFTP")
                     .sftp;
+                if attempted_reconnect {
+                    // Fresh connection after a transport error: sweep crash
+                    // orphans in the directories this backend already listed.
+                    // Best effort; active jobs' staging files are protected by
+                    // the active-key registry and the age grace.
+                    for dir in self.known_dirs.borrow().iter() {
+                        let _ = sweep_orphans_with_sftp(sftp, dir);
+                    }
+                }
                 run(sftp)
             };
             // SFTP runs the session in blocking mode; an interactive shell on
@@ -187,8 +227,135 @@ impl RealSftpBackend {
     }
 }
 
+/// Runs TCP connect + SSH handshake + host-key verification + authentication.
+/// With an active transfer gate this happens on a helper thread so a
+/// pause/cancel is observed within ~25 ms; the helper is bounded by the
+/// configured connect/handshake timeout.
+fn connect_interruptible(config: &SshConnectionConfig) -> SftpResult<Session> {
+    if !transfer_gate::has_active_gate() {
+        return connect_config(config);
+    }
+    let worker_config = config.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("yshell-sftp-connect".to_owned())
+        .spawn(move || {
+            let _ = tx.send(connect_config(&worker_config));
+        });
+    let handle = match spawned {
+        Ok(handle) => handle,
+        Err(_) => return connect_config(config),
+    };
+    loop {
+        if let Some(error) = control_error("SFTP connect") {
+            // The helper owns the socket until its own timeout; dropping the
+            // join handle detaches it and the dropped session closes it.
+            drop(handle);
+            return Err(error);
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(result) => {
+                let _ = handle.join();
+                return result;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                return Err(SftpError::new(
+                    SftpErrorKind::Backend,
+                    "native SFTP connect helper ended without a result",
+                ));
+            }
+        }
+    }
+}
+
+fn connect_config(config: &SshConnectionConfig) -> SftpResult<Session> {
+    config.validate().map_err(map_ssh_error)?;
+    let tcp = connect_tcp_stream(config)?;
+    connect_session(config, tcp)
+}
+
+/// Returns the pause/cancel error for `operation`, or `None` when the active
+/// transfer may continue. With no gate (plain library use / unit tests) this
+/// is always `None`.
+fn control_error(operation: &str) -> Option<SftpError> {
+    match transfer_gate::poll() {
+        GateStatus::Run => None,
+        GateStatus::Paused => Some(SftpError::new(
+            SftpErrorKind::TransferPaused,
+            format!("{operation} was paused at a safe point"),
+        )),
+        GateStatus::Cancelled => Some(SftpError::new(
+            SftpErrorKind::TransferCancelled,
+            format!("{operation} was cancelled at a safe point"),
+        )),
+    }
+}
+
+/// Interruptible checkpoint before a single operation (stat / mkdir / rename /
+/// unlink / listing / opening a file / a finalize step). A pause/cancel that
+/// arrived earlier wins here; a blocking call that is already in flight
+/// finishes and the next checkpoint unwinds.
+fn gate_check(operation: &str) -> SftpResult<()> {
+    match control_error(operation) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Removes crash-orphaned staging siblings from one directory using an open
+/// SFTP handle. Returns how many top-level entries were removed; per-entry
+/// failures are ignored (the next sweep/reconnect retries).
+fn sweep_orphans_with_sftp(sftp: &Sftp, dir: &str) -> SftpResult<usize> {
+    let entries = sftp
+        .readdir(Path::new(dir))
+        .map_err(|error| map_sftp_error(dir, error, "list directory for orphan cleanup"))?;
+    let now = transfer_gate::unix_now_secs();
+    let mut removed = 0usize;
+    for (path, stat) in entries {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !transfer_gate::is_stale_staged_name(name, stat.mtime, now, transfer_gate::ORPHAN_GRACE)
+        {
+            continue;
+        }
+        let ok = if entry_kind_from_perm(stat.perm) == FsEntryKind::Directory {
+            remove_remote_tree_raw(sftp, &path)
+        } else {
+            sftp.unlink(&path).is_ok()
+        };
+        if ok {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Raw recursive removal used only for crash-orphan staging entries (never for
+/// a destination). Not interruptible: it only touches entries the orphan
+/// classifier already proved stale.
+fn remove_remote_tree_raw(sftp: &Sftp, path: &Path) -> bool {
+    let mut all_ok = true;
+    match sftp.readdir(path) {
+        Ok(entries) => {
+            for (child, stat) in entries {
+                if entry_kind_from_perm(stat.perm) == FsEntryKind::Directory {
+                    all_ok &= remove_remote_tree_raw(sftp, &child);
+                } else if sftp.unlink(&child).is_err() {
+                    all_ok = false;
+                }
+            }
+        }
+        Err(_) => return false,
+    }
+    all_ok && sftp.rmdir(path).is_ok()
+}
+
 impl SftpBackend for RealSftpBackend {
     fn list_dir(&self, path: &str) -> SftpResult<DirectoryListing> {
+        gate_check("list directory")?;
         self.with_sftp_client("list_dir", |sftp| {
             let mut entries = sftp
                 .readdir(Path::new(path))
@@ -202,9 +369,13 @@ impl SftpBackend for RealSftpBackend {
                 entries,
             })
         })
+        .inspect(|_listing| {
+            self.known_dirs.borrow_mut().insert(path.to_owned());
+        })
     }
 
     fn entry_kind(&self, path: &str) -> SftpResult<Option<FsEntryKind>> {
+        gate_check("stat")?;
         self.with_sftp_client("entry_kind", |sftp| match sftp.stat(Path::new(path)) {
             Ok(stat) => Ok(Some(entry_kind_from_perm(stat.perm))),
             Err(error) => {
@@ -219,6 +390,7 @@ impl SftpBackend for RealSftpBackend {
     }
 
     fn chmod(&mut self, path: &str, permissions: u32) -> SftpResult<()> {
+        gate_check("chmod")?;
         self.with_sftp_client("chmod", |sftp| {
             let existing = sftp
                 .stat(Path::new(path))
@@ -239,6 +411,7 @@ impl SftpBackend for RealSftpBackend {
     }
 
     fn delete(&mut self, path: &str) -> SftpResult<()> {
+        gate_check("delete")?;
         self.with_sftp_client("delete", |sftp| {
             if sftp.unlink(Path::new(path)).is_ok() {
                 return Ok(());
@@ -250,6 +423,7 @@ impl SftpBackend for RealSftpBackend {
     }
 
     fn remove_dir(&mut self, path: &str) -> SftpResult<()> {
+        gate_check("remove directory")?;
         self.with_sftp_client("remove_dir", |sftp| {
             sftp.rmdir(Path::new(path))
                 .map_err(|error| map_sftp_error(path, error, "remove directory"))?;
@@ -258,6 +432,7 @@ impl SftpBackend for RealSftpBackend {
     }
 
     fn rename(&mut self, from: &str, to: &str) -> SftpResult<()> {
+        gate_check("rename")?;
         self.with_sftp_client("rename", |sftp| {
             sftp.rename(Path::new(from), Path::new(to), Some(RenameFlags::OVERWRITE))
                 .map_err(|error| map_sftp_error(from, error, "rename"))?;
@@ -266,6 +441,7 @@ impl SftpBackend for RealSftpBackend {
     }
 
     fn mkdir(&mut self, path: &str) -> SftpResult<()> {
+        gate_check("make directory")?;
         self.with_sftp_client("mkdir", |sftp| {
             sftp.mkdir(Path::new(path), 0o755)
                 .map_err(|error| map_sftp_error(path, error, "mkdir"))?;
@@ -274,6 +450,7 @@ impl SftpBackend for RealSftpBackend {
     }
 
     fn upload_file(&mut self, local_path: &Path, remote_path: &str) -> SftpResult<()> {
+        gate_check("upload")?;
         drop(fs::File::open(local_path).map_err(|error| {
             SftpError::new(
                 SftpErrorKind::LocalIo,
@@ -283,6 +460,14 @@ impl SftpBackend for RealSftpBackend {
                 ),
             )
         })?);
+        // A transfer worker installs a deterministic key on the active gate.
+        // With a key the upload is written to a sibling staging part first and
+        // moved into place only when the copy completed (see
+        // `finalize_remote_file`), so an overwrite never truncates the old
+        // target before the new content is fully on the server. Without a gate
+        // (plain library use) the direct write path is unchanged.
+        let staging_key =
+            transfer_gate::transfer_key().map(|key| transfer_gate::sanitize_key(&key));
         self.with_sftp_client("upload_file", |sftp| {
             let mut local = fs::File::open(local_path).map_err(|error| {
                 SftpError::new(
@@ -293,16 +478,77 @@ impl SftpBackend for RealSftpBackend {
                     ),
                 )
             })?;
+            let source_meta = local.metadata().ok();
+            let source_len = source_meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
+            let part_path = staging_key
+                .as_deref()
+                .map(|key| transfer_gate::staged_sibling(remote_path, "part", key));
+            let write_path = part_path.as_deref().unwrap_or(remote_path);
+            // A resumed run continues from the staging part's saved size; a
+            // fresh run (or a missing/oversized part) starts from zero and
+            // truncates the part. The destination is never touched here.
+            let mut start: u64 = 0;
+            if let (Some(part), true) = (part_path.as_deref(), transfer_gate::resume_active()) {
+                if let Ok(stat) = sftp.stat(Path::new(part)) {
+                    let saved = stat.size.unwrap_or(0);
+                    if saved > 0 && saved <= source_len {
+                        start = saved;
+                    }
+                }
+            }
+            let mut flags = OpenFlags::WRITE | OpenFlags::CREATE;
+            if start == 0 {
+                flags |= OpenFlags::TRUNCATE;
+            }
             let mut remote = sftp
                 .open_mode(
-                    Path::new(remote_path),
-                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+                    Path::new(write_path),
+                    flags,
                     0o644,
                     OpenType::File,
                 )
-                .map_err(|error| map_sftp_error(remote_path, error, "open upload target"))?;
-            let mut buf = [0u8; 64 * 1024];
+                .map_err(|error| map_sftp_error(write_path, error, "open upload staging target"))?;
+            if start > 0 {
+                local.seek(SeekFrom::Start(start)).map_err(|error| {
+                    SftpError::new(
+                        SftpErrorKind::LocalIo,
+                        format!(
+                            "failed to resume local upload source `{}` at byte {start}: {error}",
+                            local_path.display()
+                        ),
+                    )
+                })?;
+                remote.seek(SeekFrom::Start(start)).map_err(|error| {
+                    SftpError::new(
+                        SftpErrorKind::Backend,
+                        format!("failed to seek upload staging target `{write_path}` to byte {start}: {error}"),
+                    )
+                })?;
+            }
+            let mut buf = [0u8; COPY_CHUNK_BYTES];
+            let mut done: u64 = start;
+            transfer_gate::report_bytes(done);
             loop {
+                // Non-blocking control hook: a paused job unwinds so its worker
+                // thread returns to the pool (the staging part stays for the
+                // resumed run); a cancelled job removes the part, leaving any
+                // pre-existing destination untouched.
+                match transfer_gate::poll() {
+                    GateStatus::Run => {}
+                    GateStatus::Paused => {
+                        return Err(paused_error("upload", remote_path));
+                    }
+                    GateStatus::Cancelled => {
+                        drop(remote);
+                        if let Some(part) = part_path.as_deref() {
+                            let _ = sftp.unlink(Path::new(part));
+                        }
+                        return Err(cancelled_error("upload", remote_path));
+                    }
+                }
+                if start == source_len && done >= source_len {
+                    break;
+                }
                 let read = local.read(&mut buf).map_err(|error| {
                     SftpError::new(
                         SftpErrorKind::LocalIo,
@@ -324,6 +570,8 @@ impl SftpBackend for RealSftpBackend {
                         ),
                     )
                 })?;
+                done += read as u64;
+                transfer_gate::report_bytes(done);
             }
             remote.flush().map_err(|error| {
                 SftpError::new(
@@ -331,11 +579,20 @@ impl SftpBackend for RealSftpBackend {
                     format!("failed to flush remote upload target `{remote_path}`: {error}"),
                 )
             })?;
+            drop(remote);
+            if let (Some(part), Some(key)) = (part_path.as_deref(), staging_key.as_deref()) {
+                finalize_remote_file(sftp, part, remote_path, key, source_meta.as_ref())?;
+            } else if let Some(meta) = source_meta.as_ref() {
+                // Direct (un-staged) library write: still carry the source
+                // mode / mtime over best effort.
+                apply_source_metadata_to_remote(sftp, Path::new(remote_path), meta);
+            }
             Ok(())
         })
     }
 
     fn download_file(&self, remote_path: &str, local_path: &Path) -> SftpResult<()> {
+        gate_check("download")?;
         if let Some(parent) = local_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -350,21 +607,76 @@ impl SftpBackend for RealSftpBackend {
                 )
             })?;
         }
+        // Mirrors upload_file: with a transfer key the download is written to
+        // a sibling staging part and only moved onto `local_path` once the
+        // whole file arrived. A pause keeps the part for an offset resume; a
+        // cancel deletes it, leaving any pre-existing local file untouched.
+        let staging_key =
+            transfer_gate::transfer_key().map(|key| transfer_gate::sanitize_key(&key));
         self.with_sftp_client("download_file", |sftp| {
+            let remote_stat = sftp.stat(Path::new(remote_path)).ok();
             let mut remote = sftp
                 .open(Path::new(remote_path))
                 .map_err(|error| map_sftp_error(remote_path, error, "open download source"))?;
-            let mut local = fs::File::create(local_path).map_err(|error| {
-                SftpError::new(
-                    SftpErrorKind::LocalIo,
-                    format!(
-                        "failed to open local download target `{}`: {error}",
-                        local_path.display()
-                    ),
-                )
-            })?;
-            let mut buf = [0u8; 64 * 1024];
+            let part_path = staging_key
+                .as_deref()
+                .map(|key| local_staged_sibling(local_path, "part", key));
+            let write_path = part_path.as_deref().unwrap_or(local_path);
+            let (mut local, start): (fs::File, u64) = if transfer_gate::resume_active() {
+                match fs::metadata(write_path).map(|meta| meta.len()) {
+                    Ok(saved) if saved > 0 => match fs::OpenOptions::new().write(true).open(write_path)
+                    {
+                        Ok(mut file) => {
+                            file.seek(SeekFrom::Start(saved)).map_err(|error| {
+                                SftpError::new(
+                                    SftpErrorKind::LocalIo,
+                                    format!(
+                                        "failed to resume local download target `{}` at byte {saved}: {error}",
+                                        write_path.display()
+                                    ),
+                                )
+                            })?;
+                            (file, saved)
+                        }
+                        // Part vanished or unreadable: start over cleanly.
+                        Err(_) => (create_local_download_file(write_path)?, 0),
+                    },
+                    _ => (create_local_download_file(write_path)?, 0),
+                }
+            } else {
+                (create_local_download_file(write_path)?, 0)
+            };
+            if start > 0 {
+                remote.seek(SeekFrom::Start(start)).map_err(|error| {
+                    SftpError::new(
+                        SftpErrorKind::Backend,
+                        format!(
+                            "failed to seek remote download source `{remote_path}` to byte {start}: {error}"
+                        ),
+                    )
+                })?;
+            }
+            let mut buf = [0u8; COPY_CHUNK_BYTES];
+            let mut done: u64 = start;
+            transfer_gate::report_bytes(done);
             loop {
+                // See upload_file: pause unwinds (staging part kept for resume),
+                // cancel unwinds and drops the part without touching `local_path`.
+                match transfer_gate::poll() {
+                    GateStatus::Run => {}
+                    GateStatus::Paused => {
+                        let _ = local.flush();
+                        return Err(paused_error("download", remote_path));
+                    }
+                    GateStatus::Cancelled => {
+                        drop(local);
+                        drop(remote);
+                        if let Some(part) = part_path.as_deref() {
+                            let _ = fs::remove_file(part);
+                        }
+                        return Err(cancelled_error("download", remote_path));
+                    }
+                }
                 let read = remote.read(&mut buf).map_err(|error| {
                     SftpError::new(
                         SftpErrorKind::Backend,
@@ -386,6 +698,8 @@ impl SftpBackend for RealSftpBackend {
                         ),
                     )
                 })?;
+                done += read as u64;
+                transfer_gate::report_bytes(done);
             }
             local.flush().map_err(|error| {
                 SftpError::new(
@@ -396,8 +710,363 @@ impl SftpBackend for RealSftpBackend {
                     ),
                 )
             })?;
+            drop(local);
+            drop(remote);
+            if let (Some(part), Some(key)) = (part_path.as_deref(), staging_key.as_deref()) {
+                finalize_local_file(part, local_path, key, remote_stat.as_ref())?;
+            } else if let Some(stat) = remote_stat.as_ref() {
+                apply_remote_metadata_to_local(local_path, stat);
+            }
             Ok(())
         })
+    }
+}
+
+fn paused_error(operation: &str, path: &str) -> SftpError {
+    SftpError::new(
+        SftpErrorKind::TransferPaused,
+        format!("{operation} of `{path}` was paused at a safe point"),
+    )
+}
+
+fn cancelled_error(operation: &str, path: &str) -> SftpError {
+    SftpError::new(
+        SftpErrorKind::TransferCancelled,
+        format!("{operation} of `{path}` was cancelled"),
+    )
+}
+
+fn local_staged_sibling(path: &Path, tag: &str, key: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".yshell-{tag}-{key}"));
+    PathBuf::from(name)
+}
+
+fn create_local_download_file(path: &Path) -> SftpResult<fs::File> {
+    fs::File::create(path).map_err(|error| {
+        SftpError::new(
+            SftpErrorKind::LocalIo,
+            format!(
+                "failed to open local download target `{}`: {error}",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// Moves a fully uploaded staging part onto `destination`, keeping the old
+/// destination recoverable.
+///
+/// 1. Interruptible checkpoints run before the destination is touched. A
+///    pause/cancel that arrived earlier returns `TransferPaused` /
+///    `TransferCancelled` here: the staging part stays and the old destination
+///    is untouched, so a resumed run (or a parked cancel) can handle it.
+/// 2. A stale backup from an interrupted earlier finalize is dropped, then one
+///    last checkpoint runs before the commit starts.
+/// 3. Commit section (`begin_commit`): an existing destination is renamed to a
+///    sibling backup (a symlink is moved as a link, never followed; a directory
+///    is refused so a file transfer can never wipe a tree), then the part is
+///    renamed onto the destination. If that fails the backup is renamed back,
+///    so the old file is restored. While the commit guard is alive a pause or
+///    cancel cannot interrupt the swap; it takes effect after the destination
+///    is consistent again.
+/// 4. Best effort metadata: an overwritten regular file keeps the previous
+///    mode, owner/group and atime/mtime (`setstat` calls are separate so a
+///    server that refuses chown still lets mode/times apply); a new file takes
+///    the local source's mode and mtime. A symlink replaced as a link is left
+///    alone (its target metadata is untouched). The backup is then deleted; a
+///    leftover backup is a crash orphan swept on a later listing/reconnect.
+///
+/// All entries are siblings, so the renames stay on one filesystem and are
+/// atomic on POSIX servers.
+fn finalize_remote_file(
+    sftp: &Sftp,
+    part: &str,
+    destination: &str,
+    key: &str,
+    source_meta: Option<&fs::Metadata>,
+) -> SftpResult<()> {
+    let part_path = Path::new(part);
+    let destination_path = Path::new(destination);
+    let backup = transfer_gate::staged_sibling(destination, "bak", key);
+    let backup_path = Path::new(&backup);
+    gate_check("finalize upload")?;
+    let existing = match sftp.lstat(destination_path) {
+        Ok(stat) => Some(stat),
+        Err(error) => {
+            let mapped = map_sftp_error(destination, error, "inspect overwrite target");
+            if mapped.kind == SftpErrorKind::NotFound {
+                None
+            } else {
+                return Err(mapped);
+            }
+        }
+    };
+    if let Some(stat) = &existing {
+        if entry_kind_from_perm(stat.perm) == FsEntryKind::Directory {
+            let _ = sftp.unlink(part_path);
+            return Err(SftpError::new(
+                SftpErrorKind::InvalidPath,
+                format!("cannot overwrite remote directory `{destination}` with a file"),
+            ));
+        }
+    }
+    let _ = sftp.unlink(backup_path);
+    // Last interruptible point: a pause/cancel that raced the lstat / backup
+    // cleanup wins before the destination is renamed away.
+    gate_check("finalize upload")?;
+    let _commit = transfer_gate::begin_commit();
+    let moved_old = if existing.is_some() {
+        sftp.rename(destination_path, backup_path, Some(RenameFlags::OVERWRITE))
+            .map_err(|error| {
+                map_sftp_error(destination, error, "move overwrite target to backup")
+            })?;
+        true
+    } else {
+        false
+    };
+    if let Err(error) = sftp.rename(part_path, destination_path, Some(RenameFlags::OVERWRITE)) {
+        if moved_old {
+            let _ = sftp.rename(backup_path, destination_path, Some(RenameFlags::OVERWRITE));
+        }
+        return Err(map_sftp_error(part, error, "move staged upload into place"));
+    }
+    match &existing {
+        Some(stat) => {
+            // Keep the previous regular-file metadata across the overwrite; a
+            // symlink was replaced as a link, so its target is untouched.
+            if entry_kind_from_perm(stat.perm) != FsEntryKind::Symlink {
+                apply_existing_remote_metadata(sftp, destination_path, stat);
+            }
+        }
+        None => {
+            if let Some(meta) = source_meta {
+                apply_source_metadata_to_remote(sftp, destination_path, meta);
+            }
+        }
+    }
+    let _ = sftp.unlink(backup_path);
+    drop(_commit);
+    Ok(())
+}
+
+/// Best-effort re-application of the overwritten destination's metadata:
+/// permission bits, owner/group, then atime/mtime. Each attribute is a separate
+/// `setstat` so a server that refuses chown (common for non-root users) still
+/// applies mode and timestamps.
+fn apply_existing_remote_metadata(sftp: &Sftp, path: &Path, stat: &FileStat) {
+    if let Some(perm) = stat.perm {
+        let _ = sftp.setstat(
+            path,
+            FileStat {
+                size: None,
+                uid: None,
+                gid: None,
+                perm: Some(perm & FILE_PERMISSIONS_MASK),
+                atime: None,
+                mtime: None,
+            },
+        );
+    }
+    if stat.uid.is_some() || stat.gid.is_some() {
+        let _ = sftp.setstat(
+            path,
+            FileStat {
+                size: None,
+                uid: stat.uid,
+                gid: stat.gid,
+                perm: None,
+                atime: None,
+                mtime: None,
+            },
+        );
+    }
+    if stat.atime.is_some() || stat.mtime.is_some() {
+        let _ = sftp.setstat(
+            path,
+            FileStat {
+                size: None,
+                uid: None,
+                gid: None,
+                perm: None,
+                atime: stat.atime,
+                mtime: stat.mtime,
+            },
+        );
+    }
+}
+
+/// Best-effort source metadata for a newly uploaded remote file: mode and
+/// mtime derived from the local source (atime mirrors mtime). Servers that
+/// refuse `setstat` simply keep the server defaults; the transfer still
+/// succeeds.
+fn apply_source_metadata_to_remote(sftp: &Sftp, path: &Path, meta: &fs::Metadata) {
+    if let Some(mode) = local_source_mode(meta) {
+        let _ = sftp.setstat(
+            path,
+            FileStat {
+                size: None,
+                uid: None,
+                gid: None,
+                perm: Some(mode),
+                atime: None,
+                mtime: None,
+            },
+        );
+    }
+    if let Some(mtime) = unix_seconds(meta.modified().ok()) {
+        let _ = sftp.setstat(
+            path,
+            FileStat {
+                size: None,
+                uid: None,
+                gid: None,
+                perm: None,
+                atime: Some(mtime),
+                mtime: Some(mtime),
+            },
+        );
+    }
+}
+
+fn local_source_mode(meta: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & FILE_PERMISSIONS_MASK)
+    }
+    #[cfg(not(unix))]
+    {
+        Some(if meta.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        })
+    }
+}
+
+fn unix_seconds(time: Option<SystemTime>) -> Option<u64> {
+    time.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+}
+
+/// Local mirror of [`finalize_remote_file`] using sibling renames
+/// (`MoveFileEx` on the same volume): old destination -> backup, staged part
+/// -> destination, rollback on failure, then backup removed. A symlink
+/// destination is moved as a link; a directory destination is refused.
+fn finalize_local_file(
+    part: &Path,
+    destination: &Path,
+    key: &str,
+    remote_stat: Option<&FileStat>,
+) -> SftpResult<()> {
+    let backup = local_staged_sibling(destination, "bak", key);
+    // Interruptible checkpoint before the destination is touched: a pause or
+    // cancel that arrived earlier leaves the staging part and the old file.
+    gate_check("finalize download")?;
+    let existing = match fs::symlink_metadata(destination) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            let _ = fs::remove_file(part);
+            return Err(SftpError::new(
+                SftpErrorKind::LocalIo,
+                format!(
+                    "failed to inspect local overwrite target `{}`: {error}",
+                    destination.display()
+                ),
+            ));
+        }
+    };
+    if existing.as_ref().is_some_and(|meta| meta.is_dir()) {
+        let _ = fs::remove_file(part);
+        return Err(SftpError::new(
+            SftpErrorKind::InvalidPath,
+            format!(
+                "cannot overwrite local directory `{}` with a file",
+                destination.display()
+            ),
+        ));
+    }
+    let _ = fs::remove_file(&backup);
+    // Last interruptible point before the local swap.
+    gate_check("finalize download")?;
+    let _commit = transfer_gate::begin_commit();
+    let moved_old = if existing.is_some() {
+        fs::rename(destination, &backup).map_err(|error| {
+            let _ = fs::remove_file(part);
+            SftpError::new(
+                SftpErrorKind::LocalIo,
+                format!(
+                    "failed to move local overwrite target `{}` to backup: {error}",
+                    destination.display()
+                ),
+            )
+        })?;
+        true
+    } else {
+        false
+    };
+    if let Err(error) = fs::rename(part, destination) {
+        if moved_old {
+            let _ = fs::rename(&backup, destination);
+        }
+        return Err(SftpError::new(
+            SftpErrorKind::LocalIo,
+            format!(
+                "failed to move staged download into place at `{}`: {error}",
+                destination.display()
+            ),
+        ));
+    }
+    match existing {
+        Some(metadata) => {
+            // Keep the overwritten local file's permissions and timestamps
+            // (best effort). Symlinks were replaced as links.
+            if !metadata.file_type().is_symlink() {
+                let times = fs::FileTimes::new()
+                    .set_accessed(metadata.accessed().unwrap_or(SystemTime::now()))
+                    .set_modified(metadata.modified().unwrap_or(SystemTime::now()));
+                set_local_times(destination, times);
+                let _ = fs::set_permissions(destination, metadata.permissions());
+            }
+        }
+        None => {
+            if let Some(stat) = remote_stat {
+                apply_remote_metadata_to_local(destination, stat);
+            }
+        }
+    }
+    let _ = fs::remove_file(&backup);
+    drop(_commit);
+    Ok(())
+}
+
+/// Best-effort local metadata for a newly downloaded file: mtime from the
+/// remote entry (atime mirrors it) and the read-only bit when the remote mode
+/// has no write bits. Windows has no POSIX mode bits; that mapping is the
+/// honest local equivalent.
+fn apply_remote_metadata_to_local(path: &Path, stat: &FileStat) {
+    if let Some(mtime) = stat.mtime {
+        let time = UNIX_EPOCH + Duration::from_secs(mtime);
+        let times = fs::FileTimes::new().set_accessed(time).set_modified(time);
+        set_local_times(path, times);
+    }
+    if let Some(perm) = stat.perm {
+        if perm & 0o222 == 0 {
+            if let Ok(metadata) = fs::metadata(path) {
+                let mut permissions = metadata.permissions();
+                permissions.set_readonly(true);
+                let _ = fs::set_permissions(path, permissions);
+            }
+        }
+    }
+}
+
+/// Applies `times` to an existing local file; best effort (errors ignored).
+fn set_local_times(path: &Path, times: fs::FileTimes) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_times(times);
     }
 }
 

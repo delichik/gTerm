@@ -43,6 +43,12 @@ pub enum ShellJob {
         secondary: bool,
         reply: Sender<Result<Option<WireTerminalSnapshot>, String>>,
     },
+    /// Stage F（Q7）：one split leaf's own terminal snapshot (by pane id).
+    GetPaneTerminalSnapshot {
+        window_id: u64,
+        pane_id: u64,
+        reply: Sender<Result<Option<WireTerminalSnapshot>, String>>,
+    },
 }
 
 #[derive(Clone, Default)]

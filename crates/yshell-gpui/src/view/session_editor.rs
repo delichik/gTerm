@@ -1,0 +1,13020 @@
+//! Session Editor modal for the GPUI main shell (v2, full historical sections).
+//!
+//! A self-contained in-shell modal that renders the Host-owned Session Editor
+//! draft and sends edits through the existing Host `ui_call` surface. The
+//! Host projection is the source of truth for visibility, the active section,
+//! the active auth method, managed-key / proxy / tunnel / login-step rows,
+//! sub-dialog drafts, tri-state overrides and every validation outcome.
+//!
+//! ## Sections (left navigation, all driven by Host projections)
+//!
+//! * **General** — folder (read-only), Name, Host, Port, Username.
+//! * **Authentication** — page-level Inherit bar + source/parent summary,
+//!   auth-method segmented control (`Password` / `Private key` / `SSH agent`
+//!   / `Keyboard-interactive`), Password (masked, `Stored password` hint),
+//!   managed-key list + legacy key hint + masked passphrase, the Auth Test
+//!   result banner (`hint` / `loaded` / `success` / `failed`).
+//! * **Login Script** — Inherit bar, step list (`editor_login_steps`) with
+//!   selection, add Keys / add Wait, edit / duplicate / move up / move down /
+//!   delete; the Host-projected step sub-dialog (`editor_login_step_*`) edits
+//!   name, raw Keys, the tokens checkbox and Wait millis and saves through
+//!   `save_editor_login_step` / `cancel_editor_login_step`.
+//! * **Proxy** — Inherit bar, managed-proxy picker (`editor_proxy_option_labels`
+//!   / `editor_proxy_option_index`; `no-proxy` -> `set_editor_proxy_mode_none`,
+//!   any profile -> `select_editor_proxy([index - 1])`), selected detail,
+//!   missing-proxy warning and legacy-proxy read-only summary.
+//! * **Tunnels** — Inherit bar, tunnel list (`editor_tunnels`) with selection,
+//!   add / edit / duplicate / delete / clear; the Host-projected tunnel
+//!   sub-dialog (`editor_tunnel_dialog_*`) edits Name, Type (local / remote /
+//!   dynamic), Bind host / port, Destination host / port and On connect, and
+//!   saves through `save_editor_tunnel_dialog` / `cancel_editor_tunnel_dialog`.
+//! * **Appearance** — Inherit bar, color-scheme chooser
+//!   (`select_editor_scheme_index` + font preset via `select_editor_font_index`),
+//!   tri-state Appearance and Terminal rows (`editor_appearance_fields` /
+//!   `editor_terminal_fields`; Inherit <-> Explicit via
+//!   `editor_theme_field_action`, typing via `update_editor_theme_field`),
+//!   reset-all-to-inherit (`reset_all_editor_theme`), icon index
+//!   (`update_editor_icon_index`), custom icon path text
+//!   (`update_editor_icon_custom`), icon reset (`reset_editor_icon`) and the
+//!   Notes free-text buffer (`update_editor_notes`).
+//!
+//! ## Inheritance
+//!
+//! Every page-level Inherit scope (auth / login / proxy / tunnels / terminal
+//! style) renders a toggle (`set_editor_inherit_*([bool])`), the nearest
+//! parent source (`editor_inherit_sources`) and the Host-resolved parent
+//! summary. When no parent defines the scope an explicit Chinese note says
+//! which defaults apply. The toggle is always Host-owned; the UI never
+//! flips it locally. Editing a field that the Host treats as a local override
+//! turns Inherit off in the Host draft (the next projection reflects it).
+//!
+//! ## Footer / closing / pending saves
+//!
+//! * `Test Connection` -> `test_editor_auth` (result is rendered from
+//!   `editor_auth_test_*`; nothing is assumed).
+//! * `Cancel` / `×` / scrim / Esc -> `request_close_session_editor_modal`;
+//!   the Host opens `editor_discard_dialog_visible` for dirty drafts. The
+//!   discard dialog's `Discard` -> `confirm_discard_session_editor`; its
+//!   `Cancel` / scrim / Esc -> `cancel_discard_session_editor`. **Enter never
+//!   confirms Discard** in that dialog.
+//! * `Save` -> sync the full local buffers, then
+//!   `save_editor_to_saved_session`. `Save and Connect` -> the same sync, then
+//!   `save_editor_and_connect`. The modal closes only when the Host projection
+//!   reports `editor_modal_visible = false`. A failed call keeps the modal
+//!   open and shows the worker error text (`<method>: <detail>`) when it
+//!   survives into `status_text`, otherwise the pending state times out after
+//!   [`SAVE_TIMEOUT`] with an inline failure message.
+//! * Auth updates are skipped while `editor_inherit_auth` is true so saving an
+//!   inherited session cannot detach Inherit (the Host's
+//!   `update_editor_username` / `_password` / `_passphrase` detach it). Local
+//!   secret drafts are cleared when the Host reports Inherit auth turned on.
+//!
+//! ## Sub-dialogs and input ownership
+//!
+//! The Login Script and Tunnels sub-dialogs are Host-projected overlays above
+//! the editor. While one is visible it owns the keyboard and mouse:
+//! Tab/Shift+Tab (and Up/Down where no list is being navigated) move focus,
+//! Left/Right cycle tunnel types and choice rows, Space toggles
+//! checkboxes / cycles tunnel type, Enter saves the sub-dialog, Esc cancels
+//! only the sub-dialog. Password / passphrase plaintext is never rendered,
+//! never placed in an accessibility value and never logged; the state's
+//! `Debug` output redacts both (and the raw Login Script Keys text).
+//!
+//! ## Known boundaries of this pass
+//!
+//! * Icon **Browse** opens the real native Windows open-file dialog
+//!   (`GetOpenFileNameW`, comdlg32) in the GPUI process when the Host icon
+//!   index is `Custom image` (3) and no save is pending. The picked path fills
+//!   the custom-icon buffer and is sent to the Host through the existing
+//!   `update_editor_icon_custom` ui_call; `Save` persists it with the session.
+//!   Cancelling the picker changes nothing. The dialog runs its own Win32
+//!   modal message loop, so it is opened on the background executor instead
+//!   of inside the click listener (which would re-enter GPUI while its App
+//!   borrow is held and panic); the picked path is applied on the foreground
+//!   when the background task returns. Browse is disabled while a pick is in
+//!   flight so a second dialog cannot open. On non-Windows targets the button
+//!   stays disabled with an inline hint. `request_editor_icon_browse` is not
+//!   used: that Host flag is polled only by the Slint shell.
+//! * Text inputs are append/backspace buffers (same model as v1 / Quick
+//!   Connect): no caret movement, selection or Home/End/Delete; notes and
+//!   Login Keys are edited as single-line text (use the raw `{Enter}` escape
+//!   in Keys). Ctrl+A / Ctrl+C / Ctrl+X are swallowed; Ctrl+V pastes.
+//! * Proxy / keys / terminal-style manager windows and SFTP/Advanced editor
+//!   sections are not part of the six GPUI editor sections.
+//!
+//! ## Host semantics relied on
+//!
+//! * `editor_password_text` / `editor_passphrase_text` are always projected as
+//!   the empty string (secrets never travel on the wire). While the modal is
+//!   open the local buffers are authoritative for text inputs: the Host only
+//!   echoes our own `update_editor_*` calls, and those echoes can arrive after
+//!   a newer keystroke. Overwriting a local buffer from a late echo would drop
+//!   characters (the Quick Connect race, fixed the same way). `sync`
+//!   initializes from the Host when the editor opens (or its target changes)
+//!   and clears everything — including the secret buffers, notes, dialogs and
+//!   pending state — as soon as the projection reports the modal closed.
+//! * Sub-dialog buffers initialize from the Host projection on the closed ->
+//!   open transition and are cleared when the Host closes the dialog.
+//! * The known invalid states (name, host, port, missing password/response,
+//!   missing/vanished managed key, missing managed proxy, empty Keys, invalid
+//!   Wait millis, empty bind/destination host, invalid bind/destination port)
+//!   are surfaced locally *before* dispatching the owning Host call, so the
+//!   common Host validation failures never need a round trip.
+//!
+//! Contract used by `shell.rs`:
+//!   * `ShellState.editor: SessionEditorView` (mapped from the wire in
+//!     `terminal_frame::state_from_projection`)
+//!   * `ShellView.session_editor: SessionEditorState`
+//!   * `ShellView::session_editor_visible()`
+//!   * `ShellView::session_editor_overlay(theme, cx)`
+//!   * `ShellView::handle_session_editor_key(ev, window, cx)`
+//!   * `ShellView::set_state` calls `session_editor.sync(&state.editor)`.
+
+use std::time::{Duration, Instant};
+
+use gpui::{
+    div, prelude::*, px, Context, Div, FontWeight, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, Rgba, Role, SharedString, Stateful, Window,
+};
+use yshell_gpui_wire::ShellProjection;
+
+use super::accessibility;
+use super::i18n;
+use super::icons;
+use super::shell::ShellView;
+use super::state::{HostArg, ShellAction};
+use super::text_edit::{self, Caret, Motion};
+use super::theme::Theme;
+use crate::terminal_input::quick_connect_prefer_text;
+
+/// Localized Chinese for the GPUI-only Session Editor strings that the shared
+/// `i18n` catalog / EXTRA table does not cover. Catalog strings fall through
+/// to `i18n::t` (and unknown strings fall back to English).
+fn editor_tr(en: &'static str) -> &'static str {
+    if crate::view::i18n::is_english() {
+        return en;
+    }
+    match en {
+        "SSH agent" => "SSH 代理",
+        "Keyboard-interactive" => "键盘交互",
+        "Unknown" => "未知",
+        "Auth method" => "认证方式",
+        "Close Session Editor" => "关闭会话编辑器",
+        "Folder not found" => "未找到文件夹",
+        "Folder: {0}" => "文件夹：{0}",
+        "Enter a session name before saving." => "请先输入会话名称再保存。",
+        "Enter a host before saving." => "请先输入主机再保存。",
+        "Port must be a whole number between 1 and 65535." => "端口必须是 1 到 65535 之间的整数。",
+        "Enter a password, or switch to another authentication method." => {
+            "请输入密码，或切换到其他认证方式。"
+        }
+        "Enter a response for keyboard-interactive authentication, or keep the stored response." => {
+            "请输入键盘交互认证的响应，或保留已保存的响应。"
+        }
+        "Saving…" => "正在保存…",
+        "Save did not complete. Check the fields and try again." => {
+            "保存未完成。请检查字段后重试。"
+        }
+        "Could not save the session: {0}" => "无法保存会话：{0}",
+        "Discard unsaved changes to this session? This cannot be undone." => {
+            "要放弃对此会话的未保存更改吗？此操作无法撤销。"
+        }
+        "Stored password" => "已保存密码",
+        "Saved response" => "已保存响应",
+        "Leave blank to keep it." => "留空以保留。",
+        "Stored as the saved keyboard-interactive response." => "保存为键盘交互的已保存响应。",
+        "Stored for this session when you save." => "保存时为此会话存储。",
+        "Keyboard-interactive challenges are answered when you connect. The value above is stored as the saved response." => {
+            "键盘交互挑战会在连接时回答。上方的值将保存为已保存响应。"
+        }
+        "No managed private keys yet. Import an OpenSSH private key in the Private Keys manager, then pick it here." => {
+            "尚无托管私钥。请在私钥管理器中导入 OpenSSH 私钥，然后在此选择。"
+        }
+        "A passphrase is already stored for the legacy key. Leave blank to keep it." => {
+            "旧版密钥已保存口令。留空以保留。"
+        }
+        "Optional. Leave blank to be asked when the key is needed." => {
+            "可选。留空则会在需要密钥时询问。"
+        }
+        "SSH agent authentication. No password or key is stored for this session; the agent must hold the key when you connect." => {
+            "SSH 代理认证。此会话不保存密码或密钥；连接时 SSH 代理必须持有该密钥。"
+        }
+        "The Host reported an unknown authentication method. Choose a method above." => {
+            "Host 报告了未知的认证方式。请在上方选择一种方式。"
+        }
+        // ---- section names / navigation ----------------------------------
+        "General" => "通用",
+        "Authentication" => "认证",
+        "Login Script" => "登录脚本",
+        "Proxy" => "代理",
+        "Tunnels" => "隧道",
+        "Appearance" => "外观",
+        "Terminal Style" => "终端样式",
+        // ---- inheritance -------------------------------------------------
+        "Inherit from parent" => "从父级继承",
+        "Inherit" => "继承",
+        "Inherited" => "继承",
+        "Explicit" => "显式",
+        "Custom" => "自定义",
+        "Override for this session" => "本会话覆盖",
+        "Using parent: Folder «{0}» / Global" => "使用父级：文件夹「{0}」/ 全局",
+        "Using parent: Global" => "使用父级：全局",
+        "Using parent style: {0}" => "正在使用上级样式：{0}",
+        "Using {0} login step(s) from the parent. Editing will turn off Inherit for this session." => {
+            "使用父级的 {0} 个登录步骤。编辑后将关闭本会话的继承。"
+        }
+        "Using {0} tunnel(s) from the parent. Editing will turn off Inherit for this session." => {
+            "使用父级的 {0} 条隧道。编辑后将关闭本会话的继承。"
+        }
+        "No parent authentication is defined; defaults apply while inheriting." => {
+            "父级未定义认证；开启继承时使用默认设置。"
+        }
+        "Parent authentication: {0}" => "父级认证：{0}",
+        "No parent login script is defined." => "父级未定义登录脚本。",
+        "No parent proxy is defined; inherited sessions use No Proxy." => {
+            "父级未定义代理；继承时使用“无代理”。"
+        }
+        "Parent proxy: {0}" => "父级代理：{0}",
+        "No parent tunnels are defined." => "父级未定义隧道。",
+        "No parent terminal style is defined; built-in defaults apply." => {
+            "父级未定义终端样式；使用内置默认值。"
+        }
+        "Source: {0}" => "来源：{0}",
+        "Built-in default" => "内置默认",
+        "Global" => "全局",
+        "Folder «{0}»" => "文件夹「{0}」",
+        "Scheme «{0}»" => "配色「{0}」",
+        "Reset all to inherit" => "全部恢复继承",
+        // ---- proxy -------------------------------------------------------
+        "No proxy" => "无代理",
+        "No managed proxies yet. Add one in Proxies, or keep No Proxy." => {
+            "尚无托管代理。请在“代理”中添加，或保持“无代理”。"
+        }
+        "Choose a managed proxy profile or choose No Proxy." => {
+            "请选择一个托管代理配置，或选择“无代理”。"
+        }
+        "Legacy proxy" => "旧版代理",
+        "Profiles are managed in Proxies." => "配置在“代理”中管理。",
+        // ---- login script -------------------------------------------------
+        "Add Keys" => "添加按键",
+        "Edit Keys" => "编辑按键",
+        "Edit Wait" => "编辑等待",
+        "No steps — use Keys / Wait above" => "暂无步骤 — 请使用上方的“按键 / 等待”",
+        "Expand session tokens ({{host}}, {{username}})" => "展开 {host} 与 {username} 标记",
+        "Login step keys must not be empty." => "按键步骤的内容不能为空。",
+        "Wait must be a whole number of milliseconds." => "等待时间必须是整数毫秒。",
+        "Keys" => "按键",
+        "Wait" => "等待",
+        // ---- tunnels ------------------------------------------------------
+        "Add Tunnel" => "添加隧道",
+        "Edit Tunnel" => "编辑隧道",
+        "No tunnels — use + above" => "暂无隧道 — 请使用上方的 + 添加",
+        "Local forward" => "本地转发",
+        "Remote forward" => "远程转发",
+        "Dynamic (SOCKS)" => "动态 (SOCKS)",
+        "Local" => "本地",
+        "Remote" => "远程",
+        "Dynamic" => "动态",
+        "Bind host" => "绑定主机",
+        "Bind port" => "绑定端口",
+        "Destination" => "目标位置",
+        "On connect" => "连接时",
+        "Enabled" => "已启用",
+        "Disabled" => "已禁用",
+        "Type" => "类型",
+        "Optional" => "可选",
+        "Tunnels are saved with the session and start when it connects." => {
+            "隧道随会话保存，连接时自动启动。"
+        }
+        "Tunnel listen host must not be empty." => "监听主机不能为空。",
+        "Tunnel listen port must be a whole number between 1 and 65535." => {
+            "监听端口必须是 1 到 65535 之间的整数。"
+        }
+        "Tunnel target host must not be empty." => "目标主机不能为空。",
+        "Tunnel target port must be a whole number between 1 and 65535." => {
+            "目标端口必须是 1 到 65535 之间的整数。"
+        }
+        // ---- appearance / icon / notes -----------------------------------
+        "Session icon" => "会话图标",
+        "Custom image path" => "自定义图片路径",
+        "Pick an image file with the system file picker. The chosen path fills the custom image field and is saved with the session." => {
+            "使用系统文件选择器选择图片。所选路径会填入自定义图片字段，并随会话保存。"
+        }
+        "No system file picker is available on this platform. Enter the image path directly." => {
+            "此平台没有可用的系统文件选择器。请直接输入图片路径。"
+        }
+        "Notes are saved with the session." => "备注随会话保存。",
+        "No color schemes are available." => "没有可用的配色方案。",
+        // ---- auth test / save --------------------------------------------
+        "Run Auth Test to validate the current editor fields without saving." => {
+            "运行认证测试可在不保存的情况下校验编辑器当前字段。"
+        }
+        "Saved session loaded. Run Auth Test to check the current form before saving." => {
+            "已将已保存会话载入编辑器。保存前可运行认证测试校验当前表单。"
+        }
+        "Auth test succeeded for {0}." => "对 {0} 的认证测试成功。",
+        "Auth test succeeded for {0}. Startup: {1}" => "对 {0} 的认证测试成功。启动：{1}",
+        "Auth test failed: {0}" => "认证测试失败：{0}",
+        "Unknown error" => "未知错误",
+        "Saving and connecting…" => "正在保存并连接…",
+        "Save and Connect" => "保存并连接",
+        "Test Connection" => "测试连接",
+        "Value" => "值",
+        "Folder defaults" => "文件夹默认值",
+        "Reset every Appearance / Terminal override to Inherit." => {
+            "将全部外观 / 终端覆盖项恢复为继承。"
+        }
+        "Named theme (built-in or user)" => "命名配色方案（内置或用户）",
+        "System mono preset, bundled DejaVu, or an imported file" => {
+            "系统等宽字体预设、内置 DejaVu 或导入的字体文件"
+        }
+        "Logical pixels" => "逻辑像素",
+        "One optional font file tried before the bundled CJK face" => {
+            "在回退到内置 CJK 字体之前尝试的可选字体文件"
+        }
+        "Per session" => "按会话生效",
+        "Cells kept per session" => "每会话保留的单元格数",
+        "Managed proxy profiles come from the Host's proxy list." => {
+            "托管代理配置来自 Host 的代理列表。"
+        }
+        "No options are available." => "没有可用选项。",
+        "Add Wait" => "添加等待",
+        "Delete this step" => "删除此步骤",
+        "Destination port" => "目标端口",
+        "Previous" => "上一个",
+        "Next" => "下一个",
+        "Inherit / Explicit" => "继承 / 显式",
+        "Tunnel policies" => "隧道策略",
+        _ => i18n::t(en),
+    }
+}
+
+/// `editor_tr` for the catalog-style `{0}` / `{1}` templates used by dynamic
+/// Session Editor sentences (folder line, save-failure sentence).
+fn editor_fmt(en: &'static str, args: &[&str]) -> String {
+    let mut text = editor_tr(en).to_owned();
+    for (index, value) in args.iter().enumerate() {
+        text = text.replace(&format!("{{{index}}}"), value);
+    }
+    text
+}
+
+/// How long `Save` waits for the Host projection to close the modal (or for
+/// the worker's failure text to arrive) before clearing the pending state.
+/// The modal stays open and shows an inline failure message; nothing is
+/// assumed saved. Same budget as the Settings dialog.
+pub const SAVE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Generic inline failure text used when the Host rejected the save but its
+/// detailed error text did not reach the view (the projection refresh
+/// overwrites `status_text`).
+pub const SAVE_TIMEOUT_MESSAGE: &str = "Save did not complete. Check the fields and try again.";
+
+/// Prefix of the worker's `HostEvent::Error` text for a rejected
+/// `save_editor_to_saved_session` call: `format!("{method}: {error}")`.
+#[cfg_attr(not(test), allow(dead_code))]
+const SAVE_ERROR_PREFIX: &str = "save_editor_to_saved_session";
+
+// ---------------------------------------------------------------------------
+// View model (pure mirror of the wire projection)
+// ---------------------------------------------------------------------------
+
+/// One managed private key offered by the Session Editor.
+///
+/// Mirrors the wire `AuthKeyOption` (`id` / `label` / `detail`) without
+/// tying the view model or its unit tests to the wire crate's type.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditorKeyOption {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+}
+
+impl EditorKeyOption {
+    /// Label shown in the key list; falls back to the opaque id when the Host
+    /// supplied no label (never an empty row).
+    pub fn display_label(&self) -> &str {
+        let label = self.label.trim();
+        if label.is_empty() {
+            self.id.trim()
+        } else {
+            label
+        }
+    }
+}
+
+/// One managed proxy offered by the Session Editor (`editor_proxy_options`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditorProxyOption {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+}
+
+impl EditorProxyOption {
+    /// Picker label; falls back to the opaque id when the Host sent no label.
+    pub fn display_label(&self) -> &str {
+        let label = self.label.trim();
+        if label.is_empty() {
+            self.id.trim()
+        } else {
+            label
+        }
+    }
+}
+
+/// One tri-state override row of the Appearance / Terminal sections
+/// (`editor_appearance_fields` / `editor_terminal_fields`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditorTriStateField {
+    pub key: String,
+    pub label: String,
+    pub hint: String,
+    /// `text` | `number` | `hex` | `toggle` | `choice`.
+    pub kind: String,
+    /// `inherit` | `explicit`.
+    pub state: String,
+    pub value: String,
+    pub source_kind: String,
+    pub source_param: String,
+    pub options: Vec<String>,
+    /// Selected choice index (`-1` when unused).
+    pub selected: i32,
+    pub swatches: Vec<[u8; 3]>,
+}
+
+impl EditorTriStateField {
+    pub fn is_explicit(&self) -> bool {
+        self.state == "explicit"
+    }
+
+    pub fn is_choice(&self) -> bool {
+        self.kind == "choice"
+    }
+
+    /// Text / number / hex rows accept keyboard input; choice / toggle rows do
+    /// not (they are driven by arrows / Space / clicks).
+    pub fn accepts_text(&self) -> bool {
+        matches!(self.kind.as_str(), "text" | "number" | "hex")
+    }
+
+    /// Selected option label for choice rows, raw value otherwise.
+    pub fn display_value(&self) -> String {
+        if self.is_choice() {
+            self.selected_option_label()
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.value.clone())
+        } else {
+            self.value.clone()
+        }
+    }
+
+    pub fn selected_option_label(&self) -> Option<&str> {
+        usize::try_from(self.selected)
+            .ok()
+            .and_then(|index| self.options.get(index))
+            .map(String::as_str)
+    }
+
+    /// `Inherit` / `Explicit` label (localized by the renderer).
+    pub fn state_label(&self) -> &'static str {
+        if self.is_explicit() {
+            "Explicit"
+        } else {
+            "Inherited"
+        }
+    }
+}
+
+/// Copy one wire tri-state row into the local view model.
+fn tri_state_from_wire(
+    field: &yshell_gpui_wire::projection::TriStateFieldData,
+) -> EditorTriStateField {
+    EditorTriStateField {
+        key: field.key.clone(),
+        label: field.label.clone(),
+        hint: field.hint.clone(),
+        kind: field.kind.clone(),
+        state: field.state.clone(),
+        value: field.value.clone(),
+        source_kind: field.source_kind.clone(),
+        source_param: field.source_param.clone(),
+        options: field.options.clone(),
+        selected: field.selected,
+        swatches: field.swatches.clone(),
+    }
+}
+
+/// One page-level Inherit source (`editor_inherit_sources`, ordered auth /
+/// login / proxy / tunnels / style).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditorInheritSource {
+    /// `folder` | `global`.
+    pub kind: String,
+    /// Parent folder name; empty for `global`.
+    pub param: String,
+}
+
+/// One Login Script step row (`editor_login_steps`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditorLoginStepRow {
+    /// `keys` | `wait`.
+    pub kind: String,
+    pub name: String,
+    pub detail: String,
+}
+
+impl EditorLoginStepRow {
+    pub fn kind_enum(&self) -> EditorLoginStepKind {
+        EditorLoginStepKind::from_text(&self.kind)
+    }
+
+    /// Primary row label: custom name, else the Host fallback detail, else the
+    /// localized kind label (never an empty row).
+    pub fn display_title(&self) -> String {
+        let name = self.name.trim();
+        if !name.is_empty() {
+            return name.to_owned();
+        }
+        let detail = self.detail.trim();
+        if !detail.is_empty() {
+            return detail.to_owned();
+        }
+        editor_tr(self.kind_enum().label()).to_owned()
+    }
+}
+
+/// One tunnel list row (`editor_tunnels`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditorTunnelRow {
+    /// `local` | `remote` | `dynamic`.
+    pub kind: String,
+    pub name: String,
+    pub route: String,
+}
+
+impl EditorTunnelRow {
+    pub fn kind_enum(&self) -> EditorTunnelKind {
+        EditorTunnelKind::from_text(&self.kind)
+    }
+
+    /// Row title: custom name, else the localized kind label.
+    pub fn display_title(&self) -> String {
+        let name = self.name.trim();
+        if !name.is_empty() {
+            return name.to_owned();
+        }
+        editor_tr(self.kind_enum().short_label()).to_owned()
+    }
+}
+
+/// Host-projected Session Editor state. Every field is copied 1:1 from the
+/// wire `ShellProjection`'s `editor_*` fields; nothing is invented here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionEditorView {
+    /// `editor_modal_visible`: the editor modal is open.
+    pub visible: bool,
+    /// `editor_discard_dialog_visible`: the dirty-draft discard confirmation
+    /// is waiting for a decision (always alongside `visible`).
+    pub discard_dialog_visible: bool,
+    /// `editor_is_dirty`: the Host draft differs from the saved baseline.
+    pub is_dirty: bool,
+    /// `editor_target_editing`: editing an existing saved session vs creating
+    /// a new one.
+    pub target_editing: bool,
+    /// `editor_target_session_id_text`: id being edited; empty for a new one.
+    pub target_session_id: String,
+    pub name: String,
+    pub host: String,
+    pub port: String,
+    pub username: String,
+    /// Auth method id: `password` / `private_key` / `agent` /
+    /// `keyboard_interactive` (`EditorAuthMethod::label` on the Host).
+    pub auth_method_text: String,
+    /// Host always projects `""` (secret never on the wire); kept for parity.
+    pub password: String,
+    /// Host always projects `""` (secret never on the wire); kept for parity.
+    pub passphrase: String,
+    /// A password / keyboard-interactive response is already stored.
+    pub has_stored_password: bool,
+    /// Index into `key_options`; `-1` when no managed key is selected.
+    pub selected_key_index: i32,
+    pub key_options: Vec<EditorKeyOption>,
+    /// Active Host editor section id (`general`, `authentication`,
+    /// `login-script`, `proxy`, `tunnels`, `terminal-style`).
+    pub section_text: String,
+    /// The selected managed key vanished from the key manager; saving would be
+    /// rejected until another key is chosen.
+    pub selected_key_missing: bool,
+    /// Legacy path-only private key path (read-only hint; empty when not
+    /// legacy).
+    pub legacy_key_path_text: String,
+    /// The legacy path-only key already has a stored passphrase.
+    pub legacy_key_has_passphrase: bool,
+    /// Breadcrumb label of the target folder (e.g. `Ops / Prod`).
+    pub folder_label: String,
+    /// Target folder id (opaque); empty when none.
+    pub folder_id: String,
+    /// The target folder id resolves to a live folder.
+    pub folder_known: bool,
+
+    // ---- Auth Test (`editor_auth_test_*`) --------------------------------
+    /// `hint` / `loaded` / `success` / `failed`.
+    pub auth_test_kind_text: String,
+    pub auth_test_host_text: String,
+    pub auth_test_backend_text: String,
+    pub auth_test_startup_text: String,
+    pub auth_test_error_text: String,
+
+    // ---- Proxy (`editor_proxy_*`) ----------------------------------------
+    /// `none` / `managed` / `legacy`.
+    pub proxy_mode_text: String,
+    pub proxy_options: Vec<EditorProxyOption>,
+    pub selected_proxy_index: i32,
+    pub proxy_selected_detail_text: String,
+    pub proxy_legacy_text: String,
+    pub proxy_selected_missing: bool,
+    /// Picker labels (`no-proxy` + managed profile labels).
+    pub proxy_option_labels: Vec<String>,
+    /// Selected picker entry (`0` = No Proxy).
+    pub proxy_option_index: i32,
+
+    // ---- Inherit (`editor_inherit_*` / `editor_parent_*`) ----------------
+    pub inherit_auth: bool,
+    pub inherit_login_script: bool,
+    pub inherit_proxy: bool,
+    pub inherit_tunnels: bool,
+    pub inherit_terminal_style: bool,
+    pub inherit_sources: Vec<EditorInheritSource>,
+    pub parent_auth_summary_text: String,
+    pub parent_proxy_summary_text: String,
+    pub parent_terminal_style_text: String,
+    pub parent_login_step_count: i32,
+    pub parent_tunnel_count: i32,
+
+    // ---- Login Script (`editor_login_steps` / `editor_login_step_*`) -----
+    pub login_steps: Vec<EditorLoginStepRow>,
+    pub selected_login_step: i32,
+    pub login_step_dialog_visible: bool,
+    pub login_step_is_edit: bool,
+    pub login_step_kind_text: String,
+    pub login_step_name_text: String,
+    pub login_step_keys_text: String,
+    pub login_step_tokens: bool,
+    pub login_step_millis_text: String,
+
+    // ---- Tunnels (`editor_tunnels` / `editor_tunnel_*`) ------------------
+    pub tunnels: Vec<EditorTunnelRow>,
+    pub selected_tunnel: i32,
+    pub tunnel_dialog_visible: bool,
+    pub tunnel_is_edit: bool,
+    pub tunnel_name_text: String,
+    pub tunnel_dialog_kind_text: String,
+    pub tunnel_dialog_bind_host_text: String,
+    pub tunnel_dialog_bind_port_text: String,
+    pub tunnel_dialog_target_host_text: String,
+    pub tunnel_dialog_target_port_text: String,
+    pub tunnel_enabled: bool,
+    /// Host-composed tunnel summary (`none` / `rows`, text, count).
+    pub tunnel_summary_kind_text: String,
+    pub tunnel_summary_rows_text: String,
+    pub tunnel_summary_count: i32,
+
+    // ---- Appearance / Terminal / Icon / Notes ----------------------------
+    pub appearance_fields: Vec<EditorTriStateField>,
+    pub terminal_fields: Vec<EditorTriStateField>,
+    pub scheme_options: Vec<String>,
+    pub scheme_index: i32,
+    pub icon_index: i32,
+    pub icon_custom_text: String,
+    pub notes_text: String,
+}
+
+impl SessionEditorView {
+    /// Map the real Host projection fields into the editor view model.
+    pub fn from_projection(projection: &ShellProjection) -> Self {
+        Self {
+            visible: projection.editor_modal_visible,
+            discard_dialog_visible: projection.editor_discard_dialog_visible,
+            is_dirty: projection.editor_is_dirty,
+            target_editing: projection.editor_target_editing,
+            target_session_id: projection.editor_target_session_id_text.clone(),
+            name: projection.editor_name_text.clone(),
+            host: projection.editor_host_text.clone(),
+            port: projection.editor_port_text.clone(),
+            username: projection.editor_username_text.clone(),
+            auth_method_text: projection.editor_auth_method_text.clone(),
+            password: projection.editor_password_text.clone(),
+            passphrase: projection.editor_passphrase_text.clone(),
+            has_stored_password: projection.editor_has_stored_password,
+            selected_key_index: projection.editor_selected_key_index,
+            key_options: projection
+                .editor_key_options
+                .iter()
+                .map(|option| EditorKeyOption {
+                    id: option.id.clone(),
+                    label: option.label.clone(),
+                    detail: option.detail.clone(),
+                })
+                .collect(),
+            section_text: projection.editor_section_text.clone(),
+            selected_key_missing: projection.editor_selected_key_missing,
+            legacy_key_path_text: projection.editor_legacy_key_path_text.clone(),
+            legacy_key_has_passphrase: projection.editor_legacy_key_has_passphrase,
+            folder_label: projection.editor_folder_label_text.clone(),
+            folder_id: projection.editor_folder_id_text.clone(),
+            folder_known: projection.editor_folder_known,
+            auth_test_kind_text: projection.editor_auth_test_kind_text.clone(),
+            auth_test_host_text: projection.editor_auth_test_host_text.clone(),
+            auth_test_backend_text: projection.editor_auth_test_backend_text.clone(),
+            auth_test_startup_text: projection.editor_auth_test_startup_text.clone(),
+            auth_test_error_text: projection.editor_auth_test_error_text.clone(),
+            proxy_mode_text: projection.editor_proxy_mode_text.clone(),
+            proxy_options: projection
+                .editor_proxy_options
+                .iter()
+                .map(|option| EditorProxyOption {
+                    id: option.id.clone(),
+                    label: option.label.clone(),
+                    detail: option.detail.clone(),
+                })
+                .collect(),
+            selected_proxy_index: projection.editor_selected_proxy_index,
+            proxy_selected_detail_text: projection.editor_proxy_selected_detail_text.clone(),
+            proxy_legacy_text: projection.editor_proxy_legacy_text.clone(),
+            proxy_selected_missing: projection.editor_proxy_selected_missing,
+            proxy_option_labels: projection.editor_proxy_option_labels.clone(),
+            proxy_option_index: projection.editor_proxy_option_index,
+            inherit_auth: projection.editor_inherit_auth,
+            inherit_login_script: projection.editor_inherit_login_script,
+            inherit_proxy: projection.editor_inherit_proxy,
+            inherit_tunnels: projection.editor_inherit_tunnels,
+            inherit_terminal_style: projection.editor_inherit_terminal_style,
+            inherit_sources: projection
+                .editor_inherit_sources
+                .iter()
+                .map(|source| EditorInheritSource {
+                    kind: source.kind.clone(),
+                    param: source.param.clone(),
+                })
+                .collect(),
+            parent_auth_summary_text: projection.editor_parent_auth_summary_text.clone(),
+            parent_proxy_summary_text: projection.editor_parent_proxy_summary_text.clone(),
+            parent_terminal_style_text: projection.editor_parent_terminal_style_text.clone(),
+            parent_login_step_count: projection.editor_parent_login_step_count,
+            parent_tunnel_count: projection.editor_parent_tunnel_count,
+            login_steps: projection
+                .editor_login_steps
+                .iter()
+                .map(|row| EditorLoginStepRow {
+                    kind: row.kind.clone(),
+                    name: row.name.clone(),
+                    detail: row.detail.clone(),
+                })
+                .collect(),
+            selected_login_step: projection.editor_selected_login_step,
+            login_step_dialog_visible: projection.editor_login_step_dialog_visible,
+            login_step_is_edit: projection.editor_login_step_is_edit,
+            login_step_kind_text: projection.editor_login_step_kind_text.clone(),
+            login_step_name_text: projection.editor_login_step_name_text.clone(),
+            login_step_keys_text: projection.editor_login_step_keys_text.clone(),
+            login_step_tokens: projection.editor_login_step_tokens,
+            login_step_millis_text: projection.editor_login_step_millis_text.clone(),
+            tunnels: projection
+                .editor_tunnels
+                .iter()
+                .map(|row| EditorTunnelRow {
+                    kind: row.kind.clone(),
+                    name: row.name.clone(),
+                    route: row.route.clone(),
+                })
+                .collect(),
+            selected_tunnel: projection.editor_selected_tunnel,
+            tunnel_dialog_visible: projection.editor_tunnel_dialog_visible,
+            tunnel_is_edit: projection.editor_tunnel_is_edit,
+            tunnel_name_text: projection.editor_tunnel_name_text.clone(),
+            tunnel_dialog_kind_text: projection.editor_tunnel_dialog_kind_text.clone(),
+            tunnel_dialog_bind_host_text: projection.editor_tunnel_dialog_bind_host_text.clone(),
+            tunnel_dialog_bind_port_text: projection.editor_tunnel_dialog_bind_port_text.clone(),
+            tunnel_dialog_target_host_text: projection
+                .editor_tunnel_dialog_target_host_text
+                .clone(),
+            tunnel_dialog_target_port_text: projection
+                .editor_tunnel_dialog_target_port_text
+                .clone(),
+            tunnel_enabled: projection.editor_tunnel_enabled,
+            tunnel_summary_kind_text: projection.editor_tunnel_summary_kind_text.clone(),
+            tunnel_summary_rows_text: projection.editor_tunnel_summary_rows_text.clone(),
+            tunnel_summary_count: projection.editor_tunnel_summary_count,
+            appearance_fields: projection
+                .editor_appearance_fields
+                .iter()
+                .map(tri_state_from_wire)
+                .collect(),
+            terminal_fields: projection
+                .editor_terminal_fields
+                .iter()
+                .map(tri_state_from_wire)
+                .collect(),
+            scheme_options: projection.editor_scheme_options.clone(),
+            scheme_index: projection.editor_scheme_index,
+            icon_index: projection.editor_icon_index,
+            icon_custom_text: projection.editor_icon_custom_text.clone(),
+            notes_text: projection.editor_notes_text.clone(),
+        }
+    }
+
+    /// Active Host editor section (`editor_section_text`). Unknown / empty
+    /// text falls back to General so the modal always renders something.
+    pub fn section(&self) -> EditorSection {
+        EditorSection::from_text(&self.section_text)
+    }
+
+    /// Auth-test status parsed from `editor_auth_test_kind_text`.
+    pub fn auth_test_kind(&self) -> EditorAuthTestKind {
+        EditorAuthTestKind::from_text(&self.auth_test_kind_text)
+    }
+
+    /// Localized Auth Test sentence built from the projected status. Success
+    /// carries the Host label / optional startup snippet; failure carries the
+    /// Host error; hint / loaded are the Host's fixed hints.
+    pub fn auth_test_message(&self) -> String {
+        match self.auth_test_kind() {
+            EditorAuthTestKind::Hint => {
+                editor_tr("Run Auth Test to validate the current editor fields without saving.")
+                    .to_owned()
+            }
+            EditorAuthTestKind::Loaded => editor_tr(
+                "Saved session loaded. Run Auth Test to check the current form before saving.",
+            )
+            .to_owned(),
+            EditorAuthTestKind::Success => {
+                let host = self.auth_test_host_text.trim();
+                let host = if host.is_empty() {
+                    self.host.trim()
+                } else {
+                    host
+                };
+                let startup = self.auth_test_startup_text.trim();
+                if startup.is_empty() {
+                    editor_fmt("Auth test succeeded for {0}.", &[host])
+                } else {
+                    editor_fmt(
+                        "Auth test succeeded for {0}. Startup: {1}",
+                        &[host, startup],
+                    )
+                }
+            }
+            EditorAuthTestKind::Failed => {
+                let error = self.auth_test_error_text.trim();
+                let error = if error.is_empty() {
+                    editor_tr("Unknown error")
+                } else {
+                    error
+                };
+                editor_fmt("Auth test failed: {0}", &[error])
+            }
+        }
+    }
+
+    /// Whether the page-level Inherit scope is currently on.
+    pub fn inherit(&self, scope: EditorInheritScope) -> bool {
+        match scope {
+            EditorInheritScope::Authentication => self.inherit_auth,
+            EditorInheritScope::LoginScript => self.inherit_login_script,
+            EditorInheritScope::Proxy => self.inherit_proxy,
+            EditorInheritScope::Tunnels => self.inherit_tunnels,
+            EditorInheritScope::TerminalStyle => self.inherit_terminal_style,
+        }
+    }
+
+    /// The projected nearest parent source for one scope (indexed like
+    /// `EditorInheritScope::ALL`).
+    pub fn inherit_source(&self, scope: EditorInheritScope) -> Option<&EditorInheritSource> {
+        self.inherit_sources.get(scope.index())
+    }
+
+    /// Host call that toggles one Inherit scope to the opposite of its current
+    /// projected value. The UI never flips the flag locally.
+    pub fn inherit_toggle_action(&self, scope: EditorInheritScope) -> ShellAction {
+        scope.set_action(!self.inherit(scope))
+    }
+
+    /// Host-resolved parent summary for one scope (empty when nothing
+    /// resolves).
+    #[allow(dead_code)]
+    pub fn parent_summary(&self, scope: EditorInheritScope) -> &str {
+        match scope {
+            EditorInheritScope::Authentication => self.parent_auth_summary_text.trim(),
+            EditorInheritScope::LoginScript => "",
+            EditorInheritScope::Proxy => self.parent_proxy_summary_text.trim(),
+            EditorInheritScope::Tunnels => "",
+            EditorInheritScope::TerminalStyle => self.parent_terminal_style_text.trim(),
+        }
+    }
+
+    /// Localized explanation shown under the Inherit toggle while it is on.
+    pub fn inherit_detail_line(&self, scope: EditorInheritScope) -> String {
+        match scope {
+            EditorInheritScope::Authentication => {
+                let parent = self.parent_auth_summary_text.trim();
+                if parent.is_empty() {
+                    editor_tr(
+                        "No parent authentication is defined; defaults apply while inheriting.",
+                    )
+                    .to_owned()
+                } else {
+                    editor_fmt("Parent authentication: {0}", &[parent])
+                }
+            }
+            EditorInheritScope::LoginScript => {
+                if self.parent_login_step_count > 0 {
+                    editor_fmt(
+                        "Using {0} login step(s) from the parent. Editing will turn off Inherit for this session.",
+                        &[&self.parent_login_step_count.to_string()],
+                    )
+                } else {
+                    editor_tr("No parent login script is defined.").to_owned()
+                }
+            }
+            EditorInheritScope::Proxy => {
+                let parent = self.parent_proxy_summary_text.trim();
+                if parent.is_empty() {
+                    editor_tr("No parent proxy is defined; inherited sessions use No Proxy.")
+                        .to_owned()
+                } else {
+                    editor_fmt("Parent proxy: {0}", &[parent])
+                }
+            }
+            EditorInheritScope::Tunnels => {
+                if self.parent_tunnel_count > 0 {
+                    editor_fmt(
+                        "Using {0} tunnel(s) from the parent. Editing will turn off Inherit for this session.",
+                        &[&self.parent_tunnel_count.to_string()],
+                    )
+                } else {
+                    editor_tr("No parent tunnels are defined.").to_owned()
+                }
+            }
+            EditorInheritScope::TerminalStyle => {
+                let parent = self.parent_terminal_style_text.trim();
+                if parent.is_empty() {
+                    editor_tr("No parent terminal style is defined; built-in defaults apply.")
+                        .to_owned()
+                } else {
+                    editor_fmt("Using parent style: {0}", &[parent])
+                }
+            }
+        }
+    }
+
+    /// Localized "Using parent: …" line from `editor_inherit_sources`.
+    pub fn inherit_source_line(&self, scope: EditorInheritScope) -> Option<String> {
+        let source = self.inherit_source(scope)?;
+        Some(match source.kind.as_str() {
+            "folder" => {
+                let param = source.param.trim();
+                editor_fmt("Using parent: Folder «{0}» / Global", &[param])
+            }
+            _ => editor_tr("Using parent: Global").to_owned(),
+        })
+    }
+
+    /// Picker labels for the Proxy section: always `no-proxy` first, then the
+    /// managed profile labels. Uses the Host labels when present and
+    /// synthesizes them from `proxy_options` otherwise.
+    pub fn proxy_option_rows(&self) -> Vec<String> {
+        if self.proxy_option_labels.is_empty() {
+            let mut rows = vec!["no-proxy".to_owned()];
+            rows.extend(
+                self.proxy_options
+                    .iter()
+                    .map(|option| option.display_label().to_owned()),
+            );
+            rows
+        } else {
+            self.proxy_option_labels.clone()
+        }
+    }
+
+    /// The tri-state row for `key`, searching Appearance then Terminal.
+    pub fn theme_field(&self, key: &str) -> Option<&EditorTriStateField> {
+        self.appearance_fields
+            .iter()
+            .chain(self.terminal_fields.iter())
+            .find(|field| field.key == key)
+    }
+
+    /// Every tri-state row in visual order (Appearance then Terminal).
+    pub fn all_theme_fields(&self) -> impl Iterator<Item = &EditorTriStateField> {
+        self.appearance_fields
+            .iter()
+            .chain(self.terminal_fields.iter())
+    }
+
+    /// Whether `editor_appearance_fields` already carries the color-scheme
+    /// choice row (so the separate scheme list is only a fallback).
+    pub fn appearance_has_scheme_field(&self) -> bool {
+        self.appearance_fields
+            .iter()
+            .any(|field| field.key == KEY_COLOR_SCHEME)
+    }
+
+    /// Selected tunnel row when the Host index is in range.
+    pub fn selected_tunnel(&self) -> Option<(usize, &EditorTunnelRow)> {
+        usize::try_from(self.selected_tunnel)
+            .ok()
+            .and_then(|index| self.tunnels.get(index).map(|row| (index, row)))
+    }
+
+    /// Selected login step row when the Host index is in range.
+    pub fn selected_login_step(&self) -> Option<(usize, &EditorLoginStepRow)> {
+        usize::try_from(self.selected_login_step)
+            .ok()
+            .and_then(|index| self.login_steps.get(index).map(|row| (index, row)))
+    }
+
+    /// Card title driven by `editor_target_editing`.
+    pub fn title(&self) -> &'static str {
+        if self.target_editing {
+            "Edit Session"
+        } else {
+            "New Session"
+        }
+    }
+
+    /// Auth method parsed from the Host's `editor_auth_method_text`.
+    pub fn auth_method(&self) -> EditorAuthMethod {
+        EditorAuthMethod::from_text(&self.auth_method_text)
+    }
+
+    /// The managed key selected by `selected_key_index`, when the index is in
+    /// range. `-1` (Host: no selection) and out-of-range indices yield `None`.
+    pub fn selected_key(&self) -> Option<&EditorKeyOption> {
+        usize::try_from(self.selected_key_index)
+            .ok()
+            .and_then(|index| self.key_options.get(index))
+    }
+
+    /// Whether a managed key is selected.
+    pub fn has_selected_key(&self) -> bool {
+        self.selected_key().is_some()
+    }
+
+    /// Whether a legacy path-only key is present (it can be kept as-is).
+    pub fn has_legacy_key(&self) -> bool {
+        !self.legacy_key_path_text.trim().is_empty()
+    }
+
+    /// Target folder value for the form row: the breadcrumb label, falling
+    /// back to the opaque folder id. `None` when the Host reported neither.
+    pub fn folder_value(&self) -> Option<String> {
+        let label = self.folder_label.trim();
+        if !label.is_empty() {
+            return Some(label.to_owned());
+        }
+        let id = self.folder_id.trim();
+        if !id.is_empty() {
+            return Some(id.to_owned());
+        }
+        None
+    }
+
+    /// One-line folder description for the header: `Folder: <label>`, falling
+    /// back to the opaque folder id. `None` when the Host reported neither.
+    /// The English-only form is kept for the unit tests; the view renders the
+    /// localized [`session_editor_folder_line`] value.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn folder_line(&self) -> Option<String> {
+        self.folder_value().map(|value| format!("Folder: {value}"))
+    }
+
+    /// The discard confirmation is only meaningful while the modal is open.
+    pub fn discard_visible(&self) -> bool {
+        self.visible && self.discard_dialog_visible
+    }
+}
+
+/// Localized header folder line for the user-facing card: `文件夹：<value>`
+/// (catalog-style template; the folder label / id is Host data, kept verbatim).
+fn session_editor_folder_line(view: &SessionEditorView) -> Option<String> {
+    view.folder_value()
+        .map(|value| editor_fmt("Folder: {0}", &[&value]))
+}
+
+// ---------------------------------------------------------------------------
+// Pure logic: auth methods, fields, buffers, Host actions (unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Session Editor auth method parsed from `editor_auth_method_text`.
+///
+/// The ids match the Host's `EditorAuthMethod::label`: `password`,
+/// `private_key`, `agent`, `keyboard_interactive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorAuthMethod {
+    Password,
+    PrivateKey,
+    Agent,
+    KeyboardInteractive,
+    /// Empty or unrecognized method text: show the password field as a safe
+    /// fallback and a warning; no method is ever invented on the Host.
+    #[default]
+    Unknown,
+}
+
+impl EditorAuthMethod {
+    /// Segmented-control order (matches the Slint editor's Password /
+    /// Private Key / Keyboard Interactive, with SSH agent added for the
+    /// four Host methods).
+    pub const ALL: [EditorAuthMethod; 4] = [
+        EditorAuthMethod::Password,
+        EditorAuthMethod::PrivateKey,
+        EditorAuthMethod::Agent,
+        EditorAuthMethod::KeyboardInteractive,
+    ];
+
+    /// Parse the Host `editor_auth_method_text`.
+    pub fn from_text(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "password" => Self::Password,
+            "private_key" => Self::PrivateKey,
+            "agent" => Self::Agent,
+            "keyboard_interactive" => Self::KeyboardInteractive,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Host method id (also used as the stable element-id suffix).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::PrivateKey => "private_key",
+            Self::Agent => "agent",
+            Self::KeyboardInteractive => "keyboard_interactive",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Human label shown in the segmented control.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Password => "Password",
+            Self::PrivateKey => "Private key",
+            Self::Agent => "SSH agent",
+            Self::KeyboardInteractive => "Keyboard-interactive",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    /// Host `ui_call` that selects this method; `None` for `Unknown` (there is
+    /// no Host call for an unrecognized id).
+    pub fn set_action(self) -> Option<ShellAction> {
+        let method = match self {
+            Self::Password => "set_editor_auth_method_password",
+            Self::PrivateKey => "set_editor_auth_method_private_key",
+            Self::Agent => "set_editor_auth_method_agent",
+            Self::KeyboardInteractive => "set_editor_auth_method_keyboard_interactive",
+            Self::Unknown => return None,
+        };
+        Some(editor_ui_call(method, Vec::new()))
+    }
+
+    /// Whether the Password field is shown for this method. The Host stores
+    /// `editor.password` as the secret for both Password and
+    /// Keyboard-interactive; an unknown method falls back to the password
+    /// field so a projection gap cannot hide the secret row entirely.
+    pub fn uses_password_field(self) -> bool {
+        !matches!(self, Self::PrivateKey | Self::Agent)
+    }
+
+    /// Whether the Private key block (key list, legacy hint, passphrase) is
+    /// shown for this method.
+    pub fn uses_key_field(self) -> bool {
+        matches!(self, Self::PrivateKey)
+    }
+}
+
+/// Stable keys of the two choice rows of the Appearance tri-state list.
+pub const KEY_COLOR_SCHEME: &str = "appearance.color_scheme";
+pub const KEY_FONT_FAMILY: &str = "appearance.font_family";
+
+/// The six historical sections of the Session Editor, in navigation order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorSection {
+    #[default]
+    General,
+    Authentication,
+    LoginScript,
+    Proxy,
+    Tunnels,
+    Appearance,
+}
+
+impl EditorSection {
+    pub const ALL: [EditorSection; 6] = [
+        EditorSection::General,
+        EditorSection::Authentication,
+        EditorSection::LoginScript,
+        EditorSection::Proxy,
+        EditorSection::Tunnels,
+        EditorSection::Appearance,
+    ];
+
+    /// Parse the Host `editor_section_text`. `terminal-style` is the Host id
+    /// of the Appearance section; unknown ids fall back to General.
+    pub fn from_text(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "authentication" => Self::Authentication,
+            "login-script" | "login_script" | "loginscript" => Self::LoginScript,
+            "proxy" => Self::Proxy,
+            "tunnels" => Self::Tunnels,
+            "terminal-style" | "terminal_style" | "appearance" => Self::Appearance,
+            _ => Self::General,
+        }
+    }
+
+    /// Stable section id (also the element-id suffix of the nav item).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Authentication => "authentication",
+            Self::LoginScript => "login-script",
+            Self::Proxy => "proxy",
+            Self::Tunnels => "tunnels",
+            Self::Appearance => "terminal-style",
+        }
+    }
+
+    /// English label (localized through `editor_tr` by the renderer).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Authentication => "Authentication",
+            Self::LoginScript => "Login Script",
+            Self::Proxy => "Proxy",
+            Self::Tunnels => "Tunnels",
+            Self::Appearance => "Appearance",
+        }
+    }
+
+    /// Embedded icon name used by the sidebar.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::General => "settings",
+            Self::Authentication => "shield",
+            Self::LoginScript => "code",
+            Self::Proxy => "globe",
+            Self::Tunnels => "connect",
+            Self::Appearance => "eye",
+        }
+    }
+
+    /// Host `select_session_editor_*` call for this section.
+    pub fn select_action(self) -> ShellAction {
+        let method = match self {
+            Self::General => "select_session_editor_general",
+            Self::Authentication => "select_session_editor_authentication",
+            Self::LoginScript => "select_session_editor_login_script",
+            Self::Proxy => "select_session_editor_proxy",
+            Self::Tunnels => "select_session_editor_tunnels",
+            Self::Appearance => "select_session_editor_appearance",
+        };
+        editor_ui_call(method, Vec::new())
+    }
+}
+
+/// Host-projected Auth Test status (`editor_auth_test_kind_text`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorAuthTestKind {
+    /// `hint`: nothing tested yet.
+    #[default]
+    Hint,
+    /// `loaded`: a saved session was loaded into the editor.
+    Loaded,
+    /// `success`: the Host validated the current draft.
+    Success,
+    /// `failed`: the Host reported an error.
+    Failed,
+}
+
+impl EditorAuthTestKind {
+    pub fn from_text(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "loaded" => Self::Loaded,
+            "success" => Self::Success,
+            "failed" => Self::Failed,
+            _ => Self::Hint,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Hint => "hint",
+            Self::Loaded => "loaded",
+            Self::Success => "success",
+            Self::Failed => "failed",
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_failure(self) -> bool {
+        self == Self::Failed
+    }
+}
+
+/// Page-level Inherit scopes, ordered like `editor_inherit_sources`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorInheritScope {
+    Authentication,
+    LoginScript,
+    Proxy,
+    Tunnels,
+    TerminalStyle,
+}
+
+impl EditorInheritScope {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [EditorInheritScope; 5] = [
+        EditorInheritScope::Authentication,
+        EditorInheritScope::LoginScript,
+        EditorInheritScope::Proxy,
+        EditorInheritScope::Tunnels,
+        EditorInheritScope::TerminalStyle,
+    ];
+
+    /// Index into `editor_inherit_sources`.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Authentication => 0,
+            Self::LoginScript => 1,
+            Self::Proxy => 2,
+            Self::Tunnels => 3,
+            Self::TerminalStyle => 4,
+        }
+    }
+
+    /// Stable id (element-id suffix of the Inherit toggle).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Authentication => "auth",
+            Self::LoginScript => "login-script",
+            Self::Proxy => "proxy",
+            Self::Tunnels => "tunnels",
+            Self::TerminalStyle => "terminal-style",
+        }
+    }
+
+    /// Host `set_editor_inherit_*([bool])` call.
+    pub fn set_action(self, inherit: bool) -> ShellAction {
+        let method = match self {
+            Self::Authentication => "set_editor_inherit_auth",
+            Self::LoginScript => "set_editor_inherit_login_script",
+            Self::Proxy => "set_editor_inherit_proxy",
+            Self::Tunnels => "set_editor_inherit_tunnels",
+            Self::TerminalStyle => "set_editor_inherit_terminal_style",
+        };
+        editor_bool_action(method, inherit)
+    }
+}
+
+/// Login Script step kind (`keys` / `wait`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorLoginStepKind {
+    #[default]
+    Keys,
+    Wait,
+}
+
+impl EditorLoginStepKind {
+    pub fn from_text(text: &str) -> Self {
+        if text.trim().eq_ignore_ascii_case("wait") {
+            Self::Wait
+        } else {
+            Self::Keys
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Keys => "keys",
+            Self::Wait => "wait",
+        }
+    }
+
+    /// Short row / tag label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Keys => "Keys",
+            Self::Wait => "Wait",
+        }
+    }
+
+    /// Add-dialog title (`Add Keys` / `Add Wait`).
+    pub fn add_title(self) -> &'static str {
+        match self {
+            Self::Keys => "Add Keys",
+            Self::Wait => "Add Wait",
+        }
+    }
+
+    /// Edit-dialog title (`Edit Keys` / `Edit Wait`).
+    pub fn edit_title(self) -> &'static str {
+        match self {
+            Self::Keys => "Edit Keys",
+            Self::Wait => "Edit Wait",
+        }
+    }
+
+    /// Host `add_editor_login_step([kind])` call.
+    pub fn add_action(self) -> ShellAction {
+        editor_str_action("add_editor_login_step", self.id())
+    }
+}
+
+/// Tunnel forward kind (`local` / `remote` / `dynamic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorTunnelKind {
+    #[default]
+    Local,
+    Remote,
+    Dynamic,
+}
+
+impl EditorTunnelKind {
+    pub const ALL: [EditorTunnelKind; 3] = [
+        EditorTunnelKind::Local,
+        EditorTunnelKind::Remote,
+        EditorTunnelKind::Dynamic,
+    ];
+
+    pub fn from_text(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "remote" => Self::Remote,
+            "dynamic" => Self::Dynamic,
+            _ => Self::Local,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::Dynamic => "dynamic",
+        }
+    }
+
+    /// Dialog option label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local forward",
+            Self::Remote => "Remote forward",
+            Self::Dynamic => "Dynamic (SOCKS)",
+        }
+    }
+
+    /// Compact row / tag label.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Remote => "Remote",
+            Self::Dynamic => "Dynamic",
+        }
+    }
+
+    pub fn is_dynamic(self) -> bool {
+        self == Self::Dynamic
+    }
+
+    /// Host `set_editor_tunnel_kind([kind])` call.
+    pub fn set_action(self) -> ShellAction {
+        editor_str_action("set_editor_tunnel_kind", self.id())
+    }
+}
+
+/// Cycle the tunnel kind by `delta` (wrapping local -> remote -> dynamic).
+pub fn cycle_tunnel_kind(kind: EditorTunnelKind, delta: i32) -> EditorTunnelKind {
+    let index = EditorTunnelKind::ALL
+        .iter()
+        .position(|candidate| *candidate == kind)
+        .unwrap_or(0) as i32;
+    let next = (index + delta).rem_euclid(EditorTunnelKind::ALL.len() as i32) as usize;
+    EditorTunnelKind::ALL[next]
+}
+
+/// Focusable fields of the Login Script step sub-dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorLoginStepField {
+    #[default]
+    Name,
+    Keys,
+    Millis,
+    Tokens,
+}
+
+impl EditorLoginStepField {
+    pub const ALL: [EditorLoginStepField; 4] = [
+        EditorLoginStepField::Name,
+        EditorLoginStepField::Keys,
+        EditorLoginStepField::Millis,
+        EditorLoginStepField::Tokens,
+    ];
+
+    #[allow(dead_code)]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Keys => "keys",
+            Self::Millis => "millis",
+            Self::Tokens => "tokens",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Keys => "Keys",
+            Self::Millis => "Wait (ms)",
+            Self::Tokens => "Tokens",
+        }
+    }
+
+    /// Whether the field is shown for the dialog's step kind.
+    pub fn is_visible(self, kind: EditorLoginStepKind) -> bool {
+        match self {
+            Self::Keys => kind == EditorLoginStepKind::Keys,
+            Self::Millis => kind == EditorLoginStepKind::Wait,
+            Self::Name | Self::Tokens => true,
+        }
+    }
+
+    pub fn is_text(self) -> bool {
+        !matches!(self, Self::Tokens)
+    }
+}
+
+/// Focusable fields of the tunnel sub-dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorTunnelField {
+    #[default]
+    Name,
+    Kind,
+    BindHost,
+    BindPort,
+    TargetHost,
+    TargetPort,
+    Enabled,
+}
+
+impl EditorTunnelField {
+    pub const ALL: [EditorTunnelField; 7] = [
+        EditorTunnelField::Name,
+        EditorTunnelField::Kind,
+        EditorTunnelField::BindHost,
+        EditorTunnelField::BindPort,
+        EditorTunnelField::TargetHost,
+        EditorTunnelField::TargetPort,
+        EditorTunnelField::Enabled,
+    ];
+
+    #[allow(dead_code)]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Kind => "kind",
+            Self::BindHost => "bind-host",
+            Self::BindPort => "bind-port",
+            Self::TargetHost => "target-host",
+            Self::TargetPort => "target-port",
+            Self::Enabled => "enabled",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Kind => "Type",
+            Self::BindHost => "Bind host",
+            Self::BindPort => "Bind port",
+            Self::TargetHost => "Destination",
+            Self::TargetPort => "Destination port",
+            Self::Enabled => "On connect",
+        }
+    }
+
+    /// Dynamic tunnels have no destination host / port.
+    pub fn is_visible(self, kind: EditorTunnelKind) -> bool {
+        match self {
+            Self::TargetHost | Self::TargetPort => !kind.is_dynamic(),
+            _ => true,
+        }
+    }
+
+    pub fn is_text(self) -> bool {
+        matches!(
+            self,
+            Self::Name | Self::BindHost | Self::BindPort | Self::TargetHost | Self::TargetPort
+        )
+    }
+
+    /// Port fields keep digits only.
+    #[allow(dead_code)]
+    pub fn is_port(self) -> bool {
+        matches!(self, Self::BindPort | Self::TargetPort)
+    }
+}
+
+/// The one focused control of the Session Editor. Exactly one focus target is
+/// active; text input is only accepted when the focus is visible for the
+/// active section / dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum EditorFocus {
+    /// No text/control focus (list sections, save pending, closed modal).
+    #[default]
+    None,
+    /// One of the six General / Authentication text fields.
+    Field(EditorField),
+    /// General notes free-text buffer.
+    Notes,
+    /// Custom icon path (only when `editor_icon_index == 3`).
+    IconCustom,
+    /// Tri-state text / number / hex input keyed by `field.key`.
+    ThemeText(String),
+    /// Tri-state choice / toggle row keyed by `field.key`.
+    ThemeChoice(String),
+    /// Login Script sub-dialog field.
+    Login(EditorLoginStepField),
+    /// Tunnel sub-dialog field.
+    Tunnel(EditorTunnelField),
+}
+
+/// One keyboard / modifier snapshot for the pure key-intent router.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EditorKeyMods {
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub platform: bool,
+}
+
+/// Pure intent produced by [`editor_key_intent`]; the `ShellView` handler
+/// executes it. Every intent (including `Ignore`) consumes the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorKeyIntent {
+    /// Swallow the key without acting.
+    Ignore,
+    /// Main editor: request close (Host decides whether to show Discard).
+    CloseRequest,
+    /// Discard dialog: safe Cancel.
+    CancelDiscard,
+    /// Main editor: Save.
+    Save,
+    FocusNext,
+    FocusPrev,
+    /// Move the selected list row by one in Tunnels / Login Script.
+    MoveList(i32),
+    /// Reorder the selected Login Script step by one (Alt+Up/Down).
+    MoveSelected(i32),
+    /// Open the edit sub-dialog for the selected row (F2).
+    EditSelected,
+    /// Cycle tunnel kind or a tri-state choice option.
+    CycleOption(i32),
+    /// Toggle the focused checkbox (login tokens / tunnel enabled) or the
+    /// focused tri-state row's Inherit/Explicit state.
+    ToggleControl,
+    /// Append literal text to the focused text input.
+    Append(String),
+    Backspace,
+    /// Delete forward in the focused text input (selection first).
+    DeleteForward,
+    /// Move the focused text input's caret; `true` = keep the selection anchor
+    /// (Shift held).
+    MoveCaret(Motion, bool),
+    /// Ctrl+A in the focused text input.
+    SelectAll,
+    /// Ctrl+C / Ctrl+X on the focused text input's selection (masked secret
+    /// fields never copy or cut).
+    CopySelection,
+    CutSelection,
+    /// Paste the clipboard into the focused text input.
+    Paste,
+    CancelLoginDialog,
+    SaveLoginDialog,
+    CancelTunnelDialog,
+    SaveTunnelDialog,
+}
+
+/// The focusables of the active context (sub-dialog first, else section).
+pub fn editor_focusables(view: &SessionEditorView) -> Vec<EditorFocus> {
+    if view.login_step_dialog_visible {
+        let kind = EditorLoginStepKind::from_text(&view.login_step_kind_text);
+        return EditorLoginStepField::ALL
+            .iter()
+            .filter(|field| field.is_visible(kind))
+            .map(|field| EditorFocus::Login(*field))
+            .collect();
+    }
+    if view.tunnel_dialog_visible {
+        let kind = EditorTunnelKind::from_text(&view.tunnel_dialog_kind_text);
+        return EditorTunnelField::ALL
+            .iter()
+            .filter(|field| field.is_visible(kind))
+            .map(|field| EditorFocus::Tunnel(*field))
+            .collect();
+    }
+    match view.section() {
+        EditorSection::General => [
+            EditorField::Name,
+            EditorField::Host,
+            EditorField::Port,
+            EditorField::Username,
+        ]
+        .into_iter()
+        .map(EditorFocus::Field)
+        .collect(),
+        EditorSection::Authentication => {
+            let method = view.auth_method();
+            [EditorField::Password, EditorField::Passphrase]
+                .into_iter()
+                .filter(|field| field.is_visible(method))
+                .map(EditorFocus::Field)
+                .collect()
+        }
+        EditorSection::Appearance => {
+            let mut focus = Vec::new();
+            for field in view.all_theme_fields() {
+                if field.accepts_text() {
+                    focus.push(EditorFocus::ThemeText(field.key.clone()));
+                } else {
+                    focus.push(EditorFocus::ThemeChoice(field.key.clone()));
+                }
+            }
+            if view.icon_index == 3 {
+                focus.push(EditorFocus::IconCustom);
+            }
+            focus.push(EditorFocus::Notes);
+            focus
+        }
+        EditorSection::LoginScript | EditorSection::Proxy | EditorSection::Tunnels => Vec::new(),
+    }
+}
+
+/// Next / previous focusable (wrapping) for Tab / Shift+Tab / Up / Down.
+pub fn next_focus(
+    view: &SessionEditorView,
+    current: &EditorFocus,
+    forward: bool,
+) -> Option<EditorFocus> {
+    let focusables = editor_focusables(view);
+    if focusables.is_empty() {
+        return None;
+    }
+    let len = focusables.len();
+    let position = focusables.iter().position(|focus| focus == current);
+    let index = match position {
+        Some(index) if forward => (index + 1) % len,
+        Some(index) => (index + len - 1) % len,
+        None if forward => 0,
+        None => len - 1,
+    };
+    Some(focusables[index].clone())
+}
+
+/// Whether `focus` is a text-editing target in the current projection.
+pub fn focus_is_text(view: &SessionEditorView, focus: &EditorFocus) -> bool {
+    match focus {
+        EditorFocus::Field(field) => {
+            field.is_visible_in(view.section(), view.auth_method())
+                && !view.login_step_dialog_visible
+                && !view.tunnel_dialog_visible
+        }
+        EditorFocus::Notes | EditorFocus::ThemeText(_) => {
+            view.section() == EditorSection::Appearance
+        }
+        EditorFocus::IconCustom => {
+            view.section() == EditorSection::Appearance && view.icon_index == 3
+        }
+        EditorFocus::ThemeChoice(_) => false,
+        EditorFocus::Login(field) => view.login_step_dialog_visible && field.is_text(),
+        EditorFocus::Tunnel(field) => view.tunnel_dialog_visible && field.is_text(),
+        EditorFocus::None => false,
+    }
+}
+
+/// Whether `focus` is a toggleable control (checkbox or tri-state choice).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn focus_is_toggle(view: &SessionEditorView, focus: &EditorFocus) -> bool {
+    match focus {
+        EditorFocus::Login(EditorLoginStepField::Tokens) => view.login_step_dialog_visible,
+        EditorFocus::Tunnel(EditorTunnelField::Enabled) => view.tunnel_dialog_visible,
+        EditorFocus::ThemeChoice(_) => {
+            view.section() == EditorSection::Appearance
+                && !view.login_step_dialog_visible
+                && !view.tunnel_dialog_visible
+        }
+        _ => false,
+    }
+}
+
+/// Whether `focus` is the tunnel type control (arrows cycle the kind).
+pub fn focus_is_tunnel_kind(view: &SessionEditorView, focus: &EditorFocus) -> bool {
+    view.tunnel_dialog_visible && matches!(focus, EditorFocus::Tunnel(EditorTunnelField::Kind))
+}
+
+impl SessionEditorState {
+    /// Current text of the focused single-line control, or `None` when the
+    /// focus is not an editable single-line text control.
+    fn focus_text(&self, view: &SessionEditorView, focus: &EditorFocus) -> Option<String> {
+        match focus {
+            EditorFocus::Field(field) => Some(self.field_text(*field).to_owned()),
+            EditorFocus::Notes => Some(self.notes.clone()),
+            EditorFocus::IconCustom => (view.icon_index == 3).then(|| self.icon_custom.clone()),
+            EditorFocus::ThemeText(key) => {
+                let field = view.theme_field(key)?;
+                if !field.accepts_text() {
+                    return None;
+                }
+                Some(self.theme_text_value(view, key).to_owned())
+            }
+            EditorFocus::Login(field) => match field {
+                EditorLoginStepField::Name => Some(self.login.name.clone()),
+                EditorLoginStepField::Keys => Some(self.login.keys.clone()),
+                EditorLoginStepField::Millis => Some(self.login.millis.clone()),
+                EditorLoginStepField::Tokens => None,
+            },
+            EditorFocus::Tunnel(field) => match field {
+                EditorTunnelField::Name => Some(self.tunnel.name.clone()),
+                EditorTunnelField::BindHost => Some(self.tunnel.bind_host.clone()),
+                EditorTunnelField::BindPort => Some(self.tunnel.bind_port.clone()),
+                EditorTunnelField::TargetHost => Some(self.tunnel.target_host.clone()),
+                EditorTunnelField::TargetPort => Some(self.tunnel.target_port.clone()),
+                EditorTunnelField::Kind | EditorTunnelField::Enabled => None,
+            },
+            EditorFocus::ThemeChoice(_) | EditorFocus::None => None,
+        }
+    }
+
+    /// Single-line filter for one text control (same rules as the old
+    /// append-only helpers: controls dropped, theme number/hex filtered,
+    /// millis/ports digits only).
+    fn focus_filtered_input(view: &SessionEditorView, focus: &EditorFocus, text: &str) -> String {
+        match focus {
+            EditorFocus::Field(_) | EditorFocus::Notes | EditorFocus::IconCustom => {
+                filter_single_line_input(text)
+            }
+            EditorFocus::ThemeText(key) => {
+                let kind = view
+                    .theme_field(key)
+                    .map(|field| field.kind.as_str())
+                    .unwrap_or("text");
+                filter_theme_input(kind, text)
+            }
+            EditorFocus::Login(EditorLoginStepField::Millis) => {
+                text.chars().filter(|ch| ch.is_ascii_digit()).collect()
+            }
+            EditorFocus::Login(_) => filter_single_line_input(text),
+            EditorFocus::Tunnel(EditorTunnelField::BindPort)
+            | EditorFocus::Tunnel(EditorTunnelField::TargetPort) => {
+                text.chars().filter(|ch| ch.is_ascii_digit()).collect()
+            }
+            EditorFocus::Tunnel(_) => filter_single_line_input(text),
+            EditorFocus::ThemeChoice(_) | EditorFocus::None => String::new(),
+        }
+    }
+
+    /// Maximum character count for one text control, if bounded.
+    fn focus_max_chars(view: &SessionEditorView, focus: &EditorFocus) -> Option<usize> {
+        match focus {
+            EditorFocus::ThemeText(key) => match view.theme_field(key).map(|f| f.kind.as_str()) {
+                Some("number") => Some(THEME_NUMBER_MAX_CHARS),
+                Some("hex") => Some(THEME_HEX_MAX_CHARS),
+                _ => None,
+            },
+            EditorFocus::Login(EditorLoginStepField::Millis) => Some(THEME_NUMBER_MAX_CHARS),
+            EditorFocus::Tunnel(EditorTunnelField::BindPort)
+            | EditorFocus::Tunnel(EditorTunnelField::TargetPort) => Some(PORT_FIELD_MAX_CHARS),
+            _ => None,
+        }
+    }
+
+    /// Whether the focused control is a masked secret (password / passphrase):
+    /// the context menu disables Cut/Copy and keyboard Ctrl+C/X are no-ops so
+    /// the plaintext can never be put on the clipboard.
+    #[must_use]
+    fn focus_masked(focus: &EditorFocus) -> bool {
+        matches!(focus, EditorFocus::Field(field) if field.is_secret())
+    }
+
+    /// Make the caret belong to the current focus: entering a control (or the
+    /// first edit/paint after the focus was set directly) seeds a collapsed
+    /// caret at the end of its current value.
+    fn seed_text_caret(&mut self, view: &SessionEditorView) {
+        if self.text_caret_focus.as_ref() != Some(&self.focus) {
+            self.text_caret = self
+                .focus_text(view, &self.focus)
+                .map_or(Caret::default(), |text| Caret::end_of(&text));
+            self.text_caret_focus = Some(self.focus.clone());
+        } else if let Some(text) = self.focus_text(view, &self.focus) {
+            self.text_caret.clamp(&text);
+        }
+    }
+
+    /// Caret + selection of the focused control for painting (live caret when
+    /// it belongs to the focus, otherwise a collapsed caret at the end).
+    #[must_use]
+    pub(crate) fn caret_for_focus(&self, view: &SessionEditorView) -> Caret {
+        if self.text_caret_focus.as_ref() == Some(&self.focus) {
+            let mut caret = self.text_caret;
+            if let Some(text) = self.focus_text(view, &self.focus) {
+                caret.clamp(&text);
+            }
+            caret
+        } else {
+            self.focus_text(view, &self.focus)
+                .map_or(Caret::default(), |text| Caret::end_of(&text))
+        }
+    }
+
+    /// Write an edited buffer back into the owning field / draft.
+    fn set_focus_text(
+        &mut self,
+        view: &SessionEditorView,
+        focus: &EditorFocus,
+        value: String,
+    ) -> bool {
+        match focus {
+            EditorFocus::Field(field) => {
+                *self.field_text_mut(*field) = value;
+                true
+            }
+            EditorFocus::Notes => {
+                self.notes = value;
+                true
+            }
+            EditorFocus::IconCustom => {
+                if view.icon_index == 3 {
+                    self.icon_custom = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            EditorFocus::ThemeText(key) => {
+                let Some(field) = view.theme_field(key) else {
+                    return false;
+                };
+                if !field.accepts_text() {
+                    return false;
+                }
+                if !self
+                    .theme_text
+                    .as_ref()
+                    .is_some_and(|draft| draft.key == *key)
+                {
+                    self.theme_text = Some(ThemeTextDraft {
+                        key: key.clone(),
+                        value: field.value.clone(),
+                    });
+                }
+                match self.theme_text.as_mut() {
+                    Some(draft) => {
+                        draft.value = value;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            EditorFocus::Login(field) => match field {
+                EditorLoginStepField::Name => {
+                    self.login.name = value;
+                    true
+                }
+                EditorLoginStepField::Keys => {
+                    self.login.keys = value;
+                    true
+                }
+                EditorLoginStepField::Millis => {
+                    self.login.millis = value;
+                    true
+                }
+                EditorLoginStepField::Tokens => false,
+            },
+            EditorFocus::Tunnel(field) => match field {
+                EditorTunnelField::Name => {
+                    self.tunnel.name = value;
+                    true
+                }
+                EditorTunnelField::BindHost => {
+                    self.tunnel.bind_host = value;
+                    true
+                }
+                EditorTunnelField::BindPort => {
+                    self.tunnel.bind_port = value;
+                    true
+                }
+                EditorTunnelField::TargetHost => {
+                    self.tunnel.target_host = value;
+                    true
+                }
+                EditorTunnelField::TargetPort => {
+                    self.tunnel.target_port = value;
+                    true
+                }
+                EditorTunnelField::Kind | EditorTunnelField::Enabled => false,
+            },
+            EditorFocus::ThemeChoice(_) | EditorFocus::None => false,
+        }
+    }
+
+    /// Insert typed / pasted / IME-committed text at the focused control's
+    /// caret, replacing any selection. Returns `true` when the buffer changed.
+    pub fn append_focus_text(&mut self, view: &SessionEditorView, text: &str) -> bool {
+        let focus = self.focus.clone();
+        let filtered = Self::focus_filtered_input(view, &focus, text);
+        if filtered.is_empty() {
+            return false;
+        }
+        let Some(value) = self.focus_text(view, &focus) else {
+            return false;
+        };
+        self.seed_text_caret(view);
+        let mut caret = self.text_caret;
+        caret.clamp(&value);
+        let len = text_edit::char_len(&value);
+        let selected = caret
+            .selected_range()
+            .map_or(0, |(start, end)| end.saturating_sub(start));
+        let addition: String = match Self::focus_max_chars(view, &focus) {
+            Some(max) => filtered
+                .chars()
+                .take(max.saturating_sub(len.saturating_sub(selected)))
+                .collect(),
+            None => filtered,
+        };
+        if addition.is_empty() {
+            return false;
+        }
+        let mut next = value;
+        if !text_edit::insert(&mut next, &mut caret, &addition) {
+            return false;
+        }
+        if !self.set_focus_text(view, &focus, next) {
+            return false;
+        }
+        self.text_caret = caret;
+        self.dialog_error = None;
+        true
+    }
+
+    /// Backspace the focused control (selection first). Returns `true` when
+    /// the buffer changed.
+    pub fn backspace_focus_text(&mut self, view: &SessionEditorView) -> bool {
+        let focus = self.focus.clone();
+        let Some(mut value) = self.focus_text(view, &focus) else {
+            return false;
+        };
+        self.seed_text_caret(view);
+        let mut caret = self.text_caret;
+        caret.clamp(&value);
+        if !text_edit::backspace(&mut value, &mut caret) {
+            return false;
+        }
+        if !self.set_focus_text(view, &focus, value) {
+            return false;
+        }
+        self.text_caret = caret;
+        self.dialog_error = None;
+        true
+    }
+
+    /// Delete forward in the focused control (selection first).
+    pub fn delete_focus_text(&mut self, view: &SessionEditorView) -> bool {
+        let focus = self.focus.clone();
+        let Some(mut value) = self.focus_text(view, &focus) else {
+            return false;
+        };
+        self.seed_text_caret(view);
+        let mut caret = self.text_caret;
+        caret.clamp(&value);
+        if !text_edit::delete(&mut value, &mut caret) {
+            return false;
+        }
+        if !self.set_focus_text(view, &focus, value) {
+            return false;
+        }
+        self.text_caret = caret;
+        self.dialog_error = None;
+        true
+    }
+
+    /// Move the focused control's caret; with `extend` (Shift) the selection
+    /// anchor is kept. Local only (no Host call).
+    pub fn move_focus_caret(
+        &mut self,
+        view: &SessionEditorView,
+        motion: Motion,
+        extend: bool,
+    ) -> bool {
+        let focus = self.focus.clone();
+        let Some(value) = self.focus_text(view, &focus) else {
+            return false;
+        };
+        self.seed_text_caret(view);
+        let mut caret = self.text_caret;
+        caret.clamp(&value);
+        if text_edit::move_caret(&value, &mut caret, motion, extend) {
+            self.text_caret = caret;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Select all of the focused control (Ctrl+A). Local only.
+    pub fn select_all_focus_text(&mut self, view: &SessionEditorView) -> bool {
+        let focus = self.focus.clone();
+        let Some(value) = self.focus_text(view, &focus) else {
+            return false;
+        };
+        self.seed_text_caret(view);
+        let mut caret = self.text_caret;
+        caret.clamp(&value);
+        if text_edit::select_all(&value, &mut caret) {
+            self.text_caret = caret;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Selected text of the focused control (Ctrl+C), if any. Masked secret
+    /// fields (password / passphrase) never copy.
+    #[must_use]
+    pub fn copy_focus_selection(&self, view: &SessionEditorView) -> Option<String> {
+        if Self::focus_masked(&self.focus) {
+            return None;
+        }
+        let value = self.focus_text(view, &self.focus)?;
+        let caret = self.caret_for_focus(view);
+        caret.selection(&value).map(str::to_owned)
+    }
+
+    /// Cut the selection of the focused control (Ctrl+X): returns the removed
+    /// text. Masked secret fields (password / passphrase) never cut/copy.
+    pub fn cut_focus_selection(&mut self, view: &SessionEditorView) -> Option<String> {
+        let focus = self.focus.clone();
+        if Self::focus_masked(&focus) {
+            return None;
+        }
+        let mut value = self.focus_text(view, &focus)?;
+        self.seed_text_caret(view);
+        let mut caret = self.text_caret;
+        caret.clamp(&value);
+        let cut = text_edit::cut(&mut value, &mut caret)?;
+        if !self.set_focus_text(view, &focus, value) {
+            return None;
+        }
+        self.text_caret = caret;
+        self.dialog_error = None;
+        Some(cut)
+    }
+
+    /// Right-click context-menu capability snapshot for the focused single-line
+    /// control.
+    #[must_use]
+    pub(crate) fn text_menu_caps(
+        &self,
+        view: &SessionEditorView,
+    ) -> crate::view::text_context_menu::TextMenuCaps {
+        let focus = &self.focus;
+        if self.save_pending || !focus_is_text(view, focus) {
+            return crate::view::text_context_menu::TextMenuCaps::default();
+        }
+        let Some(text) = self.focus_text(view, focus) else {
+            return crate::view::text_context_menu::TextMenuCaps::default();
+        };
+        crate::view::text_context_menu::TextMenuCaps {
+            has_selection: self.caret_for_focus(view).has_selection(),
+            has_text: !text.is_empty(),
+            editable: true,
+            masked: Self::focus_masked(focus),
+            paste_available: false,
+        }
+    }
+}
+
+fn escape_key(lower: &str) -> bool {
+    matches!(lower, "escape" | "esc")
+}
+
+/// Extract typed/pasted text for a non-modifier key. Named navigation keys are
+/// never typed as their key names.
+fn printable_key_text(key: &str, key_char: Option<&str>, lower: &str) -> Option<String> {
+    if is_space_key(key, key_char) {
+        return Some(" ".to_owned());
+    }
+    if let Some(text) =
+        key_char.filter(|text| !text.is_empty() && !text.chars().any(|ch| ch.is_control()))
+    {
+        return Some(text.to_owned());
+    }
+    if key.chars().count() == 1 && !key.chars().any(|ch| ch.is_control()) {
+        return Some(key.to_owned());
+    }
+    let _ = lower;
+    None
+}
+
+fn is_space_key(key: &str, key_char: Option<&str>) -> bool {
+    key == "space" || key == " " || key_char == Some(" ")
+}
+
+/// Pure keyboard router for the Session Editor (unit-tested without a GPUI
+/// window). Every key is consumed by the caller; `Ignore` still swallows.
+///
+/// Priority: Discard dialog > Save pending > sub-dialogs (Login Script, then
+/// Tunnels) > main editor. Esc in a sub-dialog only cancels that sub-dialog;
+/// Enter in a sub-dialog saves it; Enter in the main editor saves; Enter in
+/// the discard dialog never confirms Discard.
+#[allow(clippy::too_many_arguments)]
+pub fn editor_key_intent(
+    view: &SessionEditorView,
+    state: &SessionEditorState,
+    key: &str,
+    key_char: Option<&str>,
+    prefer_character: bool,
+    mods: EditorKeyMods,
+) -> EditorKeyIntent {
+    let lower = key.to_ascii_lowercase();
+    let is_escape = escape_key(&lower);
+    let is_enter = matches!(lower.as_str(), "enter" | "return");
+    let is_tab = lower == "tab";
+    let is_backspace = matches!(lower.as_str(), "backspace" | "bs");
+    let is_up = matches!(lower.as_str(), "up" | "arrowup" | "arrow_up");
+    let is_down = matches!(lower.as_str(), "down" | "arrowdown" | "arrow_down");
+    let is_left = matches!(lower.as_str(), "left" | "arrowleft" | "arrow_left");
+    let is_right = matches!(lower.as_str(), "right" | "arrowright" | "arrow_right");
+    let is_home = lower == "home";
+    let is_end = lower == "end";
+    let is_delete = matches!(lower.as_str(), "delete" | "del");
+    let is_space = is_space_key(key, key_char);
+    let is_v = lower == "v" || key_char.is_some_and(|ch| ch.eq_ignore_ascii_case("v"));
+    let is_a = lower == "a" || key_char.is_some_and(|ch| ch.eq_ignore_ascii_case("a"));
+    let is_c = lower == "c" || key_char.is_some_and(|ch| ch.eq_ignore_ascii_case("c"));
+    let is_x = lower == "x" || key_char.is_some_and(|ch| ch.eq_ignore_ascii_case("x"));
+
+    // 1. Discard confirmation: Esc takes the safe Cancel path; Enter never
+    //    confirms the destructive action. Everything else is swallowed.
+    if view.discard_visible() {
+        return if is_escape {
+            EditorKeyIntent::CancelDiscard
+        } else {
+            EditorKeyIntent::Ignore
+        };
+    }
+
+    // 2. While a save is in flight every key is swallowed (including Esc) so
+    //    no close request can race the Host's save.
+    if state.save_pending {
+        return EditorKeyIntent::Ignore;
+    }
+
+    // 3. Dead keys / compose starts follow the auth dialogs / Quick Connect.
+    if prefer_character {
+        return match quick_connect_prefer_text(true, mods.control, mods.alt, key_char) {
+            Some(Some(text)) => EditorKeyIntent::Append(text.to_owned()),
+            _ => EditorKeyIntent::Ignore,
+        };
+    }
+
+    let focus = &state.focus;
+    let login_visible = view.login_step_dialog_visible;
+    let tunnel_visible = view.tunnel_dialog_visible;
+
+    // 4. Modifier chords. Ctrl+V pastes into a text focus; Alt+Up/Down on the
+    //    Login Script list reorders the selected step.
+    if mods.alt && !mods.control && !mods.platform && !login_visible && !tunnel_visible {
+        if view.section() == EditorSection::LoginScript && (is_up || is_down) {
+            return EditorKeyIntent::MoveSelected(if is_up { -1 } else { 1 });
+        }
+    }
+    if mods.control || mods.alt || mods.platform {
+        if mods.control && !mods.alt && !mods.platform && focus_is_text(view, focus) {
+            let motion = if is_left {
+                Some(Motion::WordLeft)
+            } else if is_right {
+                Some(Motion::WordRight)
+            } else if is_home {
+                Some(Motion::Home)
+            } else if is_end {
+                Some(Motion::End)
+            } else {
+                None
+            };
+            if let Some(motion) = motion {
+                return EditorKeyIntent::MoveCaret(motion, mods.shift);
+            }
+            if is_v {
+                return EditorKeyIntent::Paste;
+            }
+            if is_a {
+                return EditorKeyIntent::SelectAll;
+            }
+            if is_c {
+                return EditorKeyIntent::CopySelection;
+            }
+            if is_x {
+                return EditorKeyIntent::CutSelection;
+            }
+        }
+        return EditorKeyIntent::Ignore;
+    }
+
+    // 5. Login Script step sub-dialog owns the keyboard.
+    if login_visible {
+        if is_escape {
+            return EditorKeyIntent::CancelLoginDialog;
+        }
+        if is_enter {
+            return EditorKeyIntent::SaveLoginDialog;
+        }
+        if is_tab {
+            return if mods.shift {
+                EditorKeyIntent::FocusPrev
+            } else {
+                EditorKeyIntent::FocusNext
+            };
+        }
+        if is_up {
+            return EditorKeyIntent::FocusPrev;
+        }
+        if is_down {
+            return EditorKeyIntent::FocusNext;
+        }
+        if matches!(focus, EditorFocus::Login(EditorLoginStepField::Tokens)) {
+            return if is_space {
+                EditorKeyIntent::ToggleControl
+            } else {
+                EditorKeyIntent::Ignore
+            };
+        }
+        if focus_is_text(view, focus) {
+            if is_backspace {
+                return EditorKeyIntent::Backspace;
+            }
+            if is_delete {
+                return EditorKeyIntent::DeleteForward;
+            }
+            if is_left {
+                return EditorKeyIntent::MoveCaret(Motion::Left, mods.shift);
+            }
+            if is_right {
+                return EditorKeyIntent::MoveCaret(Motion::Right, mods.shift);
+            }
+            if is_home {
+                return EditorKeyIntent::MoveCaret(Motion::Home, mods.shift);
+            }
+            if is_end {
+                return EditorKeyIntent::MoveCaret(Motion::End, mods.shift);
+            }
+            if let Some(text) = printable_key_text(key, key_char, &lower) {
+                return EditorKeyIntent::Append(text);
+            }
+        }
+        return EditorKeyIntent::Ignore;
+    }
+
+    // 6. Tunnel sub-dialog owns the keyboard.
+    if tunnel_visible {
+        if is_escape {
+            return EditorKeyIntent::CancelTunnelDialog;
+        }
+        if is_enter {
+            return EditorKeyIntent::SaveTunnelDialog;
+        }
+        if is_tab {
+            return if mods.shift {
+                EditorKeyIntent::FocusPrev
+            } else {
+                EditorKeyIntent::FocusNext
+            };
+        }
+        if focus_is_tunnel_kind(view, focus) {
+            if is_left || is_up {
+                return EditorKeyIntent::CycleOption(-1);
+            }
+            if is_right || is_down || is_space {
+                return EditorKeyIntent::CycleOption(1);
+            }
+            return EditorKeyIntent::Ignore;
+        }
+        if matches!(focus, EditorFocus::Tunnel(EditorTunnelField::Enabled)) {
+            return if is_space {
+                EditorKeyIntent::ToggleControl
+            } else {
+                EditorKeyIntent::Ignore
+            };
+        }
+        if is_up {
+            return EditorKeyIntent::FocusPrev;
+        }
+        if is_down {
+            return EditorKeyIntent::FocusNext;
+        }
+        if focus_is_text(view, focus) {
+            if is_backspace {
+                return EditorKeyIntent::Backspace;
+            }
+            if is_delete {
+                return EditorKeyIntent::DeleteForward;
+            }
+            if is_left {
+                return EditorKeyIntent::MoveCaret(Motion::Left, mods.shift);
+            }
+            if is_right {
+                return EditorKeyIntent::MoveCaret(Motion::Right, mods.shift);
+            }
+            if is_home {
+                return EditorKeyIntent::MoveCaret(Motion::Home, mods.shift);
+            }
+            if is_end {
+                return EditorKeyIntent::MoveCaret(Motion::End, mods.shift);
+            }
+            if let Some(text) = printable_key_text(key, key_char, &lower) {
+                return EditorKeyIntent::Append(text);
+            }
+        }
+        return EditorKeyIntent::Ignore;
+    }
+
+    // 7. Main editor.
+    if is_escape {
+        return EditorKeyIntent::CloseRequest;
+    }
+    if is_enter {
+        return EditorKeyIntent::Save;
+    }
+    if is_tab {
+        return if mods.shift {
+            EditorKeyIntent::FocusPrev
+        } else {
+            EditorKeyIntent::FocusNext
+        };
+    }
+    match view.section() {
+        EditorSection::LoginScript | EditorSection::Tunnels => {
+            if is_up {
+                return EditorKeyIntent::MoveList(-1);
+            }
+            if is_down {
+                return EditorKeyIntent::MoveList(1);
+            }
+            if lower == "f2" {
+                return EditorKeyIntent::EditSelected;
+            }
+            return EditorKeyIntent::Ignore;
+        }
+        EditorSection::Proxy => return EditorKeyIntent::Ignore,
+        EditorSection::General | EditorSection::Authentication | EditorSection::Appearance => {}
+    }
+    if matches!(focus, EditorFocus::ThemeChoice(_)) {
+        if is_left || is_up {
+            return EditorKeyIntent::CycleOption(-1);
+        }
+        if is_right || is_down {
+            return EditorKeyIntent::CycleOption(1);
+        }
+        if is_space {
+            return EditorKeyIntent::ToggleControl;
+        }
+        return EditorKeyIntent::Ignore;
+    }
+    if focus_is_text(view, focus) {
+        if is_up {
+            return EditorKeyIntent::FocusPrev;
+        }
+        if is_down {
+            return EditorKeyIntent::FocusNext;
+        }
+        if is_backspace {
+            return EditorKeyIntent::Backspace;
+        }
+        if is_delete {
+            return EditorKeyIntent::DeleteForward;
+        }
+        if is_left {
+            return EditorKeyIntent::MoveCaret(Motion::Left, mods.shift);
+        }
+        if is_right {
+            return EditorKeyIntent::MoveCaret(Motion::Right, mods.shift);
+        }
+        if is_home {
+            return EditorKeyIntent::MoveCaret(Motion::Home, mods.shift);
+        }
+        if is_end {
+            return EditorKeyIntent::MoveCaret(Motion::End, mods.shift);
+        }
+        if let Some(text) = printable_key_text(key, key_char, &lower) {
+            return EditorKeyIntent::Append(text);
+        }
+    }
+    EditorKeyIntent::Ignore
+}
+
+/// The six single-line text fields of the Session Editor v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorField {
+    #[default]
+    Name,
+    Host,
+    Port,
+    Username,
+    Password,
+    Passphrase,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl EditorField {
+    /// Every field in Host sync / save order and in Tab order.
+    pub const ALL: [EditorField; 6] = [
+        EditorField::Name,
+        EditorField::Host,
+        EditorField::Port,
+        EditorField::Username,
+        EditorField::Password,
+        EditorField::Passphrase,
+    ];
+
+    /// Row label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Host => "Host",
+            Self::Port => "Port",
+            Self::Username => "Username",
+            Self::Password => "Password",
+            Self::Passphrase => "Passphrase",
+        }
+    }
+
+    /// Whether the buffer must be rendered masked and kept out of logs.
+    pub fn is_secret(self) -> bool {
+        matches!(self, Self::Password | Self::Passphrase)
+    }
+
+    /// Whether the field is shown for the active auth method.
+    pub fn is_visible(self, method: EditorAuthMethod) -> bool {
+        match self {
+            Self::Password => method.uses_password_field(),
+            Self::Passphrase => method.uses_key_field(),
+            _ => true,
+        }
+    }
+
+    /// The section that renders this field.
+    pub fn section(self) -> EditorSection {
+        match self {
+            Self::Name | Self::Host | Self::Port | Self::Username => EditorSection::General,
+            Self::Password | Self::Passphrase => EditorSection::Authentication,
+        }
+    }
+
+    /// Whether the field is rendered (and may receive text input) in
+    /// `section` for the active auth method.
+    pub fn is_visible_in(self, section: EditorSection, method: EditorAuthMethod) -> bool {
+        self.section() == section && self.is_visible(method)
+    }
+
+    /// The Host `ui_call` that updates this field (`update_editor_*`).
+    pub fn update_method(self) -> &'static str {
+        match self {
+            Self::Name => "update_editor_name",
+            Self::Host => "update_editor_host",
+            Self::Port => "update_editor_port",
+            Self::Username => "update_editor_username",
+            Self::Password => "update_editor_password",
+            Self::Passphrase => "update_editor_passphrase",
+        }
+    }
+
+    /// Next visible field, wrapping around and skipping fields hidden by the
+    /// active auth method.
+    pub fn next(self, method: EditorAuthMethod) -> Self {
+        self.step(method, true)
+    }
+
+    /// Previous visible field, wrapping around and skipping hidden fields.
+    pub fn previous(self, method: EditorAuthMethod) -> Self {
+        self.step(method, false)
+    }
+
+    fn step(self, method: EditorAuthMethod, forward: bool) -> Self {
+        let len = Self::ALL.len();
+        let start = Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        for offset in 1..=len {
+            let index = if forward {
+                (start + offset) % len
+            } else {
+                (start + len - (offset % len)) % len
+            };
+            let candidate = Self::ALL[index];
+            if candidate.is_visible(method) {
+                return candidate;
+            }
+        }
+        self
+    }
+}
+
+/// Why `Save` is currently blocked (shown inline in the footer; `Save` is
+/// disabled). These mirror the Host's own validation so the common failures
+/// never have to travel to the Host and back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorSaveBlock {
+    NameRequired,
+    HostRequired,
+    PortInvalid,
+    PasswordRequired,
+    KeyboardResponseRequired,
+    KeyRequired,
+    KeyMissing,
+    ProxyRequired,
+    ProxyMissing,
+    Pending,
+}
+
+impl EditorSaveBlock {
+    /// Inline sentence shown next to the disabled Save button.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NameRequired => "Enter a session name before saving.",
+            Self::HostRequired => "Enter a host before saving.",
+            Self::PortInvalid => "Port must be a whole number between 1 and 65535.",
+            Self::PasswordRequired => {
+                "Enter a password, or switch to another authentication method."
+            }
+            Self::KeyboardResponseRequired => {
+                "Enter a response for keyboard-interactive authentication, or keep the stored response."
+            }
+            Self::KeyRequired => "Choose a managed private key before saving.",
+            Self::KeyMissing => {
+                "The selected managed key is no longer available. Choose another key."
+            }
+            Self::ProxyRequired => "Choose a managed proxy profile or choose No Proxy.",
+            Self::ProxyMissing => {
+                "The selected managed proxy is no longer available. Choose another proxy or No Proxy."
+            }
+            Self::Pending => "Saving…",
+        }
+    }
+}
+
+/// Which Host save call a pending save belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorSaveMode {
+    #[default]
+    Save,
+    SaveAndConnect,
+}
+
+impl EditorSaveMode {
+    /// Worker error prefix for this save call (`<method>: <error>`).
+    pub fn error_prefix(self) -> &'static str {
+        match self {
+            Self::Save => "save_editor_to_saved_session",
+            Self::SaveAndConnect => "save_editor_and_connect",
+        }
+    }
+
+    /// Inline pending label.
+    pub fn pending_label(self) -> &'static str {
+        match self {
+            Self::Save => "Saving…",
+            Self::SaveAndConnect => "Saving and connecting…",
+        }
+    }
+
+    /// Host `save_*` call for this mode.
+    pub fn submit_action(self) -> ShellAction {
+        editor_ui_call(self.error_prefix(), Vec::new())
+    }
+}
+
+/// Why the Login Script step sub-dialog Save is blocked locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorLoginStepBlock {
+    KeysRequired,
+    MillisInvalid,
+}
+
+impl EditorLoginStepBlock {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::KeysRequired => "Login step keys must not be empty.",
+            Self::MillisInvalid => "Wait must be a whole number of milliseconds.",
+        }
+    }
+}
+
+/// Why the tunnel sub-dialog Save is blocked locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorTunnelBlock {
+    BindHostRequired,
+    BindPortInvalid,
+    TargetHostRequired,
+    TargetPortInvalid,
+}
+
+impl EditorTunnelBlock {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::BindHostRequired => "Tunnel listen host must not be empty.",
+            Self::BindPortInvalid => {
+                "Tunnel listen port must be a whole number between 1 and 65535."
+            }
+            Self::TargetHostRequired => "Tunnel target host must not be empty.",
+            Self::TargetPortInvalid => {
+                "Tunnel target port must be a whole number between 1 and 65535."
+            }
+        }
+    }
+}
+
+/// Parse the Host Wait draft: a trimmed `u64` number of milliseconds (the
+/// Host clamps the upper bound on save; an empty or non-numeric value is
+/// rejected).
+pub fn parse_login_millis(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok()
+}
+
+/// Parse the Host port draft exactly like the Host does before saving:
+/// trimmed decimal `u16`, greater than zero (1..=65535).
+pub fn parse_editor_port(text: &str) -> Option<u16> {
+    let port = text.trim().parse::<u16>().ok()?;
+    (port > 0).then_some(port)
+}
+
+/// Render a secret as one bullet per `char` — never the plaintext.
+fn masked_text(input: &str) -> String {
+    input.chars().map(|_| '•').collect()
+}
+
+/// Filter text for a single-line field: keep printable characters (including
+/// spaces and non-ASCII), drop control characters such as the `\r` / `\n` /
+/// `\t` a pasted block may carry.
+fn filter_single_line_input(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
+
+/// Append filtered text to a single-line buffer. Returns `true` when the
+/// buffer changed.
+fn append_single_line_text(buffer: &mut String, text: &str) -> bool {
+    let filtered = filter_single_line_input(text);
+    if filtered.is_empty() {
+        return false;
+    }
+    buffer.push_str(&filtered);
+    true
+}
+
+/// Append ASCII digits to `buffer` (for port / millis fields), stopping at
+/// `max_chars` digits in total. Returns `true` when the buffer changed.
+fn append_digits_text(buffer: &mut String, text: &str, max_chars: usize) -> bool {
+    let digits: String = text.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return false;
+    }
+    let current = buffer.chars().count();
+    if current >= max_chars {
+        return false;
+    }
+    let added: String = digits.chars().take(max_chars - current).collect();
+    if added.is_empty() {
+        return false;
+    }
+    buffer.push_str(&added);
+    true
+}
+
+/// Filter text for a tri-state input: `number` keeps ASCII digits, `hex`
+/// keeps `#` and hex digits, everything else is single-line printable text.
+fn filter_theme_input(kind: &str, text: &str) -> String {
+    match kind {
+        "number" => text.chars().filter(|ch| ch.is_ascii_digit()).collect(),
+        "hex" => text
+            .chars()
+            .filter(|ch| *ch == '#' || ch.is_ascii_hexdigit())
+            .collect(),
+        _ => filter_single_line_input(text),
+    }
+}
+
+/// Fixed maximum lengths for typed theme numbers / hex colors.
+const THEME_NUMBER_MAX_CHARS: usize = 9;
+const THEME_HEX_MAX_CHARS: usize = 9;
+/// Maximum digits for port inputs (u16 max is 5 digits).
+const PORT_FIELD_MAX_CHARS: usize = 5;
+
+fn editor_ui_call(method: &'static str, args: Vec<HostArg>) -> ShellAction {
+    ShellAction::HostUiCall { method, args }
+}
+
+fn editor_action(method: &'static str) -> ShellAction {
+    editor_ui_call(method, Vec::new())
+}
+
+fn editor_bool_action(method: &'static str, value: bool) -> ShellAction {
+    editor_ui_call(method, vec![HostArg::Bool(value)])
+}
+
+fn editor_int_action(method: &'static str, value: i32) -> ShellAction {
+    editor_ui_call(method, vec![HostArg::Int(i64::from(value))])
+}
+
+fn editor_str_action(method: &'static str, value: &str) -> ShellAction {
+    editor_ui_call(method, vec![HostArg::Str(value.to_owned())])
+}
+
+/// `update_editor_<field>([value])` — the full current buffer is sent (never
+/// per-key deltas), so the Host draft always converges on what the user sees
+/// even when projections lag behind fast typing.
+fn update_field_action(field: EditorField, value: &str) -> ShellAction {
+    editor_ui_call(field.update_method(), vec![HostArg::Str(value.to_owned())])
+}
+
+/// `select_editor_key([index])` — a JSON integer, never a string.
+fn select_editor_key_action(index: i32) -> ShellAction {
+    editor_ui_call("select_editor_key", vec![HostArg::Int(i64::from(index))])
+}
+
+// ---- Proxy picker ---------------------------------------------------------
+
+/// Picker index -> Host call: entry `0` is the `no-proxy` row
+/// (`set_editor_proxy_mode_none`); entry `n > 0` selects managed proxy
+/// `n - 1` (`select_editor_proxy([n - 1])`).
+fn proxy_choice_action(option_index: i32) -> Option<ShellAction> {
+    match option_index {
+        index if index < 0 => None,
+        0 => Some(editor_action("set_editor_proxy_mode_none")),
+        index => Some(editor_int_action("select_editor_proxy", index - 1)),
+    }
+}
+
+// ---- Login Script actions --------------------------------------------------
+
+fn login_add_action(kind: EditorLoginStepKind) -> ShellAction {
+    kind.add_action()
+}
+
+fn login_select_action(index: i32) -> ShellAction {
+    editor_int_action("select_editor_login_step", index)
+}
+
+fn login_edit_action(index: i32) -> ShellAction {
+    editor_int_action("edit_editor_login_step", index)
+}
+
+fn login_duplicate_action(index: i32) -> ShellAction {
+    editor_int_action("duplicate_editor_login_step", index)
+}
+
+fn login_delete_action(index: i32) -> ShellAction {
+    editor_int_action("delete_editor_login_step", index)
+}
+
+fn login_move_action(from: i32, to: i32) -> ShellAction {
+    editor_ui_call(
+        "move_editor_login_step",
+        vec![HostArg::Int(i64::from(from)), HostArg::Int(i64::from(to))],
+    )
+}
+
+/// `(from, to)` for moving the selected step up by one, when possible.
+fn login_move_up_action(selected: i32, len: usize) -> Option<ShellAction> {
+    let index = usize::try_from(selected).ok()?;
+    (index > 0 && index < len).then(|| login_move_action(selected, selected - 1))
+}
+
+/// `(from, to)` for moving the selected step down by one, when possible.
+fn login_move_down_action(selected: i32, len: usize) -> Option<ShellAction> {
+    let index = usize::try_from(selected).ok()?;
+    (index + 1 < len).then(|| login_move_action(selected, selected + 1))
+}
+
+fn login_save_dialog_action() -> ShellAction {
+    editor_action("save_editor_login_step")
+}
+
+fn login_cancel_dialog_action() -> ShellAction {
+    editor_action("cancel_editor_login_step")
+}
+
+/// Next selected list row for keyboard Up/Down (wrapping). `None` for an
+/// empty list.
+fn list_selection_step(current: i32, len: usize, delta: i32) -> Option<i32> {
+    if len == 0 || len > i32::MAX as usize {
+        return None;
+    }
+    let len_i32 = len as i32;
+    let index = if current >= 0 && current < len_i32 {
+        (current + delta).rem_euclid(len_i32)
+    } else if delta >= 0 {
+        0
+    } else {
+        len_i32 - 1
+    };
+    Some(index)
+}
+
+// ---- Tunnel actions --------------------------------------------------------
+
+fn tunnel_add_action() -> ShellAction {
+    editor_action("begin_add_editor_tunnel")
+}
+
+fn tunnel_edit_action(index: i32) -> ShellAction {
+    editor_int_action("begin_edit_editor_tunnel", index)
+}
+
+fn tunnel_select_action(index: i32) -> ShellAction {
+    editor_int_action("select_editor_tunnel", index)
+}
+
+fn tunnel_duplicate_action(index: i32) -> ShellAction {
+    editor_int_action("duplicate_editor_tunnel", index)
+}
+
+fn tunnel_delete_action(index: i32) -> ShellAction {
+    editor_int_action("delete_editor_tunnel", index)
+}
+
+fn tunnel_clear_action() -> ShellAction {
+    editor_action("clear_editor_tunnels")
+}
+
+fn tunnel_save_dialog_action() -> ShellAction {
+    editor_action("save_editor_tunnel_dialog")
+}
+
+fn tunnel_cancel_dialog_action() -> ShellAction {
+    editor_action("cancel_editor_tunnel_dialog")
+}
+
+// ---- Appearance / theme / icon actions ------------------------------------
+
+fn scheme_select_action(index: i32) -> ShellAction {
+    editor_int_action("select_editor_scheme_index", index)
+}
+
+fn auth_test_action() -> ShellAction {
+    editor_action("test_editor_auth")
+}
+
+fn reset_all_theme_action() -> ShellAction {
+    editor_action("reset_all_editor_theme")
+}
+
+fn theme_field_action(key: &str, action: &str) -> ShellAction {
+    editor_ui_call(
+        "editor_theme_field_action",
+        vec![
+            HostArg::Str(key.to_owned()),
+            HostArg::Str(action.to_owned()),
+        ],
+    )
+}
+
+fn theme_text_update_action(key: &str, value: &str) -> ShellAction {
+    editor_ui_call(
+        "update_editor_theme_field",
+        vec![HostArg::Str(key.to_owned()), HostArg::Str(value.to_owned())],
+    )
+}
+
+/// Select option `option_index` of a tri-state choice row. Color scheme and
+/// font family use their dedicated Host calls (which take a stable id /
+/// preset index); any other choice row falls back to the text update call.
+fn tri_state_choice_action(field: &EditorTriStateField, option_index: i32) -> Option<ShellAction> {
+    let index = usize::try_from(option_index).ok()?;
+    let value = field.options.get(index)?.clone();
+    Some(match field.key.as_str() {
+        KEY_COLOR_SCHEME => editor_int_action("select_editor_scheme_index", option_index),
+        KEY_FONT_FAMILY => editor_int_action("select_editor_font_index", option_index),
+        _ => theme_text_update_action(&field.key, &value),
+    })
+}
+
+/// Cycle a choice row's option index by `delta`, wrapping. `None` when the
+/// row has no options.
+fn cycle_choice_index(field: &EditorTriStateField, delta: i32) -> Option<i32> {
+    let len = i32::try_from(field.options.len()).ok()?;
+    if len <= 0 {
+        return None;
+    }
+    let current = if field.selected < 0 || field.selected >= len {
+        if delta >= 0 {
+            -1
+        } else {
+            len
+        }
+    } else {
+        field.selected
+    };
+    Some((current + delta).rem_euclid(len))
+}
+
+/// Toggle one tri-state row between Inherit and Explicit. For choice rows an
+/// inherited -> explicit flip first applies the currently selected option
+/// through its dedicated Host call (so a scheme/display label is never sent
+/// as an id); explicit -> inherit always uses the generic field action.
+fn tri_state_toggle_action(field: &EditorTriStateField) -> ShellAction {
+    if field.is_explicit() {
+        return theme_field_action(&field.key, "inherit");
+    }
+    if field.is_choice() {
+        if let Some(action) = tri_state_choice_action(field, field.selected) {
+            return action;
+        }
+    }
+    theme_field_action(&field.key, "explicit")
+}
+
+/// Apply a keyboard option cycle to a choice row.
+fn tri_state_cycle_action(field: &EditorTriStateField, delta: i32) -> Option<ShellAction> {
+    let index = cycle_choice_index(field, delta)?;
+    tri_state_choice_action(field, index)
+}
+
+/// Localized "source" line for one inherited tri-state row.
+fn theme_source_label(field: &EditorTriStateField) -> String {
+    if field.is_explicit() {
+        return editor_tr("Override for this session").to_owned();
+    }
+    let source = match field.source_kind.as_str() {
+        "builtin" => editor_tr("Built-in default").to_owned(),
+        "global" => editor_tr("Global").to_owned(),
+        "folder" => {
+            let param = field.source_param.trim();
+            editor_fmt("Folder «{0}»", &[param])
+        }
+        "scheme" => {
+            let param = field.source_param.trim();
+            editor_fmt("Scheme «{0}»", &[param])
+        }
+        "local-folder" => editor_tr("Folder defaults").to_owned(),
+        "local-session" => editor_tr("Override for this session").to_owned(),
+        other => other.to_owned(),
+    };
+    editor_fmt("Source: {0}", &[&source])
+}
+
+fn icon_index_action(index: i32) -> Option<ShellAction> {
+    (0..=3)
+        .contains(&index)
+        .then(|| editor_int_action("update_editor_icon_index", index))
+}
+
+fn icon_reset_action() -> ShellAction {
+    editor_action("reset_editor_icon")
+}
+
+fn icon_custom_action(value: &str) -> ShellAction {
+    editor_str_action("update_editor_icon_custom", value)
+}
+
+/// The Browse button is real only when the native picker exists on this
+/// target, the Host icon index is `Custom image` (3) and no save is in flight.
+fn icon_browse_enabled(pending: bool, icon_index: i32) -> bool {
+    icon_picker::AVAILABLE && !pending && icon_index == 3
+}
+
+// ---- Native custom-icon file picker (Windows) -----------------------------
+//
+// The GPUI Shell process owns the dialog. `GetOpenFileNameW` runs its own
+// modal message loop on the calling thread, so it is invoked on GPUI's
+// background executor — never inside a click listener, where GPUI holds a
+// mutable App borrow and the dialog's nested loop re-enters GPUI (observed
+// panic: `RefCell already borrowed` in async_context / window.rs). No Host
+// `request_editor_icon_browse` round trip is needed: the picked path goes
+// straight to the Host with `update_editor_icon_custom` (already in
+// `dialog_dispatch`), and Save persists it.
+#[cfg(windows)]
+mod icon_picker {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
+
+    /// True when Browse can open a real native picker on this target.
+    pub(super) const AVAILABLE: bool = true;
+
+    /// `lpstrFilter` for the Win32 dialog: (label, globs) pairs as
+    /// NUL-separated UTF-16, terminated by a double NUL.
+    fn filter_wide() -> Vec<u16> {
+        let mut wide: Vec<u16> = Vec::new();
+        for part in [
+            "Image files (*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif;*.webp;*.svg)",
+            "*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif;*.webp;*.svg",
+            "All files (*.*)",
+            "*.*",
+        ] {
+            wide.extend(part.encode_utf16());
+            wide.push(0);
+        }
+        wide.push(0);
+        wide
+    }
+
+    /// Show the native open-file dialog, pre-filled with `current` when it is
+    /// non-empty. Returns the chosen absolute path, or `None` when the user
+    /// cancels / closes the dialog (`CommDlgExtendedError` is not surfaced).
+    #[allow(unsafe_code)] // SAFETY contract documented on the Win32 calls below
+    pub(super) fn pick(current: &str) -> Option<String> {
+        let mut file_buffer = vec![0u16; 32768];
+        let existing: Vec<u16> = current.trim().encode_utf16().collect();
+        let existing_len = existing.len().min(file_buffer.len() - 1);
+        file_buffer[..existing_len].copy_from_slice(&existing[..existing_len]);
+        file_buffer[existing_len] = 0;
+
+        let filter = filter_wide();
+        let title: Vec<u16> = "Choose a session icon image"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // SAFETY: `ofn` is a zeroed OPENFILENAMEW whose pointer fields point at
+        // live buffers that outlive the call; `lStructSize` and `nMaxFile`
+        // describe them. The dialog writes only into `file_buffer` up to its
+        // length. `hwndOwner` is null: the dialog is a top-level window created
+        // by this worker thread (which is not the GPUI UI thread and holds no
+        // GPUI borrow); it becomes foreground on its own and runs a private
+        // modal message loop until it closes. The UI-side `icon_pick_in_flight`
+        // flag guarantees only one such dialog at a time.
+        let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = file_buffer.as_mut_ptr();
+        ofn.nMaxFile = file_buffer.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        let picked = unsafe { GetOpenFileNameW(&mut ofn) };
+        if picked == 0 {
+            return None;
+        }
+        let end = file_buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(file_buffer.len());
+        if end == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&file_buffer[..end]))
+    }
+}
+
+#[cfg(not(windows))]
+mod icon_picker {
+    /// No native picker is wired for this target; Browse stays disabled.
+    pub(super) const AVAILABLE: bool = false;
+
+    pub(super) fn pick(_current: &str) -> Option<String> {
+        None
+    }
+}
+
+fn notes_action(value: &str) -> ShellAction {
+    editor_str_action("update_editor_notes", value)
+}
+
+/// Esc / × / scrim / Cancel: the Host decides whether a dirty draft needs the
+/// discard confirmation (`editor_discard_dialog_visible`).
+fn request_close_session_editor_action() -> ShellAction {
+    editor_ui_call("request_close_session_editor_modal", Vec::new())
+}
+
+/// Discard-dialog Cancel: keep editing.
+fn cancel_discard_session_editor_action() -> ShellAction {
+    editor_ui_call("cancel_discard_session_editor", Vec::new())
+}
+
+/// Discard-dialog red `Discard`: drop the draft and close.
+fn confirm_discard_session_editor_action() -> ShellAction {
+    editor_ui_call("confirm_discard_session_editor", Vec::new())
+}
+
+/// Extract the Host failure detail from a worker error of the shape
+/// `<prefix>: <error>` (e.g. `save_editor_to_saved_session: …`,
+/// `save_editor_and_connect: …`, `save_editor_login_step: …`). Anything else
+/// (success sentences, unrelated statuses) is not a failure for that call.
+fn save_error_from_status_for(status_text: &str, prefix: &str) -> Option<String> {
+    let rest = status_text.trim().strip_prefix(prefix)?;
+    let detail = rest.strip_prefix(':')?.trim();
+    if detail.is_empty() {
+        Some(SAVE_TIMEOUT_MESSAGE.to_owned())
+    } else {
+        Some(format!("Could not save the session: {detail}"))
+    }
+}
+
+/// Extract the Host failure detail from the worker's
+/// `save_editor_to_saved_session: <error>` status text.
+#[cfg_attr(not(test), allow(dead_code))]
+fn save_error_from_status(status_text: &str) -> Option<String> {
+    save_error_from_status_for(status_text, SAVE_ERROR_PREFIX)
+}
+
+/// Localized inline save-failure text for the footer. The stored
+/// `state.save_error` keeps its English form (unit-tested); the Host failure
+/// detail inside `Could not save the session: <detail>` is localized for the
+/// known Host validation sentences; unknown raw detail stays verbatim.
+fn editor_save_error_display(error: &str) -> String {
+    if let Some(detail) = error.strip_prefix("Could not save the session: ") {
+        let detail = editor_host_detail_display(detail);
+        editor_fmt("Could not save the session: {0}", &[detail.as_str()])
+    } else if error == SAVE_TIMEOUT_MESSAGE {
+        editor_tr(SAVE_TIMEOUT_MESSAGE).to_owned()
+    } else {
+        error.to_owned()
+    }
+}
+
+/// Localize the known Host validation sentences that appear as the detail of
+/// `Could not save the session: <detail>` (runtime/editor.rs). Unknown raw
+/// detail passes through verbatim; en-US keeps the Host sentence unchanged.
+fn editor_host_detail_display(detail: &str) -> String {
+    if i18n::is_english() {
+        return detail.to_owned();
+    }
+    let key: Option<&'static str> = match detail.trim() {
+        "editor session name must not be empty" => Some("Enter a session name before saving."),
+        "editor host must not be empty" => Some("Enter a host before saving."),
+        "editor port must be a valid integer between 1 and 65535"
+        | "editor port must be greater than zero"
+        | "port must be greater than zero" => {
+            Some("Port must be a whole number between 1 and 65535.")
+        }
+        "select a managed proxy profile or choose No Proxy" => {
+            Some("Choose a managed proxy profile or choose No Proxy.")
+        }
+        "editor target folder must not be empty" => Some("Choose a target folder."),
+        "login step keys must not be empty" => Some("Login step keys must not be empty."),
+        "login step wait must be an integer number of milliseconds" => {
+            Some("Wait must be a whole number of milliseconds.")
+        }
+        "tunnel listen host must not be empty" => Some("Tunnel listen host must not be empty."),
+        "tunnel listen port must be a valid integer between 1 and 65535" => {
+            Some("Tunnel listen port must be a whole number between 1 and 65535.")
+        }
+        "tunnel target host must not be empty" => Some("Tunnel target host must not be empty."),
+        "tunnel target port must be a valid integer between 1 and 65535" => {
+            Some("Tunnel target port must be a whole number between 1 and 65535.")
+        }
+        "no saved session is currently selected" => Some("No saved session is selected."),
+        "the session is no longer connected" => Some("The session is no longer connected."),
+        _ => None,
+    };
+    key.map_or_else(|| detail.to_owned(), |key| editor_tr(key).to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Local input state (buffers, active field, save pending / failure)
+// ---------------------------------------------------------------------------
+
+/// Local draft of the focused tri-state text / number / hex input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeTextDraft {
+    pub key: String,
+    pub value: String,
+}
+
+/// Local buffers of the Login Script step sub-dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoginStepBuffers {
+    pub name: String,
+    pub keys: String,
+    pub millis: String,
+}
+
+impl LoginStepBuffers {
+    fn from_view(view: &SessionEditorView) -> Self {
+        Self {
+            name: view.login_step_name_text.clone(),
+            keys: view.login_step_keys_text.clone(),
+            millis: view.login_step_millis_text.clone(),
+        }
+    }
+}
+
+/// Local buffers of the tunnel sub-dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TunnelBuffers {
+    pub name: String,
+    pub bind_host: String,
+    pub bind_port: String,
+    pub target_host: String,
+    pub target_port: String,
+}
+
+impl TunnelBuffers {
+    fn from_view(view: &SessionEditorView) -> Self {
+        Self {
+            name: view.tunnel_name_text.clone(),
+            bind_host: view.tunnel_dialog_bind_host_text.clone(),
+            bind_port: view.tunnel_dialog_bind_port_text.clone(),
+            target_host: view.tunnel_dialog_target_host_text.clone(),
+            target_port: view.tunnel_dialog_target_port_text.clone(),
+        }
+    }
+}
+
+/// Local input state for the Session Editor modal.
+///
+/// The text buffers are authoritative while the modal (or a sub-dialog) stays
+/// open (see the module docs for why the Host echo must not overwrite them).
+/// `Debug` is implemented manually below so the password / passphrase buffers
+/// and the raw Login Script Keys text can never be printed verbatim by a log
+/// line or a `{:?}` in a test failure.
+#[derive(Clone)]
+pub struct SessionEditorState {
+    pub name: String,
+    pub host: String,
+    pub port: String,
+    pub username: String,
+    pub password: String,
+    pub passphrase: String,
+    /// General notes buffer (`update_editor_notes`).
+    pub notes: String,
+    /// Custom icon path buffer; only meaningful when the Host icon index is 3.
+    pub icon_custom: String,
+    /// The focused control; only a visible text focus receives keyboard input.
+    pub focus: EditorFocus,
+    /// Local draft of the focused tri-state text / number / hex row.
+    pub theme_text: Option<ThemeTextDraft>,
+    /// Caret + selection of the focused single-line text control (char
+    /// indices into the focused buffer; seeded at the end on first edit/paint
+    /// and when entering a control).
+    pub text_caret: Caret,
+    /// Focus target `text_caret` belongs to; switching focus re-seeds at end.
+    text_caret_focus: Option<EditorFocus>,
+    /// Login Script step sub-dialog buffers.
+    pub login: LoginStepBuffers,
+    /// Tunnel sub-dialog buffers.
+    pub tunnel: TunnelBuffers,
+    /// Whether the previous `sync` saw the modal open (and initialized the
+    /// buffers from the Host projection).
+    pub rendered_open: bool,
+    /// Previous projected sub-dialog visibility (for open-transition init).
+    pub login_dialog_open: bool,
+    pub tunnel_dialog_open: bool,
+    /// Previous projected icon index (custom path buffer transitions).
+    rendered_icon_index: i32,
+    /// Previous projected auth Inherit flag (clears secret drafts on turn-on).
+    rendered_inherit_auth: bool,
+    /// A `Save` / `Save and Connect` call is in flight. While true the Save
+    /// buttons are disabled, duplicate presses are ignored and every key is
+    /// consumed without acting on the draft.
+    pub save_pending: bool,
+    /// A native icon-picker dialog is open on the background executor. Browse
+    /// is disabled and further clicks are ignored until the picked path (or
+    /// `None` on cancel) is applied back on the foreground. Not cleared by
+    /// `clear()`: the modal may be closed while the OS dialog is still open,
+    /// and the guard is released when that dialog returns.
+    pub icon_pick_in_flight: bool,
+    /// Which save call is pending (`save_editor_to_saved_session` vs
+    /// `save_editor_and_connect`).
+    pub save_mode: EditorSaveMode,
+    /// When the pending save was dispatched (timeout anchor).
+    pub save_started: Option<Instant>,
+    /// `status_text` observed when Save was dispatched; a status text equal to
+    /// this baseline is not a fresh failure.
+    pub save_status_baseline: String,
+    /// Inline failure text for the last save attempt (cleared on the next
+    /// edit, the next save attempt, or when the modal closes).
+    pub save_error: Option<String>,
+    /// `status_text` baseline when a sub-dialog save was dispatched.
+    pub dialog_status_baseline: Option<String>,
+    /// Host failure detail captured for the open sub-dialog.
+    pub dialog_error: Option<String>,
+    /// `(target_editing, target_session_id)` the buffers were initialized for.
+    rendered_target: Option<(bool, String)>,
+}
+
+impl Default for SessionEditorState {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            host: String::new(),
+            port: String::new(),
+            username: String::new(),
+            password: String::new(),
+            passphrase: String::new(),
+            notes: String::new(),
+            icon_custom: String::new(),
+            focus: EditorFocus::None,
+            theme_text: None,
+            text_caret: Caret::default(),
+            text_caret_focus: None,
+            login: LoginStepBuffers::default(),
+            tunnel: TunnelBuffers::default(),
+            rendered_open: false,
+            login_dialog_open: false,
+            tunnel_dialog_open: false,
+            rendered_icon_index: 0,
+            rendered_inherit_auth: false,
+            save_pending: false,
+            icon_pick_in_flight: false,
+            save_mode: EditorSaveMode::Save,
+            save_started: None,
+            save_status_baseline: String::new(),
+            save_error: None,
+            dialog_status_baseline: None,
+            dialog_error: None,
+            rendered_target: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for SessionEditorState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let password = format!("[redacted; {} chars]", self.password.chars().count());
+        let passphrase = format!("[redacted; {} chars]", self.passphrase.chars().count());
+        let login_keys = format!("[redacted; {} chars]", self.login.keys.chars().count());
+        f.debug_struct("SessionEditorState")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &password)
+            .field("passphrase", &passphrase)
+            .field("notes", &self.notes)
+            .field("focus", &self.focus)
+            .field("rendered_open", &self.rendered_open)
+            .field("save_pending", &self.save_pending)
+            .field("icon_pick_in_flight", &self.icon_pick_in_flight)
+            .field("save_mode", &self.save_mode)
+            .field("save_error", &self.save_error)
+            .field("login_keys", &login_keys)
+            .field("dialog_error", &self.dialog_error)
+            .finish()
+    }
+}
+
+impl SessionEditorState {
+    /// Synchronize the local state with the Host projection.
+    ///
+    /// * `visible == false` — the modal is closed (saved, discarded or never
+    ///   opened): clear every buffer, the secret buffers, notes, icon path,
+    ///   sub-dialog buffers, theme draft and pending / failure state.
+    /// * Opening (first visible projection) or a changed editing target —
+    ///   initialize every local buffer from the Host draft, reset transient
+    ///   state and focus the first focusable control of the active section /
+    ///   sub-dialog.
+    /// * Still open on the same target — keep the local text buffers. The
+    ///   Host never initiates a text edit; it only echoes our own
+    ///   `update_editor_*` calls, and a late echo of an older prefix must not
+    ///   roll the field back. Host-owned state (section, auth method, key /
+    ///   proxy selection, inherit flags, dialogs, row lists, tri-state rows,
+    ///   dirty flag, folder info) is read from the projection on every render.
+    ///   Sub-dialog buffers initialize when the Host opens the dialog and are
+    ///   dropped when it closes; the custom icon buffer follows icon-index
+    ///   transitions.
+    pub fn sync(&mut self, view: &SessionEditorView) {
+        if !view.visible {
+            self.clear();
+            return;
+        }
+        let target = (view.target_editing, view.target_session_id.clone());
+        let opening = !self.rendered_open;
+        let retargeted = self.rendered_target.as_ref() != Some(&target);
+        if opening || retargeted {
+            self.name = view.name.clone();
+            self.host = view.host.clone();
+            self.port = view.port.clone();
+            self.username = view.username.clone();
+            self.password = view.password.clone();
+            self.passphrase = view.passphrase.clone();
+            self.notes = view.notes_text.clone();
+            self.icon_custom = if view.icon_index == 3 {
+                view.icon_custom_text.clone()
+            } else {
+                String::new()
+            };
+            self.rendered_icon_index = view.icon_index;
+            self.rendered_inherit_auth = view.inherit_auth;
+            self.login = LoginStepBuffers::from_view(view);
+            self.tunnel = TunnelBuffers::from_view(view);
+            self.login_dialog_open = view.login_step_dialog_visible;
+            self.tunnel_dialog_open = view.tunnel_dialog_visible;
+            self.theme_text = None;
+            self.focus = EditorFocus::None;
+            self.dialog_error = None;
+            self.dialog_status_baseline = None;
+            self.rendered_open = true;
+            self.rendered_target = Some(target);
+            self.save_pending = false;
+            self.save_mode = EditorSaveMode::Save;
+            self.save_started = None;
+            self.save_status_baseline.clear();
+            self.save_error = None;
+            self.normalize_focus(view);
+            return;
+        }
+
+        // Sub-dialog open / close transitions initialize / drop buffers from
+        // the Host-projected draft.
+        let login_was_open = self.login_dialog_open;
+        if view.login_step_dialog_visible && !login_was_open {
+            self.login = LoginStepBuffers::from_view(view);
+            self.dialog_error = None;
+            self.dialog_status_baseline = None;
+        } else if !view.login_step_dialog_visible && login_was_open {
+            self.login = LoginStepBuffers::default();
+            self.dialog_error = None;
+            self.dialog_status_baseline = None;
+        }
+        self.login_dialog_open = view.login_step_dialog_visible;
+        let tunnel_was_open = self.tunnel_dialog_open;
+        if view.tunnel_dialog_visible && !tunnel_was_open {
+            self.tunnel = TunnelBuffers::from_view(view);
+            self.dialog_error = None;
+            self.dialog_status_baseline = None;
+        } else if !view.tunnel_dialog_visible && tunnel_was_open {
+            self.tunnel = TunnelBuffers::default();
+            self.dialog_error = None;
+            self.dialog_status_baseline = None;
+        }
+        self.tunnel_dialog_open = view.tunnel_dialog_visible;
+
+        // Icon index transitions: leaving Custom clears the local path; entering
+        // Custom starts from the Host value (empty for a fresh custom pick).
+        if view.icon_index != self.rendered_icon_index {
+            self.icon_custom = if view.icon_index == 3 {
+                view.icon_custom_text.clone()
+            } else {
+                String::new()
+            };
+            self.rendered_icon_index = view.icon_index;
+        }
+
+        // Turning Inherit auth on makes the Host ignore the session's own
+        // secrets; drop local drafts so a stale secret is never re-sent.
+        if view.inherit_auth && !self.rendered_inherit_auth {
+            self.password.clear();
+            self.passphrase.clear();
+        }
+        self.rendered_inherit_auth = view.inherit_auth;
+
+        self.normalize_focus(view);
+    }
+
+    /// Clear every buffer and transient flag (modal closed).
+    fn clear(&mut self) {
+        self.name.clear();
+        self.host.clear();
+        self.port.clear();
+        self.username.clear();
+        self.password.clear();
+        self.passphrase.clear();
+        self.notes.clear();
+        self.icon_custom.clear();
+        self.focus = EditorFocus::None;
+        self.theme_text = None;
+        self.text_caret = Caret::default();
+        self.text_caret_focus = None;
+        self.login = LoginStepBuffers::default();
+        self.tunnel = TunnelBuffers::default();
+        self.rendered_open = false;
+        self.rendered_target = None;
+        self.login_dialog_open = false;
+        self.tunnel_dialog_open = false;
+        self.rendered_icon_index = 0;
+        self.rendered_inherit_auth = false;
+        self.save_pending = false;
+        self.save_mode = EditorSaveMode::Save;
+        self.save_started = None;
+        self.save_status_baseline.clear();
+        self.save_error = None;
+        self.dialog_status_baseline = None;
+        self.dialog_error = None;
+    }
+
+    // ---- focus management -------------------------------------------------
+
+    /// Move focus to `focus`, initializing / dropping the tri-state text draft.
+    pub fn set_focus(&mut self, view: &SessionEditorView, focus: EditorFocus) {
+        self.apply_focus(view, focus);
+    }
+
+    fn apply_focus(&mut self, view: &SessionEditorView, focus: EditorFocus) {
+        if self.focus != focus {
+            self.text_caret_focus = None;
+        }
+        if let EditorFocus::ThemeText(key) = &focus {
+            let needs_init = self
+                .theme_text
+                .as_ref()
+                .is_none_or(|draft| draft.key != *key);
+            if needs_init {
+                let value = view
+                    .theme_field(key)
+                    .map(|field| field.value.clone())
+                    .unwrap_or_default();
+                self.theme_text = Some(ThemeTextDraft {
+                    key: key.clone(),
+                    value,
+                });
+            }
+        } else {
+            self.theme_text = None;
+        }
+        self.focus = focus;
+    }
+
+    /// Move focus back onto a valid control for the current projection, or
+    /// `None` when the section has no focusable control (list sections, agent
+    /// auth, save pending).
+    fn normalize_focus(&mut self, view: &SessionEditorView) {
+        let focusables = editor_focusables(view);
+        if focusables.is_empty() {
+            if self.focus != EditorFocus::None || self.theme_text.is_some() {
+                self.apply_focus(view, EditorFocus::None);
+            }
+            return;
+        }
+        if !focusables.contains(&self.focus) {
+            let next = focusables[0].clone();
+            self.apply_focus(view, next);
+            return;
+        }
+        match &self.focus {
+            EditorFocus::ThemeText(key) => {
+                if !view
+                    .theme_field(key)
+                    .is_some_and(|field| field.accepts_text())
+                {
+                    let next = focusables[0].clone();
+                    self.apply_focus(view, next);
+                }
+            }
+            _ => {
+                // Keep the valid focus; a non-text focus never owns a draft.
+                if self.theme_text.is_some() {
+                    self.theme_text = None;
+                }
+            }
+        }
+    }
+
+    /// Current text of one field buffer.
+    pub fn field_text(&self, field: EditorField) -> &str {
+        match field {
+            EditorField::Name => &self.name,
+            EditorField::Host => &self.host,
+            EditorField::Port => &self.port,
+            EditorField::Username => &self.username,
+            EditorField::Password => &self.password,
+            EditorField::Passphrase => &self.passphrase,
+        }
+    }
+
+    /// Mutable text of one field buffer.
+    pub fn field_text_mut(&mut self, field: EditorField) -> &mut String {
+        match field {
+            EditorField::Name => &mut self.name,
+            EditorField::Host => &mut self.host,
+            EditorField::Port => &mut self.port,
+            EditorField::Username => &mut self.username,
+            EditorField::Password => &mut self.password,
+            EditorField::Passphrase => &mut self.passphrase,
+        }
+    }
+
+    /// Append typed / pasted single-line text to one field. Returns `true`
+    /// when the buffer changed.
+    pub fn append_text(&mut self, field: EditorField, text: &str) -> bool {
+        append_single_line_text(self.field_text_mut(field), text)
+    }
+
+    /// Remove the last character of one field. Returns `true` when something
+    /// was removed.
+    pub fn backspace(&mut self, field: EditorField) -> bool {
+        self.field_text_mut(field).pop().is_some()
+    }
+
+    // ---- focused text editing --------------------------------------------
+
+    /// Displayed value of a tri-state text / number / hex row: the focused
+    /// local draft when present, otherwise the Host-projected value.
+    pub fn theme_text_value<'a>(&'a self, view: &'a SessionEditorView, key: &str) -> &'a str {
+        if let Some(draft) = &self.theme_text {
+            if draft.key == key {
+                return &draft.value;
+            }
+        }
+        view.theme_field(key)
+            .map(|field| field.value.as_str())
+            .unwrap_or("")
+    }
+
+    /// Append typed / pasted text to the focused control. Returns `true` when
+    /// the owning buffer changed (the caller then dispatches the matching Host
+    /// update with the full value).
+    pub fn append_to_focus(&mut self, view: &SessionEditorView, text: &str) -> bool {
+        self.append_focus_text(view, text)
+    }
+
+    /// Backspace the focused control. Returns `true` when a buffer changed.
+    pub fn backspace_focus(&mut self, view: &SessionEditorView) -> bool {
+        self.backspace_focus_text(view)
+    }
+
+    /// Host call that sends the full current value of the focused text input
+    /// (`None` for non-text focus).
+    pub fn focus_edit_action(&self, view: &SessionEditorView) -> Option<ShellAction> {
+        match &self.focus {
+            EditorFocus::Field(field) => Some(update_field_action(*field, self.field_text(*field))),
+            EditorFocus::Notes => Some(notes_action(&self.notes)),
+            EditorFocus::IconCustom => {
+                (view.icon_index == 3).then(|| icon_custom_action(&self.icon_custom))
+            }
+            EditorFocus::ThemeText(key) => {
+                let field = view.theme_field(key)?;
+                if !field.accepts_text() {
+                    return None;
+                }
+                let value = self.theme_text_value(view, key);
+                Some(theme_text_update_action(key, value))
+            }
+            EditorFocus::Login(field) => match field {
+                EditorLoginStepField::Name => Some(editor_ui_call(
+                    "update_editor_login_step_name",
+                    vec![HostArg::Str(self.login.name.clone())],
+                )),
+                EditorLoginStepField::Keys => Some(editor_ui_call(
+                    "update_editor_login_step_keys",
+                    vec![HostArg::Str(self.login.keys.clone())],
+                )),
+                EditorLoginStepField::Millis => Some(editor_ui_call(
+                    "update_editor_login_step_millis",
+                    vec![HostArg::Str(self.login.millis.clone())],
+                )),
+                EditorLoginStepField::Tokens => None,
+            },
+            EditorFocus::Tunnel(field) => match field {
+                EditorTunnelField::Name => Some(editor_ui_call(
+                    "update_editor_tunnel_name",
+                    vec![HostArg::Str(self.tunnel.name.clone())],
+                )),
+                EditorTunnelField::BindHost => Some(editor_ui_call(
+                    "update_editor_tunnel_dialog_bind_host",
+                    vec![HostArg::Str(self.tunnel.bind_host.clone())],
+                )),
+                EditorTunnelField::BindPort => Some(editor_ui_call(
+                    "update_editor_tunnel_dialog_bind_port",
+                    vec![HostArg::Str(self.tunnel.bind_port.clone())],
+                )),
+                EditorTunnelField::TargetHost => Some(editor_ui_call(
+                    "update_editor_tunnel_dialog_target_host",
+                    vec![HostArg::Str(self.tunnel.target_host.clone())],
+                )),
+                EditorTunnelField::TargetPort => Some(editor_ui_call(
+                    "update_editor_tunnel_dialog_target_port",
+                    vec![HostArg::Str(self.tunnel.target_port.clone())],
+                )),
+                EditorTunnelField::Kind | EditorTunnelField::Enabled => None,
+            },
+            EditorFocus::ThemeChoice(_) | EditorFocus::None => None,
+        }
+    }
+
+    // ---- sub-dialog validation / save payloads ---------------------------
+
+    /// Local validation for the Login Script step sub-dialog.
+    pub fn login_step_block(&self, view: &SessionEditorView) -> Option<EditorLoginStepBlock> {
+        match EditorLoginStepKind::from_text(&view.login_step_kind_text) {
+            EditorLoginStepKind::Keys => self
+                .login
+                .keys
+                .trim()
+                .is_empty()
+                .then_some(EditorLoginStepBlock::KeysRequired),
+            EditorLoginStepKind::Wait => parse_login_millis(&self.login.millis)
+                .is_none()
+                .then_some(EditorLoginStepBlock::MillisInvalid),
+        }
+    }
+
+    /// Sync + save calls for the Login Script step sub-dialog: full name and
+    /// the active kind's text field, then `save_editor_login_step`.
+    pub fn login_step_save_actions(&self, view: &SessionEditorView) -> Vec<ShellAction> {
+        let kind = EditorLoginStepKind::from_text(&view.login_step_kind_text);
+        let mut actions = vec![editor_ui_call(
+            "update_editor_login_step_name",
+            vec![HostArg::Str(self.login.name.clone())],
+        )];
+        match kind {
+            EditorLoginStepKind::Keys => actions.push(editor_ui_call(
+                "update_editor_login_step_keys",
+                vec![HostArg::Str(self.login.keys.clone())],
+            )),
+            EditorLoginStepKind::Wait => actions.push(editor_ui_call(
+                "update_editor_login_step_millis",
+                vec![HostArg::Str(self.login.millis.clone())],
+            )),
+        }
+        actions.push(login_save_dialog_action());
+        actions
+    }
+
+    /// Local validation for the tunnel sub-dialog (mirrors the Host's
+    /// `build_tunnel_forward_from_dialog`: bind host non-empty, bind port
+    /// 1..=65535; non-dynamic kinds also need a target host and target port).
+    pub fn tunnel_block(&self, view: &SessionEditorView) -> Option<EditorTunnelBlock> {
+        let kind = EditorTunnelKind::from_text(&view.tunnel_dialog_kind_text);
+        if self.tunnel.bind_host.trim().is_empty() {
+            return Some(EditorTunnelBlock::BindHostRequired);
+        }
+        if parse_editor_port(&self.tunnel.bind_port).is_none() {
+            return Some(EditorTunnelBlock::BindPortInvalid);
+        }
+        if !kind.is_dynamic() {
+            if self.tunnel.target_host.trim().is_empty() {
+                return Some(EditorTunnelBlock::TargetHostRequired);
+            }
+            if parse_editor_port(&self.tunnel.target_port).is_none() {
+                return Some(EditorTunnelBlock::TargetPortInvalid);
+            }
+        }
+        None
+    }
+
+    /// Sync + save calls for the tunnel sub-dialog: full dialog text buffers
+    /// (target host/port only for non-dynamic kinds), then
+    /// `save_editor_tunnel_dialog`.
+    pub fn tunnel_dialog_save_actions(&self, view: &SessionEditorView) -> Vec<ShellAction> {
+        let kind = EditorTunnelKind::from_text(&view.tunnel_dialog_kind_text);
+        let mut actions = vec![
+            editor_ui_call(
+                "update_editor_tunnel_name",
+                vec![HostArg::Str(self.tunnel.name.clone())],
+            ),
+            editor_ui_call(
+                "update_editor_tunnel_dialog_bind_host",
+                vec![HostArg::Str(self.tunnel.bind_host.clone())],
+            ),
+            editor_ui_call(
+                "update_editor_tunnel_dialog_bind_port",
+                vec![HostArg::Str(self.tunnel.bind_port.clone())],
+            ),
+        ];
+        if !kind.is_dynamic() {
+            actions.push(editor_ui_call(
+                "update_editor_tunnel_dialog_target_host",
+                vec![HostArg::Str(self.tunnel.target_host.clone())],
+            ));
+            actions.push(editor_ui_call(
+                "update_editor_tunnel_dialog_target_port",
+                vec![HostArg::Str(self.tunnel.target_port.clone())],
+            ));
+        }
+        actions.push(tunnel_save_dialog_action());
+        actions
+    }
+
+    /// Record the status baseline when a sub-dialog Save is dispatched.
+    pub fn note_dialog_save(&mut self, status_text: &str) {
+        self.dialog_error = None;
+        self.dialog_status_baseline = Some(status_text.to_owned());
+    }
+
+    // ---- save gate / payloads / pending state ----------------------------
+
+    /// Why `Save` is blocked for the current local buffers and Host view, or
+    /// `None` when the local checks pass. `Some(Pending)` while a save is in
+    /// flight. Auth is only validated when not inheriting (the Host writes no
+    /// session auth while Inherit auth is on); a selected managed proxy must
+    /// still exist when not inheriting proxy.
+    pub fn save_block(&self, view: &SessionEditorView) -> Option<EditorSaveBlock> {
+        if self.save_pending {
+            return Some(EditorSaveBlock::Pending);
+        }
+        if self.name.trim().is_empty() {
+            return Some(EditorSaveBlock::NameRequired);
+        }
+        if self.host.trim().is_empty() {
+            return Some(EditorSaveBlock::HostRequired);
+        }
+        if parse_editor_port(&self.port).is_none() {
+            return Some(EditorSaveBlock::PortInvalid);
+        }
+        if !view.inherit_auth {
+            match view.auth_method() {
+                EditorAuthMethod::Password | EditorAuthMethod::Unknown => {
+                    if self.password.is_empty() && !view.has_stored_password {
+                        return Some(EditorSaveBlock::PasswordRequired);
+                    }
+                }
+                EditorAuthMethod::KeyboardInteractive => {
+                    if self.password.is_empty() && !view.has_stored_password {
+                        return Some(EditorSaveBlock::KeyboardResponseRequired);
+                    }
+                }
+                EditorAuthMethod::PrivateKey => {
+                    if view.selected_key_missing {
+                        return Some(EditorSaveBlock::KeyMissing);
+                    }
+                    if !view.has_selected_key() && !view.has_legacy_key() {
+                        return Some(EditorSaveBlock::KeyRequired);
+                    }
+                }
+                EditorAuthMethod::Agent => {}
+            }
+        }
+        if !view.inherit_proxy {
+            if view.proxy_selected_missing {
+                return Some(EditorSaveBlock::ProxyMissing);
+            }
+            if view.proxy_mode_text == "managed" && view.selected_proxy_index < 0 {
+                return Some(EditorSaveBlock::ProxyRequired);
+            }
+        }
+        None
+    }
+
+    /// The ordered Host calls for `Save`: sync the local text buffers that are
+    /// owned by this save (full value, once each), then ask the Host to
+    /// validate and persist. Auth updates are skipped while Inherit auth is on
+    /// (the Host detaches Inherit on `update_editor_username` / `_password` /
+    /// `_passphrase`), and Notes / custom icon path are synced with their Host
+    /// update calls.
+    pub fn save_actions(&self, view: &SessionEditorView) -> Vec<ShellAction> {
+        self.save_actions_for(view, EditorSaveMode::Save)
+    }
+
+    /// The ordered Host calls for `Save and Connect`: same sync as
+    /// [`Self::save_actions`], ending with `save_editor_and_connect`.
+    pub fn save_and_connect_actions(&self, view: &SessionEditorView) -> Vec<ShellAction> {
+        self.save_actions_for(view, EditorSaveMode::SaveAndConnect)
+    }
+
+    fn save_actions_for(&self, view: &SessionEditorView, mode: EditorSaveMode) -> Vec<ShellAction> {
+        let mut actions = vec![
+            update_field_action(EditorField::Name, &self.name),
+            update_field_action(EditorField::Host, &self.host),
+            update_field_action(EditorField::Port, &self.port),
+        ];
+        if !view.inherit_auth {
+            actions.push(update_field_action(EditorField::Username, &self.username));
+            actions.push(update_field_action(EditorField::Password, &self.password));
+            actions.push(update_field_action(
+                EditorField::Passphrase,
+                &self.passphrase,
+            ));
+        }
+        actions.push(notes_action(&self.notes));
+        if view.icon_index == 3 {
+            actions.push(icon_custom_action(&self.icon_custom));
+        }
+        actions.push(mode.submit_action());
+        actions
+    }
+
+    /// Mark a `Save` as in flight. The caller must have checked `save_block`
+    /// first (so the local validation messages stay in the footer).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn begin_save(&mut self, status_text: &str, now: Instant) {
+        self.begin_save_mode(EditorSaveMode::Save, status_text, now);
+    }
+
+    /// Mark a `Save and Connect` as in flight.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn begin_save_and_connect(&mut self, status_text: &str, now: Instant) {
+        self.begin_save_mode(EditorSaveMode::SaveAndConnect, status_text, now);
+    }
+
+    /// Mark either save call as in flight.
+    pub fn begin_save_mode(&mut self, mode: EditorSaveMode, status_text: &str, now: Instant) {
+        self.save_pending = true;
+        self.save_mode = mode;
+        self.save_started = Some(now);
+        self.save_status_baseline = status_text.to_owned();
+        self.save_error = None;
+    }
+
+    /// Resolve a pending save from the current Host status text and the clock.
+    ///
+    /// * The worker's `<method>: <error>` text for the pending save call (when
+    ///   it survives into `status_text`) fails the pending state immediately.
+    /// * Otherwise the pending state is held until [`SAVE_TIMEOUT`] and then
+    ///   fails with a generic inline message — the modal stays open because
+    ///   the Host projection still reports `editor_modal_visible = true`.
+    /// * Success needs no handling here: the Host closes the modal and the
+    ///   next `sync` clears the pending state together with the buffers.
+    /// * Independently, a freshly observed `save_editor_login_step: …` /
+    ///   `save_editor_tunnel_dialog: …` worker error is captured for the open
+    ///   sub-dialog (`dialog_error`).
+    pub fn observe_status(&mut self, status_text: &str, now: Instant) {
+        if let Some(baseline) = &self.dialog_status_baseline {
+            let fresh = status_text.trim() != baseline.trim();
+            if fresh {
+                let detail = save_error_from_status_for(status_text, "save_editor_login_step")
+                    .or_else(|| {
+                        save_error_from_status_for(status_text, "save_editor_tunnel_dialog")
+                    });
+                if let Some(message) = detail {
+                    self.dialog_error = Some(message);
+                    self.dialog_status_baseline = None;
+                }
+            }
+        }
+        if !self.save_pending {
+            return;
+        }
+        let fresh_status = status_text.trim() != self.save_status_baseline.trim();
+        let failure = if fresh_status {
+            save_error_from_status_for(status_text, self.save_mode.error_prefix())
+        } else {
+            None
+        };
+        let failure = failure.or_else(|| {
+            let expired = self
+                .save_started
+                .is_none_or(|started| now.saturating_duration_since(started) >= SAVE_TIMEOUT);
+            expired.then(|| SAVE_TIMEOUT_MESSAGE.to_owned())
+        });
+        if let Some(message) = failure {
+            self.save_pending = false;
+            self.save_started = None;
+            self.save_error = Some(message);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Visual helpers (v2 Theme; same idiom as the Auth / Settings cards)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorButtonKind {
+    Primary,
+    Secondary,
+    Critical,
+}
+
+/// One dialog button in the shell's v2 button idiom: 28 px tall, 4 px radius,
+/// accent fill for the primary action, neutral `control_bg` for secondary and
+/// `critical` fill for the destructive action. Disabled buttons have no hover,
+/// no click handler, no pointer cursor and a dimmed fill.
+fn editor_button(
+    id: &'static str,
+    label: &'static str,
+    kind: EditorButtonKind,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let label = editor_tr(label);
+    let mut button = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        // E4: real AccessKit disabled state while the action is gated.
+        .aria_disabled(!enabled)
+        .h(px(28.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px_3()
+        .rounded_md()
+        .text_xs();
+    button = match kind {
+        EditorButtonKind::Primary => button
+            .bg(theme.accent)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.accent_text),
+        EditorButtonKind::Secondary => button.bg(theme.control_bg).text_color(theme.text_secondary),
+        EditorButtonKind::Critical => button
+            .bg(theme.critical)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.accent_text),
+    };
+    if enabled {
+        button = button
+            .cursor_pointer()
+            .hover(move |style| match kind {
+                EditorButtonKind::Primary => style.bg(theme.accent_hover),
+                EditorButtonKind::Secondary => style
+                    .bg(theme.control_hover_bg)
+                    .text_color(theme.text_primary),
+                EditorButtonKind::Critical => style.opacity(0.9),
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        button = button.opacity(0.5).cursor_not_allowed();
+    }
+    // E4: delayed hover hint mirrors the localized accessible label.
+    accessibility::with_tooltip(button.child(label), SharedString::from(label), theme)
+}
+
+/// A form row: fixed-width label column (with a critical `*` for required
+/// fields) and a flexible control column.
+fn editor_form_row(
+    label: &'static str,
+    required: bool,
+    control: impl IntoElement,
+    theme: &Theme,
+) -> Div {
+    let label = editor_tr(label);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .w_full()
+        .flex_none()
+        .child(
+            div()
+                .w(px(104.0))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .child(label),
+                )
+                .when(required, |el| {
+                    el.child(div().text_xs().text_color(theme.critical).child("*"))
+                }),
+        )
+        .child(div().flex_1().min_w_0().child(control))
+}
+
+/// A block with a label above its body (used for the key list / legacy hint).
+fn editor_labeled_block(label: &'static str, body: impl IntoElement, theme: &Theme) -> Div {
+    let label = editor_tr(label);
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .w_full()
+        .flex_none()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.text_secondary)
+                .child(label),
+        )
+        .child(body)
+}
+
+/// Critical wash banner with a warning icon (missing key, unknown method).
+fn editor_warning(theme: &Theme, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .w_full()
+        .flex_none()
+        .p_2()
+        .rounded_md()
+        .bg(theme.critical.opacity(0.10))
+        .border_1()
+        .border_color(theme.critical.opacity(0.45))
+        .child(
+            div()
+                .flex_none()
+                .child(icons::icon("warning", 14.0, theme.critical)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.critical)
+                .child(text.into()),
+        )
+}
+
+/// Neutral informational banner with a shield icon (agent / keyboard hints).
+fn editor_note(theme: &Theme, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .w_full()
+        .flex_none()
+        .p_2()
+        .rounded_md()
+        .bg(theme.surface_bg)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .flex_none()
+                .child(icons::icon("shield", 14.0, theme.text_muted)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.text_secondary)
+                .child(text.into()),
+        )
+}
+
+/// Selected-state radio dot for the managed-key list.
+fn radio_dot(theme: &Theme, selected: bool) -> Div {
+    let dot = div()
+        .flex_none()
+        .size(px(14.0))
+        .rounded_full()
+        .border_1()
+        .border_color(if selected {
+            theme.accent
+        } else {
+            theme.text_muted
+        })
+        .flex()
+        .items_center()
+        .justify_center();
+    if selected {
+        dot.child(div().size(px(6.0)).rounded_full().bg(theme.accent))
+    } else {
+        dot
+    }
+}
+
+/// One single-line input box. The caller wires `on_focus` (which sets the
+/// matching `EditorFocus`); the focused field shows the accent focus border
+/// and caret. Secret fields render one bullet per character and expose only
+/// the masked string as their accessibility value — never the plaintext.
+#[allow(clippy::too_many_arguments)]
+fn editor_focus_input(
+    id: SharedString,
+    aria_label: SharedString,
+    value: &str,
+    caret: Caret,
+    masked: bool,
+    placeholder: &'static str,
+    active: bool,
+    focus_target: EditorFocus,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+) -> Stateful<Div> {
+    let placeholder = editor_tr(placeholder);
+    let display = if masked {
+        masked_text(value)
+    } else {
+        value.to_owned()
+    };
+    let focus_left = focus_target.clone();
+    let focus_right = focus_target;
+    let mut el = div()
+        .id(id)
+        .role(if masked {
+            Role::PasswordInput
+        } else {
+            Role::TextInput
+        })
+        .aria_label(aria_label)
+        .aria_placeholder(placeholder);
+    if !display.is_empty() {
+        el = el.aria_value(SharedString::from(display.clone()));
+    }
+    let mut el = el
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .w_full()
+        .min_h(px(32.0))
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(theme.input_bg)
+        .border_1()
+        .border_color(if active {
+            theme.focus_ring
+        } else {
+            theme.input_border
+        })
+        .cursor_text()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.session_editor_focus_from_click(focus_left.clone(), cx);
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.session_editor_focus_from_click(focus_right.clone(), cx);
+                this.open_text_context_menu(
+                    crate::view::text_context_menu::TextMenuTarget::SessionEditor,
+                    ev.position.x.as_f32(),
+                    ev.position.y.as_f32(),
+                    cx,
+                );
+            }),
+        );
+    // Stage F / task-4: a focused empty editor field keeps its caret row while
+    // an inline IME preedit is painted, so composing text is visible.
+    let painting_preedit = super::ime_preedit::is_painting();
+    if display.is_empty() && !(active && painting_preedit) {
+        el = el.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .text_color(theme.text_muted)
+                .child(placeholder),
+        );
+        if active {
+            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+        }
+    } else if active {
+        el = el.child(text_edit::line_with_caret(
+            &display,
+            caret,
+            14.0,
+            theme.text_primary,
+            theme.accent,
+            Rgba {
+                a: 0.32,
+                ..theme.accent
+            },
+        ));
+    } else {
+        el = el.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .text_color(theme.text_primary)
+                .child(SharedString::from(display)),
+        );
+    }
+    el
+}
+
+/// One of the six base (General / Authentication) single-line text fields.
+#[allow(clippy::too_many_arguments)]
+fn editor_text_field(
+    id: &'static str,
+    field: EditorField,
+    value: &str,
+    caret: Caret,
+    masked: bool,
+    placeholder: &'static str,
+    active: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+) -> Stateful<Div> {
+    editor_focus_input(
+        SharedString::from(id),
+        SharedString::from(editor_tr(field.label())),
+        value,
+        caret,
+        masked,
+        placeholder,
+        active,
+        EditorFocus::Field(field),
+        theme,
+        cx,
+    )
+}
+
+/// A small non-interactive tag chip (kind badges, "Stored password", …).
+fn editor_tag(label: impl Into<SharedString>, active: bool, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(3.0))
+        .text_xs()
+        .when(active, |el| {
+            el.bg(theme.accent_soft).text_color(theme.accent)
+        })
+        .when(!active, |el| {
+            el.bg(theme.control_bg).text_color(theme.text_secondary)
+        })
+        .child(label.into())
+}
+
+/// A switch-like toggle pill (Inherit / tokens / enabled). The Host owns the
+/// state; clicking emits `on_click` (the caller dispatches the toggle call).
+#[allow(clippy::too_many_arguments)]
+fn editor_toggle_pill(
+    id: SharedString,
+    label: impl Into<SharedString>,
+    aria_label: impl Into<SharedString>,
+    checked: bool,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let mut el = div()
+        .id(id)
+        .role(Role::CheckBox)
+        .aria_label(aria_label.into())
+        .aria_selected(checked)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .flex_none()
+        .h(px(26.0))
+        .px_2p5()
+        .rounded_md()
+        .border_1()
+        .border_color(if checked {
+            theme.accent
+        } else {
+            theme.input_border
+        })
+        .when(checked, |el| el.bg(theme.accent_soft))
+        .text_xs()
+        .text_color(if checked {
+            theme.accent
+        } else {
+            theme.text_secondary
+        });
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(move |style| {
+                style.bg(if checked {
+                    theme.accent_soft
+                } else {
+                    theme.hover_bg
+                })
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        el = el.opacity(0.5).cursor_not_allowed();
+    }
+    el.child(
+        div()
+            .flex_none()
+            .size(px(12.0))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(if checked {
+                theme.accent
+            } else {
+                theme.text_muted
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(checked, |el| {
+                el.child(div().size(px(6.0)).rounded(px(1.5)).bg(theme.accent))
+            }),
+    )
+    .child(label)
+}
+
+/// One selectable radio-style option row (proxy picker, icon preset rows).
+#[allow(clippy::too_many_arguments)]
+fn editor_radio_row(
+    id: SharedString,
+    label: impl Into<SharedString>,
+    detail: Option<SharedString>,
+    selected: bool,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let mut el = div()
+        .id(id)
+        .role(Role::ListItem)
+        .aria_label(label.clone())
+        .aria_selected(selected)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .flex_none()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(if selected { theme.accent } else { theme.border })
+        .when(selected, |el| el.bg(theme.accent_soft));
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(move |style| {
+                style.bg(if selected {
+                    theme.accent_soft
+                } else {
+                    theme.hover_bg
+                })
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        el = el.opacity(0.5).cursor_not_allowed();
+    }
+    let mut text = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
+        div()
+            .text_size(px(13.0))
+            .text_color(theme.text_primary)
+            .truncate()
+            .child(label),
+    );
+    if let Some(detail) = detail.filter(|text| !text.is_empty()) {
+        text = text.child(
+            div()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .truncate()
+                .child(detail),
+        );
+    }
+    el.child(radio_dot(theme, selected)).child(text)
+}
+
+/// Convert a projected sRGB triple into a GPUI colour (scheme swatches).
+fn rgba_from_rgb(color: [u8; 3]) -> Rgba {
+    Rgba {
+        r: f32::from(color[0]) / 255.0,
+        g: f32::from(color[1]) / 255.0,
+        b: f32::from(color[2]) / 255.0,
+        a: 1.0,
+    }
+}
+
+/// A small chevron button for the choice cyclers / section toolbars.
+#[allow(clippy::too_many_arguments)]
+fn editor_chevron_button(
+    id: SharedString,
+    icon_name: &'static str,
+    aria_label: impl Into<SharedString>,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let mut el = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(aria_label.into())
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.0))
+        .rounded(px(4.0))
+        .text_color(theme.text_secondary);
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        el = el.opacity(0.35).cursor_not_allowed();
+    }
+    el.child(icons::icon(icon_name, 14.0, theme.text_secondary))
+}
+
+/// One segmented-control option (tunnel kind / icon preset).
+#[allow(clippy::too_many_arguments)]
+fn editor_segment(
+    id: SharedString,
+    label: impl Into<SharedString>,
+    selected: bool,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let mut el = div()
+        .id(id)
+        .role(Role::ListItem)
+        .aria_label(label.clone())
+        .aria_selected(selected)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(24.0))
+        .px_2p5()
+        .rounded(px(4.0))
+        .text_xs()
+        .text_color(if selected {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        })
+        .when(selected, |el| {
+            el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
+        });
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(move |style| style.text_color(theme.text_primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            );
+    } else {
+        el = el.opacity(0.5).cursor_not_allowed();
+    }
+    el.child(label)
+}
+
+/// One selectable managed-key row. Clicking it sends `select_editor_key`.
+fn editor_key_row(
+    index: i32,
+    option: &EditorKeyOption,
+    selected: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+) -> Stateful<Div> {
+    let label = option.display_label().to_owned();
+    let detail = option.detail.trim().to_owned();
+    div()
+        .id(SharedString::from(format!("session-editor-key-{index}")))
+        .role(Role::ListItem)
+        .aria_label(SharedString::from(label.clone()))
+        .aria_selected(selected)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .flex_none()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(if selected { theme.accent } else { theme.border })
+        .when(selected, |el| el.bg(theme.accent_soft))
+        .cursor_pointer()
+        .hover(move |style| {
+            style.bg(if selected {
+                theme.accent_soft
+            } else {
+                theme.hover_bg
+            })
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                this.session_editor_select_key(index, window, cx);
+            }),
+        )
+        .child(radio_dot(theme, selected))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(theme.text_primary)
+                        .truncate()
+                        .child(SharedString::from(label)),
+                )
+                .when(!detail.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(SharedString::from(detail)),
+                    )
+                }),
+        )
+}
+
+/// Full-window scrim: `theme.scrim`, centered card, `occlude()` so nothing
+/// behind the modal can be hovered or clicked. Left click requests close
+/// through the Host; right/middle clicks are only swallowed.
+fn editor_scrim(card: Stateful<Div>, theme: &Theme, cx: &mut Context<ShellView>) -> Stateful<Div> {
+    div()
+        .id("session-editor-scrim")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .bg(theme.scrim)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, window, cx| {
+                cx.stop_propagation();
+                this.session_editor_request_close(window, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+        )
+        .child(card)
+}
+
+/// Label of one icon preset row, indexed like `editor_icon_index`.
+fn icon_option_label(index: i32) -> &'static str {
+    match index {
+        1 => "Preset · Server",
+        2 => "Preset · Database",
+        3 => "Custom image",
+        _ => "Default",
+    }
+}
+
+/// Small × close button for sub-dialog headers (same idiom as the editor
+/// header close button).
+fn editor_close_button(
+    id: SharedString,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(editor_tr("Cancel"))
+        .size(px(24.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_color(theme.text_muted)
+        .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }),
+        )
+        .child("×")
+}
+
+/// Localized label for a known Host tri-state row label; unknown Host labels
+/// are rendered verbatim (Host data, never invented).
+fn editor_theme_label(label: &str) -> String {
+    match label {
+        "Color scheme" => editor_tr("Color scheme").to_owned(),
+        "Font family" => editor_tr("Font family").to_owned(),
+        "Font size" => editor_tr("Font size").to_owned(),
+        "Fallback font" => editor_tr("Fallback font").to_owned(),
+        "Scrollback lines" => editor_tr("Scrollback lines").to_owned(),
+        "Scrollback memory cap" => editor_tr("Scrollback memory cap").to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Localized hint for a known Host tri-state hint; unknown hints verbatim.
+fn editor_theme_hint(hint: &str) -> String {
+    match hint {
+        "Named theme (built-in or user)" => editor_tr("Named theme (built-in or user)").to_owned(),
+        "System mono preset, bundled DejaVu, or an imported file" => {
+            editor_tr("System mono preset, bundled DejaVu, or an imported file").to_owned()
+        }
+        "Logical pixels" => editor_tr("Logical pixels").to_owned(),
+        "One optional font file tried before the bundled CJK face" => {
+            editor_tr("One optional font file tried before the bundled CJK face").to_owned()
+        }
+        "Per session" => editor_tr("Per session").to_owned(),
+        "Cells kept per session" => editor_tr("Cells kept per session").to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ShellView integration
+// ---------------------------------------------------------------------------
+
+impl ShellView {
+    pub(crate) fn session_editor_visible(&self) -> bool {
+        self.state().editor.visible
+    }
+
+    /// Focus one control. Ignored while a save is in flight; the focused
+    /// tri-state text row initializes its local draft on entry.
+    fn session_editor_set_focus(
+        &mut self,
+        view: &SessionEditorView,
+        focus: EditorFocus,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        self.session_editor.set_focus(view, focus);
+        cx.notify();
+    }
+
+    /// Append typed / pasted text to the focused control and send the full new
+    /// value to the Host. Secret buffers are sent too (the Host owns the
+    /// draft) but never logged or rendered.
+    fn session_editor_append_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.state().editor.clone();
+        if self.session_editor.append_to_focus(&view, text) {
+            self.session_editor_apply_focus_edit(&view, window, cx);
+        }
+    }
+
+    fn session_editor_backspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.state().editor.clone();
+        if self.session_editor.backspace_focus(&view) {
+            self.session_editor_apply_focus_edit(&view, window, cx);
+        }
+    }
+
+    /// Delete forward in the focused text control and dispatch the new value.
+    fn session_editor_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.state().editor.clone();
+        if self.session_editor.delete_focus_text(&view) {
+            self.session_editor_apply_focus_edit(&view, window, cx);
+        }
+    }
+
+    /// Move the focused text control's caret (local only; no Host call).
+    fn session_editor_move_caret(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
+        let view = self.state().editor.clone();
+        if self.session_editor.move_focus_caret(&view, motion, extend) {
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+A: select the focused control's whole value (local only).
+    fn session_editor_select_all(&mut self, cx: &mut Context<Self>) {
+        let view = self.state().editor.clone();
+        if self.session_editor.select_all_focus_text(&view) {
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+C: copy the focused control's selection (masked secrets never
+    /// copy).
+    fn session_editor_copy(&mut self, cx: &mut Context<Self>) {
+        let view = self.state().editor.clone();
+        if let Some(text) = self.session_editor.copy_focus_selection(&view) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Ctrl+X: cut the focused control's selection and dispatch the new value
+    /// (masked secrets never cut).
+    fn session_editor_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.state().editor.clone();
+        if let Some(text) = self.session_editor.cut_focus_selection(&view) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            self.session_editor_apply_focus_edit(&view, window, cx);
+        }
+    }
+
+    /// Focus a Session Editor control from a pointer click (left or right
+    /// button); the same path the old per-field `on_focus` closures used.
+    fn session_editor_focus_from_click(&mut self, focus: EditorFocus, cx: &mut Context<Self>) {
+        let view = self.state().editor.clone();
+        self.session_editor_set_focus(&view, focus, cx);
+    }
+
+    /// Dispatch the full current value of the focused text input to the Host,
+    /// clear stale inline errors and re-render.
+    fn session_editor_apply_focus_edit(
+        &mut self,
+        view: &SessionEditorView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor.save_error = None;
+        if let Some(action) = self.session_editor.focus_edit_action(view) {
+            self.dispatch(action, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Dispatch one Session Editor Host action (clearing stale inline save /
+    /// sub-dialog errors first and ignoring everything while a save is in
+    /// flight).
+    fn session_editor_emit(
+        &mut self,
+        action: ShellAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        self.session_editor.save_error = None;
+        self.session_editor.dialog_error = None;
+        self.dispatch(action, window, cx);
+        cx.notify();
+    }
+
+    /// Segmented auth-method click -> the Host `set_editor_auth_method_*` call.
+    /// The method itself is Host-owned; the view only reads it from the next
+    /// projection. `sync` moves focus if the focused field became hidden.
+    fn session_editor_set_auth_method(
+        &mut self,
+        method: EditorAuthMethod,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = method.set_action() else {
+            return;
+        };
+        self.session_editor_emit(action, window, cx);
+    }
+
+    /// Managed-key click -> `select_editor_key([index])`.
+    fn session_editor_select_key(
+        &mut self,
+        index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index < 0 {
+            return;
+        }
+        self.session_editor_emit(select_editor_key_action(index), window, cx);
+    }
+
+    /// Nav click -> Host `select_session_editor_*`. The active section is
+    /// Host-owned: the highlight changes only when the projection updates.
+    fn session_editor_select_section(
+        &mut self,
+        section: EditorSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_emit(section.select_action(), window, cx);
+    }
+
+    /// Inherit toggle -> Host `set_editor_inherit_*([!current])`.
+    fn session_editor_toggle_inherit(
+        &mut self,
+        scope: EditorInheritScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.state().editor.clone();
+        let action = view.inherit_toggle_action(scope);
+        if scope == EditorInheritScope::TerminalStyle {
+            // Turning terminal-style Inherit on/off replaces every tri-state
+            // value; a focused theme draft must not survive the swap.
+            self.session_editor.theme_text = None;
+        }
+        self.session_editor_emit(action, window, cx);
+    }
+
+    /// Proxy picker row -> `no-proxy` / `select_editor_proxy([index - 1])`.
+    fn session_editor_choose_proxy(
+        &mut self,
+        option_index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(action) = proxy_choice_action(option_index) {
+            self.session_editor_emit(action, window, cx);
+        }
+    }
+
+    /// Appearance color-scheme click -> `select_editor_scheme_index([index])`.
+    fn session_editor_select_scheme(
+        &mut self,
+        index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_emit(scheme_select_action(index), window, cx);
+    }
+
+    /// Auth Test button -> `test_editor_auth`; the result is rendered from the
+    /// next projection only.
+    fn session_editor_test_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_editor_emit(auth_test_action(), window, cx);
+    }
+
+    // ---- Login Script actions --------------------------------------------
+
+    fn session_editor_add_login_step(
+        &mut self,
+        kind: EditorLoginStepKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_emit(login_add_action(kind), window, cx);
+    }
+
+    fn session_editor_edit_login_step(
+        &mut self,
+        index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_emit(login_edit_action(index), window, cx);
+    }
+
+    fn session_editor_select_login_step(
+        &mut self,
+        index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_emit(login_select_action(index), window, cx);
+    }
+
+    fn session_editor_duplicate_login_step(
+        &mut self,
+        index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_emit(login_duplicate_action(index), window, cx);
+    }
+
+    fn session_editor_delete_login_step(
+        &mut self,
+        index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_emit(login_delete_action(index), window, cx);
+    }
+
+    fn session_editor_move_login_step_up(
+        &mut self,
+        selected: i32,
+        len: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(action) = login_move_up_action(selected, len) {
+            self.session_editor_emit(action, window, cx);
+        }
+    }
+
+    fn session_editor_move_login_step_down(
+        &mut self,
+        selected: i32,
+        len: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(action) = login_move_down_action(selected, len) {
+            self.session_editor_emit(action, window, cx);
+        }
+    }
+
+    /// Tokens checkbox -> `set_editor_login_step_tokens([!projected])`. The
+    /// checkbox itself is rendered from the Host projection.
+    fn session_editor_toggle_login_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.state().editor.clone();
+        let target = !view.login_step_tokens;
+        self.session_editor_emit(
+            editor_bool_action("set_editor_login_step_tokens", target),
+            window,
+            cx,
+        );
+    }
+
+    /// Login step sub-dialog Save / Enter: local validation first, then sync
+    /// the buffers and call `save_editor_login_step`.
+    fn session_editor_save_login_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        let view = self.state().editor.clone();
+        if self.session_editor.login_step_block(&view).is_some() {
+            return;
+        }
+        let status_text = self.state().status.status_text.clone();
+        self.session_editor.note_dialog_save(&status_text);
+        let actions = self.session_editor.login_step_save_actions(&view);
+        for action in actions {
+            self.dispatch(action, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn session_editor_cancel_login_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        self.session_editor.dialog_error = None;
+        self.session_editor.dialog_status_baseline = None;
+        self.dispatch(login_cancel_dialog_action(), window, cx);
+    }
+
+    // ---- Tunnel actions ---------------------------------------------------
+
+    fn session_editor_add_tunnel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_editor_emit(tunnel_add_action(), window, cx);
+    }
+
+    fn session_editor_edit_tunnel(
+        &mut self,
+        index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_emit(tunnel_edit_action(index), window, cx);
+    }
+
+    fn session_editor_select_tunnel(
+        &mut self,
+        index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_emit(tunnel_select_action(index), window, cx);
+    }
+
+    fn session_editor_duplicate_tunnel(
+        &mut self,
+        index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_emit(tunnel_duplicate_action(index), window, cx);
+    }
+
+    fn session_editor_delete_tunnel(
+        &mut self,
+        index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_emit(tunnel_delete_action(index), window, cx);
+    }
+
+    fn session_editor_clear_tunnels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_editor_emit(tunnel_clear_action(), window, cx);
+    }
+
+    /// Cycle the tunnel dialog kind by `delta` and focus the Kind control.
+    fn session_editor_cycle_tunnel_kind(
+        &mut self,
+        delta: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        let view = self.state().editor.clone();
+        if !view.tunnel_dialog_visible {
+            return;
+        }
+        let current = EditorTunnelKind::from_text(&view.tunnel_dialog_kind_text);
+        let next = cycle_tunnel_kind(current, delta);
+        self.session_editor
+            .set_focus(&view, EditorFocus::Tunnel(EditorTunnelField::Kind));
+        self.session_editor.save_error = None;
+        self.session_editor.dialog_error = None;
+        self.dispatch(next.set_action(), window, cx);
+        cx.notify();
+    }
+
+    /// On-connect toggle -> `set_editor_tunnel_enabled([!projected])`.
+    fn session_editor_toggle_tunnel_enabled(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.state().editor.clone();
+        let target = !view.tunnel_enabled;
+        self.session_editor
+            .set_focus(&view, EditorFocus::Tunnel(EditorTunnelField::Enabled));
+        self.session_editor_emit(
+            editor_bool_action("set_editor_tunnel_enabled", target),
+            window,
+            cx,
+        );
+    }
+
+    /// Tunnel sub-dialog Save / Enter: local validation first, then sync the
+    /// buffers and call `save_editor_tunnel_dialog`.
+    fn session_editor_save_tunnel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        let view = self.state().editor.clone();
+        if self.session_editor.tunnel_block(&view).is_some() {
+            return;
+        }
+        let status_text = self.state().status.status_text.clone();
+        self.session_editor.note_dialog_save(&status_text);
+        let actions = self.session_editor.tunnel_dialog_save_actions(&view);
+        for action in actions {
+            self.dispatch(action, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn session_editor_cancel_tunnel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        self.session_editor.dialog_error = None;
+        self.session_editor.dialog_status_baseline = None;
+        self.dispatch(tunnel_cancel_dialog_action(), window, cx);
+    }
+
+    // ---- Appearance / theme / icon actions --------------------------------
+
+    /// Toggle one tri-state row between Inherit and Explicit.
+    fn session_editor_toggle_tri_state(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.state().editor.clone();
+        let Some(field) = view.theme_field(key).cloned() else {
+            return;
+        };
+        // Toggling Inherit/Explicit replaces the row's value with the Host
+        // resolved one; drop a focused local draft so the next render shows
+        // the projected value instead of the old explicit draft.
+        if self
+            .session_editor
+            .theme_text
+            .as_ref()
+            .is_some_and(|draft| draft.key == key)
+        {
+            self.session_editor.theme_text = None;
+        }
+        self.session_editor_emit(tri_state_toggle_action(&field), window, cx);
+    }
+
+    /// Cycle one tri-state choice row by `delta` and focus it.
+    fn session_editor_cycle_theme_choice(
+        &mut self,
+        key: &str,
+        delta: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        let view = self.state().editor.clone();
+        let Some(field) = view.theme_field(key).cloned() else {
+            return;
+        };
+        let Some(action) = tri_state_cycle_action(&field, delta) else {
+            return;
+        };
+        self.session_editor
+            .set_focus(&view, EditorFocus::ThemeChoice(key.to_owned()));
+        self.session_editor.save_error = None;
+        self.session_editor.dialog_error = None;
+        self.dispatch(action, window, cx);
+        cx.notify();
+    }
+
+    fn session_editor_reset_all_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Reset-all replaces every row with the inherited value; drop any
+        // focused theme draft so the next render shows the Host projection.
+        self.session_editor.theme_text = None;
+        self.session_editor_emit(reset_all_theme_action(), window, cx);
+    }
+
+    fn session_editor_select_icon_index(
+        &mut self,
+        index: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(action) = icon_index_action(index) {
+            self.session_editor_emit(action, window, cx);
+        }
+    }
+
+    fn session_editor_reset_icon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_editor_emit(icon_reset_action(), window, cx);
+    }
+
+    /// Icon **Browse**: open the real native picker on the background executor
+    /// and feed the chosen path back as the Host custom-icon draft
+    /// (`update_editor_icon_custom`). The dialog runs its own Win32 modal loop
+    /// and must not execute inside this GPUI listener (it would re-enter GPUI
+    /// while the App borrow is held and panic), so only the result is applied
+    /// back on the foreground in `session_editor_icon_pick_finished`. The local
+    /// custom-icon buffer takes the same path so the field redraws immediately
+    /// and `Save` re-syncs it; cancel leaves everything untouched. Ignored while
+    /// a save / picker is in flight or when the Host icon index is not
+    /// `Custom image` (3).
+    fn session_editor_browse_icon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.state().editor.clone();
+        let busy = self.session_editor.save_pending || self.session_editor.icon_pick_in_flight;
+        if !icon_browse_enabled(busy, view.icon_index) {
+            return;
+        }
+        self.session_editor.icon_pick_in_flight = true;
+        cx.notify();
+        let current = self.session_editor.icon_custom.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { icon_picker::pick(&current) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.session_editor_icon_pick_finished(picked, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Foreground completion of the native icon picker started by
+    /// `session_editor_browse_icon`: always clear the in-flight guard. When a
+    /// non-empty path was chosen while the editor is still open on `Custom
+    /// image` (and no save is pending), fill the local custom-icon buffer and
+    /// send it to the Host; a cancel / empty path or a closed / retargeted
+    /// editor changes nothing else.
+    fn session_editor_icon_pick_finished(
+        &mut self,
+        picked: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor.icon_pick_in_flight = false;
+        let view = self.state().editor.clone();
+        let picked = picked
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        if view.visible
+            && view.icon_index == 3
+            && !self.session_editor.save_pending
+            && picked.is_some()
+        {
+            let path = picked.unwrap_or_default();
+            self.session_editor.icon_custom = path.clone();
+            self.session_editor.save_error = None;
+            self.session_editor.dialog_error = None;
+            self.session_editor.focus = EditorFocus::IconCustom;
+            self.dispatch(icon_custom_action(&path), window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Esc / × / scrim / Cancel. Ignored while a save is in flight so a close
+    /// request cannot race the Host's save; the Host itself decides whether a
+    /// dirty draft opens the discard confirmation.
+    fn session_editor_request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        self.dispatch(request_close_session_editor_action(), window, cx);
+    }
+
+    fn session_editor_cancel_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(cancel_discard_session_editor_action(), window, cx);
+    }
+
+    fn session_editor_confirm_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(confirm_discard_session_editor_action(), window, cx);
+    }
+
+    /// Save button / Enter: validate locally, mark the save pending, then send
+    /// the full-buffer updates followed by `save_editor_to_saved_session`.
+    /// The modal closes only when the Host projection says `visible = false`.
+    fn session_editor_begin_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_editor_submit_save(EditorSaveMode::Save, window, cx);
+    }
+
+    /// `Save and Connect` button: same local gate / pending / error handling as
+    /// Save, ending with `save_editor_and_connect`.
+    fn session_editor_begin_save_and_connect(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_editor_submit_save(EditorSaveMode::SaveAndConnect, window, cx);
+    }
+
+    fn session_editor_submit_save(
+        &mut self,
+        mode: EditorSaveMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        let view = self.state().editor.clone();
+        if self.session_editor.save_block(&view).is_some() {
+            // The footer already shows why Save is disabled; no Host call.
+            return;
+        }
+        let status_text = self.state().status.status_text.clone();
+        self.session_editor
+            .begin_save_mode(mode, &status_text, Instant::now());
+        let actions = match mode {
+            EditorSaveMode::Save => self.session_editor.save_actions(&view),
+            EditorSaveMode::SaveAndConnect => self.session_editor.save_and_connect_actions(&view),
+        };
+        for action in actions {
+            self.dispatch(action, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Execute one pure key intent. The caller already consumed the key.
+    fn session_editor_apply_intent(
+        &mut self,
+        intent: EditorKeyIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match intent {
+            EditorKeyIntent::Ignore => {}
+            EditorKeyIntent::CloseRequest => self.session_editor_request_close(window, cx),
+            EditorKeyIntent::CancelDiscard => self.session_editor_cancel_discard(window, cx),
+            EditorKeyIntent::Save => self.session_editor_begin_save(window, cx),
+            EditorKeyIntent::FocusNext | EditorKeyIntent::FocusPrev => {
+                let view = self.state().editor.clone();
+                let forward = matches!(intent, EditorKeyIntent::FocusNext);
+                if let Some(next) = next_focus(&view, &self.session_editor.focus, forward) {
+                    self.session_editor.set_focus(&view, next);
+                    cx.notify();
+                }
+            }
+            EditorKeyIntent::MoveList(delta) => {
+                let view = self.state().editor.clone();
+                match view.section() {
+                    EditorSection::Tunnels => {
+                        if let Some(index) =
+                            list_selection_step(view.selected_tunnel, view.tunnels.len(), delta)
+                        {
+                            if index != view.selected_tunnel {
+                                self.session_editor_emit(tunnel_select_action(index), window, cx);
+                            }
+                        }
+                    }
+                    EditorSection::LoginScript => {
+                        if let Some(index) = list_selection_step(
+                            view.selected_login_step,
+                            view.login_steps.len(),
+                            delta,
+                        ) {
+                            if index != view.selected_login_step {
+                                self.session_editor_emit(login_select_action(index), window, cx);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            EditorKeyIntent::MoveSelected(delta) => {
+                let view = self.state().editor.clone();
+                if view.section() != EditorSection::LoginScript {
+                    return;
+                }
+                let len = view.login_steps.len();
+                let selected = view.selected_login_step;
+                let source = usize::try_from(selected).ok();
+                let target = source.map(|index| index as i32 + delta);
+                if let (Some(source), Some(target)) = (source, target) {
+                    if source < len && target >= 0 && (target as usize) < len && target != selected
+                    {
+                        self.session_editor_emit(login_move_action(selected, target), window, cx);
+                    }
+                }
+            }
+            EditorKeyIntent::EditSelected => {
+                let view = self.state().editor.clone();
+                match view.section() {
+                    EditorSection::Tunnels => {
+                        if let Some((index, _)) = view.selected_tunnel() {
+                            self.session_editor_edit_tunnel(index as i32, window, cx);
+                        }
+                    }
+                    EditorSection::LoginScript => {
+                        if let Some((index, _)) = view.selected_login_step() {
+                            self.session_editor_edit_login_step(index as i32, window, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            EditorKeyIntent::CycleOption(delta) => {
+                let view = self.state().editor.clone();
+                if focus_is_tunnel_kind(&view, &self.session_editor.focus) {
+                    self.session_editor_cycle_tunnel_kind(delta, window, cx);
+                } else if let EditorFocus::ThemeChoice(key) = &self.session_editor.focus {
+                    let key = key.clone();
+                    self.session_editor_cycle_theme_choice(&key, delta, window, cx);
+                }
+            }
+            EditorKeyIntent::ToggleControl => {
+                let view = self.state().editor.clone();
+                match &self.session_editor.focus {
+                    EditorFocus::Login(EditorLoginStepField::Tokens)
+                        if view.login_step_dialog_visible =>
+                    {
+                        self.session_editor_toggle_login_tokens(window, cx);
+                    }
+                    EditorFocus::Tunnel(EditorTunnelField::Enabled)
+                        if view.tunnel_dialog_visible =>
+                    {
+                        self.session_editor_toggle_tunnel_enabled(window, cx);
+                    }
+                    EditorFocus::ThemeChoice(key) => {
+                        let key = key.clone();
+                        self.session_editor_toggle_tri_state(&key, window, cx);
+                    }
+                    _ => {}
+                }
+            }
+            EditorKeyIntent::Append(text) => {
+                self.session_editor_append_text(&text, window, cx);
+            }
+            EditorKeyIntent::Backspace => self.session_editor_backspace(window, cx),
+            EditorKeyIntent::DeleteForward => self.session_editor_delete(window, cx),
+            EditorKeyIntent::MoveCaret(motion, extend) => {
+                self.session_editor_move_caret(motion, extend, cx)
+            }
+            EditorKeyIntent::SelectAll => self.session_editor_select_all(cx),
+            EditorKeyIntent::CopySelection => self.session_editor_copy(cx),
+            EditorKeyIntent::CutSelection => self.session_editor_cut(window, cx),
+            EditorKeyIntent::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.session_editor_append_text(&text, window, cx);
+                }
+            }
+            EditorKeyIntent::CancelLoginDialog => self.session_editor_cancel_login_step(window, cx),
+            EditorKeyIntent::SaveLoginDialog => self.session_editor_save_login_step(window, cx),
+            EditorKeyIntent::CancelTunnelDialog => {
+                self.session_editor_cancel_tunnel_dialog(window, cx)
+            }
+            EditorKeyIntent::SaveTunnelDialog => self.session_editor_save_tunnel(window, cx),
+        }
+    }
+
+    /// Header: title (New/Edit Session), folder + dirty meta line, close ×.
+    fn session_editor_header(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let title = editor_tr(view.title());
+        let folder_line = session_editor_folder_line(view);
+        let mut meta = div().flex().flex_row().items_center().gap_2().min_w_0();
+        let has_folder = folder_line.is_some();
+        if let Some(folder) = folder_line {
+            meta = meta
+                .child(
+                    div()
+                        .flex_none()
+                        .child(icons::icon("folder", 13.0, theme.text_muted)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(folder)),
+                );
+        }
+        if view.is_dirty {
+            meta = meta.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_none()
+                    .child(div().size(px(6.0)).rounded_full().bg(theme.caution))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.caution)
+                            .child(editor_tr("Unsaved changes")),
+                    ),
+            );
+        }
+        let has_meta = has_folder || view.is_dirty;
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .px_5()
+            .pt_4()
+            .pb_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    )
+                    .when(has_meta, |el| el.child(meta)),
+            )
+            .child(
+                div()
+                    .id("session-editor-close")
+                    .role(Role::Button)
+                    .aria_label(editor_tr("Close Session Editor"))
+                    .size(px(24.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(theme.text_muted)
+                    .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, window, cx| {
+                            cx.stop_propagation();
+                            this.session_editor_request_close(window, cx);
+                        }),
+                    )
+                    .child("×"),
+            )
+    }
+
+    /// General section: folder (read-only), Name, Host, Port, Username.
+    fn session_editor_general_section(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let focus = &self.session_editor.focus;
+        let active = |field: EditorField| *focus == EditorFocus::Field(field);
+        let mut group = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .flex_none()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface_bg);
+
+        if let Some(folder) = view.folder_value() {
+            let mut value = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .child(icons::icon("folder", 14.0, theme.text_muted)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .child(SharedString::from(folder)),
+                );
+            if !view.folder_known {
+                value = value.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.critical)
+                        .child(editor_tr("Folder not found")),
+                );
+            }
+            group = group.child(editor_form_row("Folder", false, value, theme));
+        }
+
+        let name_field = editor_text_field(
+            "session-editor-name",
+            EditorField::Name,
+            &self.session_editor.name,
+            self.session_editor.caret_for_focus(view),
+            false,
+            "Session name",
+            active(EditorField::Name),
+            theme,
+            cx,
+        );
+        let host_field = editor_text_field(
+            "session-editor-host",
+            EditorField::Host,
+            &self.session_editor.host,
+            self.session_editor.caret_for_focus(view),
+            false,
+            "Host",
+            active(EditorField::Host),
+            theme,
+            cx,
+        );
+        let port_field = editor_text_field(
+            "session-editor-port",
+            EditorField::Port,
+            &self.session_editor.port,
+            self.session_editor.caret_for_focus(view),
+            false,
+            "22",
+            active(EditorField::Port),
+            theme,
+            cx,
+        );
+        let username_field = editor_text_field(
+            "session-editor-username",
+            EditorField::Username,
+            &self.session_editor.username,
+            self.session_editor.caret_for_focus(view),
+            false,
+            "Username",
+            active(EditorField::Username),
+            theme,
+            cx,
+        );
+
+        group
+            .child(editor_form_row("Name", true, name_field, theme))
+            .child(editor_form_row("Host", true, host_field, theme))
+            .child(editor_form_row("Port", true, port_field, theme))
+            .child(editor_form_row("Username", false, username_field, theme))
+    }
+
+    /// Authentication section: method segmented control + the method-specific
+    /// rows (Password / managed Private key + passphrase / SSH agent note).
+    fn session_editor_auth_section(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let method = view.auth_method();
+        let focus = &self.session_editor.focus;
+        let active = |field: EditorField| *focus == EditorFocus::Field(field);
+        let mut group = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .flex_none()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface_bg);
+
+        group = group.child(self.session_editor_inherit_bar(
+            view,
+            EditorInheritScope::Authentication,
+            theme,
+            cx,
+        ));
+
+        // --- Auth method: four Host methods in one segmented track ----------
+        let mut track = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .flex_none()
+            .p(px(2.0))
+            .rounded_md()
+            .bg(theme.control_bg);
+        for option in EditorAuthMethod::ALL {
+            let selected = option == method;
+            let option_el = div()
+                .id(SharedString::from(format!(
+                    "session-editor-method-{}",
+                    option.id()
+                )))
+                .role(Role::ListItem)
+                .aria_label(editor_tr(option.label()))
+                .aria_selected(selected)
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(24.0))
+                .px_2p5()
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(if selected {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                })
+                .when(selected, |el| {
+                    el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
+                })
+                .hover(|style| style.text_color(theme.text_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.session_editor_set_auth_method(option, window, cx);
+                    }),
+                )
+                .child(editor_tr(option.label()));
+            track = track.child(option_el);
+        }
+        group = group.child(editor_form_row("Auth method", false, track, theme));
+
+        // --- Password / keyboard-interactive saved response ----------------
+        if method.uses_password_field() {
+            let has_stored = view.has_stored_password;
+            let keyboard = method == EditorAuthMethod::KeyboardInteractive;
+            let placeholder = if has_stored {
+                "Leave blank to keep the saved password"
+            } else if keyboard {
+                "Saved response"
+            } else {
+                "Password"
+            };
+            let mut control = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .child(editor_text_field(
+                    "session-editor-password",
+                    EditorField::Password,
+                    &self.session_editor.password,
+                    self.session_editor.caret_for_focus(view),
+                    true,
+                    placeholder,
+                    active(EditorField::Password),
+                    theme,
+                    cx,
+                ));
+            let mut hint = div().flex().flex_row().items_center().gap_2().w_full();
+            if has_stored {
+                hint = hint
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(3.0))
+                            .bg(theme.accent_soft)
+                            .text_xs()
+                            .text_color(theme.accent)
+                            .child(editor_tr("Stored password")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(editor_tr("Leave blank to keep it.")),
+                    );
+            } else if keyboard {
+                hint = hint.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(editor_tr(
+                            "Stored as the saved keyboard-interactive response.",
+                        )),
+                );
+            } else {
+                hint = hint.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(editor_tr("Stored for this session when you save.")),
+                );
+            }
+            control = control.child(hint);
+            if keyboard {
+                control = control.child(editor_note(
+                    theme,
+                    editor_tr(
+                        "Keyboard-interactive challenges are answered when you connect. The value above is stored as the saved response.",
+                    ),
+                ));
+            }
+            group = group.child(editor_form_row("Password", !has_stored, control, theme));
+        }
+
+        // --- Private key: managed-key list, legacy hint, passphrase --------
+        if method.uses_key_field() {
+            let mut keys = div().flex().flex_col().gap_1().w_full().flex_none();
+            if view.selected_key_missing {
+                keys = keys.child(editor_warning(
+                    theme,
+                    editor_tr(
+                        "The selected managed key is no longer available. Choose another key.",
+                    ),
+                ));
+            }
+            if view.key_options.is_empty() {
+                keys = keys.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(editor_tr(
+                            "No managed private keys yet. Import an OpenSSH private key in the Private Keys manager, then pick it here.",
+                        )),
+                );
+            } else {
+                for (index, option) in view.key_options.iter().enumerate() {
+                    let index_i32 = i32::try_from(index).unwrap_or(i32::MAX);
+                    let selected = view.selected_key_index == index_i32;
+                    keys = keys.child(editor_key_row(index_i32, option, selected, theme, cx));
+                }
+                if !view.selected_key_missing {
+                    keys = keys.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(editor_tr("Keys are managed in Private Keys.")),
+                    );
+                }
+            }
+            group = group.child(editor_labeled_block("Private key", keys, theme));
+
+            if view.has_legacy_key() {
+                let legacy = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .flex_none()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .child(SharedString::from(
+                                view.legacy_key_path_text.trim().to_owned(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(if view.legacy_key_has_passphrase {
+                                editor_tr("Legacy key path with a saved passphrase. Select a managed key to migrate this session.")
+                            } else {
+                                editor_tr("Legacy key path. Select a managed key to migrate this session.")
+                            }),
+                    );
+                group = group.child(editor_labeled_block("Legacy key", legacy, theme));
+            }
+
+            let mut passphrase_control =
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .child(editor_text_field(
+                        "session-editor-passphrase",
+                        EditorField::Passphrase,
+                        &self.session_editor.passphrase,
+                        self.session_editor.caret_for_focus(view),
+                        true,
+                        "Empty = ask when needed",
+                        active(EditorField::Passphrase),
+                        theme,
+                        cx,
+                    ));
+            let passphrase_hint = if view.legacy_key_has_passphrase {
+                editor_tr(
+                    "A passphrase is already stored for the legacy key. Leave blank to keep it.",
+                )
+            } else {
+                editor_tr("Optional. Leave blank to be asked when the key is needed.")
+            };
+            passphrase_control = passphrase_control.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(passphrase_hint),
+            );
+            group = group.child(editor_form_row(
+                "Passphrase",
+                false,
+                passphrase_control,
+                theme,
+            ));
+        }
+
+        if method == EditorAuthMethod::Agent {
+            group = group.child(editor_note(
+                theme,
+                editor_tr("SSH agent authentication. No password or key is stored for this session; the agent must hold the key when you connect."),
+            ));
+        }
+        if method == EditorAuthMethod::Unknown {
+            group = group.child(editor_warning(
+                theme,
+                editor_tr(
+                    "The Host reported an unknown authentication method. Choose a method above.",
+                ),
+            ));
+        }
+
+        group = group.child(self.session_editor_auth_test_banner(view, theme));
+
+        group
+    }
+
+    /// Footer: inline validation / save failure text on the left, Test
+    /// Connection / Cancel / Save / Save and Connect on the right. Save is
+    /// disabled while pending or while a local validation rule fails; Cancel
+    /// is disabled while a save is in flight.
+    fn session_editor_footer(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let block = self.session_editor.save_block(view);
+        let pending = self.session_editor.save_pending;
+        let save_error = self.session_editor.save_error.clone();
+        let mode = self.session_editor.save_mode;
+        let can_save = block.is_none();
+
+        let mut left = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_w_0();
+        if pending {
+            left = left.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(editor_tr(mode.pending_label())),
+            );
+        } else if let Some(error) = save_error {
+            left = left
+                .child(
+                    div()
+                        .flex_none()
+                        .child(icons::icon("warning", 14.0, theme.critical)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.critical)
+                        .child(SharedString::from(editor_save_error_display(&error))),
+                );
+        } else if let Some(block) = block {
+            left = left.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme.critical)
+                    .child(editor_tr(block.message())),
+            );
+        }
+
+        let test = editor_button(
+            "session-editor-test-auth",
+            "Test Connection",
+            EditorButtonKind::Secondary,
+            !pending,
+            theme,
+            cx,
+            |this, window, cx| this.session_editor_test_auth(window, cx),
+        );
+        let cancel = editor_button(
+            "session-editor-cancel",
+            "Cancel",
+            EditorButtonKind::Secondary,
+            !pending,
+            theme,
+            cx,
+            |this, window, cx| this.session_editor_request_close(window, cx),
+        );
+        let save = editor_button(
+            "session-editor-save",
+            if pending && mode == EditorSaveMode::Save {
+                "Saving…"
+            } else {
+                "Save"
+            },
+            EditorButtonKind::Primary,
+            can_save,
+            theme,
+            cx,
+            |this, window, cx| this.session_editor_begin_save(window, cx),
+        );
+        let save_connect = editor_button(
+            "session-editor-save-connect",
+            if pending && mode == EditorSaveMode::SaveAndConnect {
+                "Saving and connecting…"
+            } else {
+                "Save and Connect"
+            },
+            EditorButtonKind::Secondary,
+            can_save,
+            theme,
+            cx,
+            |this, window, cx| this.session_editor_begin_save_and_connect(window, cx),
+        );
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .px_5()
+            .py_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(left)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_none()
+                    .child(test)
+                    .child(cancel)
+                    .child(save)
+                    .child(save_connect),
+            )
+    }
+
+    /// Dirty-draft confirmation layer, painted above the editor card.
+    ///
+    /// `Cancel` (safe) sends `cancel_discard_session_editor`; the red
+    /// `Discard` button sends `confirm_discard_session_editor`. Enter never
+    /// confirms the destructive action (the key handler ignores it here);
+    /// Esc and the discard scrim take the safe Cancel path.
+    fn session_editor_discard_layer(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Stateful<Div> {
+        let full_bleed = self.tool_kind.is_some();
+        let title = editor_tr("Discard Changes?");
+        let message = editor_tr("Discard unsaved changes to this session? This cannot be undone.");
+        let card = div()
+            .id("session-editor-discard-card")
+            .role(Role::AlertDialog)
+            .aria_label(title)
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .max_w_full()
+            .when(full_bleed, |el| {
+                el.w_full().size_full().p_6().bg(theme.window_bg)
+            })
+            .when(!full_bleed, |el| {
+                el.w(px(420.0))
+                    .p_4()
+                    .rounded_lg()
+                    .bg(theme.overlay_bg)
+                    .border_1()
+                    .border_color(theme.menu_border)
+                    .shadow_lg()
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(icons::icon("warning", 16.0, theme.critical)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .child(message),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .w_full()
+                    .child(editor_button(
+                        "session-editor-discard-cancel",
+                        "Cancel",
+                        EditorButtonKind::Secondary,
+                        true,
+                        theme,
+                        cx,
+                        |this, window, cx| this.session_editor_cancel_discard(window, cx),
+                    ))
+                    .child(editor_button(
+                        "session-editor-discard-confirm",
+                        "Discard",
+                        EditorButtonKind::Critical,
+                        true,
+                        theme,
+                        cx,
+                        |this, window, cx| this.session_editor_confirm_discard(window, cx),
+                    )),
+            );
+
+        let layer = div()
+            .id("session-editor-discard-scrim")
+            .occlude()
+            .flex()
+            .flex_col()
+            .when(full_bleed, |el| el.size_full().bg(theme.window_bg))
+            .when(!full_bleed, |el| {
+                el.absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .bg(theme.scrim)
+            });
+        if full_bleed {
+            return layer.child(card);
+        }
+        layer
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.session_editor_cancel_discard(window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .child(card)
+    }
+
+    /// Page-level Inherit bar: label + Inherit/Custom toggle, and while
+    /// Inheriting the Host source line and the resolved parent summary /
+    /// "no parent" explanation. The toggle only dispatches the Host call.
+    fn session_editor_inherit_bar(
+        &self,
+        view: &SessionEditorView,
+        scope: EditorInheritScope,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let inherit = view.inherit(scope);
+        let pending = self.session_editor.save_pending;
+        let toggle = editor_toggle_pill(
+            SharedString::from(format!("session-editor-inherit-{}", scope.id())),
+            editor_tr(if inherit { "Inherit" } else { "Custom" }),
+            editor_tr("Inherit from parent"),
+            inherit,
+            !pending,
+            theme,
+            cx,
+            move |this, window, cx| this.session_editor_toggle_inherit(scope, window, cx),
+        );
+        let mut bar = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .flex_none()
+            .p_2()
+            .rounded_md()
+            .bg(theme.control_bg)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(icons::icon("shield", 13.0, theme.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .child(editor_tr("Inherit from parent")),
+                    )
+                    .child(toggle),
+            );
+        if inherit {
+            if let Some(source) = view.inherit_source_line(scope) {
+                bar = bar.child(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(source)),
+                );
+            }
+            bar = bar.child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(view.inherit_detail_line(scope))),
+            );
+        }
+        bar
+    }
+
+    /// Auth Test result banner rendered from the Host-projected
+    /// `editor_auth_test_*` fields only.
+    fn session_editor_auth_test_banner(&self, view: &SessionEditorView, theme: &Theme) -> Div {
+        let kind = view.auth_test_kind();
+        let message = view.auth_test_message();
+        match kind {
+            EditorAuthTestKind::Failed => editor_warning(theme, SharedString::from(message)),
+            EditorAuthTestKind::Success => div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_2()
+                .w_full()
+                .flex_none()
+                .p_2()
+                .rounded_md()
+                .bg(theme.success.opacity(0.10))
+                .border_1()
+                .border_color(theme.success.opacity(0.45))
+                .child(
+                    div()
+                        .flex_none()
+                        .child(icons::icon("check", 14.0, theme.success)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.text_primary)
+                        .child(SharedString::from(message)),
+                ),
+            EditorAuthTestKind::Hint | EditorAuthTestKind::Loaded => {
+                editor_note(theme, SharedString::from(message))
+            }
+        }
+    }
+
+    /// Left navigation for the six sections. The Host projection owns the
+    /// active section; clicks dispatch `select_session_editor_*` and wait.
+    fn session_editor_nav(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Stateful<Div> {
+        let active = view.section();
+        let pending = self.session_editor.save_pending;
+        let mut nav = div()
+            .id("session-editor-nav")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_none()
+            .w(px(148.0))
+            .h_full()
+            .p_3()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.surface_bg);
+        for section in EditorSection::ALL {
+            let selected = section == active;
+            let label = editor_tr(section.label());
+            let mut item = div()
+                .id(SharedString::from(format!(
+                    "session-editor-nav-{}",
+                    section.id()
+                )))
+                .role(Role::ListItem)
+                .aria_label(label)
+                .aria_selected(selected)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .flex_none()
+                .h(px(32.0))
+                .px_2p5()
+                .rounded_md()
+                .text_xs()
+                .text_color(if selected {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                })
+                .when(selected, |el| {
+                    el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
+                });
+            if !pending {
+                item = item
+                    .cursor_pointer()
+                    .hover(move |style| {
+                        style.bg(if selected {
+                            theme.accent_soft
+                        } else {
+                            theme.hover_bg
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            cx.stop_propagation();
+                            this.session_editor_select_section(section, window, cx);
+                        }),
+                    );
+            }
+            nav = nav.child(
+                item.child(icons::icon(
+                    section.icon(),
+                    14.0,
+                    if selected {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    },
+                ))
+                .child(div().min_w_0().truncate().child(label)),
+            );
+        }
+        nav
+    }
+
+    /// Login Script section: Inherit bar, toolbar (add Keys / Wait; edit,
+    /// duplicate, move up/down, delete) and the Host-projected step list.
+    fn session_editor_login_section(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let pending = self.session_editor.save_pending;
+        let len = view.login_steps.len();
+        let selected = view.selected_login_step();
+        let selected_usize = selected.map(|(index, _)| index);
+        let sel_index = selected.map(|(index, _)| index as i32).unwrap_or(-1);
+        let can_edit = !pending && selected.is_some();
+        let can_up = can_edit && sel_index > 0;
+        let can_down = can_edit && (sel_index + 1) < len as i32;
+
+        let mut col = div().flex().flex_col().gap_3().w_full().flex_none();
+        col = col.child(self.session_editor_inherit_bar(
+            view,
+            EditorInheritScope::LoginScript,
+            theme,
+            cx,
+        ));
+        let toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .w_full()
+            .flex_none()
+            .child(editor_button(
+                "session-editor-login-add-keys",
+                "Add Keys",
+                EditorButtonKind::Primary,
+                !pending,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.session_editor_add_login_step(EditorLoginStepKind::Keys, window, cx)
+                },
+            ))
+            .child(editor_button(
+                "session-editor-login-add-wait",
+                "Add Wait",
+                EditorButtonKind::Secondary,
+                !pending,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.session_editor_add_login_step(EditorLoginStepKind::Wait, window, cx)
+                },
+            ))
+            .child(div().flex_1().min_w_0())
+            .child(editor_button(
+                "session-editor-login-edit",
+                "Edit",
+                EditorButtonKind::Secondary,
+                can_edit,
+                theme,
+                cx,
+                move |this, window, cx| this.session_editor_edit_login_step(sel_index, window, cx),
+            ))
+            .child(editor_button(
+                "session-editor-login-duplicate",
+                "Duplicate",
+                EditorButtonKind::Secondary,
+                can_edit,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.session_editor_duplicate_login_step(sel_index, window, cx)
+                },
+            ))
+            .child(editor_button(
+                "session-editor-login-up",
+                "Move Up",
+                EditorButtonKind::Secondary,
+                can_up,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.session_editor_move_login_step_up(sel_index, len, window, cx)
+                },
+            ))
+            .child(editor_button(
+                "session-editor-login-down",
+                "Move Down",
+                EditorButtonKind::Secondary,
+                can_down,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.session_editor_move_login_step_down(sel_index, len, window, cx)
+                },
+            ))
+            .child(editor_button(
+                "session-editor-login-delete",
+                "Delete",
+                EditorButtonKind::Secondary,
+                can_edit,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.session_editor_delete_login_step(sel_index, window, cx)
+                },
+            ));
+
+        let mut list = div()
+            .id("session-editor-login-list")
+            .flex()
+            .flex_col()
+            .w_full()
+            .flex_none()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.input_bg)
+            .overflow_hidden();
+        if view.login_steps.is_empty() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(editor_tr("No steps — use Keys / Wait above")),
+            );
+        } else {
+            for (index, row) in view.login_steps.iter().enumerate() {
+                let index_i32 = index as i32;
+                let row_selected = selected_usize == Some(index);
+                let kind = row.kind_enum();
+                let kind_label = editor_tr(kind.label());
+                let name = row.name.trim().to_owned();
+                let detail = row.detail.trim().to_owned();
+                let title = row.display_title();
+                let mut item = div()
+                    .id(SharedString::from(format!(
+                        "session-editor-login-row-{index}"
+                    )))
+                    .role(Role::ListItem)
+                    .aria_label(SharedString::from(title))
+                    .aria_selected(row_selected)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .min_h(px(44.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .when(row_selected, |el| el.bg(theme.accent_soft))
+                    .cursor_pointer()
+                    .hover(move |style| {
+                        style.bg(if row_selected {
+                            theme.accent_soft
+                        } else {
+                            theme.hover_bg
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                this.session_editor_edit_login_step(index_i32, window, cx);
+                            } else if !row_selected {
+                                this.session_editor_select_login_step(index_i32, window, cx);
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(18.0))
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(format!("{}", index + 1))),
+                    )
+                    .child(editor_tag(
+                        kind_label,
+                        kind == EditorLoginStepKind::Keys,
+                        theme,
+                    ));
+                let mut text = div().flex().flex_col().gap_0p5().flex_1().min_w_0();
+                if !name.is_empty() {
+                    text = text.child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_primary)
+                            .truncate()
+                            .child(SharedString::from(name.clone())),
+                    );
+                }
+                if !detail.is_empty() {
+                    text = text.child(
+                        div()
+                            .text_size(px(if name.is_empty() { 13.0 } else { 11.0 }))
+                            .text_color(if name.is_empty() {
+                                theme.text_primary
+                            } else {
+                                theme.text_muted
+                            })
+                            .truncate()
+                            .child(SharedString::from(detail.clone())),
+                    );
+                } else if name.is_empty() {
+                    text = text.child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_primary)
+                            .child(SharedString::from(kind_label)),
+                    );
+                }
+                item = item.child(text);
+                list = list.child(item);
+            }
+        }
+        col.child(toolbar).child(list)
+    }
+
+    /// Proxy section: Inherit bar, the Host-labelled proxy picker, selected
+    /// managed detail, missing warning and the read-only legacy summary.
+    fn session_editor_proxy_section(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let pending = self.session_editor.save_pending;
+        let mut col = div().flex().flex_col().gap_3().w_full().flex_none();
+        col =
+            col.child(self.session_editor_inherit_bar(view, EditorInheritScope::Proxy, theme, cx));
+        let rows = view.proxy_option_rows();
+        let mut list = div()
+            .id("session-editor-proxy-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .flex_none();
+        for (index, raw_label) in rows.iter().enumerate() {
+            let index_i32 = index as i32;
+            let label: SharedString = if index == 0 {
+                SharedString::from(editor_tr("No Proxy"))
+            } else {
+                SharedString::from(raw_label.clone())
+            };
+            let detail: Option<SharedString> = if index == 0 {
+                None
+            } else {
+                view.proxy_options
+                    .get(index - 1)
+                    .map(|option| option.detail.trim().to_owned())
+                    .filter(|detail| !detail.is_empty())
+                    .map(SharedString::from)
+            };
+            let selected = view.proxy_option_index == index_i32;
+            list = list.child(editor_radio_row(
+                SharedString::from(format!("session-editor-proxy-{index}")),
+                label,
+                detail,
+                selected,
+                !pending,
+                theme,
+                cx,
+                move |this, window, cx| this.session_editor_choose_proxy(index_i32, window, cx),
+            ));
+        }
+        col = col.child(list);
+        if rows.len() <= 1 {
+            col = col.child(editor_note(
+                theme,
+                editor_tr("No managed proxies yet. Add one in Proxies, or keep No Proxy."),
+            ));
+        } else if !view.inherit_proxy {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(editor_tr(
+                        "Managed proxy profiles come from the Host's proxy list.",
+                    )),
+            );
+        }
+        let detail = view.proxy_selected_detail_text.trim().to_owned();
+        let selected_detail = if detail.is_empty() {
+            usize::try_from(view.selected_proxy_index)
+                .ok()
+                .and_then(|index| view.proxy_options.get(index))
+                .map(|option| option.detail.trim().to_owned())
+                .unwrap_or_default()
+        } else {
+            detail
+        };
+        if !selected_detail.is_empty() {
+            col = col.child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(selected_detail)),
+            );
+        }
+        if view.proxy_selected_missing {
+            col = col.child(editor_warning(
+                theme,
+                editor_tr(
+                    "The selected managed proxy is no longer available. Choose another proxy or No Proxy.",
+                ),
+            ));
+        }
+        let legacy = view.proxy_legacy_text.trim().to_owned();
+        if !legacy.is_empty() {
+            col = col.child(editor_labeled_block(
+                "Legacy proxy",
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .child(SharedString::from(legacy)),
+                theme,
+            ));
+        }
+        col
+    }
+
+    /// Tunnels section: Inherit bar, toolbar (add / edit / duplicate / delete /
+    /// clear) and the Host-projected tunnel list.
+    fn session_editor_tunnels_section(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let pending = self.session_editor.save_pending;
+        let len = view.tunnels.len();
+        let selected = view.selected_tunnel();
+        let selected_usize = selected.map(|(index, _)| index);
+        let sel_index = selected.map(|(index, _)| index as i32).unwrap_or(-1);
+        let can_edit = !pending && selected.is_some();
+
+        let mut col = div().flex().flex_col().gap_3().w_full().flex_none();
+        col = col.child(self.session_editor_inherit_bar(
+            view,
+            EditorInheritScope::Tunnels,
+            theme,
+            cx,
+        ));
+        let toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .w_full()
+            .flex_none()
+            .child(editor_button(
+                "session-editor-tunnel-add",
+                "Add Tunnel",
+                EditorButtonKind::Primary,
+                !pending,
+                theme,
+                cx,
+                |this, window, cx| this.session_editor_add_tunnel(window, cx),
+            ))
+            .child(editor_button(
+                "session-editor-tunnel-edit",
+                "Edit",
+                EditorButtonKind::Secondary,
+                can_edit,
+                theme,
+                cx,
+                move |this, window, cx| this.session_editor_edit_tunnel(sel_index, window, cx),
+            ))
+            .child(editor_button(
+                "session-editor-tunnel-duplicate",
+                "Duplicate",
+                EditorButtonKind::Secondary,
+                can_edit,
+                theme,
+                cx,
+                move |this, window, cx| this.session_editor_duplicate_tunnel(sel_index, window, cx),
+            ))
+            .child(editor_button(
+                "session-editor-tunnel-delete",
+                "Delete",
+                EditorButtonKind::Secondary,
+                can_edit,
+                theme,
+                cx,
+                move |this, window, cx| this.session_editor_delete_tunnel(sel_index, window, cx),
+            ))
+            .child(div().flex_1().min_w_0())
+            .child(editor_button(
+                "session-editor-tunnel-clear",
+                "Clear Tunnels",
+                EditorButtonKind::Secondary,
+                !pending && len > 0,
+                theme,
+                cx,
+                |this, window, cx| this.session_editor_clear_tunnels(window, cx),
+            ));
+
+        let mut list = div()
+            .id("session-editor-tunnel-list")
+            .flex()
+            .flex_col()
+            .w_full()
+            .flex_none()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.input_bg)
+            .overflow_hidden();
+        if view.tunnels.is_empty() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(editor_tr("No tunnels — use + above")),
+            );
+        } else {
+            for (index, row) in view.tunnels.iter().enumerate() {
+                let index_i32 = index as i32;
+                let row_selected = selected_usize == Some(index);
+                let kind = row.kind_enum();
+                let title = row.display_title();
+                let route = row.route.trim().to_owned();
+                let mut item = div()
+                    .id(SharedString::from(format!(
+                        "session-editor-tunnel-row-{index}"
+                    )))
+                    .role(Role::ListItem)
+                    .aria_label(SharedString::from(title.clone()))
+                    .aria_selected(row_selected)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .min_h(px(44.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .when(row_selected, |el| el.bg(theme.accent_soft))
+                    .cursor_pointer()
+                    .hover(move |style| {
+                        style.bg(if row_selected {
+                            theme.accent_soft
+                        } else {
+                            theme.hover_bg
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                this.session_editor_edit_tunnel(index_i32, window, cx);
+                            } else if !row_selected {
+                                this.session_editor_select_tunnel(index_i32, window, cx);
+                            }
+                        }),
+                    )
+                    .child(editor_tag(
+                        editor_tr(kind.short_label()),
+                        kind == EditorTunnelKind::Local,
+                        theme,
+                    ));
+                let mut text = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(theme.text_primary)
+                        .truncate()
+                        .child(SharedString::from(title)),
+                );
+                if !route.is_empty() {
+                    text = text.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(SharedString::from(route)),
+                    );
+                }
+                item = item.child(text);
+                list = list.child(item);
+            }
+        }
+        col.child(toolbar).child(list)
+    }
+
+    /// Tunnel type click -> Host `set_editor_tunnel_kind([kind])`, focusing the
+    /// Kind control so keyboard Left/Right can keep cycling afterwards.
+    fn session_editor_set_tunnel_kind(
+        &mut self,
+        kind: EditorTunnelKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        let view = self.state().editor.clone();
+        if !view.tunnel_dialog_visible {
+            return;
+        }
+        self.session_editor
+            .set_focus(&view, EditorFocus::Tunnel(EditorTunnelField::Kind));
+        self.session_editor_emit(kind.set_action(), window, cx);
+    }
+
+    /// Appearance section: Inherit bar, reset-all, optional color-scheme
+    /// fallback cycler, tri-state Appearance + Terminal rows, icon and notes.
+    fn session_editor_appearance_section(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let pending = self.session_editor.save_pending;
+        let mut col = div().flex().flex_col().gap_3().w_full().flex_none();
+        col = col.child(self.session_editor_inherit_bar(
+            view,
+            EditorInheritScope::TerminalStyle,
+            theme,
+            cx,
+        ));
+        if !view.inherit_terminal_style {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .flex_none()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(editor_tr(
+                                "Reset every Appearance / Terminal override to Inherit.",
+                            )),
+                    )
+                    .child(editor_button(
+                        "session-editor-theme-reset-all",
+                        "Reset all to inherit",
+                        EditorButtonKind::Secondary,
+                        !pending,
+                        theme,
+                        cx,
+                        |this, window, cx| this.session_editor_reset_all_theme(window, cx),
+                    )),
+            );
+        }
+        if !view.appearance_has_scheme_field() {
+            col = col.child(self.session_editor_scheme_fallback(view, theme, cx));
+        }
+        for field in view.all_theme_fields() {
+            col = col.child(self.session_editor_tri_state_row(view, field, theme, cx));
+        }
+        col = col.child(self.session_editor_icon_block(view, theme, cx));
+        col = col.child(self.session_editor_notes_block(view, theme, cx));
+        col
+    }
+
+    /// Fallback color-scheme cycler used only when the Host did not include a
+    /// `appearance.color_scheme` tri-state row in `editor_appearance_fields`.
+    fn session_editor_scheme_fallback(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let pending = self.session_editor.save_pending;
+        let len = view.scheme_options.len() as i32;
+        let current = if view.scheme_index >= 0 && view.scheme_index < len {
+            view.scheme_index
+        } else {
+            0
+        };
+        let label = if len == 0 {
+            editor_tr("No color schemes are available.").to_owned()
+        } else {
+            view.scheme_options
+                .get(current as usize)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let left_index = if len > 0 {
+            (current - 1).rem_euclid(len)
+        } else {
+            0
+        };
+        let right_index = if len > 0 {
+            (current + 1).rem_euclid(len)
+        } else {
+            0
+        };
+        let enabled = !pending && len > 0;
+        let row = div()
+            .id("session-editor-scheme-row")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .flex_none()
+            .h(px(34.0))
+            .px_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.input_border)
+            .bg(theme.input_bg)
+            .child(editor_chevron_button(
+                SharedString::from("session-editor-scheme-prev"),
+                "chevron-left",
+                editor_tr("Previous"),
+                enabled,
+                theme,
+                cx,
+                move |this, window, cx| this.session_editor_select_scheme(left_index, window, cx),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .text_color(if len == 0 {
+                        theme.text_muted
+                    } else {
+                        theme.text_primary
+                    })
+                    .child(SharedString::from(label)),
+            )
+            .child(editor_chevron_button(
+                SharedString::from("session-editor-scheme-next"),
+                "chevron-right",
+                editor_tr("Next"),
+                enabled,
+                theme,
+                cx,
+                move |this, window, cx| this.session_editor_select_scheme(right_index, window, cx),
+            ));
+        editor_labeled_block("Color scheme", row, theme)
+    }
+
+    /// One tri-state override row: label, Inherit/Explicit toggle pill, source
+    /// line (+ palette swatches), value control (choice cycler / text input /
+    /// read-only value) and the Host hint.
+    fn session_editor_tri_state_row(
+        &self,
+        view: &SessionEditorView,
+        field: &EditorTriStateField,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Stateful<Div> {
+        let pending = self.session_editor.save_pending;
+        let key = field.key.clone();
+        let explicit = field.is_explicit();
+        let focused = self.session_editor.focus == EditorFocus::ThemeText(key.clone())
+            || self.session_editor.focus == EditorFocus::ThemeChoice(key.clone());
+        let label = if field.label.trim().is_empty() {
+            field.key.clone()
+        } else {
+            editor_theme_label(&field.label)
+        };
+
+        let toggle_key = key.clone();
+        let state_toggle = editor_toggle_pill(
+            SharedString::from(format!("session-editor-theme-{key}-state")),
+            editor_tr(field.state_label()),
+            editor_tr(if explicit { "Explicit" } else { "Inherit" }),
+            explicit,
+            !pending,
+            theme,
+            cx,
+            move |this, window, cx| this.session_editor_toggle_tri_state(&toggle_key, window, cx),
+        );
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .truncate()
+                    .child(SharedString::from(label.clone())),
+            )
+            .child(state_toggle);
+
+        let mut source_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(if explicit {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    })
+                    .child(SharedString::from(theme_source_label(field))),
+            );
+        if field.is_choice() && key == KEY_COLOR_SCHEME && !field.swatches.is_empty() {
+            let mut swatches = div().flex().flex_row().items_center().gap_1().flex_none();
+            for rgb in field.swatches.iter().take(8) {
+                swatches = swatches.child(
+                    div()
+                        .size(px(10.0))
+                        .rounded(px(2.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(rgba_from_rgb(*rgb)),
+                );
+            }
+            source_row = source_row.child(swatches);
+        }
+
+        let value_el: Div = if field.is_choice() {
+            let option_count = field.options.len();
+            let enabled = !pending && option_count > 0;
+            let current_label = field.display_value();
+            let current_label = if current_label.trim().is_empty() {
+                "—".to_owned()
+            } else {
+                current_label
+            };
+            let prev_key = key.clone();
+            let next_key = key.clone();
+            let focus_key = key.clone();
+            let center_label = if option_count == 0 {
+                editor_tr("No options are available.").to_owned()
+            } else {
+                current_label
+            };
+            let mut center = div()
+                .id(SharedString::from(format!(
+                    "session-editor-theme-{key}-value"
+                )))
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .px_1()
+                .rounded(px(4.0))
+                .text_size(px(13.0))
+                .text_color(if option_count == 0 {
+                    theme.text_muted
+                } else {
+                    theme.text_primary
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(SharedString::from(center_label)),
+                );
+            if !pending {
+                center = center
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(theme.hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            cx.stop_propagation();
+                            let view = this.state().editor.clone();
+                            this.session_editor_set_focus(
+                                &view,
+                                EditorFocus::ThemeChoice(focus_key.clone()),
+                                cx,
+                            );
+                        }),
+                    );
+            }
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .flex_none()
+                .h(px(32.0))
+                .rounded_md()
+                .border_1()
+                .border_color(if focused {
+                    theme.focus_ring
+                } else {
+                    theme.input_border
+                })
+                .bg(theme.input_bg)
+                .child(editor_chevron_button(
+                    SharedString::from(format!("session-editor-theme-{key}-prev")),
+                    "chevron-left",
+                    editor_tr("Previous"),
+                    enabled,
+                    theme,
+                    cx,
+                    move |this, window, cx| {
+                        this.session_editor_cycle_theme_choice(&prev_key, -1, window, cx)
+                    },
+                ))
+                .child(center)
+                .child(editor_chevron_button(
+                    SharedString::from(format!("session-editor-theme-{key}-next")),
+                    "chevron-right",
+                    editor_tr("Next"),
+                    enabled,
+                    theme,
+                    cx,
+                    move |this, window, cx| {
+                        this.session_editor_cycle_theme_choice(&next_key, 1, window, cx)
+                    },
+                ))
+        } else if field.accepts_text() {
+            let focus_key = key.clone();
+            let input = editor_focus_input(
+                SharedString::from(format!("session-editor-theme-{key}")),
+                SharedString::from(label.clone()),
+                self.session_editor.theme_text_value(view, &key),
+                self.session_editor.caret_for_focus(view),
+                false,
+                "Value",
+                self.session_editor.focus == EditorFocus::ThemeText(key.clone()),
+                EditorFocus::ThemeText(focus_key.clone()),
+                theme,
+                cx,
+            );
+            div().w_full().flex_none().child(input)
+        } else {
+            div()
+                .w_full()
+                .flex_none()
+                .text_xs()
+                .text_color(theme.text_secondary)
+                .child(SharedString::from(if field.value.trim().is_empty() {
+                    "—".to_owned()
+                } else {
+                    field.value.clone()
+                }))
+        };
+
+        let mut row = div()
+            .id(SharedString::from(format!(
+                "session-editor-theme-row-{key}"
+            )))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .w_full()
+            .flex_none()
+            .p_2p5()
+            .rounded_md()
+            .border_1()
+            .border_color(if focused {
+                theme.focus_ring
+            } else {
+                theme.border
+            })
+            .bg(theme.surface_bg)
+            .child(header)
+            .child(source_row)
+            .child(value_el);
+        let hint = field.hint.trim();
+        if !hint.is_empty() {
+            row = row.child(
+                div()
+                    .w_full()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(editor_theme_hint(hint))),
+            );
+        }
+        row
+    }
+
+    /// Icon block: preview glyph, four Host icon index options, reset and —
+    /// when `Custom image` is selected — the typed custom path plus the real
+    /// native Browse button (disabled only while unavailable / saving).
+    fn session_editor_icon_block(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Stateful<Div> {
+        let pending = self.session_editor.save_pending;
+        let glyph = match view.icon_index {
+            1 => "S",
+            2 => "D",
+            3 => "★",
+            _ => "•",
+        };
+        let mut block = div()
+            .id("session-editor-icon-block")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface_bg)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .flex_none()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .child(editor_tr("Session icon")),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(26.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.input_border)
+                            .bg(theme.control_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(glyph),
+                    ),
+            );
+        let mut track = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .flex_none()
+            .p(px(2.0))
+            .rounded_md()
+            .bg(theme.control_bg);
+        for index in 0..=3i32 {
+            let selected = view.icon_index == index;
+            track = track.child(editor_segment(
+                SharedString::from(format!("session-editor-icon-{index}")),
+                editor_tr(icon_option_label(index)),
+                selected,
+                !pending,
+                theme,
+                cx,
+                move |this, window, cx| this.session_editor_select_icon_index(index, window, cx),
+            ));
+        }
+        block = block.child(track);
+        if view.icon_index == 3 {
+            let browse_enabled = icon_browse_enabled(
+                pending || self.session_editor.icon_pick_in_flight,
+                view.icon_index,
+            );
+            let hint = if icon_picker::AVAILABLE {
+                editor_tr(
+                    "Pick an image file with the system file picker. The chosen path fills the custom image field and is saved with the session.",
+                )
+            } else {
+                editor_tr(
+                    "No system file picker is available on this platform. Enter the image path directly.",
+                )
+            };
+            let input = editor_focus_input(
+                SharedString::from("session-editor-icon-custom"),
+                SharedString::from(editor_tr("Custom image path")),
+                &self.session_editor.icon_custom,
+                self.session_editor.caret_for_focus(view),
+                false,
+                "Custom image path",
+                self.session_editor.focus == EditorFocus::IconCustom,
+                EditorFocus::IconCustom,
+                theme,
+                cx,
+            );
+            block = block.child(div().w_full().flex_none().child(input));
+            block = block.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .flex_none()
+                    .child(editor_button(
+                        "session-editor-icon-browse",
+                        "Browse",
+                        EditorButtonKind::Secondary,
+                        browse_enabled,
+                        theme,
+                        cx,
+                        |this, window, cx| this.session_editor_browse_icon(window, cx),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(hint),
+                    ),
+            );
+        }
+        block = block.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .w_full()
+                .flex_none()
+                .child(editor_button(
+                    "session-editor-icon-reset",
+                    "Reset to default",
+                    EditorButtonKind::Secondary,
+                    !pending && view.icon_index != 0,
+                    theme,
+                    cx,
+                    |this, window, cx| this.session_editor_reset_icon(window, cx),
+                )),
+        );
+        block
+    }
+
+    /// Notes block: single-line free-text buffer (`update_editor_notes`).
+    fn session_editor_notes_block(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Stateful<Div> {
+        let active = self.session_editor.focus == EditorFocus::Notes;
+        let input = editor_focus_input(
+            SharedString::from("session-editor-notes"),
+            SharedString::from(editor_tr("Notes")),
+            &self.session_editor.notes,
+            self.session_editor.caret_for_focus(view),
+            false,
+            "Optional notes for this session",
+            active,
+            EditorFocus::Notes,
+            theme,
+            cx,
+        );
+        let _ = view;
+        div()
+            .id("session-editor-notes-block")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(if active {
+                theme.focus_ring
+            } else {
+                theme.border
+            })
+            .bg(theme.surface_bg)
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .child(editor_tr("Notes")),
+            )
+            .child(div().w_full().flex_none().child(input))
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(editor_tr("Notes are saved with the session.")),
+            )
+    }
+
+    /// Login Script step sub-dialog layer (Host-projected `editor_login_step_*`).
+    /// Sits above the editor, consumes mouse / keyboard input and cancels only
+    /// itself on Esc / scrim / × / Cancel.
+    fn session_editor_login_dialog_layer(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Stateful<Div> {
+        let full_bleed = self.tool_kind.is_some();
+        let pending = self.session_editor.save_pending;
+        let kind = EditorLoginStepKind::from_text(&view.login_step_kind_text);
+        let title = editor_tr(if view.login_step_is_edit {
+            kind.edit_title()
+        } else {
+            kind.add_title()
+        });
+        let focus = &self.session_editor.focus;
+        let block = self.session_editor.login_step_block(view);
+        let error_text = if let Some(block) = block {
+            Some(editor_tr(block.message()).to_owned())
+        } else {
+            self.session_editor
+                .dialog_error
+                .as_deref()
+                .map(editor_save_error_display)
+        };
+
+        let mut form = div().flex().flex_col().gap_3().w_full().flex_none();
+        let name_input = editor_focus_input(
+            SharedString::from("session-editor-login-step-name"),
+            SharedString::from(editor_tr("Name")),
+            &self.session_editor.login.name,
+            self.session_editor.caret_for_focus(view),
+            false,
+            "Optional",
+            *focus == EditorFocus::Login(EditorLoginStepField::Name),
+            EditorFocus::Login(EditorLoginStepField::Name),
+            theme,
+            cx,
+        );
+        form = form.child(editor_form_row("Name", false, name_input, theme));
+        if kind == EditorLoginStepKind::Keys {
+            let keys_input = editor_focus_input(
+                SharedString::from("session-editor-login-step-keys"),
+                SharedString::from(editor_tr("Keys")),
+                &self.session_editor.login.keys,
+                self.session_editor.caret_for_focus(view),
+                false,
+                "cd /opt/app{Enter}",
+                *focus == EditorFocus::Login(EditorLoginStepField::Keys),
+                EditorFocus::Login(EditorLoginStepField::Keys),
+                theme,
+                cx,
+            );
+            form = form.child(editor_form_row("Keys", true, keys_input, theme));
+            form = form.child(editor_note(
+                theme,
+                editor_tr(
+                    "Type special keys as {{…}} (case-insensitive); double the braces for a literal brace.",
+                ),
+            ));
+            let tokens = editor_toggle_pill(
+                SharedString::from("session-editor-login-step-tokens"),
+                editor_tr("Expand session tokens ({{host}}, {{username}})"),
+                editor_tr("Tokens"),
+                view.login_step_tokens,
+                !pending,
+                theme,
+                cx,
+                |this, window, cx| {
+                    let view = this.state().editor.clone();
+                    this.session_editor
+                        .set_focus(&view, EditorFocus::Login(EditorLoginStepField::Tokens));
+                    this.session_editor_toggle_login_tokens(window, cx);
+                },
+            );
+            form = form.child(editor_form_row("Tokens", false, tokens, theme));
+        } else {
+            let millis_input = editor_focus_input(
+                SharedString::from("session-editor-login-step-millis"),
+                SharedString::from(editor_tr("Wait (ms)")),
+                &self.session_editor.login.millis,
+                self.session_editor.caret_for_focus(view),
+                false,
+                "500",
+                *focus == EditorFocus::Login(EditorLoginStepField::Millis),
+                EditorFocus::Login(EditorLoginStepField::Millis),
+                theme,
+                cx,
+            );
+            form = form.child(editor_form_row("Wait (ms)", true, millis_input, theme));
+            form = form.child(editor_note(
+                theme,
+                editor_tr("Waits this long before the next step runs."),
+            ));
+        }
+        if let Some(text) = &error_text {
+            form = form.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .w_full()
+                    .flex_none()
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(icons::icon("warning", 14.0, theme.critical)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.critical)
+                            .child(SharedString::from(text.clone())),
+                    ),
+            );
+        }
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .child(
+                div()
+                    .flex_none()
+                    .child(icons::icon("code", 16.0, theme.accent)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(title),
+            )
+            .child(editor_close_button(
+                SharedString::from("session-editor-login-dialog-close"),
+                theme,
+                cx,
+                |this, window, cx| this.session_editor_cancel_login_step(window, cx),
+            ));
+
+        let mut footer_left = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_w_0();
+        if view.login_step_is_edit {
+            footer_left = footer_left.child(editor_button(
+                "session-editor-login-dialog-delete",
+                "Delete this step",
+                EditorButtonKind::Secondary,
+                !pending,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.session_editor_emit(
+                        editor_action("delete_selected_editor_login_step"),
+                        window,
+                        cx,
+                    )
+                },
+            ));
+        }
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .child(footer_left)
+            .child(editor_button(
+                "session-editor-login-dialog-cancel",
+                "Cancel",
+                EditorButtonKind::Secondary,
+                !pending,
+                theme,
+                cx,
+                |this, window, cx| this.session_editor_cancel_login_step(window, cx),
+            ))
+            .child(editor_button(
+                "session-editor-login-dialog-save",
+                "Save",
+                EditorButtonKind::Primary,
+                block.is_none() && !pending,
+                theme,
+                cx,
+                |this, window, cx| this.session_editor_save_login_step(window, cx),
+            ));
+
+        let card = div()
+            .id("session-editor-login-dialog-card")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .max_w_full()
+            .max_h_full()
+            .overflow_hidden()
+            .when(full_bleed, |el| el.size_full().p_6().bg(theme.window_bg))
+            .when(!full_bleed, |el| {
+                el.w(px(540.0))
+                    .p_5()
+                    .rounded_lg()
+                    .bg(theme.overlay_bg)
+                    .border_1()
+                    .border_color(theme.menu_border)
+                    .shadow_lg()
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .when(!full_bleed, |el| el.child(header))
+            .when(full_bleed, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .flex_none()
+                        .child(icons::icon("code", 18.0, theme.accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(title),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("session-editor-login-dialog-body")
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(form),
+            )
+            .child(div().h(px(1.0)).w_full().flex_none().bg(theme.border))
+            .child(footer);
+
+        let layer = div()
+            .id("session-editor-login-dialog-scrim")
+            .occlude()
+            .flex()
+            .flex_col()
+            .when(full_bleed, |el| el.size_full().bg(theme.window_bg))
+            .when(!full_bleed, |el| {
+                el.absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .bg(theme.scrim)
+            });
+        if full_bleed {
+            return layer.child(card);
+        }
+        layer
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.session_editor_cancel_login_step(window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .child(card)
+    }
+
+    /// Tunnel sub-dialog layer (Host-projected `editor_tunnel_*`). Sits above
+    /// the editor, consumes mouse / keyboard input and cancels only itself on
+    /// Esc / scrim / × / Cancel.
+    fn session_editor_tunnel_dialog_layer(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Stateful<Div> {
+        let full_bleed = self.tool_kind.is_some();
+        let pending = self.session_editor.save_pending;
+        let kind = EditorTunnelKind::from_text(&view.tunnel_dialog_kind_text);
+        let title = editor_tr(if view.tunnel_is_edit {
+            "Edit Tunnel"
+        } else {
+            "Add Tunnel"
+        });
+        let focus = &self.session_editor.focus;
+        let block = self.session_editor.tunnel_block(view);
+        let error_text = if let Some(block) = block {
+            Some(editor_tr(block.message()).to_owned())
+        } else {
+            self.session_editor
+                .dialog_error
+                .as_deref()
+                .map(editor_save_error_display)
+        };
+
+        let mut form = div().flex().flex_col().gap_3().w_full().flex_none();
+        let name_input = editor_focus_input(
+            SharedString::from("session-editor-tunnel-name"),
+            SharedString::from(editor_tr("Name")),
+            &self.session_editor.tunnel.name,
+            self.session_editor.caret_for_focus(view),
+            false,
+            "Optional",
+            *focus == EditorFocus::Tunnel(EditorTunnelField::Name),
+            EditorFocus::Tunnel(EditorTunnelField::Name),
+            theme,
+            cx,
+        );
+        form = form.child(editor_form_row("Name", false, name_input, theme));
+
+        let mut track = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .flex_none()
+            .p(px(2.0))
+            .rounded_md()
+            .bg(theme.control_bg);
+        for option in EditorTunnelKind::ALL {
+            track = track.child(editor_segment(
+                SharedString::from(format!("session-editor-tunnel-kind-{}", option.id())),
+                editor_tr(option.label()),
+                option == kind,
+                !pending,
+                theme,
+                cx,
+                move |this, window, cx| this.session_editor_set_tunnel_kind(option, window, cx),
+            ));
+        }
+        form = form.child(editor_form_row("Type", false, track, theme));
+
+        let bind_host_input = editor_focus_input(
+            SharedString::from("session-editor-tunnel-bind-host"),
+            SharedString::from(editor_tr("Bind host")),
+            &self.session_editor.tunnel.bind_host,
+            self.session_editor.caret_for_focus(view),
+            false,
+            "127.0.0.1",
+            *focus == EditorFocus::Tunnel(EditorTunnelField::BindHost),
+            EditorFocus::Tunnel(EditorTunnelField::BindHost),
+            theme,
+            cx,
+        );
+        form = form.child(editor_form_row("Bind host", true, bind_host_input, theme));
+        let bind_port_input = editor_focus_input(
+            SharedString::from("session-editor-tunnel-bind-port"),
+            SharedString::from(editor_tr("Bind port")),
+            &self.session_editor.tunnel.bind_port,
+            self.session_editor.caret_for_focus(view),
+            false,
+            "Port",
+            *focus == EditorFocus::Tunnel(EditorTunnelField::BindPort),
+            EditorFocus::Tunnel(EditorTunnelField::BindPort),
+            theme,
+            cx,
+        );
+        form = form.child(editor_form_row("Bind port", true, bind_port_input, theme));
+        if !kind.is_dynamic() {
+            let target_host_input = editor_focus_input(
+                SharedString::from("session-editor-tunnel-target-host"),
+                SharedString::from(editor_tr("Destination")),
+                &self.session_editor.tunnel.target_host,
+                self.session_editor.caret_for_focus(view),
+                false,
+                "Host",
+                *focus == EditorFocus::Tunnel(EditorTunnelField::TargetHost),
+                EditorFocus::Tunnel(EditorTunnelField::TargetHost),
+                theme,
+                cx,
+            );
+            let target_port_input = editor_focus_input(
+                SharedString::from("session-editor-tunnel-target-port"),
+                SharedString::from(editor_tr("Destination port")),
+                &self.session_editor.tunnel.target_port,
+                self.session_editor.caret_for_focus(view),
+                false,
+                "Port",
+                *focus == EditorFocus::Tunnel(EditorTunnelField::TargetPort),
+                EditorFocus::Tunnel(EditorTunnelField::TargetPort),
+                theme,
+                cx,
+            );
+            let destination = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .child(div().flex_1().min_w_0().child(target_host_input))
+                .child(div().w(px(96.0)).flex_none().child(target_port_input));
+            form = form.child(editor_form_row("Destination", true, destination, theme));
+        }
+
+        let enabled_toggle = editor_toggle_pill(
+            SharedString::from("session-editor-tunnel-enabled"),
+            editor_tr(if view.tunnel_enabled {
+                "Enabled"
+            } else {
+                "Disabled"
+            }),
+            editor_tr("On connect"),
+            view.tunnel_enabled,
+            !pending,
+            theme,
+            cx,
+            |this, window, cx| {
+                let view = this.state().editor.clone();
+                this.session_editor
+                    .set_focus(&view, EditorFocus::Tunnel(EditorTunnelField::Enabled));
+                this.session_editor_toggle_tunnel_enabled(window, cx);
+            },
+        );
+        form = form.child(editor_form_row("On connect", false, enabled_toggle, theme));
+        form = form.child(editor_note(
+            theme,
+            editor_tr("Tunnels are saved with the session and start when it connects."),
+        ));
+        if let Some(text) = &error_text {
+            form = form.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .w_full()
+                    .flex_none()
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(icons::icon("warning", 14.0, theme.critical)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.critical)
+                            .child(SharedString::from(text.clone())),
+                    ),
+            );
+        }
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .child(
+                div()
+                    .flex_none()
+                    .child(icons::icon("connect", 16.0, theme.accent)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(title),
+            )
+            .child(editor_close_button(
+                SharedString::from("session-editor-tunnel-dialog-close"),
+                theme,
+                cx,
+                |this, window, cx| this.session_editor_cancel_tunnel_dialog(window, cx),
+            ));
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .child(editor_button(
+                "session-editor-tunnel-dialog-cancel",
+                "Cancel",
+                EditorButtonKind::Secondary,
+                !pending,
+                theme,
+                cx,
+                |this, window, cx| this.session_editor_cancel_tunnel_dialog(window, cx),
+            ))
+            .child(editor_button(
+                "session-editor-tunnel-dialog-save",
+                "Save",
+                EditorButtonKind::Primary,
+                block.is_none() && !pending,
+                theme,
+                cx,
+                |this, window, cx| this.session_editor_save_tunnel(window, cx),
+            ));
+
+        let card = div()
+            .id("session-editor-tunnel-dialog-card")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .max_w_full()
+            .max_h_full()
+            .overflow_hidden()
+            .when(full_bleed, |el| el.size_full().p_6().bg(theme.window_bg))
+            .when(!full_bleed, |el| {
+                el.w(px(560.0))
+                    .p_5()
+                    .rounded_lg()
+                    .bg(theme.overlay_bg)
+                    .border_1()
+                    .border_color(theme.menu_border)
+                    .shadow_lg()
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .when(!full_bleed, |el| el.child(header))
+            .when(full_bleed, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .flex_none()
+                        .child(icons::icon("connect", 18.0, theme.accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(title),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("session-editor-tunnel-dialog-body")
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(form),
+            )
+            .child(div().h(px(1.0)).w_full().flex_none().bg(theme.border))
+            .child(footer);
+
+        let layer = div()
+            .id("session-editor-tunnel-dialog-scrim")
+            .occlude()
+            .flex()
+            .flex_col()
+            .when(full_bleed, |el| el.size_full().bg(theme.window_bg))
+            .when(!full_bleed, |el| {
+                el.absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .bg(theme.scrim)
+            });
+        if full_bleed {
+            return layer.child(card);
+        }
+        layer
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.session_editor_cancel_tunnel_dialog(window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .child(card)
+    }
+
+    /// Session Editor overlay: full-window scrim + centered 720×640 card with
+    /// header, left section navigation, scrollable section body and footer.
+    /// Sub-dialog layers (Login Script, Tunnels) sit above the editor; the
+    /// discard-confirmation layer is painted last when the Host projects
+    /// `editor_discard_dialog_visible`.
+    pub(crate) fn session_editor_overlay(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if !self.state().editor.visible {
+            return None;
+        }
+        // Resolve a pending save / sub-dialog error from the latest Host status
+        // text / timeout before rendering (never assumes success).
+        let status_text = self.state().status.status_text.clone();
+        self.session_editor
+            .observe_status(&status_text, Instant::now());
+
+        let view = self.state().editor.clone();
+        let title = editor_tr(view.title());
+        let header = self.session_editor_header(&view, theme, cx);
+        let nav = self.session_editor_nav(&view, theme, cx);
+        let footer = self.session_editor_footer(&view, theme, cx);
+
+        let section = view.section();
+        let mut content = div()
+            .id("session-editor-content")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px_5()
+            .py_4()
+            .overflow_y_scroll();
+        // Auth Test feedback stays visible after a run from any section; in
+        // Authentication the full banner is already part of the form.
+        if section != EditorSection::Authentication
+            && matches!(
+                view.auth_test_kind(),
+                EditorAuthTestKind::Success | EditorAuthTestKind::Failed
+            )
+        {
+            content = content.child(self.session_editor_auth_test_banner(&view, theme));
+        }
+        content = content.child(match section {
+            EditorSection::General => self.session_editor_general_section(&view, theme, cx),
+            EditorSection::Authentication => self.session_editor_auth_section(&view, theme, cx),
+            EditorSection::LoginScript => self.session_editor_login_section(&view, theme, cx),
+            EditorSection::Proxy => self.session_editor_proxy_section(&view, theme, cx),
+            EditorSection::Tunnels => self.session_editor_tunnels_section(&view, theme, cx),
+            EditorSection::Appearance => self.session_editor_appearance_section(&view, theme, cx),
+        });
+
+        let body = div()
+            .id("session-editor-body")
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(nav)
+            .child(content);
+
+        let card = div()
+            .id("session-editor-card")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .occlude()
+            .flex()
+            .flex_col()
+            .max_w_full()
+            .max_h_full()
+            .overflow_hidden()
+            // Task-86: native Session Editor window is full-page (OS titlebar
+            // only, no scrim/card/duplicate header/×).
+            .when(self.tool_kind.is_some(), |el| {
+                el.size_full().bg(theme.window_bg)
+            })
+            .when(self.tool_kind.is_none(), |el| {
+                el.w(px(720.0))
+                    .h(px(640.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.overlay_bg)
+                    .shadow_lg()
+            })
+            // Clicks inside the card (fields, key rows, buttons) must never
+            // count as a scrim click. Button listeners run first in the bubble
+            // phase; this then stops the event before it reaches the scrim.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .when(self.tool_kind.is_none(), |el| el.child(header))
+            .child(body)
+            .child(footer);
+
+        // Native Session Editor window (task-91 BUG-E1): nested sub-dialogs are
+        // pages of the same native window, not scrim + floating cards on top of
+        // the editor. Paint only the active nested layer full-bleed; the native
+        // titlebar remains the only titlebar and Esc/Cancel still cancel only
+        // the sub-dialog (Host state unchanged). The in-shell fallback keeps
+        // the historical stacked overlays below.
+        if self.tool_kind.is_some() {
+            let nested = if view.discard_visible() {
+                Some(self.session_editor_discard_layer(theme, cx))
+            } else if view.login_step_dialog_visible {
+                Some(self.session_editor_login_dialog_layer(&view, theme, cx))
+            } else if view.tunnel_dialog_visible {
+                Some(self.session_editor_tunnel_dialog_layer(&view, theme, cx))
+            } else {
+                None
+            };
+            if let Some(nested) = nested {
+                return Some(nested);
+            }
+        }
+
+        let mut layer = if self.tool_kind.is_some() {
+            div()
+                .id("session-editor-layer")
+                .occlude()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(theme.window_bg)
+                .child(card)
+        } else {
+            let editor_layer = editor_scrim(card, theme, cx);
+            div()
+                .id("session-editor-layer")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .child(editor_layer)
+        };
+        // Host-projected sub-dialogs. Only one is normally visible; the Login
+        // Script step dialog matches the keyboard priority and is painted last.
+        if view.tunnel_dialog_visible {
+            layer = layer.child(self.session_editor_tunnel_dialog_layer(&view, theme, cx));
+        }
+        if view.login_step_dialog_visible {
+            layer = layer.child(self.session_editor_login_dialog_layer(&view, theme, cx));
+        }
+        if view.discard_visible() {
+            layer = layer.child(self.session_editor_discard_layer(theme, cx));
+        }
+        Some(layer)
+    }
+
+    /// Keyboard routing while the Session Editor is visible.
+    ///
+    /// The root handler calls this before the terminal / Quick Connect / menus
+    /// and stops propagation when it returns `true`. Every key is consumed
+    /// here (the only `false` is the defensive "editor not visible" check), so
+    /// nothing can leak behind the modal — including unknown named keys and
+    /// command chords. The pure [`editor_key_intent`] router decides what the
+    /// key means (discard dialog > pending save > sub-dialog > main editor).
+    pub(crate) fn handle_session_editor_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.state().editor.visible {
+            return false;
+        }
+        let status_text = self.state().status.status_text.clone();
+        self.session_editor
+            .observe_status(&status_text, Instant::now());
+
+        let view = self.state().editor.clone();
+        let keystroke = &ev.keystroke;
+        let modifiers = keystroke.modifiers;
+        let mods = EditorKeyMods {
+            control: modifiers.control,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            platform: modifiers.platform,
+        };
+        let intent = editor_key_intent(
+            &view,
+            &self.session_editor,
+            &keystroke.key,
+            keystroke.key_char.as_deref(),
+            ev.prefer_character_input,
+            mods,
+        );
+        self.session_editor_apply_intent(intent, window, cx);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yshell_gpui_wire::AuthKeyOption;
+
+    fn call(method: &'static str, args: Vec<HostArg>) -> ShellAction {
+        ShellAction::HostUiCall { method, args }
+    }
+
+    fn method_and_args(action: &ShellAction) -> (&'static str, &[HostArg]) {
+        match action {
+            ShellAction::HostUiCall { method, args } => (method, args.as_slice()),
+            other => panic!("unexpected non-Host action: {other:?}"),
+        }
+    }
+
+    fn key_option(id: &str, label: &str, detail: &str) -> EditorKeyOption {
+        EditorKeyOption {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            detail: detail.to_owned(),
+        }
+    }
+
+    /// An open "Edit Session" view for a password-auth session with a stored
+    /// password and one managed key available.
+    fn edit_view() -> SessionEditorView {
+        SessionEditorView {
+            visible: true,
+            target_editing: true,
+            target_session_id: "sess-1".to_owned(),
+            name: "Prod".to_owned(),
+            host: "prod.example.com".to_owned(),
+            port: "2222".to_owned(),
+            username: "deploy".to_owned(),
+            auth_method_text: "password".to_owned(),
+            has_stored_password: true,
+            selected_key_index: -1,
+            key_options: vec![key_option("key-1", "Work key", "ssh-ed25519 SHA256:abc")],
+            folder_label: "Ops / Prod".to_owned(),
+            folder_id: "folder-ops".to_owned(),
+            folder_known: true,
+            ..SessionEditorView::default()
+        }
+    }
+
+    fn opened_state(view: &SessionEditorView) -> SessionEditorState {
+        let mut state = SessionEditorState::default();
+        state.sync(view);
+        state
+    }
+
+    fn projection_with_editor() -> ShellProjection {
+        let mut projection = ShellProjection::default();
+        projection.editor_modal_visible = true;
+        projection.editor_discard_dialog_visible = true;
+        projection.editor_is_dirty = true;
+        projection.editor_target_editing = true;
+        projection.editor_target_session_id_text = "sess-1".to_owned();
+        projection.editor_name_text = "Prod".to_owned();
+        projection.editor_host_text = "prod.example.com".to_owned();
+        projection.editor_port_text = "2222".to_owned();
+        projection.editor_username_text = "deploy".to_owned();
+        projection.editor_auth_method_text = "private_key".to_owned();
+        projection.editor_password_text = "wire-password".to_owned();
+        projection.editor_passphrase_text = "wire-passphrase".to_owned();
+        projection.editor_has_stored_password = true;
+        projection.editor_selected_key_index = 1;
+        projection.editor_key_options = vec![
+            AuthKeyOption {
+                id: "key-1".to_owned(),
+                label: "Work key".to_owned(),
+                detail: "ssh-ed25519 SHA256:abc".to_owned(),
+            },
+            AuthKeyOption {
+                id: "key-2".to_owned(),
+                label: "Ops key".to_owned(),
+                detail: "ssh-rsa SHA256:def".to_owned(),
+            },
+        ];
+        projection.editor_section_text = "authentication".to_owned();
+        projection.editor_selected_key_missing = true;
+        projection.editor_legacy_key_path_text = "C:\\keys\\legacy.pem".to_owned();
+        projection.editor_legacy_key_has_passphrase = true;
+        projection.editor_folder_label_text = "Ops / Prod".to_owned();
+        projection.editor_folder_id_text = "folder-ops".to_owned();
+        projection.editor_folder_known = true;
+        projection
+    }
+
+    // ---- from_projection / view helpers ---------------------------------
+
+    #[test]
+    fn from_projection_default_is_hidden_and_empty() {
+        let projection = ShellProjection::default();
+        let view = SessionEditorView::from_projection(&projection);
+        assert_eq!(view, SessionEditorView::default());
+        assert!(!view.visible);
+        assert!(!view.discard_visible());
+        assert!(!view.is_dirty);
+        assert_eq!(view.title(), "New Session");
+        assert_eq!(view.auth_method(), EditorAuthMethod::Unknown);
+        assert_eq!(view.folder_line(), None);
+        assert_eq!(view.selected_key(), None);
+    }
+
+    #[test]
+    fn from_projection_maps_every_editor_field() {
+        let view = SessionEditorView::from_projection(&projection_with_editor());
+        assert!(view.visible);
+        assert!(view.discard_dialog_visible);
+        assert!(view.is_dirty);
+        assert!(view.target_editing);
+        assert_eq!(view.target_session_id, "sess-1");
+        assert_eq!(view.name, "Prod");
+        assert_eq!(view.host, "prod.example.com");
+        assert_eq!(view.port, "2222");
+        assert_eq!(view.username, "deploy");
+        assert_eq!(view.auth_method_text, "private_key");
+        assert_eq!(view.password, "wire-password");
+        assert_eq!(view.passphrase, "wire-passphrase");
+        assert!(view.has_stored_password);
+        assert_eq!(view.selected_key_index, 1);
+        assert_eq!(
+            view.key_options,
+            vec![
+                key_option("key-1", "Work key", "ssh-ed25519 SHA256:abc"),
+                key_option("key-2", "Ops key", "ssh-rsa SHA256:def"),
+            ]
+        );
+        assert_eq!(view.section_text, "authentication");
+        assert!(view.selected_key_missing);
+        assert_eq!(view.legacy_key_path_text, "C:\\keys\\legacy.pem");
+        assert!(view.legacy_key_has_passphrase);
+        assert_eq!(view.folder_label, "Ops / Prod");
+        assert_eq!(view.folder_id, "folder-ops");
+        assert!(view.folder_known);
+        assert!(view.discard_visible());
+        assert_eq!(view.auth_method(), EditorAuthMethod::PrivateKey);
+        assert_eq!(
+            view.selected_key().map(|key| key.label.as_str()),
+            Some("Ops key")
+        );
+        assert!(view.has_selected_key());
+        assert!(view.has_legacy_key());
+        assert_eq!(view.folder_line().as_deref(), Some("Folder: Ops / Prod"));
+    }
+
+    #[test]
+    fn title_follows_target_editing() {
+        let mut view = edit_view();
+        assert_eq!(view.title(), "Edit Session");
+        view.target_editing = false;
+        assert_eq!(view.title(), "New Session");
+    }
+
+    #[test]
+    fn folder_line_prefers_the_label_and_falls_back_to_the_id() {
+        let mut view = edit_view();
+        assert_eq!(view.folder_value().as_deref(), Some("Ops / Prod"));
+        assert_eq!(view.folder_line().as_deref(), Some("Folder: Ops / Prod"));
+        view.folder_label.clear();
+        assert_eq!(view.folder_value().as_deref(), Some("folder-ops"));
+        assert_eq!(view.folder_line().as_deref(), Some("Folder: folder-ops"));
+        view.folder_label = "   ".to_owned();
+        view.folder_id = "folder-2".to_owned();
+        assert_eq!(view.folder_line().as_deref(), Some("Folder: folder-2"));
+        view.folder_id.clear();
+        assert_eq!(view.folder_value(), None);
+        assert_eq!(view.folder_line(), None);
+    }
+
+    #[test]
+    fn selected_key_uses_the_index_and_tolerates_no_selection() {
+        let mut view = edit_view();
+        assert_eq!(view.selected_key_index, -1);
+        assert_eq!(view.selected_key(), None);
+        assert!(!view.has_selected_key());
+
+        view.selected_key_index = 0;
+        assert_eq!(
+            view.selected_key().map(|key| key.label.as_str()),
+            Some("Work key")
+        );
+        assert!(view.has_selected_key());
+
+        view.selected_key_index = 3;
+        assert_eq!(view.selected_key(), None);
+        view.selected_key_index = i32::MIN;
+        assert_eq!(view.selected_key(), None);
+    }
+
+    #[test]
+    fn key_option_display_label_falls_back_to_the_id() {
+        let option = key_option("key-1", "  ", "");
+        assert_eq!(option.display_label(), "key-1");
+        let option = key_option("key-1", " Work key ", "ssh-ed25519");
+        assert_eq!(option.display_label(), "Work key");
+    }
+
+    #[test]
+    fn discard_dialog_only_counts_while_the_editor_is_visible() {
+        let mut view = edit_view();
+        assert!(!view.discard_visible());
+        view.discard_dialog_visible = true;
+        assert!(view.discard_visible());
+        view.visible = false;
+        assert!(!view.discard_visible());
+    }
+
+    // ---- auth method mapping --------------------------------------------
+
+    #[test]
+    fn auth_method_text_maps_to_the_four_host_methods() {
+        assert_eq!(
+            EditorAuthMethod::from_text("password"),
+            EditorAuthMethod::Password
+        );
+        assert_eq!(
+            EditorAuthMethod::from_text(" private_key "),
+            EditorAuthMethod::PrivateKey
+        );
+        assert_eq!(
+            EditorAuthMethod::from_text("AGENT"),
+            EditorAuthMethod::Agent
+        );
+        assert_eq!(
+            EditorAuthMethod::from_text("keyboard_interactive"),
+            EditorAuthMethod::KeyboardInteractive
+        );
+        assert_eq!(
+            EditorAuthMethod::from_text("Keyboard_Interactive\n"),
+            EditorAuthMethod::KeyboardInteractive
+        );
+        assert_eq!(EditorAuthMethod::from_text(""), EditorAuthMethod::Unknown);
+        assert_eq!(
+            EditorAuthMethod::from_text("publickey"),
+            EditorAuthMethod::Unknown
+        );
+        assert_eq!(EditorAuthMethod::default(), EditorAuthMethod::Unknown);
+    }
+
+    #[test]
+    fn auth_method_labels_and_set_actions_use_the_real_host_methods() {
+        assert_eq!(EditorAuthMethod::ALL.len(), 4);
+        assert_eq!(EditorAuthMethod::Password.label(), "Password");
+        assert_eq!(EditorAuthMethod::PrivateKey.label(), "Private key");
+        assert_eq!(EditorAuthMethod::Agent.label(), "SSH agent");
+        assert_eq!(
+            EditorAuthMethod::KeyboardInteractive.label(),
+            "Keyboard-interactive"
+        );
+        assert_eq!(
+            EditorAuthMethod::Password.set_action(),
+            Some(call("set_editor_auth_method_password", vec![]))
+        );
+        assert_eq!(
+            EditorAuthMethod::PrivateKey.set_action(),
+            Some(call("set_editor_auth_method_private_key", vec![]))
+        );
+        assert_eq!(
+            EditorAuthMethod::Agent.set_action(),
+            Some(call("set_editor_auth_method_agent", vec![]))
+        );
+        assert_eq!(
+            EditorAuthMethod::KeyboardInteractive.set_action(),
+            Some(call("set_editor_auth_method_keyboard_interactive", vec![]))
+        );
+        assert_eq!(EditorAuthMethod::Unknown.set_action(), None);
+        // Every selectable option has a unique element id and a Host action.
+        for method in EditorAuthMethod::ALL {
+            assert!(method.set_action().is_some());
+            assert!(!method.id().is_empty());
+        }
+        assert_eq!(EditorAuthMethod::PrivateKey.id(), "private_key");
+        assert_eq!(
+            EditorAuthMethod::KeyboardInteractive.id(),
+            "keyboard_interactive"
+        );
+    }
+
+    // ---- field visibility / tab order ------------------------------------
+
+    #[test]
+    fn field_visibility_follows_the_auth_method() {
+        use EditorAuthMethod::*;
+        assert!(EditorField::Password.is_visible(Password));
+        assert!(EditorField::Password.is_visible(KeyboardInteractive));
+        assert!(!EditorField::Password.is_visible(PrivateKey));
+        assert!(!EditorField::Password.is_visible(Agent));
+        assert!(EditorField::Password.is_visible(Unknown));
+
+        assert!(EditorField::Passphrase.is_visible(PrivateKey));
+        assert!(!EditorField::Passphrase.is_visible(Password));
+        assert!(!EditorField::Passphrase.is_visible(KeyboardInteractive));
+        assert!(!EditorField::Passphrase.is_visible(Agent));
+        assert!(!EditorField::Passphrase.is_visible(Unknown));
+
+        for method in [Password, PrivateKey, Agent, KeyboardInteractive, Unknown] {
+            for field in [
+                EditorField::Name,
+                EditorField::Host,
+                EditorField::Port,
+                EditorField::Username,
+            ] {
+                assert!(field.is_visible(method));
+            }
+        }
+        assert!(EditorField::Password.is_secret());
+        assert!(EditorField::Passphrase.is_secret());
+        assert!(!EditorField::Name.is_secret());
+        assert!(!EditorField::Host.is_secret());
+        assert!(!EditorField::Port.is_secret());
+        assert!(!EditorField::Username.is_secret());
+    }
+
+    #[test]
+    fn tab_cycle_skips_fields_hidden_by_the_auth_method() {
+        use EditorAuthMethod as M;
+        use EditorField as F;
+
+        // Password auth: Name -> Host -> Port -> Username -> Password -> Name.
+        assert_eq!(F::Name.next(M::Password), F::Host);
+        assert_eq!(F::Host.next(M::Password), F::Port);
+        assert_eq!(F::Port.next(M::Password), F::Username);
+        assert_eq!(F::Username.next(M::Password), F::Password);
+        assert_eq!(F::Password.next(M::Password), F::Name);
+        assert_eq!(F::Name.previous(M::Password), F::Password);
+        assert_eq!(F::Password.previous(M::Password), F::Username);
+
+        // Keyboard-interactive uses the same Password field.
+        assert_eq!(F::Username.next(M::KeyboardInteractive), F::Password);
+        assert_eq!(F::Password.next(M::KeyboardInteractive), F::Name);
+
+        // Private key: Username -> Passphrase -> Name (no Password field).
+        assert_eq!(F::Username.next(M::PrivateKey), F::Passphrase);
+        assert_eq!(F::Passphrase.next(M::PrivateKey), F::Name);
+        assert_eq!(F::Name.previous(M::PrivateKey), F::Passphrase);
+        assert_eq!(F::Passphrase.previous(M::PrivateKey), F::Username);
+
+        // SSH agent: no secret field at all.
+        assert_eq!(F::Username.next(M::Agent), F::Name);
+        assert_eq!(F::Name.previous(M::Agent), F::Username);
+
+        // Starting from a field that is hidden by the current method still
+        // lands on a visible one.
+        assert_eq!(F::Password.next(M::PrivateKey), F::Passphrase);
+        assert_eq!(F::Passphrase.next(M::Password), F::Name);
+        assert_eq!(F::Password.previous(M::Agent), F::Username);
+
+        // Every field has a distinct label; update methods are the Host's.
+        assert_eq!(F::Name.update_method(), "update_editor_name");
+        assert_eq!(F::Host.update_method(), "update_editor_host");
+        assert_eq!(F::Port.update_method(), "update_editor_port");
+        assert_eq!(F::Username.update_method(), "update_editor_username");
+        assert_eq!(F::Password.update_method(), "update_editor_password");
+        assert_eq!(F::Passphrase.update_method(), "update_editor_passphrase");
+        assert_eq!(F::Name.label(), "Name");
+        assert_eq!(F::Passphrase.label(), "Passphrase");
+    }
+
+    // ---- local buffers / sync --------------------------------------------
+
+    #[test]
+    fn sync_initializes_all_buffers_when_the_editor_opens() {
+        let mut view = edit_view();
+        view.password = "wire-password".to_owned();
+        view.passphrase = "wire-passphrase".to_owned();
+        let mut state = SessionEditorState::default();
+        assert!(!state.rendered_open);
+        state.sync(&view);
+        assert!(state.rendered_open);
+        assert_eq!(state.name, "Prod");
+        assert_eq!(state.host, "prod.example.com");
+        assert_eq!(state.port, "2222");
+        assert_eq!(state.username, "deploy");
+        assert_eq!(state.password, "wire-password");
+        assert_eq!(state.passphrase, "wire-passphrase");
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Name));
+        assert!(!state.save_pending);
+        assert_eq!(state.save_error, None);
+    }
+
+    #[test]
+    fn sync_keeps_local_buffers_while_open_so_late_echoes_cannot_roll_back_typing() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+
+        // Fast local typing: the buffer grows immediately.
+        assert!(state.append_text(EditorField::Name, "X"));
+        assert!(state.append_text(EditorField::Password, "pw"));
+        assert!(state.append_text(EditorField::Passphrase, "pp"));
+        assert_eq!(state.name, "ProdX");
+        assert_eq!(state.password, "pw");
+        assert_eq!(state.passphrase, "pp");
+
+        // A late echo of an older Host projection arrives: the Host still has
+        // the old name and never projects secrets at all.
+        let mut echo = view.clone();
+        echo.name = "Pro".to_owned();
+        echo.password = String::new();
+        echo.passphrase = String::new();
+        echo.host = "prod.example.com".to_owned();
+        state.sync(&echo);
+
+        assert_eq!(
+            state.name, "ProdX",
+            "an older echo must not drop the newest character"
+        );
+        assert_eq!(
+            state.password, "pw",
+            "the Host echo is always empty for secrets"
+        );
+        assert_eq!(state.passphrase, "pp");
+        assert_eq!(state.host, "prod.example.com");
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Name));
+
+        // Host-owned fields still come from the latest projection.
+        let mut changed = echo.clone();
+        changed.auth_method_text = "private_key".to_owned();
+        changed.selected_key_index = 0;
+        state.sync(&changed);
+        assert_eq!(state.name, "ProdX");
+        assert_eq!(changed.auth_method(), EditorAuthMethod::PrivateKey);
+        assert_eq!(changed.selected_key_index, 0);
+    }
+
+    #[test]
+    fn sync_clears_every_buffer_and_transient_state_when_the_modal_closes() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        state.append_text(EditorField::Name, " draft");
+        state.append_text(EditorField::Password, "hunter2");
+        state.append_text(EditorField::Passphrase, "phrase");
+        state.begin_save("Ready", Instant::now());
+        state.save_error = Some("boom".to_owned());
+
+        let mut closed = view.clone();
+        closed.visible = false;
+        closed.discard_dialog_visible = false;
+        state.sync(&closed);
+
+        assert!(!state.rendered_open);
+        assert!(state.name.is_empty());
+        assert!(state.host.is_empty());
+        assert!(state.port.is_empty());
+        assert!(state.username.is_empty());
+        assert!(
+            state.password.is_empty(),
+            "no secret survives a closed modal"
+        );
+        assert!(state.passphrase.is_empty());
+        assert_eq!(state.focus, EditorFocus::None);
+        assert!(!state.save_pending);
+        assert_eq!(state.save_started, None);
+        assert_eq!(state.save_error, None);
+        assert_eq!(state.save_status_baseline, "");
+    }
+
+    #[test]
+    fn sync_reinitializes_after_the_editor_is_reopened() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        state.append_text(EditorField::Name, " stale");
+        state.sync(&SessionEditorView::default());
+        assert!(!state.rendered_open);
+        assert!(state.name.is_empty());
+
+        let mut reopened = edit_view();
+        reopened.name = "Fresh".to_owned();
+        reopened.target_session_id = "sess-2".to_owned();
+        reopened.auth_method_text = "agent".to_owned();
+        state.sync(&reopened);
+        assert!(state.rendered_open);
+        assert_eq!(state.name, "Fresh");
+        assert_eq!(state.host, "prod.example.com");
+    }
+
+    #[test]
+    fn sync_reinitializes_when_the_editing_target_changes_while_open() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        state.append_text(EditorField::Name, " draft");
+
+        // Another saved session was loaded into the editor while it was open.
+        let mut other = edit_view();
+        other.target_session_id = "sess-2".to_owned();
+        other.name = "Staging".to_owned();
+        other.host = "staging.example.com".to_owned();
+        other.port = "2200".to_owned();
+        other.username = "ops".to_owned();
+        other.auth_method_text = "agent".to_owned();
+        state.sync(&other);
+        assert_eq!(state.name, "Staging");
+        assert_eq!(state.host, "staging.example.com");
+        assert_eq!(state.port, "2200");
+        assert_eq!(state.username, "ops");
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Name));
+
+        // Switching from editing to a brand-new draft (empty id) also resets.
+        let mut fresh = SessionEditorView {
+            visible: true,
+            target_editing: false,
+            ..SessionEditorView::default()
+        };
+        fresh.name = "New draft".to_owned();
+        state.sync(&fresh);
+        assert_eq!(state.name, "New draft");
+        assert!(state.host.is_empty());
+    }
+
+    #[test]
+    fn sync_moves_focus_off_a_field_hidden_by_the_host_method() {
+        let mut view = edit_view();
+        view.section_text = "authentication".to_owned();
+        view.auth_method_text = "password".to_owned();
+        let mut state = SessionEditorState::default();
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Password));
+
+        view.auth_method_text = "private_key".to_owned();
+        state.sync(&view);
+        assert_eq!(
+            state.focus,
+            EditorFocus::Field(EditorField::Passphrase),
+            "the password field is hidden for private-key auth; passphrase is the only auth focusable"
+        );
+
+        view.auth_method_text = "agent".to_owned();
+        state.sync(&view);
+        assert_eq!(
+            state.focus,
+            EditorFocus::None,
+            "agent auth has no text focusable; hidden fields must not receive typing"
+        );
+
+        view.auth_method_text = "password".to_owned();
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Password));
+
+        // General focus does not depend on the auth method.
+        view.section_text = "general".to_owned();
+        view.auth_method_text = "agent".to_owned();
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Name));
+    }
+
+    // ---- text editing ------------------------------------------------------
+
+    #[test]
+    fn single_line_filter_keeps_printable_text_and_drops_control_chars() {
+        assert_eq!(filter_single_line_input("pass word"), "pass word");
+        assert_eq!(
+            filter_single_line_input("line1\r\nline2\tend"),
+            "line1line2end"
+        );
+        assert_eq!(filter_single_line_input("\0\u{7f}abc"), "abc");
+        assert_eq!(filter_single_line_input("密码 ok"), "密码 ok");
+    }
+
+    #[test]
+    fn append_and_backspace_edit_only_the_selected_field() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+
+        assert!(!state.append_text(EditorField::Name, "\r\n\t"));
+        assert_eq!(state.name, "Prod");
+
+        assert!(state.append_text(EditorField::Password, "hunter2"));
+        assert_eq!(state.password, "hunter2");
+        assert_eq!(state.name, "Prod");
+        assert_eq!(state.host, "prod.example.com");
+
+        assert!(state.append_text(EditorField::Name, " 2"));
+        assert_eq!(state.name, "Prod 2");
+
+        assert!(state.backspace(EditorField::Password));
+        assert_eq!(state.password, "hunter");
+        assert_eq!(state.name, "Prod 2");
+
+        // Multi-line paste is flattened into single-line text.
+        assert!(!state.append_text(EditorField::Host, "\r\n\t"));
+        assert_eq!(state.host, "prod.example.com");
+        assert!(state.append_text(EditorField::Host, "a\r\nb\tc"));
+        assert_eq!(state.host, "prod.example.comabc");
+
+        let mut empty = SessionEditorState::default();
+        assert!(!empty.backspace(EditorField::Name));
+    }
+
+    #[test]
+    fn masked_text_is_one_bullet_per_char_and_never_the_secret() {
+        assert_eq!(masked_text(""), "");
+        assert_eq!(masked_text("hunter2"), "•••••••");
+        assert_eq!(masked_text("密码ok"), "••••");
+        let masked = masked_text("correct horse battery staple");
+        assert_eq!(masked.chars().count(), 28);
+        assert!(!masked.contains("horse"));
+        assert!(masked.chars().all(|ch| ch == '•'));
+    }
+
+    #[test]
+    fn state_debug_never_prints_passwords_or_passphrases() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        state.password = "hunter2-super-secret".to_owned();
+        state.passphrase = "key-passphrase-secret".to_owned();
+        state.name = "Visible Name".to_owned();
+        let debug = format!("{state:?}");
+        assert!(!debug.contains("hunter2-super-secret"));
+        assert!(!debug.contains("key-passphrase-secret"));
+        let password_redaction = format!(
+            "[redacted; {} chars]",
+            "hunter2-super-secret".chars().count()
+        );
+        let passphrase_redaction = format!(
+            "[redacted; {} chars]",
+            "key-passphrase-secret".chars().count()
+        );
+        assert!(debug.contains(&password_redaction), "debug was: {debug}");
+        assert!(debug.contains(&passphrase_redaction), "debug was: {debug}");
+        assert!(debug.contains("Visible Name"));
+    }
+
+    // ---- Host action mapping ----------------------------------------------
+
+    #[test]
+    fn field_update_action_maps_each_field_to_its_host_method_and_full_value() {
+        let expected = [
+            (EditorField::Name, "update_editor_name"),
+            (EditorField::Host, "update_editor_host"),
+            (EditorField::Port, "update_editor_port"),
+            (EditorField::Username, "update_editor_username"),
+            (EditorField::Password, "update_editor_password"),
+            (EditorField::Passphrase, "update_editor_passphrase"),
+        ];
+        for (field, method) in expected {
+            let action = update_field_action(field, "value with spaces ");
+            assert_eq!(
+                action,
+                call(method, vec![HostArg::Str("value with spaces ".to_owned())]),
+                "field {field:?}"
+            );
+            let (actual_method, args) = method_and_args(&action);
+            assert_eq!(actual_method, method);
+            assert_eq!(args.len(), 1, "each update takes exactly the full value");
+        }
+    }
+
+    #[test]
+    fn select_editor_key_sends_the_index_as_a_json_integer() {
+        assert_eq!(
+            select_editor_key_action(2),
+            call("select_editor_key", vec![HostArg::Int(2)])
+        );
+        assert_eq!(
+            select_editor_key_action(0),
+            call("select_editor_key", vec![HostArg::Int(0)])
+        );
+    }
+
+    #[test]
+    fn close_cancel_and_discard_use_the_real_host_methods() {
+        assert_eq!(
+            request_close_session_editor_action(),
+            call("request_close_session_editor_modal", vec![])
+        );
+        assert_eq!(
+            cancel_discard_session_editor_action(),
+            call("cancel_discard_session_editor", vec![])
+        );
+        assert_eq!(
+            confirm_discard_session_editor_action(),
+            call("confirm_discard_session_editor", vec![])
+        );
+    }
+
+    #[test]
+    fn save_actions_sync_every_buffer_before_saving() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        state.name = "Prod 2".to_owned();
+        state.host = "prod2.example.com".to_owned();
+        state.port = "2200".to_owned();
+        state.username = "ops".to_owned();
+        state.password = "s3cret".to_owned();
+        state.passphrase = "phrase".to_owned();
+        state.notes = "remember this".to_owned();
+
+        let actions = state.save_actions(&view);
+        let methods: Vec<&str> = actions.iter().map(|a| method_and_args(a).0).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "update_editor_name",
+                "update_editor_host",
+                "update_editor_port",
+                "update_editor_username",
+                "update_editor_password",
+                "update_editor_passphrase",
+                "update_editor_notes",
+                "save_editor_to_saved_session",
+            ]
+        );
+        assert_eq!(
+            method_and_args(&actions[0]).1,
+            &[HostArg::Str("Prod 2".to_owned())]
+        );
+        assert_eq!(
+            method_and_args(&actions[1]).1,
+            &[HostArg::Str("prod2.example.com".to_owned())]
+        );
+        assert_eq!(
+            method_and_args(&actions[2]).1,
+            &[HostArg::Str("2200".to_owned())]
+        );
+        assert_eq!(
+            method_and_args(&actions[3]).1,
+            &[HostArg::Str("ops".to_owned())]
+        );
+        assert_eq!(
+            method_and_args(&actions[4]).1,
+            &[HostArg::Str("s3cret".to_owned())]
+        );
+        assert_eq!(
+            method_and_args(&actions[5]).1,
+            &[HostArg::Str("phrase".to_owned())]
+        );
+        assert_eq!(
+            method_and_args(&actions[6]).1,
+            &[HostArg::Str("remember this".to_owned())],
+            "the notes buffer is synced before saving"
+        );
+        assert!(method_and_args(&actions[7]).1.is_empty());
+        assert_eq!(actions.len(), 8, "six field updates, notes, then one save");
+    }
+
+    // ---- validation / Save gate -------------------------------------------
+
+    #[test]
+    fn save_block_requires_name_host_and_a_valid_port() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        assert_eq!(state.save_block(&view), None);
+
+        state.name = "   ".to_owned();
+        assert_eq!(state.save_block(&view), Some(EditorSaveBlock::NameRequired));
+        state.name = "Prod".to_owned();
+
+        state.host = " \t ".to_owned();
+        assert_eq!(state.save_block(&view), Some(EditorSaveBlock::HostRequired));
+        state.host = "prod.example.com".to_owned();
+
+        for bad in ["", "   ", "abc", "0", "65536", "-1", "22x", "22.0", "99999"] {
+            state.port = bad.to_owned();
+            assert_eq!(
+                state.save_block(&view),
+                Some(EditorSaveBlock::PortInvalid),
+                "port {bad:?} must be rejected locally"
+            );
+            assert_eq!(parse_editor_port(bad), None);
+        }
+        for good in ["22", " 2222 ", "1", "65535", "0044"] {
+            state.port = good.to_owned();
+            assert_eq!(state.save_block(&view), None, "port {good:?} is valid");
+            assert!(parse_editor_port(good).is_some());
+        }
+        state.port = "2222".to_owned();
+        assert_eq!(state.save_block(&view), None);
+    }
+
+    #[test]
+    fn save_block_requires_a_password_or_saved_response_unless_one_is_stored() {
+        let mut view = edit_view();
+        view.has_stored_password = false;
+        let mut state = opened_state(&view);
+
+        // Password method.
+        assert_eq!(
+            state.save_block(&view),
+            Some(EditorSaveBlock::PasswordRequired)
+        );
+        state.password = "pw".to_owned();
+        assert_eq!(state.save_block(&view), None);
+        // A stored password lets a blank field keep the existing secret.
+        state.password.clear();
+        view.has_stored_password = true;
+        assert_eq!(state.save_block(&view), None);
+
+        // Keyboard-interactive stores its response in the same field.
+        view.auth_method_text = "keyboard_interactive".to_owned();
+        view.has_stored_password = false;
+        assert_eq!(
+            state.save_block(&view),
+            Some(EditorSaveBlock::KeyboardResponseRequired)
+        );
+        state.password = "otp-123456".to_owned();
+        assert_eq!(state.save_block(&view), None);
+        state.password.clear();
+        view.has_stored_password = true;
+        assert_eq!(state.save_block(&view), None);
+
+        // Agent needs no secret at all.
+        view.auth_method_text = "agent".to_owned();
+        view.has_stored_password = false;
+        state.password.clear();
+        assert_eq!(state.save_block(&view), None);
+    }
+
+    #[test]
+    fn save_block_requires_a_usable_private_key() {
+        let mut view = edit_view();
+        view.auth_method_text = "private_key".to_owned();
+        view.has_stored_password = false;
+        view.selected_key_index = -1;
+        let state = opened_state(&view);
+
+        assert_eq!(state.save_block(&view), Some(EditorSaveBlock::KeyRequired));
+
+        // A legacy path-only key can be kept as-is.
+        view.legacy_key_path_text = "C:\\keys\\legacy.pem".to_owned();
+        assert_eq!(state.save_block(&view), None);
+
+        // Selecting a managed key satisfies the check.
+        view.legacy_key_path_text.clear();
+        view.selected_key_index = 0;
+        assert_eq!(state.save_block(&view), None);
+
+        // An out-of-range index is not a selection.
+        view.selected_key_index = 5;
+        assert_eq!(state.save_block(&view), Some(EditorSaveBlock::KeyRequired));
+        view.selected_key_index = -1;
+        assert_eq!(state.save_block(&view), Some(EditorSaveBlock::KeyRequired));
+
+        // A vanished selected key blocks the save even if a legacy path exists
+        // (the Host prefers the dangling key id and would reject the save).
+        view.selected_key_missing = true;
+        view.legacy_key_path_text = "C:\\keys\\legacy.pem".to_owned();
+        assert_eq!(state.save_block(&view), Some(EditorSaveBlock::KeyMissing));
+        view.legacy_key_path_text.clear();
+        assert_eq!(state.save_block(&view), Some(EditorSaveBlock::KeyMissing));
+    }
+
+    #[test]
+    fn save_block_reports_pending_while_a_save_is_in_flight() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        state.begin_save("Ready", Instant::now());
+        assert_eq!(state.save_block(&view), Some(EditorSaveBlock::Pending));
+        assert_eq!(EditorSaveBlock::Pending.message(), "Saving…");
+        // Every block has a non-empty sentence for the footer.
+        for block in [
+            EditorSaveBlock::NameRequired,
+            EditorSaveBlock::HostRequired,
+            EditorSaveBlock::PortInvalid,
+            EditorSaveBlock::PasswordRequired,
+            EditorSaveBlock::KeyboardResponseRequired,
+            EditorSaveBlock::KeyRequired,
+            EditorSaveBlock::KeyMissing,
+            EditorSaveBlock::ProxyRequired,
+            EditorSaveBlock::ProxyMissing,
+        ] {
+            assert!(!block.message().is_empty());
+        }
+    }
+
+    // ---- save pending / failure / retry -----------------------------------
+
+    #[test]
+    fn begin_save_marks_pending_and_clears_a_previous_error() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        state.save_error = Some("old failure".to_owned());
+        let now = Instant::now();
+        state.begin_save("Ready", now);
+        assert!(state.save_pending);
+        assert_eq!(state.save_started, Some(now));
+        assert_eq!(state.save_status_baseline, "Ready");
+        assert_eq!(state.save_error, None);
+    }
+
+    #[test]
+    fn observe_status_fails_a_pending_save_on_the_worker_error_text() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        let now = Instant::now();
+        state.begin_save("Ready", now);
+        state.observe_status(
+            "save_editor_to_saved_session: editor port must be a valid integer between 1 and 65535",
+            now + Duration::from_millis(50),
+        );
+        assert!(!state.save_pending);
+        assert_eq!(state.save_started, None);
+        assert_eq!(
+            state.save_error.as_deref(),
+            Some(
+                "Could not save the session: editor port must be a valid integer between 1 and 65535"
+            )
+        );
+    }
+
+    #[test]
+    fn observe_status_holds_pending_until_the_timeout_then_fails_without_closing() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        let now = Instant::now();
+        state.begin_save("Ready", now);
+
+        // Unrelated status changes are not a save failure.
+        state.observe_status(
+            "Connected to prod.example.com",
+            now + Duration::from_millis(200),
+        );
+        assert!(state.save_pending);
+        assert_eq!(state.save_error, None);
+
+        // Just before the timeout the save is still pending.
+        state.observe_status("Ready", now + SAVE_TIMEOUT - Duration::from_millis(1));
+        assert!(state.save_pending);
+        assert_eq!(state.save_error, None);
+
+        // At the timeout the pending state clears and an inline failure shows.
+        state.observe_status("Ready", now + SAVE_TIMEOUT);
+        assert!(!state.save_pending);
+        assert_eq!(state.save_started, None);
+        assert_eq!(state.save_error.as_deref(), Some(SAVE_TIMEOUT_MESSAGE));
+    }
+
+    #[test]
+    fn observe_status_ignores_the_baseline_and_non_save_prefixes() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        let now = Instant::now();
+        state.begin_save("Ready", now);
+
+        // Another worker error (e.g. an update call) is not a save failure.
+        state.observe_status("update_editor_name: boom", now + Duration::from_millis(50));
+        assert!(state.save_pending);
+        assert_eq!(state.save_error, None);
+
+        // A status equal to the baseline is not a fresh failure.
+        state.observe_status("Ready", now + Duration::from_millis(100));
+        assert!(state.save_pending);
+
+        // The Host's success sentence never matches the failure prefix; the
+        // projection's visible=false closes the modal instead.
+        state.observe_status(
+            "Saved session editor changes into `sess-1`.",
+            now + Duration::from_millis(150),
+        );
+        assert!(state.save_pending);
+        assert_eq!(state.save_error, None);
+    }
+
+    #[test]
+    fn observe_status_does_nothing_when_no_save_is_pending() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        state.observe_status(
+            "save_editor_to_saved_session: boom",
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert!(!state.save_pending);
+        assert_eq!(state.save_error, None);
+    }
+
+    #[test]
+    fn a_failed_save_can_be_retried_and_an_identical_error_text_is_not_a_fresh_failure() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        let now = Instant::now();
+        state.begin_save("Ready", now);
+        state.observe_status(
+            "save_editor_to_saved_session: disk full",
+            now + Duration::from_millis(50),
+        );
+        assert_eq!(
+            state.save_error.as_deref(),
+            Some("Could not save the session: disk full")
+        );
+
+        // Retry: the baseline is now the previous error text, so seeing the
+        // same text again is not a fresh failure; it resolves by timeout (or
+        // success via visible=false).
+        let retry_at = now + Duration::from_secs(1);
+        state.begin_save("save_editor_to_saved_session: disk full", retry_at);
+        assert!(state.save_pending);
+        assert_eq!(state.save_error, None);
+        state.observe_status(
+            "save_editor_to_saved_session: disk full",
+            retry_at + Duration::from_millis(20),
+        );
+        assert!(state.save_pending);
+        state.observe_status(
+            "save_editor_to_saved_session: disk full",
+            retry_at + SAVE_TIMEOUT,
+        );
+        assert!(!state.save_pending);
+        assert_eq!(state.save_error.as_deref(), Some(SAVE_TIMEOUT_MESSAGE));
+
+        // A new attempt clears the failure again; a successful close clears
+        // everything through sync.
+        let third_at = retry_at + SAVE_TIMEOUT + Duration::from_secs(1);
+        state.begin_save("Ready", third_at);
+        assert!(state.save_pending);
+        assert_eq!(state.save_error, None);
+        let mut closed = view.clone();
+        closed.visible = false;
+        state.sync(&closed);
+        assert!(!state.save_pending);
+        assert_eq!(state.save_error, None);
+        assert_eq!(state.save_started, None);
+        assert!(state.password.is_empty());
+    }
+
+    #[test]
+    fn save_error_from_status_only_accepts_the_worker_save_failure_shape() {
+        assert_eq!(save_error_from_status(""), None);
+        assert_eq!(save_error_from_status("Ready"), None);
+        assert_eq!(
+            save_error_from_status("Saved session editor changes into `sess-1`."),
+            None
+        );
+        assert_eq!(save_error_from_status("update_editor_name: boom"), None);
+        assert_eq!(
+            save_error_from_status("save_editor_to_saved_session: boom").as_deref(),
+            Some("Could not save the session: boom")
+        );
+        assert_eq!(
+            save_error_from_status(
+                "  save_editor_to_saved_session:   editor port must be a valid integer  "
+            )
+            .as_deref(),
+            Some("Could not save the session: editor port must be a valid integer")
+        );
+        // The bare method name (no ": <detail>") is not the worker error shape.
+        assert_eq!(save_error_from_status("save_editor_to_saved_session"), None);
+        assert_eq!(
+            save_error_from_status("save_editor_to_saved_session: ").as_deref(),
+            Some(SAVE_TIMEOUT_MESSAGE)
+        );
+    }
+
+    #[test]
+    fn default_state_is_closed_empty_and_not_pending() {
+        let state = SessionEditorState::default();
+        assert!(!state.rendered_open);
+        assert!(!state.save_pending);
+        assert_eq!(state.save_mode, EditorSaveMode::Save);
+        assert_eq!(state.save_started, None);
+        assert_eq!(state.save_error, None);
+        assert_eq!(state.focus, EditorFocus::None);
+        assert_eq!(state.theme_text, None);
+        assert!(state.notes.is_empty());
+        assert!(state.icon_custom.is_empty());
+        assert_eq!(state.login, LoginStepBuffers::default());
+        assert_eq!(state.tunnel, TunnelBuffers::default());
+        for field in EditorField::ALL {
+            assert!(state.field_text(field).is_empty());
+        }
+    }
+
+    // ======================================================================
+    // Advanced Session Editor tests (sections / inherit / proxy / tunnels /
+    // login script / appearance / auth test / save & connect / keyboard).
+    // ======================================================================
+
+    use yshell_gpui_wire::projection::{
+        EditorInheritSourceData, EditorLoginStepRowData, EditorTunnelRowData,
+        ProxyProfileOptionData, TriStateFieldData,
+    };
+
+    fn tri_state(
+        key: &str,
+        label: &str,
+        kind: &str,
+        state: &str,
+        value: &str,
+        options: &[&str],
+        selected: i32,
+    ) -> EditorTriStateField {
+        EditorTriStateField {
+            key: key.to_owned(),
+            label: label.to_owned(),
+            hint: String::new(),
+            kind: kind.to_owned(),
+            state: state.to_owned(),
+            value: value.to_owned(),
+            source_kind: "global".to_owned(),
+            source_param: String::new(),
+            options: options.iter().map(|option| (*option).to_owned()).collect(),
+            selected,
+            swatches: Vec::new(),
+        }
+    }
+
+    fn inherit_source(kind: &str, param: &str) -> EditorInheritSource {
+        EditorInheritSource {
+            kind: kind.to_owned(),
+            param: param.to_owned(),
+        }
+    }
+
+    fn login_row(kind: &str, name: &str, detail: &str) -> EditorLoginStepRow {
+        EditorLoginStepRow {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            detail: detail.to_owned(),
+        }
+    }
+
+    fn tunnel_row(kind: &str, name: &str, route: &str) -> EditorTunnelRow {
+        EditorTunnelRow {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            route: route.to_owned(),
+        }
+    }
+
+    /// A rich open editor view with every advanced slice populated from Host
+    /// shapes (separate from `edit_view()` so the v1 tests keep their defaults).
+    fn advanced_view() -> SessionEditorView {
+        let mut view = edit_view();
+        view.section_text = "general".to_owned();
+        view.inherit_auth = true;
+        view.inherit_login_script = true;
+        view.inherit_proxy = true;
+        view.inherit_tunnels = true;
+        view.inherit_terminal_style = true;
+        view.inherit_sources = vec![
+            inherit_source("folder", "Ops"),
+            inherit_source("global", ""),
+            inherit_source("folder", "Ops"),
+            inherit_source("global", ""),
+            inherit_source("folder", "Ops"),
+        ];
+        view.parent_auth_summary_text = "Private key · Work key".to_owned();
+        view.parent_proxy_summary_text = "HTTP · proxy.example.com:8080".to_owned();
+        view.parent_terminal_style_text = "gTerm Default".to_owned();
+        view.parent_login_step_count = 2;
+        view.parent_tunnel_count = 1;
+        view.auth_test_kind_text = "hint".to_owned();
+        view.proxy_mode_text = "none".to_owned();
+        view.proxy_options = vec![
+            EditorProxyOption {
+                id: "proxy-1".to_owned(),
+                label: "Office proxy".to_owned(),
+                detail: "HTTP · proxy.example.com:8080".to_owned(),
+            },
+            EditorProxyOption {
+                id: "proxy-2".to_owned(),
+                label: "Lab proxy".to_owned(),
+                detail: "SOCKS5 · socks.example.com:1080".to_owned(),
+            },
+        ];
+        view.proxy_option_labels = vec![
+            "no-proxy".to_owned(),
+            "Office proxy".to_owned(),
+            "Lab proxy".to_owned(),
+        ];
+        view.proxy_option_index = 0;
+        view.selected_proxy_index = -1;
+        view.login_steps = vec![
+            login_row("keys", "Cd", "cd /opt/app{Enter}"),
+            login_row("wait", "", "500 ms"),
+        ];
+        view.selected_login_step = 1;
+        view.login_step_kind_text = "keys".to_owned();
+        view.tunnels = vec![tunnel_row("local", "Postgres", "127.0.0.1:5432 -> db:5432")];
+        view.selected_tunnel = 0;
+        view.tunnel_dialog_kind_text = "local".to_owned();
+        view.tunnel_enabled = true;
+        view.tunnel_summary_kind_text = "rows".to_owned();
+        view.tunnel_summary_rows_text = "Postgres: 127.0.0.1:5432 -> db:5432".to_owned();
+        view.tunnel_summary_count = 1;
+        view.appearance_fields = vec![
+            tri_state(
+                KEY_COLOR_SCHEME,
+                "Color scheme",
+                "choice",
+                "inherit",
+                "gTerm Default",
+                &["gTerm Default", "Solarized Dark"],
+                0,
+            ),
+            tri_state(
+                KEY_FONT_FAMILY,
+                "Font family",
+                "choice",
+                "explicit",
+                "DejaVu Sans Mono",
+                &["DejaVu Sans Mono", "Consolas"],
+                0,
+            ),
+            tri_state(
+                "appearance.font_size",
+                "Font size",
+                "number",
+                "explicit",
+                "14",
+                &[],
+                -1,
+            ),
+            tri_state(
+                "appearance.backup_font",
+                "Fallback font",
+                "text",
+                "inherit",
+                "",
+                &[],
+                -1,
+            ),
+        ];
+        view.terminal_fields = vec![
+            tri_state(
+                "terminal.scrollback_lines",
+                "Scrollback lines",
+                "number",
+                "inherit",
+                "10000",
+                &[],
+                -1,
+            ),
+            tri_state(
+                "terminal.scrollback_max_cells",
+                "Scrollback memory cap",
+                "number",
+                "explicit",
+                "1000000",
+                &[],
+                -1,
+            ),
+        ];
+        view.scheme_options = vec!["gTerm Default".to_owned(), "Solarized Dark".to_owned()];
+        view.scheme_index = 0;
+        view.icon_index = 0;
+        view.notes_text = "Primary database".to_owned();
+        view
+    }
+
+    /// Projection with every advanced slice populated via the wire row types.
+    fn projection_with_advanced_editor() -> ShellProjection {
+        let mut projection = projection_with_editor();
+        projection.editor_section_text = "terminal-style".to_owned();
+        projection.editor_auth_test_kind_text = "success".to_owned();
+        projection.editor_auth_test_host_text = "prod.example.com".to_owned();
+        projection.editor_auth_test_backend_text = String::new();
+        projection.editor_auth_test_startup_text = "Linux 6.8".to_owned();
+        projection.editor_auth_test_error_text = String::new();
+        projection.editor_proxy_mode_text = "managed".to_owned();
+        projection.editor_proxy_options = vec![
+            ProxyProfileOptionData {
+                id: "proxy-1".to_owned(),
+                label: "Office proxy".to_owned(),
+                detail: "HTTP · proxy.example.com:8080".to_owned(),
+            },
+            ProxyProfileOptionData {
+                id: "proxy-2".to_owned(),
+                label: "Lab proxy".to_owned(),
+                detail: "SOCKS5 · socks.example.com:1080".to_owned(),
+            },
+        ];
+        projection.editor_selected_proxy_index = 1;
+        projection.editor_proxy_selected_detail_text = "SOCKS5 · socks.example.com:1080".to_owned();
+        projection.editor_proxy_legacy_text = "legacy: 10.0.0.1:3128".to_owned();
+        projection.editor_proxy_selected_missing = false;
+        projection.editor_proxy_option_labels = vec![
+            "no-proxy".to_owned(),
+            "Office proxy".to_owned(),
+            "Lab proxy".to_owned(),
+        ];
+        projection.editor_proxy_option_index = 2;
+        projection.editor_inherit_auth = true;
+        projection.editor_inherit_login_script = false;
+        projection.editor_inherit_proxy = false;
+        projection.editor_inherit_tunnels = true;
+        projection.editor_inherit_terminal_style = true;
+        projection.editor_inherit_sources = vec![
+            EditorInheritSourceData {
+                kind: "folder".to_owned(),
+                param: "Ops".to_owned(),
+            },
+            EditorInheritSourceData {
+                kind: "global".to_owned(),
+                param: String::new(),
+            },
+            EditorInheritSourceData {
+                kind: "folder".to_owned(),
+                param: "Ops".to_owned(),
+            },
+            EditorInheritSourceData {
+                kind: "global".to_owned(),
+                param: String::new(),
+            },
+            EditorInheritSourceData {
+                kind: "folder".to_owned(),
+                param: "Ops".to_owned(),
+            },
+        ];
+        projection.editor_parent_auth_summary_text = "Private key · Work key".to_owned();
+        projection.editor_parent_proxy_summary_text = "HTTP · proxy.example.com:8080".to_owned();
+        projection.editor_parent_terminal_style_text = "gTerm Default".to_owned();
+        projection.editor_parent_login_step_count = 2;
+        projection.editor_parent_tunnel_count = 1;
+        projection.editor_login_steps = vec![
+            EditorLoginStepRowData {
+                kind: "keys".to_owned(),
+                name: "Cd".to_owned(),
+                detail: "cd /opt/app{Enter}".to_owned(),
+            },
+            EditorLoginStepRowData {
+                kind: "wait".to_owned(),
+                name: String::new(),
+                detail: "500 ms".to_owned(),
+            },
+        ];
+        projection.editor_selected_login_step = 1;
+        projection.editor_login_step_dialog_visible = true;
+        projection.editor_login_step_is_edit = true;
+        projection.editor_login_step_kind_text = "wait".to_owned();
+        projection.editor_login_step_name_text = "Delay".to_owned();
+        projection.editor_login_step_keys_text = "sudo -i{Enter}".to_owned();
+        projection.editor_login_step_tokens = true;
+        projection.editor_login_step_millis_text = "1500".to_owned();
+        projection.editor_tunnels = vec![EditorTunnelRowData {
+            kind: "local".to_owned(),
+            name: "Postgres".to_owned(),
+            route: "127.0.0.1:5432 -> db:5432".to_owned(),
+        }];
+        projection.editor_selected_tunnel = 0;
+        projection.editor_tunnel_dialog_visible = true;
+        projection.editor_tunnel_is_edit = true;
+        projection.editor_tunnel_name_text = "Postgres".to_owned();
+        projection.editor_tunnel_dialog_kind_text = "local".to_owned();
+        projection.editor_tunnel_dialog_bind_host_text = "127.0.0.1".to_owned();
+        projection.editor_tunnel_dialog_bind_port_text = "5432".to_owned();
+        projection.editor_tunnel_dialog_target_host_text = "db".to_owned();
+        projection.editor_tunnel_dialog_target_port_text = "5432".to_owned();
+        projection.editor_tunnel_enabled = false;
+        projection.editor_tunnel_summary_kind_text = "rows".to_owned();
+        projection.editor_tunnel_summary_rows_text =
+            "Postgres: 127.0.0.1:5432 -> db:5432".to_owned();
+        projection.editor_tunnel_summary_count = 1;
+        projection.editor_appearance_fields = vec![TriStateFieldData {
+            key: "appearance.color_scheme".to_owned(),
+            label: "Color scheme".to_owned(),
+            hint: "Named theme (built-in or user)".to_owned(),
+            kind: "choice".to_owned(),
+            state: "inherit".to_owned(),
+            value: "gTerm Default".to_owned(),
+            source_kind: "global".to_owned(),
+            source_param: String::new(),
+            options: vec!["gTerm Default".to_owned(), "Solarized Dark".to_owned()],
+            selected: 0,
+            swatches: vec![[1, 2, 3], [4, 5, 6]],
+        }];
+        projection.editor_terminal_fields = vec![TriStateFieldData {
+            key: "terminal.scrollback_lines".to_owned(),
+            label: "Scrollback lines".to_owned(),
+            hint: "Per session".to_owned(),
+            kind: "number".to_owned(),
+            state: "explicit".to_owned(),
+            value: "5000".to_owned(),
+            source_kind: "local-session".to_owned(),
+            source_param: String::new(),
+            options: Vec::new(),
+            selected: -1,
+            swatches: Vec::new(),
+        }];
+        projection.editor_scheme_options =
+            vec!["gTerm Default".to_owned(), "Solarized Dark".to_owned()];
+        projection.editor_scheme_index = 1;
+        projection.editor_icon_index = 3;
+        projection.editor_icon_custom_text = "C:\\icons\\edge.png".to_owned();
+        projection.editor_notes_text = "Primary database".to_owned();
+        projection
+    }
+
+    // ---- advanced projection mapping --------------------------------------
+
+    #[test]
+    fn from_projection_maps_every_advanced_editor_slice() {
+        let view = SessionEditorView::from_projection(&projection_with_advanced_editor());
+        assert_eq!(view.section(), EditorSection::Appearance);
+        assert_eq!(view.auth_test_kind(), EditorAuthTestKind::Success);
+        assert_eq!(view.auth_test_host_text, "prod.example.com");
+        assert_eq!(view.auth_test_startup_text, "Linux 6.8");
+        assert!(view.auth_test_error_text.is_empty());
+        assert_eq!(view.proxy_mode_text, "managed");
+        assert_eq!(view.proxy_options.len(), 2);
+        assert_eq!(view.proxy_options[1].display_label(), "Lab proxy");
+        assert_eq!(view.selected_proxy_index, 1);
+        assert_eq!(
+            view.proxy_selected_detail_text,
+            "SOCKS5 · socks.example.com:1080"
+        );
+        assert_eq!(view.proxy_option_labels[0], "no-proxy");
+        assert_eq!(view.proxy_option_index, 2);
+        assert!(view.inherit_auth);
+        assert!(!view.inherit_login_script);
+        assert!(!view.inherit_proxy);
+        assert!(view.inherit_tunnels);
+        assert!(view.inherit_terminal_style);
+        assert_eq!(view.inherit_sources[0], inherit_source("folder", "Ops"));
+        assert_eq!(view.inherit_sources[1], inherit_source("global", ""));
+        assert_eq!(view.parent_auth_summary_text, "Private key · Work key");
+        assert_eq!(view.parent_login_step_count, 2);
+        assert_eq!(view.parent_tunnel_count, 1);
+        assert_eq!(view.login_steps.len(), 2);
+        assert_eq!(
+            view.login_steps[0],
+            login_row("keys", "Cd", "cd /opt/app{Enter}")
+        );
+        assert_eq!(view.selected_login_step, 1);
+        assert!(view.login_step_dialog_visible);
+        assert!(view.login_step_is_edit);
+        assert_eq!(view.login_step_kind_text, "wait");
+        assert_eq!(view.login_step_name_text, "Delay");
+        assert_eq!(view.login_step_keys_text, "sudo -i{Enter}");
+        assert!(view.login_step_tokens);
+        assert_eq!(view.login_step_millis_text, "1500");
+        assert_eq!(
+            view.tunnels,
+            vec![tunnel_row("local", "Postgres", "127.0.0.1:5432 -> db:5432")]
+        );
+        assert_eq!(view.selected_tunnel, 0);
+        assert!(view.tunnel_dialog_visible);
+        assert!(view.tunnel_is_edit);
+        assert_eq!(view.tunnel_name_text, "Postgres");
+        assert_eq!(view.tunnel_dialog_kind_text, "local");
+        assert_eq!(view.tunnel_dialog_bind_port_text, "5432");
+        assert_eq!(view.tunnel_dialog_target_host_text, "db");
+        assert_eq!(view.tunnel_dialog_target_port_text, "5432");
+        assert!(!view.tunnel_enabled);
+        assert_eq!(view.tunnel_summary_kind_text, "rows");
+        assert_eq!(view.tunnel_summary_count, 1);
+        assert_eq!(view.appearance_fields.len(), 1);
+        assert_eq!(view.appearance_fields[0].key, KEY_COLOR_SCHEME);
+        assert_eq!(
+            view.appearance_fields[0].swatches,
+            vec![[1, 2, 3], [4, 5, 6]]
+        );
+        assert_eq!(view.terminal_fields.len(), 1);
+        assert_eq!(view.terminal_fields[0].kind, "number");
+        assert!(view.terminal_fields[0].is_explicit());
+        assert_eq!(view.scheme_options.len(), 2);
+        assert_eq!(view.scheme_index, 1);
+        assert_eq!(view.icon_index, 3);
+        assert_eq!(view.icon_custom_text, "C:\\icons\\edge.png");
+        assert_eq!(view.notes_text, "Primary database");
+    }
+
+    #[test]
+    fn from_projection_defaults_new_slices_without_panicking() {
+        let view = SessionEditorView::from_projection(&ShellProjection::default());
+        assert_eq!(view.section(), EditorSection::General);
+        assert_eq!(view.auth_test_kind(), EditorAuthTestKind::Hint);
+        assert!(!view.inherit_auth);
+        assert!(view.inherit_sources.is_empty());
+        assert!(view.login_steps.is_empty());
+        assert!(view.tunnels.is_empty());
+        assert!(view.appearance_fields.is_empty());
+        assert!(view.terminal_fields.is_empty());
+        assert!(!view.login_step_dialog_visible);
+        assert!(!view.tunnel_dialog_visible);
+        assert!(!view.proxy_selected_missing);
+        assert_eq!(view.icon_index, 0);
+        assert!(view.notes_text.is_empty());
+    }
+
+    // ---- sections ----------------------------------------------------------
+
+    #[test]
+    fn section_text_maps_to_the_six_host_sections() {
+        assert_eq!(EditorSection::from_text("general"), EditorSection::General);
+        assert_eq!(
+            EditorSection::from_text("authentication"),
+            EditorSection::Authentication
+        );
+        assert_eq!(
+            EditorSection::from_text("login-script"),
+            EditorSection::LoginScript
+        );
+        assert_eq!(
+            EditorSection::from_text(" login_script "),
+            EditorSection::LoginScript
+        );
+        assert_eq!(EditorSection::from_text("proxy"), EditorSection::Proxy);
+        assert_eq!(EditorSection::from_text("tunnels"), EditorSection::Tunnels);
+        assert_eq!(
+            EditorSection::from_text("terminal-style"),
+            EditorSection::Appearance
+        );
+        assert_eq!(
+            EditorSection::from_text("appearance"),
+            EditorSection::Appearance
+        );
+        // Unknown / empty / out-of-scope section ids fall back to General.
+        assert_eq!(EditorSection::from_text(""), EditorSection::General);
+        assert_eq!(EditorSection::from_text("advanced"), EditorSection::General);
+        assert_eq!(EditorSection::from_text("sftp"), EditorSection::General);
+        assert_eq!(EditorSection::default(), EditorSection::General);
+    }
+
+    #[test]
+    fn section_order_ids_labels_icons_and_host_actions() {
+        use EditorSection as S;
+        assert_eq!(
+            S::ALL,
+            [
+                S::General,
+                S::Authentication,
+                S::LoginScript,
+                S::Proxy,
+                S::Tunnels,
+                S::Appearance
+            ]
+        );
+        let expected = [
+            (S::General, "general", "General"),
+            (S::Authentication, "authentication", "Authentication"),
+            (S::LoginScript, "login-script", "Login Script"),
+            (S::Proxy, "proxy", "Proxy"),
+            (S::Tunnels, "tunnels", "Tunnels"),
+            (S::Appearance, "terminal-style", "Appearance"),
+        ];
+        for (section, id, label) in expected {
+            assert_eq!(section.id(), id);
+            assert_eq!(section.label(), label);
+            assert!(!section.icon().is_empty());
+            assert_eq!(
+                section.select_action(),
+                call(
+                    match section {
+                        S::General => "select_session_editor_general",
+                        S::Authentication => "select_session_editor_authentication",
+                        S::LoginScript => "select_session_editor_login_script",
+                        S::Proxy => "select_session_editor_proxy",
+                        S::Tunnels => "select_session_editor_tunnels",
+                        S::Appearance => "select_session_editor_appearance",
+                    },
+                    vec![]
+                )
+            );
+        }
+        // IDs, labels and icons are unique.
+        for (index, section) in S::ALL.iter().enumerate() {
+            for other in S::ALL.iter().skip(index + 1) {
+                assert_ne!(section.id(), other.id());
+                assert_ne!(section.label(), other.label());
+                assert_ne!(section.icon(), other.icon());
+            }
+        }
+    }
+
+    // ---- focus / Tab order -------------------------------------------------
+
+    #[test]
+    fn focusables_follow_section_and_auth_method() {
+        let mut view = edit_view();
+        assert_eq!(
+            editor_focusables(&view),
+            vec![
+                EditorFocus::Field(EditorField::Name),
+                EditorFocus::Field(EditorField::Host),
+                EditorFocus::Field(EditorField::Port),
+                EditorFocus::Field(EditorField::Username),
+            ]
+        );
+
+        view.section_text = "authentication".to_owned();
+        view.auth_method_text = "password".to_owned();
+        assert_eq!(
+            editor_focusables(&view),
+            vec![EditorFocus::Field(EditorField::Password)]
+        );
+        view.auth_method_text = "keyboard_interactive".to_owned();
+        assert_eq!(
+            editor_focusables(&view),
+            vec![EditorFocus::Field(EditorField::Password)]
+        );
+        view.auth_method_text = "private_key".to_owned();
+        assert_eq!(
+            editor_focusables(&view),
+            vec![EditorFocus::Field(EditorField::Passphrase)]
+        );
+        view.auth_method_text = "agent".to_owned();
+        assert!(editor_focusables(&view).is_empty());
+        view.auth_method_text = "unknown".to_owned();
+        assert_eq!(
+            editor_focusables(&view),
+            vec![EditorFocus::Field(EditorField::Password)]
+        );
+
+        view.section_text = "login-script".to_owned();
+        assert!(editor_focusables(&view).is_empty());
+        view.section_text = "proxy".to_owned();
+        assert!(editor_focusables(&view).is_empty());
+        view.section_text = "tunnels".to_owned();
+        assert!(editor_focusables(&view).is_empty());
+
+        view.section_text = "terminal-style".to_owned();
+        view.icon_index = 0;
+        view.appearance_fields = vec![
+            tri_state(
+                KEY_COLOR_SCHEME,
+                "Color scheme",
+                "choice",
+                "inherit",
+                "",
+                &["A"],
+                0,
+            ),
+            tri_state(
+                "appearance.font_size",
+                "Font size",
+                "number",
+                "inherit",
+                "14",
+                &[],
+                -1,
+            ),
+        ];
+        view.terminal_fields = vec![tri_state(
+            "terminal.scrollback_lines",
+            "Scrollback lines",
+            "number",
+            "inherit",
+            "10000",
+            &[],
+            -1,
+        )];
+        assert_eq!(
+            editor_focusables(&view),
+            vec![
+                EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned()),
+                EditorFocus::ThemeText("appearance.font_size".to_owned()),
+                EditorFocus::ThemeText("terminal.scrollback_lines".to_owned()),
+                EditorFocus::Notes,
+            ]
+        );
+        view.icon_index = 3;
+        assert_eq!(
+            editor_focusables(&view),
+            vec![
+                EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned()),
+                EditorFocus::ThemeText("appearance.font_size".to_owned()),
+                EditorFocus::ThemeText("terminal.scrollback_lines".to_owned()),
+                EditorFocus::IconCustom,
+                EditorFocus::Notes,
+            ]
+        );
+    }
+
+    #[test]
+    fn focusables_switch_to_the_projected_subdialog() {
+        let mut view = edit_view();
+        view.section_text = "login-script".to_owned();
+        view.login_step_dialog_visible = true;
+        view.login_step_kind_text = "keys".to_owned();
+        assert_eq!(
+            editor_focusables(&view),
+            vec![
+                EditorFocus::Login(EditorLoginStepField::Name),
+                EditorFocus::Login(EditorLoginStepField::Keys),
+                EditorFocus::Login(EditorLoginStepField::Tokens),
+            ]
+        );
+        view.login_step_kind_text = "wait".to_owned();
+        assert_eq!(
+            editor_focusables(&view),
+            vec![
+                EditorFocus::Login(EditorLoginStepField::Name),
+                EditorFocus::Login(EditorLoginStepField::Millis),
+                EditorFocus::Login(EditorLoginStepField::Tokens),
+            ]
+        );
+
+        view.login_step_dialog_visible = false;
+        view.section_text = "tunnels".to_owned();
+        view.tunnel_dialog_visible = true;
+        view.tunnel_dialog_kind_text = "local".to_owned();
+        assert_eq!(
+            editor_focusables(&view),
+            vec![
+                EditorFocus::Tunnel(EditorTunnelField::Name),
+                EditorFocus::Tunnel(EditorTunnelField::Kind),
+                EditorFocus::Tunnel(EditorTunnelField::BindHost),
+                EditorFocus::Tunnel(EditorTunnelField::BindPort),
+                EditorFocus::Tunnel(EditorTunnelField::TargetHost),
+                EditorFocus::Tunnel(EditorTunnelField::TargetPort),
+                EditorFocus::Tunnel(EditorTunnelField::Enabled),
+            ]
+        );
+        view.tunnel_dialog_kind_text = "dynamic".to_owned();
+        assert_eq!(
+            editor_focusables(&view),
+            vec![
+                EditorFocus::Tunnel(EditorTunnelField::Name),
+                EditorFocus::Tunnel(EditorTunnelField::Kind),
+                EditorFocus::Tunnel(EditorTunnelField::BindHost),
+                EditorFocus::Tunnel(EditorTunnelField::BindPort),
+                EditorFocus::Tunnel(EditorTunnelField::Enabled),
+            ]
+        );
+    }
+
+    #[test]
+    fn next_focus_tabs_and_wraps_in_both_directions() {
+        let mut view = edit_view();
+        let mut focus = EditorFocus::Field(EditorField::Name);
+        let mut forward = Vec::new();
+        for _ in 0..4 {
+            forward.push(focus.clone());
+            focus = next_focus(&view, &focus, true).unwrap();
+        }
+        assert_eq!(
+            forward,
+            vec![
+                EditorFocus::Field(EditorField::Name),
+                EditorFocus::Field(EditorField::Host),
+                EditorFocus::Field(EditorField::Port),
+                EditorFocus::Field(EditorField::Username),
+            ]
+        );
+        assert_eq!(focus, EditorFocus::Field(EditorField::Name));
+        assert_eq!(
+            next_focus(&view, &EditorFocus::Field(EditorField::Name), false),
+            Some(EditorFocus::Field(EditorField::Username))
+        );
+
+        // Unknown / stale focus jumps to the first focusable.
+        assert_eq!(
+            next_focus(&view, &EditorFocus::Notes, true),
+            Some(EditorFocus::Field(EditorField::Name))
+        );
+        assert_eq!(
+            next_focus(&view, &EditorFocus::Notes, false),
+            Some(EditorFocus::Field(EditorField::Username))
+        );
+
+        // No focusables in a list section: no movement.
+        view.section_text = "tunnels".to_owned();
+        assert_eq!(next_focus(&view, &EditorFocus::None, true), None);
+        assert_eq!(next_focus(&view, &EditorFocus::None, false), None);
+
+        // Appearance focusable order wraps Notes -> first theme choice.
+        view.section_text = "terminal-style".to_owned();
+        view.appearance_fields = vec![tri_state(
+            KEY_COLOR_SCHEME,
+            "Color scheme",
+            "choice",
+            "inherit",
+            "",
+            &["A"],
+            0,
+        )];
+        view.terminal_fields.clear();
+        view.icon_index = 0;
+        assert_eq!(
+            next_focus(&view, &EditorFocus::Notes, true),
+            Some(EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned()))
+        );
+    }
+
+    #[test]
+    fn focus_text_predicates_match_the_rendered_sections() {
+        let mut view = edit_view();
+        let name_focus = EditorFocus::Field(EditorField::Name);
+        assert!(focus_is_text(&view, &name_focus));
+        view.section_text = "authentication".to_owned();
+        assert!(!focus_is_text(&view, &name_focus));
+        view.auth_method_text = "password".to_owned();
+        assert!(focus_is_text(
+            &view,
+            &EditorFocus::Field(EditorField::Password)
+        ));
+        view.auth_method_text = "agent".to_owned();
+        assert!(!focus_is_text(
+            &view,
+            &EditorFocus::Field(EditorField::Password)
+        ));
+
+        view.section_text = "terminal-style".to_owned();
+        assert!(focus_is_text(&view, &EditorFocus::Notes));
+        assert!(!focus_is_text(&view, &EditorFocus::IconCustom));
+        view.icon_index = 3;
+        assert!(focus_is_text(&view, &EditorFocus::IconCustom));
+        assert!(focus_is_text(
+            &view,
+            &EditorFocus::ThemeText("appearance.font_size".to_owned())
+        ));
+        assert!(!focus_is_text(
+            &view,
+            &EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned())
+        ));
+        assert!(focus_is_toggle(
+            &view,
+            &EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned())
+        ));
+
+        view.login_step_dialog_visible = true;
+        view.tunnel_dialog_visible = false;
+        assert!(focus_is_text(
+            &view,
+            &EditorFocus::Login(EditorLoginStepField::Keys)
+        ));
+        assert!(!focus_is_text(
+            &view,
+            &EditorFocus::Login(EditorLoginStepField::Tokens)
+        ));
+        assert!(focus_is_toggle(
+            &view,
+            &EditorFocus::Login(EditorLoginStepField::Tokens)
+        ));
+    }
+
+    #[test]
+    fn sync_normalizes_focus_when_the_section_or_dialog_changes() {
+        let mut view = advanced_view();
+        let mut state = SessionEditorState::default();
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Name));
+
+        // Section switch: General -> Login Script (no focusables).
+        view.section_text = "login-script".to_owned();
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::None);
+
+        // A Host-projected sub-dialog takes focus and its first field wins.
+        view.login_step_dialog_visible = true;
+        view.login_step_kind_text = "wait".to_owned();
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::Login(EditorLoginStepField::Name));
+        // Closing the sub-dialog returns to the section's focusables (none).
+        view.login_step_dialog_visible = false;
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::None);
+        assert!(state.login.name.is_empty());
+        assert!(state.login.keys.is_empty());
+        assert!(state.login.millis.is_empty());
+
+        // Tunnel dialog opens for a dynamic tunnel: no destination focus.
+        view.section_text = "tunnels".to_owned();
+        view.tunnel_dialog_visible = true;
+        view.tunnel_dialog_kind_text = "dynamic".to_owned();
+        state.sync(&view);
+        let tunnel_focusables = editor_focusables(&view);
+        assert_eq!(state.focus, tunnel_focusables[0]);
+        assert!(matches!(
+            state.focus,
+            EditorFocus::Tunnel(EditorTunnelField::Name)
+        ));
+        view.tunnel_dialog_visible = false;
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::None);
+
+        // Appearance focuses the first tri-state row.
+        view.section_text = "terminal-style".to_owned();
+        state.sync(&view);
+        assert_eq!(
+            state.focus,
+            EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned())
+        );
+        // Focus follows the Host when the row list changes.
+        view.appearance_fields = vec![tri_state(
+            "appearance.font_size",
+            "Font size",
+            "number",
+            "inherit",
+            "14",
+            &[],
+            -1,
+        )];
+        state.sync(&view);
+        assert_eq!(
+            state.focus,
+            EditorFocus::ThemeText("appearance.font_size".to_owned())
+        );
+        assert!(state.theme_text.is_some());
+        assert_eq!(
+            state.theme_text.as_ref().map(|draft| draft.value.as_str()),
+            Some("14")
+        );
+    }
+
+    #[test]
+    fn sync_clears_secret_drafts_when_host_turns_inherit_auth_on() {
+        let mut view = edit_view();
+        let mut state = opened_state(&view);
+        state.password = "typed-password".to_owned();
+        state.passphrase = "typed-passphrase".to_owned();
+        assert!(!state.password.is_empty());
+
+        // The Host flips Inherit auth on: local secret drafts must be dropped.
+        view.inherit_auth = true;
+        state.sync(&view);
+        assert!(state.password.is_empty());
+        assert!(state.passphrase.is_empty());
+
+        // Typing while Inherit is on stays local until the Host detaches it;
+        // turning Inherit off later does not resurrect the old drafts.
+        view.inherit_auth = false;
+        state.sync(&view);
+        assert!(state.password.is_empty());
+        assert!(state.passphrase.is_empty());
+    }
+
+    // ---- inherit -----------------------------------------------------------
+
+    #[test]
+    fn inherit_scope_order_matches_the_host_source_rows() {
+        use EditorInheritScope as S;
+        assert_eq!(
+            S::ALL,
+            [
+                S::Authentication,
+                S::LoginScript,
+                S::Proxy,
+                S::Tunnels,
+                S::TerminalStyle
+            ]
+        );
+        for (index, scope) in S::ALL.iter().enumerate() {
+            assert_eq!(scope.index(), index);
+            assert!(!scope.id().is_empty());
+        }
+        assert_eq!(S::Authentication.id(), "auth");
+        assert_eq!(S::LoginScript.id(), "login-script");
+        assert_eq!(S::Proxy.id(), "proxy");
+        assert_eq!(S::Tunnels.id(), "tunnels");
+        assert_eq!(S::TerminalStyle.id(), "terminal-style");
+    }
+
+    #[test]
+    fn inherit_toggle_actions_use_bool_arguments_and_opposite_value() {
+        let mut view = advanced_view();
+        assert!(view.inherit(EditorInheritScope::Authentication));
+        assert_eq!(
+            view.inherit_toggle_action(EditorInheritScope::Authentication),
+            call("set_editor_inherit_auth", vec![HostArg::Bool(false)])
+        );
+        view.inherit_login_script = false;
+        assert!(!view.inherit(EditorInheritScope::LoginScript));
+        assert_eq!(
+            EditorInheritScope::LoginScript.set_action(true),
+            call("set_editor_inherit_login_script", vec![HostArg::Bool(true)])
+        );
+        assert_eq!(
+            view.inherit_toggle_action(EditorInheritScope::LoginScript),
+            call("set_editor_inherit_login_script", vec![HostArg::Bool(true)])
+        );
+        assert_eq!(
+            EditorInheritScope::Proxy.set_action(false),
+            call("set_editor_inherit_proxy", vec![HostArg::Bool(false)])
+        );
+        assert_eq!(
+            EditorInheritScope::Tunnels.set_action(true),
+            call("set_editor_inherit_tunnels", vec![HostArg::Bool(true)])
+        );
+        assert_eq!(
+            EditorInheritScope::TerminalStyle.set_action(false),
+            call(
+                "set_editor_inherit_terminal_style",
+                vec![HostArg::Bool(false)]
+            )
+        );
+        assert_eq!(
+            view.inherit_toggle_action(EditorInheritScope::Tunnels),
+            call("set_editor_inherit_tunnels", vec![HostArg::Bool(false)])
+        );
+        // No toggle ever sends a JSON string for the bool.
+        for scope in EditorInheritScope::ALL {
+            for value in [true, false] {
+                let action = scope.set_action(value);
+                let (_, args) = method_and_args(&action);
+                assert_eq!(args, &[HostArg::Bool(value)]);
+            }
+        }
+        view.inherit_sources.clear();
+        assert_eq!(
+            view.inherit_source(EditorInheritScope::Authentication),
+            None
+        );
+        assert_eq!(
+            view.inherit_source_line(EditorInheritScope::Authentication),
+            None
+        );
+    }
+
+    #[test]
+    fn inherit_sources_and_parent_summaries_are_explained() {
+        let view = advanced_view();
+        assert_eq!(
+            view.inherit_source_line(EditorInheritScope::Authentication)
+                .as_deref(),
+            Some(editor_fmt("Using parent: Folder «{0}» / Global", &["Ops"]).as_str())
+        );
+        assert_eq!(
+            view.inherit_source_line(EditorInheritScope::LoginScript)
+                .as_deref(),
+            Some(editor_tr("Using parent: Global"))
+        );
+        assert!(view
+            .inherit_detail_line(EditorInheritScope::Authentication)
+            .contains("Private key · Work key"));
+        assert!(view
+            .inherit_detail_line(EditorInheritScope::Proxy)
+            .contains("HTTP · proxy.example.com:8080"));
+        assert!(view
+            .inherit_detail_line(EditorInheritScope::TerminalStyle)
+            .contains("gTerm Default"));
+        assert!(view
+            .inherit_detail_line(EditorInheritScope::LoginScript)
+            .contains('2'));
+        assert!(view
+            .inherit_detail_line(EditorInheritScope::Tunnels)
+            .contains('1'));
+
+        // No parent defined: explicit "no parent" explanations, never empty.
+        let mut bare = edit_view();
+        for scope in EditorInheritScope::ALL {
+            assert!(bare.inherit_source_line(scope).is_none());
+            let detail = bare.inherit_detail_line(scope);
+            assert!(!detail.is_empty(), "scope {scope:?} needs an explanation");
+            assert!(!detail.contains('{'), "unexpanded placeholder: {detail}");
+        }
+        bare.parent_tunnel_count = 0;
+        bare.parent_login_step_count = 0;
+        bare.parent_auth_summary_text.clear();
+        bare.parent_proxy_summary_text.clear();
+        bare.parent_terminal_style_text.clear();
+        assert_eq!(
+            bare.inherit_detail_line(EditorInheritScope::Authentication),
+            editor_tr("No parent authentication is defined; defaults apply while inheriting.")
+        );
+        assert_eq!(
+            bare.inherit_detail_line(EditorInheritScope::Tunnels),
+            editor_tr("No parent tunnels are defined.")
+        );
+    }
+
+    #[test]
+    fn save_gate_skips_auth_while_inherit_auth_is_on() {
+        let mut view = edit_view();
+        view.inherit_auth = true;
+        view.auth_method_text = "private_key".to_owned();
+        view.selected_key_index = -1;
+        view.selected_key_missing = true;
+        view.password.clear();
+        let state = opened_state(&view);
+        assert_eq!(state.save_block(&view), None);
+
+        view.inherit_auth = false;
+        assert_eq!(
+            state.save_block(&view),
+            Some(EditorSaveBlock::KeyMissing),
+            "leaving Inherit auth re-enables the local auth checks"
+        );
+    }
+
+    #[test]
+    fn save_actions_skip_auth_updates_while_inheriting_and_include_icon_custom() {
+        let mut view = edit_view();
+        view.inherit_auth = true;
+        view.icon_index = 3;
+        view.notes_text = "note".to_owned();
+        view.icon_custom_text = "C:\\icons\\old.png".to_owned();
+        let mut state = opened_state(&view);
+        state.notes = "edited note".to_owned();
+        state.icon_custom = "C:\\icons\\new.png".to_owned();
+        state.username = "local-username".to_owned();
+        state.password = "local-password".to_owned();
+
+        let actions = state.save_actions(&view);
+        let methods: Vec<&str> = actions.iter().map(|a| method_and_args(a).0).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "update_editor_name",
+                "update_editor_host",
+                "update_editor_port",
+                "update_editor_notes",
+                "update_editor_icon_custom",
+                "save_editor_to_saved_session",
+            ],
+            "no username/password/passphrase sync while Inherit auth is on"
+        );
+        assert_eq!(
+            method_and_args(&actions[3]).1,
+            &[HostArg::Str("edited note".to_owned())]
+        );
+        assert_eq!(
+            method_and_args(&actions[4]).1,
+            &[HostArg::Str("C:\\icons\\new.png".to_owned())]
+        );
+
+        // Not custom: no icon update is sent.
+        view.icon_index = 1;
+        let actions = state.save_actions(&view);
+        assert!(actions
+            .iter()
+            .all(|action| method_and_args(action).0 != "update_editor_icon_custom"));
+    }
+
+    #[test]
+    fn save_and_connect_actions_end_with_the_connect_call() {
+        let mut view = edit_view();
+        view.icon_index = 3;
+        view.notes_text = "n".to_owned();
+        view.icon_custom_text = "C:\\icon.png".to_owned();
+        let state = opened_state(&view);
+        let actions = state.save_and_connect_actions(&view);
+        let methods: Vec<&str> = actions.iter().map(|a| method_and_args(a).0).collect();
+        assert_eq!(methods.last().copied(), Some("save_editor_and_connect"));
+        assert!(!methods.contains(&"save_editor_to_saved_session"));
+        assert_eq!(actions.len(), 9, "six fields, notes, icon, then connect");
+        let (_, args) = method_and_args(actions.last().unwrap());
+        assert!(args.is_empty());
+    }
+
+    // ---- proxy -------------------------------------------------------------
+
+    #[test]
+    fn proxy_picker_actions_map_no_proxy_and_profiles() {
+        assert_eq!(
+            proxy_choice_action(0),
+            Some(call("set_editor_proxy_mode_none", vec![]))
+        );
+        assert_eq!(
+            proxy_choice_action(1),
+            Some(call("select_editor_proxy", vec![HostArg::Int(0)]))
+        );
+        assert_eq!(
+            proxy_choice_action(3),
+            Some(call("select_editor_proxy", vec![HostArg::Int(2)]))
+        );
+        assert_eq!(proxy_choice_action(-1), None);
+        assert_eq!(proxy_choice_action(i32::MIN), None);
+        // The integer argument is never encoded as a string.
+        let action = proxy_choice_action(2).unwrap();
+        let (_, args) = method_and_args(&action);
+        assert_eq!(args, &[HostArg::Int(1)]);
+    }
+
+    #[test]
+    fn proxy_option_rows_use_host_labels_or_synthesize_them() {
+        let mut view = edit_view();
+        // No Host labels: synthesize [no-proxy, option labels].
+        view.proxy_option_labels.clear();
+        view.proxy_options = vec![
+            EditorProxyOption {
+                id: "p1".to_owned(),
+                label: " Office ".to_owned(),
+                detail: String::new(),
+            },
+            EditorProxyOption {
+                id: "p2".to_owned(),
+                label: "  ".to_owned(),
+                detail: String::new(),
+            },
+        ];
+        assert_eq!(view.proxy_option_rows(), vec!["no-proxy", "Office", "p2"]);
+        view.proxy_options.clear();
+        assert_eq!(view.proxy_option_rows(), vec!["no-proxy"]);
+        // Host labels win verbatim.
+        view.proxy_option_labels = vec!["no-proxy".to_owned(), "Lab".to_owned()];
+        assert_eq!(view.proxy_option_rows(), vec!["no-proxy", "Lab"]);
+    }
+
+    #[test]
+    fn save_gate_blocks_missing_or_absent_managed_proxy_unless_inheriting() {
+        let mut view = edit_view();
+        view.proxy_mode_text = "managed".to_owned();
+        view.proxy_selected_missing = true;
+        let state = opened_state(&view);
+        assert_eq!(state.save_block(&view), Some(EditorSaveBlock::ProxyMissing));
+
+        view.inherit_proxy = true;
+        assert_eq!(state.save_block(&view), None);
+        view.inherit_proxy = false;
+        view.proxy_selected_missing = false;
+        view.selected_proxy_index = -1;
+        assert_eq!(
+            state.save_block(&view),
+            Some(EditorSaveBlock::ProxyRequired)
+        );
+        view.selected_proxy_index = 0;
+        assert_eq!(state.save_block(&view), None);
+        // none / legacy modes never need a managed selection.
+        view.proxy_mode_text = "legacy".to_owned();
+        view.selected_proxy_index = -1;
+        assert_eq!(state.save_block(&view), None);
+        view.proxy_mode_text = "none".to_owned();
+        assert_eq!(state.save_block(&view), None);
+    }
+
+    #[test]
+    fn auth_test_kind_and_message_render_from_projection_only() {
+        let mut view = edit_view();
+        view.host = "prod.example.com".to_owned();
+        view.auth_test_kind_text = "hint".to_owned();
+        assert_eq!(view.auth_test_kind(), EditorAuthTestKind::Hint);
+        assert_eq!(
+            view.auth_test_message(),
+            editor_tr("Run Auth Test to validate the current editor fields without saving.")
+        );
+        view.auth_test_kind_text = "loaded".to_owned();
+        assert_eq!(view.auth_test_kind(), EditorAuthTestKind::Loaded);
+        assert!(view.auth_test_message().contains("认证测试"));
+        view.auth_test_kind_text = "success".to_owned();
+        view.auth_test_host_text = "prod.example.com".to_owned();
+        view.auth_test_startup_text = "Linux".to_owned();
+        let message = view.auth_test_message();
+        assert_eq!(view.auth_test_kind(), EditorAuthTestKind::Success);
+        assert!(message.contains("prod.example.com"));
+        assert!(message.contains("Linux"));
+        view.auth_test_startup_text.clear();
+        let message = view.auth_test_message();
+        assert!(message.contains("prod.example.com"));
+        assert!(!message.contains("Linux"));
+        view.auth_test_kind_text = "failed".to_owned();
+        view.auth_test_error_text = "Permission denied".to_owned();
+        assert_eq!(view.auth_test_kind(), EditorAuthTestKind::Failed);
+        assert!(view.auth_test_message().contains("Permission denied"));
+        view.auth_test_error_text.clear();
+        assert!(view
+            .auth_test_message()
+            .contains(editor_tr("Unknown error")));
+        view.auth_test_kind_text = "weird".to_owned();
+        assert_eq!(view.auth_test_kind(), EditorAuthTestKind::Hint);
+        assert_eq!(EditorAuthTestKind::Hint.id(), "hint");
+        assert_eq!(EditorAuthTestKind::Loaded.id(), "loaded");
+        assert_eq!(EditorAuthTestKind::Success.id(), "success");
+        assert_eq!(EditorAuthTestKind::Failed.id(), "failed");
+        assert!(EditorAuthTestKind::Failed.is_failure());
+        assert!(!EditorAuthTestKind::Success.is_failure());
+    }
+
+    #[test]
+    fn auth_test_action_uses_the_real_host_method() {
+        assert_eq!(auth_test_action(), call("test_editor_auth", vec![]));
+    }
+
+    // ---- tunnels -----------------------------------------------------------
+
+    #[test]
+    fn tunnel_kind_maps_and_cycles() {
+        use EditorTunnelKind as K;
+        assert_eq!(K::from_text("local"), K::Local);
+        assert_eq!(K::from_text(" REMOTE "), K::Remote);
+        assert_eq!(K::from_text("dynamic"), K::Dynamic);
+        assert_eq!(K::from_text(""), K::Local);
+        assert_eq!(K::from_text("bogus"), K::Local);
+        assert_eq!(K::default(), K::Local);
+        assert_eq!(K::ALL, [K::Local, K::Remote, K::Dynamic]);
+        assert_eq!(K::Local.id(), "local");
+        assert_eq!(K::Remote.id(), "remote");
+        assert_eq!(K::Dynamic.id(), "dynamic");
+        assert_eq!(K::Local.label(), "Local forward");
+        assert_eq!(K::Remote.label(), "Remote forward");
+        assert_eq!(K::Dynamic.label(), "Dynamic (SOCKS)");
+        assert_eq!(K::Local.short_label(), "Local");
+        assert_eq!(K::Dynamic.short_label(), "Dynamic");
+        assert!(K::Dynamic.is_dynamic());
+        assert!(!K::Remote.is_dynamic());
+        assert_eq!(
+            K::Local.set_action(),
+            call("set_editor_tunnel_kind", vec![HostArg::Str("local".into())])
+        );
+        assert_eq!(
+            K::Remote.set_action(),
+            call(
+                "set_editor_tunnel_kind",
+                vec![HostArg::Str("remote".into())]
+            )
+        );
+        assert_eq!(
+            K::Dynamic.set_action(),
+            call(
+                "set_editor_tunnel_kind",
+                vec![HostArg::Str("dynamic".into())]
+            )
+        );
+        assert_eq!(cycle_tunnel_kind(K::Local, 1), K::Remote);
+        assert_eq!(cycle_tunnel_kind(K::Remote, 1), K::Dynamic);
+        assert_eq!(cycle_tunnel_kind(K::Dynamic, 1), K::Local);
+        assert_eq!(cycle_tunnel_kind(K::Local, -1), K::Dynamic);
+        assert_eq!(cycle_tunnel_kind(K::Remote, -1), K::Local);
+        assert_eq!(cycle_tunnel_kind(K::Local, 3), K::Local);
+        // Round-trip through the Host id string.
+        for kind in K::ALL {
+            assert_eq!(K::from_text(kind.id()), kind);
+        }
+    }
+
+    #[test]
+    fn tunnel_list_actions_use_host_calls_and_integer_indices() {
+        assert_eq!(tunnel_add_action(), call("begin_add_editor_tunnel", vec![]));
+        assert_eq!(
+            tunnel_edit_action(1),
+            call("begin_edit_editor_tunnel", vec![HostArg::Int(1)])
+        );
+        assert_eq!(
+            tunnel_select_action(2),
+            call("select_editor_tunnel", vec![HostArg::Int(2)])
+        );
+        assert_eq!(
+            tunnel_duplicate_action(0),
+            call("duplicate_editor_tunnel", vec![HostArg::Int(0)])
+        );
+        assert_eq!(
+            tunnel_delete_action(4),
+            call("delete_editor_tunnel", vec![HostArg::Int(4)])
+        );
+        assert_eq!(tunnel_clear_action(), call("clear_editor_tunnels", vec![]));
+        assert_eq!(
+            tunnel_save_dialog_action(),
+            call("save_editor_tunnel_dialog", vec![])
+        );
+        assert_eq!(
+            tunnel_cancel_dialog_action(),
+            call("cancel_editor_tunnel_dialog", vec![])
+        );
+        for action in [
+            tunnel_edit_action(3),
+            tunnel_select_action(3),
+            tunnel_duplicate_action(3),
+            tunnel_delete_action(3),
+        ] {
+            let (_, args) = method_and_args(&action);
+            assert_eq!(args, &[HostArg::Int(3)], "indices are JSON integers");
+        }
+    }
+
+    #[test]
+    fn tunnel_dialog_save_actions_sync_visible_buffers_before_saving() {
+        let mut view = advanced_view();
+        view.tunnel_dialog_kind_text = "local".to_owned();
+        let mut state = opened_state(&view);
+        state.tunnel.name = " PG ".to_owned();
+        state.tunnel.bind_host = "127.0.0.1".to_owned();
+        state.tunnel.bind_port = "5432".to_owned();
+        state.tunnel.target_host = "db.internal".to_owned();
+        state.tunnel.target_port = "5433".to_owned();
+
+        let actions = state.tunnel_dialog_save_actions(&view);
+        let methods: Vec<&str> = actions.iter().map(|a| method_and_args(a).0).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "update_editor_tunnel_name",
+                "update_editor_tunnel_dialog_bind_host",
+                "update_editor_tunnel_dialog_bind_port",
+                "update_editor_tunnel_dialog_target_host",
+                "update_editor_tunnel_dialog_target_port",
+                "save_editor_tunnel_dialog",
+            ]
+        );
+        assert_eq!(
+            method_and_args(&actions[0]).1,
+            &[HostArg::Str(" PG ".to_owned())]
+        );
+        assert_eq!(
+            method_and_args(&actions[3]).1,
+            &[HostArg::Str("db.internal".to_owned())]
+        );
+        assert_eq!(
+            method_and_args(&actions[4]).1,
+            &[HostArg::Str("5433".to_owned())]
+        );
+        assert!(method_and_args(&actions[5]).1.is_empty());
+
+        // Dynamic: target buffers are hidden and not synced.
+        view.tunnel_dialog_kind_text = "dynamic".to_owned();
+        let actions = state.tunnel_dialog_save_actions(&view);
+        let methods: Vec<&str> = actions.iter().map(|a| method_and_args(a).0).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "update_editor_tunnel_name",
+                "update_editor_tunnel_dialog_bind_host",
+                "update_editor_tunnel_dialog_bind_port",
+                "save_editor_tunnel_dialog",
+            ]
+        );
+        assert_eq!(actions.len(), 4);
+    }
+
+    #[test]
+    fn tunnel_dialog_validation_mirrors_the_host_rules() {
+        let mut view = advanced_view();
+        view.section_text = "tunnels".to_owned();
+        view.tunnel_dialog_visible = true;
+        view.tunnel_dialog_kind_text = "local".to_owned();
+        view.tunnel_name_text = "Postgres".to_owned();
+        view.tunnel_dialog_bind_host_text = "127.0.0.1".to_owned();
+        view.tunnel_dialog_bind_port_text = "5432".to_owned();
+        view.tunnel_dialog_target_host_text = "db".to_owned();
+        view.tunnel_dialog_target_port_text = "5432".to_owned();
+        let mut state = opened_state(&view);
+        assert_eq!(state.tunnel_block(&view), None);
+
+        state.tunnel.bind_host = "   ".to_owned();
+        assert_eq!(
+            state.tunnel_block(&view),
+            Some(EditorTunnelBlock::BindHostRequired)
+        );
+        state.tunnel.bind_host = "127.0.0.1".to_owned();
+
+        for bad in ["", " ", "0", "65536", "abc", "99999", "22x", "-1"] {
+            state.tunnel.bind_port = bad.to_owned();
+            assert_eq!(
+                state.tunnel_block(&view),
+                Some(EditorTunnelBlock::BindPortInvalid),
+                "bind port {bad:?}"
+            );
+        }
+        state.tunnel.bind_port = " 5432 ".to_owned();
+        assert_eq!(state.tunnel_block(&view), None);
+
+        state.tunnel.target_host = " ".to_owned();
+        assert_eq!(
+            state.tunnel_block(&view),
+            Some(EditorTunnelBlock::TargetHostRequired)
+        );
+        state.tunnel.target_host = "db".to_owned();
+
+        for bad in ["", "0", "65536", "nope"] {
+            state.tunnel.target_port = bad.to_owned();
+            assert_eq!(
+                state.tunnel_block(&view),
+                Some(EditorTunnelBlock::TargetPortInvalid),
+                "target port {bad:?}"
+            );
+        }
+        state.tunnel.target_port = "5432".to_owned();
+        assert_eq!(state.tunnel_block(&view), None);
+
+        // Dynamic tunnels ignore destination host / port entirely.
+        view.tunnel_dialog_kind_text = "dynamic".to_owned();
+        state.tunnel.target_host.clear();
+        state.tunnel.target_port.clear();
+        assert_eq!(state.tunnel_block(&view), None);
+        // Bind checks still apply to dynamic tunnels.
+        state.tunnel.bind_port.clear();
+        assert_eq!(
+            state.tunnel_block(&view),
+            Some(EditorTunnelBlock::BindPortInvalid)
+        );
+        for block in [
+            EditorTunnelBlock::BindHostRequired,
+            EditorTunnelBlock::BindPortInvalid,
+            EditorTunnelBlock::TargetHostRequired,
+            EditorTunnelBlock::TargetPortInvalid,
+        ] {
+            assert!(!block.message().is_empty());
+        }
+    }
+
+    #[test]
+    fn list_selection_step_wraps_and_tolerates_stale_selection() {
+        assert_eq!(list_selection_step(-1, 3, 1), Some(0));
+        assert_eq!(list_selection_step(-1, 3, -1), Some(2));
+        assert_eq!(list_selection_step(0, 3, 1), Some(1));
+        assert_eq!(list_selection_step(2, 3, 1), Some(0));
+        assert_eq!(list_selection_step(0, 3, -1), Some(2));
+        assert_eq!(list_selection_step(9, 3, 1), Some(0));
+        assert_eq!(list_selection_step(9, 3, -1), Some(2));
+        assert_eq!(list_selection_step(-1, 0, 1), None);
+        assert_eq!(list_selection_step(0, 0, -1), None);
+    }
+
+    #[test]
+    fn selected_rows_validate_host_indices() {
+        let mut view = edit_view();
+        assert_eq!(view.selected_tunnel(), None);
+        assert_eq!(view.selected_login_step(), None);
+        view.tunnels = vec![tunnel_row("local", "A", "127.0.0.1:1 -> b:2")];
+        view.login_steps = vec![login_row("keys", "Cd", "cd")];
+        view.selected_tunnel = -1;
+        view.selected_login_step = -1;
+        assert_eq!(view.selected_tunnel(), None);
+        assert_eq!(view.selected_login_step(), None);
+        view.selected_tunnel = 0;
+        view.selected_login_step = 0;
+        assert_eq!(view.selected_tunnel().map(|(index, _)| index), Some(0));
+        assert_eq!(view.selected_login_step().map(|(index, _)| index), Some(0));
+        view.selected_tunnel = 5;
+        view.selected_login_step = 5;
+        assert_eq!(view.selected_tunnel(), None);
+        assert_eq!(view.selected_login_step(), None);
+        view.selected_tunnel = i32::MIN;
+        view.selected_login_step = i32::MIN;
+        assert_eq!(view.selected_tunnel(), None);
+        assert_eq!(view.selected_login_step(), None);
+
+        // Row display titles fall back to Host detail / localized kind labels.
+        assert_eq!(
+            tunnel_row("local", "  ", "route").display_title(),
+            editor_tr("Local")
+        );
+        assert_eq!(tunnel_row("remote", " DB ", "x").display_title(), "DB");
+        assert_eq!(
+            login_row("keys", "", " cd /opt ").display_title(),
+            "cd /opt"
+        );
+        assert_eq!(
+            login_row("wait", "Pause", "500 ms").display_title(),
+            "Pause"
+        );
+        assert_eq!(login_row("wait", "", "").display_title(), editor_tr("Wait"));
+        assert_eq!(
+            login_row("keys", "", "").kind_enum(),
+            EditorLoginStepKind::Keys
+        );
+        assert_eq!(
+            login_row("wait", "", "").kind_enum(),
+            EditorLoginStepKind::Wait
+        );
+    }
+
+    // ---- login script ------------------------------------------------------
+
+    #[test]
+    fn login_step_kind_and_actions_map_to_the_host_surface() {
+        use EditorLoginStepKind as K;
+        assert_eq!(K::from_text("keys"), K::Keys);
+        assert_eq!(K::from_text("wait"), K::Wait);
+        assert_eq!(K::from_text(" WAIT "), K::Wait);
+        assert_eq!(K::from_text(""), K::Keys);
+        assert_eq!(K::from_text("bogus"), K::Keys);
+        assert_eq!(K::default(), K::Keys);
+        assert_eq!(K::Keys.id(), "keys");
+        assert_eq!(K::Wait.id(), "wait");
+        assert_eq!(K::Keys.label(), "Keys");
+        assert_eq!(K::Wait.label(), "Wait");
+        assert_eq!(K::Keys.add_title(), "Add Keys");
+        assert_eq!(K::Wait.add_title(), "Add Wait");
+        assert_eq!(K::Keys.edit_title(), "Edit Keys");
+        assert_eq!(K::Wait.edit_title(), "Edit Wait");
+        assert_eq!(
+            K::Keys.add_action(),
+            call("add_editor_login_step", vec![HostArg::Str("keys".into())])
+        );
+        assert_eq!(
+            K::Wait.add_action(),
+            call("add_editor_login_step", vec![HostArg::Str("wait".into())])
+        );
+        assert_eq!(login_add_action(K::Wait), K::Wait.add_action());
+        assert_eq!(
+            login_select_action(2),
+            call("select_editor_login_step", vec![HostArg::Int(2)])
+        );
+        assert_eq!(
+            login_edit_action(1),
+            call("edit_editor_login_step", vec![HostArg::Int(1)])
+        );
+        assert_eq!(
+            login_duplicate_action(0),
+            call("duplicate_editor_login_step", vec![HostArg::Int(0)])
+        );
+        assert_eq!(
+            login_delete_action(3),
+            call("delete_editor_login_step", vec![HostArg::Int(3)])
+        );
+        assert_eq!(
+            login_move_action(2, 1),
+            call(
+                "move_editor_login_step",
+                vec![HostArg::Int(2), HostArg::Int(1)]
+            )
+        );
+        assert_eq!(
+            login_save_dialog_action(),
+            call("save_editor_login_step", vec![])
+        );
+        assert_eq!(
+            login_cancel_dialog_action(),
+            call("cancel_editor_login_step", vec![])
+        );
+    }
+
+    #[test]
+    fn login_step_move_up_and_down_respect_bounds() {
+        assert_eq!(editor_tr("Move Up"), "上移");
+        assert_eq!(login_move_up_action(0, 3), None);
+        assert_eq!(login_move_up_action(2, 3), Some(login_move_action(2, 1)));
+        assert_eq!(login_move_up_action(-1, 3), None);
+        assert_eq!(login_move_up_action(5, 3), None);
+        assert_eq!(login_move_up_action(0, 0), None);
+
+        assert_eq!(login_move_down_action(0, 3), Some(login_move_action(0, 1)));
+        assert_eq!(login_move_down_action(2, 3), None);
+        assert_eq!(login_move_down_action(-1, 3), None);
+        assert_eq!(login_move_down_action(0, 1), None);
+        assert_eq!(login_move_down_action(0, 0), None);
+
+        let mut view = advanced_view();
+        view.login_step_kind_text = "wait".to_owned();
+        view.login_step_millis_text = "500".to_owned();
+        let state = opened_state(&view);
+        assert_eq!(view.selected_login_step().map(|(index, _)| index), Some(1));
+        assert_eq!(view.login_steps.len(), 2);
+        assert_eq!(state.login_step_block(&view), None);
+    }
+
+    #[test]
+    fn login_step_dialog_save_actions_sync_the_active_kind_only() {
+        let mut view = advanced_view();
+        view.login_step_kind_text = "keys".to_owned();
+        let mut state = opened_state(&view);
+        state.login.name = " Bootstrap ".to_owned();
+        state.login.keys = "cd /opt{Enter}".to_owned();
+        state.login.millis = "999".to_owned();
+        let actions = state.login_step_save_actions(&view);
+        let methods: Vec<&str> = actions.iter().map(|a| method_and_args(a).0).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "update_editor_login_step_name",
+                "update_editor_login_step_keys",
+                "save_editor_login_step",
+            ]
+        );
+        assert_eq!(
+            method_and_args(&actions[0]).1,
+            &[HostArg::Str(" Bootstrap ".to_owned())]
+        );
+        assert_eq!(
+            method_and_args(&actions[1]).1,
+            &[HostArg::Str("cd /opt{Enter}".to_owned())]
+        );
+        assert!(method_and_args(&actions[2]).1.is_empty());
+
+        // The keys buffer is NOT replaced by the projection's tokens text etc.
+        view.login_step_kind_text = "wait".to_owned();
+        state.login.millis = "1500".to_owned();
+        let actions = state.login_step_save_actions(&view);
+        let methods: Vec<&str> = actions.iter().map(|a| method_and_args(a).0).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "update_editor_login_step_name",
+                "update_editor_login_step_millis",
+                "save_editor_login_step",
+            ]
+        );
+        assert_eq!(
+            method_and_args(&actions[1]).1,
+            &[HostArg::Str("1500".to_owned())]
+        );
+    }
+
+    #[test]
+    fn login_step_dialog_validation_checks_keys_and_wait_millis() {
+        let mut view = advanced_view();
+        view.login_step_kind_text = "keys".to_owned();
+        view.login_step_keys_text = "sudo -i{Enter}".to_owned();
+        let mut state = opened_state(&view);
+        assert_eq!(state.login_step_block(&view), None);
+        state.login.keys = "   ".to_owned();
+        assert_eq!(
+            state.login_step_block(&view),
+            Some(EditorLoginStepBlock::KeysRequired)
+        );
+        state.login.keys = "x".to_owned();
+        assert_eq!(state.login_step_block(&view), None);
+        // Name is optional; whitespace-only keys are rejected.
+        state.login.name = "  ".to_owned();
+        state.login.keys = "\t\n".to_owned();
+        assert_eq!(
+            state.login_step_block(&view),
+            Some(EditorLoginStepBlock::KeysRequired)
+        );
+
+        view.login_step_kind_text = "wait".to_owned();
+        for bad in ["", "   ", "abc", "12ms", "-5", "1.5"] {
+            state.login.millis = bad.to_owned();
+            assert_eq!(
+                state.login_step_block(&view),
+                Some(EditorLoginStepBlock::MillisInvalid),
+                "wait {bad:?}"
+            );
+        }
+        for good in ["0", "500", " 1500 "] {
+            state.login.millis = good.to_owned();
+            assert_eq!(state.login_step_block(&view), None, "wait {good:?}");
+            assert!(parse_login_millis(good).is_some());
+        }
+        assert_eq!(parse_login_millis(""), None);
+        assert_eq!(parse_login_millis("abc"), None);
+        assert_eq!(parse_login_millis("500"), Some(500));
+        assert!(!EditorLoginStepBlock::KeysRequired.message().is_empty());
+        assert!(!EditorLoginStepBlock::MillisInvalid.message().is_empty());
+    }
+
+    // ---- appearance / tri-state -------------------------------------------
+
+    #[test]
+    fn tri_state_fields_classify_kinds_and_values() {
+        let choice = tri_state(
+            KEY_COLOR_SCHEME,
+            "Color scheme",
+            "choice",
+            "inherit",
+            "gTerm Default",
+            &["gTerm Default", "Solarized Dark"],
+            1,
+        );
+        assert!(choice.is_choice());
+        assert!(!choice.accepts_text());
+        assert!(!choice.is_explicit());
+        assert_eq!(choice.state_label(), "Inherited");
+        assert_eq!(choice.display_value(), "Solarized Dark");
+        assert_eq!(choice.selected_option_label(), Some("Solarized Dark"));
+        let mut broken = choice.clone();
+        broken.selected = -1;
+        assert_eq!(broken.display_value(), "gTerm Default");
+        broken.selected = 9;
+        assert_eq!(broken.display_value(), "gTerm Default");
+
+        let number = tri_state(
+            "appearance.font_size",
+            "Font size",
+            "number",
+            "explicit",
+            "14",
+            &[],
+            -1,
+        );
+        assert!(number.accepts_text());
+        assert!(!number.is_choice());
+        assert!(number.is_explicit());
+        assert_eq!(number.state_label(), "Explicit");
+        assert_eq!(number.display_value(), "14");
+        assert!(tri_state("x", "", "text", "inherit", "v", &[], -1).accepts_text());
+        assert!(tri_state("x", "", "hex", "inherit", "#fff", &[], -1).accepts_text());
+        assert!(!tri_state("x", "", "toggle", "inherit", "true", &[], -1).accepts_text());
+    }
+
+    #[test]
+    fn theme_value_filters_keep_digits_hex_and_single_line_text() {
+        assert_eq!(filter_theme_input("number", "14px"), "14");
+        assert_eq!(filter_theme_input("number", " -5 "), "5");
+        assert_eq!(filter_theme_input("hex", "#ff00aa!"), "#ff00aa");
+        assert_eq!(filter_theme_input("hex", "ff gg 00"), "ff00");
+        assert_eq!(filter_theme_input("text", "a\r\nb\tc"), "abc");
+        assert_eq!(
+            filter_theme_input("text", "C:\\icons\\edge.png"),
+            "C:\\icons\\edge.png"
+        );
+        assert_eq!(filter_theme_input("choice", "anything"), "anything");
+    }
+
+    #[test]
+    fn tri_state_choice_actions_use_scheme_and_font_calls_then_generic_update() {
+        let scheme = tri_state(
+            KEY_COLOR_SCHEME,
+            "Color scheme",
+            "choice",
+            "inherit",
+            "gTerm Default",
+            &["gTerm Default", "Solarized Dark"],
+            0,
+        );
+        assert_eq!(
+            tri_state_choice_action(&scheme, 1),
+            Some(call("select_editor_scheme_index", vec![HostArg::Int(1)]))
+        );
+        assert_eq!(tri_state_choice_action(&scheme, 2), None);
+        assert_eq!(tri_state_choice_action(&scheme, -1), None);
+
+        let font = tri_state(
+            KEY_FONT_FAMILY,
+            "Font family",
+            "choice",
+            "explicit",
+            "DejaVu Sans Mono",
+            &["DejaVu Sans Mono", "Consolas"],
+            0,
+        );
+        assert_eq!(
+            tri_state_choice_action(&font, 1),
+            Some(call("select_editor_font_index", vec![HostArg::Int(1)]))
+        );
+
+        let other = tri_state(
+            "appearance.other_choice",
+            "Other",
+            "choice",
+            "inherit",
+            "A",
+            &["A", "B"],
+            0,
+        );
+        assert_eq!(
+            tri_state_choice_action(&other, 1),
+            Some(call(
+                "update_editor_theme_field",
+                vec![
+                    HostArg::Str("appearance.other_choice".into()),
+                    HostArg::Str("B".into())
+                ]
+            ))
+        );
+
+        let empty = tri_state("x", "x", "choice", "inherit", "", &[], -1);
+        assert_eq!(tri_state_choice_action(&empty, 0), None);
+    }
+
+    #[test]
+    fn cycle_choice_index_wraps_in_both_directions() {
+        let field = tri_state(
+            KEY_COLOR_SCHEME,
+            "Color scheme",
+            "choice",
+            "inherit",
+            "",
+            &["A", "B", "C"],
+            0,
+        );
+        assert_eq!(cycle_choice_index(&field, 1), Some(1));
+        assert_eq!(cycle_choice_index(&field, -1), Some(2));
+        let mut last = field.clone();
+        last.selected = 2;
+        assert_eq!(cycle_choice_index(&last, 1), Some(0));
+        assert_eq!(cycle_choice_index(&last, -1), Some(1));
+        let mut unset = field.clone();
+        unset.selected = -1;
+        assert_eq!(cycle_choice_index(&unset, 1), Some(0));
+        assert_eq!(cycle_choice_index(&unset, -1), Some(2));
+        let mut stale = field.clone();
+        stale.selected = 9;
+        assert_eq!(cycle_choice_index(&stale, 1), Some(0));
+        assert_eq!(cycle_choice_index(&stale, -1), Some(2));
+        let empty = tri_state("x", "x", "choice", "inherit", "", &[], -1);
+        assert_eq!(cycle_choice_index(&empty, 1), None);
+        assert_eq!(tri_state_cycle_action(&empty, 1), None);
+
+        // Color scheme cycles through the dedicated Host call.
+        assert_eq!(
+            tri_state_cycle_action(&field, 1),
+            Some(call("select_editor_scheme_index", vec![HostArg::Int(1)]))
+        );
+        assert_eq!(
+            tri_state_cycle_action(&field, -1),
+            Some(call("select_editor_scheme_index", vec![HostArg::Int(2)]))
+        );
+    }
+
+    #[test]
+    fn tri_state_toggle_action_uses_inherit_explicit_and_choice_selection() {
+        // Explicit -> Inherit via the generic field action.
+        let explicit = tri_state(
+            "appearance.font_size",
+            "Font size",
+            "number",
+            "explicit",
+            "14",
+            &[],
+            -1,
+        );
+        assert_eq!(
+            tri_state_toggle_action(&explicit),
+            call(
+                "editor_theme_field_action",
+                vec![
+                    HostArg::Str("appearance.font_size".into()),
+                    HostArg::Str("inherit".into())
+                ]
+            )
+        );
+        // Inherited text row -> Explicit via the generic field action.
+        let inherited = tri_state(
+            "appearance.font_size",
+            "Font size",
+            "number",
+            "inherit",
+            "14",
+            &[],
+            -1,
+        );
+        assert_eq!(
+            tri_state_toggle_action(&inherited),
+            call(
+                "editor_theme_field_action",
+                vec![
+                    HostArg::Str("appearance.font_size".into()),
+                    HostArg::Str("explicit".into())
+                ]
+            )
+        );
+        // Inherited color scheme -> select the current scheme index (never the
+        // display label as a scheme id).
+        let scheme = tri_state(
+            KEY_COLOR_SCHEME,
+            "Color scheme",
+            "choice",
+            "inherit",
+            "Solarized Dark",
+            &["gTerm Default", "Solarized Dark"],
+            1,
+        );
+        assert_eq!(
+            tri_state_toggle_action(&scheme),
+            call("select_editor_scheme_index", vec![HostArg::Int(1)])
+        );
+        // Explicit scheme -> back to Inherit.
+        let explicit_scheme = tri_state(
+            KEY_COLOR_SCHEME,
+            "Color scheme",
+            "choice",
+            "explicit",
+            "solarized-dark",
+            &["gTerm Default", "Solarized Dark"],
+            1,
+        );
+        assert_eq!(
+            tri_state_toggle_action(&explicit_scheme),
+            call(
+                "editor_theme_field_action",
+                vec![
+                    HostArg::Str(KEY_COLOR_SCHEME.into()),
+                    HostArg::Str("inherit".into())
+                ]
+            )
+        );
+        // Inherited font -> dedicated font preset call.
+        let font = tri_state(
+            KEY_FONT_FAMILY,
+            "Font family",
+            "choice",
+            "inherit",
+            "Consolas",
+            &["DejaVu Sans Mono", "Consolas"],
+            1,
+        );
+        assert_eq!(
+            tri_state_toggle_action(&font),
+            call("select_editor_font_index", vec![HostArg::Int(1)])
+        );
+    }
+
+    #[test]
+    fn theme_text_typing_and_actions_send_full_values_keyed_by_field() {
+        let mut view = advanced_view();
+        view.section_text = "terminal-style".to_owned();
+        let key = "appearance.font_size";
+        view.appearance_fields
+            .iter_mut()
+            .find(|field| field.key == key)
+            .unwrap()
+            .state = "inherit".to_owned();
+        view.appearance_fields
+            .iter_mut()
+            .find(|field| field.key == key)
+            .unwrap()
+            .value = "14".to_owned();
+        view.selected_tunnel = 0;
+        let mut state = opened_state(&view);
+        // General -> Appearance focus via direct set.
+        state.set_focus(&view, EditorFocus::ThemeText(key.to_owned()));
+        assert_eq!(state.theme_text_value(&view, key), "14");
+        // Typing "x" in a number field is filtered out and sends nothing.
+        assert!(!state.append_to_focus(&view, "x"));
+        // Digits append to the local draft and the full new value is sent.
+        assert!(state.append_to_focus(&view, "2"));
+        assert_eq!(state.theme_text_value(&view, key), "142");
+        assert_eq!(
+            state.focus_edit_action(&view),
+            Some(call(
+                "update_editor_theme_field",
+                vec![HostArg::Str(key.into()), HostArg::Str("142".into())]
+            ))
+        );
+        // A late Host echo must not roll the local draft back.
+        let mut echo = view.clone();
+        echo.appearance_fields
+            .iter_mut()
+            .find(|field| field.key == key)
+            .unwrap()
+            .value = "14".to_owned();
+        state.sync(&echo);
+        assert_eq!(state.theme_text_value(&echo, key), "142");
+        assert!(state.backspace_focus(&echo));
+        assert_eq!(state.theme_text_value(&echo, key), "14");
+        // Moving focus drops the draft; projection value shows again.
+        state.set_focus(&echo, EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned()));
+        assert!(state.theme_text.is_none());
+        assert_eq!(state.theme_text_value(&echo, key), "14");
+        assert_eq!(state.focus_edit_action(&echo), None);
+
+        // Hex / text kinds. The advanced view already has an inherited
+        // fallback-font row; give it a resolved value for this check.
+        view.appearance_fields
+            .iter_mut()
+            .find(|field| field.key == "appearance.backup_font")
+            .unwrap()
+            .value = "C:\\old.ttf".to_owned();
+        view.appearance_fields.push(tri_state(
+            "appearance.accent",
+            "Accent",
+            "hex",
+            "inherit",
+            "#112233",
+            &[],
+            -1,
+        ));
+        state.set_focus(
+            &view,
+            EditorFocus::ThemeText("appearance.backup_font".into()),
+        );
+        assert!(state.append_to_focus(&view, " \r\nX"));
+        assert_eq!(
+            state.theme_text_value(&view, "appearance.backup_font"),
+            "C:\\old.ttf X"
+        );
+        state.set_focus(&view, EditorFocus::ThemeText("appearance.accent".into()));
+        assert!(state.append_to_focus(&view, "zzFF!"));
+        assert_eq!(
+            state.theme_text_value(&view, "appearance.accent"),
+            "#112233FF"
+        );
+        // Only the focused row's draft changes.
+        assert_eq!(
+            state.theme_text_value(&view, "appearance.backup_font"),
+            "C:\\old.ttf"
+        );
+        assert_eq!(
+            theme_text_update_action("appearance.backup_font", "x"),
+            call(
+                "update_editor_theme_field",
+                vec![
+                    HostArg::Str("appearance.backup_font".into()),
+                    HostArg::Str("x".into())
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn appearance_helpers_and_reset_action() {
+        let view = advanced_view();
+        assert!(view.appearance_has_scheme_field());
+        assert_eq!(
+            view.theme_field(KEY_COLOR_SCHEME).map(|f| f.label.as_str()),
+            Some("Color scheme")
+        );
+        assert_eq!(
+            view.theme_field("terminal.scrollback_lines")
+                .map(|f| f.kind.as_str()),
+            Some("number")
+        );
+        assert_eq!(view.theme_field("missing"), None);
+        assert_eq!(view.all_theme_fields().count(), 6);
+        assert_eq!(
+            reset_all_theme_action(),
+            call("reset_all_editor_theme", vec![])
+        );
+        assert_eq!(
+            theme_text_update_action("appearance.font_size", "16"),
+            call(
+                "update_editor_theme_field",
+                vec![
+                    HostArg::Str("appearance.font_size".into()),
+                    HostArg::Str("16".into())
+                ]
+            )
+        );
+        assert!(theme_source_label(&view.appearance_fields[0]).contains(editor_tr("Global")));
+        assert_eq!(
+            theme_source_label(&view.appearance_fields[1]),
+            editor_tr("Override for this session")
+        );
+        let mut folder = view.appearance_fields[0].clone();
+        folder.source_kind = "folder".to_owned();
+        folder.source_param = "Ops".to_owned();
+        assert!(theme_source_label(&folder).contains("Ops"));
+        assert!(theme_source_label(&folder)
+            .contains(editor_tr("Folder «{0}»").split("{0}").next().unwrap_or("")));
+        // Every known tri-state label / hint is localized; unknown data stays.
+        assert!(!editor_theme_label("Color scheme").is_empty());
+        assert_eq!(editor_theme_label("Custom Host label"), "Custom Host label");
+        assert_eq!(editor_theme_hint("Per session"), editor_tr("Per session"));
+        assert_eq!(editor_theme_hint("Custom hint"), "Custom hint");
+    }
+
+    #[test]
+    fn icon_actions_reset_and_notes_use_host_methods() {
+        assert_eq!(
+            icon_index_action(0),
+            Some(call("update_editor_icon_index", vec![HostArg::Int(0)]))
+        );
+        assert_eq!(
+            icon_index_action(3),
+            Some(call("update_editor_icon_index", vec![HostArg::Int(3)]))
+        );
+        assert_eq!(icon_index_action(4), None);
+        assert_eq!(icon_index_action(-1), None);
+        assert_eq!(icon_reset_action(), call("reset_editor_icon", vec![]));
+        assert_eq!(
+            icon_custom_action("C:\\icons\\edge.png"),
+            call(
+                "update_editor_icon_custom",
+                vec![HostArg::Str("C:\\icons\\edge.png".into())]
+            )
+        );
+        assert_eq!(
+            notes_action("Primary database"),
+            call(
+                "update_editor_notes",
+                vec![HostArg::Str("Primary database".into())]
+            )
+        );
+        assert_eq!(icon_option_label(0), "Default");
+        assert_eq!(icon_option_label(1), "Preset · Server");
+        assert_eq!(icon_option_label(2), "Preset · Database");
+        assert_eq!(icon_option_label(3), "Custom image");
+        assert_eq!(icon_option_label(9), "Default");
+        // Icon Browse opens the native picker in the Shell process and sends
+        // the picked path through the existing Host `update_editor_icon_custom`
+        // ui_call; no `request_editor_icon_browse` call is needed (that Host
+        // flag is only polled by the Slint shell). Enabled only for Custom
+        // image (index 3), when the picker exists on this target, and while no
+        // save is in flight.
+        assert_eq!(icon_browse_enabled(false, 3), icon_picker::AVAILABLE);
+        assert!(!icon_browse_enabled(true, 3));
+        for index in [0, 1, 2, -1, 4] {
+            assert!(!icon_browse_enabled(false, index));
+        }
+        // The chosen path reuses the exact Host custom-icon update.
+        assert_eq!(
+            icon_custom_action("C:\\icons\\picked.png"),
+            call(
+                "update_editor_icon_custom",
+                vec![HostArg::Str("C:\\icons\\picked.png".into())]
+            )
+        );
+    }
+
+    // ---- buffers: notes / icon / dialogs / theme ---------------------------
+
+    #[test]
+    fn notes_and_icon_custom_buffers_initialize_keep_typing_and_clear() {
+        let mut view = advanced_view();
+        view.section_text = "terminal-style".to_owned();
+        view.icon_index = 3;
+        view.icon_custom_text = "C:\\icons\\old.png".to_owned();
+        view.notes_text = "old note".to_owned();
+        let mut state = SessionEditorState::default();
+        state.sync(&view);
+        assert_eq!(state.notes, "old note");
+        assert_eq!(state.icon_custom, "C:\\icons\\old.png");
+        assert_eq!(
+            state.focus,
+            EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned())
+        );
+
+        // Late Host echoes cannot roll notes / icon path typing back.
+        state.set_focus(&view, EditorFocus::Notes);
+        assert!(state.append_to_focus(&view, " + more"));
+        assert_eq!(state.notes, "old note + more");
+        assert_eq!(
+            state.focus_edit_action(&view),
+            Some(notes_action("old note + more"))
+        );
+        let mut echo = view.clone();
+        echo.notes_text = "old".to_owned();
+        state.sync(&echo);
+        assert_eq!(state.notes, "old note + more");
+        assert!(state.backspace_focus(&echo));
+        assert_eq!(state.notes, "old note + mor");
+
+        // Icon custom path only accepts input while the Host index is 3.
+        echo.icon_index = 1;
+        state.sync(&echo);
+        assert!(
+            state.icon_custom.is_empty(),
+            "leaving Custom image clears the path buffer"
+        );
+        state.set_focus(&echo, EditorFocus::Notes);
+        state.set_focus(&echo, EditorFocus::IconCustom); // invalid in preset -> normalize? set_focus is raw
+        assert!(!state.append_to_focus(&echo, "x"));
+        echo.icon_index = 3;
+        echo.icon_custom_text = String::new();
+        state.sync(&echo);
+        // Entering Custom image starts from the Host projection (empty here).
+        assert!(state.icon_custom.is_empty());
+        state.set_focus(&echo, EditorFocus::IconCustom);
+        assert!(state.append_to_focus(&echo, "C:\\icons\\new.png"));
+        assert_eq!(state.icon_custom, "C:\\icons\\new.png");
+        assert_eq!(
+            state.focus_edit_action(&echo),
+            Some(icon_custom_action("C:\\icons\\new.png"))
+        );
+
+        // Closing the modal clears notes and the custom path too.
+        let mut closed = echo.clone();
+        closed.visible = false;
+        state.sync(&closed);
+        assert!(state.notes.is_empty());
+        assert!(state.icon_custom.is_empty());
+    }
+
+    #[test]
+    fn login_step_buffers_initialize_on_open_keep_typing_and_clear_on_close() {
+        let mut view = advanced_view();
+        view.section_text = "login-script".to_owned();
+        view.login_step_dialog_visible = true;
+        view.login_step_kind_text = "wait".to_owned();
+        view.login_step_name_text = "Delay".to_owned();
+        view.login_step_keys_text = "unused".to_owned();
+        view.login_step_millis_text = "1500".to_owned();
+        let mut state = SessionEditorState::default();
+        state.sync(&view);
+        assert_eq!(state.login.name, "Delay");
+        assert_eq!(state.login.keys, "unused");
+        assert_eq!(state.login.millis, "1500");
+        assert_eq!(state.focus, EditorFocus::Login(EditorLoginStepField::Name));
+
+        // Type in millis: only digits reach the buffer, max 9.
+        state.set_focus(&view, EditorFocus::Login(EditorLoginStepField::Millis));
+        assert!(!state.append_to_focus(&view, "abc"));
+        assert!(state.append_to_focus(&view, "0x"));
+        assert_eq!(state.login.millis, "15000");
+        assert!(state.backspace_focus(&view));
+        assert_eq!(state.login.millis, "1500");
+        // A late projection echo of an older millis cannot roll it back.
+        let mut echo = view.clone();
+        echo.login_step_millis_text = "15".to_owned();
+        state.sync(&echo);
+        assert_eq!(state.login.millis, "1500");
+
+        // Name accepts single-line text; pasted control chars are dropped.
+        state.set_focus(&echo, EditorFocus::Login(EditorLoginStepField::Name));
+        assert!(state.append_to_focus(&echo, " X\r\nY"));
+        assert_eq!(state.login.name, "Delay XY");
+        assert_eq!(
+            state.focus_edit_action(&echo),
+            Some(call(
+                "update_editor_login_step_name",
+                vec![HostArg::Str("Delay XY".into())]
+            ))
+        );
+
+        // Host closes the dialog: buffers are dropped.
+        view.login_step_dialog_visible = false;
+        state.sync(&view);
+        assert_eq!(state.login, LoginStepBuffers::default());
+        assert_eq!(state.focus, EditorFocus::None);
+
+        // Reopening re-initializes from the new projection.
+        let mut reopened = view.clone();
+        reopened.login_step_dialog_visible = true;
+        reopened.login_step_kind_text = "keys".to_owned();
+        reopened.login_step_name_text = String::new();
+        reopened.login_step_keys_text = "sudo -i{Enter}".to_owned();
+        state.sync(&reopened);
+        assert_eq!(state.login.name, "");
+        assert_eq!(state.login.keys, "sudo -i{Enter}");
+        assert_eq!(state.focus, EditorFocus::Login(EditorLoginStepField::Name));
+    }
+
+    #[test]
+    fn tunnel_buffers_initialize_on_open_filter_ports_and_clear_on_close() {
+        let mut view = advanced_view();
+        view.section_text = "tunnels".to_owned();
+        view.tunnel_dialog_visible = true;
+        view.tunnel_dialog_kind_text = "local".to_owned();
+        view.tunnel_name_text = "Postgres".to_owned();
+        view.tunnel_dialog_bind_host_text = "127.0.0.1".to_owned();
+        view.tunnel_dialog_bind_port_text = "5432".to_owned();
+        view.tunnel_dialog_target_host_text = "db".to_owned();
+        view.tunnel_dialog_target_port_text = "5432".to_owned();
+        let mut state = SessionEditorState::default();
+        state.sync(&view);
+        assert_eq!(state.tunnel.name, "Postgres");
+        assert_eq!(state.tunnel.bind_host, "127.0.0.1");
+        assert_eq!(state.tunnel.bind_port, "5432");
+        assert_eq!(state.tunnel.target_host, "db");
+        assert_eq!(state.tunnel.target_port, "5432");
+        assert_eq!(state.focus, EditorFocus::Tunnel(EditorTunnelField::Name));
+
+        // Bind port filters non-digits and caps at 5 digits.
+        state.set_focus(&view, EditorFocus::Tunnel(EditorTunnelField::BindPort));
+        state.tunnel.bind_port.clear();
+        assert!(!state.append_to_focus(&view, "abc"));
+        assert!(state.append_to_focus(&view, "6553512"));
+        assert_eq!(state.tunnel.bind_port, "65535");
+        assert_eq!(
+            state.focus_edit_action(&view),
+            Some(call(
+                "update_editor_tunnel_dialog_bind_port",
+                vec![HostArg::Str("65535".into())]
+            ))
+        );
+        assert!(state.backspace_focus(&view));
+        assert_eq!(state.tunnel.bind_port, "6553");
+
+        // Late echo cannot roll back a typed target host.
+        state.set_focus(&view, EditorFocus::Tunnel(EditorTunnelField::TargetHost));
+        assert!(state.append_to_focus(&view, ".internal"));
+        let mut echo = view.clone();
+        echo.tunnel_dialog_target_host_text = "db".to_owned();
+        state.sync(&echo);
+        assert_eq!(state.tunnel.target_host, "db.internal");
+        assert_eq!(
+            state.focus_edit_action(&echo),
+            Some(call(
+                "update_editor_tunnel_dialog_target_host",
+                vec![HostArg::Str("db.internal".into())]
+            ))
+        );
+
+        // Toggles / kind do not accept text or backspace.
+        state.set_focus(&echo, EditorFocus::Tunnel(EditorTunnelField::Kind));
+        assert!(!state.append_to_focus(&echo, "x"));
+        assert!(!state.backspace_focus(&echo));
+        state.set_focus(&echo, EditorFocus::Tunnel(EditorTunnelField::Enabled));
+        assert!(!state.append_to_focus(&echo, "x"));
+        assert!(!state.backspace_focus(&echo));
+        assert_eq!(state.focus_edit_action(&echo), None);
+
+        // Host closes the dialog: buffers and focus drop.
+        view.tunnel_dialog_visible = false;
+        state.sync(&view);
+        assert_eq!(state.tunnel, TunnelBuffers::default());
+        assert_eq!(state.focus, EditorFocus::None);
+
+        // Reopening re-initializes from projection.
+        let mut reopened = view.clone();
+        reopened.tunnel_dialog_visible = true;
+        reopened.tunnel_name_text = "Web".to_owned();
+        reopened.tunnel_dialog_kind_text = "dynamic".to_owned();
+        reopened.tunnel_dialog_bind_port_text = "1080".to_owned();
+        reopened.tunnel_dialog_target_host_text = "ignored".to_owned();
+        state.sync(&reopened);
+        assert_eq!(state.tunnel.name, "Web");
+        assert_eq!(state.tunnel.bind_port, "1080");
+        assert_eq!(state.focus, EditorFocus::Tunnel(EditorTunnelField::Name));
+    }
+
+    #[test]
+    fn closed_modal_clears_all_advanced_buffers_and_dialog_errors() {
+        let mut view = advanced_view();
+        view.section_text = "tunnels".to_owned();
+        view.tunnel_dialog_visible = true;
+        let mut state = SessionEditorState::default();
+        state.sync(&view);
+        state.notes = "note".to_owned();
+        state.icon_custom = "path".to_owned();
+        state.login.name = "hidden".to_owned();
+        state.login.keys = "secret-keys".to_owned();
+        state.tunnel.name = "T".to_owned();
+        state.theme_text = Some(ThemeTextDraft {
+            key: "k".to_owned(),
+            value: "v".to_owned(),
+        });
+        state.dialog_error = Some("boom".to_owned());
+        state.dialog_status_baseline = Some("baseline".to_owned());
+        state.begin_save_and_connect("Ready", Instant::now());
+
+        let mut closed = view.clone();
+        closed.visible = false;
+        state.sync(&closed);
+        assert!(state.notes.is_empty());
+        assert!(state.icon_custom.is_empty());
+        assert_eq!(state.login, LoginStepBuffers::default());
+        assert_eq!(state.tunnel, TunnelBuffers::default());
+        assert_eq!(state.theme_text, None);
+        assert_eq!(state.focus, EditorFocus::None);
+        assert_eq!(state.dialog_error, None);
+        assert_eq!(state.dialog_status_baseline, None);
+        assert!(!state.save_pending);
+        assert_eq!(state.save_mode, EditorSaveMode::Save);
+    }
+
+    #[test]
+    fn state_debug_redacts_login_keys_as_well_as_secrets() {
+        let mut view = advanced_view();
+        view.section_text = "login-script".to_owned();
+        view.login_step_dialog_visible = true;
+        let mut state = opened_state(&view);
+        state.password = "hunter2-super-secret".to_owned();
+        state.passphrase = "key-passphrase-secret".to_owned();
+        state.login.keys = "echo top-secret-login-key".to_owned();
+        let debug = format!("{state:?}");
+        assert!(!debug.contains("hunter2-super-secret"));
+        assert!(!debug.contains("key-passphrase-secret"));
+        assert!(!debug.contains("top-secret-login-key"));
+        assert!(debug.contains(&format!(
+            "[redacted; {} chars]",
+            state.login.keys.chars().count()
+        )));
+        assert!(debug.contains("notes") || debug.contains("focus"));
+    }
+
+    // ---- save pending / save & connect -------------------------------------
+
+    #[test]
+    fn save_and_connect_pending_modes_and_error_prefixes() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        let now = Instant::now();
+        state.begin_save_and_connect("Ready", now);
+        assert!(state.save_pending);
+        assert_eq!(state.save_mode, EditorSaveMode::SaveAndConnect);
+        assert_eq!(state.save_started, Some(now));
+        assert_eq!(state.save_error, None);
+        assert_eq!(
+            EditorSaveMode::SaveAndConnect.error_prefix(),
+            "save_editor_and_connect"
+        );
+        assert_eq!(
+            EditorSaveMode::Save.error_prefix(),
+            "save_editor_to_saved_session"
+        );
+        assert_eq!(
+            EditorSaveMode::SaveAndConnect.pending_label(),
+            "Saving and connecting…"
+        );
+        assert_eq!(EditorSaveMode::Save.pending_label(), "Saving…");
+
+        // The Save error prefix is not attributed to a Save & Connect pending.
+        state.observe_status(
+            "save_editor_to_saved_session: wrong call",
+            now + Duration::from_millis(50),
+        );
+        assert!(state.save_pending);
+        assert_eq!(state.save_error, None);
+        state.observe_status(
+            "save_editor_and_connect: editor host must not be empty",
+            now + Duration::from_millis(100),
+        );
+        assert!(!state.save_pending);
+        assert_eq!(
+            state.save_error.as_deref(),
+            Some("Could not save the session: editor host must not be empty")
+        );
+
+        // Timeout still resolves Save & Connect without closing the modal.
+        let retry = now + Duration::from_secs(1);
+        state.begin_save_and_connect("Ready", retry);
+        state.observe_status("Ready", retry + SAVE_TIMEOUT);
+        assert!(!state.save_pending);
+        assert_eq!(state.save_error.as_deref(), Some(SAVE_TIMEOUT_MESSAGE));
+
+        // A Save pending ignores the connect prefix and honours its own.
+        state.begin_save("Ready", retry + SAVE_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(state.save_mode, EditorSaveMode::Save);
+        let base = retry + SAVE_TIMEOUT + Duration::from_secs(1);
+        state.observe_status(
+            "save_editor_and_connect: nope",
+            base + Duration::from_millis(10),
+        );
+        assert!(state.save_pending);
+        state.observe_status(
+            "save_editor_to_saved_session: disk full",
+            base + Duration::from_millis(20),
+        );
+        assert!(!state.save_pending);
+        assert_eq!(
+            state.save_error.as_deref(),
+            Some("Could not save the session: disk full")
+        );
+    }
+
+    #[test]
+    fn dialog_save_errors_are_captured_for_the_open_subdialog() {
+        let mut view = advanced_view();
+        view.section_text = "login-script".to_owned();
+        view.login_step_dialog_visible = true;
+        view.tunnel_dialog_visible = false;
+        let mut state = opened_state(&view);
+        assert_eq!(state.dialog_error, None);
+        state.note_dialog_save("Ready");
+        // Unrelated status changes do nothing.
+        state.observe_status(
+            "Connected to prod.example.com",
+            Instant::now() + Duration::from_millis(10),
+        );
+        assert!(state.dialog_error.is_none());
+        assert!(state.dialog_status_baseline.is_some());
+        // A fresh login-step worker error is captured.
+        state.observe_status(
+            "save_editor_login_step: editor login step keys must not be empty",
+            Instant::now() + Duration::from_millis(20),
+        );
+        assert_eq!(
+            state.dialog_error.as_deref(),
+            Some("Could not save the session: editor login step keys must not be empty")
+        );
+        assert!(state.dialog_status_baseline.is_none());
+        // The same error text again is still shown until a new action clears it.
+        state.observe_status(
+            "save_editor_login_step: editor login step keys must not be empty",
+            Instant::now() + Duration::from_millis(30),
+        );
+        assert!(state.dialog_error.is_some());
+
+        // Tunnel dialog save errors use the tunnel prefix.
+        view.login_step_dialog_visible = false;
+        view.tunnel_dialog_visible = true;
+        state.sync(&view);
+        state.dialog_error = None;
+        state.note_dialog_save("Ready");
+        state.observe_status(
+            "save_editor_tunnel_dialog: tunnel listen port must be a valid integer between 1 and 65535",
+            Instant::now() + Duration::from_millis(40),
+        );
+        assert_eq!(
+            state.dialog_error.as_deref(),
+            Some(
+                "Could not save the session: tunnel listen port must be a valid integer between 1 and 65535"
+            )
+        );
+        // A baseline equal to the current status is not a fresh failure.
+        state.note_dialog_save("Ready");
+        state.observe_status("Ready", Instant::now() + Duration::from_millis(50));
+        assert!(state.dialog_error.is_none());
+        // Editing clears the stale dialog error.
+        state.dialog_error = Some("old".to_owned());
+        assert!(state.append_to_focus(&view, "x") || true);
+        assert!(state.dialog_error.is_none());
+    }
+
+    // ---- keyboard intent router --------------------------------------------
+
+    fn key_mods(control: bool, alt: bool, shift: bool, platform: bool) -> EditorKeyMods {
+        EditorKeyMods {
+            control,
+            alt,
+            shift,
+            platform,
+        }
+    }
+
+    fn plain() -> EditorKeyMods {
+        key_mods(false, false, false, false)
+    }
+
+    fn intent_for(
+        view: &SessionEditorView,
+        state: &SessionEditorState,
+        key: &str,
+        key_char: Option<&str>,
+    ) -> EditorKeyIntent {
+        editor_key_intent(view, state, key, key_char, false, plain())
+    }
+
+    #[test]
+    fn key_intent_general_typing_tab_enter_escape_and_paste() {
+        let view = edit_view();
+        let state = opened_state(&view);
+        assert_eq!(
+            intent_for(&view, &state, "a", Some("a")),
+            EditorKeyIntent::Append("a".to_owned())
+        );
+        assert_eq!(
+            intent_for(&view, &state, "space", Some(" ")),
+            EditorKeyIntent::Append(" ".to_owned())
+        );
+        assert_eq!(
+            intent_for(&view, &state, "A", None),
+            EditorKeyIntent::Append("A".to_owned())
+        );
+        assert_eq!(
+            intent_for(&view, &state, "backspace", None),
+            EditorKeyIntent::Backspace
+        );
+        assert_eq!(
+            intent_for(&view, &state, "tab", None),
+            EditorKeyIntent::FocusNext
+        );
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "tab",
+                None,
+                false,
+                key_mods(false, false, true, false)
+            ),
+            EditorKeyIntent::FocusPrev
+        );
+        assert_eq!(
+            intent_for(&view, &state, "down", None),
+            EditorKeyIntent::FocusNext
+        );
+        assert_eq!(
+            intent_for(&view, &state, "up", None),
+            EditorKeyIntent::FocusPrev
+        );
+        assert_eq!(
+            intent_for(&view, &state, "enter", Some("\n")),
+            EditorKeyIntent::Save
+        );
+        assert_eq!(
+            intent_for(&view, &state, "return", None),
+            EditorKeyIntent::Save
+        );
+        assert_eq!(
+            intent_for(&view, &state, "escape", None),
+            EditorKeyIntent::CloseRequest
+        );
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "v",
+                Some("v"),
+                false,
+                key_mods(true, false, false, false)
+            ),
+            EditorKeyIntent::Paste
+        );
+        // Named keys are never typed as their names and unknown keys are
+        // swallowed; Delete / Home edit the caret of the focused text input.
+        for key in ["f5", "pageup", "ctrl", "unknown-key"] {
+            assert_eq!(
+                intent_for(&view, &state, key, None),
+                EditorKeyIntent::Ignore,
+                "key {key:?} must not type"
+            );
+        }
+        assert_eq!(
+            intent_for(&view, &state, "delete", None),
+            EditorKeyIntent::DeleteForward
+        );
+        assert_eq!(
+            intent_for(&view, &state, "home", None),
+            EditorKeyIntent::MoveCaret(Motion::Home, false)
+        );
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "x",
+                Some("x"),
+                false,
+                key_mods(true, false, false, false)
+            ),
+            EditorKeyIntent::CutSelection
+        );
+        assert_eq!(
+            intent_for(&view, &state, "x", None),
+            EditorKeyIntent::Append("x".to_owned())
+        );
+    }
+
+    #[test]
+    fn key_intent_hidden_focus_and_list_sections_never_edit_or_leak() {
+        let mut view = edit_view();
+        view.section_text = "authentication".to_owned();
+        view.auth_method_text = "agent".to_owned();
+        let mut state = SessionEditorState::default();
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::None);
+        assert_eq!(
+            intent_for(&view, &state, "a", Some("a")),
+            EditorKeyIntent::Ignore,
+            "agent auth has no text focus: typing must not reach hidden fields"
+        );
+        assert_eq!(
+            intent_for(&view, &state, "backspace", None),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "v",
+                Some("v"),
+                false,
+                key_mods(true, false, false, false)
+            ),
+            EditorKeyIntent::Ignore
+        );
+        // Enter still saves / Esc still closes from any section.
+        assert_eq!(
+            intent_for(&view, &state, "enter", None),
+            EditorKeyIntent::Save
+        );
+        assert_eq!(
+            intent_for(&view, &state, "escape", None),
+            EditorKeyIntent::CloseRequest
+        );
+        // Tab has nowhere to go.
+        assert_eq!(
+            intent_for(&view, &state, "tab", None),
+            EditorKeyIntent::FocusNext
+        );
+        assert_eq!(state.focus, EditorFocus::None);
+
+        // Tunnels list: Up/Down select rows, F2 edits, typing is ignored,
+        // Enter stays Save (not edit), Alt+Up/Down does nothing here.
+        let mut tunnels = advanced_view();
+        tunnels.section_text = "tunnels".to_owned();
+        tunnels.tunnel_dialog_visible = false;
+        let tstate = opened_state(&tunnels);
+        assert_eq!(
+            intent_for(&tunnels, &tstate, "down", None),
+            EditorKeyIntent::MoveList(1)
+        );
+        assert_eq!(
+            intent_for(&tunnels, &tstate, "up", None),
+            EditorKeyIntent::MoveList(-1)
+        );
+        assert_eq!(
+            intent_for(&tunnels, &tstate, "f2", None),
+            EditorKeyIntent::EditSelected
+        );
+        assert_eq!(
+            intent_for(&tunnels, &tstate, "enter", None),
+            EditorKeyIntent::Save
+        );
+        assert_eq!(
+            intent_for(&tunnels, &tstate, "a", Some("a")),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            editor_key_intent(
+                &tunnels,
+                &tstate,
+                "up",
+                None,
+                false,
+                key_mods(false, true, false, false)
+            ),
+            EditorKeyIntent::Ignore
+        );
+
+        // Login Script list: Up/Down select, F2 edits, Alt+Up/Down reorders,
+        // typing ignored, Enter stays Save.
+        let mut login = advanced_view();
+        login.section_text = "login-script".to_owned();
+        login.login_step_dialog_visible = false;
+        let lstate = opened_state(&login);
+        assert_eq!(
+            intent_for(&login, &lstate, "down", None),
+            EditorKeyIntent::MoveList(1)
+        );
+        assert_eq!(
+            intent_for(&login, &lstate, "f2", None),
+            EditorKeyIntent::EditSelected
+        );
+        assert_eq!(
+            intent_for(&login, &lstate, "enter", None),
+            EditorKeyIntent::Save
+        );
+        assert_eq!(
+            intent_for(&login, &lstate, "x", Some("x")),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            editor_key_intent(
+                &login,
+                &lstate,
+                "up",
+                None,
+                false,
+                key_mods(false, true, false, false)
+            ),
+            EditorKeyIntent::MoveSelected(-1)
+        );
+        assert_eq!(
+            editor_key_intent(
+                &login,
+                &lstate,
+                "down",
+                None,
+                false,
+                key_mods(false, true, false, false)
+            ),
+            EditorKeyIntent::MoveSelected(1)
+        );
+
+        // Proxy has no text focus: typing is ignored, Escape/Enter still work.
+        let mut proxy = advanced_view();
+        proxy.section_text = "proxy".to_owned();
+        let pstate = opened_state(&proxy);
+        assert_eq!(
+            intent_for(&proxy, &pstate, "x", Some("x")),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent_for(&proxy, &pstate, "enter", None),
+            EditorKeyIntent::Save
+        );
+        assert_eq!(
+            intent_for(&proxy, &pstate, "escape", None),
+            EditorKeyIntent::CloseRequest
+        );
+    }
+
+    #[test]
+    fn key_intent_discard_dialog_never_confirms_and_ignores_enter() {
+        let mut view = edit_view();
+        view.discard_dialog_visible = true;
+        let state = opened_state(&view);
+        assert_eq!(
+            intent_for(&view, &state, "enter", None),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent_for(&view, &state, "return", None),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent_for(&view, &state, "escape", None),
+            EditorKeyIntent::CancelDiscard
+        );
+        assert_eq!(
+            intent_for(&view, &state, "esc", None),
+            EditorKeyIntent::CancelDiscard
+        );
+        assert_eq!(
+            intent_for(&view, &state, "a", Some("a")),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent_for(&view, &state, "tab", None),
+            EditorKeyIntent::Ignore
+        );
+        // A pending save priority does not let Enter confirm Discard either.
+        let mut pending = state.clone();
+        pending.begin_save("Ready", Instant::now());
+        assert_eq!(
+            intent_for(&view, &pending, "escape", None),
+            EditorKeyIntent::CancelDiscard
+        );
+        assert_eq!(
+            intent_for(&view, &pending, "enter", None),
+            EditorKeyIntent::Ignore
+        );
+    }
+
+    #[test]
+    fn key_intent_pending_save_swallows_every_key() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        state.begin_save("Ready", Instant::now());
+        for (key, key_char) in [
+            ("a", Some("a")),
+            ("escape", None),
+            ("enter", None),
+            ("tab", None),
+            ("backspace", None),
+            ("up", None),
+        ] {
+            assert_eq!(
+                intent_for(&view, &state, key, key_char),
+                EditorKeyIntent::Ignore,
+                "pending save must swallow {key:?}"
+            );
+        }
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "v",
+                Some("v"),
+                false,
+                key_mods(true, false, false, false)
+            ),
+            EditorKeyIntent::Ignore
+        );
+    }
+
+    #[test]
+    fn key_intent_tunnel_dialog_owns_keys_and_cycles_kind() {
+        let mut view = advanced_view();
+        view.section_text = "tunnels".to_owned();
+        view.tunnel_dialog_visible = true;
+        view.login_step_dialog_visible = false;
+        view.tunnel_dialog_kind_text = "local".to_owned();
+        let mut state = SessionEditorState::default();
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::Tunnel(EditorTunnelField::Name));
+        // Typing edits the focused name field, not the editor behind it.
+        assert_eq!(
+            intent_for(&view, &state, "x", Some("x")),
+            EditorKeyIntent::Append("x".to_owned())
+        );
+        assert_eq!(
+            intent_for(&view, &state, "backspace", None),
+            EditorKeyIntent::Backspace
+        );
+        assert_eq!(
+            intent_for(&view, &state, "tab", None),
+            EditorKeyIntent::FocusNext
+        );
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "tab",
+                None,
+                false,
+                key_mods(false, false, true, false)
+            ),
+            EditorKeyIntent::FocusPrev
+        );
+        // Escape cancels only the sub-dialog; Enter saves it.
+        assert_eq!(
+            intent_for(&view, &state, "escape", None),
+            EditorKeyIntent::CancelTunnelDialog
+        );
+        assert_eq!(
+            intent_for(&view, &state, "enter", None),
+            EditorKeyIntent::SaveTunnelDialog
+        );
+        assert!(!matches!(
+            intent_for(&view, &state, "enter", None),
+            EditorKeyIntent::Save | EditorKeyIntent::CloseRequest
+        ));
+
+        // Kind focus: Left/Up cycle backwards, Right/Down/Space forwards.
+        state.set_focus(&view, EditorFocus::Tunnel(EditorTunnelField::Kind));
+        for (key, expected) in [
+            ("left", EditorKeyIntent::CycleOption(-1)),
+            ("up", EditorKeyIntent::CycleOption(-1)),
+            ("right", EditorKeyIntent::CycleOption(1)),
+            ("down", EditorKeyIntent::CycleOption(1)),
+            ("space", EditorKeyIntent::CycleOption(1)),
+        ] {
+            assert_eq!(
+                intent_for(&view, &state, key, None),
+                expected,
+                "kind focus {key:?}"
+            );
+        }
+        assert_eq!(
+            intent_for(&view, &state, "a", Some("a")),
+            EditorKeyIntent::Ignore
+        );
+
+        // Enabled focus: Space toggles, typing/backspace ignored.
+        state.set_focus(&view, EditorFocus::Tunnel(EditorTunnelField::Enabled));
+        assert_eq!(
+            intent_for(&view, &state, "space", Some(" ")),
+            EditorKeyIntent::ToggleControl
+        );
+        assert_eq!(
+            intent_for(&view, &state, "a", Some("a")),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent_for(&view, &state, "backspace", None),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent_for(&view, &state, "enter", None),
+            EditorKeyIntent::SaveTunnelDialog
+        );
+
+        // Text focus: Up/Down move focus, paste is allowed, digits are
+        // filtered by the buffer (not by the router).
+        state.set_focus(&view, EditorFocus::Tunnel(EditorTunnelField::BindPort));
+        assert_eq!(
+            intent_for(&view, &state, "up", None),
+            EditorKeyIntent::FocusPrev
+        );
+        assert_eq!(
+            intent_for(&view, &state, "down", None),
+            EditorKeyIntent::FocusNext
+        );
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "v",
+                Some("v"),
+                false,
+                key_mods(true, false, false, false)
+            ),
+            EditorKeyIntent::Paste
+        );
+        assert_eq!(
+            intent_for(&view, &state, "7", Some("7")),
+            EditorKeyIntent::Append("7".to_owned())
+        );
+    }
+
+    #[test]
+    fn key_intent_login_dialog_owns_keys_and_toggles_tokens() {
+        let mut view = advanced_view();
+        view.section_text = "login-script".to_owned();
+        view.login_step_dialog_visible = true;
+        view.tunnel_dialog_visible = false;
+        view.login_step_kind_text = "keys".to_owned();
+        let mut state = SessionEditorState::default();
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::Login(EditorLoginStepField::Name));
+        assert_eq!(
+            intent_for(&view, &state, "a", Some("a")),
+            EditorKeyIntent::Append("a".to_owned())
+        );
+        assert_eq!(
+            intent_for(&view, &state, "backspace", None),
+            EditorKeyIntent::Backspace
+        );
+        assert_eq!(
+            intent_for(&view, &state, "escape", None),
+            EditorKeyIntent::CancelLoginDialog
+        );
+        assert_eq!(
+            intent_for(&view, &state, "enter", None),
+            EditorKeyIntent::SaveLoginDialog
+        );
+        assert_eq!(
+            intent_for(&view, &state, "tab", None),
+            EditorKeyIntent::FocusNext
+        );
+        assert_eq!(
+            intent_for(&view, &state, "down", None),
+            EditorKeyIntent::FocusNext
+        );
+        assert_eq!(
+            intent_for(&view, &state, "up", None),
+            EditorKeyIntent::FocusPrev
+        );
+        // Tokens checkbox: Space toggles; all text / backspace ignored.
+        state.set_focus(&view, EditorFocus::Login(EditorLoginStepField::Tokens));
+        assert_eq!(
+            intent_for(&view, &state, "space", Some(" ")),
+            EditorKeyIntent::ToggleControl
+        );
+        assert_eq!(
+            intent_for(&view, &state, "a", Some("a")),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent_for(&view, &state, "backspace", None),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "v",
+                Some("v"),
+                false,
+                key_mods(true, false, false, false)
+            ),
+            EditorKeyIntent::Ignore
+        );
+        // Keys field: Ctrl+V pastes, plain chars append, Backspace removes.
+        state.set_focus(&view, EditorFocus::Login(EditorLoginStepField::Keys));
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "v",
+                Some("v"),
+                false,
+                key_mods(true, false, false, false)
+            ),
+            EditorKeyIntent::Paste
+        );
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "c",
+                Some("c"),
+                false,
+                key_mods(true, false, false, false)
+            ),
+            EditorKeyIntent::CopySelection
+        );
+        // Wait dialog: focus starts on Name; millis is the second focusable.
+        view.login_step_kind_text = "wait".to_owned();
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::Login(EditorLoginStepField::Name));
+        state.set_focus(&view, EditorFocus::Login(EditorLoginStepField::Millis));
+        assert_eq!(
+            intent_for(&view, &state, "5", Some("5")),
+            EditorKeyIntent::Append("5".to_owned())
+        );
+        // Enter saves the sub-dialog, never the main editor.
+        assert_eq!(
+            intent_for(&view, &state, "enter", None),
+            EditorKeyIntent::SaveLoginDialog
+        );
+    }
+
+    #[test]
+    fn key_intent_theme_choice_and_text_routes() {
+        let mut view = advanced_view();
+        view.section_text = "terminal-style".to_owned();
+        // Appearance section focus starts on the first tri-state choice.
+        let mut state = opened_state(&view);
+        assert_eq!(
+            state.focus,
+            EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned())
+        );
+        for (key, expected) in [
+            ("left", EditorKeyIntent::CycleOption(-1)),
+            ("up", EditorKeyIntent::CycleOption(-1)),
+            ("right", EditorKeyIntent::CycleOption(1)),
+            ("down", EditorKeyIntent::CycleOption(1)),
+            ("space", EditorKeyIntent::ToggleControl),
+        ] {
+            assert_eq!(
+                intent_for(&view, &state, key, None),
+                expected,
+                "theme choice {key:?}"
+            );
+        }
+        assert_eq!(
+            intent_for(&view, &state, "a", Some("a")),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent_for(&view, &state, "backspace", None),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent_for(&view, &state, "enter", None),
+            EditorKeyIntent::Save
+        );
+        assert_eq!(
+            intent_for(&view, &state, "escape", None),
+            EditorKeyIntent::CloseRequest
+        );
+        assert_eq!(
+            intent_for(&view, &state, "tab", None),
+            EditorKeyIntent::FocusNext
+        );
+
+        // Theme text focus: typing edits, Up/Down move focus, Space appends.
+        state.set_focus(
+            &view,
+            EditorFocus::ThemeText("appearance.font_size".to_owned()),
+        );
+        assert_eq!(
+            intent_for(&view, &state, "1", Some("1")),
+            EditorKeyIntent::Append("1".to_owned())
+        );
+        assert_eq!(
+            intent_for(&view, &state, "space", Some(" ")),
+            EditorKeyIntent::Append(" ".to_owned())
+        );
+        assert_eq!(
+            intent_for(&view, &state, "up", None),
+            EditorKeyIntent::FocusPrev
+        );
+        assert_eq!(
+            intent_for(&view, &state, "down", None),
+            EditorKeyIntent::FocusNext
+        );
+        assert_eq!(
+            intent_for(&view, &state, "backspace", None),
+            EditorKeyIntent::Backspace
+        );
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "v",
+                Some("v"),
+                false,
+                key_mods(true, false, false, false)
+            ),
+            EditorKeyIntent::Paste
+        );
+
+        // Notes / IconCustom focus.
+        state.set_focus(&view, EditorFocus::Notes);
+        assert_eq!(
+            intent_for(&view, &state, "n", Some("n")),
+            EditorKeyIntent::Append("n".to_owned())
+        );
+        view.icon_index = 3;
+        state.set_focus(&view, EditorFocus::IconCustom);
+        assert_eq!(
+            intent_for(&view, &state, "p", Some("p")),
+            EditorKeyIntent::Append("p".to_owned())
+        );
+    }
+
+    #[test]
+    fn key_intent_dead_key_and_prefer_character_policy() {
+        let view = edit_view();
+        let state = opened_state(&view);
+        // Compose start (no produced char): swallowed.
+        assert_eq!(
+            editor_key_intent(&view, &state, "dead", None, true, plain()),
+            EditorKeyIntent::Ignore
+        );
+        // AltGr (Ctrl+Alt) produced text: appended.
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "e",
+                Some("é"),
+                true,
+                key_mods(true, true, false, false)
+            ),
+            EditorKeyIntent::Append("é".to_owned())
+        );
+        // Ctrl during a prefer-character key: swallowed (not a paste).
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "v",
+                Some("v"),
+                true,
+                key_mods(true, false, false, false)
+            ),
+            EditorKeyIntent::Ignore
+        );
+        // Prefer-character wins over pending-save? No: pending save swallows.
+        let mut pending = state.clone();
+        pending.begin_save("Ready", Instant::now());
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &pending,
+                "e",
+                Some("é"),
+                true,
+                key_mods(true, true, false, false)
+            ),
+            EditorKeyIntent::Ignore
+        );
+    }
+
+    #[test]
+    fn key_intent_non_text_focus_ignores_space_on_lists_and_proxy() {
+        let mut view = edit_view();
+        view.section_text = "proxy".to_owned();
+        let state = opened_state(&view);
+        assert_eq!(
+            intent_for(&view, &state, "space", Some(" ")),
+            EditorKeyIntent::Ignore
+        );
+        assert_eq!(
+            intent_for(&view, &state, "tab", None),
+            EditorKeyIntent::FocusNext
+        );
+        assert_eq!(state.focus, EditorFocus::None);
+    }
+
+    #[test]
+    fn session_editor_caret_model_inserts_at_caret_selects_and_edits() {
+        let mut view = edit_view();
+        view.section_text = "general".to_owned();
+        let mut state = opened_state(&view);
+        state.focus = EditorFocus::Field(EditorField::Name);
+        assert_eq!(
+            state.caret_for_focus(&view),
+            Caret::at(4),
+            "first entry seeds the caret at the end of the seeded buffer"
+        );
+        // Home then insert "My " at the caret: "My Prod".
+        assert!(state.move_focus_caret(&view, Motion::Home, false));
+        assert!(state.append_focus_text(&view, "My "));
+        assert_eq!(state.field_text(EditorField::Name), "My Prod");
+        assert_eq!(state.caret_for_focus(&view), Caret::at(3));
+        // Shift+End extends from the anchor (3) over "Prod"; Ctrl+C copies it
+        // and Ctrl+X cuts it out of the draft.
+        assert!(state.move_focus_caret(&view, Motion::End, true));
+        assert_eq!(state.copy_focus_selection(&view).as_deref(), Some("Prod"));
+        let cut = state.cut_focus_selection(&view).expect("cut selection");
+        assert_eq!(cut, "Prod");
+        assert_eq!(state.field_text(EditorField::Name), "My ");
+        assert_eq!(state.caret_for_focus(&view), Caret::at(3));
+        // Home + Delete removes 'M'; Backspace at the start is a no-op.
+        assert!(state.move_focus_caret(&view, Motion::Home, false));
+        assert!(state.delete_focus_text(&view));
+        assert_eq!(state.field_text(EditorField::Name), "y ");
+        assert_eq!(state.caret_for_focus(&view), Caret::at(0));
+        assert!(!state.backspace_focus_text(&view));
+        // Host has its own caret; append ".cn" at its end and a multi-char
+        // paste at the Home position.
+        state.focus = EditorFocus::Field(EditorField::Host);
+        assert_eq!(state.caret_for_focus(&view), Caret::at(16));
+        assert!(state.append_focus_text(&view, ".cn"));
+        assert_eq!(state.field_text(EditorField::Host), "prod.example.com.cn");
+        assert_eq!(state.caret_for_focus(&view), Caret::at(19));
+        assert!(state.move_focus_caret(&view, Motion::WordLeft, false));
+        assert_eq!(state.caret_for_focus(&view), Caret::at(0));
+        assert!(state.append_focus_text(&view, "ssh://"));
+        assert_eq!(
+            state.field_text(EditorField::Host),
+            "ssh://prod.example.com.cn"
+        );
+        assert_eq!(state.caret_for_focus(&view), Caret::at(6));
+        // Returning to Name re-seeds at the end of its intact buffer.
+        state.focus = EditorFocus::Field(EditorField::Name);
+        assert_eq!(state.field_text(EditorField::Name), "y ");
+        assert_eq!(state.caret_for_focus(&view), Caret::at(2));
+        // Ctrl+A + Backspace clears the selection in one edit.
+        state.focus = EditorFocus::Field(EditorField::Username);
+        assert!(state.select_all_focus_text(&view));
+        assert_eq!(state.copy_focus_selection(&view).as_deref(), Some("deploy"));
+        assert!(state.backspace_focus_text(&view));
+        assert_eq!(state.field_text(EditorField::Username), "");
+        assert_eq!(state.caret_for_focus(&view), Caret::at(0));
+        assert!(state.append_focus_text(&view, "x"));
+        assert_eq!(state.field_text(EditorField::Username), "x");
+        assert_eq!(state.caret_for_focus(&view), Caret::at(1));
+        // Control characters are dropped at the caret (nothing is appended).
+        assert!(!state.append_focus_text(&view, "\r\n\t"));
+        assert_eq!(state.field_text(EditorField::Username), "x");
+    }
+
+    #[test]
+    fn session_editor_masked_password_never_copies_or_cuts_and_menu_disables_them() {
+        use crate::view::text_context_menu::TextMenuAction;
+        let mut view = edit_view();
+        view.section_text = "authentication".to_owned();
+        view.auth_method_text = "password".to_owned();
+        let mut state = opened_state(&view);
+        state.focus = EditorFocus::Field(EditorField::Password);
+        assert!(state.append_focus_text(&view, "hunter2"));
+        assert_eq!(state.field_text(EditorField::Password), "hunter2");
+        assert!(state.select_all_focus_text(&view));
+        // Masked secret: copy/cut are hard no-ops even with a full selection.
+        assert_eq!(state.copy_focus_selection(&view), None);
+        assert_eq!(state.cut_focus_selection(&view), None);
+        assert_eq!(state.field_text(EditorField::Password), "hunter2");
+        let caps = state.text_menu_caps(&view);
+        assert!(caps.has_selection && caps.has_text && caps.editable && caps.masked);
+        assert!(!TextMenuAction::Cut.enabled(&caps));
+        assert!(!TextMenuAction::Copy.enabled(&caps));
+        assert!(TextMenuAction::SelectAll.enabled(&caps));
+        assert!(
+            !TextMenuAction::Paste.enabled(&caps),
+            "no clipboard at caps time"
+        );
+        // The router still maps Ctrl+C/X to the selection intents; the ShellView
+        // handlers call the masked no-op copy/cut above.
+        let ctrl = key_mods(true, false, false, false);
+        assert_eq!(
+            editor_key_intent(&view, &state, "c", Some("c"), false, ctrl),
+            EditorKeyIntent::CopySelection
+        );
+        assert_eq!(
+            editor_key_intent(&view, &state, "x", Some("x"), false, ctrl),
+            EditorKeyIntent::CutSelection
+        );
+        // A non-secret field in the same editor is not masked: Copy enabled and
+        // the selection copies normally.
+        let mut general = edit_view();
+        general.section_text = "general".to_owned();
+        let mut plain = opened_state(&general);
+        plain.focus = EditorFocus::Field(EditorField::Username);
+        assert!(plain.select_all_focus_text(&general));
+        assert_eq!(
+            plain.copy_focus_selection(&general).as_deref(),
+            Some("deploy")
+        );
+        let caps = plain.text_menu_caps(&general);
+        assert!(!caps.masked && caps.has_selection);
+        assert!(TextMenuAction::Copy.enabled(&caps));
+        assert!(TextMenuAction::Cut.enabled(&caps));
+    }
+
+    #[test]
+    fn session_editor_key_router_maps_caret_delete_and_clipboard_keys() {
+        let mut view = edit_view();
+        view.section_text = "general".to_owned();
+        let mut state = opened_state(&view);
+        state.focus = EditorFocus::Field(EditorField::Name);
+        let plain = key_mods(false, false, false, false);
+        let shift = key_mods(false, false, true, false);
+        let ctrl = key_mods(true, false, false, false);
+        let shift_ctrl = key_mods(true, false, true, false);
+        let intent = |view: &SessionEditorView,
+                      state: &SessionEditorState,
+                      key: &str,
+                      mods: EditorKeyMods| {
+            editor_key_intent(view, state, key, None, false, mods)
+        };
+        for (key, motion) in [
+            ("left", Motion::Left),
+            ("right", Motion::Right),
+            ("home", Motion::Home),
+            ("end", Motion::End),
+        ] {
+            assert_eq!(
+                intent(&view, &state, key, plain),
+                EditorKeyIntent::MoveCaret(motion, false),
+                "{key}"
+            );
+            assert_eq!(
+                intent(&view, &state, key, shift),
+                EditorKeyIntent::MoveCaret(motion, true),
+                "Shift+{key}"
+            );
+        }
+        assert_eq!(
+            intent(&view, &state, "delete", plain),
+            EditorKeyIntent::DeleteForward
+        );
+        assert_eq!(
+            intent(&view, &state, "c", ctrl),
+            EditorKeyIntent::CopySelection
+        );
+        assert_eq!(
+            intent(&view, &state, "x", ctrl),
+            EditorKeyIntent::CutSelection
+        );
+        assert_eq!(intent(&view, &state, "a", ctrl), EditorKeyIntent::SelectAll);
+        assert_eq!(intent(&view, &state, "v", ctrl), EditorKeyIntent::Paste);
+        assert_eq!(
+            intent(&view, &state, "left", ctrl),
+            EditorKeyIntent::MoveCaret(Motion::WordLeft, false)
+        );
+        assert_eq!(
+            intent(&view, &state, "right", shift_ctrl),
+            EditorKeyIntent::MoveCaret(Motion::WordRight, true)
+        );
+        assert_eq!(intent(&view, &state, "b", ctrl), EditorKeyIntent::Ignore);
+        // Login sub-dialog text fields get the same caret / delete intents.
+        view.login_step_dialog_visible = true;
+        view.login_step_kind_text = "keys".to_owned();
+        state.focus = EditorFocus::Login(EditorLoginStepField::Keys);
+        assert_eq!(
+            intent(&view, &state, "left", shift),
+            EditorKeyIntent::MoveCaret(Motion::Left, true)
+        );
+        assert_eq!(
+            intent(&view, &state, "delete", plain),
+            EditorKeyIntent::DeleteForward
+        );
+        assert_eq!(
+            intent(&view, &state, "c", ctrl),
+            EditorKeyIntent::CopySelection
+        );
+        // Toggle (tokens) stays inert for Ctrl+C / Delete.
+        state.focus = EditorFocus::Login(EditorLoginStepField::Tokens);
+        assert_eq!(intent(&view, &state, "c", ctrl), EditorKeyIntent::Ignore);
+        assert_eq!(
+            intent(&view, &state, "delete", plain),
+            EditorKeyIntent::Ignore
+        );
+    }
+
+    #[test]
+    fn host_validation_details_localize_in_zh_and_keep_raw_unknown_detail() {
+        use crate::view::language::Language;
+        i18n::set_active_language(Language::ZhCn);
+        assert_eq!(
+            editor_save_error_display("Could not save the session: editor host must not be empty"),
+            "无法保存会话：请先输入主机再保存。"
+        );
+        assert_eq!(
+            editor_save_error_display(
+                "Could not save the session: editor port must be a valid integer between 1 and 65535"
+            ),
+            "无法保存会话：端口必须是 1 到 65535 之间的整数。"
+        );
+        assert_eq!(
+            editor_save_error_display(
+                "Could not save the session: tunnel listen port must be a valid integer between 1 and 65535"
+            ),
+            "无法保存会话：监听端口必须是 1 到 65535 之间的整数。"
+        );
+        // Unknown raw Host detail is kept verbatim.
+        assert_eq!(
+            editor_save_error_display("Could not save the session: disk full"),
+            "无法保存会话：disk full"
+        );
+        i18n::set_active_language(Language::EnUs);
+        assert_eq!(
+            editor_save_error_display("Could not save the session: editor host must not be empty"),
+            "Could not save the session: editor host must not be empty"
+        );
+        assert_eq!(
+            editor_save_error_display("Could not save the session: disk full"),
+            "Could not save the session: disk full"
+        );
+        i18n::set_active_language(Language::ZhCn);
+    }
+}

@@ -86,6 +86,12 @@ impl AppRuntime {
             self.saved_session_selection_parts();
         let (inventory_rows_text, inventory_empty) = self.saved_session_inventory_parts();
         let session_tree_rows = self.session_tree_rows();
+        let saved_session_status_rows = self.saved_session_status_rows();
+        // BUG-D1: the summary is derived from the live rows above on every
+        // projection (not a frozen submission-time snapshot), so async
+        // connect failures / disconnects / needs-auth states reconcile.
+        let connect_all_summary_text =
+            self.connect_all_live_summary_text(&saved_session_status_rows);
         let (recent_rows_text, recent_empty) = self.recent_sessions_parts();
         let (active_kind_text, active_name_text, active_state_text) = self.active_session_parts();
         let connection_overlay = self.connection_overlay_projection();
@@ -435,6 +441,7 @@ impl AppRuntime {
                 .settings_sftp_max_parallel_transfers_text
                 .clone(),
             settings_language_text: self.config_document.ui.language.clone(),
+            settings_reduce_motion: self.config_document.ui.reduce_motion,
             settings_debug_logging_enabled: self.config_document.ui.debug_logging,
             settings_confirm_close_session: self.config_document.ui.confirm_close_session,
             settings_confirm_quit_app: self.config_document.ui.confirm_quit_app,
@@ -629,6 +636,9 @@ impl AppRuntime {
             saved_session_inventory_query_text: self.session_search_query.trim().to_owned(),
             saved_session_inventory_empty: inventory_empty,
             session_tree_rows,
+            saved_session_status_rows,
+            connect_all_summary_text,
+            connect_all_sequence: self.connect_all_sequence,
             recent_sessions_rows_text: recent_rows_text,
             recent_sessions_empty: recent_empty,
             host_key_prompt_visible: self.pending_host_key_prompt.is_some(),
@@ -903,6 +913,105 @@ impl AppRuntime {
             quick_connect_summary_param_1_text,
             quick_connect_summary_param_2_text,
             quick_connect_rows,
+            // --- Quick Commands: persisted rows + Host-owned dialog state ----
+            quick_command_rows: self.quick_command_rows(),
+            quick_command_count: i32::try_from(self.config_document.quick_commands.len())
+                .unwrap_or(i32::MAX),
+            quick_command_run_enabled: self.quick_command_run_enabled(),
+            quick_command_editor_visible: self.quick_commands.editor.is_some(),
+            quick_command_editor_id_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.id.clone())
+                .unwrap_or_default(),
+            quick_command_editor_label_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .map(|editor| editor.label.clone())
+                .unwrap_or_default(),
+            quick_command_editor_command_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .map(|editor| editor.command.clone())
+                .unwrap_or_default(),
+            quick_command_editor_error_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .map(|editor| editor.error_text.clone())
+                .unwrap_or_default(),
+            quick_command_delete_visible: self.quick_commands.delete.is_some(),
+            quick_command_delete_id_text: self
+                .quick_commands
+                .delete
+                .as_ref()
+                .map(|pending| pending.id.clone())
+                .unwrap_or_default(),
+            quick_command_delete_label_text: self
+                .quick_commands
+                .delete
+                .as_ref()
+                .map(|pending| pending.label.clone())
+                .unwrap_or_default(),
+            quick_command_groups: self.quick_command_groups(),
+            quick_command_group_count: i32::try_from(
+                self.config_document.quick_command_groups.len(),
+            )
+            .unwrap_or(i32::MAX),
+            quick_command_group_editor_visible: self.quick_commands.group_editor.is_some(),
+            quick_command_group_editor_id_text: self
+                .quick_commands
+                .group_editor
+                .as_ref()
+                .and_then(|editor| editor.id.clone())
+                .unwrap_or_default(),
+            quick_command_group_editor_name_text: self
+                .quick_commands
+                .group_editor
+                .as_ref()
+                .map(|editor| editor.name.clone())
+                .unwrap_or_default(),
+            quick_command_group_editor_error_text: self
+                .quick_commands
+                .group_editor
+                .as_ref()
+                .map(|editor| editor.error_text.clone())
+                .unwrap_or_default(),
+            quick_command_group_delete_visible: self.quick_commands.group_delete.is_some(),
+            quick_command_group_delete_id_text: self
+                .quick_commands
+                .group_delete
+                .as_ref()
+                .map(|pending| pending.id.clone())
+                .unwrap_or_default(),
+            quick_command_group_delete_name_text: self
+                .quick_commands
+                .group_delete
+                .as_ref()
+                .map(|pending| pending.name.clone())
+                .unwrap_or_default(),
+            quick_command_group_delete_command_count: self
+                .quick_commands
+                .group_delete
+                .as_ref()
+                .map(|pending| i32::try_from(pending.command_count).unwrap_or(i32::MAX))
+                .unwrap_or(0),
+            quick_command_move_visible: self.quick_commands.move_picker.is_some(),
+            quick_command_move_id_text: self
+                .quick_commands
+                .move_picker
+                .as_ref()
+                .map(|pending| pending.command_id.clone())
+                .unwrap_or_default(),
+            quick_command_move_label_text: self
+                .quick_commands
+                .move_picker
+                .as_ref()
+                .map(|pending| pending.label.clone())
+                .unwrap_or_default(),
             private_keys_modal_visible: private_keys.visible,
             private_keys_rows: private_keys.rows,
             private_keys_selected_index: private_keys.selected_index,
@@ -1775,7 +1884,7 @@ impl AppRuntime {
             .as_ref()
             .map(|entry| {
                 format!(
-                    "Removing `{}` deletes its private key material and passphrase from the secret store. Used by: {}.",
+                    "Removing `{}` deletes its key and passphrase from the secret store. Used by: {}.",
                     entry.label,
                     entry.used_by_label()
                 )
@@ -1792,9 +1901,9 @@ impl AppRuntime {
             .unwrap_or_default();
         let deploy_summary_text = match self.active_deploy_target() {
             Some(target) => format!(
-                "Append the public key to ~/.ssh/authorized_keys on {target} (idempotent; directory/file permissions are fixed)."
+                "Add the public key to ~/.ssh/authorized_keys on {target}. Safe to repeat; fixes permissions."
             ),
-            None => "Open a session to the target host first; the key is appended idempotently with permission fixes.".to_owned(),
+            None => "Connect to the target host first. The key is added safely; permissions are fixed.".to_owned(),
         };
         PrivateKeysProjectionParts {
             visible: self.private_keys_modal_visible,
@@ -1883,18 +1992,16 @@ impl AppRuntime {
     }
 
     fn active_deploy_target(&self) -> Option<String> {
-        let session_key = self.focus_session_key()?;
-        let session = self.sessions.get(session_key)?;
-        // TAB-4：本地终端没有 SSH 目标，密钥部署入口不应显示可用目标。
-        if session.is_local() {
-            return None;
-        }
-        Some(format!(
-            "{}@{}:{}",
-            session.username_label(),
-            session.host_label(),
-            session.ssh_config.port
-        ))
+        // Keep the Deploy summary in lockstep with the real target chips and
+        // the selected `keys_deploy_target_index` (same deduped, host_label
+        // already includes the port). The old focus-session formatting both
+        // duplicated the port and ignored the selected chip.
+        let targets = self.private_key_deploy_targets();
+        let index = usize::try_from(self.keys_deploy_target_index).unwrap_or(0);
+        targets
+            .get(index)
+            .or_else(|| targets.first())
+            .map(|(_, label)| label.clone())
     }
 
     fn host_keys_projection_parts(&self) -> HostKeysProjectionParts {
@@ -2088,6 +2195,11 @@ pub struct AppProjection {
     pub settings_sftp_max_parallel_transfers_text: String,
     /// UI language preference: `system` / `zh-CN` / `en-US`.
     pub settings_language_text: String,
+    /// Persisted `[ui] reduce_motion` preference (Host `set_reduce_motion`).
+    /// The GPUI Shell applies this to `gpui::App::set_reduce_motion` so the
+    /// Settings open transition (and any GPUI built-in animation) becomes a
+    /// single static frame.
+    pub settings_reduce_motion: bool,
     /// Whether process debug logs are written under `{config_dir}/logs`.
     pub settings_debug_logging_enabled: bool,
     /// Whether closing a session with an active connection asks for confirmation.
@@ -2280,6 +2392,21 @@ pub struct AppProjection {
     /// Flattened sidebar session-tree rows in display order (the legacy text
     /// projections above are kept for Rust bindings but no longer rendered).
     pub session_tree_rows: Vec<SessionTreeRow>,
+    /// Sessions Manager: live per-saved-session connection status rows in
+    /// saved-profile order (`idle` / `connecting` / `connected` / `failed` /
+    /// `needs-auth` / `disconnected`); derived from the real runtime state of
+    /// tabs that are open, never fabricated.
+    pub saved_session_status_rows: Vec<SavedSessionStatusRow>,
+    /// Sessions Manager: live Connect All summary line derived on every
+    /// projection from the per-session status rows over the last batch's
+    /// targets (`connected` / `connecting` / `failed` / `needs authentication`
+    /// / `disconnected` / `not connected` counts plus failing names/reasons);
+    /// empty before any batch has run.
+    pub connect_all_summary_text: String,
+    /// Sessions Manager: monotonic Connect All batch counter; incremented for
+    /// every batch so the Shell can resolve its pending guard even when a
+    /// repeated batch produces the identical summary / status text.
+    pub connect_all_sequence: i32,
     pub recent_sessions_rows_text: String,
     pub recent_sessions_empty: bool,
     pub host_key_prompt_visible: bool,
@@ -2543,6 +2670,57 @@ pub struct AppProjection {
     pub quick_connect_summary_param_2_text: String,
     /// "最近连接"行（历史 + 已保存会话最近使用，已去重排序）。
     pub quick_connect_rows: Vec<QuickConnectRowData>,
+    // --- Quick Commands（Host 持久化的用户命令 + Host 所有的弹窗状态）----------
+    /// Persisted quick-command rows in display order (`[[quick_commands]]`).
+    pub quick_command_rows: Vec<QuickCommandRowData>,
+    /// Number of persisted quick-command rows.
+    pub quick_command_count: i32,
+    /// True when a focused terminal session is connected, so running a quick
+    /// command can write to it; false disables Run with an honest hint.
+    pub quick_command_run_enabled: bool,
+    /// Add/Edit dialog visible (`quick_command_editor_*`).
+    pub quick_command_editor_visible: bool,
+    /// Edited row id; empty when adding a new row.
+    pub quick_command_editor_id_text: String,
+    /// Editor label field (seed on open; updated via `update_quick_command_editor_field`).
+    pub quick_command_editor_label_text: String,
+    /// Editor command field (seed on open; updated via `update_quick_command_editor_field`).
+    pub quick_command_editor_command_text: String,
+    /// Inline editor validation / persistence error; empty when clean.
+    pub quick_command_editor_error_text: String,
+    /// Delete confirmation visible (`quick_command_delete_*`).
+    pub quick_command_delete_visible: bool,
+    /// Row id awaiting delete confirmation.
+    pub quick_command_delete_id_text: String,
+    /// Row label awaiting delete confirmation (shown in the red confirm).
+    pub quick_command_delete_label_text: String,
+    /// Persisted quick-command groups in display order (`[[quick_command_groups]]`).
+    pub quick_command_groups: Vec<QuickCommandGroupData>,
+    /// Number of persisted quick-command groups.
+    pub quick_command_group_count: i32,
+    /// Group add/rename dialog visible (`quick_command_group_editor_*`).
+    pub quick_command_group_editor_visible: bool,
+    /// Edited group id; empty when adding a new group.
+    pub quick_command_group_editor_id_text: String,
+    /// Group editor name field (seed on open; updated via
+    /// `update_quick_command_group_editor_field`).
+    pub quick_command_group_editor_name_text: String,
+    /// Group editor inline validation / persistence error.
+    pub quick_command_group_editor_error_text: String,
+    /// Group delete confirmation visible (`quick_command_group_delete_*`).
+    pub quick_command_group_delete_visible: bool,
+    /// Pending group id awaiting confirmation.
+    pub quick_command_group_delete_id_text: String,
+    /// Pending group name shown in the red confirmation.
+    pub quick_command_group_delete_name_text: String,
+    /// Number of quick commands that will be kept and moved to Ungrouped.
+    pub quick_command_group_delete_command_count: i32,
+    /// Move-command-to-group picker visible (`quick_command_move_*`).
+    pub quick_command_move_visible: bool,
+    /// Command id the picker will move.
+    pub quick_command_move_id_text: String,
+    /// Command label shown in the picker title.
+    pub quick_command_move_label_text: String,
     // --- N4：私钥页 ----------------------------------------------------------
     pub private_keys_modal_visible: bool,
     pub private_keys_rows: Vec<PrivateKeyRowData>,

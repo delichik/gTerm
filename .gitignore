@@ -1,6 +1,8 @@
 # Rust/Cargo build output (standard in-repo layout; see docs/agents/build-artifacts.md)
 /target/
 /target-*/
+# Legacy per-crate build directories (old standalone workspaces; never committed).
+/crates/*/target/
 
 # Distribution artifacts (portable/MSI/DMG/deb/rpm zips, extracted packages, staging)
 /dist/
@@ -14,3 +16,10 @@
 
 # Local problem-tracking file (must never be committed).
 problems.md
+
+/tmp/
+/target/fixture/
+
+# Python bytecode from local i18n scripts.
+__pycache__/
+*.pyc

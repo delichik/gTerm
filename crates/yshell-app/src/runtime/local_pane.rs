@@ -645,6 +645,26 @@ mod tests {
         assert_eq!(first.local_selected_count, 1);
         let second = runtime.select_local_row(2, true, false);
         assert_eq!(second.local_selected_count, 2);
+        // Explorer semantics: Ctrl-click moves the anchor to the clicked row
+        // (the remote pane does the same), so Shift-click extends b.txt → c.txt.
+        let ctrl_anchor_range = runtime.select_local_row(3, false, true);
+        assert_eq!(
+            ctrl_anchor_range.local_selected_count, 2,
+            "shift extends from the last clicked anchor"
+        );
+        assert_eq!(
+            runtime
+                .local_selected_paths()
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["b.txt", "c.txt"]
+        );
+
+        // A plain click resets the anchor to a.txt; Shift-click then selects the
+        // whole inclusive range a.txt → c.txt.
+        let plain = runtime.select_local_row(1, false, false);
+        assert_eq!(plain.local_selected_count, 1);
         let range = runtime.select_local_row(3, false, true);
         assert_eq!(
             range.local_selected_count, 3,

@@ -421,7 +421,7 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
     assert!(!projection.host_key_prompt_visible);
     assert!(projection
         .private_keys_deploy_summary_text
-        .contains("Open a session to the target host first"));
+        .contains("Connect to the target host first"));
     assert!(runtime.save_active_session().is_err());
 
     // 本地 shell 仍可用：守卫路径没有破坏输入/输出。

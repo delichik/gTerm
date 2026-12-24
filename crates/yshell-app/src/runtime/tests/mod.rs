@@ -12,19 +12,23 @@ use super::*;
 mod connection;
 mod editor;
 mod input_sync;
+mod language;
 mod live;
 mod local_terminal;
 mod logging_and_settings;
 mod projection;
 mod proxies;
+mod quick_commands;
 mod quick_connect;
 mod session_auth;
 mod sessions;
+mod sessions_manager;
 mod sftp;
 mod tabs;
 mod terminal;
 mod theme;
 mod trust_and_secrets;
+mod tunnels;
 
 pub(crate) fn demo_file(path: &str, size_bytes: u64) -> FsEntry {
     let mut entry = FsEntry::file(path, size_bytes);

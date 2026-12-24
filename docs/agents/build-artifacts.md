@@ -1,62 +1,112 @@
-# 构建产物与目录约定
+# 构建、产物与目录约定
 
-本文件是**构建目录、产物落点、命令、清理规则**的唯一约定。
+> 更新：2026-12-24（`spike/gpui-poc`，**Stage F final identity-3 PASS-with-notes；D50：当前版本 GPUI-only，Slint 源码暂留磁盘但已移出编译/发布/启动链（无 feature 开关）**；D50 后尚未重建新 final/dist；Stage E / Phase 20 终审 PASS-with-notes / 已签收）  
+> 适用范围：本仓库的本地构建、测试、运行、打包与清理。旧 `docs-old/agents/build-artifacts.md` 仅历史参考；与本文冲突时以本文为准。
 
-## 1. 构建目录就在仓库里：`<repo>/target`
+## 1. 构建目录：仓库根 `target/`
 
-按 Cargo 标准布局，构建产物统一在**工程目录内**的 `target/`（已 `.gitignore`）：
+- Cargo 构建产物统一在**仓库内** `target/`（已 `.gitignore`）。**不要设置 `CARGO_TARGET_DIR` 指向仓库外**，不要按任务另建 `target-*`。
+- `CARGO_HOME`（依赖缓存，不是构建目录）可用 `D:\SDK\cargo-home` 或默认 `%USERPROFILE%\.cargo`；它不决定产物位置。
+- Stage C 起 `yshell-gpui`、`yshell-gpui-host`、`yshell-gpui-wire` 已在**根 workspace** 的 `members` 与 `default-members` 中；`cargo build/test/clippy --workspace` 和 `cargo xtask build/test/lint` 覆盖 GPUI。命令仍统一带 `--target-dir target`（仓库根 `target/`）。
+- 仓库里可能残留早期独立 workspace 的 `crates/yshell-gpui/target/`、`crates/yshell-gpui-host/target/`、`crates/yshell-gpui-wire/target/`；它们**不是**规范产物位置，不要作为验收依据。
+- `spikes/gpui-poc/` 是历史 PoC，不参与产品构建。
 
-```text
-D:\NewSpace\yshell\target\
-  debug\                  # cargo build / cargo test
-  release\                # cargo build --release
-  <triple>\release\       # cargo xtask dist 的打包中间目录
+## 2. 本机 SDK 工具链（Windows）
+
+本机当前用 GNU 工具链 + `fxc.exe`（长期应按 GPUI Windows 文档改 MSVC + Windows SDK）。Stage C 验证使用下列稳妥环境：`ucrt64\bin` 先提供 MSYS2 gcc，但其中也有一个 MSYS2 `rustc 1.99`，所以必须显式设 `RUSTC`/`RUSTDOC` 指向 1.100.1 工具链，否则会与已有编译产物混用并报 E0514；`ucrt64\bin` 放在 `rust-toolchain\bin` 后时，全新 openssl-sys 构建会让 MSYS2 gcc 静默失败（cc-rs `Compiler family detection failed`）。
+
+```powershell
+$env:CARGO_HOME='D:\SDK\cargo-home'
+$env:RUSTUP_HOME='D:\SDK\rustup'
+$env:GPUI_FXC_PATH='D:\SDK\win-sdk-fxc\fxc.exe'
+$env:PATH='D:\SDK\msys64\ucrt64\bin;D:\SDK\msys64\usr\bin;D:\SDK\win-sdk-fxc;D:\SDK\rustup\toolchains\stable-x86_64-pc-windows-gnu\bin;' + $env:PATH
+$env:RUSTC='D:\SDK\rustup\toolchains\stable-x86_64-pc-windows-gnu\bin\rustc.exe'
+$env:RUSTDOC='D:\SDK\rustup\toolchains\stable-x86_64-pc-windows-gnu\bin\rustdoc.exe'
+$env:CARGO='D:\SDK\rustup\toolchains\stable-x86_64-pc-windows-gnu\bin\cargo.exe'
+& $env:CARGO <subcommand> --offline --target-dir target
 ```
 
-- **不要**设置 `CARGO_TARGET_DIR` 指向仓库外（历史遗留的 `D:\SDK\cargo-target` 已删除，不再使用）。
-- 不要按任务另建 `target-*`；一个仓库只有一个 `target/`。
-- `CARGO_HOME`（依赖下载/注册表缓存，不是构建目录）可以继续用机器上的 `D:\SDK\cargo-home`，也可用默认 `%USERPROFILE%\.cargo`；它不影响产物位置。
-
-## 2. 产物地图
-
-| 产物 | 规范路径 | 说明 |
-|---|---|---|
-| debug 二进制 | `target\debug\` | 本地开发 / 冒烟；`gterm`、`gterm-ui`、`gterm-session-worker`、`gterm-mcp-daemon` |
-| release 二进制 | `target\release\` | 正式 4 个 exe（LTO + strip） |
-| 打包 staging | `target\<triple>\release\` | `cargo xtask dist` 中间目录，打包完成后可随 `cargo clean` 清掉 |
-| 可分发产物 | `dist\` | 只允许最新 `gterm-<version>-<platform>-<formats>.zip` + `.sha256` |
-| 测试临时配置 | `%TEMP%\yshell-*` | 用完即删，不要放进仓库 |
-| 诊断日志 | `%TEMP%\yshell-logs\` 或配置目录 `logs\` | 不要写到仓库根目录 |
-
-发布包固定 **4 个 exe**（`gterm` Host 入口 + `gterm-ui` / `gterm-session-worker` / `gterm-mcp-daemon`），**没有 `gterm-host.exe`**。
+- 根 `Cargo.toml` 的 `[patch.crates-io]` 指向 `crates/yshell-gpui/vendor/gpui` 与 `crates/yshell-gpui/vendor/gpui-macros`（GNU stable 兼容 trim_prefix patch），以及 Stage E `crates/yshell-gpui/vendor/gpui_platform_windows`（0.3.0 副本：dead-key ToUnicode keydown flag0/keyup 0x4 + D49 WM_SYSCOMMAND SC_MAXIMIZE/SC_MINIMIZE guard + Dialog owner/capability；`PATCHES.md`；Cargo.lock 已更新）。`vendor/gpui/Cargo.toml` 把 `icu_segmenter` 要求从 `2.3.0` 放宽为 `2.2.0`；GPUI 只用 `LineSegmenter::new_for_non_complex_scripts(...).segment_str(...)`，该 API 在 2.2.0 中保持。改用 MSVC 或更新 ICU 前需要重新验证。Slint 已移出编译（D50），其 ICU 依赖图不再参与。
+- 离线构建加 `--offline`；依赖在 `D:\SDK\cargo-home` 缓存。GPUI 0.3.0 与 vendor patch 不可改为 Longbridge `gpui-kit`。
 
 ## 3. 命令
 
-```powershell
-cargo build -p yshell-app --bins                 # debug
-cargo build -p yshell-app --bins --release       # release
-cargo xtask check                                # fmt + clippy -D warnings
-cargo xtask test                                 # workspace tests
-cargo xtask ci                                   # check + test
-cargo xtask doctor                               # 工具链/打包工具检查
-cargo xtask dist --target x86_64-pc-windows-gnu --platform windows-x86_64 --formats portable
-```
-
-## 4. 清理规则（每次交付前）
-
-1. 仓库里只允许源码 + `.gitignore` 掉的 `target/`、`dist/`；不要提交任何构建产物。
-2. `dist/` 只保留**最新** zip + `.sha256`；删除解包目录、`.work/`、evidence、散落 exe。
-3. 回收空间用仓库内的 `cargo clean`（会删整个 `target/`），不要手工去搬 `target/`。
-4. 提交前：
+### 3.1 根 workspace / GPUI
 
 ```powershell
-git status --short
-git status --ignored --short | Select-String 'target|dist'
+# GPUI 行为测试（Stage E: 881 passed / 0 failed / 1 ignored；ignored 为手动真实 Host 重启）
+& $env:CARGO test --offline -p yshell-gpui --target-dir target
+
+# Host IPC 客户端 / wire 合同测试（45 + 15）
+& $env:CARGO test --offline -p yshell-gpui-wire -p yshell-gpui-host --target-dir target
+
+# GPUI lint 门禁（源码内有文档化 dead_code + 命名的少量 clippy 风格 allow；不得改成 allow(warnings)）
+& $env:CARGO clippy --offline -p yshell-gpui -p yshell-gpui-wire -p yshell-gpui-host --all-targets --all-features --target-dir target -- -D warnings
+
+# 全 workspace build / test / lint / 发行打包（Stage C 已含 GPUI）
+& $env:CARGO xtask build
+& $env:CARGO xtask test
+& $env:CARGO xtask lint
+& $env:CARGO xtask check
+& $env:CARGO xtask dist --target x86_64-pc-windows-gnu --formats portable
 ```
 
-## 5. 常见错误
+当前测试快照：Stage F identity-3（D50 前）GPUI **943 passed / 0 failed / 1 ignored**；wire **47**（42 projection + 5 terminal）；gpui-host **15**；xtask **30/0**；Host full lib 当时 **607/0/0**。**D50 Slint-drop 后实测**：`cargo check --offline -p yshell-app --all-targets` PASS（0 warnings）；`cargo test --offline -p yshell-app --lib` **576 passed / 0 failed**（原 607 含 31 个 Slint-only 模块测试，这些模块不再编译）；`cargo test --offline -p xtask` **30/0**；`cargo xtask check` **PASS**；`cargo build --offline -p yshell-app --bins` 只构建 3 bin；`cargo build --offline -p yshell-gpui --bin gterm-ui-gpui` 成功；`role_binaries` 4/0、`host_process_smoke` 1/0。日志 `tmp/stage-f/slint-drop/`。**未重跑**完整 `cargo xtask test`/`ci`、GPUI 测试（代码未改）、`xtask dist`、verifier。真实 Host/SSH E2E 验收由 verifier 记录。
 
-- **把 `CARGO_TARGET_DIR` 指到仓库外**（例如 `D:\SDK\cargo-target`）→ 产物散落在工程外，禁止。
-- **在仓库里建 `target-msvc/`、`target-gnu-fp/`** → 重复缓存，发现即删。
-- **手工复制 exe 进 `dist/`** → 只通过 `cargo xtask dist` 产出。
-- **拿旧 `dist` 包验证新代码** → 必须记录包名与 SHA256，或先重新打包。
+### 3.2 运行
+
+```powershell
+# 默认入口：Host-as-entry，只启动 GPUI Shell（D50：无 Slint fallback）
+target\debug\gterm.exe --config-dir <config-dir>
+
+# 仅 Host（不 spawn GUI）— 供手动 attach / E2E
+target\debug\gterm.exe --host --config-dir <config-dir>
+target\debug\gterm-ui-gpui.exe --config-dir <config-dir>
+```
+
+- `gterm` 默认路径只找与自身同目录的 `gterm-ui-gpui.exe`；GPUI sibling 缺失 → 空候选，Host 报明确错误并退出；spawn 失败 → 报错；附着前退出 → `shell_spawn_failed` → 报错；已附着后退出 → shutdown。**不再回退到 `gterm-ui.exe`（Slint 已移出编译/发布/启动链）**。GPUI 以 `--config-dir <dir> --attach` 由 Host spawn；`--host` 仍不启动 Shell。详细实现：`crates/yshell-app/src/host/ensure.rs`、`service.rs`。
+- `--config-dir` 是唯一配置覆盖；不要用 `YSHELL_*` 环境变量读配置（仅测试专用 `YSHELL_TEST_*` 允许；legacy `YSHELL_TEST_INPROCESS_HOST` 已移除，env guard 强制）。真实 SSH/SFTP 夹具源码/vendor/test keys 在仓库 `tools/tests/ssh-sftp-fixture`；`cargo xtask fixture --selftest/--serve` 运行，runtime 只写 `target/fixture/`；其它临时 helper/证据只放项目根 `tmp/`（已 gitignore）并及时清理（用户 2026-12-22 规则；不新建 `%TEMP%`）。
+
+## 4. 产物地图
+
+| 产物 | 规范路径 | 说明 |
+|---|---|---|
+| GPUI Shell（默认） | `target\debug\gterm-ui-gpui.exe` | Stage C primary；由 `gterm` 默认 spawn；不进 hand-run 之需 |
+| Slint Shell（legacy，未编译） | 无（`target\debug\gterm-ui.exe` 可能是 D50 前遗留旧产物，非当前构建） | 源码/`ui/**` 暂留磁盘；D50 已移出 `yshell-app` 依赖、build script、`lib.rs` 模块树与 `[[bin]]`；不编译、不打包、不启动、无 fallback；全量删除源码可后续 |
+| Host / 默认入口 | `target\debug\gterm.exe` | Host-as-entry；拥有 runtime/窗口/落盘 |
+| SessionWorker / MCP daemon | `target\debug\gterm-session-worker.exe`、`target\debug\gterm-mcp-daemon.exe` | Host spawn 的 role 子进程 |
+| release 二进制 | `target\release\` | **4 个发布 exe**：`gterm` + `gterm-ui-gpui` + worker + mcp（无 `gterm-ui`）；LTO+strip |
+| 打包 staging | `target\<triple>\release\` / `dist\.work\` | `cargo xtask dist` 中间目录 |
+| 可分发产物 | `dist\` | 只允许最新发布包 + `.sha256` |
+| 测试临时配置 | `%TEMP%\yshell-*` / `%TEMP%\verifier-*` | 用完即删；不进仓库 |
+| 诊断日志 | `%TEMP%\yshell-logs\` 或配置目录 `logs\` | 不写到仓库根 |
+
+- `cargo xtask dist` 仅 portable 默认格式；Windows 还可用 `--formats portable,msi`（需要 WiX）等。dist 构建显式 4 个 `--bin`（默认 features，无 `--all-features`）；GPUI 没有 `--version` CLI，`xtask dist` 仅跳过它的 `--version` smoke，其余 3 个发布 exe（gterm/worker/mcp）仍 smoke。
+- 不手工复制 exe 进 `dist/`；发布物清单以 `xtask/src/dist.rs::ROLE_BINARY_NAMES` 与 `TargetOs::binary_names` 为准。
+
+## 5. 清理与交付
+
+1. 仓库只允许源码 + 被 `.gitignore` 的 `target/`、`dist/`；不提交任何构建产物/测试夹具/临时配置/密钥。
+2. `dist/` 只保留最新发布包 + `.sha256`；删除解包目录、`.work/`、evidence、散落 exe；不手工复制 exe 进 `dist/`（只由 `cargo xtask dist` 产出）。
+3. 回收空间用仓库内 `cargo clean`（会删整个 `target/`），不要手工搬 `target/`；旧 crate-local `target/` 可单独确认后清理。
+4. 交付前：`git status --short`；`git status --ignored --short | Select-String 'target|dist'`；确认没有意外改动（`docs-old/` 是历史归档，只读）。
+5. 旧 `docs-old/agents/build-artifacts.md` 中与 `--target-dir target`/GPUI 不符的内容仅历史，不再作为操作依据。
+
+
+### 3.3 Stage E 新增命令/门禁/临时规则（2026-12-22）
+
+- `cargo xtask fixture --selftest`（离线 Go vendor `tools/tests/ssh-sftp-fixture`；真实 password/pubkey、PTY shell、SFTP v3 selftest；runtime `target/fixture/`）；`--serve` 手工/UI E2E；`cargo xtask doctor` 显示 `go ok`；selftest 日志 `tmp\stage-e-gates\18-fixture-selftest.log`（port 61215 PASS）。
+- **Stage E 最终门禁（日志 `tmp\stage-e-gates\`）**：`cargo fmt --all -- --check` exit0；`cargo xtask check` PASS（fmt + clippy workspace all-targets/all-features `--locked -D warnings`）；`cargo test -p yshell-gpui` 881/0/1；Host full lib 594/0/0；wire 42+5；gpui-host15；xtask30；`cargo xtask test` 与 `cargo xtask ci` exit0 **1978 passed / 0 failed / 2 ignored**；0 non-resource warnings（仅 4 条 GNU version resource 提示）。`cargo metadata --offline --locked --no-deps`/`--filter-platform x86_64-pc-windows-gnu` exit0；无 platform-filter metadata 缺 offline accesskit_macos 缓存（online CI 可）。
+- **构建/快照**：Stage E GPUI 15:24:24 / 640,622,024 / `714FD3A5…`；Host+fallback+worker+mcp 14:13:05（hashes 见 status §2.0）；`tmp\verifier-11\stage-e\bin`（验收后大二进制副本已清理）。Stage D/E 临时文件规则：项目临时文件/脚本/证据统一放项目根 `tmp/`（`.gitignore` `/tmp/`、`/target/fixture/`），不新建 `%TEMP%`；SDK 仅 `D:\SDK` 便携工具链。
+- **Stage E portable dist**：**Stage E portable dist 已重建并 verify PASS（2026-12-22 16:01:58，after BUG-E1 fix）**：`dist\gterm-0.0.0-dev.c3cc6a8-windows-x86_64-portable.zip` **35,705,006 B / sha256 `BB0378702A34C8C32FBFFC7FA4BB8573EF2456840CCCFB290D2C20AB5250FD1A`**；`SHA256SUMS.txt` 已生成；`tools\dist\verify-portable.ps1` PASS（45 entries、5 exes byte-match release、4 个 CLI --version smoke、BUILD/README/PORTABLE 文档；GPUI smoke 故意跳过）；release exe sha256：`gterm.exe 3BE9DF1B…A6FB`、`gterm-ui-gpui.exe 36FE9043…4267`、`gterm-ui.exe 95358826…9B`、`gterm-session-worker.exe 419A244A…5222`、`gterm-mcp-daemon.exe 9E54BEF7…84EF`；日志 `tmp\stage-e-dist\dist-build-fix1.log`、`verify-portable.log`、`checksums.log`。旧 Stage C zip `515D376B…` 已被同名新 zip 替换（历史证据保留）。
+- **边界**：hosted CI（Windows blocking；Ubuntu/macOS prepared continue-on-error）未运行；MSVC/Linux/macOS builds 未实跑；`cargo xtask test --live` 需 Docker/POSIX 未跑（Docker 缺）；安装器 MSI/deb/rpm/dmg 未重建（portable 已重建并 verify PASS，新 zip BB037870…；旧 Stage C zip 已被替换）；11 新 Slint `@tr` msgid 未提取 translations pot/zh（GPUI en/zh tables 已覆盖，Slint fallback 可能英文）；旧 `%TEMP%` 项目临时件清理中。
+
+### 3.4 D50 Slint-drop（2026-12-24）
+
+- 当前版本 **GPUI-only**；Slint 已移出编译、发布、启动链（**无 feature 开关**；源码暂留磁盘，全量删除可后续）。
+- `yshell-app/Cargo.toml`：删除 `slint`（两个 target 表）、`slint-build`、`copypasta`、`rfd`、`raw-window-handle`、`[features]`，`autobins = false`，删除 `gterm-ui` `[[bin]]`；`src/bin/gterm-ui.rs` 与 `bootstrap.rs`/`remote_shell.rs`/`dialog_windows.rs`/`remote_dialogs.rs`/`remote_dialog_wire.rs`/`win_chrome.rs`/`windows.rs`/`role_shell.rs` 保留在磁盘但不再被 `mod`/`[[bin]]` 引用。
+- `build.rs` 不再调用 `slint_build`（不再编译 `ui/main_window.slint`）；保留 license/version/winresource。`lib.rs` 不再声明 Slint-only 模块与 `run_shell_role`。`yshell-ui` 保留（纯 Rust，runtime 使用其 appearance）。
+- 验证：`cargo tree --offline -p yshell-app -i slint` 报无匹配（依赖图无 Slint）；`cargo metadata --offline --no-deps` 的 yshell-app 无 slint 依赖、bins = `gterm,gterm-session-worker,gterm-mcp-daemon`；Cargo.lock 无 slint/i-slint/rfd/copypasta。
+- 构建命令：`cargo build --offline -p yshell-app --bins` 只构建 3 个 bin（gterm/worker/mcp）；`cargo build --offline -p yshell-app --bin gterm-ui` 报 `no bin target named gterm-ui`；GPUI Shell 用 `cargo build --offline -p yshell-gpui --bin gterm-ui-gpui`。
+- 发布：`xtask/src/dist.rs` `ROLE_BINARY_NAMES` 3 + `gterm` = **4 exe**；dist 显式 4 个 `--bin` 且不带 `--all-features`；安装器/portable/verify 期望 4 exe / 44 entries / 3 smokes。
+- 旧 `dist\gterm-0.0.0-dev.c3cc6a8-windows-x86_64-portable.zip`（Stage E，45 entries/5 exes）**未重建**，仍是旧 Host 启动链，不是当前发布物；发布前需重建并 verify。D50 后尚未重建新 final/identity-4、未 verifier 复验。日志 `tmp/stage-f/slint-drop/`。

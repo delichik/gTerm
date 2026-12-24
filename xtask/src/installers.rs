@@ -125,7 +125,7 @@ pub struct InstallerContext<'a> {
     pub work_dir: &'a Path,
     /// Host entry executable (`gterm`; headless, spawns the GUI Shell child).
     pub binary: &'a Path,
-    /// Thin role executables shipped beside [`Self::binary`] (GUI Shell /
+    /// Thin role executables shipped beside [`Self::binary`] (GPUI Shell /
     /// SessionWorker / MCP daemon).
     pub role_binaries: &'a [PathBuf],
     pub version: &'a str,
@@ -139,7 +139,7 @@ pub struct InstallerContext<'a> {
 impl InstallerContext<'_> {
     /// Resolve the role executables as absolute paths for a packaging template.
     fn role_binary_paths(&self) -> Result<[String; 3]> {
-        let [shell, worker, daemon] = self.role_binaries else {
+        let [gpui_shell, worker, daemon] = self.role_binaries else {
             bail!(
                 "expected {} role binaries next to {}",
                 crate::dist::ROLE_BINARY_NAMES.len(),
@@ -147,7 +147,7 @@ impl InstallerContext<'_> {
             );
         };
         Ok([
-            absolute_path(shell)?,
+            absolute_path(gpui_shell)?,
             absolute_path(worker)?,
             absolute_path(daemon)?,
         ])
@@ -216,7 +216,7 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
     let template = ctx.root.join("packaging/windows/gterm.wxs");
     let version = msi_version(ctx.version);
     let binary_path = absolute_path(ctx.binary)?;
-    let [shell_bin, worker_bin, daemon_bin] = ctx.role_binary_paths()?;
+    let [gpui_shell_bin, worker_bin, daemon_bin] = ctx.role_binary_paths()?;
     let license = absolute_path(&ctx.root.join("LICENSE"))?;
     let license_rtf = absolute_path(&license_rtf_path)?;
     let fonts = absolute_path(&fonts_dir)?;
@@ -227,7 +227,7 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         &[
             ("@VERSION@", version.as_str()),
             ("@BINARY@", binary_path.as_str()),
-            ("@SHELL_BIN@", shell_bin.as_str()),
+            ("@GPUI_SHELL_BIN@", gpui_shell_bin.as_str()),
             ("@SESSION_WORKER_BIN@", worker_bin.as_str()),
             ("@MCP_DAEMON_BIN@", daemon_bin.as_str()),
             ("@LICENSE@", license.as_str()),
@@ -290,7 +290,8 @@ fn dmg(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         fs::create_dir_all(&resources_dir)?;
 
         copy_file(ctx.binary, &macos_dir.join("gterm"), true)?;
-        // The Host entry (`gterm`) spawns these role executables as siblings.
+        // The Host entry (`gterm`) spawns these role executables as siblings
+        // (GPUI Shell, worker and MCP daemon).
         let mut staged_helpers = Vec::with_capacity(ctx.role_binaries.len());
         for role in ctx.role_binaries {
             let name = role
@@ -828,7 +829,7 @@ mod tests {
             &[
                 ("@VERSION@", "0.1.0"),
                 ("@BINARY@", r"C:\build\gterm.exe"),
-                ("@SHELL_BIN@", r"C:\build\gterm-ui.exe"),
+                ("@GPUI_SHELL_BIN@", r"C:\build\gterm-ui-gpui.exe"),
                 ("@SESSION_WORKER_BIN@", r"C:\build\gterm-session-worker.exe"),
                 ("@MCP_DAEMON_BIN@", r"C:\build\gterm-mcp-daemon.exe"),
                 ("@LICENSE@", r"C:\build\LICENSE"),
@@ -882,7 +883,7 @@ mod tests {
             "MSI template must configure the gterm.exe icon and shortcut"
         );
         for (placeholder, component) in [
-            ("@SHELL_BIN@", "GTermUiExecutable"),
+            ("@GPUI_SHELL_BIN@", "GTermUiGpuiExecutable"),
             ("@SESSION_WORKER_BIN@", "GTermSessionWorkerExecutable"),
             ("@MCP_DAEMON_BIN@", "GTermMcpDaemonExecutable"),
         ] {
@@ -903,6 +904,13 @@ mod tests {
             !wxs.contains("@HOST_BIN@") && !wxs.contains("GTermHostExecutable"),
             "gterm.exe is the Host entry; there is no separate gterm-host binary"
         );
+        assert!(
+            !wxs.contains("@SHELL_BIN@")
+                && !wxs.contains("GTermUiExecutable")
+                && !wxs.contains("GTermUiExe\"")
+                && !wxs.contains("gterm-ui.exe"),
+            "MSI must not ship the legacy Slint Shell"
+        );
     }
 
     #[test]
@@ -920,6 +928,53 @@ mod tests {
         assert!(
             portable.contains("xattr -dr com.apple.quarantine"),
             "PORTABLE.txt must document recursive quarantine removal for all role binaries"
+        );
+    }
+
+    #[test]
+    fn linux_packages_and_portable_docs_ship_gpui_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let spec = fs::read_to_string(root.join("packaging/linux/gterm.spec.in"))
+            .expect("read packaging/linux/gterm.spec.in");
+        for binary in [
+            "gterm",
+            "gterm-ui-gpui",
+            "gterm-session-worker",
+            "gterm-mcp-daemon",
+        ] {
+            assert!(
+                spec.contains(&format!("%{{buildroot}}/usr/bin/{binary}")),
+                "RPM spec %install must install {binary}"
+            );
+            assert!(
+                spec.lines()
+                    .any(|line| line.trim() == format!("/usr/bin/{binary}")),
+                "RPM spec %files must own /usr/bin/{binary}"
+            );
+        }
+        assert!(
+            !spec.contains("%{buildroot}/usr/bin/gterm-ui %")
+                && !spec.lines().any(|line| line.trim() == "/usr/bin/gterm-ui"),
+            "RPM spec must not install or own the legacy Slint Shell"
+        );
+
+        let manifest = fs::read_to_string(root.join("crates/yshell-app/Cargo.toml"))
+            .expect("read crates/yshell-app/Cargo.toml");
+        assert!(
+            manifest.contains("[\"target/release/gterm-ui-gpui\", \"usr/bin/\", \"755\"]"),
+            "cargo-deb assets must include gterm-ui-gpui"
+        );
+        assert!(
+            !manifest.contains("[\"target/release/gterm-ui\", \"usr/bin/\", \"755\"]"),
+            "cargo-deb assets must not include the legacy Slint Shell"
+        );
+
+        let portable = fs::read_to_string(root.join("packaging/PORTABLE.txt"))
+            .expect("read packaging/PORTABLE.txt");
+        assert!(portable.contains("gterm-ui-gpui*"));
+        assert!(
+            !portable.contains("gterm-ui*"),
+            "PORTABLE.txt must not document the legacy Slint Shell"
         );
     }
 }

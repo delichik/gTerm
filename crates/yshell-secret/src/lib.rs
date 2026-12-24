@@ -326,9 +326,164 @@ impl Keychain for FakeKeychain {
     }
 }
 
+/// Maximum UTF-16 code units stored in a single chunk entry.
+///
+/// Windows Credential Manager caps a generic credential's blob at
+/// `CRED_MAX_CREDENTIAL_BLOB_SIZE` (2560 **bytes**). `keyring`'s Windows
+/// backend encodes passwords as UTF-16 and rejects anything over
+/// `utf16_units * 2 > 2560`, so the real ceiling is 1280 UTF-16 code units
+/// (its `TooLong` message misleadingly renders the byte limit as "2560
+/// chars"). 1000 code units keeps headroom for both ASCII and non-BMP text.
+const OS_KEYCHAIN_CHUNK_UTF16_LIMIT: usize = 1000;
+
+/// Versioned prefix of the small manifest stored in the base entry of a
+/// chunked secret. The manifest carries only chunk count, lengths, and an
+/// integrity digest — never plaintext.
+const OS_KEYCHAIN_MANIFEST_PREFIX: &str = "yshell-secret-chunked:v1:";
+
+/// Upper bound on the chunk count accepted from a manifest (~1 MiB of UTF-16
+/// text at 1000 units per chunk).
+const OS_KEYCHAIN_MAX_CHUNKS: usize = 1024;
+
+/// Metadata kept in the base keychain entry for a value split across
+/// `<ref>#chunk-0`, `<ref>#chunk-1`, ... entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkManifest {
+    count: usize,
+    total_utf16: usize,
+    total_bytes: usize,
+    digest: u64,
+}
+
+impl ChunkManifest {
+    fn for_value(value: &str, count: usize) -> Self {
+        Self {
+            count,
+            total_utf16: value.encode_utf16().count(),
+            total_bytes: value.len(),
+            digest: fingerprint(value.as_bytes()),
+        }
+    }
+
+    fn encode(self) -> String {
+        format!(
+            "{OS_KEYCHAIN_MANIFEST_PREFIX}{}:{}:{}:{:016x}",
+            self.count, self.total_utf16, self.total_bytes, self.digest
+        )
+    }
+}
+
+fn chunk_entry_name(secret_ref: &SecretRef, index: usize) -> String {
+    format!("{}#chunk-{index}", secret_ref.as_str())
+}
+
+fn corrupt_chunked_secret_error(secret_ref: &SecretRef, detail: &str) -> SecretError {
+    SecretError::Backend(format!(
+        "corrupt chunked secret `{}`: {detail}",
+        secret_ref.as_str()
+    ))
+}
+
+/// Parses a base-entry value. `Ok(None)` means the value is a legacy/plain
+/// secret stored directly in the base entry; `Err` means it claims to be a
+/// chunk manifest but is malformed.
+fn parse_chunk_manifest(
+    secret_ref: &SecretRef,
+    value: &str,
+) -> Result<Option<ChunkManifest>, SecretError> {
+    let Some(payload) = value.strip_prefix(OS_KEYCHAIN_MANIFEST_PREFIX) else {
+        return Ok(None);
+    };
+    let mut parts = payload.split(':');
+    let (Some(count), Some(total_utf16), Some(total_bytes), Some(digest), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(corrupt_chunked_secret_error(
+            secret_ref,
+            "malformed manifest",
+        ));
+    };
+    let parse_field = |field: &str| -> Result<usize, SecretError> {
+        field
+            .parse::<usize>()
+            .map_err(|_| corrupt_chunked_secret_error(secret_ref, "malformed manifest field"))
+    };
+    let count = parse_field(count)?;
+    let total_utf16 = parse_field(total_utf16)?;
+    let total_bytes = parse_field(total_bytes)?;
+    if count == 0 || count > OS_KEYCHAIN_MAX_CHUNKS {
+        return Err(corrupt_chunked_secret_error(
+            secret_ref,
+            "chunk count out of range",
+        ));
+    }
+    // A UTF-8 string has at most 3 bytes per UTF-16 code unit (ASCII=1,
+    // BMP=3, non-BMP=2), so anything larger is internally inconsistent.
+    if total_utf16 > count.saturating_mul(OS_KEYCHAIN_CHUNK_UTF16_LIMIT)
+        || total_bytes > total_utf16.saturating_mul(3)
+    {
+        return Err(corrupt_chunked_secret_error(
+            secret_ref,
+            "manifest totals inconsistent",
+        ));
+    }
+    if digest.len() != 16 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(corrupt_chunked_secret_error(
+            secret_ref,
+            "malformed manifest digest",
+        ));
+    }
+    let digest = u64::from_str_radix(digest, 16)
+        .map_err(|_| corrupt_chunked_secret_error(secret_ref, "malformed manifest digest"))?;
+    Ok(Some(ChunkManifest {
+        count,
+        total_utf16,
+        total_bytes,
+        digest,
+    }))
+}
+
+/// Splits `value` on character boundaries so every chunk stays within
+/// [`OS_KEYCHAIN_CHUNK_UTF16_LIMIT`] UTF-16 code units and remains valid UTF-8.
+fn split_secret_into_chunks(
+    secret_ref: &SecretRef,
+    value: &str,
+) -> Result<Vec<String>, SecretError> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_utf16 = 0usize;
+    for character in value.chars() {
+        let units = character.len_utf16();
+        if current_utf16 + units > OS_KEYCHAIN_CHUNK_UTF16_LIMIT {
+            chunks.push(std::mem::take(&mut current));
+            current_utf16 = 0;
+        }
+        current.push(character);
+        current_utf16 += units;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() || chunks.len() > OS_KEYCHAIN_MAX_CHUNKS {
+        return Err(SecretError::Backend(format!(
+            "secret `{}` is too large to store in the OS keychain",
+            secret_ref.as_str()
+        )));
+    }
+    Ok(chunks)
+}
+
 pub struct OsKeychain {
     service_name: String,
-    entries: Mutex<HashMap<SecretRef, Entry>>,
+    /// Entries are cached by full credential name (base ref or chunk ref).
+    /// Besides avoiding repeated construction, `keyring`'s in-memory mock
+    /// credential keeps its data inside the `Entry`, so reusing the cached
+    /// entry is what lets mock-backed tests observe a persistent store.
+    entries: Mutex<HashMap<String, Entry>>,
 }
 
 impl OsKeychain {
@@ -340,23 +495,68 @@ impl OsKeychain {
         }
     }
 
-    fn with_entry<T>(
+    fn with_named_entry<T>(
         &self,
-        secret_ref: &SecretRef,
+        name: &str,
         op: impl FnOnce(&Entry) -> Result<T, SecretError>,
     ) -> Result<T, SecretError> {
         let mut entries = self
             .entries
             .lock()
             .map_err(|_| SecretError::Backend("os keychain mutex poisoned".to_owned()))?;
-        let entry = if let Some(entry) = entries.get(secret_ref) {
-            entry
-        } else {
-            let entry = Entry::new(&self.service_name, secret_ref.as_str())
+        if !entries.contains_key(name) {
+            let entry = Entry::new(&self.service_name, name)
                 .map_err(|error| map_keyring_error("build entry", error))?;
-            entries.entry(secret_ref.clone()).or_insert(entry)
-        };
+            entries.insert(name.to_owned(), entry);
+        }
+        let entry = entries
+            .get(name)
+            .ok_or_else(|| SecretError::Backend("os keychain entry cache miss".to_owned()))?;
         op(entry)
+    }
+
+    fn forget_named_entry(&self, name: &str) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.remove(name);
+        }
+    }
+
+    fn read_named_entry(&self, name: &str, action: &str) -> Result<String, SecretError> {
+        self.with_named_entry(name, |entry| {
+            entry
+                .get_password()
+                .map_err(|error| map_keyring_error(action, error))
+        })
+    }
+
+    fn delete_named_entry(&self, name: &str, action: &str) -> Result<(), SecretError> {
+        let result = self.with_named_entry(name, |entry| {
+            entry
+                .delete_credential()
+                .map_err(|error| map_keyring_error(action, error))
+        });
+        if result.is_ok() || matches!(result, Err(SecretError::NotFound(_))) {
+            self.forget_named_entry(name);
+        }
+        result
+    }
+
+    /// Deletes the chunk entries in `indices`, treating already-missing chunks
+    /// as removed. Other backend errors are surfaced so callers can retry.
+    fn delete_chunk_entries(
+        &self,
+        secret_ref: &SecretRef,
+        indices: std::ops::Range<usize>,
+        action: &str,
+    ) -> Result<(), SecretError> {
+        for index in indices {
+            let name = chunk_entry_name(secret_ref, index);
+            match self.delete_named_entry(&name, action) {
+                Ok(()) | Err(SecretError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -371,28 +571,161 @@ impl fmt::Debug for OsKeychain {
 
 impl Keychain for OsKeychain {
     fn put(&self, secret_ref: SecretRef, secret: SecretString) -> Result<(), SecretError> {
-        self.with_entry(&secret_ref, |entry| {
-            entry
-                .set_password(secret.expose_secret())
-                .map_err(|error| map_keyring_error("store secret", error))
-        })
+        let value = secret.expose_secret();
+        // Inspect the previous base entry so chunks left over from a longer
+        // chunked value can be removed once the new value is committed.
+        let previous_count =
+            match self.read_named_entry(secret_ref.as_str(), "inspect previous secret") {
+                Ok(previous) => match parse_chunk_manifest(&secret_ref, &previous) {
+                    Ok(Some(manifest)) => manifest.count,
+                    // Legacy raw values carry no chunks. A corrupt manifest is
+                    // treated like "unknown old chunks": overwriting repairs the
+                    // base entry and any unidentifiable orphans are never read.
+                    Ok(None) | Err(_) => 0,
+                },
+                Err(SecretError::NotFound(_)) => 0,
+                Err(error) => return Err(error),
+            };
+        let utf16_len = value.encode_utf16().count();
+        // Values within the limit keep the legacy single-entry layout so old
+        // and new builds read them identically. A small value that happens to
+        // start with the manifest prefix is escaped into a one-chunk manifest
+        // so `get` cannot mistake it for metadata.
+        let chunked = utf16_len > OS_KEYCHAIN_CHUNK_UTF16_LIMIT
+            || value.starts_with(OS_KEYCHAIN_MANIFEST_PREFIX);
+        let new_count = if chunked {
+            let chunks = split_secret_into_chunks(&secret_ref, value)?;
+            let new_count = chunks.len();
+            // Store every chunk before publishing the manifest so the base
+            // entry never points at chunks that have not been written yet.
+            for (index, chunk) in chunks.iter().enumerate() {
+                let name = chunk_entry_name(&secret_ref, index);
+                self.with_named_entry(&name, |entry| {
+                    entry
+                        .set_password(chunk)
+                        .map_err(|error| map_keyring_error("store secret chunk", error))
+                })?;
+            }
+            let manifest = ChunkManifest::for_value(value, new_count);
+            self.with_named_entry(secret_ref.as_str(), |entry| {
+                entry
+                    .set_password(&manifest.encode())
+                    .map_err(|error| map_keyring_error("store secret manifest", error))
+            })?;
+            new_count
+        } else {
+            self.with_named_entry(secret_ref.as_str(), |entry| {
+                entry
+                    .set_password(value)
+                    .map_err(|error| map_keyring_error("store secret", error))
+            })?;
+            0
+        };
+        if previous_count > new_count {
+            self.delete_chunk_entries(
+                &secret_ref,
+                new_count..previous_count,
+                "remove stale secret chunk",
+            )?;
+        }
+        Ok(())
     }
 
     fn get(&self, secret_ref: &SecretRef) -> Result<SecretString, SecretError> {
-        self.with_entry(secret_ref, |entry| {
-            entry
-                .get_password()
-                .map(SecretString::from)
-                .map_err(|error| map_keyring_error("load secret", error))
-        })
+        let raw = self.read_named_entry(secret_ref.as_str(), "load secret")?;
+        let Some(manifest) = parse_chunk_manifest(secret_ref, &raw)? else {
+            // Legacy small value stored directly in the base entry.
+            return Ok(SecretString::from(raw));
+        };
+        let mut assembled = String::new();
+        let mut assembled_utf16 = 0usize;
+        for index in 0..manifest.count {
+            let name = chunk_entry_name(secret_ref, index);
+            let chunk = self
+                .read_named_entry(&name, "load secret chunk")
+                .map_err(|error| match error {
+                    SecretError::NotFound(_) => SecretError::Backend(format!(
+                        "chunked secret `{}` is missing chunk {index} of {}",
+                        secret_ref.as_str(),
+                        manifest.count
+                    )),
+                    other => other,
+                })?;
+            let chunk_utf16 = chunk.encode_utf16().count();
+            if chunk.is_empty() || chunk_utf16 > OS_KEYCHAIN_CHUNK_UTF16_LIMIT {
+                return Err(corrupt_chunked_secret_error(
+                    secret_ref,
+                    &format!("chunk {index} has invalid length"),
+                ));
+            }
+            if chunk_utf16 > manifest.total_utf16.saturating_sub(assembled_utf16) {
+                return Err(corrupt_chunked_secret_error(
+                    secret_ref,
+                    "chunk sizes exceed manifest total",
+                ));
+            }
+            assembled.push_str(&chunk);
+            assembled_utf16 += chunk_utf16;
+        }
+        if assembled_utf16 != manifest.total_utf16
+            || assembled.len() != manifest.total_bytes
+            || fingerprint(assembled.as_bytes()) != manifest.digest
+        {
+            return Err(corrupt_chunked_secret_error(
+                secret_ref,
+                "reassembled value does not match manifest",
+            ));
+        }
+        Ok(SecretString::from(assembled))
     }
 
     fn delete(&self, secret_ref: &SecretRef) -> Result<(), SecretError> {
-        self.with_entry(secret_ref, |entry| {
+        let raw = match self.read_named_entry(secret_ref.as_str(), "load secret") {
+            Ok(raw) => raw,
+            // Preserve the pre-chunking error shape for a missing base entry.
+            Err(SecretError::NotFound(_)) => {
+                return Err(map_keyring_error("delete secret", keyring::Error::NoEntry));
+            }
+            Err(error) => return Err(error),
+        };
+        if let Ok(Some(manifest)) = parse_chunk_manifest(secret_ref, &raw) {
+            // Remove chunks first: if this fails midway the base manifest
+            // remains, so a retry still knows what to delete and `get` never
+            // returns a partially reassembled value.
+            self.delete_chunk_entries(secret_ref, 0..manifest.count, "delete secret chunk")?;
+        }
+        // Legacy raw values, and a corrupt manifest whose chunk count cannot
+        // be trusted, only have a base entry to remove.
+        self.delete_named_entry(secret_ref.as_str(), "delete secret")
+    }
+}
+
+#[cfg(test)]
+impl OsKeychain {
+    /// Test-only: read the raw value of any credential name (base or chunk)
+    /// through the same cached entry the production code uses, so the
+    /// in-memory mock keyring behaves like a persistent store.
+    fn test_raw_get(&self, name: &str) -> Option<String> {
+        match self.read_named_entry(name, "test raw load") {
+            Ok(value) => Some(value),
+            Err(SecretError::NotFound(_)) => None,
+            Err(error) => panic!("test raw load failed: {error}"),
+        }
+    }
+
+    /// Test-only: write a raw value (simulates legacy data or tampering).
+    fn test_raw_set(&self, name: &str, value: &str) {
+        self.with_named_entry(name, |entry| {
             entry
-                .delete_credential()
-                .map_err(|error| map_keyring_error("delete secret", error))
+                .set_password(value)
+                .map_err(|error| map_keyring_error("test raw store", error))
         })
+        .expect("test raw store");
+    }
+
+    /// Test-only: delete a raw credential entry (simulates a missing chunk).
+    fn test_raw_delete(&self, name: &str) {
+        let _ = self.delete_named_entry(name, "test raw delete");
     }
 }
 
@@ -684,6 +1017,19 @@ mod tests {
         LOCK.get_or_init(|| StdMutex::new(()))
     }
 
+    /// Installs the in-memory keyring mock. Callers must hold
+    /// `keyring_test_lock()` so the process-global builder is not swapped
+    /// while another test is creating entries.
+    fn install_mock_keyring() {
+        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+    }
+
+    fn patterned_secret(len: usize, seed: usize) -> String {
+        (0..len)
+            .map(|index| char::from(b'a' + ((index + seed * 7) % 26) as u8))
+            .collect()
+    }
+
     #[test]
     fn secret_ref_is_opaque_identifier() {
         let secret_ref = SecretRef::new("keychain://yshell/session/demo");
@@ -809,7 +1155,7 @@ mod tests {
     #[test]
     fn os_keychain_implements_real_keyring_boundary_via_mock_store() {
         let _guard = keyring_test_lock().lock().expect("test lock");
-        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        install_mock_keyring();
 
         let keychain = OsKeychain::new("yshell-test");
         let secret_ref = SecretRef::new("keychain://yshell/session/demo");
@@ -822,6 +1168,535 @@ mod tests {
             "platform-secret"
         );
         keychain.delete(&secret_ref).expect("delete");
+        assert!(matches!(
+            keychain.get(&secret_ref),
+            Err(SecretError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn os_keychain_small_and_boundary_values_keep_the_legacy_single_entry_layout() {
+        let _guard = keyring_test_lock().lock().expect("test lock");
+        install_mock_keyring();
+        let keychain = OsKeychain::new("yshell-test-boundary");
+        let secret_ref = SecretRef::new("keychain://yshell/session/boundary");
+
+        // A value written by an older build (plain base entry, no manifest) is
+        // read back unchanged.
+        keychain.test_raw_set(secret_ref.as_str(), "legacy-small-secret");
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("legacy get")
+                .expose_secret(),
+            "legacy-small-secret"
+        );
+
+        let at_limit = "a".repeat(OS_KEYCHAIN_CHUNK_UTF16_LIMIT);
+        for value in ["", "platform-secret", at_limit.as_str()] {
+            keychain
+                .put(secret_ref.clone(), SecretString::from(value))
+                .expect("put");
+            assert_eq!(
+                keychain.test_raw_get(secret_ref.as_str()).as_deref(),
+                Some(value),
+                "values up to the UTF-16 limit must keep the legacy raw layout"
+            );
+            assert_eq!(
+                keychain.test_raw_get(&chunk_entry_name(&secret_ref, 0)),
+                None,
+                "raw values must not create chunk entries"
+            );
+            assert_eq!(
+                keychain.get(&secret_ref).expect("get").expose_secret(),
+                value
+            );
+        }
+
+        // Non-BMP characters count as two UTF-16 code units: 500 key emoji
+        // equal the 1000-unit limit and still stay in the base entry...
+        let exactly_limit = "🔑".repeat(OS_KEYCHAIN_CHUNK_UTF16_LIMIT / 2);
+        assert_eq!(
+            exactly_limit.encode_utf16().count(),
+            OS_KEYCHAIN_CHUNK_UTF16_LIMIT
+        );
+        keychain
+            .put(
+                secret_ref.clone(),
+                SecretString::from(exactly_limit.as_str()),
+            )
+            .expect("put emoji at limit");
+        assert_eq!(
+            keychain.test_raw_get(secret_ref.as_str()).as_deref(),
+            Some(exactly_limit.as_str())
+        );
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("get emoji at limit")
+                .expose_secret(),
+            exactly_limit
+        );
+
+        // ...adding one more code unit splits into chunks on a character
+        // boundary, never in the middle of a surrogate pair.
+        let over_limit = format!("{exactly_limit}!");
+        assert_eq!(
+            over_limit.encode_utf16().count(),
+            OS_KEYCHAIN_CHUNK_UTF16_LIMIT + 1
+        );
+        keychain
+            .put(secret_ref.clone(), SecretString::from(over_limit.as_str()))
+            .expect("put emoji over limit");
+        let raw_base = keychain
+            .test_raw_get(secret_ref.as_str())
+            .expect("manifest");
+        assert!(raw_base.starts_with(OS_KEYCHAIN_MANIFEST_PREFIX));
+        assert!(raw_base.encode_utf16().count() <= OS_KEYCHAIN_CHUNK_UTF16_LIMIT);
+        assert_eq!(
+            keychain
+                .test_raw_get(&chunk_entry_name(&secret_ref, 0))
+                .as_deref(),
+            Some(exactly_limit.as_str())
+        );
+        assert_eq!(
+            keychain
+                .test_raw_get(&chunk_entry_name(&secret_ref, 1))
+                .as_deref(),
+            Some("!")
+        );
+        assert_eq!(
+            keychain.test_raw_get(&chunk_entry_name(&secret_ref, 2)),
+            None
+        );
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("get emoji over limit")
+                .expose_secret(),
+            over_limit
+        );
+    }
+
+    #[test]
+    fn os_keychain_round_trips_a_large_secret_across_chunk_entries() {
+        let _guard = keyring_test_lock().lock().expect("test lock");
+        install_mock_keyring();
+        let keychain = OsKeychain::new("yshell-test-large");
+        let secret_ref = SecretRef::new("keychain://yshell/keys/rsa4096-material");
+        let value = patterned_secret(7000, 0);
+
+        keychain
+            .put(secret_ref.clone(), SecretString::from(value.as_str()))
+            .expect("put large");
+
+        let raw_base = keychain
+            .test_raw_get(secret_ref.as_str())
+            .expect("manifest base");
+        assert!(raw_base.starts_with(OS_KEYCHAIN_MANIFEST_PREFIX));
+        assert!(
+            raw_base.encode_utf16().count() <= OS_KEYCHAIN_CHUNK_UTF16_LIMIT,
+            "the base entry must only hold the small manifest"
+        );
+        assert!(
+            raw_base.encode_utf16().count() < 1280,
+            "the manifest must fit Windows Credential Manager's 2560-byte blob"
+        );
+        assert!(!raw_base.contains(&value[..64]));
+
+        let mut reassembled = String::new();
+        let mut chunk_count = 0usize;
+        while let Some(chunk) = keychain.test_raw_get(&chunk_entry_name(&secret_ref, chunk_count)) {
+            assert!(!chunk.is_empty());
+            assert!(
+                chunk.encode_utf16().count() <= OS_KEYCHAIN_CHUNK_UTF16_LIMIT,
+                "chunk {chunk_count} must stay under the platform limit"
+            );
+            reassembled.push_str(&chunk);
+            chunk_count += 1;
+        }
+        let expected_chunks = value.len().div_ceil(OS_KEYCHAIN_CHUNK_UTF16_LIMIT);
+        assert_eq!(chunk_count, expected_chunks);
+        assert_eq!(chunk_count, 7);
+        assert_eq!(reassembled, value);
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("get large")
+                .expose_secret(),
+            value
+        );
+
+        // Delete removes the base entry and every chunk.
+        keychain.delete(&secret_ref).expect("delete large");
+        assert_eq!(keychain.test_raw_get(secret_ref.as_str()), None);
+        for index in 0..chunk_count {
+            assert_eq!(
+                keychain.test_raw_get(&chunk_entry_name(&secret_ref, index)),
+                None,
+                "chunk {index} left behind after delete"
+            );
+        }
+        assert!(matches!(
+            keychain.get(&secret_ref),
+            Err(SecretError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn os_keychain_overwrite_cleans_up_chunks_when_the_length_changes() {
+        let _guard = keyring_test_lock().lock().expect("test lock");
+        install_mock_keyring();
+        let keychain = OsKeychain::new("yshell-test-overwrite");
+        let secret_ref = SecretRef::new("keychain://yshell/keys/overwrite");
+        let short = "short-secret";
+        let four_chunks = patterned_secret(3600, 1);
+        let six_chunks = patterned_secret(5600, 2);
+        let three_chunks = patterned_secret(2600, 3);
+
+        // Legacy raw -> large.
+        keychain
+            .put(secret_ref.clone(), SecretString::from(short))
+            .expect("put short");
+        assert_eq!(
+            keychain.test_raw_get(secret_ref.as_str()).as_deref(),
+            Some(short)
+        );
+        keychain
+            .put(secret_ref.clone(), SecretString::from(four_chunks.as_str()))
+            .expect("small -> four chunks");
+        assert_eq!(
+            keychain.get(&secret_ref).expect("get four").expose_secret(),
+            four_chunks
+        );
+        for index in 0..4 {
+            assert!(keychain
+                .test_raw_get(&chunk_entry_name(&secret_ref, index))
+                .is_some());
+        }
+        assert_eq!(
+            keychain.test_raw_get(&chunk_entry_name(&secret_ref, 4)),
+            None
+        );
+
+        // Growing chunked -> chunked.
+        keychain
+            .put(secret_ref.clone(), SecretString::from(six_chunks.as_str()))
+            .expect("four -> six chunks");
+        assert_eq!(
+            keychain.get(&secret_ref).expect("get six").expose_secret(),
+            six_chunks
+        );
+        for index in 0..6 {
+            assert!(keychain
+                .test_raw_get(&chunk_entry_name(&secret_ref, index))
+                .is_some());
+        }
+        assert_eq!(
+            keychain.test_raw_get(&chunk_entry_name(&secret_ref, 6)),
+            None
+        );
+
+        // Shrinking chunked -> chunked removes the stale tail chunks.
+        keychain
+            .put(
+                secret_ref.clone(),
+                SecretString::from(three_chunks.as_str()),
+            )
+            .expect("six -> three chunks");
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("get three")
+                .expose_secret(),
+            three_chunks
+        );
+        for index in 0..3 {
+            assert!(keychain
+                .test_raw_get(&chunk_entry_name(&secret_ref, index))
+                .is_some());
+        }
+        for index in 3..6 {
+            assert_eq!(
+                keychain.test_raw_get(&chunk_entry_name(&secret_ref, index)),
+                None,
+                "stale chunk {index} survived shrink overwrite"
+            );
+        }
+
+        // Chunked -> small goes back to the legacy raw layout and drops all chunks.
+        keychain
+            .put(secret_ref.clone(), SecretString::from("tiny-again"))
+            .expect("three -> raw");
+        assert_eq!(
+            keychain.test_raw_get(secret_ref.as_str()).as_deref(),
+            Some("tiny-again")
+        );
+        assert_eq!(
+            keychain.get(&secret_ref).expect("get tiny").expose_secret(),
+            "tiny-again"
+        );
+        for index in 0..6 {
+            assert_eq!(
+                keychain.test_raw_get(&chunk_entry_name(&secret_ref, index)),
+                None,
+                "chunk {index} survived overwrite to a small value"
+            );
+        }
+
+        // Small -> large again, then delete and reuse the same ref.
+        keychain
+            .put(secret_ref.clone(), SecretString::from(six_chunks.as_str()))
+            .expect("raw -> six chunks");
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("get six again")
+                .expose_secret(),
+            six_chunks
+        );
+        keychain.delete(&secret_ref).expect("delete");
+        assert!(matches!(
+            keychain.get(&secret_ref),
+            Err(SecretError::NotFound(_))
+        ));
+        keychain
+            .put(secret_ref.clone(), SecretString::from("reused-ref"))
+            .expect("put after delete");
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("get reused")
+                .expose_secret(),
+            "reused-ref"
+        );
+    }
+
+    #[test]
+    fn os_keychain_reports_missing_and_corrupt_chunks_without_leaking_plaintext() {
+        let _guard = keyring_test_lock().lock().expect("test lock");
+        install_mock_keyring();
+        let keychain = OsKeychain::new("yshell-test-corrupt");
+        let secret_ref = SecretRef::new("keychain://yshell/keys/corrupt");
+        let value = format!("TOP-SECRET-MARKER-{}", patterned_secret(4300, 4));
+
+        keychain
+            .put(secret_ref.clone(), SecretString::from(value.as_str()))
+            .expect("put large");
+        let manifest = keychain
+            .test_raw_get(secret_ref.as_str())
+            .expect("manifest");
+        assert!(
+            !manifest.contains("TOP-SECRET-MARKER"),
+            "manifest must not contain secret material"
+        );
+
+        // Missing chunk -> explicit error naming the missing index.
+        let chunk1_name = chunk_entry_name(&secret_ref, 1);
+        let saved_chunk1 = keychain.test_raw_get(&chunk1_name).expect("chunk 1");
+        keychain.test_raw_delete(&chunk1_name);
+        let error = keychain
+            .get(&secret_ref)
+            .expect_err("missing chunk must fail");
+        assert!(
+            matches!(&error, SecretError::Backend(message) if message.contains("missing chunk 1")),
+            "unexpected error: {error}"
+        );
+        assert!(!error.to_string().contains("TOP-SECRET-MARKER"));
+        keychain.test_raw_set(&chunk1_name, &saved_chunk1);
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("restored chunk 1")
+                .expose_secret(),
+            value
+        );
+
+        // Tampered chunk content with the same length fails the integrity check.
+        let chunk0_name = chunk_entry_name(&secret_ref, 0);
+        let saved_chunk0 = keychain.test_raw_get(&chunk0_name).expect("chunk 0");
+        let mut tampered = saved_chunk0.clone().into_bytes();
+        tampered[10] = if tampered[10] == b'z' { b'y' } else { b'z' };
+        keychain.test_raw_set(&chunk0_name, &String::from_utf8(tampered).expect("utf8"));
+        let error = keychain
+            .get(&secret_ref)
+            .expect_err("tampered chunk must fail");
+        assert!(
+            matches!(&error, SecretError::Backend(message) if message.contains("does not match manifest")),
+            "unexpected error: {error}"
+        );
+        assert!(!error.to_string().contains("TOP-SECRET-MARKER"));
+
+        // An oversized chunk entry is rejected explicitly.
+        keychain.test_raw_set(&chunk0_name, &"x".repeat(OS_KEYCHAIN_CHUNK_UTF16_LIMIT + 1));
+        let error = keychain
+            .get(&secret_ref)
+            .expect_err("oversized chunk must fail");
+        assert!(
+            matches!(&error, SecretError::Backend(message) if message.contains("invalid length")),
+            "unexpected error: {error}"
+        );
+        keychain.test_raw_set(&chunk0_name, &saved_chunk0);
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("restored chunk 0")
+                .expose_secret(),
+            value
+        );
+
+        // Malformed manifests and out-of-range counts are explicit errors.
+        for (bad_manifest, expected) in [
+            (
+                format!("{OS_KEYCHAIN_MANIFEST_PREFIX}not-a-manifest"),
+                "malformed manifest",
+            ),
+            (
+                format!("{OS_KEYCHAIN_MANIFEST_PREFIX}99999:1:1:0000000000000000"),
+                "chunk count out of range",
+            ),
+            (
+                ChunkManifest {
+                    digest: 0,
+                    ..ChunkManifest::for_value(&value, 5)
+                }
+                .encode(),
+                "does not match manifest",
+            ),
+            (
+                format!("{OS_KEYCHAIN_MANIFEST_PREFIX}1:1:1:zzzzzzzzzzzzzzzz"),
+                "malformed manifest digest",
+            ),
+        ] {
+            keychain.test_raw_set(secret_ref.as_str(), &bad_manifest);
+            let error = keychain
+                .get(&secret_ref)
+                .expect_err("bad manifest must fail");
+            assert!(
+                matches!(&error, SecretError::Backend(message) if message.contains(expected)),
+                "expected `{expected}` in error, got: {error}"
+            );
+            assert!(!error.to_string().contains("TOP-SECRET-MARKER"));
+        }
+
+        // A manifest claiming more chunks than exist reports the first missing one.
+        keychain.test_raw_set(
+            secret_ref.as_str(),
+            &ChunkManifest::for_value(&value, 9).encode(),
+        );
+        let error = keychain
+            .get(&secret_ref)
+            .expect_err("missing tail chunk must fail");
+        assert!(
+            matches!(&error, SecretError::Backend(message) if message.contains("missing chunk")),
+            "unexpected error: {error}"
+        );
+
+        // A corrupt base entry can still be overwritten with a fresh value.
+        let replacement = patterned_secret(3200, 5);
+        keychain
+            .put(secret_ref.clone(), SecretString::from(replacement.as_str()))
+            .expect("repair overwrite");
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("repaired get")
+                .expose_secret(),
+            replacement
+        );
+    }
+
+    #[test]
+    fn os_keychain_escapes_small_plaintext_that_starts_with_the_manifest_prefix() {
+        let _guard = keyring_test_lock().lock().expect("test lock");
+        install_mock_keyring();
+        let keychain = OsKeychain::new("yshell-test-prefix");
+        let secret_ref = SecretRef::new("keychain://yshell/keys/prefix-collision");
+
+        // This is a short plaintext value that looks exactly like a manifest.
+        let looks_like_manifest = format!("{OS_KEYCHAIN_MANIFEST_PREFIX}1:5:5:0000000000000000");
+        keychain
+            .put(
+                secret_ref.clone(),
+                SecretString::from(looks_like_manifest.as_str()),
+            )
+            .expect("put manifest-looking value");
+        let raw_base = keychain
+            .test_raw_get(secret_ref.as_str())
+            .expect("escaped base");
+        assert!(raw_base.starts_with(OS_KEYCHAIN_MANIFEST_PREFIX));
+        assert_ne!(raw_base, looks_like_manifest);
+        assert_eq!(
+            keychain
+                .test_raw_get(&chunk_entry_name(&secret_ref, 0))
+                .as_deref(),
+            Some(looks_like_manifest.as_str())
+        );
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("get escaped")
+                .expose_secret(),
+            looks_like_manifest
+        );
+
+        let second = format!("{OS_KEYCHAIN_MANIFEST_PREFIX}this-is-also-plaintext");
+        keychain
+            .put(secret_ref.clone(), SecretString::from(second.as_str()))
+            .expect("overwrite escaped");
+        assert_eq!(
+            keychain
+                .test_raw_get(&chunk_entry_name(&secret_ref, 0))
+                .as_deref(),
+            Some(second.as_str())
+        );
+        assert_eq!(
+            keychain.test_raw_get(&chunk_entry_name(&secret_ref, 1)),
+            None
+        );
+        assert_eq!(
+            keychain
+                .get(&secret_ref)
+                .expect("get escaped 2")
+                .expose_secret(),
+            second
+        );
+
+        keychain.delete(&secret_ref).expect("delete escaped");
+        assert_eq!(keychain.test_raw_get(secret_ref.as_str()), None);
+        assert_eq!(
+            keychain.test_raw_get(&chunk_entry_name(&secret_ref, 0)),
+            None
+        );
+        assert!(matches!(
+            keychain.get(&secret_ref),
+            Err(SecretError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn os_keychain_delete_removes_remaining_chunks_when_one_is_already_missing() {
+        let _guard = keyring_test_lock().lock().expect("test lock");
+        install_mock_keyring();
+        let keychain = OsKeychain::new("yshell-test-delete-missing");
+        let secret_ref = SecretRef::new("keychain://yshell/keys/delete-missing");
+        let value = patterned_secret(3600, 6);
+
+        keychain
+            .put(secret_ref.clone(), SecretString::from(value.as_str()))
+            .expect("put");
+        keychain.test_raw_delete(&chunk_entry_name(&secret_ref, 1));
+        keychain
+            .delete(&secret_ref)
+            .expect("delete must tolerate an already-missing chunk");
+        assert_eq!(keychain.test_raw_get(secret_ref.as_str()), None);
+        for index in 0..4 {
+            assert_eq!(
+                keychain.test_raw_get(&chunk_entry_name(&secret_ref, index)),
+                None,
+                "chunk {index} left behind after delete"
+            );
+        }
         assert!(matches!(
             keychain.get(&secret_ref),
             Err(SecretError::NotFound(_))

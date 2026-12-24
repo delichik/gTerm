@@ -130,7 +130,7 @@ export global TextFormats {
             return @tr("MainWindow" => "Run Auth Test to validate the current editor fields without saving.");
         }
         if kind == "loaded" {
-            return @tr("MainWindow" => "Loaded saved session into the editor. Run Auth Test before saving if you want to validate the current form.");
+            return @tr("MainWindow" => "Saved session loaded. Run Auth Test to check the current form before saving.");
         }
         if kind == "failed" {
             return @tr("MainWindow" => "Auth test failed: {0}", error);
@@ -448,7 +448,7 @@ export global TextFormats {
             return @tr("MainWindow" => "Quick Connect error: {0}", param_1);
         }
         if kind == "session-saved" {
-            return @tr("MainWindow" => "Saved active runtime session as profile `{0}`. Config now contains {1} saved session(s).", param_1, param_2);
+            return @tr("MainWindow" => "Saved active runtime session as `{0}`. Config now has {1} saved session(s).", param_1, param_2);
         }
         if kind == "session-deleted" {
             return @tr("MainWindow" => "Deleted saved session `{0}` and persisted the updated config.", param_1);
@@ -534,6 +534,64 @@ export global TextFormats {
         }
         if kind == "input-sync-ai-opt-out" {
             return @tr("MainWindow" => "AI input turned off input sync for `{0}`.", param_1);
+        }
+        // --- Stage D：补全 runtime 中新增/既有 literal status kind 的模板 -------
+        if kind == "session-shell-not-live" {
+            return @tr("MainWindow" => "Connected to {0}, but the shell is not live. Reconnect or check the worker log.", param_1);
+        }
+        if kind == "session-connect-timeout" {
+            return @tr("MainWindow" => "The connection attempt to {0} timed out.", param_1);
+        }
+        if kind == "sessions-connect-all" {
+            return @tr("MainWindow" => "Connect All finished: {0} active, {1} failed.", param_1, param_2);
+        }
+        if kind == "quick-command-missing" {
+            return @tr("MainWindow" => "Quick command not found.");
+        }
+        if kind == "quick-command-group-missing" {
+            return @tr("MainWindow" => "Quick command group not found.");
+        }
+        if kind == "quick-command-group-persist-failed" {
+            return @tr("MainWindow" => "Could not save quick command groups: {0}", param_2);
+        }
+        if kind == "quick-command-group-reordered" {
+            return @tr("MainWindow" => "Moved group `{0}`.", param_1);
+        }
+        if kind == "quick-command-group-deleted" {
+            return @tr("MainWindow" => "Deleted group `{0}`. {1} quick command(s) moved to Ungrouped.", param_1, param_2);
+        }
+        if kind == "quick-command-already-in-group" {
+            return @tr("MainWindow" => "Quick command `{0}` is already in `{1}`.", param_1, param_2);
+        }
+        if kind == "quick-command-persist-failed" {
+            return @tr("MainWindow" => "Could not save quick command `{0}`: {1}", param_1, param_2);
+        }
+        if kind == "quick-command-duplicated" {
+            return @tr("MainWindow" => "Duplicated quick command as `{0}`.", param_1);
+        }
+        if kind == "quick-command-deleted" {
+            return @tr("MainWindow" => "Deleted quick command `{0}`.", param_1);
+        }
+        if kind == "quick-command-reordered" {
+            return @tr("MainWindow" => "Moved quick command `{0}`.", param_1);
+        }
+        if kind == "quick-command-no-active-terminal" {
+            return @tr("MainWindow" => "Open a connected terminal before running quick command `{0}`.", param_1);
+        }
+        if kind == "quick-command-terminal-not-connected" {
+            return @tr("MainWindow" => "Connect the terminal before running quick command `{0}`.", param_1);
+        }
+        if kind == "quick-command-sent" {
+            return @tr("MainWindow" => "Ran quick command `{0}`.", param_1);
+        }
+        if kind == "quick-command-run-failed" {
+            return @tr("MainWindow" => "Failed to run quick command `{0}`: {1}", param_1, param_2);
+        }
+        if kind == "transfer-retry-unavailable" {
+            return @tr("MainWindow" => "Transfer `{0}` has no retained job details, so it was not retried.", param_1);
+        }
+        if kind == "transfer-retry-failed" {
+            return @tr("MainWindow" => "Could not retry transfer `{0}`: the transfer worker is unavailable.", param_1);
         }
         return fallback;
     }
@@ -1085,7 +1143,7 @@ export global TextFormats {
             return @tr("MainWindow" => "Created a runtime-backed session draft.");
         }
         if kind == "session-hostkey-canceled" {
-            return @tr("MainWindow" => "Canceled host key confirmation. No changes were written and the connection was not started.");
+            return @tr("MainWindow" => "Canceled host key confirmation. Nothing was saved or connected.");
         }
         if kind == "session-password-canceled" {
             return @tr("MainWindow" => "Canceled the password prompt. The connection was not started.");
@@ -1181,7 +1239,7 @@ export global TextFormats {
             return @tr("MainWindow" => "Run Auth Test to validate the current editor fields without saving.");
         }
         if kind == "editor-auth-test-loaded" {
-            return @tr("MainWindow" => "Loaded saved session into the editor. Run Auth Test before saving if you want to validate the current form.");
+            return @tr("MainWindow" => "Saved session loaded. Run Auth Test to check the current form before saving.");
         }
         if kind == "editor-auth-test-succeeded" {
             if param_2 != "" {
@@ -1316,10 +1374,28 @@ export global TextFormats {
             return @tr("MainWindow" => "Connect the session before starting tunnel `{0}`.", param_1);
         }
         if kind == "tunnel-not-provisioned" {
-            return @tr("MainWindow" => "Tunnel `{0}` is configured, but SSH port forwarding is not provisioned by the runtime yet.", param_1);
+            return @tr("MainWindow" => "Tunnel `{0}` is configured, but port forwarding is not available.", param_1);
         }
         if kind == "tunnel-not-running" {
             return @tr("MainWindow" => "Tunnel `{0}` is not running; port forwarding is not provisioned yet.", param_1);
+        }
+        if kind == "tunnel-start-failed" {
+            return @tr("MainWindow" => "Could not start tunnel `{0}`: {1}", param_1, param_2);
+        }
+        if kind == "tunnel-stop-failed" {
+            return @tr("MainWindow" => "Could not stop tunnel `{0}`: {1}", param_1, param_2);
+        }
+        if kind == "tunnel-unavailable" {
+            return @tr("MainWindow" => "No live SessionWorker connection for this session; SSH port forwarding is unavailable.");
+        }
+        if kind == "tunnel-already-running" {
+            return @tr("MainWindow" => "Tunnel `{0}` is already running.", param_1);
+        }
+        if kind == "tunnel-starting" {
+            return @tr("MainWindow" => "Starting tunnel `{0}`; waiting for the forwarder to listen.", param_1);
+        }
+        if kind == "tunnel-stopping" {
+            return @tr("MainWindow" => "Stopping tunnel `{0}` ...", param_1);
         }
         if kind == "startup-ready" {
             return @tr("MainWindow" => "Runtime initialized. Config: {0}. Saved sessions discovered: {1}.", param_1, param_2);
@@ -1407,7 +1483,7 @@ export global TextFormats {
             return @tr("MainWindow" => "Confirm deleting proxy profile `{0}`.", param_1);
         }
         if kind == "proxies-remove-blocked" {
-            return @tr("MainWindow" => "Cannot delete `{0}`: it is used by saved sessions: {1}. Set those sessions to No Proxy first.", param_1, param_2);
+            return @tr("MainWindow" => "Cannot delete `{0}`: used by saved sessions {1}. Set them to No Proxy first.", param_1, param_2);
         }
         if kind == "proxies-deleted" {
             return @tr("MainWindow" => "Deleted proxy profile `{0}`.", param_1);
@@ -1618,7 +1694,7 @@ export global TextFormats {
             return @tr("MainWindow" => "Format: format must be `raw` or `sanitized`.");
         }
         if kind == "folder-defaults-saved-detail" {
-            return @tr("MainWindow" => "Saved folder defaults for `{0}`. New terminals use them; open terminals keep their theme.", param_1);
+            return @tr("MainWindow" => "Saved folder defaults for `{0}`. New terminals use them; open ones keep their theme.", param_1);
         }
         // --- I18N-1：宿主（bootstrap）直写状态 -----------------------------------
         if kind == "appearance-font-picker-unavailable" {
@@ -2042,7 +2118,7 @@ export global TextFormats {
                 return @tr("MainWindow" => "Select a managed key to remove.");
             }
             return @tr(
-                "MainWindow" => "Removing `{0}` deletes its private key material and passphrase from the secret store. Used by: {1}.",
+                "MainWindow" => "Removing `{0}` deletes its key and passphrase from the secret store. Used by: {1}.",
                 param_1,
                 param_2 == "none" ? @tr("MainWindow" => "none") : param_2
             );
@@ -2067,7 +2143,7 @@ export global TextFormats {
             return @tr("MainWindow" => "Remove every saved host key from disk? This cannot be undone.");
         }
         if kind == "host-keys-remove" {
-            return @tr("MainWindow" => "Remove all saved keys for the selected host:port? This deletes the entire group, not just the selected key.");
+            return @tr("MainWindow" => "Delete all saved keys for the selected host:port? This removes the whole group.");
         }
         if kind == "close-window" {
             return @tr(
@@ -2087,7 +2163,7 @@ export global TextFormats {
                 : @tr("MainWindow" => "Quit gTerm now? Active runtime sessions will be disconnected.");
         }
         if kind == "mcp-control" {
-            return @tr("MainWindow" => "An AI agent wants control of gTerm terminal sessions: run commands, read the screen, and open or close tabs. It cannot fill passwords or accept host keys — those stay in this app. Allow?");
+            return @tr("MainWindow" => "Allow an AI agent to control gTerm sessions? It can run commands, read the screen and open or close tabs, but cannot fill passwords or accept host keys.");
         }
         return fallback;
     }
@@ -2172,13 +2248,13 @@ export global TextFormats {
     /// Private Key Deploy 弹窗摘要文案。
     public pure function private-key-deploy-summary(target: string, fallback: string) -> string {
         if target != "" {
-            return @tr("MainWindow" => "Append the public key to ~/.ssh/authorized_keys on {0} (idempotent; directory/file permissions are fixed).", target);
+            return @tr("MainWindow" => "Add the public key to ~/.ssh/authorized_keys on {0}. Safe to repeat; fixes permissions.", target);
         }
         if fallback == "Open an SSH session to the target host first." {
             return @tr("MainWindow" => "Open an SSH session to the target host first.");
         }
-        if fallback == "Open a session to the target host first; the key is appended idempotently with permission fixes." {
-            return @tr("MainWindow" => "Open a session to the target host first; the key is appended idempotently with permission fixes.");
+        if fallback == "Connect to the target host first. The key is added safely; permissions are fixed." {
+            return @tr("MainWindow" => "Connect to the target host first. The key is added safely; permissions are fixed.");
         }
         return fallback;
     }

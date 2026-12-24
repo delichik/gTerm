@@ -14,7 +14,7 @@ use super::shell_ipc::HostShellClient;
 /// Handle used by WindowManager / bootstrap instead of bare `Rc<RefCell<AppRuntime>>`.
 #[derive(Clone)]
 pub enum AppRuntimeClient {
-    /// In-process (tests / `YSHELL_TEST_INPROCESS_HOST=1`).
+    /// In-process (unit tests / local facade).
     Local(Rc<RefCell<AppRuntime>>),
     /// Out-of-process Host via shell IPC.
     Remote(Arc<HostShellClient>),

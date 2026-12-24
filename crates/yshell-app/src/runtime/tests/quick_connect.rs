@@ -7,6 +7,14 @@ use super::*;
 use crate::runtime::quick_connect::{
     format_relative_time, next_relative_change_at, now_epoch_seconds,
 };
+use crate::session_runtime::SessionSource;
+use std::sync::Arc;
+use yshell_config::{
+    AuthMethod as ConfigAuthMethod, AuthProfile, HostKeyPolicy as ConfigHostKeyPolicy,
+    QuickConnectTarget,
+};
+use yshell_secret::{FakeKeychain, Keychain, SecretRef, SecretString};
+use yshell_ssh::{AuthMethod as SshAuthMethod, HostKeyPolicy};
 
 /// 读取磁盘上的配置（验证即时写回）。
 fn reload_config(config_dir: &std::path::Path) -> ConfigDocument {
@@ -452,4 +460,301 @@ fn saved_session_connect_adds_saved_row_and_history() {
             .count(),
         1
     );
+}
+
+// ---------------------------------------- E8：Saved 行走真实已保存会话认证流程
+
+/// 写入一个密码型已保存会话（可选主机密钥策略）；密码 secret 留在密钥库由调用方提供。
+#[allow(clippy::too_many_arguments)]
+fn install_password_saved_profile(
+    config_dir: &std::path::Path,
+    profile_id: &str,
+    name: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    secret_key: &str,
+    host_key_policy: Option<ConfigHostKeyPolicy>,
+) {
+    let store = ConfigStore::new(config_dir.to_path_buf());
+    let mut document = ConfigDocument::default();
+    document.auth_profiles.insert(
+        "auth-password".to_owned(),
+        AuthProfile {
+            id: "auth-password".to_owned(),
+            name: "Password".to_owned(),
+            method: ConfigAuthMethod::Password {
+                secret_key: secret_key.to_owned(),
+            },
+        },
+    );
+    let mut profile = QuickConnectTarget {
+        username: Some(username.to_owned()),
+        host: host.to_owned(),
+        port,
+    }
+    .into_session_profile(profile_id);
+    profile.name = name.to_owned();
+    profile.auth_profile_id = Some("auth-password".to_owned());
+    profile.host_key_policy = host_key_policy;
+    let mut folder = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+    folder.sessions.push(profile);
+    document.folders.push(folder);
+    store.save_all(&document).expect("save config");
+}
+
+/// 目标为已保存会话密码缺失：Saved 行激活必须挂起真实密码弹窗；提交后在同一
+/// New Tab 内用已保存 profile 的认证/主机密钥策略/端口连上（不再是裸 QC 的
+/// agent-only 连接）。
+#[test]
+fn saved_quick_connect_row_prompts_for_password_and_connects_with_saved_profile() {
+    let temp = tempdir().expect("tempdir");
+    install_password_saved_profile(
+        temp.path(),
+        "saved-password",
+        "Edge Password",
+        "password.example.test",
+        2200,
+        "root",
+        "fake://yshell/missing",
+        Some(ConfigHostKeyPolicy::AcceptAnyForTesting),
+    );
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    runtime.recent_saved_usage = vec![("saved-password".to_owned(), now_epoch_seconds())];
+    runtime.open_new_tab();
+    let tab_id = runtime.active_tab_id.clone().expect("new tab");
+
+    let projection = runtime.projection();
+    let saved_row = projection
+        .quick_connect_rows
+        .iter()
+        .find(|row| row.kind == "saved")
+        .expect("saved row projected");
+    assert_eq!(saved_row.title, "Edge Password");
+    assert_eq!(saved_row.target, "root@password.example.test:2200");
+
+    // GPUI 行点击把行上的 target 原样发给 handle_quick_connect。
+    let prompted = runtime
+        .handle_quick_connect(&saved_row.target)
+        .expect("saved row activation must not fail");
+    assert!(
+        prompted.password_prompt_visible,
+        "saved row must mount the real password prompt instead of failing"
+    );
+    assert_eq!(prompted.status_kind, "session-password-required");
+    assert!(prompted.status_text.contains("Password required"));
+    assert_eq!(
+        prompted.password_prompt_host_text,
+        "root@password.example.test:2200"
+    );
+    assert!(
+        prompted.quick_connect_visible,
+        "still on the New Tab while prompting"
+    );
+    assert!(runtime.active_session_id.is_none());
+    let pending = runtime
+        .pending_password_prompt
+        .as_ref()
+        .expect("pending password prompt");
+    assert_eq!(pending.profile_id, "saved-password");
+    assert_eq!(pending.reuse_tab_id.as_deref(), Some(tab_id.as_str()));
+
+    // 用户输入密码：同一 New Tab 就地变成已保存会话的终端，使用 profile 的
+    // 认证方式与会话级主机密钥策略（AcceptAnyForTesting 来自 profile，而非 QC 默认）。
+    let connected = runtime
+        .submit_password("hunter2")
+        .expect("submit password should retry the saved session");
+    assert!(!connected.password_prompt_visible);
+    assert!(connected.has_active_session);
+    assert!(connected.active_session_connected);
+    assert_eq!(
+        connected.active_tab_id, tab_id,
+        "New Tab is reused in place"
+    );
+    assert_eq!(connected.tab_count, 1);
+    assert!(runtime.pending_password_prompt.is_none());
+    let session_key = runtime.active_session_key().expect("active session");
+    let session = runtime.sessions.get(&session_key).expect("runtime session");
+    assert!(matches!(
+        session.source,
+        SessionSource::SavedSession { ref profile_id } if profile_id == "saved-password"
+    ));
+    assert!(matches!(
+        session.ssh_config.auth,
+        SshAuthMethod::Password {
+            ref username,
+            ref password
+        } if username == "root" && password == "hunter2"
+    ));
+    assert_eq!(
+        session.ssh_config.host_key_policy,
+        HostKeyPolicy::AcceptAnyForTesting
+    );
+    assert_eq!(session.ssh_config.host, "password.example.test");
+    assert_eq!(session.ssh_config.port, 2200);
+}
+
+/// 密钥库里有保存的密码：Saved 行不弹窗，直接用 profile 的密码认证连接。
+#[test]
+fn saved_quick_connect_row_uses_stored_password_without_prompt() {
+    let temp = tempdir().expect("tempdir");
+    let secret_ref = SecretRef::new("fake://yshell/stored-password");
+    let secret_key = secret_ref.as_str().to_owned();
+    install_password_saved_profile(
+        temp.path(),
+        "saved-stored",
+        "Stored Edge",
+        "stored.example.test",
+        22,
+        "ops",
+        &secret_key,
+        None,
+    );
+    let keychain: Arc<dyn Keychain> = Arc::new(FakeKeychain::new("master"));
+    keychain
+        .put(secret_ref, SecretString::from("stored-secret"))
+        .expect("seed secret");
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), Some(keychain)).expect("runtime");
+    runtime.recent_saved_usage = vec![("saved-stored".to_owned(), now_epoch_seconds())];
+    let target = runtime
+        .quick_connect_row_data()
+        .into_iter()
+        .find(|row| row.kind == "saved")
+        .expect("saved row")
+        .target;
+    runtime.open_new_tab();
+
+    let projection = runtime
+        .handle_quick_connect(&target)
+        .expect("activate saved row with stored password");
+    assert!(!projection.password_prompt_visible);
+    assert!(projection.has_active_session);
+    assert!(projection.active_session_connected);
+    assert_eq!(projection.tab_count, 1, "QC New Tab converted in place");
+    let session_key = runtime.active_session_key().expect("active session");
+    let session = runtime.sessions.get(&session_key).expect("runtime session");
+    assert!(matches!(
+        session.source,
+        SessionSource::SavedSession { ref profile_id } if profile_id == "saved-stored"
+    ));
+    assert!(matches!(
+        session.ssh_config.auth,
+        SshAuthMethod::Password {
+            ref username,
+            ref password
+        } if username == "ops" && password == "stored-secret"
+    ));
+}
+
+/// 取消密码弹窗必须诚实：不创建失败会话/失败标签，New Tab 保留，可以再次点击
+/// Saved 行重试。
+#[test]
+fn saved_quick_connect_row_password_cancel_is_honest_and_keeps_new_tab() {
+    let temp = tempdir().expect("tempdir");
+    install_password_saved_profile(
+        temp.path(),
+        "saved-password",
+        "Edge Password",
+        "password.example.test",
+        22,
+        "root",
+        "fake://yshell/missing",
+        None,
+    );
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    runtime.recent_saved_usage = vec![("saved-password".to_owned(), now_epoch_seconds())];
+    runtime.open_new_tab();
+    let tab_id = runtime.active_tab_id.clone().expect("new tab");
+    let target = "root@password.example.test:22".to_owned();
+
+    let prompted = runtime
+        .handle_quick_connect(&target)
+        .expect("first saved row activation");
+    assert!(prompted.password_prompt_visible);
+
+    let cancelled = runtime.cancel_password_prompt();
+    assert!(!cancelled.password_prompt_visible);
+    assert_eq!(cancelled.status_kind, "session-password-canceled");
+    assert!(cancelled.status_text.contains("Canceled"));
+    assert!(runtime.pending_password_prompt.is_none());
+    assert!(!cancelled.has_active_session, "no connection was started");
+    assert_eq!(cancelled.tab_count, 1);
+    assert_eq!(cancelled.active_tab_id, tab_id);
+    assert!(runtime.tabs[0].is_new_tab(), "the New Tab stays a New Tab");
+    assert!(cancelled.quick_connect_visible);
+    assert!(
+        runtime
+            .sessions
+            .values()
+            .all(|session| session.shell_session.is_none()),
+        "cancel must not leave a failed/connected shell behind"
+    );
+
+    // 再次激活仍走同一真实流程，能重新挂起密码弹窗。
+    let retried = runtime
+        .handle_quick_connect(&target)
+        .expect("retry saved row activation");
+    assert!(retried.password_prompt_visible);
+    assert_eq!(
+        runtime
+            .pending_password_prompt
+            .as_ref()
+            .map(|p| p.profile_id.as_str()),
+        Some("saved-password")
+    );
+}
+
+/// 手输目标与某条 Saved 行相同 → 同样走已保存会话认证；没有对应 Saved 行的裸
+/// 目标仍是 Quick Connect（Agent 认证）会话，行为不变。
+#[test]
+fn quick_connect_target_matching_a_saved_row_uses_profile_while_unknown_stays_quick_connect() {
+    let temp = tempdir().expect("tempdir");
+    install_password_saved_profile(
+        temp.path(),
+        "saved-password",
+        "Edge Password",
+        "password.example.test",
+        2200,
+        "root",
+        "fake://yshell/missing",
+        None,
+    );
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    runtime.recent_saved_usage = vec![("saved-password".to_owned(), now_epoch_seconds())];
+    runtime.open_new_tab();
+
+    let routed = runtime
+        .handle_quick_connect("root@password.example.test:2200")
+        .expect("typed saved target");
+    assert!(
+        routed.password_prompt_visible,
+        "a typed target matching a Saved row must use the saved profile's prompt flow"
+    );
+    assert_eq!(
+        runtime
+            .pending_password_prompt
+            .as_ref()
+            .map(|p| p.profile_id.as_str()),
+        Some("saved-password")
+    );
+    let cancelled = runtime.cancel_password_prompt();
+    assert!(!cancelled.password_prompt_visible);
+
+    let quick = runtime
+        .handle_quick_connect("other@other.example.test:22")
+        .expect("bare quick connect");
+    assert!(!quick.password_prompt_visible);
+    assert!(quick.has_active_session);
+    assert!(quick.active_session_connected);
+    let session_key = runtime.active_session_key().expect("active session");
+    let session = runtime.sessions.get(&session_key).expect("runtime session");
+    assert!(matches!(session.source, SessionSource::QuickConnect));
+    assert!(matches!(
+        session.ssh_config.auth,
+        SshAuthMethod::Agent { .. }
+    ));
 }

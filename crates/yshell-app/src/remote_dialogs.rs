@@ -1706,7 +1706,9 @@ fn active_confirm(
         return Some(ConfirmView {
             kind: CONFIRM_HOST_KEYS_REMOVE,
             title: "Remove Host Keys".into(),
-            message: "Remove all saved keys for the selected host:port? This deletes the entire group, not just the selected key.".into(),
+            message:
+                "Delete all saved keys for the selected host:port? This removes the whole group."
+                    .into(),
             label: "Remove",
         });
     }
@@ -1790,7 +1792,7 @@ fn active_confirm(
         return Some(ConfirmView {
             kind: CONFIRM_MCP_CONSENT,
             title: "Allow AI control of terminals".into(),
-            message: "An AI agent wants control of gTerm terminal sessions: run commands, read the screen, and open or close tabs. It cannot fill passwords or accept host keys — those stay in this app. Allow?".into(),
+            message: "Allow an AI agent to control gTerm sessions? It can run commands, read the screen and open or close tabs, but cannot fill passwords or accept host keys.".into(),
             label: "Allow",
         });
     }

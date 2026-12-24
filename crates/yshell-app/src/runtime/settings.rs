@@ -761,6 +761,12 @@ impl AppRuntime {
         // the persisted profile).
         let terminal_profile = self.config_document.terminal.clone();
         let wrap_wide_lines = self.config_document.ui.terminal_wide_line_mode == WideLineMode::Wrap;
+        // Apply the saved global terminal appearance (font family, font size,
+        // colour scheme, backup font) to the terminals that are already open,
+        // not only to terminals opened after saving. Sessions with their own
+        // overrides re-resolve against the new global defaults, exactly like a
+        // newly opened terminal would.
+        self.recapture_open_session_appearances();
         for runtime in self.sessions.values_mut() {
             runtime.configure_terminal_limits(&terminal_profile);
             runtime.set_wide_line_mode(wrap_wide_lines);

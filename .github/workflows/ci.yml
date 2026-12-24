@@ -54,6 +54,74 @@ jobs:
       - name: Run clippy
         run: cargo xtask lint
 
+  # The full workspace suite (Host + SSH/SFTP + GPUI + wire + role binaries).
+  #
+  # Windows is the primary release platform and is blocking (the suite is
+  # validated locally on Windows; the hosted windows-latest MSVC runner has not
+  # been exercised yet). Linux/macOS are prepared here so the same
+  # `cargo xtask test` command runs unchanged on all three hosts, but they have
+  # not been verified on GitHub-hosted runners; they are non-blocking
+  # (`continue-on-error`) until a green run is recorded. If a platform fails,
+  # read the job log before treating it as a regression.
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            experimental: false
+          - os: ubuntu-latest
+            experimental: true
+          - os: macos-latest
+            experimental: true
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          cache-key: test-${{ matrix.os }}
+
+      - name: Verify Cargo.lock is up to date
+        shell: bash
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Run workspace tests
+        run: cargo xtask test
+
+  # Real SSH + SFTP test fixture (tools/tests/ssh-sftp-fixture): Go source is
+  # vendored in the repo, so the build needs no module download. This job only
+  # proves the fixture itself (password/publickey auth, PTY shell surface and a
+  # real pkg/sftp v3 subsystem); it is a test harness and is never packaged.
+  # Requires the Go toolchain (see the fixture README); Docker is NOT required.
+  fixture:
+    name: Real SSH/SFTP fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/tests/ssh-sftp-fixture/go.mod
+          cache: false
+
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          install-system-deps: "false"
+          cache-key: fixture
+
+      - name: Build fixture and run its SSH/SFTP self-test
+        run: cargo xtask fixture --selftest
+
   deny:
     name: Licenses and advisories
     runs-on: ubuntu-latest

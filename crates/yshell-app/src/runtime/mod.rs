@@ -34,9 +34,11 @@ mod mode_switch;
 mod panels;
 mod projection;
 mod proxies;
+mod quick_commands;
 mod quick_connect;
 mod session_icon;
 mod sessions;
+mod sessions_manager;
 mod sftp;
 mod sftp_ops;
 // --- settings-security ---
@@ -51,6 +53,7 @@ mod tabs;
 mod terminal_input;
 mod theme;
 mod transfer;
+mod tunnels;
 
 pub(crate) use split_tree::{CompactOutcome, SplitNode, WorkspaceSplit};
 
@@ -75,6 +78,8 @@ pub(crate) use sessions::find_session_folder_id;
 pub use sessions::SessionTreeRow;
 pub(crate) use sessions::SAVED_SESSIONS_FOLDER_ID;
 pub(crate) use sessions::SAVED_SESSIONS_FOLDER_NAME;
+pub use sessions_manager::SavedSessionStatusRow;
+pub(crate) use sessions_manager::{ConnectAllBatch, ConnectAllFailure};
 pub(crate) use sftp::join_remote_path;
 pub(crate) use sftp::normalize_remote_path;
 #[cfg(test)]
@@ -106,6 +111,9 @@ pub(crate) use transfer::{
 };
 pub use transfer::{SftpConflictPrompt, TransferQueueCounts, TransferRowData};
 // N4 Phase 2：密钥管理页 / 认证弹窗的投影数据类型（bootstrap/projection 消费）。
+// Projection type consumed by the legacy Slint Shell sources (not compiled);
+// kept re-exported for runtime tests.
+#[allow(unused_imports)]
 pub(crate) use auth::HostKeyEntryData;
 pub(crate) use auth::HostKeyGroupData;
 pub(crate) use auth::PrivateKeyEntryInfo;
@@ -128,7 +136,7 @@ pub(crate) use editor::{
 // N6 Phase 2：终端日志弹窗状态（mod.rs 字段 / bootstrap 消费）。
 pub(crate) use logging::LoggingDialogState;
 pub(crate) use panels::SettingsTerminalStatus;
-pub use panels::TunnelRowData;
+pub use tunnels::TunnelRowData;
 // NET-1：代理管理器页与 session editor 代理选择共用。
 pub use projection::AppProjection;
 pub use projection::PanelFrameData;
@@ -140,6 +148,8 @@ pub(crate) use proxies::proxy_protocol_index;
 pub(crate) use proxies::ProxyProfileOptionData;
 pub(crate) use proxies::ProxyRowData;
 pub(crate) use proxies::ProxyTestMessage;
+pub(crate) use quick_commands::QuickCommandsState;
+pub use quick_commands::{QuickCommandGroupData, QuickCommandRowData};
 pub use quick_connect::QuickConnectRowData;
 // N5：外观/文件夹默认值（session_runtime、bootstrap、projection 消费）。
 pub(crate) use theme::TerminalAppearance;
@@ -150,7 +160,8 @@ use crate::{
     error::AppError, error::AppResult, session_runtime::SessionRuntime, sftp_view::SftpSortColumn,
 };
 use std::{
-    cell::Cell, collections::BTreeMap, collections::BTreeSet, fmt, fs, path::PathBuf, sync::Arc,
+    cell::Cell, collections::BTreeMap, collections::BTreeSet, collections::HashMap, fmt, fs,
+    path::PathBuf, sync::Arc,
 };
 use yshell_config::{
     ConfigDocument, ConfigStore, KeyCatalog, LoadOutcome, MiddleClickAction, MultiLinePastePolicy,
@@ -212,6 +223,12 @@ impl AppRuntime {
         let sftp_show_hidden_default = document.sftp.show_hidden;
         // --- settings-security ---
         let settings_app_theme = settings::AppThemeDraft::from_ui(&ui_defaults);
+        // Seed the Appearance draft from the config that was just loaded. It used
+        // to start as `Default`, so a cold-started Host's first Settings open
+        // showed DejaVu/16 even though the persisted (and live terminal) choice
+        // was Consolas/18; only a later open/close cycle reloaded the config.
+        let settings_appearance =
+            SettingsAppearanceDraft::from_config(&document.terminal, &document.ui, &theme_catalog);
         let settings_sftp_defaults = document.sftp.clone();
         let security_state = security::SecurityState::load(&config_dir);
         // --- settings-security end
@@ -255,6 +272,9 @@ impl AppRuntime {
             collapsed_saved_folders: BTreeSet::new(),
             recent_session_ids: Vec::new(),
             session_search_query: String::new(),
+            connect_all_batch: None,
+            connect_all_failures: BTreeMap::new(),
+            connect_all_sequence: 0,
             sftp_visible: true,
             tunnels_visible: true,
             commands_visible: true,
@@ -337,6 +357,8 @@ impl AppRuntime {
             connect_job_started: BTreeMap::new(),
             host_generation: 0,
             pending_session_workers: Vec::new(),
+            tunnel_sessions: HashMap::new(),
+            tunnel_resume: HashMap::new(),
             persistent_known_hosts,
             temporary_known_hosts: KnownHosts::new(),
             pending_host_key_prompt: None,
@@ -359,6 +381,7 @@ impl AppRuntime {
             last_logging_directory: None,
             pending_quick_connect_targets: BTreeMap::new(),
             quick_connect_next_refresh_at: None,
+            quick_commands: QuickCommandsState::default(),
             recent_saved_usage: Vec::new(),
             private_keys_modal_visible: false,
             private_keys_selected_id: None,
@@ -410,7 +433,7 @@ impl AppRuntime {
             pending_auth_prompt: None,
             #[cfg(test)]
             force_real_ssh_in_tests: false,
-            settings_appearance: SettingsAppearanceDraft::default(),
+            settings_appearance,
             settings_appearance_status: SettingsAppearanceStatus::Hint,
             settings_appearance_visible: false,
             settings_preview_renderer: theme::LivePreviewRenderer::new(),
@@ -491,6 +514,17 @@ impl AppRuntime {
             );
         }
         runtime.hydrate_saved_sessions();
+        // BUG-B4-1: the Appearance draft must start from persisted config, not
+        // `SettingsAppearanceDraft::default()`. On a cold restart the first
+        // settings open otherwise showed default DejaVu/16 while config/terminal
+        // were already Consolas/18 (a Save from that stale draft would have
+        // overwritten persisted typography).
+        runtime.settings_appearance = SettingsAppearanceDraft::from_config(
+            &runtime.config_document.terminal,
+            &runtime.config_document.ui,
+            &runtime.theme_catalog,
+        );
+        runtime.settings_appearance_status = theme::SettingsAppearanceStatus::Hint;
         Ok(runtime)
     }
 
@@ -626,6 +660,19 @@ pub struct AppRuntime {
     pub(crate) collapsed_saved_folders: BTreeSet<String>,
     pub(crate) recent_session_ids: Vec<String>,
     pub(crate) session_search_query: String,
+    /// Sessions Manager: scope label + target profile ids of the most recent
+    /// Connect All batch. `connect_all_summary_text` is derived live from the
+    /// per-session status rows over these targets (never a frozen snapshot).
+    pub(crate) connect_all_batch: Option<ConnectAllBatch>,
+    /// Sessions Manager: submission-time Connect All failures that have no
+    /// settled runtime state yet, keyed by saved-session profile id (state id
+    /// and an honest reason; cleared per target when a batch runs or the session is
+    /// opened manually).
+    pub(crate) connect_all_failures: BTreeMap<String, ConnectAllFailure>,
+    /// Sessions Manager: monotonic Connect All batch counter (incremented for
+    /// every batch). Lets the Shell resolve its Connect All pending guard even
+    /// when a repeated batch produces the identical summary / status text.
+    pub(crate) connect_all_sequence: i32,
     pub(crate) sftp_visible: bool,
     pub(crate) tunnels_visible: bool,
     pub(crate) commands_visible: bool,
@@ -745,6 +792,14 @@ pub struct AppRuntime {
     pub(crate) host_generation: u64,
     /// SessionWorker children waiting for HostService adoption (window tick).
     pub(crate) pending_session_workers: Vec<crate::host::session_ipc::SessionWorkerChild>,
+    /// Real SSH tunnel controller + live worker-reported status per session
+    /// key, for sessions opened through a SessionWorker ([`tunnels`]).
+    pub(crate) tunnel_sessions: HashMap<String, tunnels::TunnelSessionState>,
+    /// Tunnel ids to restore after a reconnect of the same tab: manually
+    /// started forwards remembered across the disconnect/reconnect gap, plus
+    /// any still running when a reconnect begins. Cleared by an explicit
+    /// disconnect, tab close, or once the next attach has consumed it.
+    pub(crate) tunnel_resume: HashMap<String, Vec<String>>,
     pub(crate) persistent_known_hosts: KnownHosts,
     pub(crate) temporary_known_hosts: KnownHosts,
     pub(crate) pending_host_key_prompt: Option<PendingHostKeyPrompt>,
@@ -777,7 +832,12 @@ pub struct AppRuntime {
     /// N2：QC 直连的挂起目标（session key → canonical），连接成功后落历史。
     pub(crate) pending_quick_connect_targets: BTreeMap<String, String>,
     /// N2："最近使用"相对时间的下一次刷新时刻（epoch 秒；None = 尚未排期）。
+    /// Legacy Slint Shell tick bookkeeping (the Slint Shell is not compiled).
+    #[allow(dead_code)]
     pub(crate) quick_connect_next_refresh_at: Option<i64>,
+    /// Host-backed Quick Commands editor/delete dialog state. Persisted rows
+    /// live in `config_document.quick_commands`.
+    pub(crate) quick_commands: QuickCommandsState,
     /// N2：最近使用的已保存会话（profile_id, 时间戳），"最近连接"里的 saved 行。
     pub(crate) recent_saved_usage: Vec<(String, i64)>,
     // --- N4：密钥管理页（私钥 / 主机密钥）与认证弹窗 -------------------------
@@ -1267,6 +1327,76 @@ impl AppRuntime {
         self.window_secondary_session(window_id)
             .and_then(|session_key| self.sessions.get(session_key))
             .and_then(SessionRuntime::terminal_render_snapshot)
+    }
+
+    /// Stage F（Q7）：指定窗口某个分屏叶（`pane_id`）活动会话的外观。
+    ///
+    /// 每个叶子有自己的 session/appearance，>2 叶不再共用 secondary。
+    pub(crate) fn window_pane_terminal_appearance(
+        &self,
+        window_id: u64,
+        pane_id: u64,
+    ) -> Option<TerminalAppearance> {
+        self.window_pane_session(window_id, pane_id)
+            .and_then(|session_key| self.sessions.get(session_key))
+            .map(|runtime| runtime.appearance().clone())
+    }
+
+    /// Stage F（Q7）：指定窗口某个分屏叶活动会话的帧号（逐叶快照缓存键）。
+    #[must_use]
+    pub fn window_pane_terminal_frame_id(&self, window_id: u64, pane_id: u64) -> u64 {
+        self.window_pane_session(window_id, pane_id)
+            .and_then(|session_key| self.sessions.get(session_key))
+            .map(SessionRuntime::frame_id)
+            .unwrap_or(0)
+    }
+
+    /// Stage F（Q7）：指定窗口某个分屏叶活动会话的渲染快照。
+    #[must_use]
+    pub fn window_pane_terminal_render_snapshot(
+        &self,
+        window_id: u64,
+        pane_id: u64,
+    ) -> Option<TerminalSnapshot<'_>> {
+        self.window_pane_session(window_id, pane_id)
+            .and_then(|session_key| self.sessions.get(session_key))
+            .and_then(SessionRuntime::terminal_render_snapshot)
+    }
+
+    /// Stage F（Q7）：按窗口分屏叶（`pane_id`）同步该叶会话的 PTY 尺寸。
+    ///
+    /// 与 `sync_window_secondary_terminal_size` 同一逻辑，但按叶解析自己的
+    /// session：>2 叶时每叶都能随自己的内容视口 resize，而不是只有第一个
+    /// 非聚焦叶。
+    pub(crate) fn sync_window_pane_terminal_size(
+        &mut self,
+        window_id: u64,
+        pane_id: u64,
+        columns: u16,
+        rows: u16,
+    ) -> AppResult<bool> {
+        let Some(session_key) = self
+            .window_pane_session(window_id, pane_id)
+            .map(str::to_owned)
+        else {
+            return Ok(false);
+        };
+        let Some((current_size, force)) = self.sessions.get(&session_key).map(|runtime| {
+            (
+                runtime.current_pty_size(),
+                runtime.needs_pty_viewport_resync(),
+            )
+        }) else {
+            return Ok(false);
+        };
+        if current_size.columns == columns && current_size.rows == rows && !force {
+            return Ok(false);
+        }
+        self.resize_terminal_session(&session_key, columns, rows, false)?;
+        if let Some(runtime) = self.sessions.get_mut(&session_key) {
+            runtime.clear_pty_force_resync();
+        }
+        Ok(true)
     }
 
     /// WP4：按窗口次 pane 视口同步次会话 PTY 尺寸。
