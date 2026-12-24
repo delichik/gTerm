@@ -111,8 +111,11 @@ local toolchain is required:
   pointing to a commit on `main`, with portable archives, installers, and
   `SHA256SUMS.txt`.
 - **Dev build** (`dev-build.yml`): manual (`workflow_dispatch`) draft build
-  restricted to `dev` and `dev/**`, compiling the selected platform artifacts
-  and refreshing a branch-scoped draft release (no tag, nothing published).
+  restricted to `dev` and `dev/**`; select OS (`platform=auto/all/windows/macos/linux`)
+  and architecture (`arch=auto/all/amd64/arm64`), or let `auto` infer from
+  `dev/<system>/<arch>/...`; it compiles the selected platform artifacts and
+  refreshes a branch-scoped draft release (no tag, nothing published).
+  **Release** builds all six platform combinations: Windows/Linux/macOS × amd64/arm64.
 
 See [docs/product/release-and-ci.md](docs/product/release-and-ci.md) for current CI/release facts (the old detailed version is archived at `docs-old/product/github-actions-release.md`).
 

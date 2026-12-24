@@ -42,6 +42,8 @@ jobs:
     with:
       retention-days: 90
       save-cache: false
+      # Releases always build the full matrix: Windows/Linux/macOS on amd64 + arm64.
+      platforms: '["windows-x86_64","windows-aarch64","macos-x86_64","macos-aarch64","linux-x86_64","linux-aarch64"]'
 
   publish:
     name: Publish GitHub release

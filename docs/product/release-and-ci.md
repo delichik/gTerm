@@ -19,16 +19,16 @@
 | 文件 | 触发 | 内容 |
 |---|---|---|
 | `ci.yml` | **手动** `workflow_dispatch` | fmt/lint/deny（Ubuntu）；**`test` matrix**：windows-latest blocking `cargo xtask test`；ubuntu-latest/macos-latest `continue-on-error` prepared-unverified；**`fixture` job**（ubuntu-latest，setup-go from go.mod，`cargo xtask fixture --selftest`）；不是每次 push/PR 自动跑，hosted 未运行 |
-| `build-artifacts.yml` | 可复用 `workflow_call` | 规划平台矩阵；各平台（Ubuntu / macOS / Windows）用 `cargo xtask dist` 构建 portable archive 与安装包（Windows msi / macOS dmg / Linux deb+rpm），上传 artifact 与 `SHA256SUMS.txt`；macOS 签名可选（未配则 ad-hoc） |
-| `release.yml` | push tag `v*.*.*` | 先校验 tag 的 commit 在 `origin/main` 上；调用 `build-artifacts.yml`；下载产物并创建 **非 draft** GitHub Release（`softprops/action-gh-release`），附 portable 包/安装包/`SHA256SUMS.txt` |
-| `dev-build.yml` | 手动 `workflow_dispatch`（仅 `dev` / `dev/**` 分支） | 可选平台 `auto/all/windows/macos/linux`；构建 release artifacts，刷新**分支级 draft release**；不发布、不自动建 tag |
+| `build-artifacts.yml` | 可复用 `workflow_call` | 平台矩阵 6 项：Windows x86_64（`windows-latest`）/ arm64（`windows-11-arm`）、macOS x86_64 / arm64（`macos-latest`）、Linux x86_64（`ubuntu-latest`）/ arm64（`ubuntu-24.04-arm`）；各平台用 `cargo xtask dist --target <triple>` 构建 portable archive 与安装包（Windows msi / macOS dmg / Linux deb+rpm），上传 artifact 与 `SHA256SUMS.txt`；macOS 签名可选（未配则 ad-hoc） |
+| `release.yml` | push tag `v*.*.*` | 先校验 tag 的 commit 在 `origin/main` 上；调用 `build-artifacts.yml` 并显式传入**全部 6 个平台**（Windows/Linux/macOS × amd64/arm64）；下载产物并创建 **非 draft** GitHub Release（`softprops/action-gh-release`），附 portable 包/安装包/`SHA256SUMS.txt` |
+| `dev-build.yml` | 手动 `workflow_dispatch`（仅 `dev` / `dev/**` 分支） | 可选 OS `platform=auto/all/windows/macos/linux` 与架构 `arch=auto/all/amd64/arm64`；`auto` 从 `dev/<system>/<arch>/...` 分支名推断，否则组合所选 OS×架构（platform id 仍用 `windows-x86_64`、`macos-aarch64` 等发布命名）；构建所选 release artifacts，刷新**分支级 draft release**；不发布、不自动建 tag |
 
 - 发布物/格式的细节与安装器要求见 `packaging/README.md`、`xtask/` 与各 workflow；本文件不复述完整矩阵。
 - 本机发布构建用 `cargo xtask dist`（如 `--target x86_64-pc-windows-gnu --platform windows-x86_64 --formats portable`）；`cargo xtask doctor` 报告工具链/打包工具是否可用。
 - **已验证范围（D50 / Slint-drop，2026-12-24）**：`cargo check --offline -p yshell-app --all-targets` PASS；`cargo test --offline -p yshell-app --lib` **576 passed / 0 failed**（原 607 含 31 个 Slint-only 模块测试，这些模块不再编译）；`cargo test --offline -p xtask` **30/0**；`cargo xtask check` **PASS**（fmt --all --check + clippy workspace all-targets/all-features --locked -D warnings）；`cargo build --offline -p yshell-app --bins` 成功（3 bin）；`cargo build --offline -p yshell-gpui --bin gterm-ui-gpui` 成功；`cargo tree -p yshell-app -i slint` 无匹配、`cargo metadata --no-deps` 的 yshell-app 无 slint 依赖、Cargo.lock 无 slint/i-slint/rfd/copypasta 条目；集成测试 `role_binaries` 4/0、`host_process_smoke` 1/0。**未重跑**：完整 `cargo xtask test`/`ci` 工作区套件（GPUI 代码未改，943/0/1 为 identity-3 结果）、完整 `xtask dist`、verifier。
 - **Stage E portable dist 历史（已过期）**：`dist\gterm-0.0.0-dev.c3cc6a8-windows-x86_64-portable.zip` 35,705,006 B / sha256 `BB0378702A34C8C32FBFFC7FA4BB8573EF2456840CCCFB290D2C20AB5250FD1A`，2026-12-22 16:01:58 重建，45 entries / 5 exes / 4 CLI smokes，当时 `verify-portable.ps1` PASS。**D50 后尚未重建**：该 zip 仍含旧 Host 启动链与 `gterm-ui.exe`，不是当前版本发布物；发布前必须重建（预期 44 entries / 4 exes / 3 smokes）并 verify。日志 `tmp\stage-e-dist`。
 - 当前 `verify-portable.ps1` 期望 4 exes：`gterm.exe`、`gterm-ui-gpui.exe`、`gterm-session-worker.exe`、`gterm-mcp-daemon.exe`；`PORTABLE.txt` 必须说明 `gterm-ui-gpui*` 且不得再出现 `gterm-ui*`；smoke 只跑 gterm/worker/mcp 的 `--version`。
-- 当前 GitHub 手动 CI 的 `cargo xtask lint` 覆盖 GPUI；远端 Linux runner 是否需额外系统库在本机无法验证，首次实际 CI 运行应先观察。不要手工伪造 CI 结果。hosted CI 未在本机运行；MSVC/Linux/macOS builds 未本地验证；`cargo xtask test --live` 未运行（Docker/POSIX）；安装器 MSI/deb/rpm/dmg 未重建。
+- 当前 GitHub 手动 CI 的 `cargo xtask lint` 覆盖 GPUI；远端 runner 是否需额外系统库/arm64 工具链在本机无法验证，首次实际 CI 运行应先观察。不要手工伪造 CI 结果。hosted CI 未在本机运行；MSVC/Linux/macOS builds 未本地验证；`cargo xtask test --live` 未运行（Docker/POSIX）；安装器 MSI/deb/rpm/dmg 未重建。
 
 ## 3. 启动/回退策略（D50，GPUI-only）
 
