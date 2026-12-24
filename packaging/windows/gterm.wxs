@@ -26,7 +26,13 @@
              InstallScope="perMachine"
              Description="gTerm multi-protocol terminal and SFTP client"
              Comments="https://github.com/delichik/yshell" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of gTerm is already installed." />
+    <!-- Dev builds all carry the numeric version 0.0.0 (the commit is only a
+         version string), so consecutive MSI builds have the same ProductVersion.
+         Allow them to replace the previous install; otherwise Windows Installer
+         keeps both products and does not replace versioned files such as
+         gterm.exe, leaving an old Host that launches the removed Slint shell. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of gTerm is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <WixVariable Id="WixUILicenseRtf" Value="@LICENSE_RTF@" />

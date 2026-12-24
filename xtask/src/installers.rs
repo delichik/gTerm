@@ -753,6 +753,17 @@ mod tests {
     }
 
     #[test]
+    fn msi_wxs_replaces_same_version_dev_builds() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+        assert!(
+            wxs.contains("AllowSameVersionUpgrades=\"yes\""),
+            "dev MSIs all use ProductVersion 0.0.0; without same-version upgrades Windows Installer keeps the old gterm.exe"
+        );
+    }
+
+    #[test]
     fn msi_wxs_excludes_repository_readme_and_keeps_license() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
