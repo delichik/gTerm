@@ -171,6 +171,34 @@ impl Perform for Performer<'_> {
                 }
             }
             "111" => self.grid.set_default_background(None),
+            // OSC 7 ; file://<host>/<path> ST — shell working directory.
+            "7" => {
+                let uri = params
+                    .get(1..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|part| std::str::from_utf8(part).ok())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                if let Some(cwd) = crate::cwd::parse_osc7_cwd(&uri) {
+                    self.grid.set_reported_cwd(Some(cwd));
+                }
+            }
+            // OSC 9 ; 9 ; <path> ST — Windows Terminal / PowerShell cwd report.
+            // Other OSC 9 subcommands (notifications, ConEmu progress) are
+            // ignored.
+            "9" if params.get(1).is_some_and(|part| *part == b"9".as_slice()) => {
+                let path = params
+                    .get(2..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|part| std::str::from_utf8(part).ok())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                if let Some(cwd) = crate::cwd::parse_osc9_9_cwd(&path) {
+                    self.grid.set_reported_cwd(Some(cwd));
+                }
+            }
             _ => {}
         }
     }
@@ -1102,5 +1130,77 @@ mod osc8_tests {
         assert_eq!(grid.line_text(0), "xy");
         assert!(grid.cell(0, 0).unwrap().hyperlink.is_none());
         assert!(grid.active_hyperlink().is_none());
+    }
+}
+
+#[cfg(test)]
+mod cwd_tests {
+    use super::*;
+
+    #[test]
+    fn osc7_reports_cwd_with_bel_and_st_terminators() {
+        let mut grid = TerminalGrid::new(20, 2);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"\x1b]7;file://host/home/user\x07");
+        assert_eq!(grid.reported_cwd(), Some("/home/user"));
+        parser.advance(&mut grid, b"\x1b]7;file://host/var/log\x1b\\");
+        assert_eq!(grid.reported_cwd(), Some("/var/log"));
+        // OSC 7 must not print its payload or change the default background.
+        assert_eq!(grid.line_text(0), "");
+        assert_eq!(grid.default_background(), None);
+    }
+
+    #[test]
+    fn osc7_reports_survive_chunk_boundaries_and_percent_encoding() {
+        let mut grid = TerminalGrid::new(20, 2);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"\x1b]7;file://host/home/my%20user");
+        assert_eq!(grid.reported_cwd(), None);
+        parser.advance(&mut grid, b"\x07");
+        assert_eq!(grid.reported_cwd(), Some("/home/my user"));
+    }
+
+    #[test]
+    fn osc9_9_reports_windows_and_unix_cwd() {
+        let mut grid = TerminalGrid::new(20, 2);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"\x1b]9;9;C:\\Users\\name\x07");
+        assert_eq!(grid.reported_cwd(), Some("C:/Users/name"));
+        parser.advance(&mut grid, b"\x1b]9;9;/srv/app\x1b\\");
+        assert_eq!(grid.reported_cwd(), Some("/srv/app"));
+        // Other OSC 9 subcommands are not cwd reports.
+        parser.advance(&mut grid, b"\x1b]9;0;build finished\x07");
+        assert_eq!(grid.reported_cwd(), Some("/srv/app"));
+    }
+
+    #[test]
+    fn invalid_cwd_reports_are_ignored_and_keep_the_last_value() {
+        let mut grid = TerminalGrid::new(20, 2);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"\x1b]7;file://host/home/user\x07");
+        parser.advance(&mut grid, b"\x1b]7;http://host/home/user\x07");
+        parser.advance(&mut grid, b"\x1b]7;file://host\x07");
+        parser.advance(&mut grid, b"\x1b]9;9;relative\\path\x07");
+        parser.advance(&mut grid, b"\x1b]9;0;notification\x07");
+        assert_eq!(grid.reported_cwd(), Some("/home/user"));
+    }
+
+    #[test]
+    fn ris_clears_reported_cwd_but_alternate_screen_keeps_it() {
+        let mut grid = TerminalGrid::new(20, 2);
+        let mut parser = TerminalParser::new();
+        parser.advance(&mut grid, b"\x1b]7;file://host/home/user\x07");
+        parser.advance(&mut grid, b"\x1b[?1049h\x1b[2J\x1b[Hfullscreen");
+        assert!(grid.modes().alternate_screen);
+        assert_eq!(grid.reported_cwd(), Some("/home/user"));
+        // A report emitted while the alternate screen is active still applies.
+        parser.advance(&mut grid, b"\x1b]7;file://host/home/other\x07");
+        assert_eq!(grid.reported_cwd(), Some("/home/other"));
+        parser.advance(&mut grid, b"\x1b[?1049l");
+        assert!(!grid.modes().alternate_screen);
+        assert_eq!(grid.reported_cwd(), Some("/home/other"));
+        // RIS resets the terminal state, including the reported directory.
+        parser.advance(&mut grid, b"\x1bc");
+        assert_eq!(grid.reported_cwd(), None);
     }
 }

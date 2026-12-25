@@ -4006,6 +4006,11 @@ msgctxt "MainWindow"
 msgid "Renamed saved session `{0}`."
 msgstr "Renamed saved session `{0}`."
 
+#: ui/text_formats.slint:466
+msgctxt "MainWindow"
+msgid "Moved saved session `{0}` to `{1}`."
+msgstr "Moved saved session `{0}` to `{1}`."
+
 #: ui/text_formats.slint:465
 msgctxt "MainWindow"
 msgid "Connected to {0}."

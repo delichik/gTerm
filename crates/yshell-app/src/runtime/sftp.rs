@@ -54,6 +54,12 @@ pub(crate) struct SftpTabState {
     /// Left local / right remote split ratio (0..1). Default 0.5, not
     /// persisted and not shared between tabs.
     pub(crate) column_ratio: f32,
+    /// Whether this tab's remote pane still follows the terminal's reported
+    /// working directory. Cleared for good once the user navigates manually.
+    pub(crate) cwd_follow_enabled: bool,
+    /// Last terminal cwd this tab adopted (or tried to adopt). `None` until a
+    /// report has been seen.
+    pub(crate) cwd_follow_last: Option<String>,
 }
 
 impl AppRuntime {
@@ -124,7 +130,7 @@ impl AppRuntime {
             }
         }
         SftpTabState {
-            path: "/".to_owned(),
+            path: DEFAULT_SFTP_PATH.to_owned(),
             listing: SftpListingState::ConnectReal,
             entries: Vec::new(),
             selected_index: None,
@@ -138,6 +144,8 @@ impl AppRuntime {
             remote_edit_session: None,
             local,
             column_ratio: 0.5,
+            cwd_follow_enabled: true,
+            cwd_follow_last: None,
         }
     }
 
@@ -166,6 +174,8 @@ impl AppRuntime {
             remote_edit_session: self.remote_edit_session.clone(),
             local: self.local_pane.clone(),
             column_ratio: self.sftp_column_ratio,
+            cwd_follow_enabled: self.sftp_cwd_follow_enabled,
+            cwd_follow_last: self.sftp_cwd_follow_last.clone(),
         }
     }
 
@@ -184,6 +194,8 @@ impl AppRuntime {
         self.sftp_listing_pending = state.listing_pending;
         self.remote_edit_session = state.remote_edit_session.clone();
         self.local_pane = state.local.clone();
+        self.sftp_cwd_follow_enabled = state.cwd_follow_enabled;
+        self.sftp_cwd_follow_last = state.cwd_follow_last.clone();
     }
 
     /// Parks the currently-live tab's SFTP mirrors into `sftp_tab_states`.
@@ -256,6 +268,10 @@ impl AppRuntime {
                 self.ensure_sftp_tab_state(&tab_id);
                 self.restore_sftp_tab(&tab_id);
             }
+            // Follow the terminal's reported cwd before the first listing is
+            // queued, so opening the dock lands on the shell's directory
+            // instead of flashing the default root first.
+            self.sync_sftp_cwd_follow();
             if let Some(session_key) = self.sftp_tab_session_key(&tab_id) {
                 let _ = self.sync_sftp_lifecycle_for_session(&session_key, false);
                 let connected = self
@@ -286,6 +302,77 @@ impl AppRuntime {
                 }
             }
         }
+    }
+
+    /// Whether the SFTP view is still allowed to follow the terminal's cwd.
+    ///
+    /// Manual navigation (path bar, `..`, entry activation) calls
+    /// [`Self::stop_sftp_cwd_follow`]; a view that was moved by hand is never
+    /// pulled back by a later shell report.
+    fn stop_sftp_cwd_follow(&mut self) {
+        self.sftp_cwd_follow_enabled = false;
+    }
+
+    /// Follows the focused SSH terminal's reported working directory while the
+    /// SFTP view is linked to it and the user has not navigated manually.
+    ///
+    /// A report is only adopted when the remote pane is still at the default
+    /// directory or at the previously adopted cwd; otherwise the user has
+    /// moved away and following stops for this tab. Returns `true` when the
+    /// SFTP path was changed (a listing was queued or loaded).
+    pub(crate) fn sync_sftp_cwd_follow(&mut self) -> bool {
+        if !self.sftp_cwd_follow_enabled {
+            return false;
+        }
+        let Some(tab_id) = self.active_tab_id.clone() else {
+            return false;
+        };
+        if self.sftp_live_tab_id.as_deref() != Some(tab_id.as_str()) {
+            return false;
+        }
+        let Some(session_key) = self.sftp_tab_session_key(&tab_id) else {
+            return false;
+        };
+        if self.active_session_id.as_deref() != Some(session_key.as_str()) {
+            return false;
+        }
+        let cwd = {
+            let Some(runtime) = self.sessions.get(&session_key) else {
+                return false;
+            };
+            if runtime.state != yshell_core::SessionState::Connected || runtime.is_local() {
+                return false;
+            }
+            let Some(cwd) = runtime.reported_cwd() else {
+                return false;
+            };
+            cwd.to_owned()
+        };
+        // Only absolute paths that the remote pane can represent are usable.
+        let Some(target) = sftp_follow_target(&cwd) else {
+            return false;
+        };
+        if self.sftp_cwd_follow_last.as_deref() == Some(target.as_str()) {
+            return false;
+        }
+        let still_following = self.sftp_cwd_follow_last.is_none()
+            || self.sftp_path == DEFAULT_SFTP_PATH
+            || self.sftp_cwd_follow_last.as_deref() == Some(self.sftp_path.as_str());
+        if !still_following {
+            // The user navigated somewhere else: never steal the view again.
+            self.stop_sftp_cwd_follow();
+            self.park_active_sftp_tab();
+            return false;
+        }
+        self.sftp_cwd_follow_last = Some(target.clone());
+        self.sftp_path = target;
+        // Show the loading state instead of the previous directory's rows;
+        // also lets a re-activated tab re-queue the listing if this one was
+        // lost while the dock was hidden.
+        self.sftp_listing = SftpListingState::ConnectReal;
+        let _ = self.refresh_active_sftp_listing();
+        self.park_active_sftp_tab();
+        true
     }
 
     /// Drops the parked state and live client when a tab closes.
@@ -319,6 +406,9 @@ impl AppRuntime {
             if self.sftp_live_tab_id.as_deref() != Some(tab_id) {
                 self.restore_sftp_tab(tab_id);
             }
+            // The shell may have reported its cwd before the SFTP dock was
+            // linked (or during reconnect); adopt it before listing.
+            self.sync_sftp_cwd_follow();
             if matches!(
                 self.sftp_listing,
                 SftpListingState::SyncDisconnected
@@ -560,11 +650,13 @@ impl AppRuntime {
 
     pub fn open_sftp_path(&mut self, path: &str) -> AppResult<AppProjection> {
         let path = normalize_remote_path(path)?;
+        self.stop_sftp_cwd_follow();
         self.sftp_path = path;
         self.refresh_active_sftp_listing()
     }
 
     pub fn open_sftp_parent(&mut self) -> AppResult<AppProjection> {
+        self.stop_sftp_cwd_follow();
         self.sftp_path = parent_remote_path(&self.sftp_path);
         self.refresh_active_sftp_listing()
     }
@@ -889,7 +981,7 @@ impl AppRuntime {
     }
 
     pub(crate) fn sftp_relative_or_absolute_path(&self, target: &str) -> String {
-        if target.starts_with('/') {
+        if target.starts_with('/') || is_windows_drive_path(target) {
             normalize_remote_path(target).unwrap_or_else(|_| target.to_owned())
         } else {
             join_remote_path(&self.sftp_path, target)
@@ -1067,7 +1159,29 @@ impl AppRuntime {
                     .and_then(|client| client.list_dir(&path).map_err(AppError::from_error));
                 match list_result {
                     Ok(listing) => self.apply_sftp_listing_load(listing),
-                    Err(error) => self.apply_sftp_listing_failure(session_key, error.to_string()),
+                    Err(error) => {
+                        if self.sftp_follow_failed_for(&path) {
+                            tracing::info!(
+                                target: "yshell::app",
+                                "SFTP cwd follow: `{path}` is unavailable ({error}); falling back to `{DEFAULT_SFTP_PATH}`"
+                            );
+                            self.sftp_path = DEFAULT_SFTP_PATH.to_owned();
+                            let fallback =
+                                self.sftp_live_client_mut(session_key).and_then(|client| {
+                                    client
+                                        .list_dir(DEFAULT_SFTP_PATH)
+                                        .map_err(AppError::from_error)
+                                });
+                            match fallback {
+                                Ok(listing) => self.apply_sftp_listing_load(listing),
+                                Err(error) => {
+                                    self.apply_sftp_listing_failure(session_key, error.to_string())
+                                }
+                            }
+                        } else {
+                            self.apply_sftp_listing_failure(session_key, error.to_string())
+                        }
+                    }
                 }
             }
         }
@@ -1265,7 +1379,10 @@ impl AppRuntime {
     /// control worker is wired (unit tests / the in-process fallback path) the
     /// previous synchronous behaviour is kept so results are unchanged there.
     pub(crate) fn pump_sftp_control(&mut self) -> bool {
-        let mut dirty = self.apply_sftp_control_results();
+        // Adopt a terminal cwd report before applying/draining SFTP results:
+        // a stale result for the old directory is dropped by path mismatch.
+        let mut dirty = self.sync_sftp_cwd_follow();
+        dirty |= self.apply_sftp_control_results();
         if self.sftp_control_handle().is_some() {
             self.submit_due_sftp_probe();
             self.submit_pending_sftp_listing();
@@ -1420,16 +1537,36 @@ impl AppRuntime {
                             state.listing = Self::format_sftp_listing_state(&state.entries);
                         }
                         Err(error) => {
-                            state.session = SftpSessionLifecycle::Failed {
-                                session_key: Some(session_key.to_owned()),
-                                reason: error.clone(),
-                            };
-                            state.listing = SftpListingState::SyncFailed {
-                                session_key: session_key.to_owned(),
-                                path: state.path.clone(),
-                                error,
-                            };
-                            drop_live_client = true;
+                            let followed_cwd = state.cwd_follow_enabled
+                                && state.path != DEFAULT_SFTP_PATH
+                                && state.cwd_follow_last.as_deref() == Some(state.path.as_str());
+                            if followed_cwd {
+                                // The terminal cwd is gone on this server: go
+                                // back to the default directory. The next
+                                // activation queues its listing.
+                                tracing::info!(
+                                    target: "yshell::app",
+                                    "SFTP cwd follow: `{}` is unavailable ({error}); falling back to `{DEFAULT_SFTP_PATH}`",
+                                    state.path
+                                );
+                                state.path = DEFAULT_SFTP_PATH.to_owned();
+                                state.listing_pending = true;
+                                state.listing = SftpListingState::ConnectReal;
+                                state.session = SftpSessionLifecycle::Ready {
+                                    session_key: session_key.to_owned(),
+                                };
+                            } else {
+                                state.session = SftpSessionLifecycle::Failed {
+                                    session_key: Some(session_key.to_owned()),
+                                    reason: error.clone(),
+                                };
+                                state.listing = SftpListingState::SyncFailed {
+                                    session_key: session_key.to_owned(),
+                                    path: state.path.clone(),
+                                    error,
+                                };
+                                drop_live_client = true;
+                            }
                         }
                     }
                 }
@@ -1444,11 +1581,54 @@ impl AppRuntime {
         }
         let text = match result {
             Ok(listing) => self.apply_sftp_listing_load(listing),
-            Err(error) => self.apply_sftp_listing_failure(session_key, error),
+            Err(error) => {
+                if self.sftp_follow_failed_for(path) {
+                    self.begin_sftp_cwd_follow_fallback(session_key, path, &error)
+                } else {
+                    self.apply_sftp_listing_failure(session_key, error)
+                }
+            }
         };
         self.park_active_sftp_tab();
         self.record_sftp_refresh_status(text);
         true
+    }
+
+    /// True when `path` is the terminal cwd this SFTP view adopted and the
+    /// view is still in follow mode. Failures for such paths fall back to the
+    /// default directory instead of surfacing as a failed SFTP session.
+    fn sftp_follow_failed_for(&self, path: &str) -> bool {
+        self.sftp_cwd_follow_enabled
+            && path != DEFAULT_SFTP_PATH
+            && self.sftp_cwd_follow_last.as_deref() == Some(path)
+    }
+
+    /// Handles an unavailable followed cwd on the asynchronous listing path:
+    /// queues a listing of the default directory and returns the status text
+    /// to record for it. The failed cwd stays in `cwd_follow_last` so it is
+    /// not retried until the shell reports a different directory.
+    fn begin_sftp_cwd_follow_fallback(
+        &mut self,
+        session_key: &str,
+        failed_path: &str,
+        error: &str,
+    ) -> String {
+        tracing::info!(
+            target: "yshell::app",
+            "SFTP cwd follow: `{failed_path}` is unavailable ({error}); falling back to `{DEFAULT_SFTP_PATH}`"
+        );
+        self.sftp_path = DEFAULT_SFTP_PATH.to_owned();
+        self.sftp_session = SftpSessionLifecycle::Ready {
+            session_key: session_key.to_owned(),
+        };
+        if self.sftp_control_handle().is_some() {
+            self.sftp_listing_pending = true;
+            self.sftp_listing = SftpListingState::ConnectReal;
+            self.submit_pending_sftp_listing();
+            self.sftp_session.legacy_status_text()
+        } else {
+            self.sync_sftp_lifecycle_for_session(session_key, true)
+        }
     }
 
     /// Queues the periodic liveness probe when it is due and none is running.
@@ -1683,13 +1863,29 @@ pub(crate) fn sftp_parent_row(path: &str) -> Option<SftpRowData> {
 }
 
 fn sftp_crumbs_for(path: &str) -> Vec<SftpCrumbData> {
-    let mut crumbs = vec![SftpCrumbData {
-        label: "/".to_owned(),
-        path: "/".to_owned(),
-    }];
     let normalized = normalize_remote_path(path).unwrap_or_else(|_| "/".to_owned());
-    let mut current = String::new();
-    for part in normalized.split('/').filter(|part| !part.is_empty()) {
+    let drive_root = normalized.len() >= 3 && is_windows_drive_path(&normalized);
+    let (root_label, root_path, rest, mut current) = if drive_root {
+        let root = normalized[..3].to_owned();
+        (
+            root.clone(),
+            root.clone(),
+            normalized[3..].trim_matches('/').to_owned(),
+            root[..2].to_owned(),
+        )
+    } else {
+        (
+            "/".to_owned(),
+            "/".to_owned(),
+            normalized.trim_matches('/').to_owned(),
+            String::new(),
+        )
+    };
+    let mut crumbs = vec![SftpCrumbData {
+        label: root_label,
+        path: root_path,
+    }];
+    for part in rest.split('/').filter(|part| !part.is_empty()) {
         current.push('/');
         current.push_str(part);
         crumbs.push(SftpCrumbData {
@@ -2110,10 +2306,63 @@ fn sftp_action_english_label(action_id: &str) -> &'static str {
     }
 }
 
+/// Default remote directory: the SFTP "home" target used when no usable
+/// terminal cwd is known (and the fallback when a followed cwd is gone).
+pub(crate) const DEFAULT_SFTP_PATH: &str = "/";
+
+/// Whether `path` is an absolute Windows drive path (`C:/...` or `C:\...`).
+pub(crate) fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+fn is_windows_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_windows_drive_root(path: &str) -> bool {
+    path.len() == 3 && is_windows_drive_path(path)
+}
+
+/// Maps a shell-reported cwd to a path the remote SFTP pane can navigate to.
+///
+/// POSIX absolute paths and Windows drive paths are usable. UNC paths and
+/// relative paths are not: the pane cannot represent them, so callers keep
+/// the default directory.
+fn sftp_follow_target(cwd: &str) -> Option<String> {
+    let usable = if cwd.starts_with('/') {
+        !cwd.starts_with("//")
+    } else {
+        is_windows_drive_path(cwd)
+    };
+    if !usable {
+        return None;
+    }
+    normalize_remote_path(cwd).ok()
+}
+
 pub(crate) fn normalize_remote_path(path: &str) -> AppResult<String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(AppError::new("remote path must not be empty"));
+    }
+    if is_windows_drive_path(trimmed) {
+        // SFTP uses forward slashes; `C:\Users` and `C:/Users` name the same
+        // Windows directory. Upper-case the drive letter so the path compares
+        // equal to a terminal cwd report.
+        let mut normalized = String::with_capacity(trimmed.len());
+        normalized.push(char::from(trimmed.as_bytes()[0].to_ascii_uppercase()));
+        normalized.push(':');
+        let rest = trimmed[2..].replace('\\', "/");
+        normalized.push_str(rest.trim_end_matches('/'));
+        if normalized.len() == 2 {
+            normalized.push('/');
+        }
+        return Ok(normalized);
     }
     if !trimmed.starts_with('/') {
         return Err(AppError::new(format!(
@@ -2130,26 +2379,31 @@ pub(crate) fn normalize_remote_path(path: &str) -> AppResult<String> {
 
 pub(crate) fn parent_remote_path(path: &str) -> String {
     let normalized = normalize_remote_path(path).unwrap_or_else(|_| "/".to_owned());
-    if normalized == "/" {
+    if normalized == "/" || is_windows_drive_root(&normalized) {
         return normalized;
     }
     let trimmed = normalized.trim_end_matches('/');
     match trimmed.rsplit_once('/') {
         Some(("", _)) | None => "/".to_owned(),
-        Some((parent, _)) => parent.to_owned(),
+        Some((parent, _)) => {
+            if is_windows_drive_prefix(parent) {
+                format!("{parent}/")
+            } else {
+                parent.to_owned()
+            }
+        }
     }
 }
 
 pub(crate) fn join_remote_path(base: &str, name: &str) -> String {
     let base = normalize_remote_path(base).unwrap_or_else(|_| "/".to_owned());
+    let name = name.trim_start_matches(['/', '\\']);
     if base == "/" {
-        format!("/{}", name.trim_start_matches('/'))
+        format!("/{name}")
+    } else if base.ends_with('/') {
+        format!("{base}{name}")
     } else {
-        format!(
-            "{}/{}",
-            base.trim_end_matches('/'),
-            name.trim_start_matches('/')
-        )
+        format!("{base}/{name}")
     }
 }
 
@@ -2302,5 +2556,139 @@ mod tests {
         assert_eq!(runtime.sftp_live_tab_id.as_deref(), Some(tab0.as_str()));
         assert_eq!(runtime.sftp_path, "/var/log");
         assert_eq!(runtime.sftp_entries.len(), 1);
+    }
+
+    #[test]
+    fn windows_drive_remote_paths_work_with_the_path_helpers() {
+        assert_eq!(
+            normalize_remote_path(r"c:\Users\name\").unwrap(),
+            "C:/Users/name"
+        );
+        assert_eq!(normalize_remote_path("C:/").unwrap(), "C:/");
+        assert_eq!(parent_remote_path("C:/Users/name"), "C:/Users");
+        assert_eq!(parent_remote_path("C:/Users"), "C:/");
+        assert_eq!(parent_remote_path("C:/"), "C:/");
+        assert_eq!(join_remote_path("C:/", "name"), "C:/name");
+        assert_eq!(join_remote_path("C:/Users", "name"), "C:/Users/name");
+        // Existing POSIX behavior is unchanged.
+        assert_eq!(normalize_remote_path("/srv//logs").unwrap(), "/srv//logs");
+        assert_eq!(parent_remote_path("/srv"), "/");
+        assert_eq!(join_remote_path("/", "file.txt"), "/file.txt");
+        let crumbs = sftp_crumbs_for("C:/Users/name");
+        assert_eq!(
+            crumbs
+                .iter()
+                .map(|crumb| (crumb.label.as_str(), crumb.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("C:/", "C:/"),
+                ("Users", "C:/Users"),
+                ("name", "C:/Users/name"),
+            ]
+        );
+        assert_eq!(sftp_follow_target("/srv/app"), Some("/srv/app".to_owned()));
+        assert_eq!(
+            sftp_follow_target(r"C:\Users\name"),
+            Some("C:/Users/name".to_owned())
+        );
+        assert_eq!(sftp_follow_target("relative/path"), None);
+        // UNC paths cannot be represented by the remote pane.
+        assert_eq!(sftp_follow_target("//server/share"), None);
+    }
+
+    #[test]
+    fn sftp_follows_reported_cwd_until_manual_navigation() {
+        use yshell_config::{FolderProfile, SessionProfile};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+        let mut root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+        root.sessions
+            .push(SessionProfile::new("saved-cwd", "Server", "example.com"));
+        runtime.config_document.folders.push(root);
+        runtime
+            .open_saved_session("saved-cwd")
+            .expect("open saved session");
+        let tab_id = runtime.active_tab_id.clone().expect("active tab");
+        let session_key = runtime.active_session_id.clone().expect("active session");
+
+        // The shell reports its cwd before the SFTP dock is opened.
+        runtime
+            .sessions
+            .get_mut(&session_key)
+            .expect("session")
+            .terminal_grid
+            .set_reported_cwd(Some("/srv/app".to_owned()));
+        runtime.toggle_sftp_panel().expect("show sftp dock");
+        assert_eq!(runtime.sftp_path, "/srv/app");
+        assert_eq!(runtime.sftp_cwd_follow_last.as_deref(), Some("/srv/app"));
+        assert!(runtime.sftp_cwd_follow_enabled);
+
+        // A later report moves the still-following pane.
+        runtime
+            .sessions
+            .get_mut(&session_key)
+            .expect("session")
+            .terminal_grid
+            .set_reported_cwd(Some("/srv/other".to_owned()));
+        assert!(runtime.pump_sftp_control());
+        assert_eq!(runtime.sftp_path, "/srv/other");
+
+        // Manual navigation stops following for good.
+        runtime.open_sftp_path("/etc").expect("manual navigation");
+        assert!(!runtime.sftp_cwd_follow_enabled);
+        runtime
+            .sessions
+            .get_mut(&session_key)
+            .expect("session")
+            .terminal_grid
+            .set_reported_cwd(Some("/srv/third".to_owned()));
+        runtime.pump_sftp_control();
+        assert_eq!(runtime.sftp_path, "/etc");
+        assert_eq!(runtime.sftp_cwd_follow_last.as_deref(), Some("/srv/other"));
+        assert_eq!(runtime.sftp_live_tab_id.as_deref(), Some(tab_id.as_str()));
+    }
+
+    #[test]
+    fn unavailable_followed_cwd_falls_back_to_the_default_directory() {
+        use yshell_config::{FolderProfile, SessionProfile};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+        let mut root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+        root.sessions.push(SessionProfile::new(
+            "saved-fallback",
+            "Server",
+            "example.com",
+        ));
+        runtime.config_document.folders.push(root);
+        runtime
+            .open_saved_session("saved-fallback")
+            .expect("open saved session");
+        let tab_id = runtime.active_tab_id.clone().expect("active tab");
+        let session_key = runtime.active_session_id.clone().expect("active session");
+        runtime.toggle_sftp_panel().expect("show sftp dock");
+
+        runtime.sftp_path = "/srv/gone".to_owned();
+        runtime.sftp_cwd_follow_enabled = true;
+        runtime.sftp_cwd_follow_last = Some("/srv/gone".to_owned());
+        assert!(runtime.apply_sftp_listing_message(
+            &session_key,
+            &tab_id,
+            "/srv/gone",
+            Err("no such file or directory".to_owned()),
+        ));
+        assert_eq!(runtime.sftp_path, "/");
+        assert!(matches!(
+            runtime.sftp_session,
+            SftpSessionLifecycle::Ready { .. }
+        ));
+        assert!(!matches!(
+            runtime.sftp_listing,
+            SftpListingState::SyncFailed { .. }
+        ));
+        // The failed cwd is remembered, so it is not retried on the next tick.
+        assert!(!runtime.pump_sftp_control());
+        assert_eq!(runtime.sftp_path, "/");
     }
 }

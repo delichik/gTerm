@@ -180,11 +180,24 @@ impl ToolWindowKind {
     /// Sessions Manager / Quick Commands) are locked to this size as well
     /// (`is_fixed_size`). Find's across-tabs height is resolved per projection
     /// in [`Self::content_size`]; the value here is its compact form height.
+    ///
+    /// 2026-12-25: sizes re-fitted to the actual full-bleed content. The
+    /// earlier 980–1040 × 720–760 table was sized like the old floating card
+    /// windows and, on a 125–150 % DPI laptop (logical work area ~1280×680),
+    /// got clamped to "almost the whole work area". Every manager now opens at
+    /// its designed in-shell card size (or slightly above it); the compact
+    /// prompts are sized to their content instead of the old card+scrim frame.
     #[must_use]
     pub fn window_size(self) -> (f32, f32) {
         match self {
-            ToolWindowKind::Settings => (980.0, 720.0),
-            ToolWindowKind::Logging => (760.0, 680.0),
+            // 188 px nav + a comfortable content column (the in-shell card is
+            // 760×600); all seven sections scroll inside. Kept ≤ 620 px tall
+            // so it is not clamped to "almost full work area" on a 150 % DPI
+            // 1920×1080 laptop (logical work area 1280×680, margin 24).
+            ToolWindowKind::Settings => (900.0, 620.0),
+            // In-shell card width is 600 px; the body (start form / stop view)
+            // scrolls, the footer stays pinned.
+            ToolWindowKind::Logging => (680.0, 540.0),
             // Compact Find form: the in-shell card width (560 px) with the
             // native window's own padding, no scrim around it.
             ToolWindowKind::Find => (
@@ -196,25 +209,43 @@ impl ToolWindowKind {
                 super::sessions_manager::MANAGER_CARD_WIDTH,
                 super::sessions_manager::MANAGER_CARD_HEIGHT,
             ),
-            ToolWindowKind::KnownHosts => (980.0, 740.0),
-            ToolWindowKind::Proxies => (1040.0, 760.0),
-            ToolWindowKind::ThemeManager => (1040.0, 760.0),
-            ToolWindowKind::PrivateKeys => (1040.0, 760.0),
-            ToolWindowKind::SessionEditor => (800.0, 720.0),
-            ToolWindowKind::FolderEditor => (860.0, 740.0),
+            // In-shell card 880×640: 368 px list + details column.
+            ToolWindowKind::KnownHosts => (900.0, 620.0),
+            // In-shell card 960×640: 320 px list + details column.
+            ToolWindowKind::Proxies => (960.0, 620.0),
+            // In-shell card 960×680: style list + live preview (both scroll).
+            ToolWindowKind::ThemeManager => (960.0, 620.0),
+            // In-shell manager constants (PRIVATE_KEYS_MANAGER_*): 960×680;
+            // the list / detail columns scroll, so 620 px is enough.
+            ToolWindowKind::PrivateKeys => (960.0, 620.0),
+            // In-shell card 720×640; the form body scrolls, footer pinned.
+            ToolWindowKind::SessionEditor => (760.0, 620.0),
+            // In-shell card 760×640; the defaults form scrolls, footer pinned.
+            ToolWindowKind::FolderEditor => (780.0, 620.0),
             // Stage E / E6 (task-86): content-fitted compact Auth window —
             // the prompt renders full-bleed here (no scrim/card around it).
-            ToolWindowKind::Auth => (580.0, 520.0),
-            ToolWindowKind::About => (440.0, 300.0),
-            ToolWindowKind::TextPrompt => (440.0, 240.0),
-            ToolWindowKind::ConfirmPrompt => (460.0, 260.0),
-            ToolWindowKind::WindowClose => (520.0, 420.0),
-            ToolWindowKind::CloseTabsConfirm => (500.0, 360.0),
-            ToolWindowKind::SftpDialog => (760.0, 640.0),
+            // Fallback only: [`Self::content_size`] picks the per-prompt size.
+            ToolWindowKind::Auth => (520.0, 340.0),
+            // Subtitle + version + Close button (48 px padding + 2 gaps).
+            ToolWindowKind::About => (420.0, 220.0),
+            // Subtitle + single-line input + Cancel/Submit row.
+            ToolWindowKind::TextPrompt => (420.0, 180.0),
+            // Message (up to 3 wrapped lines) + Cancel/Delete row.
+            ToolWindowKind::ConfirmPrompt => (440.0, 190.0),
+            // Fallback (quit prompt with Host bullets); the per-window close
+            // confirmation is much shorter and resolved in `content_size`.
+            ToolWindowKind::WindowClose => (520.0, 400.0),
+            // Warning line + optional tab list + note + Cancel/Close row.
+            ToolWindowKind::CloseTabsConfirm => (480.0, 340.0),
+            // Fallback only: [`Self::content_size`] picks conflict / chmod /
+            // properties sizes from the visible SFTP sub-dialog.
+            ToolWindowKind::SftpDialog => (520.0, 360.0),
             // Compact Quick Commands card window: the dock body (toolbar +
             // inline card + list) fits without the former 760×720 empty area.
             ToolWindowKind::QuickCommands => (480.0, 560.0),
-            ToolWindowKind::SftpLocalPrompt => (540.0, 360.0),
+            // New-folder / rename prompt (compact) or delete confirmation with
+            // a bounded path list (tallest) share this window kind.
+            ToolWindowKind::SftpLocalPrompt => (520.0, 340.0),
         }
     }
 
@@ -229,21 +260,21 @@ impl ToolWindowKind {
         }
         match self {
             ToolWindowKind::Settings => (720.0, 520.0),
-            ToolWindowKind::Logging => (640.0, 480.0),
-            ToolWindowKind::KnownHosts => (760.0, 560.0),
-            ToolWindowKind::Proxies => (820.0, 560.0),
-            ToolWindowKind::ThemeManager => (820.0, 560.0),
-            ToolWindowKind::PrivateKeys => (820.0, 560.0),
-            ToolWindowKind::SessionEditor => (640.0, 560.0),
-            ToolWindowKind::FolderEditor => (680.0, 560.0),
-            ToolWindowKind::Auth => (420.0, 260.0),
-            ToolWindowKind::About => (380.0, 240.0),
-            ToolWindowKind::TextPrompt => (380.0, 200.0),
-            ToolWindowKind::ConfirmPrompt => (380.0, 220.0),
+            ToolWindowKind::Logging => (600.0, 420.0),
+            ToolWindowKind::KnownHosts => (760.0, 520.0),
+            ToolWindowKind::Proxies => (820.0, 520.0),
+            ToolWindowKind::ThemeManager => (820.0, 520.0),
+            ToolWindowKind::PrivateKeys => (820.0, 520.0),
+            ToolWindowKind::SessionEditor => (640.0, 520.0),
+            ToolWindowKind::FolderEditor => (660.0, 520.0),
+            ToolWindowKind::Auth => (420.0, 240.0),
+            ToolWindowKind::About => (380.0, 200.0),
+            ToolWindowKind::TextPrompt => (360.0, 160.0),
+            ToolWindowKind::ConfirmPrompt => (360.0, 170.0),
             ToolWindowKind::WindowClose => (420.0, 300.0),
             ToolWindowKind::CloseTabsConfirm => (400.0, 280.0),
-            ToolWindowKind::SftpDialog => (560.0, 460.0),
-            ToolWindowKind::SftpLocalPrompt => (440.0, 280.0),
+            ToolWindowKind::SftpDialog => (440.0, 240.0),
+            ToolWindowKind::SftpLocalPrompt => (420.0, 260.0),
             // Fixed-size modeless kinds return above; listed for exhaustiveness.
             ToolWindowKind::Find
             | ToolWindowKind::SessionsManager
@@ -285,36 +316,76 @@ impl ToolWindowKind {
                 },
             );
         }
+        if self == ToolWindowKind::WindowClose {
+            // Per-window close confirmation: one sentence + the "Don't ask
+            // again" checkbox + Cancel/Close row — compact. The last-window
+            // quit prompt carries the Host's consequence bullets + note and
+            // keeps the taller budget.
+            return if state.flags.close_window_confirm_visible {
+                (480.0, 220.0)
+            } else {
+                self.window_size()
+            };
+        }
+        if self == ToolWindowKind::SftpDialog {
+            // One native window serves three Host sub-dialogs; each gets the
+            // height its own content needs (all three bodies scroll, footers
+            // stay pinned).
+            if state.sftp.conflict.visible {
+                return (520.0, 360.0);
+            }
+            if state.sftp.chmod.visible {
+                return (480.0, 280.0);
+            }
+            if state.sftp.properties.visible {
+                return (480.0, 300.0);
+            }
+            return self.window_size();
+        }
         if self != ToolWindowKind::Auth {
             return self.window_size();
         }
         let auth = &state.auth;
         let master_kind = auth.master_dialog_kind_text.trim().to_ascii_lowercase();
-        if auth.master_dialog_visible
-            && matches!(master_kind.as_str(), "set" | "change" | "remove" | "reset")
-        {
-            (540.0, 420.0)
-        } else if auth.master_unlock_visible {
-            (580.0, 340.0)
+        if auth.master_dialog_visible {
+            match master_kind.as_str() {
+                // New + Confirm fields + lead + hint + buttons.
+                "set" => return (520.0, 340.0),
+                // Current + New + Confirm fields + lead + hint + buttons.
+                "change" => return (520.0, 380.0),
+                // Current field + warning banner + buttons.
+                "remove" => return (500.0, 260.0),
+                // Warning banner + buttons only (no fields).
+                "reset" => return (500.0, 260.0),
+                _ => {}
+            }
+        }
+        if auth.master_unlock_visible {
+            // Lead sentence + masked field + optional error banner +
+            // Forgot/Quit/Unlock row.
+            (500.0, 260.0)
         } else if auth.host_key_prompt_visible {
             // A changed host key adds the MITM warning banner + expected-key
-            // rows; 460px clipped the footer buttons (BUG-G-1), so give that
-            // mode enough height for the full card. First-trust still fits.
+            // rows; the first-trust height clipped the footer buttons
+            // (BUG-G-1). First-trust: lead + prompt + 3 detail rows + footer.
             if auth
                 .host_key_prompt_mode_text
                 .trim()
                 .eq_ignore_ascii_case("changed")
             {
-                (620.0, 560.0)
+                (580.0, 480.0)
             } else {
-                (620.0, 460.0)
+                (580.0, 400.0)
             }
         } else if auth.password_prompt_visible {
-            (580.0, 320.0)
+            // Host sentence + password field + hint + Cancel/Connect row.
+            (500.0, 260.0)
         } else if auth.auth_prompt_visible {
-            (620.0, 540.0)
+            // Multi-method prompt: method chooser + the selected method's
+            // section (the body scrolls for long keyboard-interactive lists).
+            (600.0, 480.0)
         } else {
-            (580.0, 340.0)
+            (500.0, 260.0)
         }
     }
 
@@ -653,6 +724,40 @@ pub fn place_tool_window(
 /// Tool-window margin kept free on every edge of the visible work area (logical
 /// pixels).
 pub const TOOL_WINDOW_MARGIN: f32 = 24.0;
+
+/// Logical-pixel slack tolerated when comparing a tool window's real client
+/// size with its content-fitted size (rounding / non-client measurement).
+pub const TOOL_WINDOW_SIZE_TOLERANCE: f32 = 8.0;
+
+/// Whether a tool window's actual client size must be pulled back to its
+/// content-fitted `desired` size.
+///
+/// * `maximized` (zoomed) tool windows are always corrected — dialogs are
+///   fixed-size and must never cover the screen.
+/// * A window **larger** than `desired` by more than `tolerance` in either
+///   dimension is corrected: this is what a cross-DPI first show
+///   (`WM_DPICHANGED` adopting the system-suggested rect, which scales an
+///   already target-sized window by `newDpi / oldDpi`) or a stray zoom looks
+///   like.
+/// * A window **smaller** than `desired` is left alone: that is the
+///   deliberate clamp to a small / high-DPI work area done by
+///   [`place_window_rect`], and resizing up would overflow the monitor.
+#[must_use]
+pub fn tool_window_size_needs_correction(
+    actual: (f32, f32),
+    desired: (f32, f32),
+    maximized: bool,
+    tolerance: f32,
+) -> bool {
+    if maximized {
+        return true;
+    }
+    if !(actual.0.is_finite() && actual.1.is_finite()) {
+        return false;
+    }
+    let tolerance = tolerance.max(0.0);
+    actual.0 > desired.0 + tolerance || actual.1 > desired.1 + tolerance
+}
 
 /// Host cancel/close method for the auth prompt the projection currently
 /// shows. Mirrors the priority of the view's `active_auth_modal`:
@@ -1434,16 +1539,90 @@ mod tests {
         let mut state = ShellState::default();
         state.auth.host_key_prompt_visible = true;
         state.auth.host_key_prompt_mode_text = "first-trust".to_owned();
-        assert_eq!(ToolWindowKind::Auth.content_size(&state), (620.0, 460.0));
+        assert_eq!(ToolWindowKind::Auth.content_size(&state), (580.0, 400.0));
         state.auth.host_key_prompt_mode_text = "changed".to_owned();
         let (width, height) = ToolWindowKind::Auth.content_size(&state);
-        assert_eq!(width, 620.0);
-        assert!(height >= 520.0, "changed-key footer needs more than 460px");
-        assert_eq!(height, 560.0);
+        assert_eq!(width, 580.0);
+        assert!(
+            height >= 440.0,
+            "changed-key footer needs the taller budget"
+        );
+        assert_eq!(height, 480.0);
         // Other Auth prompts keep their own content-fit sizes.
         state.auth = crate::view::AuthView::default();
         state.auth.password_prompt_visible = true;
-        assert_eq!(ToolWindowKind::Auth.content_size(&state), (580.0, 320.0));
+        assert_eq!(ToolWindowKind::Auth.content_size(&state), (500.0, 260.0));
+        // Master sub-dialogs: the field count decides the height.
+        state.auth = crate::view::AuthView::default();
+        state.auth.master_dialog_visible = true;
+        state.auth.master_dialog_kind_text = "set".to_owned();
+        assert_eq!(ToolWindowKind::Auth.content_size(&state), (520.0, 340.0));
+        state.auth.master_dialog_kind_text = "change".to_owned();
+        assert_eq!(ToolWindowKind::Auth.content_size(&state), (520.0, 380.0));
+        state.auth.master_dialog_kind_text = "remove".to_owned();
+        assert_eq!(ToolWindowKind::Auth.content_size(&state), (500.0, 260.0));
+        state.auth.master_dialog_kind_text = "reset".to_owned();
+        assert_eq!(ToolWindowKind::Auth.content_size(&state), (500.0, 260.0));
+        state.auth = crate::view::AuthView::default();
+        state.auth.master_unlock_visible = true;
+        assert_eq!(ToolWindowKind::Auth.content_size(&state), (500.0, 260.0));
+    }
+
+    #[test]
+    fn sftp_subdialogs_and_window_close_use_per_content_sizes() {
+        let mut state = ShellState::default();
+        // SftpDialog fallback (no sub-dialog visible) is the conflict budget.
+        assert_eq!(
+            ToolWindowKind::SftpDialog.content_size(&state),
+            ToolWindowKind::SftpDialog.window_size()
+        );
+        state.sftp.properties.visible = true;
+        assert_eq!(
+            ToolWindowKind::SftpDialog.content_size(&state),
+            (480.0, 300.0)
+        );
+        state.sftp.chmod.visible = true;
+        assert_eq!(
+            ToolWindowKind::SftpDialog.content_size(&state),
+            (480.0, 280.0)
+        );
+        state.sftp.conflict.visible = true;
+        assert_eq!(
+            ToolWindowKind::SftpDialog.content_size(&state),
+            (520.0, 360.0)
+        );
+        // Every dynamic SFTP size is at least the kind's minimum.
+        let (min_w, min_h) = ToolWindowKind::SftpDialog.min_size();
+        for size in [(480.0, 300.0), (480.0, 280.0), (520.0, 360.0)] {
+            assert!(size.0 >= min_w && size.1 >= min_h);
+        }
+
+        // Per-window close confirmation is compact; the last-window quit
+        // prompt (Host bullets) keeps the taller budget.
+        let mut state = ShellState::default();
+        assert_eq!(
+            ToolWindowKind::WindowClose.content_size(&state),
+            (520.0, 400.0)
+        );
+        state.flags.close_window_confirm_visible = true;
+        assert_eq!(
+            ToolWindowKind::WindowClose.content_size(&state),
+            (480.0, 220.0)
+        );
+        let (min_w, min_h) = ToolWindowKind::WindowClose.min_size();
+        assert!(480.0 >= min_w && 220.0 >= min_h);
+        // Every dynamic Auth prompt is at least the Auth minimum.
+        let (min_w, min_h) = ToolWindowKind::Auth.min_size();
+        for size in [
+            (520.0, 340.0),
+            (520.0, 380.0),
+            (500.0, 260.0),
+            (580.0, 480.0),
+            (580.0, 400.0),
+            (600.0, 480.0),
+        ] {
+            assert!(size.0 >= min_w && size.1 >= min_h, "{size:?}");
+        }
     }
 
     #[test]
@@ -1775,10 +1954,10 @@ mod tests {
             Some((960.0, 520.0)),
             TOOL_WINDOW_MARGIN,
         );
-        assert_eq!(on_primary.width, 980.0);
-        assert_eq!(on_primary.height, 740.0);
-        assert_eq!(on_primary.x, 960.0 - 490.0);
-        assert_eq!(on_primary.y, 520.0 - 370.0);
+        assert_eq!(on_primary.width, 900.0);
+        assert_eq!(on_primary.height, 620.0);
+        assert_eq!(on_primary.x, 960.0 - 450.0);
+        assert_eq!(on_primary.y, 520.0 - 310.0);
         // Opening while the user works on the secondary (mixed-DPI) monitor:
         // the window follows the anchor to that monitor instead of always
         // landing on the primary.
@@ -1793,7 +1972,7 @@ mod tests {
         assert!(on_secondary.x + on_secondary.width <= secondary.x + secondary.width);
         assert!(on_secondary.y >= secondary.y);
         assert!(on_secondary.y + on_secondary.height <= secondary.y + secondary.height);
-        assert_eq!(on_secondary.width, 980.0);
+        assert_eq!(on_secondary.width, 900.0);
         assert_eq!(
             on_secondary.x + on_secondary.width / 2.0,
             anchor_secondary.0
@@ -1801,15 +1980,15 @@ mod tests {
         // A large preferred logical size on a small / high-DPI work area is
         // clamped to the visible rectangle minus the margin — it never
         // overflows the monitor or is forced below its minimum off-screen.
-        let small = PlacementRect::new(0.0, 0.0, 1024.0, 600.0);
+        let small = PlacementRect::new(0.0, 0.0, 800.0, 500.0);
         let clamped = place_tool_window(
             ToolWindowKind::Proxies,
             small,
             Some((5000.0, 5000.0)),
             TOOL_WINDOW_MARGIN,
         );
-        assert_eq!(clamped.width, 1024.0 - 2.0 * TOOL_WINDOW_MARGIN);
-        assert_eq!(clamped.height, 600.0 - 2.0 * TOOL_WINDOW_MARGIN);
+        assert_eq!(clamped.width, 800.0 - 2.0 * TOOL_WINDOW_MARGIN);
+        assert_eq!(clamped.height, 500.0 - 2.0 * TOOL_WINDOW_MARGIN);
         assert_eq!(clamped.x, TOOL_WINDOW_MARGIN);
         assert_eq!(clamped.y, TOOL_WINDOW_MARGIN);
         assert!(clamped.contains(clamped.x, clamped.y));
@@ -1843,6 +2022,76 @@ mod tests {
     }
 
     #[test]
+    fn placement_follows_the_owner_main_window_and_never_inherits_its_size() {
+        let work = PlacementRect::new(0.0, 0.0, 1920.0, 1040.0);
+        // Main window restored at (100, 80, 1000×640) on the work area.
+        let anchor_a = (100.0 + 500.0, 80.0 + 320.0);
+        let a = place_tool_window(
+            ToolWindowKind::KnownHosts,
+            work,
+            Some(anchor_a),
+            TOOL_WINDOW_MARGIN,
+        );
+        assert_eq!((a.width, a.height), (900.0, 620.0));
+        assert_eq!(a.x + a.width / 2.0, anchor_a.0);
+        assert_eq!(a.y + a.height / 2.0, anchor_a.1);
+        // The user moves the main window to the lower-right corner: the next
+        // dialog follows the new centre (origin clamped inside the work area
+        // with the standard edge margin).
+        let anchor_b = (1700.0, 950.0);
+        let b = place_tool_window(
+            ToolWindowKind::KnownHosts,
+            work,
+            Some(anchor_b),
+            TOOL_WINDOW_MARGIN,
+        );
+        assert_eq!((b.width, b.height), (900.0, 620.0));
+        assert_eq!(b.x, 1920.0 - TOOL_WINDOW_MARGIN - 900.0);
+        assert_eq!(b.y, 1040.0 - TOOL_WINDOW_MARGIN - 620.0);
+        assert!(b.x > a.x && b.y > a.y);
+        // Maximized main window: its centre is the work-area centre. The
+        // dialog keeps its own content size and never inherits the maximized
+        // bounds of the owner.
+        let m = place_tool_window(
+            ToolWindowKind::KnownHosts,
+            work,
+            Some(work.center()),
+            TOOL_WINDOW_MARGIN,
+        );
+        assert_eq!((m.width, m.height), (900.0, 620.0));
+        assert!(m.width < work.width && m.height < work.height);
+        // A 150 % DPI 1920×1080 laptop: logical work area 1280×680. Every
+        // static size fits inside the margin (no dialog is clamped up to
+        // "almost the whole work area").
+        let laptop = PlacementRect::new(0.0, 0.0, 1280.0, 680.0);
+        for kind in ToolWindowKind::ALL {
+            let rect = place_tool_window(kind, laptop, Some(laptop.center()), TOOL_WINDOW_MARGIN);
+            assert!(
+                rect.width <= 1280.0 - 2.0 * TOOL_WINDOW_MARGIN,
+                "{kind:?}: {}",
+                rect.width
+            );
+            assert!(
+                rect.height <= 680.0 - 2.0 * TOOL_WINDOW_MARGIN,
+                "{kind:?}: {}",
+                rect.height
+            );
+        }
+        // Secondary monitor left of the primary (negative logical origin):
+        // an owner anchored on it places the dialog fully inside it.
+        let left = PlacementRect::new(-1536.0, 0.0, 1536.0, 816.0);
+        let on_left = place_tool_window(
+            ToolWindowKind::Proxies,
+            left,
+            Some((-768.0, 400.0)),
+            TOOL_WINDOW_MARGIN,
+        );
+        assert_eq!((on_left.width, on_left.height), (960.0, 620.0));
+        assert!(on_left.x >= left.x && on_left.x + on_left.width <= left.x + left.width);
+        assert_eq!(on_left.x + on_left.width / 2.0, -768.0);
+    }
+
+    #[test]
     fn modeless_tools_are_fixed_compact_and_find_grows_only_for_across_tabs() {
         // `is_modal` stays the single source of truth for the modeless trio.
         let modeless: Vec<ToolWindowKind> = ToolWindowKind::ALL
@@ -1871,7 +2120,7 @@ mod tests {
         assert_eq!(ToolWindowKind::Find.window_size(), (560.0, 280.0));
         assert_eq!(
             ToolWindowKind::SessionsManager.window_size(),
-            (960.0, 680.0)
+            (880.0, 620.0)
         );
         assert_eq!(ToolWindowKind::QuickCommands.window_size(), (480.0, 560.0));
 
@@ -1893,6 +2142,58 @@ mod tests {
             ToolWindowKind::QuickCommands.content_size(&state),
             ToolWindowKind::QuickCommands.window_size()
         );
+    }
+
+    #[test]
+    fn size_guard_corrects_oversized_or_zoomed_windows_but_keeps_work_area_clamps() {
+        let desired = (900.0, 620.0);
+        // Exact / rounding / smaller-than-desired (work-area clamp) are fine.
+        assert!(!tool_window_size_needs_correction(
+            desired,
+            desired,
+            false,
+            TOOL_WINDOW_SIZE_TOLERANCE
+        ));
+        assert!(!tool_window_size_needs_correction(
+            (900.0 + 4.0, 620.0 + 4.0),
+            desired,
+            false,
+            TOOL_WINDOW_SIZE_TOLERANCE
+        ));
+        assert!(!tool_window_size_needs_correction(
+            (752.0, 452.0),
+            desired,
+            false,
+            TOOL_WINDOW_SIZE_TOLERANCE
+        ));
+        // Larger than desired: a cross-DPI first show that adopted the
+        // system-suggested rect (e.g. 900×620 → 1350×930 at 150 % vs 100 %).
+        assert!(tool_window_size_needs_correction(
+            (1350.0, 930.0),
+            desired,
+            false,
+            TOOL_WINDOW_SIZE_TOLERANCE
+        ));
+        assert!(tool_window_size_needs_correction(
+            (900.0, 620.0 + 24.0),
+            desired,
+            false,
+            TOOL_WINDOW_SIZE_TOLERANCE
+        ));
+        // Zoomed / maximized is always corrected, even at the desired size.
+        assert!(tool_window_size_needs_correction(
+            desired,
+            desired,
+            true,
+            TOOL_WINDOW_SIZE_TOLERANCE
+        ));
+        // Non-finite platform values never trigger a resize loop.
+        assert!(!tool_window_size_needs_correction(
+            (f32::NAN, 100.0),
+            desired,
+            false,
+            TOOL_WINDOW_SIZE_TOLERANCE
+        ));
     }
 
     #[test]

@@ -118,14 +118,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight, KeyDownEvent,
-    MouseButton, ObjectFit, RenderImage, Rgba, Role, ScrollHandle, SharedString, Stateful, Window,
+    anchored, deferred, div, img, prelude::*, px, AnyElement, ClipboardItem, Context, Div,
+    FontWeight, KeyDownEvent, MouseButton, ObjectFit, RenderImage, Rgba, Role, ScrollHandle,
+    SharedString, Stateful, Window,
 };
 use image::{Frame, ImageBuffer, Rgba as ImageRgba};
 use yshell_gpui_wire::projection::{ThemeManagerRowData, ThemePreviewFrame};
 use yshell_gpui_wire::ShellProjection;
 
 use super::accessibility;
+use super::context_menu_anchor::context_menu_origin;
 use super::icons;
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
@@ -981,15 +983,23 @@ pub enum ThemeManagerRowMenuAction {
     Delete,
 }
 
-/// Local row context-menu state: the right-clicked row id and the anchor
-/// point in window space. The menu is pointer-only; Esc / an outside click
-/// dismisses it without touching the Host.
+/// Local row context-menu state: the right-clicked row id, the anchor point
+/// in window space and the window viewport captured when the menu opened
+/// (used to clamp the card inside the window). The menu is pointer-only;
+/// Esc / an outside click dismisses it without touching the Host.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThemeManagerRowMenu {
     pub row_id: String,
     pub anchor_x: f32,
     pub anchor_y: f32,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
 }
+
+/// Estimated size `(width, height)` of the row-menu card: 200 px wide, three
+/// 28 px items, one hairline separator (`my_1`), `gap_1` between the four
+/// children and `p_1` padding. Used only to keep the card inside the viewport.
+const THEME_MANAGER_ROW_MENU_SIZE: (f32, f32) = (200.0, 113.0);
 
 /// Whether one row-menu action is currently allowed for `row_id`. Built-in
 /// rows cannot be edited or deleted; Duplicate stays available for them.
@@ -2969,10 +2979,13 @@ impl ShellView {
         }
         let already_selected = view.selected_row_index() == Some(index as usize);
         self.theme_manager.focus = ThemeManagerFocus::List;
+        let viewport = window.viewport_size();
         self.theme_manager.open_row_menu(ThemeManagerRowMenu {
             row_id,
             anchor_x,
             anchor_y,
+            viewport_width: viewport.width.as_f32(),
+            viewport_height: viewport.height.as_f32(),
         });
         if !already_selected {
             self.theme_manager_select_row(index, window, cx);
@@ -3557,29 +3570,8 @@ impl ShellView {
                     // Clicking anywhere outside the menu dismisses it without
                     // touching the manager behind (the scrim only lives while
                     // the menu is open).
-                    let scrim = div()
-                        .id("theme-manager-row-menu-scrim")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                this.theme_manager.close_row_menu();
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                this.theme_manager.close_row_menu();
-                                cx.notify();
-                            }),
-                        );
                     root = root
-                        .child(scrim)
+                        .child(theme_manager_row_menu_scrim(&menu, cx))
                         .child(self.theme_manager_row_menu(&view, &menu, theme, None, cx));
                 }
                 Some(root)
@@ -3640,9 +3632,6 @@ impl ShellView {
                         cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
             })
-            .absolute()
-            .left(px(menu.anchor_x))
-            .top(px(menu.anchor_y))
             .w(px(200.0))
             .flex()
             .flex_col()
@@ -3727,7 +3716,7 @@ impl ShellView {
             ))
         };
         let reduce_motion = self.state().settings.reduce_motion;
-        match closing_serial {
+        let faded: AnyElement = match closing_serial {
             // Menus only fade in (opacity, 140 ms), never slide / rise / scale.
             // The key carries the close serial, so replacing an open menu
             // replays the fade-in instead of reusing the old animation state.
@@ -3743,7 +3732,18 @@ impl ShellView {
                 crate::view::motion::enter_id(format!("theme-manager-row-menu-fade-out-{serial}")),
                 reduce_motion,
             ),
-        }
+        };
+        // Window-space top-left clamped into the viewport. `deferred` +
+        // `anchored` keeps the card above every ancestor's clip / padding
+        // (the native tool window's `pt(8)` root inset must not shift it).
+        let (x, y) = context_menu_origin(
+            (menu.anchor_x, menu.anchor_y),
+            THEME_MANAGER_ROW_MENU_SIZE,
+            (menu.viewport_width, menu.viewport_height),
+        );
+        deferred(anchored().position(gpui::point(px(x), px(y))).child(faded))
+            .with_priority(11)
+            .into_any_element()
     }
 
     // ---- Manager card ------------------------------------------------------
@@ -4876,6 +4876,45 @@ impl ShellView {
     }
 }
 
+/// Transparent full-window click-catcher behind the open row menu: a left or
+/// right click outside the card dismisses the menu without reaching the
+/// manager behind it. Painted through `deferred` + `anchored` (window
+/// coordinates, viewport-sized) so the tool window's root inset / clip mask
+/// cannot shift or clip it.
+fn theme_manager_row_menu_scrim(
+    menu: &ThemeManagerRowMenu,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let scrim = div()
+        .id("theme-manager-row-menu-scrim")
+        .occlude()
+        .w(px(menu.viewport_width.max(1.0)))
+        .h(px(menu.viewport_height.max(1.0)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.theme_manager.close_row_menu();
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.theme_manager.close_row_menu();
+                cx.notify();
+            }),
+        );
+    deferred(
+        anchored()
+            .position(gpui::point(px(0.0), px(0.0)))
+            .child(scrim),
+    )
+    .with_priority(10)
+    .into_any_element()
+}
+
 fn theme_manager_button_id(button: ThemeManagerToolbarButton) -> &'static str {
     match button {
         ThemeManagerToolbarButton::New => "theme-manager-new",
@@ -5920,6 +5959,8 @@ mod tests {
             row_id: "my-theme".to_owned(),
             anchor_x: 120.0,
             anchor_y: 80.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         });
         for (key, ch) in [
             ("enter", None),
@@ -5964,6 +6005,8 @@ mod tests {
                 row_id: "my-theme".to_owned(),
                 anchor_x: 10.0,
                 anchor_y: 20.0,
+                viewport_width: 1000.0,
+                viewport_height: 700.0,
             })
         };
         state.row_menu = menu();
@@ -7504,6 +7547,8 @@ mod text_edit_model_tests {
             row_id: "custom".to_owned(),
             anchor_x: 120.0,
             anchor_y: 64.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         };
         let mut state = ThemeManagerState::default();
         state.open_row_menu(menu.clone());
@@ -7524,6 +7569,8 @@ mod text_edit_model_tests {
             row_id: "other".to_owned(),
             anchor_x: 8.0,
             anchor_y: 9.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         };
         state.open_row_menu(other.clone());
         assert_eq!(state.row_menu, Some(other.clone()));
@@ -7534,5 +7581,38 @@ mod text_edit_model_tests {
         state.clear_row_menu_closing();
         assert_eq!(state.row_menu_closing, None);
         assert_eq!(state.row_menu, Some(other));
+    }
+
+    #[test]
+    fn row_menu_is_window_anchored_deferred_and_clamped_into_the_viewport() {
+        let source = include_str!("theme_manager_dialog.rs");
+        let menu_start = source
+            .find("fn theme_manager_row_menu(")
+            .expect("row menu fn");
+        let menu_end = source[menu_start..]
+            .find("fn theme_manager_manager_card(")
+            .expect("next fn after row menu")
+            + menu_start;
+        let menu = &source[menu_start..menu_end];
+        // Window-space anchoring: deferred + anchored, no overlay-relative
+        // absolute left/top (which the tool window's pt(8) root would shift).
+        assert!(menu.contains("deferred(anchored().position("));
+        assert!(menu.contains("context_menu_origin("));
+        assert!(!menu.contains(".absolute()"));
+        assert!(!menu.contains(".left(px(menu.anchor_x))"));
+        assert!(source.contains("theme_manager_row_menu_scrim(&menu, cx)"));
+
+        let anchor = (24.0, 48.0);
+        let viewport = (1000.0, 700.0);
+        assert_eq!(
+            context_menu_origin(anchor, THEME_MANAGER_ROW_MENU_SIZE, viewport),
+            anchor,
+            "a pointer with room for the card keeps the exact click position"
+        );
+        assert_eq!(
+            context_menu_origin((995.0, 695.0), THEME_MANAGER_ROW_MENU_SIZE, viewport),
+            (1000.0 - 200.0 - 8.0, 700.0 - 113.0 - 8.0),
+            "a click near the bottom-right edge is clamped inside the viewport"
+        );
     }
 }

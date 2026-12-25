@@ -56,6 +56,8 @@ pub enum TextMenuTarget {
     LoggingFileName,
     SessionsSearch,
     SessionsRename,
+    /// The left-dock Saved Sessions tree's inline rename field.
+    SavedRename,
     ThemeEditor,
     QuickCommandEditor,
     QuickCommandGroup,
@@ -385,6 +387,18 @@ impl ShellView {
             }
             TextMenuTarget::SessionsSearch => self.sessions_manager.text_menu_caps_search(),
             TextMenuTarget::SessionsRename => self.sessions_manager.text_menu_caps_rename(),
+            TextMenuTarget::SavedRename => {
+                let Some(rename) = self.saved_rename.as_ref() else {
+                    return TextMenuCaps::default();
+                };
+                TextMenuCaps {
+                    has_selection: rename.caret.has_selection(),
+                    has_text: !rename.text.is_empty(),
+                    editable: !rename.pending,
+                    masked: false,
+                    paste_available: false,
+                }
+            }
             TextMenuTarget::ThemeEditor => {
                 let view = self.state().theme_manager.clone();
                 self.theme_manager.text_menu_caps(&view)

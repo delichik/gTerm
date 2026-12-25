@@ -102,13 +102,14 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight, KeyDownEvent,
-    MouseButton, Role, SharedString, Stateful, Window,
+    anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight,
+    KeyDownEvent, MouseButton, Role, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::projection::ProxyRowData as WireProxyRowData;
 use yshell_gpui_wire::ShellProjection;
 
 use super::accessibility;
+use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
 use super::shell::ShellView;
@@ -949,14 +950,22 @@ pub fn proxies_toolbar_enabled(
     }
 }
 
-/// Local row context-menu state (right-click on a proxy row): the target row
-/// and the window-space pointer anchor.
+/// Local row context-menu state (right-click on a proxy row): the target row,
+/// the window-space pointer anchor and the window viewport captured when the
+/// menu opened (used to clamp the card inside the window).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProxiesRowMenu {
     pub index: i32,
     pub anchor_x: f32,
     pub anchor_y: f32,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
 }
+
+/// Estimated size `(width, height)` of the row-menu card: 200 px wide, four
+/// 28 px items, one hairline separator (`my_1`), `gap_1` between the five
+/// children and `p_1` padding. Used only to keep the card inside the viewport.
+const PROXIES_ROW_MENU_SIZE: (f32, f32) = (200.0, 145.0);
 
 /// Actions offered by the per-row right-click menu (same as the old Slint
 /// `MenuPopup`): Edit / Duplicate / Test / separator / Remove.
@@ -3114,10 +3123,13 @@ impl ShellView {
             return;
         }
         self.proxies.focus = ProxiesManagerFocus::List;
+        let viewport = window.viewport_size();
         self.proxies.open_row_menu(ProxiesRowMenu {
             index,
             anchor_x,
             anchor_y,
+            viewport_width: viewport.width.as_f32(),
+            viewport_height: viewport.height.as_f32(),
         });
         self.proxies_emit(prepare_proxy_context_menu_action(index), window, cx);
     }
@@ -3342,43 +3354,8 @@ impl ShellView {
                     // Clicking anywhere outside the menu dismisses it without
                     // touching the manager behind (the transparent scrim only
                     // lives while the menu is open).
-                    let scrim = div()
-                        .id("proxies-row-menu-scrim")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                if this.proxies.row_menu.is_some() {
-                                    this.proxies.close_row_menu();
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                if this.proxies.row_menu.is_some() {
-                                    this.proxies.close_row_menu();
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Middle,
-                            cx.listener(|this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                if this.proxies.row_menu.is_some() {
-                                    this.proxies.close_row_menu();
-                                    cx.notify();
-                                }
-                            }),
-                        );
                     root = root
-                        .child(scrim)
+                        .child(proxies_row_menu_scrim(&menu, cx))
                         .child(self.proxies_row_menu(menu, theme, None, cx));
                 }
                 Some(root)
@@ -3429,9 +3406,6 @@ impl ShellView {
                         cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
             })
-            .absolute()
-            .left(px(menu.anchor_x))
-            .top(px(menu.anchor_y))
             .w(px(200.0))
             .flex()
             .flex_col()
@@ -3520,7 +3494,7 @@ impl ShellView {
             ))
         };
         let reduce_motion = self.state().settings.reduce_motion;
-        match closing_serial {
+        let faded: AnyElement = match closing_serial {
             // Menus only fade in (opacity), never slide / scale. The key
             // carries the close serial, so replacing an open menu replays the
             // fade-in instead of reusing the old animation state.
@@ -3536,7 +3510,18 @@ impl ShellView {
                 crate::view::motion::enter_id(format!("proxies-row-menu-fade-out-{serial}")),
                 reduce_motion,
             ),
-        }
+        };
+        // Window-space top-left clamped into the viewport. `deferred` +
+        // `anchored` keeps the card above every ancestor's clip / padding
+        // (the native tool window's `pt(8)` root inset must not shift it).
+        let (x, y) = context_menu_origin(
+            (menu.anchor_x, menu.anchor_y),
+            PROXIES_ROW_MENU_SIZE,
+            (menu.viewport_width, menu.viewport_height),
+        );
+        deferred(anchored().position(gpui::point(px(x), px(y))).child(faded))
+            .with_priority(11)
+            .into_any_element()
     }
 
     fn proxies_manager_card(
@@ -4869,6 +4854,56 @@ impl ShellView {
     }
 }
 
+/// Transparent full-window click-catcher behind the open row menu: a left or
+/// right click outside the card dismisses the menu without reaching the
+/// manager behind it. Painted through `deferred` + `anchored` (window
+/// coordinates, viewport-sized) so the tool window's root inset / clip mask
+/// cannot shift or clip it.
+fn proxies_row_menu_scrim(menu: &ProxiesRowMenu, cx: &mut Context<ShellView>) -> AnyElement {
+    let scrim = div()
+        .id("proxies-row-menu-scrim")
+        .occlude()
+        .w(px(menu.viewport_width.max(1.0)))
+        .h(px(menu.viewport_height.max(1.0)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                if this.proxies.row_menu.is_some() {
+                    this.proxies.close_row_menu();
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                if this.proxies.row_menu.is_some() {
+                    this.proxies.close_row_menu();
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                if this.proxies.row_menu.is_some() {
+                    this.proxies.close_row_menu();
+                    cx.notify();
+                }
+            }),
+        );
+    deferred(
+        anchored()
+            .position(gpui::point(px(0.0), px(0.0)))
+            .child(scrim),
+    )
+    .with_priority(10)
+    .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4965,6 +5000,8 @@ mod tests {
             index,
             anchor_x: 24.0,
             anchor_y: 48.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         }
     }
 
@@ -7223,6 +7260,13 @@ mod tests {
             !menu.contains("with_animation(") && !menu.contains("motion::enter("),
             "row menu must only fade (opacity), never travel / scale"
         );
+        // Window-space anchoring: the card is painted through deferred +
+        // anchored and its origin is clamped into the viewport (the overlay
+        // root's own padding must not shift it).
+        assert!(menu.contains("deferred(anchored().position("));
+        assert!(menu.contains("context_menu_origin("));
+        assert!(!menu.contains(".left(px(menu.anchor_x))"));
+        assert!(source.contains("fn proxies_row_menu_scrim("));
 
         // The manager's in-window title only exists for the in-shell modal;
         // the native tool window keeps the OS titlebar as the only titlebar.
@@ -7263,6 +7307,7 @@ mod tests {
             + overlay_start;
         let overlay = &source[overlay_start..overlay_end];
         assert!(overlay.contains("let tool_window = self.tool_kind.is_some();"));
+        assert!(overlay.contains("proxies_row_menu_scrim(&menu, cx)"));
         for id in [
             "proxies-blocked-scrim",
             "proxies-confirm-scrim",
@@ -8025,6 +8070,8 @@ mod text_menu_caps_tests {
             index: 0,
             anchor_x: 120.0,
             anchor_y: 64.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         };
         let mut state = ProxiesState::default();
         state.open_row_menu(menu);
@@ -8045,6 +8092,8 @@ mod text_menu_caps_tests {
             index: 1,
             anchor_x: 8.0,
             anchor_y: 9.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         };
         state.open_row_menu(other);
         assert_eq!(state.row_menu, Some(other));
@@ -8055,5 +8104,38 @@ mod text_menu_caps_tests {
         state.clear_row_menu_closing();
         assert_eq!(state.row_menu_closing, None);
         assert_eq!(state.row_menu, Some(other));
+    }
+
+    #[test]
+    fn row_menu_origin_keeps_the_pointer_and_clamps_into_the_viewport() {
+        let menu = ProxiesRowMenu {
+            index: 0,
+            anchor_x: 24.0,
+            anchor_y: 48.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
+        };
+        let anchor = (menu.anchor_x, menu.anchor_y);
+        let viewport = (menu.viewport_width, menu.viewport_height);
+        assert_eq!(
+            context_menu_origin(anchor, PROXIES_ROW_MENU_SIZE, viewport),
+            anchor,
+            "a pointer with room for the card keeps the exact click position"
+        );
+
+        let edge = ProxiesRowMenu {
+            anchor_x: 995.0,
+            anchor_y: 695.0,
+            ..menu
+        };
+        assert_eq!(
+            context_menu_origin(
+                (edge.anchor_x, edge.anchor_y),
+                PROXIES_ROW_MENU_SIZE,
+                viewport
+            ),
+            (1000.0 - 200.0 - 8.0, 700.0 - 145.0 - 8.0),
+            "a click near the bottom-right edge is clamped inside the viewport"
+        );
     }
 }

@@ -331,6 +331,8 @@ impl AppRuntime {
             sftp_live: BTreeMap::new(),
             sftp_tab_states: BTreeMap::new(),
             sftp_live_tab_id: None,
+            sftp_cwd_follow_enabled: true,
+            sftp_cwd_follow_last: None,
             default_local_dir: default_local_dir.clone(),
             sftp_listing_pending: false,
             remote_edit_session: None,
@@ -752,6 +754,11 @@ pub struct AppRuntime {
     pub(crate) sftp_tab_states: BTreeMap<String, sftp::SftpTabState>,
     /// Tab id currently owning the live `sftp_*` mirror fields (`None` when unlinked or hidden).
     pub(crate) sftp_live_tab_id: Option<String>,
+    /// Whether the live SFTP view still follows the terminal's reported cwd.
+    /// Mirrors `SftpTabState::cwd_follow_enabled` for the active tab.
+    pub(crate) sftp_cwd_follow_enabled: bool,
+    /// Last terminal cwd adopted (or attempted) by the live SFTP view.
+    pub(crate) sftp_cwd_follow_last: Option<String>,
     /// Default directory for a freshly created SFTP tab's local column.
     pub(crate) default_local_dir: PathBuf,
     /// Tab activate deferred the first listing for a session; drain on tick.

@@ -523,6 +523,7 @@ impl AppRuntime {
             theme_editor_selection,
             theme_editor_ansi,
             folder_editor_visible: self.folder_editor.visible,
+            folder_editor_is_new: self.folder_editor.is_new,
             folder_editor_name_text: self.folder_editor.folder_name.clone(),
             folder_editor_path_text: self.folder_editor.folder_path.clone(),
             folder_editor_status_text: self.folder_editor.status_text.clone(),
@@ -2311,6 +2312,8 @@ pub struct AppProjection {
     pub theme_editor_ansi: Vec<String>,
     // --- N5：Folder Editor ------------------------------------------------------
     pub folder_editor_visible: bool,
+    /// 新建文件夹模式：编辑器正在创建文件夹（名称为草稿，保存即创建）。
+    pub folder_editor_is_new: bool,
     pub folder_editor_name_text: String,
     pub folder_editor_path_text: String,
     pub folder_editor_status_text: String,

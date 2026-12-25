@@ -1130,82 +1130,96 @@ pub fn build_sessions_context_menu(
                 "Collapse every saved-session folder.",
             ),
         ],
-        SessionMenuTarget::Folder { id, name } => vec![
-            MenuItem::new(
-                "New Session Here...",
-                true,
-                Some(ShellAction::NewSessionHere {
-                    folder_id: id.clone(),
-                }),
-                "Create a new saved session inside this folder.",
-            ),
-            MenuItem::new(
-                "New Folder Here...",
-                true,
-                Some(ShellAction::NewFolderIn {
-                    parent_id: id.clone(),
-                    parent_name: name.clone(),
-                }),
-                "Create a folder inside this folder.",
-            ),
-            // Stage A: folder-scoped Connect All is a real Host batch call
-            // (`connect_saved_folder_sessions([folder_id])`), never a UI-side
-            // fan-out. The Host reports per-session failures honestly.
-            MenuItem::new(
-                "Connect All",
-                true,
-                Some(ShellAction::HostUiCall {
-                    method: "connect_saved_folder_sessions",
-                    args: vec![HostArg::Str(id.clone())],
-                }),
-                "Connect every saved session in this folder.",
-            ),
-            MenuItem::separator(),
-            MenuItem::new(
-                "Rename...",
-                true,
-                Some(ShellAction::RenameFolderPrompt {
-                    id: id.clone(),
-                    name: name.clone(),
-                }),
-                "Rename this folder.",
-            ),
-            MenuItem::new(
-                "Delete...",
-                true,
-                Some(ShellAction::DeleteFolderPrompt {
-                    id: id.clone(),
-                    name: name.clone(),
-                }),
-                "Delete this folder and its contents.",
-            ),
-            // N5 Folder Editor: per-folder Appearance / Terminal / Logging
-            // defaults. Only real folder rows carry it (the built-in root
-            // target is not a stored folder the Host can edit). The Host owns
-            // the modal (`folder_editor_visible`); the action is its
-            // `open_folder_editor([folder_id])` UI call.
-            MenuItem::new(
-                "Edit Folder Defaults…",
-                true,
-                Some(ShellAction::EditFolderDefaults {
-                    folder_id: id.clone(),
-                }),
-                "",
-            ),
-            MenuItem::separator(),
-            MenuItem::new(
-                "Expand All",
-                true,
-                Some(ShellAction::ExpandAllSavedFolders),
-                "Expand every saved-session folder.",
-            ),
-            MenuItem::new(
-                "Collapse All",
-                true,
-                Some(ShellAction::CollapseAllSavedFolders),
-                "Collapse every saved-session folder.",
-            ),
-        ],
+        SessionMenuTarget::Folder { id, name } => {
+            // The built-in Saved Sessions root is the tree's own root: the Host
+            // rejects renaming / deleting it, so the menu offers those rows
+            // disabled with the honest reason instead of a dead prompt.
+            let is_root = id == "saved-sessions";
+            vec![
+                MenuItem::new(
+                    "New Session Here...",
+                    true,
+                    Some(ShellAction::NewSessionHere {
+                        folder_id: id.clone(),
+                    }),
+                    "Create a new saved session inside this folder.",
+                ),
+                MenuItem::new(
+                    "New Folder Here...",
+                    true,
+                    Some(ShellAction::NewFolderIn {
+                        parent_id: id.clone(),
+                        parent_name: name.clone(),
+                    }),
+                    "Create a folder inside this folder.",
+                ),
+                // Stage A: folder-scoped Connect All is a real Host batch call
+                // (`connect_saved_folder_sessions([folder_id])`), never a UI-side
+                // fan-out. The Host reports per-session failures honestly.
+                MenuItem::new(
+                    "Connect All",
+                    true,
+                    Some(ShellAction::HostUiCall {
+                        method: "connect_saved_folder_sessions",
+                        args: vec![HostArg::Str(id.clone())],
+                    }),
+                    "Connect every saved session in this folder.",
+                ),
+                MenuItem::separator(),
+                if is_root {
+                    MenuItem::disabled("Rename...", "Built-in root folder cannot be renamed.")
+                } else {
+                    MenuItem::new(
+                        "Rename...",
+                        true,
+                        Some(ShellAction::RenameFolderPrompt {
+                            id: id.clone(),
+                            name: name.clone(),
+                        }),
+                        "Rename this folder.",
+                    )
+                },
+                if is_root {
+                    MenuItem::disabled("Delete...", "Built-in root folder cannot be deleted.")
+                } else {
+                    MenuItem::new(
+                        "Delete...",
+                        true,
+                        Some(ShellAction::DeleteFolderPrompt {
+                            id: id.clone(),
+                            name: name.clone(),
+                        }),
+                        "Delete this folder and its contents.",
+                    )
+                },
+                // N5 Folder Editor: per-folder Appearance / Terminal / Logging
+                // defaults. Only real folder rows carry it (the built-in root
+                // target is not a stored folder the Host can edit). The Host owns
+                // the modal (`folder_editor_visible`); the action is its
+                // `open_folder_editor([folder_id])` UI call.
+                MenuItem::new(
+                    "Edit Folder Defaults…",
+                    true,
+                    Some(ShellAction::EditFolderDefaults {
+                        folder_id: id.clone(),
+                    }),
+                    "",
+                ),
+                MenuItem::separator(),
+                MenuItem::new(
+                    "Expand All",
+                    true,
+                    Some(ShellAction::ExpandAllSavedFolders),
+                    "Expand every saved-session folder.",
+                ),
+                MenuItem::new(
+                    "Collapse All",
+                    true,
+                    Some(ShellAction::CollapseAllSavedFolders),
+                    "Collapse every saved-session folder.",
+                ),
+            ]
+        }
         SessionMenuTarget::Session { id, name } => vec![
             MenuItem::new(
                 "Connect",

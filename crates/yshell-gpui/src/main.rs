@@ -79,7 +79,10 @@ use terminal_input::{
     TerminalInputState,
 };
 use terminal_pointer::TerminalPointerCommand;
-use view::tool_window::{place_window_rect, PlacementRect, ToolWindowKind, TOOL_WINDOW_MARGIN};
+use view::tool_window::{
+    place_window_rect, tool_window_size_needs_correction, PlacementRect, ToolWindowKind,
+    TOOL_WINDOW_MARGIN, TOOL_WINDOW_SIZE_TOLERANCE,
+};
 use view::{HostArg, ShellAction, ShellState, ShellView, TerminalSlot, WorkspaceContent};
 
 /// GPUI event-pump cadence while the worker has no events ready.
@@ -1033,11 +1036,28 @@ fn close_main_window(app: &mut App, window_id: u64, shared: &Shared) {
 // Independent native OS tool windows (D47)
 // ---------------------------------------------------------------------------
 
-/// Bounds (logical px) of the main window the user is working in: the active
-/// one if any, otherwise the last Host-focused one, otherwise the first live
-/// main window. Used to anchor a tool window on the display that owns it.
-fn active_main_window_bounds(app: &mut App, shared: &Shared) -> Option<Bounds<gpui::Pixels>> {
-    let (windows, last_focused): (Vec<(u64, AnyWindowHandle)>, Option<u64>) = {
+/// Bounds (logical px) and actual display of the main window a tool window
+/// should anchor to.
+///
+/// When the tool's owning main window (`owner`) is known it is authoritative:
+/// a modal tool disables its owner (so the owner is not the *active* window
+/// any more) and another main window may be focused meanwhile. Without an
+/// owner, fall back to the active main window, then the last Host-focused one,
+/// then the first live main window. The bounds are read live, so moving /
+/// resizing / maximizing the main window changes the anchor of the next tool
+/// window opened from it. The display id comes from the window's real monitor
+/// (`Window::display`), which is reliable even on mixed-DPI setups where the
+/// per-display logical coordinate spaces overlap geometrically.
+fn active_main_window_anchor(
+    app: &mut App,
+    shared: &Shared,
+    owner: Option<u64>,
+) -> (Option<Bounds<gpui::Pixels>>, Option<gpui::DisplayId>) {
+    let (windows, last_focused, owner_handle): (
+        Vec<(u64, AnyWindowHandle)>,
+        Option<u64>,
+        Option<AnyWindowHandle>,
+    ) = {
         let state = shared.borrow();
         (
             state
@@ -1046,25 +1066,43 @@ fn active_main_window_bounds(app: &mut App, shared: &Shared) -> Option<Bounds<gp
                 .map(|(id, window)| (*id, window.handle))
                 .collect(),
             state.last_focused,
+            owner.and_then(|id| state.main_windows.get(&id).map(|window| window.handle)),
         )
     };
+    if let Some(handle) = owner_handle {
+        if let Ok((bounds, display)) = handle.update(app, |_, window, app| {
+            (
+                window.bounds(),
+                window.display(app).map(|display| display.id()),
+            )
+        }) {
+            return (Some(bounds), display);
+        }
+    }
     let mut fallback = None;
     for (id, handle) in windows {
-        let Ok((active, bounds)) = handle.update(app, |_, window, _| {
-            (window.is_window_active(), window.bounds())
+        let Ok((active, bounds, display)) = handle.update(app, |_, window, app| {
+            (
+                window.is_window_active(),
+                window.bounds(),
+                window.display(app).map(|display| display.id()),
+            )
         }) else {
             continue;
         };
         if active {
-            return Some(bounds);
+            return (Some(bounds), display);
         }
         if last_focused == Some(id) {
-            fallback = Some(bounds);
+            fallback = Some((bounds, display));
         } else if fallback.is_none() {
-            fallback = Some(bounds);
+            fallback = Some((bounds, display));
         }
     }
-    fallback
+    match fallback {
+        Some((bounds, display)) => (Some(bounds), display),
+        None => (None, None),
+    }
 }
 
 /// Stage E / E5: DPI-aware, multi-monitor-aware tool-window placement.
@@ -1083,9 +1121,10 @@ fn tool_window_bounds(
     shared: &Shared,
     kind: ToolWindowKind,
     preferred: (f32, f32),
+    owner: Option<u64>,
 ) -> Bounds<gpui::Pixels> {
     let (preferred_w, preferred_h) = preferred;
-    let anchor_bounds = active_main_window_bounds(app, shared);
+    let (anchor_bounds, anchor_display_id) = active_main_window_anchor(app, shared, owner);
     let displays: Vec<(gpui::DisplayId, Bounds<gpui::Pixels>, Bounds<gpui::Pixels>)> = app
         .displays()
         .iter()
@@ -1094,42 +1133,49 @@ fn tool_window_bounds(
     if displays.is_empty() {
         return Bounds::centered(None, size(px(preferred_w), px(preferred_h)), app);
     }
-    // The display the owner main window is on (by its centre point) ...
-    let anchor_display = anchor_bounds.and_then(|anchor| {
-        let center = anchor.center();
-        let (ax, ay) = (center.x.as_f32(), center.y.as_f32());
-        displays
-            .iter()
-            .position(|(_, bounds, _)| {
-                let (dx, dy) = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
-                ax >= dx
-                    && ax <= dx + bounds.size.width.as_f32()
-                    && ay >= dy
-                    && ay <= dy + bounds.size.height.as_f32()
-            })
-            // ... or the display with the largest overlap if the centre is between
-            // monitors / the main window straddles two displays.
-            .or_else(|| {
+    // The display the owner main window is on: its real monitor first, then
+    // (fallback) the display containing the anchor centre ...
+    let anchor_display = anchor_display_id
+        .and_then(|id| displays.iter().position(|(did, _, _)| *did == id))
+        .or_else(|| {
+            anchor_bounds.and_then(|anchor| {
+                let center = anchor.center();
+                let (ax, ay) = (center.x.as_f32(), center.y.as_f32());
                 displays
                     .iter()
-                    .enumerate()
-                    .max_by(|(_, (_, a, _)), (_, (_, b, _))| {
-                        let overlap = |bounds: &Bounds<gpui::Pixels>| {
-                            let x0 = anchor.origin.x.as_f32().max(bounds.origin.x.as_f32());
-                            let y0 = anchor.origin.y.as_f32().max(bounds.origin.y.as_f32());
-                            let x1 = (anchor.origin.x.as_f32() + anchor.size.width.as_f32())
-                                .min(bounds.origin.x.as_f32() + bounds.size.width.as_f32());
-                            let y1 = (anchor.origin.y.as_f32() + anchor.size.height.as_f32())
-                                .min(bounds.origin.y.as_f32() + bounds.size.height.as_f32());
-                            (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
-                        };
-                        overlap(a)
-                            .partial_cmp(&overlap(b))
-                            .unwrap_or(std::cmp::Ordering::Equal)
+                    .position(|(_, bounds, _)| {
+                        let (dx, dy) = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
+                        ax >= dx
+                            && ax <= dx + bounds.size.width.as_f32()
+                            && ay >= dy
+                            && ay <= dy + bounds.size.height.as_f32()
                     })
-                    .map(|(index, _)| index)
+                    // ... or the display with the largest overlap if the centre is between
+                    // monitors / the main window straddles two displays.
+                    .or_else(|| {
+                        displays
+                            .iter()
+                            .enumerate()
+                            .max_by(|(_, (_, a, _)), (_, (_, b, _))| {
+                                let overlap = |bounds: &Bounds<gpui::Pixels>| {
+                                    let x0 = anchor.origin.x.as_f32().max(bounds.origin.x.as_f32());
+                                    let y0 = anchor.origin.y.as_f32().max(bounds.origin.y.as_f32());
+                                    let x1 = (anchor.origin.x.as_f32()
+                                        + anchor.size.width.as_f32())
+                                    .min(bounds.origin.x.as_f32() + bounds.size.width.as_f32());
+                                    let y1 = (anchor.origin.y.as_f32()
+                                        + anchor.size.height.as_f32())
+                                    .min(bounds.origin.y.as_f32() + bounds.size.height.as_f32());
+                                    (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
+                                };
+                                overlap(a)
+                                    .partial_cmp(&overlap(b))
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .map(|(index, _)| index)
+                    })
             })
-    });
+        });
     let primary_display = app.primary_display().map(|display| display.id());
     let chosen = anchor_display
         .or_else(|| {
@@ -1211,7 +1257,7 @@ fn open_tool_window(
     // include the native titlebar/frame, so the client area equals this
     // content size (the GPUI viewport and layout match the visible client).
     let preferred = content;
-    let bounds = tool_window_bounds(app, shared, kind, preferred);
+    let bounds = tool_window_bounds(app, shared, kind, preferred, owner);
     // Stage E / E6 (task-86): dialog/modal tool windows are fixed-size native
     // dialogs — no resize frame, no minimize button, no maximize button (the
     // vendored Windows platform only adds WS_THICKFRAME / WS_MAXIMIZEBOX when
@@ -1301,6 +1347,21 @@ fn build_tool_window(
     // Host modal is visible). Only done when the owner exists.
     if owner_view.is_some() {
         view.update(cx, |this, _cx| this.apply_local_prompt_seed(local_seed));
+    }
+    // Defensive size guard: the platform may hand a freshly created tool
+    // window a larger client area than requested (e.g. a cross-DPI first show
+    // that Windows answered with a scaled suggested rect, or a stray zoom).
+    // Pull it back to the content-fitted size immediately. A window that is
+    // merely smaller than desired is left alone: that is the deliberate clamp
+    // to a small / high-DPI work area done by `place_window_rect`.
+    let actual = window.bounds().size;
+    if tool_window_size_needs_correction(
+        (actual.width.as_f32(), actual.height.as_f32()),
+        desired_size,
+        window.is_maximized(),
+        TOOL_WINDOW_SIZE_TOLERANCE,
+    ) {
+        window.resize(size(px(desired_size.0), px(desired_size.1)));
     }
     let handle = window.window_handle();
 
@@ -1700,6 +1761,28 @@ fn sync_tool_windows_from_projection(
             });
             if let Some(slot) = shared.borrow_mut().tool_windows.get_mut(&kind) {
                 slot.last_size = Some(desired);
+            }
+        } else {
+            // Steady state: still verify the real client size against the
+            // content-fitted size. A window that became larger than desired
+            // (or got zoomed by the platform, e.g. after a WM_DPICHANGED
+            // suggested-rect round trip) is pulled back; a smaller window is
+            // the legitimate work-area clamp and is left untouched.
+            let oversized = handle
+                .update(cx, |_, window, _| {
+                    let actual = window.bounds().size;
+                    tool_window_size_needs_correction(
+                        (actual.width.as_f32(), actual.height.as_f32()),
+                        desired,
+                        window.is_maximized(),
+                        TOOL_WINDOW_SIZE_TOLERANCE,
+                    )
+                })
+                .unwrap_or(false);
+            if oversized {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.resize(size(px(desired.0), px(desired.1)));
+                });
             }
         }
         let should_close = view.read_with(&*cx, |this, _| this.tool_should_close());

@@ -8710,6 +8710,7 @@ fn folder_editor_fields_decode_real_shapes() {
     // Idle Host projection: closed, empty rows, no status.
     let idle = ShellProjection::from_value(sample_projection()).expect("idle projection decodes");
     assert!(!idle.folder_editor_visible);
+    assert!(!idle.folder_editor_is_new);
     assert_eq!(idle.folder_editor_name_text, "");
     assert_eq!(idle.folder_editor_path_text, "");
     assert_eq!(idle.folder_editor_status_text, "");
@@ -9083,6 +9084,7 @@ fn phase_12_projection_groups_default_and_minimal_rows_decode() {
     assert!(!absent.settings_master_password_dialog_new_visible);
     // Folder Editor defaults.
     assert!(!absent.folder_editor_visible);
+    assert!(!absent.folder_editor_is_new);
     assert_eq!(absent.folder_editor_name_text, "");
     assert_eq!(absent.folder_editor_path_text, "");
     assert_eq!(absent.folder_editor_status_text, "");
@@ -9097,6 +9099,7 @@ fn phase_12_projection_groups_default_and_minimal_rows_decode() {
     // top-level / row fields are ignored; unrelated slices stay empty.
     let minimal = ShellProjection::from_value(json!({
         "folder_editor_visible": true,
+        "folder_editor_is_new": true,
         "folder_editor_name_text": "Ops",
         "folder_editor_appearance_fields": [{}],
         "folder_editor_terminal_fields": [{"key": "terminal.scrollback_lines"}],
@@ -9106,6 +9109,7 @@ fn phase_12_projection_groups_default_and_minimal_rows_decode() {
     }))
     .expect("minimal phase-12 rows decode with unknown fields ignored");
     assert!(minimal.folder_editor_visible);
+    assert!(minimal.folder_editor_is_new);
     assert_eq!(minimal.folder_editor_name_text, "Ops");
     assert_eq!(
         minimal.folder_editor_appearance_fields,

@@ -8,10 +8,10 @@
 //!
 //! ## Sections (left navigation, all driven by Host projections)
 //!
-//! * **General** — folder (read-only), Name, Host, Port, Username.
+//! * **General** — folder (read-only), Name, Host, Port.
 //! * **Authentication** — page-level Inherit bar + source/parent summary,
-//!   auth-method segmented control (`Password` / `Private key` / `SSH agent`
-//!   / `Keyboard-interactive`), Password (masked, `Stored password` hint),
+//!   Username, auth-method segmented control (`Password` / `Private key` /
+//!   `SSH agent` / `Keyboard-interactive`), Password (masked, `Stored password` hint),
 //!   managed-key list + legacy key hint + masked passphrase, the Auth Test
 //!   result banner (`hint` / `loaded` / `success` / `failed`).
 //! * **Login Script** — Inherit bar, icon-only Add Keys / Add Wait toolbar
@@ -137,12 +137,14 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Div, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, Rgba, Role, ScrollEvent, SharedString, Stateful, Window,
+    anchored, deferred, div, prelude::*, px, AnyElement, Context, Div, FontWeight, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, ScrollEvent, SharedString, Stateful,
+    Window,
 };
 use yshell_gpui_wire::ShellProjection;
 
 use super::accessibility;
+use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
 use super::shell::ShellView;
@@ -1731,22 +1733,21 @@ pub fn editor_focusables(view: &SessionEditorView) -> Vec<EditorFocus> {
             .collect();
     }
     match view.section() {
-        EditorSection::General => [
-            EditorField::Name,
-            EditorField::Host,
-            EditorField::Port,
-            EditorField::Username,
-        ]
-        .into_iter()
-        .map(EditorFocus::Field)
-        .collect(),
+        EditorSection::General => [EditorField::Name, EditorField::Host, EditorField::Port]
+            .into_iter()
+            .map(EditorFocus::Field)
+            .collect(),
         EditorSection::Authentication => {
             let method = view.auth_method();
-            [EditorField::Password, EditorField::Passphrase]
-                .into_iter()
-                .filter(|field| field.is_visible(method))
-                .map(EditorFocus::Field)
-                .collect()
+            [
+                EditorField::Username,
+                EditorField::Password,
+                EditorField::Passphrase,
+            ]
+            .into_iter()
+            .filter(|field| field.is_visible(method))
+            .map(EditorFocus::Field)
+            .collect()
         }
         EditorSection::Appearance => {
             let mut focus = Vec::new();
@@ -2553,7 +2554,8 @@ pub enum EditorField {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl EditorField {
-    /// Every field in Host sync / save order and in Tab order.
+    /// Every field in Host sync / save order; the per-section Tab order follows
+    /// the same sequence (General fields first, then Authentication fields).
     pub const ALL: [EditorField; 6] = [
         EditorField::Name,
         EditorField::Host,
@@ -2592,8 +2594,8 @@ impl EditorField {
     /// The section that renders this field.
     pub fn section(self) -> EditorSection {
         match self {
-            Self::Name | Self::Host | Self::Port | Self::Username => EditorSection::General,
-            Self::Password | Self::Passphrase => EditorSection::Authentication,
+            Self::Name | Self::Host | Self::Port => EditorSection::General,
+            Self::Username | Self::Password | Self::Passphrase => EditorSection::Authentication,
         }
     }
 
@@ -3046,9 +3048,10 @@ impl EditorRowMenuList {
 /// stale menu can never act on a different row.
 pub type EditorRowSignature = (String, String, String);
 
-/// Local row context-menu state: the right-clicked row and the pointer anchor
-/// in window space. Pointer-only; Esc / an outside click dismiss it without
-/// touching the Host.
+/// Local row context-menu state: the right-clicked row, the pointer anchor in
+/// window space and the window viewport captured when the menu opened (used
+/// to clamp the card inside the window). Pointer-only; Esc / an outside click
+/// dismiss it without touching the Host.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditorRowMenu {
     pub list: EditorRowMenuList,
@@ -3056,6 +3059,8 @@ pub struct EditorRowMenu {
     pub row_signature: EditorRowSignature,
     pub anchor_x: f32,
     pub anchor_y: f32,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
 }
 
 /// Actions offered by a Session Editor row context menu.
@@ -5690,19 +5695,21 @@ impl ShellView {
         };
         // Keep the pointer-anchored menu inside the viewport (8 px margin).
         let viewport = window.viewport_size();
-        let (width, height) = list.menu_size();
-        let anchor_x = anchor_x
-            .min((viewport.width.as_f32() - width - 8.0).max(8.0))
-            .max(8.0);
-        let anchor_y = anchor_y
-            .min((viewport.height.as_f32() - height - 8.0).max(8.0))
-            .max(8.0);
+        let viewport_width = viewport.width.as_f32();
+        let viewport_height = viewport.height.as_f32();
+        let (anchor_x, anchor_y) = context_menu_origin(
+            (anchor_x, anchor_y),
+            list.menu_size(),
+            (viewport_width, viewport_height),
+        );
         self.session_editor.open_row_menu(EditorRowMenu {
             list,
             index,
             row_signature,
             anchor_x,
             anchor_y,
+            viewport_width,
+            viewport_height,
         });
         // Right-click selects the row through the Host first; menu actions
         // stay disabled until that selection is projected back.
@@ -6285,7 +6292,7 @@ impl ShellView {
             )
     }
 
-    /// General section: folder (read-only), Name, Host, Port, Username.
+    /// General section: folder (read-only), Name, Host, Port.
     fn session_editor_general_section(
         &self,
         view: &SessionEditorView,
@@ -6371,27 +6378,16 @@ impl ShellView {
             theme,
             cx,
         );
-        let username_field = editor_text_field(
-            "session-editor-username",
-            EditorField::Username,
-            &self.session_editor.username,
-            self.session_editor.caret_for_focus(view),
-            false,
-            "Username",
-            active(EditorField::Username),
-            theme,
-            cx,
-        );
 
         group
             .child(editor_form_row("Name", true, name_field, theme))
             .child(editor_form_row("Host", true, host_field, theme))
             .child(editor_form_row("Port", true, port_field, theme))
-            .child(editor_form_row("Username", false, username_field, theme))
     }
 
-    /// Authentication section: method segmented control + the method-specific
-    /// rows (Password / managed Private key + passphrase / SSH agent note).
+    /// Authentication section: Username + method segmented control + the
+    /// method-specific rows (Password / managed Private key + passphrase / SSH
+    /// agent note).
     fn session_editor_auth_section(
         &self,
         view: &SessionEditorView,
@@ -6419,6 +6415,20 @@ impl ShellView {
             theme,
             cx,
         ));
+
+        // --- Username: shared by every auth method -------------------------
+        let username_field = editor_text_field(
+            "session-editor-username",
+            EditorField::Username,
+            &self.session_editor.username,
+            self.session_editor.caret_for_focus(view),
+            false,
+            "Username",
+            active(EditorField::Username),
+            theme,
+            cx,
+        );
+        group = group.child(editor_form_row("Username", false, username_field, theme));
 
         // --- Auth method: four Host methods in one segmented track ----------
         let mut track = div()
@@ -9041,44 +9051,8 @@ impl ShellView {
                 // it closes this menu and falls through to the row under the
                 // pointer, so right-clicking another row replaces the target
                 // in one gesture (elsewhere the menu simply closes).
-                let scrim = div()
-                    .id("session-editor-row-menu-scrim")
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _window, cx| {
-                            cx.stop_propagation();
-                            if this.session_editor.row_menu.is_some() {
-                                this.session_editor.close_row_menu();
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(|this, _ev, _window, cx| {
-                            cx.stop_propagation();
-                            if this.session_editor.row_menu.is_some() {
-                                this.session_editor.close_row_menu();
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, _ev, _window, cx| {
-                            if this.session_editor.row_menu.is_some() {
-                                this.session_editor.close_row_menu();
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_scroll(cx.listener(|_this, _ev: &ScrollEvent, _window, cx| {
-                        cx.stop_propagation();
-                    }));
                 layer = layer
-                    .child(scrim)
+                    .child(session_editor_row_menu_scrim(&menu, cx))
                     .child(self.session_editor_row_menu(&view, &menu, theme, None, cx));
             }
         }
@@ -9129,9 +9103,6 @@ impl ShellView {
                         cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
             })
-            .absolute()
-            .left(px(menu.anchor_x))
-            .top(px(menu.anchor_y))
             .w(px(width))
             .flex()
             .flex_col()
@@ -9252,7 +9223,7 @@ impl ShellView {
                 },
             ));
         let reduce_motion = self.state().settings.reduce_motion;
-        match closing_serial {
+        let faded: AnyElement = match closing_serial {
             // Menus only fade in (opacity, 140 ms), never slide / rise / scale.
             // The key carries the close serial, so replacing an open menu
             // replays the fade-in instead of reusing the old animation state.
@@ -9269,7 +9240,18 @@ impl ShellView {
                 crate::view::motion::enter_id(format!("session-editor-row-menu-fade-out-{serial}")),
                 reduce_motion,
             ),
-        }
+        };
+        // Window-space top-left clamped into the viewport. `deferred` +
+        // `anchored` keeps the card above every ancestor's clip / padding
+        // (the native tool window's `pt(8)` root inset must not shift it).
+        let (x, y) = context_menu_origin(
+            (menu.anchor_x, menu.anchor_y),
+            menu.list.menu_size(),
+            (menu.viewport_width, menu.viewport_height),
+        );
+        deferred(anchored().position(gpui::point(px(x), px(y))).child(faded))
+            .with_priority(11)
+            .into_any_element()
     }
 
     /// Keyboard routing while the Session Editor is visible.
@@ -9313,6 +9295,59 @@ impl ShellView {
         self.session_editor_apply_intent(intent, window, cx);
         true
     }
+}
+
+/// Transparent full-window click-catcher behind the open row menu. Left /
+/// middle clicks and wheel scrolling are swallowed here; right-click is
+/// deliberately NOT swallowed, so it closes this menu and falls through to
+/// the row under the pointer (right-clicking another row replaces the target
+/// in one gesture). Painted through `deferred` + `anchored` (window
+/// coordinates, viewport-sized) so the tool window's root inset / clip mask
+/// cannot shift or clip it.
+fn session_editor_row_menu_scrim(menu: &EditorRowMenu, cx: &mut Context<ShellView>) -> AnyElement {
+    let scrim = div()
+        .id("session-editor-row-menu-scrim")
+        .w(px(menu.viewport_width.max(1.0)))
+        .h(px(menu.viewport_height.max(1.0)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                if this.session_editor.row_menu.is_some() {
+                    this.session_editor.close_row_menu();
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                if this.session_editor.row_menu.is_some() {
+                    this.session_editor.close_row_menu();
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _ev, _window, cx| {
+                if this.session_editor.row_menu.is_some() {
+                    this.session_editor.close_row_menu();
+                    cx.notify();
+                }
+            }),
+        )
+        .on_scroll(cx.listener(|_this, _ev: &ScrollEvent, _window, cx| {
+            cx.stop_propagation();
+        }));
+    deferred(
+        anchored()
+            .position(gpui::point(px(0.0), px(0.0)))
+            .child(scrim),
+    )
+    .with_priority(10)
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -9622,6 +9657,27 @@ mod tests {
             ] {
                 assert!(field.is_visible(method));
             }
+        }
+        // Username now lives in Authentication; General only has Name / Host /
+        // Port.
+        assert_eq!(
+            EditorField::Username.section(),
+            EditorSection::Authentication
+        );
+        assert_eq!(EditorField::Name.section(), EditorSection::General);
+        assert_eq!(EditorField::Host.section(), EditorSection::General);
+        assert_eq!(EditorField::Port.section(), EditorSection::General);
+        assert_eq!(
+            EditorField::Password.section(),
+            EditorSection::Authentication
+        );
+        assert_eq!(
+            EditorField::Passphrase.section(),
+            EditorSection::Authentication
+        );
+        for method in [Password, PrivateKey, Agent, KeyboardInteractive, Unknown] {
+            assert!(!EditorField::Username.is_visible_in(EditorSection::General, method));
+            assert!(EditorField::Username.is_visible_in(EditorSection::Authentication, method));
         }
         assert!(EditorField::Password.is_secret());
         assert!(EditorField::Passphrase.is_secret());
@@ -10387,6 +10443,8 @@ mod tests {
             row_signature: ("delay".to_owned(), "Delay".to_owned(), "1500".to_owned()),
             anchor_x: 12.0,
             anchor_y: 34.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         };
         state.open_row_menu(menu.clone());
         assert_eq!(state.row_menu.as_ref(), Some(&menu));
@@ -10413,6 +10471,8 @@ mod tests {
             ),
             anchor_x: 90.0,
             anchor_y: 90.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         };
         state.open_row_menu(other.clone());
         assert_eq!(state.row_menu.as_ref(), Some(&other));
@@ -10427,6 +10487,50 @@ mod tests {
         assert!(state.row_menu_closing.is_some());
         state.sync(&SessionEditorView::default());
         assert!(state.row_menu_closing.is_none());
+    }
+
+    #[test]
+    fn row_menu_is_window_anchored_deferred_and_clamped_into_the_viewport() {
+        let viewport = (1000.0, 700.0);
+        for list in [EditorRowMenuList::Login, EditorRowMenuList::Tunnel] {
+            let size = list.menu_size();
+            let anchor = (24.0, 48.0);
+            assert_eq!(
+                context_menu_origin(anchor, size, viewport),
+                anchor,
+                "a pointer with room for the card keeps the exact click position"
+            );
+            assert_eq!(
+                context_menu_origin((995.0, 695.0), size, viewport),
+                (1000.0 - size.0 - 8.0, 700.0 - size.1 - 8.0),
+                "a click near the bottom-right edge is clamped inside the viewport"
+            );
+        }
+        // Login: 7 items + 2 separators; Tunnel: 3 items + 1 separator. The
+        // estimates must cover the real card so the clamp never under-shoots.
+        let login = EditorRowMenuList::Login.menu_size();
+        assert_eq!(login.0, 200.0);
+        assert!(login.1 >= 7.0 * 28.0 + 2.0 * 9.0 + 8.0 * 4.0 + 8.0);
+        let tunnel = EditorRowMenuList::Tunnel.menu_size();
+        assert_eq!(tunnel.0, 180.0);
+        assert!(tunnel.1 >= 3.0 * 28.0 + 9.0 + 3.0 * 4.0 + 8.0);
+
+        let source = include_str!("session_editor.rs");
+        let menu_start = source
+            .find("fn session_editor_row_menu(")
+            .expect("row menu fn");
+        let menu_end = source[menu_start..]
+            .find("pub(crate) fn handle_session_editor_key(")
+            .expect("next fn after row menu")
+            + menu_start;
+        let menu = &source[menu_start..menu_end];
+        // Window-space anchoring: deferred + anchored, no overlay-relative
+        // absolute left/top (which the tool window's pt(8) root would shift).
+        assert!(menu.contains("deferred(anchored().position("));
+        assert!(menu.contains("context_menu_origin("));
+        assert!(!menu.contains(".left(px(menu.anchor_x))"));
+        assert!(source.contains("session_editor_row_menu_scrim(&menu, cx)"));
+        assert!(source.contains("fn session_editor_row_menu_scrim("));
     }
 
     // ======================================================================
@@ -10933,7 +11037,6 @@ mod tests {
                 EditorFocus::Field(EditorField::Name),
                 EditorFocus::Field(EditorField::Host),
                 EditorFocus::Field(EditorField::Port),
-                EditorFocus::Field(EditorField::Username),
             ]
         );
 
@@ -10941,24 +11044,41 @@ mod tests {
         view.auth_method_text = "password".to_owned();
         assert_eq!(
             editor_focusables(&view),
-            vec![EditorFocus::Field(EditorField::Password)]
+            vec![
+                EditorFocus::Field(EditorField::Username),
+                EditorFocus::Field(EditorField::Password),
+            ]
         );
         view.auth_method_text = "keyboard_interactive".to_owned();
         assert_eq!(
             editor_focusables(&view),
-            vec![EditorFocus::Field(EditorField::Password)]
+            vec![
+                EditorFocus::Field(EditorField::Username),
+                EditorFocus::Field(EditorField::Password),
+            ]
         );
         view.auth_method_text = "private_key".to_owned();
         assert_eq!(
             editor_focusables(&view),
-            vec![EditorFocus::Field(EditorField::Passphrase)]
+            vec![
+                EditorFocus::Field(EditorField::Username),
+                EditorFocus::Field(EditorField::Passphrase),
+            ]
         );
         view.auth_method_text = "agent".to_owned();
-        assert!(editor_focusables(&view).is_empty());
+        // SSH agent has no secret field, but Username is still editable in
+        // Authentication.
+        assert_eq!(
+            editor_focusables(&view),
+            vec![EditorFocus::Field(EditorField::Username)]
+        );
         view.auth_method_text = "unknown".to_owned();
         assert_eq!(
             editor_focusables(&view),
-            vec![EditorFocus::Field(EditorField::Password)]
+            vec![
+                EditorFocus::Field(EditorField::Username),
+                EditorFocus::Field(EditorField::Password),
+            ]
         );
 
         view.section_text = "login-script".to_owned();
@@ -11079,7 +11199,7 @@ mod tests {
         let mut view = edit_view();
         let mut focus = EditorFocus::Field(EditorField::Name);
         let mut forward = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..3 {
             forward.push(focus.clone());
             focus = next_focus(&view, &focus, true).unwrap();
         }
@@ -11089,13 +11209,12 @@ mod tests {
                 EditorFocus::Field(EditorField::Name),
                 EditorFocus::Field(EditorField::Host),
                 EditorFocus::Field(EditorField::Port),
-                EditorFocus::Field(EditorField::Username),
             ]
         );
         assert_eq!(focus, EditorFocus::Field(EditorField::Name));
         assert_eq!(
             next_focus(&view, &EditorFocus::Field(EditorField::Name), false),
-            Some(EditorFocus::Field(EditorField::Username))
+            Some(EditorFocus::Field(EditorField::Port))
         );
 
         // Unknown / stale focus jumps to the first focusable.
@@ -11105,8 +11224,33 @@ mod tests {
         );
         assert_eq!(
             next_focus(&view, &EditorFocus::Notes, false),
+            Some(EditorFocus::Field(EditorField::Port))
+        );
+
+        // Authentication starts at Username and Tabs into the method-specific
+        // secret field, wrapping back to Username.
+        view.section_text = "authentication".to_owned();
+        view.auth_method_text = "password".to_owned();
+        assert_eq!(
+            next_focus(&view, &EditorFocus::Field(EditorField::Username), true),
+            Some(EditorFocus::Field(EditorField::Password))
+        );
+        assert_eq!(
+            next_focus(&view, &EditorFocus::Field(EditorField::Password), true),
             Some(EditorFocus::Field(EditorField::Username))
         );
+        assert_eq!(
+            next_focus(&view, &EditorFocus::Field(EditorField::Username), false),
+            Some(EditorFocus::Field(EditorField::Password))
+        );
+        // Switching from General to Authentication normalizes the stale
+        // General focus onto the first Authentication focusable (Username).
+        let mut switched = edit_view();
+        let mut state = opened_state(&switched);
+        state.focus = EditorFocus::Field(EditorField::Port);
+        switched.section_text = "authentication".to_owned();
+        state.sync(&switched);
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Username));
 
         // No focusables in a list section: no movement.
         view.section_text = "tunnels".to_owned();
@@ -11139,6 +11283,24 @@ mod tests {
         assert!(focus_is_text(&view, &name_focus));
         view.section_text = "authentication".to_owned();
         assert!(!focus_is_text(&view, &name_focus));
+        // Username is only a text target in Authentication, for every method.
+        assert!(!focus_is_text(
+            &edit_view(),
+            &EditorFocus::Field(EditorField::Username)
+        ));
+        for method in [
+            "password",
+            "private_key",
+            "agent",
+            "keyboard_interactive",
+            "unknown",
+        ] {
+            view.auth_method_text = method.to_owned();
+            assert!(focus_is_text(
+                &view,
+                &EditorFocus::Field(EditorField::Username)
+            ));
+        }
         view.auth_method_text = "password".to_owned();
         assert!(focus_is_text(
             &view,
@@ -13664,7 +13826,9 @@ mod tests {
         state.focus = EditorFocus::Field(EditorField::Name);
         assert_eq!(state.field_text(EditorField::Name), "y ");
         assert_eq!(state.caret_for_focus(&view), Caret::at(2));
-        // Ctrl+A + Backspace clears the selection in one edit.
+        // Ctrl+A + Backspace clears the selection in one edit (Username lives
+        // in Authentication).
+        view.section_text = "authentication".to_owned();
         state.focus = EditorFocus::Field(EditorField::Username);
         assert!(state.select_all_focus_text(&view));
         assert_eq!(state.copy_focus_selection(&view).as_deref(), Some("deploy"));
@@ -13717,7 +13881,7 @@ mod tests {
         // A non-secret field in the same editor is not masked: Copy enabled and
         // the selection copies normally.
         let mut general = edit_view();
-        general.section_text = "general".to_owned();
+        general.section_text = "authentication".to_owned();
         let mut plain = opened_state(&general);
         plain.focus = EditorFocus::Field(EditorField::Username);
         assert!(plain.select_all_focus_text(&general));

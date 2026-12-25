@@ -417,6 +417,10 @@ pub struct TerminalGrid {
     /// Per visible row: `true` when this row is a soft-wrapped continuation of
     /// the row above (the logical line started on an earlier row).
     wrap_flags: Vec<bool>,
+    /// Working directory last reported by the shell via OSC 7 / OSC 9;9.
+    /// `None` until reported and after a terminal reset. The alternate screen
+    /// shares the shell, so entering/leaving it keeps this value.
+    reported_cwd: Option<String>,
 }
 
 impl TerminalGrid {
@@ -460,6 +464,7 @@ impl TerminalGrid {
             default_background: None,
             active_hyperlink: None,
             wrap_flags: vec![false; usize::from(rows)],
+            reported_cwd: None,
         }
     }
 
@@ -476,6 +481,17 @@ impl TerminalGrid {
     /// while a hyperlink is open carry its URI.
     pub fn set_active_hyperlink(&mut self, uri: Option<Arc<str>>) {
         self.active_hyperlink = uri;
+    }
+
+    /// Working directory last reported by the shell (OSC 7 / OSC 9;9).
+    #[must_use]
+    pub fn reported_cwd(&self) -> Option<&str> {
+        self.reported_cwd.as_deref()
+    }
+
+    /// Record (or clear, with `None`) the shell-reported working directory.
+    pub fn set_reported_cwd(&mut self, cwd: Option<String>) {
+        self.reported_cwd = cwd;
     }
 
     /// The OSC 8 hyperlink currently open in the output stream.
@@ -1267,6 +1283,7 @@ impl TerminalGrid {
         self.scroll_bottom = self.rows.saturating_sub(1);
         self.saved_cursor = None;
         self.default_background = None;
+        self.reported_cwd = None;
         self.debug_assert_shape();
     }
 

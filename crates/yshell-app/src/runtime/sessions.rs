@@ -475,6 +475,88 @@ impl AppRuntime {
         Ok(self.projection())
     }
 
+    /// Moves a saved session into `folder_id` and persists the session tree.
+    ///
+    /// `None`, an empty id, or the built-in `"saved-sessions"` id all target
+    /// the Saved Sessions root folder. The Host is authoritative: the session
+    /// is removed from its source folder, appended to the target folder and
+    /// the returned projection reflects the persisted location. Moving a
+    /// session into its current folder is a no-op. A sibling name collision in
+    /// the target folder renames the moved session (e.g. `web` -> `web 2`) so
+    /// neither profile is overwritten; every other field stays untouched.
+    pub fn move_saved_session_to_folder(
+        &mut self,
+        session_id: &str,
+        folder_id: Option<&str>,
+    ) -> AppResult<AppProjection> {
+        let session_id = session_id.trim();
+        let Some(source_folder_id) =
+            find_session_folder_id(&self.config_document.folders, session_id)
+        else {
+            return Err(AppError::new(format!(
+                "saved session `{session_id}` was not found"
+            )));
+        };
+        let target_folder_id = match folder_id.map(str::trim).filter(|id| !id.is_empty()) {
+            None | Some(SAVED_SESSIONS_FOLDER_ID) => {
+                // The built-in root is a real folder in the config document;
+                // create it on demand so "move to Saved Sessions" always has
+                // a destination, matching how saving a new session behaves.
+                self.ensure_saved_sessions_folder();
+                SAVED_SESSIONS_FOLDER_ID.to_owned()
+            }
+            Some(id) => {
+                if self.config_document.find_folder(id).is_none() {
+                    return Err(AppError::new(format!(
+                        "saved-session folder `{id}` was not found in the saved-session tree"
+                    )));
+                }
+                id.to_owned()
+            }
+        };
+        if source_folder_id == target_folder_id {
+            return Ok(self.projection());
+        }
+        let Some(session) = self.config_document.find_session(session_id).cloned() else {
+            return Err(AppError::new(format!(
+                "saved session `{session_id}` was not found"
+            )));
+        };
+        let target_label = self
+            .config_document
+            .find_folder(&target_folder_id)
+            .map(|folder| folder.name.clone())
+            .unwrap_or_default();
+        let original_name = session.name.clone();
+        // Sessions and sub-folders share one directory, so sibling names must
+        // stay unique. `allocate_unique_session_name` returns the unchanged
+        // name when there is no collision.
+        let target_name =
+            self.allocate_unique_session_name(&target_folder_id, &original_name, Some(session_id))?;
+        let moved = self
+            .config_store
+            .session_tree()
+            .move_session(
+                &mut self.config_document.folders,
+                session_id,
+                &target_folder_id,
+                &target_name,
+            )
+            .map_err(AppError::from_error)?;
+        self.selected_saved_session_id = Some(moved.id.clone());
+        self.selected_saved_folder_id = None;
+        let message = if moved.name == original_name {
+            format!("Moved saved session `{}` to `{target_label}`.", moved.name)
+        } else {
+            format!(
+                "Moved saved session `{}` to `{target_label}` as `{}`.",
+                original_name, moved.name
+            )
+        };
+        self.set_status_kind("session-moved", message, moved.name.clone(), target_label);
+        Ok(self.projection())
+    }
+
     pub fn delete_saved_folder(&mut self, folder_id: &str) -> AppResult<AppProjection> {
         if folder_id == SAVED_SESSIONS_FOLDER_ID {
             return Err(AppError::new(

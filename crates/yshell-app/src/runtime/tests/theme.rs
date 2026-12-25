@@ -867,6 +867,272 @@ fn folder_editor_reports_inherited_sources() {
 }
 
 #[test]
+fn new_folder_editor_creates_folder_with_overrides_and_persists() {
+    let temp = tempdir().expect("tempdir");
+    store_with_prod_folder(temp.path());
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    let root_count = runtime.config_document.folders.len();
+
+    let opened = runtime
+        .open_new_folder_editor(None)
+        .expect("open new folder editor");
+    assert!(opened.folder_editor_visible);
+    assert!(opened.folder_editor_is_new);
+    assert!(opened.folder_editor_name_text.is_empty());
+    assert!(opened.folder_editor_path_text.is_empty());
+    let scheme_row = folder_editor_row(
+        &opened.folder_editor_appearance_fields,
+        "appearance.color_scheme",
+    );
+    assert_eq!(scheme_row.state, "inherit");
+    assert_eq!(
+        runtime.config_document.folders.len(),
+        root_count,
+        "opening the editor creates nothing"
+    );
+
+    // Empty name is rejected: the editor stays open and nothing is created.
+    let rejected = runtime
+        .save_new_folder_editor()
+        .expect("save returns a projection");
+    assert!(rejected.folder_editor_visible);
+    assert_eq!(
+        rejected.folder_editor_status_kind_text,
+        "folder-defaults-new-name-required"
+    );
+    assert_eq!(runtime.config_document.folders.len(), root_count);
+
+    // Forbidden characters are rejected with a translatable reason code.
+    runtime.update_new_folder_editor_name("a/b");
+    let rejected = runtime
+        .save_new_folder_editor()
+        .expect("save returns a projection");
+    assert!(rejected.folder_editor_visible);
+    assert_eq!(
+        rejected.folder_editor_status_kind_text,
+        "folder-defaults-new-name-invalid"
+    );
+    assert_eq!(rejected.folder_editor_status_param_1_text, "forbidden");
+    assert_eq!(runtime.config_document.folders.len(), root_count);
+
+    // Valid name + overrides: scheme, logging on, log directory.
+    runtime.update_new_folder_editor_name("  Lab  ");
+    let nord_index = choice_index(&scheme_row, "Nord");
+    runtime.select_folder_editor_scheme_index(nord_index);
+    runtime.folder_editor_field_action("logging.enabled", ThemeFieldAction::SetExplicit);
+    runtime.toggle_folder_editor_logging();
+    runtime.update_folder_editor_field("logging.directory", "D:\\logs\\lab");
+    let created = runtime.save_new_folder_editor().expect("create folder");
+    assert!(!created.folder_editor_visible);
+    assert!(!created.folder_editor_is_new);
+    assert_eq!(created.status_kind, "session-folder-created-root");
+    assert!(created.status_text.contains("Created folder `Lab`"));
+    assert_eq!(runtime.config_document.folders.len(), root_count + 1);
+    let folder = runtime
+        .config_document
+        .folders
+        .iter()
+        .find(|folder| folder.name == "Lab")
+        .expect("new root folder");
+    let terminal = folder.terminal.as_ref().expect("terminal override");
+    assert_eq!(terminal.color_scheme.as_deref(), Some("nord"));
+    assert!(terminal.foreground.is_none());
+    assert_eq!(
+        terminal.scrollback_lines,
+        TerminalProfile::default().scrollback_lines
+    );
+    let logging = folder.logging.as_ref().expect("logging override");
+    assert!(logging.enabled);
+    assert_eq!(logging.directory.as_deref(), Some("D:\\logs\\lab"));
+    // Persisted: reloading the session tree from disk keeps the folder and
+    // its overrides.
+    let reloaded = ConfigStore::new(temp.path())
+        .load_or_recover()
+        .expect("reload");
+    let on_disk = reloaded
+        .document
+        .folders
+        .iter()
+        .find(|folder| folder.name == "Lab")
+        .expect("persisted folder");
+    assert_eq!(on_disk.id, folder.id);
+    assert_eq!(
+        on_disk
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.color_scheme.as_deref()),
+        Some("nord")
+    );
+    assert_eq!(
+        on_disk
+            .logging
+            .as_ref()
+            .and_then(|logging| logging.directory.as_deref()),
+        Some("D:\\logs\\lab")
+    );
+
+    // Duplicate sibling name (case-insensitive) is rejected: the editor stays
+    // open and the tree is unchanged.
+    runtime
+        .open_new_folder_editor(None)
+        .expect("reopen new folder editor");
+    runtime.update_new_folder_editor_name("lab");
+    let duplicate = runtime
+        .save_new_folder_editor()
+        .expect("save returns a projection");
+    assert!(duplicate.folder_editor_visible);
+    assert_eq!(
+        duplicate.folder_editor_status_kind_text,
+        "folder-defaults-new-name-invalid"
+    );
+    assert_eq!(duplicate.folder_editor_status_param_1_text, "collision");
+    assert_eq!(runtime.config_document.folders.len(), root_count + 1);
+}
+
+#[test]
+fn new_folder_editor_inherits_parent_defaults_and_cancel_creates_nothing() {
+    let temp = tempdir().expect("tempdir");
+    store_with_prod_folder(temp.path());
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+
+    // Cancel: opening then closing creates nothing.
+    let opened = runtime
+        .open_new_folder_editor(Some("folder-prod"))
+        .expect("open new folder editor");
+    assert!(opened.folder_editor_visible);
+    assert!(opened.folder_editor_is_new);
+    assert_eq!(opened.folder_editor_path_text, "Saved Sessions / Prod");
+    let scheme_row = folder_editor_row(
+        &opened.folder_editor_appearance_fields,
+        "appearance.color_scheme",
+    );
+    assert_eq!(scheme_row.state, "inherit");
+    assert_eq!(scheme_row.value, "Nord");
+    let font_row = folder_editor_row(
+        &opened.folder_editor_appearance_fields,
+        "appearance.font_family",
+    );
+    assert_eq!(font_row.state, "inherit");
+    assert_eq!(font_row.source_kind, "builtin");
+    let closed = runtime.close_folder_editor();
+    assert!(!closed.folder_editor_visible);
+    assert!(runtime
+        .config_document
+        .find_folder("folder-prod")
+        .expect("parent")
+        .folders
+        .is_empty());
+
+    // Create a child: inherited appearance is not stored; only the logging
+    // override is written, and the parent expands to show the new folder.
+    runtime
+        .open_new_folder_editor(Some("folder-prod"))
+        .expect("reopen new folder editor");
+    runtime.update_new_folder_editor_name("Child");
+    runtime.folder_editor_field_action("logging.enabled", ThemeFieldAction::SetExplicit);
+    runtime.toggle_folder_editor_logging();
+    runtime
+        .collapsed_saved_folders
+        .insert("folder-prod".to_owned());
+    let created = runtime
+        .save_new_folder_editor()
+        .expect("create child folder");
+    assert!(!created.folder_editor_visible);
+    assert_eq!(created.status_kind, "session-folder-created");
+    assert!(
+        !runtime.collapsed_saved_folders.contains("folder-prod"),
+        "the parent expands to show the new folder"
+    );
+    let parent = runtime
+        .config_document
+        .find_folder("folder-prod")
+        .expect("parent");
+    let child = parent
+        .folders
+        .iter()
+        .find(|folder| folder.name == "Child")
+        .expect("child folder");
+    assert!(
+        child.terminal.is_none(),
+        "inherited appearance is not stored as an override"
+    );
+    let logging = child.logging.as_ref().expect("logging override");
+    assert!(logging.enabled);
+    let resolved = runtime.terminal_profile_for_draft(Some(&child.id));
+    assert_eq!(resolved.color_scheme.as_deref(), Some("nord"));
+
+    // A missing parent is an error and creates nothing.
+    assert!(runtime
+        .open_new_folder_editor(Some("folder-missing"))
+        .is_err());
+}
+
+#[test]
+fn new_folder_editor_ui_calls_route_through_runtime_dispatch() {
+    let temp = tempdir().expect("tempdir");
+    store_with_prod_folder(temp.path());
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    let dispatch = crate::host::runtime_dispatch::dispatch;
+
+    // Root: no parent argument.
+    let opened = dispatch(
+        &mut runtime,
+        "open_new_folder_editor",
+        serde_json::json!([]),
+    )
+    .expect("open_new_folder_editor dispatch");
+    assert_eq!(opened["folder_editor_visible"], serde_json::json!(true));
+    assert_eq!(opened["folder_editor_is_new"], serde_json::json!(true));
+    assert_eq!(opened["folder_editor_name_text"], serde_json::json!(""));
+
+    let named = dispatch(
+        &mut runtime,
+        "update_new_folder_editor_name",
+        serde_json::json!(["Lab"]),
+    )
+    .expect("update_new_folder_editor_name dispatch");
+    assert_eq!(named["folder_editor_name_text"], serde_json::json!("Lab"));
+
+    let created = dispatch(
+        &mut runtime,
+        "save_new_folder_editor",
+        serde_json::json!([]),
+    )
+    .expect("save_new_folder_editor dispatch");
+    assert_eq!(created["folder_editor_visible"], serde_json::json!(false));
+    assert!(created["session_tree_rows"]
+        .as_array()
+        .expect("tree rows")
+        .iter()
+        .any(|row| row["label"] == serde_json::json!("Lab")));
+
+    // Nested: the optional parent id argument is forwarded.
+    let nested = dispatch(
+        &mut runtime,
+        "open_new_folder_editor",
+        serde_json::json!(["folder-prod"]),
+    )
+    .expect("open_new_folder_editor nested dispatch");
+    assert_eq!(nested["folder_editor_is_new"], serde_json::json!(true));
+    assert_eq!(
+        nested["folder_editor_path_text"],
+        serde_json::json!("Saved Sessions / Prod")
+    );
+    let closed = dispatch(&mut runtime, "close_folder_editor", serde_json::json!([]))
+        .expect("close_folder_editor dispatch");
+    assert_eq!(closed["folder_editor_visible"], serde_json::json!(false));
+    assert!(runtime
+        .config_document
+        .find_folder("folder-prod")
+        .expect("parent")
+        .folders
+        .is_empty());
+}
+
+#[test]
 fn session_editor_theme_overrides_persist() {
     let temp = tempdir().expect("tempdir");
     store_with_prod_folder(temp.path());

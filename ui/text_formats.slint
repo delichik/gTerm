@@ -459,6 +459,12 @@ export global TextFormats {
         if kind == "session-renamed" {
             return @tr("MainWindow" => "Renamed saved session `{0}`.", param_1);
         }
+        if kind == "session-moved" {
+            // Legacy Slint path only: `param_1` is the resulting name and
+            // `param_2` the target folder. The GPUI shell also renders the
+            // sibling-collision "as" wording from its own catalog.
+            return @tr("MainWindow" => "Moved saved session `{0}` to `{1}`.", param_1, param_2);
+        }
         // --- A26（WS-D / D5 + D15 + D19）：连接生命周期 / 终端尺寸 / 本地目录状态文案 -----
         // kind 与参数来自 Rust `set_status_kind(...)`（详情的英文错误只进 tracing 日志）。
         if kind == "session-connected" {

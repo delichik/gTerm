@@ -26,13 +26,17 @@
 //! Home) live in the dock's right-click menu, which fades in/out by opacity
 //! only and owns Esc / outside-click dismissal while open.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div,
-    ExternalPaths, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, SharedString,
-    Stateful, Window,
+    anchored, deferred, div, point, prelude::*, px, size, AnyElement, Bounds, ClipboardItem,
+    Context, DispatchPhase, Div, ExternalPaths, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Rgba, Role, ScrollHandle, SharedString, Stateful,
+    Window,
 };
 use yshell_gpui_wire::projection::{
     FileCrumbData, FileRowData, SftpPaneProjection, ShellProjection,
@@ -67,6 +71,14 @@ impl SftpPane {
         match self {
             SftpPane::Local => "local",
             SftpPane::Remote => "remote",
+        }
+    }
+
+    /// Index into the per-side local tables in [`SftpPanelState`].
+    pub fn index(self) -> usize {
+        match self {
+            SftpPane::Local => 0,
+            SftpPane::Remote => 1,
         }
     }
 }
@@ -502,6 +514,7 @@ fn sftp_tr(en: &'static str) -> &'static str {
         "Upload Selected" => "上传所选",
         "Local files" => "本地文件",
         "Remote files" => "远端文件",
+        "Resize column" => "拖动调整列宽",
         "Parent folder" => "上一级",
         "Home folder" => "主目录",
         "Refresh listing" => "刷新列表",
@@ -631,6 +644,17 @@ fn sftp_tr(en: &'static str) -> &'static str {
         "Resolving conflict…" => "正在处理冲突…",
         "Delete Remote Entry" => "删除远端条目",
         "Rename target" => "重命名对象",
+        // Inline remote rename / new-folder validation + Host errors.
+        "Name cannot be empty." => "名称不能为空。",
+        "Name cannot be . or .." => "名称不能为 . 或 ..",
+        "Name cannot contain `/`." => "名称不能包含 `/`。",
+        "Name cannot contain control characters." => "名称不能包含控制字符。",
+        "That name is already in use." => "该名称已被使用。",
+        "This item no longer exists." => "该项目已不存在。",
+        "Permission denied." => "没有权限。",
+        "SFTP operation failed: {0}" => "SFTP 操作失败：{0}",
+        "SFTP operation failed. Try again." => "SFTP 操作失败，请重试。",
+        "SFTP operation timed out. Try again." => "SFTP 操作超时，请重试。",
         "The remote selection changed. Close this dialog and select the entries again." => {
             "远端选择已改变，请关闭此对话框并重新选择条目。"
         }
@@ -1091,20 +1115,249 @@ impl SftpLayoutMode {
     }
 }
 
-fn size_column_width(mode: SftpLayoutMode) -> f32 {
-    if mode.shows_extra_columns() {
-        58.0
-    } else {
-        46.0
+/// Horizontal inset on both sides of the column header and every file row.
+/// Both use the same inset so their columns line up exactly.
+pub const SFTP_TABLE_INSET_X: f32 = 6.0;
+/// Gap between adjacent columns (shared by the header and the rows).
+pub const SFTP_COLUMN_GAP: f32 = 6.0;
+/// Height of the sortable column-header row.
+pub const SFTP_COLUMN_HEADER_HEIGHT: f32 = 24.0;
+/// Height of the horizontal scrollbar overlay under each file table.
+pub const SFTP_SCROLLBAR_HEIGHT: f32 = 10.0;
+/// Drawn thickness of the horizontal scrollbar track / thumb.
+pub const SFTP_SCROLLBAR_THICKNESS: f32 = 4.0;
+/// Inset of the scrollbar track from the pane's left / right edge.
+pub const SFTP_SCROLLBAR_INSET: f32 = 4.0;
+/// Smallest thumb length (px) so a very wide table stays draggable.
+pub const SFTP_SCROLLBAR_MIN_THUMB: f32 = 28.0;
+
+/// One resizable column of the SFTP file tables. The drag handle on a
+/// column's right edge resizes that column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SftpColumn {
+    Name,
+    Size,
+    Modified,
+    Permissions,
+}
+
+impl SftpColumn {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::Modified => "modified",
+            Self::Permissions => "permissions",
+        }
+    }
+
+    /// Smallest usable width (px) at the 12 px table type size: enough for the
+    /// icon plus a few characters (Name), "1023.9 KB" (Size), a full
+    /// "YYYY-MM-DD HH:MM" timestamp (Modified) and "-rwxr-xr-x" (Permissions).
+    pub fn min_width(self) -> f32 {
+        match self {
+            Self::Name => 96.0,
+            Self::Size => 60.0,
+            Self::Modified => 108.0,
+            Self::Permissions => 76.0,
+        }
+    }
+
+    /// Largest width (px) a drag can produce.
+    pub fn max_width(self) -> f32 {
+        match self {
+            Self::Name => 640.0,
+            Self::Size => 200.0,
+            Self::Modified => 260.0,
+            Self::Permissions => 180.0,
+        }
     }
 }
 
-fn modified_column_width() -> f32 {
-    96.0
+/// Per-pane column widths (logical px). Purely local view state: it lives in
+/// [`SftpPanelState`], is never projected by the Host and therefore survives
+/// Host re-projections for the lifetime of the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SftpColumnWidths {
+    pub name: f32,
+    pub size: f32,
+    pub modified: f32,
+    pub permissions: f32,
 }
 
-fn permissions_column_width() -> f32 {
-    48.0
+impl SftpColumnWidths {
+    /// Defaults sized for the 12 px table text (icon + ~15 chars of Name, a
+    /// full timestamp and "-rwxr-xr-x"). Panes narrower than the total scroll
+    /// sideways; wider panes simply show blank space after the last column.
+    pub const DEFAULT: Self = Self {
+        name: 120.0,
+        size: 64.0,
+        modified: 112.0,
+        permissions: 88.0,
+    };
+
+    pub fn get(&self, column: SftpColumn) -> f32 {
+        match column {
+            SftpColumn::Name => self.name,
+            SftpColumn::Size => self.size,
+            SftpColumn::Modified => self.modified,
+            SftpColumn::Permissions => self.permissions,
+        }
+    }
+
+    /// Set one column, clamped to its min/max. Non-finite input falls back to
+    /// the default width. Returns the width actually stored.
+    pub fn set(&mut self, column: SftpColumn, width: f32) -> f32 {
+        let width = if width.is_finite() {
+            width
+        } else {
+            Self::DEFAULT.get(column)
+        };
+        let width = width.clamp(column.min_width(), column.max_width());
+        match column {
+            SftpColumn::Name => self.name = width,
+            SftpColumn::Size => self.size = width,
+            SftpColumn::Modified => self.modified = width,
+            SftpColumn::Permissions => self.permissions = width,
+        }
+        width
+    }
+
+    /// Resize one column by `delta_x` px. Only the column whose right boundary
+    /// is dragged changes; the other columns keep their widths.
+    pub fn resized(&self, column: SftpColumn, delta_x: f32) -> Self {
+        let mut next = *self;
+        let delta_x = if delta_x.is_finite() { delta_x } else { 0.0 };
+        next.set(column, self.get(column) + delta_x);
+        next
+    }
+
+    /// Total table content width (px): the visible columns, the gaps between
+    /// them and the inset on both sides. The table scrolls horizontally
+    /// whenever this exceeds the pane viewport.
+    pub fn total_width(&self, mode: SftpLayoutMode, show_permissions: bool) -> f32 {
+        let mut columns = 2.0;
+        let mut total = self.name + self.size;
+        if mode.shows_extra_columns() {
+            total += self.modified;
+            columns += 1.0;
+            if show_permissions {
+                total += self.permissions;
+                columns += 1.0;
+            }
+        }
+        total + SFTP_COLUMN_GAP * (columns - 1.0) + SFTP_TABLE_INSET_X * 2.0
+    }
+}
+
+impl Default for SftpColumnWidths {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// An in-flight column-boundary drag. Pointer coordinates are window-space
+/// (`MouseMoveEvent.position.x`), so a horizontally scrolled table does not
+/// skew the delta; widths are always recomputed from the press-time snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SftpColumnDrag {
+    pub side: SftpPane,
+    pub column: SftpColumn,
+    pub start_pointer_x: f32,
+    pub start_widths: SftpColumnWidths,
+}
+
+impl SftpColumnDrag {
+    pub fn new(
+        side: SftpPane,
+        column: SftpColumn,
+        pointer_x: f32,
+        start_widths: SftpColumnWidths,
+    ) -> Self {
+        Self {
+            side,
+            column,
+            start_pointer_x: pointer_x,
+            start_widths,
+        }
+    }
+
+    /// Widths for a pointer at `pointer_x` (absolute distance from the press).
+    pub fn widths_at(&self, pointer_x: f32) -> SftpColumnWidths {
+        let delta = pointer_x - self.start_pointer_x;
+        let delta = if delta.is_finite() { delta } else { 0.0 };
+        self.start_widths.resized(self.column, delta)
+    }
+}
+
+/// Thumb geometry of the horizontal table scrollbar in track-local px:
+/// `Some((thumb_left, thumb_width))` only when the table actually overflows.
+/// `viewport_width` / `max_offset_x` come from the tracked [`ScrollHandle`];
+/// `offset_x` is GPUI's scroll offset (zero or negative px).
+pub fn sftp_scrollbar_thumb(
+    viewport_width: f32,
+    max_offset_x: f32,
+    offset_x: f32,
+) -> Option<(f32, f32)> {
+    if !viewport_width.is_finite() || !max_offset_x.is_finite() || !offset_x.is_finite() {
+        return None;
+    }
+    if viewport_width <= 0.0 || max_offset_x <= 0.0 {
+        return None;
+    }
+    let content_width = viewport_width + max_offset_x;
+    let thumb_width = (viewport_width * viewport_width / content_width)
+        .max(SFTP_SCROLLBAR_MIN_THUMB)
+        .min(viewport_width);
+    let travel = (viewport_width - thumb_width).max(0.0);
+    let scrolled = (-offset_x).clamp(0.0, max_offset_x);
+    let thumb_left = scrolled / max_offset_x * travel;
+    Some((thumb_left, thumb_width))
+}
+
+/// Painted hit-test data of one horizontal scrollbar frame (window-space px).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SftpScrollbarHit {
+    track_left: f32,
+    track_top: f32,
+    track_width: f32,
+    track_height: f32,
+    thumb_left: f32,
+    thumb_width: f32,
+    travel: f32,
+    max_offset_x: f32,
+}
+
+/// An in-flight horizontal scrollbar-thumb drag. Like the column drag, the
+/// new offset is always derived from the press-time snapshot and the
+/// window-space pointer x, never accumulated.
+#[derive(Debug, Clone)]
+pub struct SftpScrollbarDrag {
+    pub side: SftpPane,
+    /// Tracked scroll handle of the table whose scrollbar is being dragged.
+    pub handle: ScrollHandle,
+    pub start_pointer_x: f32,
+    /// Window-space x of the thumb's left edge at press.
+    pub start_thumb_x: f32,
+    /// Window-space x of the track's left edge.
+    pub track_left: f32,
+    /// Thumb travel inside the track (track width - thumb width).
+    pub travel: f32,
+    pub max_offset_x: f32,
+}
+
+impl SftpScrollbarDrag {
+    /// New horizontal scroll offset (GPUI convention: zero or negative px)
+    /// for a pointer at `pointer_x`.
+    pub fn offset_x_at(&self, pointer_x: f32) -> f32 {
+        if self.travel <= 0.0 || self.max_offset_x <= 0.0 {
+            return 0.0;
+        }
+        let delta = pointer_x - self.start_pointer_x;
+        let delta = if delta.is_finite() { delta } else { 0.0 };
+        let thumb_left = (self.start_thumb_x + delta - self.track_left).clamp(0.0, self.travel);
+        -(thumb_left / self.travel * self.max_offset_x)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,6 +1750,376 @@ pub fn validate_prompt_value(kind: SftpPromptKind, raw: &str) -> Result<String, 
         return Err(kind.empty_error());
     }
     Ok(trimmed.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Inline remote rename / new-folder placeholder (dock only)
+// ---------------------------------------------------------------------------
+
+/// Which inline edit the SFTP dock's remote pane is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SftpInlineKind {
+    /// Rename an existing remote row (`rename_sftp_path`).
+    Rename,
+    /// Create a new remote folder from a local placeholder row
+    /// (`create_sftp_directory`).
+    NewFolder,
+}
+
+/// Local validation failure of an inline SFTP name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SftpInlineNameProblem {
+    Empty,
+    Reserved,
+    Slash,
+    Control,
+}
+
+impl SftpInlineNameProblem {
+    /// Localized message shown as the field tooltip / accessible description.
+    #[must_use]
+    pub fn message(self) -> &'static str {
+        match self {
+            SftpInlineNameProblem::Empty => sftp_tr("Name cannot be empty."),
+            SftpInlineNameProblem::Reserved => sftp_tr("Name cannot be . or .."),
+            SftpInlineNameProblem::Slash => sftp_tr("Name cannot contain `/`."),
+            SftpInlineNameProblem::Control => sftp_tr("Name cannot contain control characters."),
+        }
+    }
+}
+
+/// Validate an inline remote name as a single path segment: trimmed, non-empty,
+/// not `.`/`..`, no `/` and no control characters. Returns the trimmed name the
+/// Host call would send. The Host/SFTP server remains the final authority
+/// (permissions, collisions, server-specific rules) and its rejection is shown
+/// in the same red field without leaving the editor.
+pub fn validate_sftp_inline_name(raw: &str) -> Result<String, SftpInlineNameProblem> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SftpInlineNameProblem::Empty);
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(SftpInlineNameProblem::Reserved);
+    }
+    if trimmed.contains('/') {
+        return Err(SftpInlineNameProblem::Slash);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(SftpInlineNameProblem::Control);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Localized message for a Host `create_sftp_directory` / `rename_sftp_path`
+/// rejection (the text after the worker's `method: ` prefix). Known server
+/// sentences map to concise local copy; anything else keeps the raw detail.
+#[must_use]
+pub fn sftp_inline_host_error(detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        return sftp_tr("SFTP operation failed. Try again.").to_owned();
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("already exists")
+        || lower.contains("already exist")
+        || lower.contains("file exists")
+        || lower.contains("already in use")
+    {
+        return sftp_tr("That name is already in use.").to_owned();
+    }
+    if lower.contains("permission denied") || lower.contains("access denied") {
+        return sftp_tr("Permission denied.").to_owned();
+    }
+    if lower.contains("no such file")
+        || lower.contains("not found")
+        || lower.contains("does not exist")
+    {
+        return sftp_tr("This item no longer exists.").to_owned();
+    }
+    if lower.contains("must not be empty") || lower.contains("cannot be empty") {
+        return sftp_tr("Name cannot be empty.").to_owned();
+    }
+    sftp_fmt("SFTP operation failed: {0}", &[detail])
+}
+
+/// Join a remote directory and a single segment for placeholder matching.
+#[must_use]
+pub fn remote_join(dir: &str, name: &str) -> String {
+    let dir = dir.trim_end_matches('/');
+    if dir.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// Parent directory of a remote path (`"/"` for top-level entries).
+#[must_use]
+pub fn remote_parent(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((parent, _)) => parent,
+        None => "",
+    }
+}
+
+/// Inline rename / new-folder draft for the SFTP dock's remote pane.
+/// View-local: the Host listing is never patched optimistically. A new folder
+/// is a local placeholder row until the user confirms a valid name; only then
+/// is `create_sftp_directory` sent, and the Host projection replaces it.
+#[derive(Debug, Clone)]
+pub struct SftpInlineEdit {
+    pub kind: SftpInlineKind,
+    /// Original row name (Rename); empty for NewFolder.
+    pub original: String,
+    /// Remote directory the operation applies to (current remote dir at start).
+    pub remote_dir: String,
+    /// Full remote path of the existing row (Rename); empty for NewFolder.
+    pub target_path: String,
+    /// Current draft text.
+    pub text: String,
+    /// Caret / selection over `text` (char indices).
+    pub caret: Caret,
+    /// Localized local-validation or Host error (red + tooltip); `Some` blocks
+    /// commit and keeps the editor open.
+    pub error: Option<String>,
+    /// Host call in flight; the draft stays visible until the Host answers.
+    pub pending: bool,
+    status_baseline: String,
+    sent_at: Instant,
+}
+
+/// What Enter / Tab / blur should do with the SFTP inline draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SftpInlineCommit {
+    Invalid(String),
+    Unchanged,
+    Submit {
+        kind: SftpInlineKind,
+        name: String,
+        target_path: String,
+        remote_dir: String,
+    },
+}
+
+/// The Host's answer to a pending inline SFTP edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SftpInlineAnswer {
+    Pending,
+    Done,
+    Rejected(String),
+}
+
+impl SftpInlineEdit {
+    /// Start renaming an existing remote row. The whole current name is
+    /// selected so typing replaces it.
+    #[must_use]
+    pub fn start_rename(name: &str, target_path: &str, remote_dir: &str) -> Self {
+        let name = if name.trim().is_empty() {
+            target_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(target_path)
+                .to_owned()
+        } else {
+            name.to_owned()
+        };
+        let len = text_edit::char_len(&name);
+        Self {
+            kind: SftpInlineKind::Rename,
+            original: name.clone(),
+            remote_dir: remote_dir.to_owned(),
+            target_path: target_path.to_owned(),
+            text: name,
+            caret: Caret {
+                pos: len,
+                anchor: 0,
+            },
+            error: None,
+            pending: false,
+            status_baseline: String::new(),
+            sent_at: Instant::now(),
+        }
+    }
+
+    /// Start a new-folder placeholder row with `default_name` selected.
+    #[must_use]
+    pub fn start_new_folder(default_name: &str, remote_dir: &str) -> Self {
+        let len = text_edit::char_len(default_name);
+        Self {
+            kind: SftpInlineKind::NewFolder,
+            original: String::new(),
+            remote_dir: remote_dir.to_owned(),
+            target_path: String::new(),
+            text: default_name.to_owned(),
+            caret: Caret {
+                pos: len,
+                anchor: 0,
+            },
+            error: None,
+            pending: false,
+            status_baseline: String::new(),
+            sent_at: Instant::now(),
+        }
+    }
+
+    /// Recompute the local error from the current draft (after every edit).
+    pub fn revalidate(&mut self) {
+        self.error = validate_sftp_inline_name(&self.text)
+            .err()
+            .map(|problem| problem.message().to_owned());
+    }
+
+    /// Validate the draft for Enter / Tab / blur.
+    pub fn decide_commit(&mut self) -> SftpInlineCommit {
+        match validate_sftp_inline_name(&self.text) {
+            Err(problem) => {
+                let message = problem.message().to_owned();
+                self.error = Some(message.clone());
+                SftpInlineCommit::Invalid(message)
+            }
+            Ok(name) => {
+                self.error = None;
+                if self.kind == SftpInlineKind::Rename && name == self.original.trim() {
+                    SftpInlineCommit::Unchanged
+                } else {
+                    SftpInlineCommit::Submit {
+                        kind: self.kind,
+                        name,
+                        target_path: self.target_path.clone(),
+                        remote_dir: self.remote_dir.clone(),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remember the Host call was dispatched (the editor stays open).
+    pub fn begin_host_commit(&mut self, status_text: &str, now: Instant) {
+        self.pending = true;
+        // A previous rejection may still be the current status text; never let
+        // an identical repeated error look like "no answer" on a retry.
+        self.status_baseline = if status_text.starts_with("rename_sftp_path:")
+            || status_text.starts_with("create_sftp_directory:")
+        {
+            String::new()
+        } else {
+            status_text.to_owned()
+        };
+        self.sent_at = now;
+    }
+
+    /// Whether the authoritative listing already reflects this edit (used as a
+    /// fallback when the Host status sentence was overwritten by a concurrent
+    /// projection).
+    fn listing_confirms(&self, sftp: &SftpView) -> bool {
+        let name = self.text.trim();
+        if name.is_empty() {
+            return false;
+        }
+        match self.kind {
+            SftpInlineKind::NewFolder => {
+                let expected = remote_join(&self.remote_dir, name);
+                sftp.rows
+                    .iter()
+                    .any(|row| !row.is_parent && row.path_text == expected)
+            }
+            SftpInlineKind::Rename => {
+                let old_gone = !sftp
+                    .rows
+                    .iter()
+                    .any(|row| !row.is_parent && row.path_text == self.target_path);
+                let parent = remote_parent(&self.target_path);
+                let new_present = sftp.rows.iter().any(|row| {
+                    !row.is_parent && row.name == name && remote_parent(&row.path_text) == parent
+                });
+                old_gone && new_present
+            }
+        }
+    }
+
+    /// Resolve a pending Host commit against the fresh projection + status.
+    /// Success is the Host's `sftp-renamed` / `sftp-mkdir-created` status text
+    /// (or the listing confirming it); a worker `rename_sftp_path: …` /
+    /// `create_sftp_directory: …` error keeps the draft open with the error.
+    pub fn resolve_host_answer(
+        &mut self,
+        status_text: &str,
+        sftp: &SftpView,
+        now: Instant,
+    ) -> SftpInlineAnswer {
+        if !self.pending {
+            return SftpInlineAnswer::Pending;
+        }
+        if status_text != self.status_baseline {
+            let error_detail = status_text
+                .strip_prefix("rename_sftp_path:")
+                .or_else(|| status_text.strip_prefix("create_sftp_directory:"))
+                .map(str::trim);
+            if let Some(detail) = error_detail {
+                let message = sftp_inline_host_error(detail);
+                self.pending = false;
+                self.error = Some(message.clone());
+                return SftpInlineAnswer::Rejected(message);
+            }
+            let success = match self.kind {
+                SftpInlineKind::Rename => status_text.starts_with("Renamed `"),
+                SftpInlineKind::NewFolder => status_text.starts_with("Created remote directory `"),
+            };
+            if success {
+                self.pending = false;
+                self.error = None;
+                return SftpInlineAnswer::Done;
+            }
+        }
+        if self.listing_confirms(sftp) {
+            self.pending = false;
+            self.error = None;
+            return SftpInlineAnswer::Done;
+        }
+        if now.saturating_duration_since(self.sent_at) >= SFTP_PENDING_TIMEOUT {
+            self.pending = false;
+            let message = sftp_tr("SFTP operation timed out. Try again.").to_owned();
+            self.error = Some(message.clone());
+            return SftpInlineAnswer::Rejected(message);
+        }
+        SftpInlineAnswer::Pending
+    }
+}
+
+/// The single remote row an inline rename targets: the Host-selected row when
+/// exactly one entry is selected. Returns `(name, full_remote_path)`.
+#[must_use]
+pub fn sftp_inline_rename_target(sftp: &SftpView) -> Option<(String, String)> {
+    if sftp.selected_count != 1 {
+        return None;
+    }
+    let path = sftp.selected_path_text.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let row = sftp
+        .rows
+        .iter()
+        .find(|row| !row.is_parent && row.path_text == path)
+        .or_else(|| {
+            usize::try_from(sftp.selected_index)
+                .ok()
+                .and_then(|index| sftp.rows.get(index))
+                .filter(|row| !row.is_parent)
+        });
+    let name = if !sftp.selected_name_text.trim().is_empty() {
+        sftp.selected_name_text.trim().to_owned()
+    } else if let Some(row) = row {
+        if !row.name.trim().is_empty() {
+            row.name.trim().to_owned()
+        } else {
+            path.rsplit('/').next().unwrap_or(path).to_owned()
+        }
+    } else {
+        path.rsplit('/').next().unwrap_or(path).to_owned()
+    };
+    Some((name, path.to_owned()))
 }
 
 /// Confirm/cancel verdict of one key for a local SFTP dialog.
@@ -2220,7 +2843,7 @@ pub fn sftp_delete_activation(focus: SftpDeleteFocus) -> SftpDeleteActivation {
 /// Local editable state for the SFTP dock: focused pane, chmod draft, the
 /// remote-operation prompt/confirm, and pending guards for Host round-trips.
 /// Nothing here is Host state: the Host projection stays authoritative.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SftpPanelState {
     /// Pane that receives arrow/Enter navigation while the SFTP dock is
     /// keyboard-focused.
@@ -2278,6 +2901,29 @@ pub struct SftpPanelState {
     pub row_menu_close_serial: u64,
     /// Serial whose fade-out deadline is already armed by a detached timer.
     row_menu_fade_armed: u64,
+    /// Local / remote file-table column widths, indexed by [`SftpPane::index`].
+    /// Pure local view state (not Host-projected), kept until the window exits.
+    pub column_widths: [SftpColumnWidths; 2],
+    /// In-flight column-boundary drag; local, cleared on release or cancel.
+    pub column_drag: Option<SftpColumnDrag>,
+    /// Horizontal scroll handles of the file tables, keyed by render-scope
+    /// prefix + side (`""` for the dock, `"split-<pane>-"` for an inline
+    /// leaf) so the dock and a split leaf keep independent offsets and
+    /// scrollbars. The outer x-scroll container tracks them and the scrollbar
+    /// overlay reads the live offset / max offset / viewport.
+    pub table_scroll: RefCell<BTreeMap<String, ScrollHandle>>,
+    /// In-flight horizontal scrollbar-thumb drag; local.
+    pub table_scroll_drag: Option<SftpScrollbarDrag>,
+    /// Inline remote rename / new-folder placeholder draft (SFTP dock only).
+    /// View-local: the Host listing stays authoritative and the placeholder is
+    /// never reported as a real row.
+    pub inline_edit: Option<SftpInlineEdit>,
+    /// Window-space bounds of the inline editor field, recorded by a paint
+    /// probe; a capture-phase mouse-down outside it commits the draft.
+    pub inline_edit_bounds: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+    /// A Host rejection / timeout left the inline editor open: the next dock
+    /// render re-seats SFTP keyboard ownership so typing corrects the draft.
+    pub inline_edit_refocus: bool,
 }
 
 impl Default for SftpPanelState {
@@ -2311,11 +2957,39 @@ impl Default for SftpPanelState {
             row_menu_closing: None,
             row_menu_close_serial: 0,
             row_menu_fade_armed: 0,
+            column_widths: [SftpColumnWidths::DEFAULT; 2],
+            column_drag: None,
+            table_scroll: RefCell::new(BTreeMap::new()),
+            table_scroll_drag: None,
+            inline_edit: None,
+            inline_edit_bounds: Rc::new(RefCell::new(None)),
+            inline_edit_refocus: false,
         }
     }
 }
 
 impl SftpPanelState {
+    /// Column widths currently in effect for one pane.
+    pub fn column_widths(&self, side: SftpPane) -> SftpColumnWidths {
+        self.column_widths[side.index()]
+    }
+
+    /// Replace the column widths of one pane (the drag updates these live).
+    pub fn set_column_widths(&mut self, side: SftpPane, widths: SftpColumnWidths) {
+        self.column_widths[side.index()] = widths;
+    }
+
+    /// Tracked horizontal scroll handle of one table (dock or split leaf,
+    /// local or remote), created on first use.
+    pub fn table_scroll_handle(&self, scope_prefix: &str, side: SftpPane) -> ScrollHandle {
+        let key = format!("{scope_prefix}{}", side.id());
+        self.table_scroll
+            .borrow_mut()
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+
     /// Close the row menu logically while keeping its last snapshot as the
     /// non-interactive fade-out ghost for `CLOSE_MS`. Closing an already
     /// closed menu does not restart the fade.
@@ -2473,6 +3147,21 @@ impl SftpPanelState {
         self.prompt_caret = Caret::default();
         self.prompt_focus = SftpPromptFocus::Field;
         self.delete_focus = SftpDeleteFocus::Cancel;
+        // The shell also calls this when the SFTP dock is hidden / a modal takes
+        // over / another non-Host intent is dispatched. End an inline edit that
+        // is not waiting for a Host answer here; a pending Host rename is left
+        // to its authoritative projection answer.
+        if self.inline_edit.as_ref().is_some_and(|edit| !edit.pending) {
+            self.cancel_inline_edit();
+        }
+    }
+
+    /// End the local inline remote rename / new-folder placeholder without a
+    /// Host call (Esc, Host-confirmed, row gone, navigation or modal).
+    pub fn cancel_inline_edit(&mut self) {
+        self.inline_edit = None;
+        *self.inline_edit_bounds.borrow_mut() = None;
+        self.inline_edit_refocus = false;
     }
 
     /// Open the "New Folder" prompt (empty text, validation cleared).
@@ -2494,6 +3183,7 @@ impl SftpPanelState {
         target_name: &str,
         target_path: &str,
     ) {
+        self.cancel_inline_edit();
         self.local_dialog = SftpLocalDialog::Prompt {
             kind,
             value: initial.to_owned(),
@@ -2522,6 +3212,7 @@ impl SftpPanelState {
     /// selection (captured into the dialog so the confirm cannot delete a
     /// different selection that arrived from a background refresh).
     pub fn open_delete_confirm(&mut self, sftp: &SftpView) {
+        self.cancel_inline_edit();
         let count = sftp.selected_count.max(0);
         let mut paths: Vec<String> = sftp
             .selection_key_text
@@ -2791,6 +3482,50 @@ impl SftpPanelState {
                 self.clear_remote_edit_start_pending();
             }
         }
+        // Also reconcile the inline remote rename / new-folder placeholder
+        // from this same fresh projection (see `sync_inline_edit_at`).
+        self.sync_inline_edit_at(sftp, status_text, now);
+    }
+
+    /// Synchronize the inline remote rename / new-folder placeholder with the
+    /// fresh Host projection: a pending Host call resolves from its status or
+    /// the refreshed listing; a non-pending edit is cancelled when the target
+    /// row / directory vanished, the session disconnected or a Host sub-dialog
+    /// took over.
+    pub fn sync_inline_edit_at(&mut self, sftp: &SftpView, status_text: &str, now: Instant) {
+        let Some(edit) = self.inline_edit.as_ref() else {
+            return;
+        };
+        if !sftp.available || sftp.subdialog_visible() {
+            self.cancel_inline_edit();
+            return;
+        }
+        if edit.pending {
+            let answer = {
+                let Some(edit) = self.inline_edit.as_mut() else {
+                    return;
+                };
+                edit.resolve_host_answer(status_text, sftp, now)
+            };
+            if answer == SftpInlineAnswer::Done {
+                self.cancel_inline_edit();
+            } else if matches!(answer, SftpInlineAnswer::Rejected(_)) {
+                // Keep editing: re-seat the SFTP dock keyboard ownership on the
+                // next render so typing corrects the rejected draft.
+                self.inline_edit_refocus = true;
+            }
+            return;
+        }
+        let stale = match edit.kind {
+            SftpInlineKind::Rename => !sftp
+                .rows
+                .iter()
+                .any(|row| !row.is_parent && row.path_text == edit.target_path),
+            SftpInlineKind::NewFolder => sftp.path_text != edit.remote_dir,
+        };
+        if stale {
+            self.cancel_inline_edit();
+        }
     }
 }
 
@@ -2947,10 +3682,194 @@ impl ShellView {
         }
     }
 
-    /// Handle a Phase-16 remote-operation entry point. Local dialogs open over
-    /// the shell; `RemoteEdit` dispatches the Host call immediately (the Host
-    /// downloads the selected file into the remote-edit temp path).
+    /// Left press on a column-boundary handle: remember the pane, the column,
+    /// the press-time widths and the window-space pointer x. Nothing resizes
+    /// until the pointer moves; column resizing never calls the Host.
+    pub(crate) fn begin_sftp_column_drag(
+        &mut self,
+        side: SftpPane,
+        column: SftpColumn,
+        ev: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let start_widths = self.sftp_panel.column_widths(side);
+        self.sftp_panel.column_drag = Some(SftpColumnDrag::new(
+            side,
+            column,
+            ev.position.x.as_f32(),
+            start_widths,
+        ));
+        cx.notify();
+    }
+
+    /// Capture-phase pointer move while a column boundary is dragged: widths
+    /// follow the pointer from the press-time snapshot (clamped per column).
+    /// A move reporting the left button released cancels the gesture silently.
+    fn on_sftp_column_drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.sftp_panel.column_drag else {
+            return;
+        };
+        cx.stop_propagation();
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.cancel_sftp_column_drag(cx);
+            return;
+        }
+        let widths = drag.widths_at(ev.position.x.as_f32());
+        self.sftp_panel.set_column_widths(drag.side, widths);
+        cx.notify();
+    }
+
+    /// Capture-phase left release: finish the drag, applying the release
+    /// position one last time. Any other button is ignored.
+    fn on_sftp_column_drag_end(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let Some(drag) = self.sftp_panel.column_drag.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        let widths = drag.widths_at(ev.position.x.as_f32());
+        self.sftp_panel.set_column_widths(drag.side, widths);
+        cx.notify();
+    }
+
+    /// Esc / lost button: drop the gesture and restore the press-time widths.
+    fn cancel_sftp_column_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.sftp_panel.column_drag.take() {
+            self.sftp_panel
+                .set_column_widths(drag.side, drag.start_widths);
+            cx.notify();
+        }
+    }
+
+    /// Left press on a pane's horizontal scrollbar. A press on the thumb starts
+    /// a thumb drag; a press on the bare track first jumps so the thumb is
+    /// centred on the pointer, then continues as a drag. Only local view state
+    /// and the table's [`ScrollHandle`] change; no Host call is made.
+    fn begin_sftp_scrollbar_drag(
+        &mut self,
+        side: SftpPane,
+        pointer_x: f32,
+        hit: &SftpScrollbarHit,
+        jump_to_pointer: bool,
+        handle: &ScrollHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if hit.max_offset_x <= 0.0 || hit.travel <= 0.0 {
+            return;
+        }
+        let mut thumb_left = hit.thumb_left;
+        if jump_to_pointer {
+            let new_left =
+                (pointer_x - hit.track_left - hit.thumb_width / 2.0).clamp(0.0, hit.travel);
+            thumb_left = hit.track_left + new_left;
+            let offset_x = -(new_left / hit.travel * hit.max_offset_x);
+            handle.set_offset(point(px(offset_x), px(0.0)));
+        }
+        self.sftp_panel.table_scroll_drag = Some(SftpScrollbarDrag {
+            side,
+            handle: handle.clone(),
+            start_pointer_x: pointer_x,
+            start_thumb_x: thumb_left,
+            track_left: hit.track_left,
+            travel: hit.travel,
+            max_offset_x: hit.max_offset_x,
+        });
+        cx.notify();
+    }
+
+    /// Capture-phase pointer move while the horizontal scrollbar thumb is
+    /// dragged: the tracked handle follows the pointer (clamped to the range).
+    fn on_sftp_scrollbar_drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.sftp_panel.table_scroll_drag.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        if ev.pressed_button != Some(MouseButton::Left) {
+            cx.notify();
+            return;
+        }
+        let offset_x = drag.offset_x_at(ev.position.x.as_f32());
+        drag.handle.set_offset(point(px(offset_x), px(0.0)));
+        self.sftp_panel.table_scroll_drag = Some(drag);
+        cx.notify();
+    }
+
+    /// Capture-phase left release: finish the horizontal scrollbar drag.
+    fn on_sftp_scrollbar_drag_end(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let Some(drag) = self.sftp_panel.table_scroll_drag.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        let offset_x = drag.offset_x_at(ev.position.x.as_f32());
+        drag.handle.set_offset(point(px(offset_x), px(0.0)));
+        cx.notify();
+    }
+
+    /// Invisible window pointer probe painted only while a column drag is in
+    /// flight (same pattern as `panel_drag_probe`): capture-phase listeners
+    /// follow moves/releases anywhere in the window, so dragging keeps working
+    /// when the pointer leaves the header or the pane.
+    fn sftp_column_drag_probe(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let entity_for_move = entity.clone();
+        let entity_for_up = entity;
+        gpui::canvas(
+            |_bounds, _window, _cx| {},
+            move |_bounds, _size, window, _cx| {
+                let entity = entity_for_move.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    entity.update(cx, |this, cx| this.on_sftp_column_drag_move(ev, cx));
+                });
+                let entity = entity_for_up.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    entity.update(cx, |this, cx| this.on_sftp_column_drag_end(ev, cx));
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// Handle a Phase-16 remote-operation entry point in the SFTP dock.
+    /// Rename and New Folder edit in place in the remote listing (Enter / blur
+    /// commits to the Host, Esc cancels); Delete opens the local destructive
+    /// confirmation; `RemoteEdit` dispatches the Host call immediately (the
+    /// Host downloads the selected file into the remote-edit temp path).
     fn handle_sftp_op(&mut self, op: SftpOp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_focus != Some(DockPanel::Sftp) {
+            self.focus_dock_panel(DockPanel::Sftp, cx);
+        }
+        let sftp = self.state().sftp.clone();
+        match op {
+            SftpOp::NewFolder => self.start_sftp_new_folder(&sftp, cx),
+            SftpOp::Rename => self.start_sftp_rename(&sftp, cx),
+            SftpOp::Delete => {
+                self.sftp_panel.open_delete_confirm(&sftp);
+                cx.notify();
+            }
+            SftpOp::RemoteEdit => {
+                let action =
+                    start_remote_edit_action(&sftp.local.path_text, &sftp.selected_path_text);
+                self.dispatch(action, window, cx);
+            }
+        }
+    }
+
+    /// Split-leaf variant of [`Self::handle_sftp_op`]: a split leaf has no dock
+    /// key routing, so its New Folder / Rename keep the in-window local prompt
+    /// dialog (the delete confirm and remote edit are identical).
+    fn handle_sftp_op_dialog(&mut self, op: SftpOp, window: &mut Window, cx: &mut Context<Self>) {
         if self.dock_focus != Some(DockPanel::Sftp) {
             self.focus_dock_panel(DockPanel::Sftp, cx);
         }
@@ -2975,6 +3894,56 @@ impl ShellView {
                 self.dispatch(action, window, cx);
             }
         }
+    }
+
+    /// Start renaming the Host-selected remote row in place. The draft is
+    /// seeded from the selected row's name with the whole name selected; the
+    /// Host call is only sent on Enter / blur.
+    fn start_sftp_rename(&mut self, sftp: &SftpView, cx: &mut Context<Self>) {
+        if self
+            .sftp_panel
+            .inline_edit
+            .as_ref()
+            .is_some_and(|edit| edit.pending)
+        {
+            return;
+        }
+        let Some((name, path)) = sftp_inline_rename_target(sftp) else {
+            return;
+        };
+        self.sftp_panel.close_row_menu();
+        self.sftp_panel.inline_edit =
+            Some(SftpInlineEdit::start_rename(&name, &path, &sftp.path_text));
+        *self.sftp_panel.inline_edit_bounds.borrow_mut() = None;
+        self.sftp_panel.inline_edit_refocus = false;
+        self.ime.set_accepts_text(false);
+        cx.notify();
+    }
+
+    /// Start a new-folder placeholder row in the remote listing. Nothing is
+    /// sent to the Host until the user confirms a valid name; Esc removes the
+    /// placeholder without creating anything.
+    fn start_sftp_new_folder(&mut self, sftp: &SftpView, cx: &mut Context<Self>) {
+        if !sftp.available {
+            return;
+        }
+        if self
+            .sftp_panel
+            .inline_edit
+            .as_ref()
+            .is_some_and(|edit| edit.pending)
+        {
+            return;
+        }
+        self.sftp_panel.close_row_menu();
+        self.sftp_panel.inline_edit = Some(SftpInlineEdit::start_new_folder(
+            sftp_tr("New Folder"),
+            &sftp.path_text,
+        ));
+        *self.sftp_panel.inline_edit_bounds.borrow_mut() = None;
+        self.sftp_panel.inline_edit_refocus = false;
+        self.ime.set_accepts_text(false);
+        cx.notify();
     }
 
     /// Give the Host the right focused-pane context before an SFTP tool click
@@ -3100,8 +4069,22 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let surface = scope.surface();
+        // A rejected / timed-out inline edit stays open: re-seat the dock's
+        // keyboard ownership so the next keys correct the draft (a blur click
+        // may have handed keyboard ownership to another control meanwhile).
+        if matches!(surface, SftpSurface::Dock)
+            && self.sftp_panel.inline_edit.is_some()
+            && self.sftp_panel.inline_edit_refocus
+        {
+            self.sftp_panel.inline_edit_refocus = false;
+            if self.dock_focus != Some(DockPanel::Sftp) {
+                self.dock_focus = Some(DockPanel::Sftp);
+                self.sftp_panel.focused_pane = SftpPane::Remote;
+                self.ime.set_accepts_text(false);
+            }
+        }
 
-        let body = div()
+        let mut body = div()
             .id(scope.id("sftp-panel-body"))
             .flex()
             .flex_col()
@@ -3120,6 +4103,13 @@ impl ShellView {
                     }
                 }),
             );
+        // Inline remote rename / new-folder: capture-phase outside-click
+        // commit probe. Registered before the pane's own capture listeners
+        // (horizontal scrollbar) so a press on those still blurs the editor
+        // first; it is inert while no inline edit is open.
+        if matches!(surface, SftpSurface::Dock) && self.sftp_panel.inline_edit.is_some() {
+            body = body.child(self.sftp_inline_edit_probe(cx));
+        }
 
         let gates = action_gates(&sftp);
         let (status_text, tone) = match surface {
@@ -3139,7 +4129,7 @@ impl ShellView {
             .flex_row()
             .items_center()
             .gap_1()
-            .h(px(26.0))
+            .h(px(30.0))
             .flex_none()
             .px_2()
             .border_b_1()
@@ -3202,7 +4192,7 @@ impl ShellView {
                 upload_selected_action(),
                 surface,
                 cx,
-                22.0,
+                26.0,
             ))
             .child(sftp_icon_action_button(
                 scope.id("sftp-download-selected"),
@@ -3214,7 +4204,7 @@ impl ShellView {
                 download_selected_action(&download_dir),
                 surface,
                 cx,
-                22.0,
+                26.0,
             ));
         // The dock toolbar keeps New Folder; a split leaf already shows its
         // own icon-only ops row below (same element ids must stay unique).
@@ -3244,19 +4234,35 @@ impl ShellView {
             // Local directory hidden: only the remote pane, filling the width
             // (Wide) or height (Stacked).
             body = body.child(
-                remote_pane(theme, &sftp, mode, remote_focused, &scope, cx)
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0(),
+                remote_pane(
+                    theme,
+                    &sftp,
+                    mode,
+                    remote_focused,
+                    &self.sftp_panel,
+                    &scope,
+                    cx,
+                )
+                .flex_1()
+                .min_w_0()
+                .min_h_0(),
             );
         } else if sftp.local.collapsed {
             if mode.is_stacked() {
                 body = body
                     .child(collapsed_local_column(theme, mode, &scope, cx))
                     .child(
-                        remote_pane(theme, &sftp, mode, remote_focused, &scope, cx)
-                            .flex_1()
-                            .min_h_0(),
+                        remote_pane(
+                            theme,
+                            &sftp,
+                            mode,
+                            remote_focused,
+                            &self.sftp_panel,
+                            &scope,
+                            cx,
+                        )
+                        .flex_1()
+                        .min_h_0(),
                     );
             } else {
                 body = body.child(
@@ -3268,24 +4274,48 @@ impl ShellView {
                         .min_w_0()
                         .child(collapsed_local_column(theme, mode, &scope, cx))
                         .child(
-                            remote_pane(theme, &sftp, mode, remote_focused, &scope, cx)
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0(),
+                            remote_pane(
+                                theme,
+                                &sftp,
+                                mode,
+                                remote_focused,
+                                &self.sftp_panel,
+                                &scope,
+                                cx,
+                            )
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0(),
                         ),
                 );
             }
         } else if mode.is_stacked() {
             body = body
                 .child(
-                    local_pane(theme, &sftp, mode, local_focused, &scope, cx)
-                        .flex_1()
-                        .min_h_0(),
+                    local_pane(
+                        theme,
+                        &sftp,
+                        mode,
+                        local_focused,
+                        &self.sftp_panel,
+                        &scope,
+                        cx,
+                    )
+                    .flex_1()
+                    .min_h_0(),
                 )
                 .child(
-                    remote_pane(theme, &sftp, mode, remote_focused, &scope, cx)
-                        .flex_1()
-                        .min_h_0(),
+                    remote_pane(
+                        theme,
+                        &sftp,
+                        mode,
+                        remote_focused,
+                        &self.sftp_panel,
+                        &scope,
+                        cx,
+                    )
+                    .flex_1()
+                    .min_h_0(),
                 );
         } else {
             body = body.child(
@@ -3296,50 +4326,74 @@ impl ShellView {
                     .min_h_0()
                     .min_w_0()
                     .child(
-                        local_pane(theme, &sftp, mode, local_focused, &scope, cx)
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0(),
+                        local_pane(
+                            theme,
+                            &sftp,
+                            mode,
+                            local_focused,
+                            &self.sftp_panel,
+                            &scope,
+                            cx,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0(),
                     )
                     .child(
-                        remote_pane(theme, &sftp, mode, remote_focused, &scope, cx)
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0(),
+                        remote_pane(
+                            theme,
+                            &sftp,
+                            mode,
+                            remote_focused,
+                            &self.sftp_panel,
+                            &scope,
+                            cx,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0(),
                     ),
             );
         }
 
         // The bottom strip is either the Host-projected remote-edit bar
         // (active session with Save/Cancel, or the loading indicator with the
-        // Host's loading_text) or the normal footer hint.
+        // Host's loading_text) or a problem hint (listing error / SFTP not
+        // ready). Routine selection summaries no longer take a row.
         let remote_edit = remote_edit_state(&sftp);
         let mut body = if matches!(remote_edit, RemoteEditState::Hidden) {
-            let hint = footer_hint(&sftp, &gates);
-            body.child(
-                div()
-                    .id(scope.id("sftp-footer"))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h(px(20.0))
-                    .flex_none()
-                    .w_full()
-                    .px_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .id(scope.id("sftp-footer-hint"))
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(10.0))
-                            .text_color(theme.text_muted)
-                            .aria_label(SharedString::from(hint.clone()))
-                            .child(SharedString::from(hint)),
-                    ),
-            )
+            // The bottom strip is reserved for a real problem (listing error
+            // or SFTP being unavailable). The routine selection summary is
+            // already covered by the pane headers and only wasted a row.
+            if !sftp.listing_error_text.trim().is_empty() || !sftp.available {
+                let hint = footer_hint(&sftp, &gates);
+                body.child(
+                    div()
+                        .id(scope.id("sftp-footer"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(px(24.0))
+                        .flex_none()
+                        .w_full()
+                        .px_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .id(scope.id("sftp-footer-hint"))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .aria_label(SharedString::from(hint.clone()))
+                                .child(SharedString::from(hint)),
+                        ),
+                )
+            } else {
+                body
+            }
         } else {
             body.child(remote_edit_bar(
                 theme,
@@ -3379,6 +4433,11 @@ impl ShellView {
                     .child(self.sftp_row_menu_layer(&sftp, &menu, theme, None, cx));
             }
         }
+        // Window pointer probe for column-boundary drags: its capture-phase
+        // listeners are inert unless a drag is in flight, and are always
+        // painted so a quick press/release is never missed. Invisible and
+        // hitbox-free, so it never covers the header handles.
+        body = body.child(self.sftp_column_drag_probe(cx));
         body
     }
 }
@@ -4562,10 +5621,14 @@ fn sftp_op_icon_button(
         gate.enabled,
         move |this, window, cx| {
             this.sftp_prepare_pointer(surface, None, window, cx);
-            this.handle_sftp_op(op, window, cx);
+            if matches!(surface, SftpSurface::Dock) {
+                this.handle_sftp_op(op, window, cx);
+            } else {
+                this.handle_sftp_op_dialog(op, window, cx);
+            }
         },
         cx,
-        22.0,
+        26.0,
     )
 }
 
@@ -4586,7 +5649,7 @@ fn remote_ops_row(
         .flex_row()
         .items_center()
         .gap_1()
-        .h(px(26.0))
+        .h(px(30.0))
         .flex_none()
         .w_full()
         .px_2()
@@ -4606,7 +5669,7 @@ fn remote_ops_row(
         open_properties_action(),
         surface,
         cx,
-        22.0,
+        26.0,
     ))
     .child(sftp_icon_action_button(
         scope.id("sftp-open-chmod"),
@@ -4618,7 +5681,7 @@ fn remote_ops_row(
         open_chmod_action(),
         surface,
         cx,
-        22.0,
+        26.0,
     ))
 }
 
@@ -4638,7 +5701,7 @@ fn remote_edit_bar(
         .flex_row()
         .items_center()
         .gap_2()
-        .h(px(26.0))
+        .h(px(30.0))
         .flex_none()
         .w_full()
         .px_2()
@@ -4649,7 +5712,7 @@ fn remote_edit_bar(
         RemoteEditState::Hidden => {}
         RemoteEditState::Loading(text) => {
             bar = bar
-                .child(icons::icon("refresh", 12.0, theme.caution))
+                .child(icons::icon("refresh", 14.0, theme.caution))
                 .child(
                     div()
                         .id(scope.id("sftp-remote-edit-loading"))
@@ -4684,7 +5747,7 @@ fn remote_edit_bar(
                 sftp_tr("Close remote edit and remove the local temp file.")
             });
             bar = bar
-                .child(icons::icon("edit", 12.0, theme.caution))
+                .child(icons::icon("edit", 14.0, theme.caution))
                 .child(
                     div()
                         .id(scope.id("sftp-remote-edit-text"))
@@ -4747,7 +5810,7 @@ fn collapsed_local_column(
     if mode.is_stacked() {
         strip = strip
             .flex_row()
-            .h(px(26.0))
+            .h(px(30.0))
             .w_full()
             .px_2()
             .border_b_1()
@@ -4755,7 +5818,7 @@ fn collapsed_local_column(
     } else {
         strip = strip
             .flex_col()
-            .w(px(30.0))
+            .w(px(34.0))
             .h_full()
             .pt_1()
             .border_r_1()
@@ -4777,18 +5840,18 @@ fn collapsed_local_column(
                 }
             },
             cx,
-            20.0,
+            24.0,
         ))
         .child(
             div()
                 .flex_none()
-                .text_size(px(10.0))
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(sftp_tr("Local files")),
         )
 }
 
-/// Compact 22 px icon button for pane toolbars.
+/// Compact 24 px icon button for pane toolbars.
 #[allow(clippy::too_many_arguments)]
 fn pane_icon_button(
     theme: &Theme,
@@ -4811,7 +5874,7 @@ fn pane_icon_button(
         action,
         scope.surface(),
         cx,
-        20.0,
+        24.0,
     )
 }
 
@@ -4851,7 +5914,7 @@ fn pane_header(
         .flex_row()
         .items_center()
         .gap_0p5()
-        .h(px(24.0))
+        .h(px(28.0))
         .flex_none()
         .w_full()
         .px_1()
@@ -5001,18 +6064,61 @@ fn pane_header(
     }
 }
 
-/// One clickable sortable column-header cell.
+/// Right-edge resize handle of one column header. Its 8 px hit area is
+/// centred on the boundary between this column and the next; a hover/active
+/// tint makes the grab target discoverable without adding permanent chrome.
+/// Pressing it never sorts and never selects a row.
+fn sftp_column_resize_handle(
+    theme: &Theme,
+    side: SftpPane,
+    column: SftpColumn,
+    dragging: bool,
+    scope: &SftpRenderScope,
+    cx: &mut Context<ShellView>,
+) -> Stateful<Div> {
+    div()
+        .id(scope.pane_id(side, &format!("-resize-{}", column.id())))
+        .role(Role::Button)
+        .aria_label(SharedString::from(sftp_tr("Resize column")))
+        .absolute()
+        .top(px(-2.0))
+        .bottom(px(-2.0))
+        .right(px(-6.0))
+        .w(px(8.0))
+        .rounded(px(2.0))
+        .cursor_col_resize()
+        .when(dragging, |el| el.bg(theme.accent.opacity(0.55)))
+        .when(!dragging, |el| {
+            el.hover(|style| style.bg(theme.accent.opacity(0.35)))
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                // Keep the press away from the sort-cell click and the pane
+                // focus handler; a double click on the grip does not re-arm.
+                cx.stop_propagation();
+                if ev.click_count > 1 {
+                    return;
+                }
+                this.begin_sftp_column_drag(side, column, ev, cx);
+            }),
+        )
+}
+
+/// One clickable sortable column-header cell with a right-edge resize handle.
+/// Pressing the label sorts exactly as before; pressing the handle starts a
+/// column drag (the handle stops propagation, so the sort listener never runs).
 #[allow(clippy::too_many_arguments)]
 fn sort_cell(
     theme: &Theme,
     side: SftpPane,
-    column: &'static str,
+    column: SftpColumn,
     label: &'static str,
     width: f32,
-    grow: bool,
     align_end: bool,
     active: bool,
     ascending: bool,
+    dragging: bool,
     scope: &SftpRenderScope,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
@@ -5029,47 +6135,51 @@ fn sort_cell(
     let text = format!("{}{arrow}", i18n::t(label));
     let aria = sftp_fmt("Sort by {0}", &[i18n::t(label)]);
     let base = div()
-        .id(scope.pane_id(side, &format!("-sort-{column}")))
+        .id(scope.pane_id(side, &format!("-sort-{}", column.id())))
         .role(Role::Button)
         .aria_label(SharedString::from(aria))
+        .relative()
         .flex()
         .flex_row()
         .items_center()
-        .h(px(18.0))
+        .h(px(22.0))
+        .w(px(width))
         .flex_none()
+        .min_w_0()
         .rounded(px(2.0))
         .cursor_pointer()
+        .when(align_end, |el| el.justify_end())
         .hover(|style| style.bg(theme.hover_bg))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _ev, window, cx| {
                 cx.stop_propagation();
                 this.sftp_prepare_pointer(surface, Some(side), window, cx);
-                this.dispatch(sort_action(side, column), window, cx);
+                this.dispatch(sort_action(side, column.id()), window, cx);
             }),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(if active {
+                    theme.text_secondary
+                } else {
+                    theme.text_muted
+                })
+                .child(SharedString::from(text)),
         );
-    let sized = if grow {
-        base.flex_1().min_w_0()
-    } else if align_end {
-        base.w(px(width)).justify_end()
-    } else {
-        base.w(px(width))
-    };
-    sized.child(
-        div()
-            .truncate()
-            .text_size(px(10.0))
-            .text_color(if active {
-                theme.text_secondary
-            } else {
-                theme.text_muted
-            })
-            .child(SharedString::from(text)),
-    )
+    base.child(sftp_column_resize_handle(
+        theme, side, column, dragging, scope, cx,
+    ))
 }
 
 /// Column headers for a pane. `show_permissions` is false on Windows local
-/// panes (the Host path separator is `\`), matching the Slint pane.
+/// panes (the Host path separator is `\`), matching the Slint pane. Every
+/// visible column uses the same local width the rows use, so the header
+/// boundary handles sit exactly on the row column boundaries.
+#[allow(clippy::too_many_arguments)]
 fn column_header(
     theme: &Theme,
     side: SftpPane,
@@ -5077,45 +6187,48 @@ fn column_header(
     sort_ascending: bool,
     show_permissions: bool,
     mode: SftpLayoutMode,
+    widths: &SftpColumnWidths,
+    dragging_column: Option<SftpColumn>,
     scope: &SftpRenderScope,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
-    let active = |column: &str| sort_column.trim().eq_ignore_ascii_case(column);
+    let active = |column: SftpColumn| sort_column.trim().eq_ignore_ascii_case(column.id());
+    let dragging = |column: SftpColumn| dragging_column == Some(column);
     let mut row = div()
         .id(scope.pane_id(side, "-columns"))
         .flex()
         .flex_row()
         .items_center()
-        .gap_1()
-        .h(px(18.0))
+        .gap(px(SFTP_COLUMN_GAP))
+        .h(px(SFTP_COLUMN_HEADER_HEIGHT))
         .flex_none()
         .w_full()
-        .px_1()
+        .px(px(SFTP_TABLE_INSET_X))
         .border_b_1()
         .border_color(theme.border)
         .child(sort_cell(
             theme,
             side,
-            "name",
+            SftpColumn::Name,
             "Name",
-            0.0,
-            true,
+            widths.name,
             false,
-            active("name"),
+            active(SftpColumn::Name),
             sort_ascending,
+            dragging(SftpColumn::Name),
             scope,
             cx,
         ))
         .child(sort_cell(
             theme,
             side,
-            "size",
+            SftpColumn::Size,
             "Size",
-            size_column_width(mode),
-            false,
+            widths.size,
             true,
-            active("size"),
+            active(SftpColumn::Size),
             sort_ascending,
+            dragging(SftpColumn::Size),
             scope,
             cx,
         ));
@@ -5123,13 +6236,13 @@ fn column_header(
         row = row.child(sort_cell(
             theme,
             side,
-            "modified",
+            SftpColumn::Modified,
             "Modified",
-            modified_column_width(),
+            widths.modified,
             false,
-            false,
-            active("modified"),
+            active(SftpColumn::Modified),
             sort_ascending,
+            dragging(SftpColumn::Modified),
             scope,
             cx,
         ));
@@ -5137,13 +6250,13 @@ fn column_header(
             row = row.child(sort_cell(
                 theme,
                 side,
-                "permissions",
+                SftpColumn::Permissions,
                 "Permissions",
-                permissions_column_width(),
+                widths.permissions,
                 false,
-                false,
-                active("permissions"),
+                active(SftpColumn::Permissions),
                 sort_ascending,
+                dragging(SftpColumn::Permissions),
                 scope,
                 cx,
             ));
@@ -5163,6 +6276,7 @@ fn file_row(
     selected: bool,
     show_permissions: bool,
     mode: SftpLayoutMode,
+    widths: &SftpColumnWidths,
     scope: &SftpRenderScope,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
@@ -5199,12 +6313,12 @@ fn file_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap_1()
+        .gap(px(SFTP_COLUMN_GAP))
         .w_full()
         .min_w_0()
-        .h(px(22.0))
+        .h(px(26.0))
         .flex_none()
-        .px_1()
+        .px(px(SFTP_TABLE_INSET_X))
         .rounded(px(3.0))
         .cursor_pointer()
         .when(selected, |el| el.bg(theme.accent_soft))
@@ -5242,40 +6356,52 @@ fn file_row(
             }),
         )
         .child(
+            // Name column: the icon and the name share the fixed Name width
+            // so the header boundary (and its drag handle) lines up with rows.
             div()
                 .flex_none()
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .size(px(14.0))
-                .child(icons::icon(
-                    icon_name,
-                    12.0,
-                    if selected {
-                        theme.accent
-                    } else {
-                        theme.text_secondary
-                    },
-                )),
-        )
-        .child(
-            div()
-                .flex_1()
+                .gap_1()
+                .w(px(widths.name))
                 .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(if row.is_parent {
-                    theme.text_secondary
-                } else {
-                    theme.text_primary
-                })
-                .child(SharedString::from(name)),
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(16.0))
+                        .child(icons::icon(
+                            icon_name,
+                            14.5,
+                            if selected {
+                                theme.accent
+                            } else {
+                                theme.text_secondary
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(if row.is_parent {
+                            theme.text_secondary
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(SharedString::from(name)),
+                ),
         );
     // The Size column is always present in the three layouts.
     entry = entry.child(
         div()
             .flex_none()
-            .w(px(size_column_width(mode)))
+            .w(px(widths.size))
             .flex()
             .flex_row()
             .justify_end()
@@ -5283,7 +6409,7 @@ fn file_row(
             .child(
                 div()
                     .truncate()
-                    .text_size(px(10.5))
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .child(SharedString::from(row.size_text.clone())),
             ),
@@ -5293,10 +6419,10 @@ fn file_row(
             .child(
                 div()
                     .flex_none()
-                    .w(px(modified_column_width()))
+                    .w(px(widths.modified))
                     .min_w_0()
                     .truncate()
-                    .text_size(px(10.5))
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .child(SharedString::from(row.modified_text.clone())),
             )
@@ -5304,16 +6430,219 @@ fn file_row(
                 el.child(
                     div()
                         .flex_none()
-                        .w(px(permissions_column_width()))
+                        .w(px(widths.permissions))
                         .min_w_0()
                         .truncate()
-                        .text_size(px(10.5))
+                        .text_size(px(12.0))
                         .text_color(theme.text_muted)
                         .child(SharedString::from(row.permissions_text.clone())),
                 )
             });
     }
     entry
+}
+
+/// One inline-edit row in the remote table: the Name column's label is
+/// replaced by a compact single-line input while the icon and the other
+/// columns keep the normal row geometry (so column widths / header alignment
+/// and the horizontal scroll stay untouched). No row select / open / drag
+/// handlers are attached; the input handles only its own right-click menu and
+/// stops left clicks from reaching the pane's blank-area handlers.
+#[allow(clippy::too_many_arguments)]
+fn sftp_inline_edit_row(
+    theme: &Theme,
+    side: SftpPane,
+    row_tag: &str,
+    row: Option<&FileRowData>,
+    edit: &SftpInlineEdit,
+    selected: bool,
+    show_permissions: bool,
+    mode: SftpLayoutMode,
+    widths: &SftpColumnWidths,
+    bounds: &Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+    scope: &SftpRenderScope,
+    cx: &mut Context<ShellView>,
+) -> Stateful<Div> {
+    let invalid = edit.error.is_some();
+    let text_color = if invalid {
+        theme.critical
+    } else {
+        theme.text_primary
+    };
+    let caret_color = if invalid {
+        theme.critical
+    } else {
+        theme.accent
+    };
+    let border_color = if invalid {
+        theme.critical
+    } else {
+        theme.focus_ring
+    };
+    let icon_name = match edit.kind {
+        SftpInlineKind::NewFolder => "folder",
+        SftpInlineKind::Rename => match row {
+            Some(row) if row.is_dir => "folder",
+            Some(row) if row.is_symlink => "link",
+            _ => "file",
+        },
+    };
+    let bounds_for_probe = bounds.clone();
+    let probe = gpui::canvas(
+        move |bounds, _window, _cx| {
+            *bounds_for_probe.borrow_mut() = Some(bounds);
+        },
+        |_bounds, _size, _window, _cx| {},
+    )
+    .absolute()
+    .left(px(0.0))
+    .top(px(0.0))
+    .w(px(0.0))
+    .h(px(0.0));
+    let text_el: AnyElement = text_edit::line_with_caret(
+        &edit.text,
+        edit.caret,
+        12.5,
+        text_color,
+        caret_color,
+        theme.accent.opacity(0.32),
+    )
+    .into_any_element();
+    let mut input = div()
+        .id(scope.pane_id(side, &format!("-inline-{row_tag}")))
+        .role(Role::TextInput)
+        .aria_label(SharedString::from(sftp_tr("Rename")))
+        .aria_value(SharedString::from(edit.text.clone()))
+        .relative()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_1()
+        .min_w_0()
+        .h(px(22.0))
+        .px_1()
+        .rounded(px(3.0))
+        .bg(theme.input_bg)
+        .border_1()
+        .border_color(border_color)
+        .when(edit.pending, |el| el.opacity(0.7))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.open_text_context_menu(
+                    crate::view::text_context_menu::TextMenuTarget::SftpPrompt,
+                    ev.position.x.as_f32(),
+                    ev.position.y.as_f32(),
+                    cx,
+                );
+            }),
+        )
+        .child(text_el)
+        .child(probe);
+    if let Some(error) = edit.error.as_ref() {
+        input = input.aria_description(SharedString::from(error.clone()));
+        input = accessibility::with_tooltip(input, SharedString::from(error.clone()), theme);
+    }
+    let mut entry = div()
+        .id(scope.pane_id(side, &format!("-inline-row-{row_tag}")))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(SFTP_COLUMN_GAP))
+        .w_full()
+        .min_w_0()
+        .h(px(26.0))
+        .flex_none()
+        .px(px(SFTP_TABLE_INSET_X))
+        .rounded(px(3.0))
+        .when(selected, |el| el.bg(theme.accent_soft))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .w(px(widths.name))
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(16.0))
+                        .child(icons::icon(icon_name, 14.5, theme.accent)),
+                )
+                .child(input),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(widths.size))
+                .flex()
+                .flex_row()
+                .justify_end()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(
+                            row.map(|row| row.size_text.clone()).unwrap_or_default(),
+                        )),
+                ),
+        );
+    if mode.shows_extra_columns() {
+        entry = entry
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(widths.modified))
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(
+                        row.map(|row| row.modified_text.clone()).unwrap_or_default(),
+                    )),
+            )
+            .when(show_permissions, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .w(px(widths.permissions))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(
+                            row.map(|row| row.permissions_text.clone())
+                                .unwrap_or_default(),
+                        )),
+                )
+            });
+    }
+    entry
+}
+
+/// Error hint under an inline-edit row (red, small); keeps the row's height.
+fn sftp_inline_error_line(theme: &Theme, error: &str) -> Div {
+    div()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .px(px(SFTP_TABLE_INSET_X))
+        .pb_1()
+        .text_size(px(11.5))
+        .text_color(theme.critical)
+        .child(SharedString::from(error.to_owned()))
 }
 
 /// Shared hint / error / empty block inside a pane body.
@@ -5350,18 +6679,18 @@ fn pane_state_block(
         block = block.child(
             div()
                 .flex_none()
-                .text_size(px(15.0))
+                .text_size(px(16.0))
                 .text_color(theme.text_secondary)
                 .child(icon_name),
         );
     } else if show_warning {
-        block = block.child(icons::icon("warning", 16.0, theme.critical));
+        block = block.child(icons::icon("warning", 18.0, theme.critical));
     }
     block = block.child(
         div()
             .w_full()
             .min_w_0()
-            .text_xs()
+            .text_size(px(12.5))
             .text_color(color)
             .child(SharedString::from(text.to_owned())),
     );
@@ -5380,6 +6709,175 @@ fn pane_state_block(
     block
 }
 
+/// Overlay horizontal scrollbar of one file table, painted with a canvas so
+/// the thumb geometry always uses the current frame's tracked offset / max
+/// offset (GPUI paints no scrollbar chrome itself). The thumb and the bare
+/// track are interactive through capture-phase window listeners; the canvas
+/// owns no hitbox, so row clicks outside the 10 px bar pass straight through.
+/// Like the terminal scrollbar, it only appears while the table overflows.
+fn sftp_horizontal_scrollbar(
+    theme: &Theme,
+    side: SftpPane,
+    handle: &ScrollHandle,
+    cx: &mut Context<ShellView>,
+) -> impl IntoElement {
+    let track_color = theme.text_muted.opacity(0.18);
+    let thumb_color = theme.text_muted.opacity(0.75);
+    let handle = handle.clone();
+    let entity = cx.entity();
+    let geometry: Rc<RefCell<Option<SftpScrollbarHit>>> = Rc::new(RefCell::new(None));
+    let geometry_for_paint = geometry.clone();
+    gpui::canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds, _size, window, _cx| {
+            let viewport_w = bounds.size.width.as_f32();
+            let max_offset_x = handle.max_offset().x.as_f32();
+            let offset_x = handle.offset().x.as_f32();
+            let track_left = bounds.origin.x.as_f32() + SFTP_SCROLLBAR_INSET;
+            let track_width = (viewport_w - SFTP_SCROLLBAR_INSET * 2.0).max(0.0);
+            let Some((thumb_left, thumb_width)) =
+                sftp_scrollbar_thumb(track_width, max_offset_x, offset_x)
+            else {
+                *geometry_for_paint.borrow_mut() = None;
+                return;
+            };
+            let track_top = bounds.origin.y.as_f32()
+                + (bounds.size.height.as_f32() - SFTP_SCROLLBAR_THICKNESS) / 2.0;
+            let track_bounds = Bounds::new(
+                point(px(track_left), px(track_top)),
+                size(px(track_width), px(SFTP_SCROLLBAR_THICKNESS)),
+            );
+            window.paint_quad(gpui::fill(track_bounds, track_color));
+            let thumb_bounds = Bounds::new(
+                point(px(track_left + thumb_left), px(track_top)),
+                size(px(thumb_width), px(SFTP_SCROLLBAR_THICKNESS)),
+            );
+            window.paint_quad(gpui::fill(thumb_bounds, thumb_color));
+            let travel = (track_width - thumb_width).max(0.0);
+            *geometry_for_paint.borrow_mut() = Some(SftpScrollbarHit {
+                track_left,
+                track_top,
+                track_width,
+                track_height: SFTP_SCROLLBAR_THICKNESS,
+                thumb_left: track_left + thumb_left,
+                thumb_width,
+                travel,
+                max_offset_x,
+            });
+
+            // Press on the thumb → drag it; press on the bare track → jump the
+            // thumb under the pointer first, then keep dragging. A press
+            // outside the bar is never consumed.
+            let entity_down = entity.clone();
+            let geometry_down = geometry_for_paint.clone();
+            let handle_down = handle.clone();
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                    return;
+                }
+                let Some(hit) = *geometry_down.borrow() else {
+                    return;
+                };
+                let x = ev.position.x.as_f32();
+                let y = ev.position.y.as_f32();
+                if x < hit.track_left
+                    || x > hit.track_left + hit.track_width
+                    || y < hit.track_top
+                    || y > hit.track_top + hit.track_height
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                let on_thumb = x >= hit.thumb_left && x <= hit.thumb_left + hit.thumb_width;
+                entity_down.update(cx, |this, cx| {
+                    this.begin_sftp_scrollbar_drag(side, x, &hit, !on_thumb, &handle_down, cx);
+                });
+            });
+            let entity_move = entity.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                entity_move.update(cx, |this, cx| this.on_sftp_scrollbar_drag_move(ev, cx));
+            });
+            let entity_up = entity.clone();
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                entity_up.update(cx, |this, cx| this.on_sftp_scrollbar_drag_end(ev, cx));
+            });
+        },
+    )
+    .absolute()
+    .left(px(0.0))
+    .right(px(0.0))
+    .bottom(px(0.0))
+    .h(px(SFTP_SCROLLBAR_HEIGHT))
+}
+
+/// Horizontally scrollable file table. The column header and the vertically
+/// scrollable row list share one fixed-width content column, so they scroll
+/// sideways together. The outer container only handles the x axis and the
+/// inner list only the y axis (`restrict_scroll_to_axis`), which means:
+/// * plain wheel → inner list scrolls the rows;
+/// * Shift + wheel, a tilt wheel or a horizontal trackpad gesture → outer
+///   container scrolls the header and rows sideways;
+/// * the overlay horizontal scrollbar (thumb drag / track click) drives the
+///   same tracked handle;
+/// * the content column is `max(table_width, viewport)`, so a table narrower
+///   than the pane still fills it (full-width row highlight) and a wider one
+///   gets a real horizontal scroll range.
+#[allow(clippy::too_many_arguments)]
+fn scrolling_table(
+    theme: &Theme,
+    scope: &SftpRenderScope,
+    side: SftpPane,
+    table_width: f32,
+    header: Stateful<Div>,
+    list: Stateful<Div>,
+    handle: &ScrollHandle,
+    cx: &mut Context<ShellView>,
+) -> impl IntoElement {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .id(scope.id(&format!("sftp-{}-scroll", side.id())))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(handle)
+                .child(
+                    div()
+                        .id(scope.id(&format!("sftp-{}-table", side.id())))
+                        .flex()
+                        .flex_col()
+                        // `flex_1` (not `h_full`) so the content column takes
+                        // exactly the scroll viewport's height without relying
+                        // on percentage-height resolution inside a flex item.
+                        .flex_1()
+                        .min_h_0()
+                        .w(px(table_width))
+                        .min_w_full()
+                        .child(header)
+                        .child(list),
+                ),
+        )
+        .child(sftp_horizontal_scrollbar(theme, side, handle, cx))
+}
+
 /// Local pane: header + sortable columns + scrollable rows (or error/empty
 /// state) + summary footer. `local_collapsed` is handled by the caller.
 fn local_pane(
@@ -5387,6 +6885,7 @@ fn local_pane(
     sftp: &SftpView,
     mode: SftpLayoutMode,
     pane_focused: bool,
+    panel: &SftpPanelState,
     scope: &SftpRenderScope,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
@@ -5395,6 +6894,13 @@ fn local_pane(
     let state = local_pane_state(local);
     let is_rows = matches!(state, LocalPaneState::Rows);
     let show_permissions = mode.shows_extra_columns() && local.path_separator != "\\";
+    let widths = panel.column_widths(SftpPane::Local);
+    let dragging_column = panel
+        .column_drag
+        .filter(|drag| drag.side == SftpPane::Local)
+        .map(|drag| drag.column);
+    let table_width = widths.total_width(mode, show_permissions);
+    let scroll_handle = panel.table_scroll_handle(&scope.prefix, SftpPane::Local);
 
     let mut pane = div()
         .id(scope.id("sftp-local-pane"))
@@ -5443,17 +6949,19 @@ fn local_pane(
             mode,
             scope,
             cx,
-        ))
-        .child(column_header(
-            theme,
-            SftpPane::Local,
-            &local.sort_column_text,
-            local.sort_ascending,
-            show_permissions,
-            mode,
-            scope,
-            cx,
         ));
+    let header = column_header(
+        theme,
+        SftpPane::Local,
+        &local.sort_column_text,
+        local.sort_ascending,
+        show_permissions,
+        mode,
+        &widths,
+        dragging_column,
+        scope,
+        cx,
+    );
 
     match state {
         LocalPaneState::Rows => {
@@ -5466,8 +6974,9 @@ fn local_pane(
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
-                .px_0p5()
-                .py_0p5()
+                .restrict_scroll_to_axis()
+                .pt_0p5()
+                .pb(px(SFTP_SCROLLBAR_HEIGHT))
                 .gap_0p5();
             for (index, row) in local.rows.iter().enumerate() {
                 let selected = row.selected || index as i32 == selected_index;
@@ -5479,15 +6988,25 @@ fn local_pane(
                     selected,
                     show_permissions,
                     mode,
+                    &widths,
                     scope,
                     cx,
                 ));
             }
-            pane = pane.child(list);
+            pane = pane.child(scrolling_table(
+                theme,
+                scope,
+                SftpPane::Local,
+                table_width,
+                header,
+                list,
+                &scroll_handle,
+                cx,
+            ));
         }
         LocalPaneState::Error { text, retryable } => {
             let full = format!("{} {text}", sftp_tr("Could not read the local directory:"));
-            pane = pane.child(pane_state_block(
+            pane = pane.child(header).child(pane_state_block(
                 theme,
                 "sftp-local-state",
                 &full,
@@ -5506,7 +7025,7 @@ fn local_pane(
             ));
         }
         LocalPaneState::Empty(text) => {
-            pane = pane.child(pane_state_block(
+            pane = pane.child(header).child(pane_state_block(
                 theme,
                 "sftp-local-state",
                 &text,
@@ -5519,7 +7038,7 @@ fn local_pane(
             ));
         }
         LocalPaneState::NotLoaded => {
-            pane = pane.child(pane_state_block(
+            pane = pane.child(header).child(pane_state_block(
                 theme,
                 "sftp-local-state",
                 sftp_tr("Local directory has not been loaded yet."),
@@ -5552,7 +7071,7 @@ fn local_pane(
                     .flex()
                     .flex_row()
                     .items_center()
-                    .h(px(16.0))
+                    .h(px(18.0))
                     .flex_none()
                     .w_full()
                     .px_1()
@@ -5562,7 +7081,7 @@ fn local_pane(
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(10.0))
+                            .text_size(px(11.5))
                             .text_color(theme.text_muted)
                             .aria_label(SharedString::from(summary.clone()))
                             .child(SharedString::from(summary)),
@@ -5580,13 +7099,39 @@ fn remote_pane(
     sftp: &SftpView,
     mode: SftpLayoutMode,
     pane_focused: bool,
+    panel: &SftpPanelState,
     scope: &SftpRenderScope,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
     let surface = scope.surface();
+    // Inline rename / new-folder editing is a dock-only interaction: split
+    // leaves keep rendering the plain Host rows.
+    let inline_edit = if matches!(surface, SftpSurface::Dock) {
+        panel.inline_edit.as_ref()
+    } else {
+        None
+    };
     let state = remote_pane_state(sftp);
+    // A new-folder placeholder must be visible even when the Host listing is
+    // empty (no real rows yet); the placeholder is local and never a Host row.
+    let state = if inline_edit.is_some()
+        && matches!(
+            state,
+            RemotePaneState::Empty(_) | RemotePaneState::Notice(_)
+        ) {
+        RemotePaneState::Rows
+    } else {
+        state
+    };
     let show_permissions = mode.shows_extra_columns();
     let drop_available = sftp.available;
+    let widths = panel.column_widths(SftpPane::Remote);
+    let dragging_column = panel
+        .column_drag
+        .filter(|drag| drag.side == SftpPane::Remote)
+        .map(|drag| drag.column);
+    let table_width = widths.total_width(mode, show_permissions);
+    let scroll_handle = panel.table_scroll_handle(&scope.prefix, SftpPane::Remote);
 
     let mut pane = div()
         .id(scope.id("sftp-remote-pane"))
@@ -5645,17 +7190,19 @@ fn remote_pane(
             mode,
             scope,
             cx,
-        ))
-        .child(column_header(
-            theme,
-            SftpPane::Remote,
-            &sftp.sort_column_text,
-            sftp.sort_ascending,
-            show_permissions,
-            mode,
-            scope,
-            cx,
         ));
+    let header = column_header(
+        theme,
+        SftpPane::Remote,
+        &sftp.sort_column_text,
+        sftp.sort_ascending,
+        show_permissions,
+        mode,
+        &widths,
+        dragging_column,
+        scope,
+        cx,
+    );
 
     match &state {
         RemotePaneState::Rows => {
@@ -5667,56 +7214,171 @@ fn remote_pane(
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
-                .px_0p5()
-                .py_0p5()
+                .restrict_scroll_to_axis()
+                .pt_0p5()
+                .pb(px(SFTP_SCROLLBAR_HEIGHT))
                 .gap_0p5();
+            let new_folder = inline_edit.filter(|edit| {
+                edit.kind == SftpInlineKind::NewFolder && edit.remote_dir == sftp.path_text
+            });
+            let mut placeholder_added = false;
+            if let Some(edit) = new_folder {
+                if !sftp.rows.iter().any(|row| row.is_parent) {
+                    list = list.child(sftp_inline_edit_row(
+                        theme,
+                        SftpPane::Remote,
+                        "new-folder",
+                        None,
+                        edit,
+                        false,
+                        show_permissions,
+                        mode,
+                        &widths,
+                        &panel.inline_edit_bounds,
+                        scope,
+                        cx,
+                    ));
+                    if let Some(error) = edit.error.as_ref() {
+                        list = list.child(sftp_inline_error_line(theme, error));
+                    }
+                    placeholder_added = true;
+                }
+            }
             for (index, row) in sftp.rows.iter().enumerate() {
                 let selected = row.selected || index as i32 == sftp.selected_index;
-                let mut entry = file_row(
-                    theme,
-                    SftpPane::Remote,
-                    index,
-                    row,
-                    selected,
-                    show_permissions,
-                    mode,
-                    scope,
-                    cx,
-                );
-                // Dropping OS files on a real directory row uploads into that
-                // directory; the row index is the Host's visible-row index.
-                if row.is_dir && !row.is_parent {
-                    let row_index = index as i32;
-                    entry = entry.on_drop(cx.listener(
-                        move |this, paths: &ExternalPaths, window, cx| {
-                            cx.stop_propagation();
-                            if !drop_available {
-                                return;
-                            }
-                            let paths: Vec<String> = paths
-                                .paths()
-                                .iter()
-                                .map(|path| path.to_string_lossy().into_owned())
-                                .collect();
-                            if paths.is_empty() {
-                                return;
-                            }
-                            this.sftp_prepare_pointer(surface, Some(SftpPane::Remote), window, cx);
-                            this.dispatch(
-                                drop_external_on_remote_action(row_index, paths),
-                                window,
-                                cx,
-                            );
-                        },
+                let editing = inline_edit.filter(|edit| {
+                    edit.kind == SftpInlineKind::Rename
+                        && !row.is_parent
+                        && edit.target_path == row.path_text
+                });
+                if let Some(edit) = editing {
+                    // Rename in place: the row's label becomes the input and
+                    // none of the row's select / open / drag handlers apply.
+                    list = list.child(sftp_inline_edit_row(
+                        theme,
+                        SftpPane::Remote,
+                        &format!("row-{index}"),
+                        Some(row),
+                        edit,
+                        selected,
+                        show_permissions,
+                        mode,
+                        &widths,
+                        &panel.inline_edit_bounds,
+                        scope,
+                        cx,
                     ));
+                    if let Some(error) = edit.error.as_ref() {
+                        list = list.child(sftp_inline_error_line(theme, error));
+                    }
+                } else {
+                    let mut entry = file_row(
+                        theme,
+                        SftpPane::Remote,
+                        index,
+                        row,
+                        selected,
+                        show_permissions,
+                        mode,
+                        &widths,
+                        scope,
+                        cx,
+                    );
+                    // Dropping OS files on a real directory row uploads into
+                    // that directory; the row index is the Host's visible-row
+                    // index.
+                    if row.is_dir && !row.is_parent {
+                        let row_index = index as i32;
+                        entry = entry.on_drop(cx.listener(
+                            move |this, paths: &ExternalPaths, window, cx| {
+                                cx.stop_propagation();
+                                if !drop_available {
+                                    return;
+                                }
+                                let paths: Vec<String> = paths
+                                    .paths()
+                                    .iter()
+                                    .map(|path| path.to_string_lossy().into_owned())
+                                    .collect();
+                                if paths.is_empty() {
+                                    return;
+                                }
+                                this.sftp_prepare_pointer(
+                                    surface,
+                                    Some(SftpPane::Remote),
+                                    window,
+                                    cx,
+                                );
+                                this.dispatch(
+                                    drop_external_on_remote_action(row_index, paths),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ));
+                    }
+                    list = list.child(entry);
                 }
-                list = list.child(entry);
+                // The new-folder placeholder sits right below the synthetic
+                // parent row (or at the top when there is no parent row).
+                if let Some(edit) = new_folder {
+                    if !placeholder_added && row.is_parent {
+                        list = list.child(sftp_inline_edit_row(
+                            theme,
+                            SftpPane::Remote,
+                            "new-folder",
+                            None,
+                            edit,
+                            false,
+                            show_permissions,
+                            mode,
+                            &widths,
+                            &panel.inline_edit_bounds,
+                            scope,
+                            cx,
+                        ));
+                        if let Some(error) = edit.error.as_ref() {
+                            list = list.child(sftp_inline_error_line(theme, error));
+                        }
+                        placeholder_added = true;
+                    }
+                }
             }
-            pane = pane.child(list);
+            if let Some(edit) = new_folder {
+                if !placeholder_added {
+                    list = list.child(sftp_inline_edit_row(
+                        theme,
+                        SftpPane::Remote,
+                        "new-folder",
+                        None,
+                        edit,
+                        false,
+                        show_permissions,
+                        mode,
+                        &widths,
+                        &panel.inline_edit_bounds,
+                        scope,
+                        cx,
+                    ));
+                    if let Some(error) = edit.error.as_ref() {
+                        list = list.child(sftp_inline_error_line(theme, error));
+                    }
+                }
+            }
+            pane = pane.child(scrolling_table(
+                theme,
+                scope,
+                SftpPane::Remote,
+                table_width,
+                header,
+                list,
+                &scroll_handle,
+                cx,
+            ));
         }
         RemotePaneState::Loading(text) => {
             let glyph = spinner_glyph(sftp.spinner_phase);
-            pane = pane.child(pane_state_block(
+            pane = pane.child(header).child(pane_state_block(
                 theme,
                 "sftp-remote-state",
                 text,
@@ -5729,7 +7391,7 @@ fn remote_pane(
             ));
         }
         RemotePaneState::Error(text) => {
-            pane = pane.child(pane_state_block(
+            pane = pane.child(header).child(pane_state_block(
                 theme,
                 "sftp-remote-state",
                 text,
@@ -5751,7 +7413,7 @@ fn remote_pane(
             } else {
                 SftpStatusTone::Idle
             };
-            pane = pane.child(pane_state_block(
+            pane = pane.child(header).child(pane_state_block(
                 theme,
                 "sftp-remote-state",
                 text,
@@ -5798,7 +7460,7 @@ fn remote_pane(
                     .flex()
                     .flex_row()
                     .items_center()
-                    .h(px(16.0))
+                    .h(px(18.0))
                     .flex_none()
                     .w_full()
                     .px_1()
@@ -5808,7 +7470,7 @@ fn remote_pane(
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(10.0))
+                            .text_size(px(11.5))
                             .text_color(theme.text_muted)
                             .aria_label(SharedString::from(summary.clone()))
                             .child(SharedString::from(summary)),
@@ -5832,6 +7494,311 @@ impl ShellView {
         self.state().sftp.subdialog_visible() || self.sftp_panel.local_dialog_visible()
     }
 
+    // ---- Inline remote rename / new-folder placeholder ---------------------
+
+    fn sftp_inline_append(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(edit) = self.sftp_panel.inline_edit.as_mut() else {
+            return;
+        };
+        let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if cleaned.is_empty() {
+            return;
+        }
+        if text_edit::insert(&mut edit.text, &mut edit.caret, &cleaned) {
+            edit.revalidate();
+            cx.notify();
+        }
+    }
+
+    fn sftp_inline_backspace(&mut self, cx: &mut Context<Self>) {
+        if let Some(edit) = self.sftp_panel.inline_edit.as_mut() {
+            if text_edit::backspace(&mut edit.text, &mut edit.caret) {
+                edit.revalidate();
+                cx.notify();
+            }
+        }
+    }
+
+    fn sftp_inline_delete(&mut self, cx: &mut Context<Self>) {
+        if let Some(edit) = self.sftp_panel.inline_edit.as_mut() {
+            if text_edit::delete(&mut edit.text, &mut edit.caret) {
+                edit.revalidate();
+                cx.notify();
+            }
+        }
+    }
+
+    fn sftp_inline_move(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
+        if let Some(edit) = self.sftp_panel.inline_edit.as_mut() {
+            if text_edit::move_caret(&edit.text, &mut edit.caret, motion, extend) {
+                cx.notify();
+            }
+        }
+    }
+
+    fn sftp_inline_select_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(edit) = self.sftp_panel.inline_edit.as_mut() {
+            if text_edit::select_all(&edit.text, &mut edit.caret) {
+                cx.notify();
+            }
+        }
+    }
+
+    fn sftp_inline_cut(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let edit = self.sftp_panel.inline_edit.as_mut()?;
+        let cut = text_edit::cut(&mut edit.text, &mut edit.caret)?;
+        edit.revalidate();
+        cx.notify();
+        Some(cut)
+    }
+
+    /// Esc: drop the draft / placeholder without any Host call. For a rename
+    /// the Host-projected row stays as it was; for a new folder nothing is
+    /// created.
+    fn cancel_sftp_inline_edit(&mut self, cx: &mut Context<Self>) {
+        if self.sftp_panel.inline_edit.take().is_some() {
+            *self.sftp_panel.inline_edit_bounds.borrow_mut() = None;
+            cx.notify();
+        }
+    }
+
+    /// Commit the inline draft: returns `true` when the editor closed or the
+    /// Host call was dispatched, `false` when the draft is invalid (red field
+    /// + tooltip, editor stays open).
+    fn try_commit_sftp_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(edit) = self.sftp_panel.inline_edit.as_mut() else {
+            return true;
+        };
+        if edit.pending {
+            return true;
+        }
+        match edit.decide_commit() {
+            SftpInlineCommit::Invalid(_) => {
+                cx.notify();
+                false
+            }
+            SftpInlineCommit::Unchanged => {
+                self.cancel_sftp_inline_edit(cx);
+                true
+            }
+            SftpInlineCommit::Submit {
+                kind,
+                name,
+                target_path,
+                remote_dir,
+            } => {
+                let sftp = self.state.sftp.clone();
+                // The Host resolves relative names against the *current* remote
+                // directory. If it changed while the draft was open (e.g. a
+                // background navigation), never create / rename in the wrong
+                // directory: drop the draft instead.
+                if sftp.path_text != remote_dir {
+                    self.cancel_sftp_inline_edit(cx);
+                    return true;
+                }
+                let status_text = self.state.status.status_text.clone();
+                if let Some(edit) = self.sftp_panel.inline_edit.as_mut() {
+                    edit.begin_host_commit(&status_text, Instant::now());
+                }
+                let action = match kind {
+                    SftpInlineKind::NewFolder => {
+                        create_directory_action(&sftp.local.path_text, &remote_dir, &name)
+                    }
+                    SftpInlineKind::Rename => {
+                        rename_selected_action(&sftp.local.path_text, &target_path, &name)
+                    }
+                };
+                self.dispatch(action, window, cx);
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    /// Capture-phase mouse-down outside the inline SFTP field: commit on blur.
+    /// An invalid draft keeps editing and swallows the click; a pending Host
+    /// call leaves the click to its owner.
+    fn on_sftp_inline_outside_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        bounds: &Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.sftp_panel.inline_edit.as_ref() else {
+            return;
+        };
+        // The text-field context menu (opened from the inline field) owns its
+        // own clicks: clicking a menu row must not blur-commit the draft.
+        if self.text_menu.is_open() {
+            return;
+        }
+        let Some(bounds) = *bounds.borrow() else {
+            return;
+        };
+        if bounds.contains(&ev.position) {
+            // Clicking the field itself keeps (or restores) SFTP dock keyboard
+            // ownership: an earlier outside click may have handed it away.
+            if self.dock_focus != Some(DockPanel::Sftp)
+                || self.sftp_panel.focused_pane != SftpPane::Remote
+            {
+                self.dock_focus = Some(DockPanel::Sftp);
+                self.sftp_panel.focused_pane = SftpPane::Remote;
+                self.ime.set_accepts_text(false);
+                cx.notify();
+            }
+            return;
+        }
+        if edit.pending {
+            return;
+        }
+        if !self.try_commit_sftp_inline_edit(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Window-level capture listener registered while the inline SFTP editor
+    /// is open (dock only). Inert otherwise.
+    fn sftp_inline_edit_probe(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let bounds = self.sftp_panel.inline_edit_bounds.clone();
+        gpui::canvas(
+            |_bounds, _window, _cx| {},
+            move |_bounds, _size, window, _cx| {
+                let entity = entity.clone();
+                let bounds = bounds.clone();
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    entity.update(cx, |this, cx| {
+                        this.on_sftp_inline_outside_mouse_down(ev, &bounds, window, cx);
+                    });
+                });
+            },
+        )
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .w(px(0.0))
+        .h(px(0.0))
+    }
+
+    /// Keys while the SFTP inline rename / new-folder field is active: typing,
+    /// paste, caret/selection edits, Enter / Tab (commit), Esc (cancel). Every
+    /// key is consumed so nothing leaks to the rows / terminal.
+    fn handle_sftp_inline_edit_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(edit) = self.sftp_panel.inline_edit.as_ref() else {
+            return false;
+        };
+        if edit.pending {
+            return true;
+        }
+        let keystroke = &ev.keystroke;
+        let modifiers = keystroke.modifiers;
+        if let Some(text) = quick_connect_prefer_text(
+            ev.prefer_character_input,
+            modifiers.control,
+            modifiers.alt,
+            keystroke.key_char.as_deref(),
+        ) {
+            if let Some(text) = text {
+                self.sftp_inline_append(text, cx);
+            }
+            return true;
+        }
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            if modifiers.control && !modifiers.alt && !modifiers.platform {
+                let letter = |target: char| {
+                    let target = target.to_string();
+                    keystroke.key.eq_ignore_ascii_case(&target)
+                        || keystroke
+                            .key_char
+                            .as_deref()
+                            .is_some_and(|ch| ch.eq_ignore_ascii_case(&target))
+                };
+                let motion = match keystroke.key.as_str() {
+                    "left" | "arrowleft" | "arrow_left" => Some(Motion::WordLeft),
+                    "right" | "arrowright" | "arrow_right" => Some(Motion::WordRight),
+                    "home" => Some(Motion::Home),
+                    "end" => Some(Motion::End),
+                    _ => None,
+                };
+                if let Some(motion) = motion {
+                    self.sftp_inline_move(motion, modifiers.shift, cx);
+                    return true;
+                }
+                if letter('v') {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.sftp_inline_append(&text, cx);
+                    }
+                    return true;
+                }
+                if letter('a') {
+                    self.sftp_inline_select_all(cx);
+                    return true;
+                }
+                if letter('c') {
+                    if let Some(text) = self
+                        .sftp_panel
+                        .inline_edit
+                        .as_ref()
+                        .and_then(|edit| edit.caret.selection(&edit.text))
+                        .map(str::to_owned)
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    return true;
+                }
+                if letter('x') {
+                    if let Some(text) = self.sftp_inline_cut(cx) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    return true;
+                }
+            }
+            return true;
+        }
+        match keystroke.key.as_str() {
+            "escape" | "esc" => self.cancel_sftp_inline_edit(cx),
+            "enter" | "return" | "tab" => {
+                self.try_commit_sftp_inline_edit(window, cx);
+            }
+            "backspace" | "bs" => self.sftp_inline_backspace(cx),
+            "delete" | "del" => self.sftp_inline_delete(cx),
+            "left" | "arrowleft" | "arrow_left" | "right" | "arrowright" | "arrow_right"
+            | "home" | "end" => {
+                let motion = match keystroke.key.as_str() {
+                    "left" | "arrowleft" | "arrow_left" => Motion::Left,
+                    "right" | "arrowright" | "arrow_right" => Motion::Right,
+                    "home" => Motion::Home,
+                    _ => Motion::End,
+                };
+                self.sftp_inline_move(motion, modifiers.shift, cx);
+            }
+            "space" => self.sftp_inline_append(" ", cx),
+            "up" | "arrowup" | "arrow_up" | "down" | "arrowdown" | "arrow_down" => {}
+            _ => {
+                if let Some(text) = keystroke
+                    .key_char
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                {
+                    self.sftp_inline_append(text, cx);
+                } else if keystroke.key.chars().count() == 1 {
+                    let text = keystroke.key.clone();
+                    self.sftp_inline_append(&text, cx);
+                }
+            }
+        }
+        true
+    }
+
     /// Keyboard routing while the SFTP dock owns the keyboard.
     ///
     /// Arrow Up/Down select the next/previous real row in the focused pane
@@ -5849,6 +7816,19 @@ impl ShellView {
         if self.dock_focus != Some(DockPanel::Sftp) {
             return false;
         }
+        // A column-boundary drag or horizontal scrollbar drag owns the
+        // keyboard until it is released: Esc cancels it (restoring the
+        // press-time widths for a column drag); every other key is swallowed
+        // so nothing reaches the rows or the terminal behind.
+        if self.sftp_panel.column_drag.is_some() || self.sftp_panel.table_scroll_drag.is_some() {
+            if matches!(ev.keystroke.key.as_str(), "escape" | "esc") {
+                self.cancel_sftp_column_drag(cx);
+                if self.sftp_panel.table_scroll_drag.take().is_some() {
+                    cx.notify();
+                }
+            }
+            return true;
+        }
         // Row context menu: it owns the keyboard while open. Esc only closes
         // the menu (the dock keeps focus); every other key is swallowed so
         // nothing reaches the rows or the terminal behind.
@@ -5857,6 +7837,12 @@ impl ShellView {
                 self.sftp_panel.close_row_menu();
                 cx.notify();
             }
+            return true;
+        }
+        // Inline remote rename / new-folder placeholder owns the keyboard
+        // while active (above the row navigation below).
+        if self.sftp_panel.inline_edit.is_some() {
+            self.handle_sftp_inline_edit_key(ev, window, cx);
             return true;
         }
         let sftp = self.state().sftp.clone();
@@ -6849,6 +8835,15 @@ impl SftpPanelState {
     /// Rename prompt value (no prompt open => every row disabled).
     #[must_use]
     pub(crate) fn text_menu_caps_prompt(&self) -> crate::view::text_context_menu::TextMenuCaps {
+        if let Some(edit) = self.inline_edit.as_ref() {
+            return crate::view::text_context_menu::TextMenuCaps {
+                has_selection: edit.caret.has_selection(),
+                has_text: !edit.text.is_empty(),
+                editable: !edit.pending,
+                masked: false,
+                paste_available: false,
+            };
+        }
         let SftpLocalDialog::Prompt { value, .. } = &self.local_dialog else {
             return crate::view::text_context_menu::TextMenuCaps::default();
         };
@@ -6993,7 +8988,7 @@ fn chmod_overlay(
         .child(
             div()
                 .flex_none()
-                .text_size(px(10.5))
+                .text_size(px(12.0))
                 .font_family("Consolas")
                 .text_color(theme.text_muted)
                 .child(SharedString::from(symbolic)),
@@ -7031,7 +9026,7 @@ fn chmod_overlay(
         )
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(sftp_tr(
                     "The current permission mode is three octal digits (0-7), for example 755.",
@@ -7058,7 +9053,7 @@ fn chmod_overlay(
                 .gap_1()
                 .w_full()
                 .min_w_0()
-                .child(icons::icon("warning", 13.0, theme.critical))
+                .child(icons::icon("warning", 14.0, theme.critical))
                 .child(
                     div()
                         .flex_1()
@@ -7279,7 +9274,7 @@ fn local_error_line(theme: &Theme, error: &'static str) -> Div {
         .gap_1()
         .w_full()
         .min_w_0()
-        .child(icons::icon("warning", 13.0, theme.critical))
+        .child(icons::icon("warning", 14.0, theme.critical))
         .child(
             div()
                 .flex_1()
@@ -7347,7 +9342,7 @@ fn local_prompt_overlay(
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .text_color(theme.text_muted)
                         .child(sftp_tr("Rename target")),
                 )
@@ -7366,7 +9361,7 @@ fn local_prompt_overlay(
                         .w_full()
                         .min_w_0()
                         .whitespace_normal()
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .font_family("Consolas")
                         .text_color(theme.text_secondary)
                         .child(SharedString::from(path.to_owned())),
@@ -7384,7 +9379,7 @@ fn local_prompt_overlay(
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .text_color(theme.text_muted)
                         .child(sftp_tr("Current remote directory:")),
                 )
@@ -7393,7 +9388,7 @@ fn local_prompt_overlay(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .font_family("Consolas")
                         .text_color(theme.text_secondary)
                         .child(SharedString::from(remote_dir.trim().to_owned())),
@@ -7475,7 +9470,7 @@ fn local_prompt_overlay(
             .w_full()
             .min_w_0()
             .whitespace_normal()
-            .text_size(px(10.5))
+            .text_size(px(12.0))
             .text_color(theme.text_muted)
             .child(SharedString::from(hint.to_owned())),
     );
@@ -7604,7 +9599,7 @@ fn delete_confirm_overlay(
         if paths.is_empty() {
             list = list.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .child("—"),
             );
@@ -7616,7 +9611,7 @@ fn delete_confirm_overlay(
                         .w_full()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .font_family("Consolas")
                         .text_color(theme.text_primary)
                         .aria_label(SharedString::from(path.clone()))
@@ -7632,7 +9627,7 @@ fn delete_confirm_overlay(
                 .w_full()
                 .min_w_0()
                 .whitespace_normal()
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .font_family("Consolas")
                 .text_color(theme.text_secondary)
                 .child(SharedString::from(path.to_owned())),
@@ -7774,7 +9769,7 @@ fn conflict_overlay(
     if conflict.paths.is_empty() {
         paths = paths.child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .font_family("Consolas")
                 .text_color(theme.text_secondary)
                 .child(SharedString::from(conflict.paths_text.clone())),
@@ -7787,7 +9782,7 @@ fn conflict_overlay(
                     .w_full()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .font_family("Consolas")
                     .text_color(theme.text_primary)
                     .aria_label(SharedString::from(path.clone()))
@@ -7824,13 +9819,13 @@ fn conflict_overlay(
                 .gap_1()
                 .w_full()
                 .min_w_0()
-                .child(icons::icon("sync", 13.0, theme.text_secondary))
+                .child(icons::icon("sync", 14.0, theme.text_secondary))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .whitespace_normal()
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .font_family("Consolas")
                         .text_color(theme.text_secondary)
                         .child(SharedString::from(route)),
@@ -7848,7 +9843,7 @@ fn conflict_overlay(
                 .w_full()
                 .min_w_0()
                 .whitespace_normal()
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(i18n::t(
                     "Overwrite replaces, Rename keeps both, Skip leaves them as-is.",
@@ -8509,12 +10504,135 @@ mod tests {
         assert!(!compact.shows_crumbs());
         let stacked = SftpLayoutMode::Stacked;
         assert!(stacked.is_stacked());
-        // Column widths line up between the header and rows.
-        assert_eq!(size_column_width(wide), 58.0);
-        assert_eq!(size_column_width(compact), 46.0);
-        assert_eq!(size_column_width(stacked), 46.0);
-        assert_eq!(modified_column_width(), 96.0);
-        assert_eq!(permissions_column_width(), 48.0);
+        // The local column widths feed both the header and the rows; the
+        // total width is the visible columns plus gaps and both insets.
+        let widths = SftpColumnWidths::DEFAULT;
+        assert_eq!(widths.total_width(wide, true), 414.0);
+        assert_eq!(widths.total_width(wide, false), 320.0);
+        assert_eq!(widths.total_width(compact, true), 202.0);
+        assert_eq!(widths.total_width(stacked, false), 202.0);
+    }
+
+    #[test]
+    fn column_resize_clamps_each_column_and_keeps_the_others() {
+        let start = SftpColumnWidths::DEFAULT;
+        // Dragging the Name boundary right widens Name only; the delta is
+        // measured from the press-time snapshot, so repeated moves are stable.
+        let drag = SftpColumnDrag::new(SftpPane::Remote, SftpColumn::Name, 300.0, start);
+        let widened = drag.widths_at(340.0);
+        assert_eq!(widened.name, start.name + 40.0);
+        assert_eq!(widened.size, start.size);
+        assert_eq!(widened.modified, start.modified);
+        assert_eq!(widened.permissions, start.permissions);
+        assert_eq!(drag.widths_at(340.0), widened);
+        assert_eq!(drag.widths_at(300.0), start);
+
+        // Dragging left clamps at the column minimum instead of collapsing.
+        let narrow = drag.widths_at(-10_000.0);
+        assert_eq!(narrow.name, SftpColumn::Name.min_width());
+        assert_eq!(narrow.size, start.size);
+
+        // Dragging right clamps at the column maximum.
+        let huge = drag.widths_at(10_000.0);
+        assert_eq!(huge.name, SftpColumn::Name.max_width());
+
+        // Each column has its own boundary and its own clamp range.
+        let size_drag = SftpColumnDrag::new(SftpPane::Local, SftpColumn::Size, 100.0, start);
+        let size_wide = size_drag.widths_at(400.0);
+        assert_eq!(size_wide.size, SftpColumn::Size.max_width());
+        assert_eq!(size_wide.name, start.name);
+        let modified_drag =
+            SftpColumnDrag::new(SftpPane::Remote, SftpColumn::Modified, 100.0, start);
+        assert_eq!(
+            modified_drag.widths_at(90.0).modified,
+            SftpColumn::Modified.min_width()
+        );
+        let permissions_drag =
+            SftpColumnDrag::new(SftpPane::Remote, SftpColumn::Permissions, 100.0, start);
+        let wider = permissions_drag.widths_at(130.0);
+        assert_eq!(wider.permissions, start.permissions + 30.0);
+        assert!(
+            wider.total_width(SftpLayoutMode::Wide, true)
+                > start.total_width(SftpLayoutMode::Wide, true)
+        );
+
+        // Non-finite deltas never corrupt the stored widths.
+        let mut widths = start;
+        assert_eq!(widths.set(SftpColumn::Name, f32::NAN), start.name);
+        assert_eq!(drag.widths_at(f32::INFINITY), start);
+
+        // Per-side storage in SftpPanelState is independent and survives a
+        // new projection (it is local state, not Host state).
+        let mut panel = SftpPanelState::default();
+        panel.set_column_widths(SftpPane::Local, widened);
+        assert_eq!(panel.column_widths(SftpPane::Local), widened);
+        assert_eq!(panel.column_widths(SftpPane::Remote), start);
+        panel.column_drag = Some(drag);
+        panel.column_drag = None;
+        assert_eq!(panel.column_widths(SftpPane::Local), widened);
+    }
+
+    #[test]
+    fn horizontal_scrollbar_thumb_only_exists_while_the_table_overflows() {
+        // No overflow: nothing to draw or drag.
+        assert_eq!(sftp_scrollbar_thumb(400.0, 0.0, 0.0), None);
+        assert_eq!(sftp_scrollbar_thumb(0.0, 100.0, 0.0), None);
+        assert_eq!(sftp_scrollbar_thumb(f32::NAN, 100.0, 0.0), None);
+        assert_eq!(sftp_scrollbar_thumb(400.0, f32::INFINITY, 0.0), None);
+
+        // 400 px viewport over 800 px content: thumb is half the track, at the
+        // left edge when unscrolled and at the far right at max offset.
+        let (left, thumb) = sftp_scrollbar_thumb(400.0, 400.0, 0.0).unwrap();
+        assert_eq!((left, thumb), (0.0, 200.0));
+        let (left, thumb) = sftp_scrollbar_thumb(400.0, 400.0, -400.0).unwrap();
+        assert_eq!((left, thumb), (200.0, 200.0));
+        let (left, _) = sftp_scrollbar_thumb(400.0, 400.0, -200.0).unwrap();
+        assert_eq!(left, 100.0);
+        // Out-of-range offsets clamp to the track.
+        assert_eq!(
+            sftp_scrollbar_thumb(400.0, 400.0, -10_000.0).unwrap().0,
+            200.0
+        );
+        assert_eq!(sftp_scrollbar_thumb(400.0, 400.0, 50.0).unwrap().0, 0.0);
+
+        // A very wide table keeps a draggable minimum thumb length.
+        let (left, thumb) = sftp_scrollbar_thumb(400.0, 40_000.0, 0.0).unwrap();
+        assert_eq!(thumb, SFTP_SCROLLBAR_MIN_THUMB);
+        assert_eq!(left, 0.0);
+
+        // Dragging the thumb maps pointer travel linearly onto the offset and
+        // clamps at both ends.
+        let drag = SftpScrollbarDrag {
+            side: SftpPane::Remote,
+            handle: ScrollHandle::new(),
+            start_pointer_x: 100.0,
+            start_thumb_x: 20.0,
+            track_left: 20.0,
+            travel: 200.0,
+            max_offset_x: 400.0,
+        };
+        assert_eq!(drag.offset_x_at(100.0), 0.0);
+        assert_eq!(drag.offset_x_at(200.0), -200.0);
+        assert_eq!(drag.offset_x_at(300.0), -400.0);
+        assert_eq!(drag.offset_x_at(10_000.0), -400.0);
+        assert_eq!(drag.offset_x_at(-10_000.0), 0.0);
+        assert_eq!(drag.offset_x_at(f32::NAN), 0.0);
+        // A degenerate track never scrolls.
+        let flat = SftpScrollbarDrag {
+            travel: 0.0,
+            ..drag
+        };
+        assert_eq!(flat.offset_x_at(200.0), 0.0);
+
+        // Dock and inline split leaf tables keep independent scroll handles,
+        // while repeated renders of the same surface reuse one handle.
+        let panel = SftpPanelState::default();
+        let dock = panel.table_scroll_handle("", SftpPane::Local);
+        let dock_again = panel.table_scroll_handle("", SftpPane::Local);
+        let leaf = panel.table_scroll_handle("split-2-", SftpPane::Local);
+        dock.set_offset(point(px(-40.0), px(0.0)));
+        assert_eq!(dock_again.offset().x, px(-40.0));
+        assert_eq!(leaf.offset().x, px(0.0));
     }
 
     #[test]
@@ -11117,5 +13235,405 @@ mod text_edit_model_tests {
         panel.delete_focus = SftpDeleteFocus::Delete;
         panel.close_local_dialog();
         assert_eq!(panel.delete_focus, SftpDeleteFocus::Cancel);
+    }
+}
+
+/// Inline remote rename / new-folder placeholder: pure validation, draft
+/// commit decisions, Host-answer resolution and stale-edit cleanup.
+#[cfg(test)]
+mod sftp_inline_edit_tests {
+    use super::*;
+
+    fn row(name: &str, path: &str, is_dir: bool) -> FileRowData {
+        FileRowData {
+            name: name.to_owned(),
+            path_text: path.to_owned(),
+            kind_text: if is_dir { "dir" } else { "file" }.to_owned(),
+            is_dir,
+            ..FileRowData::default()
+        }
+    }
+
+    fn sftp_at(dir: &str, rows: Vec<FileRowData>) -> SftpView {
+        SftpView {
+            available: true,
+            path_text: dir.to_owned(),
+            rows,
+            ..SftpView::default()
+        }
+    }
+
+    #[test]
+    fn sftp_inline_name_validation_and_host_error_copy() {
+        i18n::set_active_language(crate::view::language::Language::ZhCn);
+        assert_eq!(
+            validate_sftp_inline_name("  folder  "),
+            Ok("folder".to_owned())
+        );
+        assert_eq!(
+            validate_sftp_inline_name("工作 目录"),
+            Ok("工作 目录".to_owned())
+        );
+        // POSIX remote names may contain a backslash; only `/` is a separator.
+        assert_eq!(validate_sftp_inline_name("a\\b"), Ok("a\\b".to_owned()));
+        assert_eq!(
+            validate_sftp_inline_name(""),
+            Err(SftpInlineNameProblem::Empty)
+        );
+        assert_eq!(
+            validate_sftp_inline_name(" \t "),
+            Err(SftpInlineNameProblem::Empty)
+        );
+        assert_eq!(
+            validate_sftp_inline_name("."),
+            Err(SftpInlineNameProblem::Reserved)
+        );
+        assert_eq!(
+            validate_sftp_inline_name(".."),
+            Err(SftpInlineNameProblem::Reserved)
+        );
+        assert_eq!(
+            validate_sftp_inline_name("a/b"),
+            Err(SftpInlineNameProblem::Slash)
+        );
+        assert_eq!(
+            validate_sftp_inline_name("/abs"),
+            Err(SftpInlineNameProblem::Slash)
+        );
+        assert_eq!(
+            validate_sftp_inline_name("a\nb"),
+            Err(SftpInlineNameProblem::Control)
+        );
+        assert_eq!(
+            validate_sftp_inline_name("a\u{7}b"),
+            Err(SftpInlineNameProblem::Control)
+        );
+        assert_eq!(
+            validate_sftp_inline_name("a/b").unwrap_err().message(),
+            "名称不能包含 `/`。"
+        );
+        assert_eq!(
+            validate_sftp_inline_name("").unwrap_err().message(),
+            "名称不能为空。"
+        );
+
+        assert_eq!(
+            sftp_inline_host_error("a folder named `Work` already exists"),
+            "该名称已被使用。"
+        );
+        assert_eq!(sftp_inline_host_error("Permission denied"), "没有权限。");
+        assert_eq!(
+            sftp_inline_host_error("No such file or directory"),
+            "该项目已不存在。"
+        );
+        assert_eq!(sftp_inline_host_error("   "), "SFTP 操作失败，请重试。");
+        let raw = sftp_inline_host_error("SSH_FX_FAILURE: disk quota exceeded");
+        assert!(raw.starts_with("SFTP 操作失败："));
+        assert!(raw.contains("disk quota exceeded"));
+        i18n::set_active_language(crate::view::language::Language::EnUs);
+        assert_eq!(
+            validate_sftp_inline_name("a/b").unwrap_err().message(),
+            "Name cannot contain `/`."
+        );
+        assert_eq!(
+            sftp_inline_host_error("file exists"),
+            "That name is already in use."
+        );
+        i18n::set_active_language(crate::view::language::Language::ZhCn);
+    }
+
+    #[test]
+    fn sftp_inline_remote_path_helpers() {
+        assert_eq!(remote_join("/", "x"), "/x");
+        assert_eq!(remote_join("/a/b/", "x"), "/a/b/x");
+        assert_eq!(remote_join("", "x"), "/x");
+        assert_eq!(remote_parent("/a/b"), "/a");
+        assert_eq!(remote_parent("/x"), "/");
+        assert_eq!(remote_parent("x"), "");
+    }
+
+    #[test]
+    fn sftp_inline_drafts_validate_live_and_commit_to_existing_host_actions() {
+        let mut rename = SftpInlineEdit::start_rename("old.txt", "/upload/old.txt", "/upload");
+        assert_eq!(rename.text, "old.txt");
+        // The whole current name is selected so typing replaces it.
+        assert_eq!(rename.caret, Caret { pos: 7, anchor: 0 });
+        assert!(rename.error.is_none());
+        // Unchanged name closes without a Host call.
+        assert_eq!(rename.decide_commit(), SftpInlineCommit::Unchanged);
+
+        // Invalid input turns red immediately on revalidate and blocks commit.
+        rename.text = "bad/name".to_owned();
+        rename.caret = Caret::end_of(&rename.text);
+        rename.revalidate();
+        assert_eq!(rename.error.as_deref(), Some("名称不能包含 `/`。"));
+        assert!(matches!(
+            rename.decide_commit(),
+            SftpInlineCommit::Invalid(_)
+        ));
+        assert!(rename.error.is_some());
+
+        rename.text = "  new.txt  ".to_owned();
+        rename.caret = Caret::end_of(&rename.text);
+        rename.revalidate();
+        assert!(rename.error.is_none());
+        assert_eq!(
+            rename.decide_commit(),
+            SftpInlineCommit::Submit {
+                kind: SftpInlineKind::Rename,
+                name: "new.txt".to_owned(),
+                target_path: "/upload/old.txt".to_owned(),
+                remote_dir: "/upload".to_owned(),
+            }
+        );
+
+        // A new-folder placeholder always submits its (valid) name, even when
+        // it is the default placeholder text.
+        let mut new_folder = SftpInlineEdit::start_new_folder("New Folder", "/upload");
+        assert_eq!(
+            new_folder.decide_commit(),
+            SftpInlineCommit::Submit {
+                kind: SftpInlineKind::NewFolder,
+                name: "New Folder".to_owned(),
+                target_path: String::new(),
+                remote_dir: "/upload".to_owned(),
+            }
+        );
+        new_folder.text = "   ".to_owned();
+        assert!(matches!(
+            new_folder.decide_commit(),
+            SftpInlineCommit::Invalid(_)
+        ));
+        assert!(new_folder.error.is_some());
+
+        // The Host action shapes stay the existing four-argument calls.
+        assert_eq!(
+            create_directory_action("/local", "/upload", "New Folder"),
+            ShellAction::HostUiCall {
+                method: "create_sftp_directory",
+                args: vec![
+                    HostArg::Str("/local".to_owned()),
+                    HostArg::Str("/upload".to_owned()),
+                    HostArg::Str("New Folder".to_owned()),
+                    HostArg::Str(String::new()),
+                ],
+            }
+        );
+        assert_eq!(
+            rename_selected_action("/local", "/upload/old.txt", "new.txt"),
+            ShellAction::HostUiCall {
+                method: "rename_sftp_path",
+                args: vec![
+                    HostArg::Str("/local".to_owned()),
+                    HostArg::Str("/upload/old.txt".to_owned()),
+                    HostArg::Str("new.txt".to_owned()),
+                    HostArg::Str(String::new()),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn sftp_inline_rename_target_requires_exactly_one_selected_remote_row() {
+        let mut sftp = sftp_at("/upload", vec![row("old.txt", "/upload/old.txt", false)]);
+        sftp.selected_count = 0;
+        assert_eq!(sftp_inline_rename_target(&sftp), None);
+        sftp.selected_count = 2;
+        assert_eq!(sftp_inline_rename_target(&sftp), None);
+        sftp.selected_count = 1;
+        sftp.selected_path_text = "/upload/old.txt".to_owned();
+        sftp.selected_name_text = "old.txt".to_owned();
+        assert_eq!(
+            sftp_inline_rename_target(&sftp),
+            Some(("old.txt".to_owned(), "/upload/old.txt".to_owned()))
+        );
+        // A blank projected name falls back to the row's own name / path tail.
+        sftp.selected_name_text.clear();
+        assert_eq!(
+            sftp_inline_rename_target(&sftp),
+            Some(("old.txt".to_owned(), "/upload/old.txt".to_owned()))
+        );
+        sftp.rows.clear();
+        assert_eq!(
+            sftp_inline_rename_target(&sftp),
+            Some(("old.txt".to_owned(), "/upload/old.txt".to_owned()))
+        );
+        sftp.selected_path_text.clear();
+        assert_eq!(sftp_inline_rename_target(&sftp), None);
+    }
+
+    #[test]
+    fn sftp_inline_waits_for_host_answer_and_keeps_draft_on_rejection_or_timeout() {
+        let start = Instant::now();
+        let sftp = sftp_at("/upload", vec![row("old.txt", "/upload/old.txt", false)]);
+        let mut edit = SftpInlineEdit::start_rename("old.txt", "/upload/old.txt", "/upload");
+        edit.text = "new.txt".to_owned();
+        edit.caret = Caret::end_of(&edit.text);
+        assert!(matches!(
+            edit.decide_commit(),
+            SftpInlineCommit::Submit { .. }
+        ));
+        edit.begin_host_commit("Idle", start);
+        assert!(edit.pending);
+        assert_eq!(
+            edit.resolve_host_answer("Idle", &sftp, start + Duration::from_millis(20)),
+            SftpInlineAnswer::Pending
+        );
+        // Host success sentence → close.
+        assert_eq!(
+            edit.resolve_host_answer(
+                "Renamed `/upload/old.txt` to `/upload/new.txt` through SFTP.",
+                &sftp,
+                start + Duration::from_millis(30)
+            ),
+            SftpInlineAnswer::Done
+        );
+        assert!(!edit.pending);
+        assert!(edit.error.is_none());
+
+        // Listing-confirmed success (status text was overwritten): old row gone,
+        // new row present in the same directory.
+        let mut confirmed = SftpInlineEdit::start_rename("old.txt", "/upload/old.txt", "/upload");
+        confirmed.text = "new.txt".to_owned();
+        confirmed.begin_host_commit("Idle", start);
+        let listed = sftp_at("/upload", vec![row("new.txt", "/upload/new.txt", false)]);
+        assert_eq!(
+            confirmed.resolve_host_answer("Idle", &listed, start + Duration::from_millis(30)),
+            SftpInlineAnswer::Done
+        );
+
+        // New folder: the Host listing shows the created directory.
+        let mut new_folder = SftpInlineEdit::start_new_folder("docs", "/upload");
+        new_folder.begin_host_commit("Idle", start);
+        let listed = sftp_at("/upload", vec![row("docs", "/upload/docs", true)]);
+        assert_eq!(
+            new_folder.resolve_host_answer("Idle", &listed, start + Duration::from_millis(30)),
+            SftpInlineAnswer::Done
+        );
+        // Without it the draft stays pending (no optimistic success).
+        let mut waiting = SftpInlineEdit::start_new_folder("docs", "/upload");
+        waiting.begin_host_commit("Idle", start);
+        assert_eq!(
+            waiting.resolve_host_answer("Idle", &sftp, start + Duration::from_millis(30)),
+            SftpInlineAnswer::Pending
+        );
+
+        // Host rejection (worker error prefix) keeps the draft + error.
+        let mut rejected = SftpInlineEdit::start_rename("old.txt", "/upload/old.txt", "/upload");
+        rejected.text = "new.txt".to_owned();
+        rejected.begin_host_commit("Idle", start);
+        let answer = rejected.resolve_host_answer(
+            "rename_sftp_path: Permission denied",
+            &sftp,
+            start + Duration::from_millis(30),
+        );
+        assert_eq!(answer, SftpInlineAnswer::Rejected("没有权限。".to_owned()));
+        assert!(!rejected.pending);
+        assert_eq!(rejected.error.as_deref(), Some("没有权限。"));
+        assert_eq!(rejected.text, "new.txt");
+        assert!(matches!(
+            rejected.decide_commit(),
+            SftpInlineCommit::Submit { .. }
+        ));
+
+        // A repeated identical rejection is still observed on retry (the
+        // baseline never equals an error sentence).
+        rejected.begin_host_commit("rename_sftp_path: Permission denied", start);
+        let answer = rejected.resolve_host_answer(
+            "rename_sftp_path: Permission denied",
+            &sftp,
+            start + Duration::from_millis(30),
+        );
+        assert!(matches!(answer, SftpInlineAnswer::Rejected(_)));
+
+        // No answer at all: timeout releases the wait with an honest error.
+        let mut timed_out = SftpInlineEdit::start_rename("old.txt", "/upload/old.txt", "/upload");
+        timed_out.text = "new.txt".to_owned();
+        timed_out.begin_host_commit("Idle", start);
+        let late = start + SFTP_PENDING_TIMEOUT + Duration::from_millis(1);
+        let answer = timed_out.resolve_host_answer("Idle", &sftp, late);
+        assert!(matches!(answer, SftpInlineAnswer::Rejected(_)));
+        assert!(!timed_out.pending);
+        assert_eq!(
+            timed_out.error.as_deref(),
+            Some(sftp_tr("SFTP operation timed out. Try again."))
+        );
+    }
+
+    #[test]
+    fn sftp_inline_sync_cancels_stale_edits_and_refocuses_after_rejection() {
+        let now = Instant::now();
+        let sftp = sftp_at("/upload", vec![row("old.txt", "/upload/old.txt", false)]);
+        let mut panel = SftpPanelState::default();
+
+        // A non-pending rename whose row vanished (refresh / navigation) ends.
+        panel.inline_edit = Some(SftpInlineEdit::start_rename(
+            "old.txt",
+            "/upload/old.txt",
+            "/upload",
+        ));
+        let gone = sftp_at(
+            "/upload",
+            vec![row("other.txt", "/upload/other.txt", false)],
+        );
+        panel.sync_inline_edit_at(&gone, "Idle", now);
+        assert!(panel.inline_edit.is_none());
+
+        // A new-folder placeholder ends when the current directory changes.
+        panel.inline_edit = Some(SftpInlineEdit::start_new_folder("New Folder", "/upload"));
+        let elsewhere = sftp_at("/other", vec![row("old.txt", "/other/old.txt", false)]);
+        panel.sync_inline_edit_at(&elsewhere, "Idle", now);
+        assert!(panel.inline_edit.is_none());
+
+        // Pending + Host rejection: the draft stays (with the error) and the
+        // dock asks for keyboard ownership again on the next render.
+        panel.inline_edit = Some(SftpInlineEdit::start_rename(
+            "old.txt",
+            "/upload/old.txt",
+            "/upload",
+        ));
+        if let Some(edit) = panel.inline_edit.as_mut() {
+            edit.text = "new.txt".to_owned();
+            edit.begin_host_commit("Idle", now);
+        }
+        panel.sync_inline_edit_at(&sftp, "rename_sftp_path: Permission denied", now);
+        let edit = panel
+            .inline_edit
+            .as_ref()
+            .expect("rejected edit stays open");
+        assert_eq!(edit.error.as_deref(), Some("没有权限。"));
+        assert!(!edit.pending);
+        assert!(panel.inline_edit_refocus);
+
+        // Pending + Host success: the editor closes.
+        panel.inline_edit = Some(SftpInlineEdit::start_new_folder("New Folder", "/upload"));
+        if let Some(edit) = panel.inline_edit.as_mut() {
+            edit.begin_host_commit("Idle", now);
+        }
+        panel.sync_inline_edit_at(
+            &sftp,
+            "Created remote directory `/upload/New Folder` through SFTP.",
+            now,
+        );
+        assert!(panel.inline_edit.is_none());
+
+        // Disconnected / Host sub-dialog / delete confirmation all end it.
+        panel.inline_edit = Some(SftpInlineEdit::start_new_folder("New Folder", "/upload"));
+        let mut offline = sftp.clone();
+        offline.available = false;
+        panel.sync_inline_edit_at(&offline, "Idle", now);
+        assert!(panel.inline_edit.is_none());
+        panel.inline_edit = Some(SftpInlineEdit::start_new_folder("New Folder", "/upload"));
+        panel.open_delete_confirm(&sftp);
+        assert!(panel.inline_edit.is_none());
+
+        // The text-field context menu reads the inline draft's capabilities.
+        panel.inline_edit = Some(SftpInlineEdit::start_rename(
+            "old.txt",
+            "/upload/old.txt",
+            "/upload",
+        ));
+        let caps = panel.text_menu_caps_prompt();
+        assert!(caps.has_selection && caps.has_text && caps.editable && !caps.masked);
     }
 }

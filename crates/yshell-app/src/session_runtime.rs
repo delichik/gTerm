@@ -974,10 +974,22 @@ impl SessionRuntime {
 
     pub fn attach_shell_session(&mut self, shell_session: Box<dyn ShellSession>) {
         self.shell_session = Some(shell_session);
+        // A new shell has not reported its working directory yet; never carry
+        // the previous shell's OSC 7 / OSC 9;9 report into it.
+        self.terminal_grid.set_reported_cwd(None);
         // Connect jobs snapshot ssh_config at submit time; viewport sync may
         // update desired size while the handshake runs. Force the next sync to
         // push the live window size onto the newly attached shell.
         self.pty_force_resync = true;
+    }
+
+    /// Working directory last reported by the live shell (OSC 7 / OSC 9;9).
+    ///
+    /// Cleared by a terminal reset, by attaching a new shell, and on
+    /// disconnect. `None` means "unknown", never "the local process cwd".
+    #[must_use]
+    pub fn reported_cwd(&self) -> Option<&str> {
+        self.terminal_grid.reported_cwd()
     }
 
     /// See [`Self::pty_force_resync`].
@@ -1185,6 +1197,7 @@ impl SessionRuntime {
         };
         shell_session.disconnect()?;
         self.shell_session = None;
+        self.terminal_grid.set_reported_cwd(None);
         Ok(())
     }
 

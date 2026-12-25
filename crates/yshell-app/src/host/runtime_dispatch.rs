@@ -813,6 +813,14 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "move_saved_session_to_folder" => {
+            let session_id = arg_str(&args, 0)?;
+            let folder_id = arg_optional_str(&args, 1)?;
+            runtime
+                .move_saved_session_to_folder(&session_id, folder_id.as_deref())
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
         "expand_all_saved_folders" => Ok(projection_json(&runtime.expand_all_saved_folders())),
         "collapse_all_saved_folders" => Ok(projection_json(&runtime.collapse_all_saved_folders())),
         "toggle_sftp" => Ok(projection_json(&runtime.toggle_sftp())),
@@ -1070,6 +1078,25 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "open_new_folder_editor" => {
+            let parent_id = arg_optional_str(&args, 0)?;
+            let parent_id = parent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            runtime
+                .open_new_folder_editor(parent_id)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "update_new_folder_editor_name" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.update_new_folder_editor_name(&a0)))
+        }
+        "save_new_folder_editor" => runtime
+            .save_new_folder_editor()
+            .map(|p| projection_json(&p))
+            .map_err(|e| e.to_string()),
         "open_private_keys_export_dialog" => {
             Ok(projection_json(&runtime.open_private_keys_export_dialog()))
         }
@@ -2131,6 +2158,142 @@ mod tests {
                     json!(["folder-missing"]),
                 );
                 assert!(missing.is_err(), "missing folder must be an honest error");
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    /// Saved Sessions drag/drop: `move_saved_session_to_folder([session_id,
+    /// folder_id?])` is Host-authoritative, persists the move and returns the
+    /// updated projection; invalid targets fail without faking success.
+    #[test]
+    fn move_saved_session_to_folder_dispatch_is_host_authoritative() {
+        use yshell_config::{ConfigDocument, ConfigStore, FolderProfile, SessionProfile};
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let store = ConfigStore::new(temp.path());
+                let mut document = ConfigDocument::default();
+                let mut root = FolderProfile::new("saved-sessions", "Saved Sessions");
+                root.sessions
+                    .push(SessionProfile::new("saved-one", "One", "one.example.test"));
+                let mut prod = FolderProfile::new("folder-prod", "Prod");
+                prod.sessions
+                    .push(SessionProfile::new("saved-db", "DB", "db.example.test"));
+                root.folders.push(prod);
+                document.folders.push(root);
+                store.save_all(&document).expect("save config");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+
+                let moved = dispatch(
+                    &mut runtime,
+                    "move_saved_session_to_folder",
+                    json!(["saved-one", "folder-prod"]),
+                )
+                .expect("move dispatch");
+                assert_eq!(moved["status_kind"], "session-moved");
+                let rows = moved["session_tree_rows"].as_array().expect("tree rows");
+                let prod_index = rows
+                    .iter()
+                    .position(|row| row["id"] == "folder-prod")
+                    .expect("prod row");
+                let moved_index = rows
+                    .iter()
+                    .position(|row| row["id"] == "saved-one")
+                    .expect("moved row");
+                assert!(moved_index > prod_index);
+                assert_eq!(rows[moved_index]["depth"], 2);
+                assert!(runtime
+                    .config_document
+                    .find_folder("folder-prod")
+                    .expect("prod")
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == "saved-one"));
+                assert!(runtime
+                    .config_document
+                    .find_folder("saved-sessions")
+                    .expect("root")
+                    .sessions
+                    .iter()
+                    .all(|session| session.id != "saved-one"));
+
+                // `null` means the Saved Sessions root.
+                let back = dispatch(
+                    &mut runtime,
+                    "move_saved_session_to_folder",
+                    json!(["saved-one", null]),
+                )
+                .expect("move back to root");
+                let rows = back["session_tree_rows"].as_array().expect("tree rows");
+                let one = rows
+                    .iter()
+                    .find(|row| row["id"] == "saved-one")
+                    .expect("moved back row");
+                assert_eq!(one["depth"], 1);
+                assert!(runtime
+                    .config_document
+                    .find_folder("saved-sessions")
+                    .expect("root")
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == "saved-one"));
+
+                // The explicit built-in root id targets the same folder.
+                let explicit_root = dispatch(
+                    &mut runtime,
+                    "move_saved_session_to_folder",
+                    json!(["saved-db", "saved-sessions"]),
+                )
+                .expect("explicit root id");
+                let rows = explicit_root["session_tree_rows"]
+                    .as_array()
+                    .expect("tree rows");
+                assert_eq!(
+                    rows.iter()
+                        .find(|row| row["id"] == "saved-db")
+                        .expect("db row")["depth"],
+                    1
+                );
+
+                let missing_folder = dispatch(
+                    &mut runtime,
+                    "move_saved_session_to_folder",
+                    json!(["saved-db", "folder-missing"]),
+                );
+                assert!(
+                    missing_folder.is_err(),
+                    "missing target must be an honest error"
+                );
+                let missing_session = dispatch(
+                    &mut runtime,
+                    "move_saved_session_to_folder",
+                    json!(["saved-missing", "folder-prod"]),
+                );
+                assert!(
+                    missing_session.is_err(),
+                    "missing session must be an honest error"
+                );
+                assert!(runtime
+                    .config_document
+                    .find_folder("folder-prod")
+                    .expect("prod")
+                    .sessions
+                    .is_empty());
+
+                // A fresh runtime reloads the persisted tree.
+                let reloaded = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime reload");
+                let rows = reloaded.projection().session_tree_rows;
+                assert!(rows
+                    .iter()
+                    .any(|row| row.id == "saved-db" && row.depth == 1));
+                assert!(rows
+                    .iter()
+                    .any(|row| row.id == "saved-one" && row.depth == 1));
             })
             .expect("spawn test thread")
             .join()

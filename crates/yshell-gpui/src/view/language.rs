@@ -1034,6 +1034,7 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
         "session-live-shell-closed",
         "The active live shell closed while the terminal was refreshing.",
     ),
+    ("session-moved", "Moved saved session `{0}` to `{1}`."),
     (
         "session-new-in-folder",
         "New session will be saved into the selected folder.",
@@ -1495,6 +1496,19 @@ fn localize_status_param(kind: &str, value: &str, slot: usize) -> String {
     localized.to_owned()
 }
 
+/// Original session name when the Host moved a saved session under a
+/// sibling-unique name (for example, "Moved saved session `One` to `Prod` as
+/// `One 2`."). The projected parameters carry only the resulting name
+/// (`param_1`) and the target folder (`param_2`), so the original name is read
+/// from the English fallback. Plain moves (no "as" clause) return `None`.
+#[must_use]
+fn moved_session_original_name(fallback: &str) -> Option<&str> {
+    let rest = fallback.trim().strip_prefix("Moved saved session `")?;
+    let (original, rest) = rest.split_once("` to `")?;
+    let (_target, rest) = rest.split_once("` as `")?;
+    rest.strip_suffix("`.").map(|_| original)
+}
+
 /// Status kinds that need more than a single template: optional suffixes
 /// (`tab-closed`, `tabs-closed`, `host-keys-imported`, ...), plural sentences
 /// composed from several catalog fragments (`tabs-closed-active`, ...) or
@@ -1689,6 +1703,19 @@ pub fn localize_status(kind: &str, param_1: &str, param_2: &str, fallback: &str)
         return i18n::t(template)
             .replace("{0}", &param_1)
             .replace("{1}", &param_2);
+    }
+    if kind == "session-moved" {
+        // One Host kind covers two wordings: a plain move and a move that had
+        // to rename the session on a sibling collision. `param_1` is the
+        // resulting name and `param_2` the target folder; the original name
+        // only appears in the English fallback, so recover it from there.
+        // Plain moves fall through to the STATUS_TEMPLATES entry below.
+        if let Some(original) = moved_session_original_name(fallback) {
+            return i18n::t("Moved saved session `{0}` to `{1}` as `{2}`.")
+                .replace("{0}", original)
+                .replace("{1}", &param_2)
+                .replace("{2}", &param_1);
+        }
     }
     if kind == "mcp-listener-failed" {
         // The Host detail (bind/start error) is only present in the raw
@@ -2486,6 +2513,26 @@ mod tests {
             );
             assert!(localize_status("editor-auth-test-loaded", "", "", "")
                 .contains("已将已保存会话载入编辑器"));
+            // Saved-session move: plain wording, and the sibling-collision
+            // rename variant whose original name comes from the fallback.
+            assert_eq!(
+                localize_status(
+                    "session-moved",
+                    "One",
+                    "Prod",
+                    "Moved saved session `One` to `Prod`."
+                ),
+                "已将已保存会话 `One` 移至 `Prod`。"
+            );
+            assert_eq!(
+                localize_status(
+                    "session-moved",
+                    "One 2",
+                    "Prod",
+                    "Moved saved session `One` to `Prod` as `One 2`."
+                ),
+                "已将已保存会话 `One` 移至 `Prod`，并重命名为 `One 2`。"
+            );
             // One kind, several persistence-failure sentence variants.
             assert_eq!(
                 localize_status(
@@ -2558,6 +2605,19 @@ mod tests {
                 "Renamed group `Old` to `New`."
             ),
             "Renamed group `Old` to `New`."
+        );
+        assert_eq!(
+            localize_status(
+                "session-moved",
+                "One 2",
+                "Prod",
+                "Moved saved session `One` to `Prod` as `One 2`."
+            ),
+            "Moved saved session `One` to `Prod` as `One 2`."
+        );
+        assert_eq!(
+            localize_status("session-moved", "One", "Prod", ""),
+            "Moved saved session `One` to `Prod`."
         );
         // With no Host fallback, the English template is composed.
         assert_eq!(localize_status("tabs-closed", "2", "", ""), "Closed 2 tab.");

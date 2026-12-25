@@ -27,6 +27,12 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FolderEditorState {
     pub(crate) visible: bool,
+    /// New-folder mode (`open_new_folder_editor`): `folder_id` is empty and
+    /// `folder_name` is the name draft; Save creates the folder under
+    /// `parent_id` (None = session tree root). Edit mode keeps both `false` /
+    /// `None`.
+    pub(crate) is_new: bool,
+    pub(crate) parent_id: Option<String>,
     pub(crate) folder_id: String,
     pub(crate) folder_name: String,
     pub(crate) folder_path: String,
@@ -55,6 +61,8 @@ impl Default for FolderEditorState {
         let parent_logging = LoggingProfile::default();
         Self {
             visible: false,
+            is_new: false,
+            parent_id: None,
             folder_id: String::new(),
             folder_name: String::new(),
             folder_path: String::new(),
@@ -179,6 +187,8 @@ impl AppRuntime {
 
         self.folder_editor = FolderEditorState {
             visible: true,
+            is_new: false,
+            parent_id: None,
             folder_id: folder_id.to_owned(),
             folder_name: folder_name.clone(),
             folder_path,
@@ -230,6 +240,115 @@ impl AppRuntime {
             String::new(),
         );
         Ok(self.projection())
+    }
+
+    /// Opens the Folder Editor in **new folder** mode under `parent_id`
+    /// (`None` = session tree root). The name draft starts empty; every
+    /// default inherits from the parent chain / global settings, so nothing is
+    /// created until [`Self::save_new_folder_editor`] succeeds.
+    pub fn open_new_folder_editor(&mut self, parent_id: Option<&str>) -> AppResult<AppProjection> {
+        let parent_id = parent_id.map(str::trim).filter(|id| !id.is_empty());
+        if let Some(parent) = parent_id {
+            if self.config_document.find_folder(parent).is_none() {
+                return Err(AppError::new(format!(
+                    "saved-session folder `{parent}` was not found"
+                )));
+            }
+        }
+        let parent_terminal = self.terminal_profile_for_draft(parent_id);
+        let parent_logging = self.resolved_logging_for_draft(parent_id);
+        // Inherit hints come from the new folder's parent chain (the parent
+        // itself and everything above it).
+        let parent_chain: Vec<&FolderProfile> = match parent_id {
+            Some(parent) => self.config_document.folder_chain_to(parent),
+            None => Vec::new(),
+        };
+        let sources = ThemeSources::resolve(
+            &parent_chain,
+            &self.config_document.terminal,
+            &self.config_document.logging,
+        );
+        let parent_path = match parent_id {
+            Some(parent) => self.folder_path_label(parent),
+            None => String::new(),
+        };
+        self.folder_editor = FolderEditorState {
+            visible: true,
+            is_new: true,
+            parent_id: parent_id.map(str::to_owned),
+            folder_id: String::new(),
+            folder_name: String::new(),
+            folder_path: parent_path,
+            theme: ThemeDraft::from_resolved(&parent_terminal, None, &self.theme_catalog),
+            scrollback_lines: ThemeFieldDraft {
+                text: parent_terminal.scrollback_lines.to_string(),
+                explicit: false,
+            },
+            scrollback_max_cells: ThemeFieldDraft {
+                text: parent_terminal.scrollback_max_cells.to_string(),
+                explicit: false,
+            },
+            logging_enabled: ThemeFieldDraft {
+                text: if parent_logging.enabled { "on" } else { "off" }.to_owned(),
+                explicit: false,
+            },
+            logging_format: ThemeFieldDraft {
+                text: parent_logging.format.clone(),
+                explicit: false,
+            },
+            logging_directory: ThemeFieldDraft {
+                text: parent_logging.directory.clone().unwrap_or_default(),
+                explicit: false,
+            },
+            sources,
+            parent_terminal,
+            parent_logging,
+            status_text: String::new(),
+            status_kind: String::new(),
+            status_param_1: String::new(),
+            status_param_2: String::new(),
+        };
+        Ok(self.projection())
+    }
+
+    /// Updates the new-folder name draft. Ignored in edit mode (renaming an
+    /// existing folder is a separate Host operation).
+    pub fn update_new_folder_editor_name(&mut self, name: &str) -> AppProjection {
+        if self.folder_editor.is_new {
+            self.folder_editor.folder_name = name.to_owned();
+            self.clear_folder_editor_status();
+        }
+        self.projection()
+    }
+
+    /// Maps a folder-name validation error onto a stable inline status kind
+    /// (`status_param_1` = reason code, `status_text` = English fallback).
+    fn set_new_folder_name_error(&mut self, raw_name: &str, error: &yshell_config::NameError) {
+        use yshell_config::NameError;
+        let (reason, text) = match error {
+            NameError::Empty => ("", "Folder name must not be empty.".to_owned()),
+            NameError::Reserved(_) => (
+                "reserved",
+                format!("`{raw_name}` cannot be used as a folder name."),
+            ),
+            NameError::ForbiddenChar { ch, .. } => {
+                ("forbidden", format!("A folder name cannot contain `{ch}`."))
+            }
+            NameError::ControlChar(_) => (
+                "control",
+                "A folder name cannot contain control characters.".to_owned(),
+            ),
+            NameError::Collision { .. } => (
+                "collision",
+                "A folder with this name already exists here.".to_owned(),
+            ),
+        };
+        let kind = if matches!(error, NameError::Empty) {
+            "folder-defaults-new-name-required"
+        } else {
+            "folder-defaults-new-name-invalid"
+        };
+        self.set_folder_editor_status(kind, text, reason.to_owned(), String::new());
     }
 
     pub fn close_folder_editor(&mut self) -> AppProjection {
@@ -430,14 +549,13 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// Validates and persists the folder defaults.
-    pub fn save_folder_editor(&mut self) -> AppResult<AppProjection> {
-        let folder_id = self.folder_editor.folder_id.clone();
-        if self.config_document.find_folder(&folder_id).is_none() {
-            return Err(AppError::new(format!(
-                "saved-session folder `{folder_id}` was not found"
-            )));
-        }
+    /// Validates the draft's tri-state rows against the parent-resolved
+    /// profiles and returns the terminal / logging overrides to store (`None`
+    /// = inherit everything). On a field error the inline status is set and
+    /// `Err(())` is returned so the caller keeps the editor open.
+    fn folder_editor_draft_overrides(
+        &mut self,
+    ) -> Result<(Option<TerminalProfile>, Option<LoggingProfile>), ()> {
         let parent_terminal = self.folder_editor.parent_terminal.clone();
         let parent_logging = self.folder_editor.parent_logging.clone();
 
@@ -448,7 +566,7 @@ impl AppRuntime {
             &self.theme_catalog,
         ) {
             self.set_folder_editor_field_error(error);
-            return Ok(self.projection());
+            return Err(());
         }
         terminal.scrollback_lines = match parse_scrollback(
             &self.folder_editor.scrollback_lines,
@@ -460,7 +578,7 @@ impl AppRuntime {
             Ok(value) => value,
             Err(error) => {
                 self.set_folder_editor_field_error(error);
-                return Ok(self.projection());
+                return Err(());
             }
         };
         terminal.scrollback_max_cells = match parse_scrollback(
@@ -473,7 +591,7 @@ impl AppRuntime {
             Ok(value) => value,
             Err(error) => {
                 self.set_folder_editor_field_error(error);
-                return Ok(self.projection());
+                return Err(());
             }
         };
         let terminal_override = self.folder_editor.theme.has_explicit_field()
@@ -495,7 +613,7 @@ impl AppRuntime {
                         other,
                         String::new(),
                     );
-                    return Ok(self.projection());
+                    return Err(());
                 }
             };
         } else {
@@ -511,7 +629,7 @@ impl AppRuntime {
                     String::new(),
                     String::new(),
                 );
-                return Ok(self.projection());
+                return Err(());
             }
             logging.format = format;
         } else {
@@ -527,12 +645,32 @@ impl AppRuntime {
             || self.folder_editor.logging_format.explicit
             || self.folder_editor.logging_directory.explicit;
 
+        Ok((
+            terminal_override.then_some(terminal),
+            logging_override.then_some(logging),
+        ))
+    }
+
+    /// Validates and persists the folder defaults.
+    pub fn save_folder_editor(&mut self) -> AppResult<AppProjection> {
+        if self.folder_editor.is_new {
+            return self.save_new_folder_editor();
+        }
+        let folder_id = self.folder_editor.folder_id.clone();
+        if self.config_document.find_folder(&folder_id).is_none() {
+            return Err(AppError::new(format!(
+                "saved-session folder `{folder_id}` was not found"
+            )));
+        }
+        let Ok((terminal, logging)) = self.folder_editor_draft_overrides() else {
+            return Ok(self.projection());
+        };
         let folder = self
             .config_document
             .find_folder_mut(&folder_id)
             .expect("folder was checked above");
-        folder.terminal = terminal_override.then_some(terminal);
-        folder.logging = logging_override.then_some(logging);
+        folder.terminal = terminal;
+        folder.logging = logging;
         self.config_store
             .session_tree()
             .save_folder_meta(&self.config_document.folders, &folder_id)
@@ -555,6 +693,90 @@ impl AppRuntime {
         );
         // Save = save and close (same as session editor).
         self.folder_editor.visible = false;
+        Ok(self.projection())
+    }
+
+    /// Creates the folder drafted by [`Self::open_new_folder_editor`].
+    ///
+    /// Validates the name and the tri-state overrides first (a name or field
+    /// error keeps the editor open with an inline status and creates
+    /// nothing), then writes the folder directory and its `.folder.toml` with
+    /// the chosen Appearance / Terminal / Logging overrides, expands the
+    /// parent, closes the editor and reports the new folder in the status
+    /// bar. Inherited rows stay absent from the stored profile.
+    pub fn save_new_folder_editor(&mut self) -> AppResult<AppProjection> {
+        if !self.folder_editor.is_new {
+            return self.save_folder_editor();
+        }
+        let parent_id = self.folder_editor.parent_id.clone();
+        if let Some(parent) = parent_id.as_deref() {
+            if self.config_document.find_folder(parent).is_none() {
+                return Err(AppError::new(format!(
+                    "saved-session folder `{parent}` was not found"
+                )));
+            }
+        }
+        let raw_name = self.folder_editor.folder_name.clone();
+        let folder_name = match yshell_config::validate_entry_name(&raw_name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.set_new_folder_name_error(&raw_name, &error);
+                return Ok(self.projection());
+            }
+        };
+        let Ok((terminal, logging)) = self.folder_editor_draft_overrides() else {
+            return Ok(self.projection());
+        };
+        let new_folder_id = self.next_folder_id(&folder_name);
+        let mut folder = FolderProfile::new(new_folder_id, folder_name.clone());
+        folder.terminal = terminal;
+        folder.logging = logging;
+        let parent_label = parent_id
+            .as_deref()
+            .and_then(|parent| self.config_document.find_folder(parent))
+            .map(|parent| parent.name.clone())
+            .unwrap_or_default();
+        if let Err(error) = self.config_store.session_tree().create_folder(
+            &mut self.config_document.folders,
+            parent_id.as_deref(),
+            folder,
+        ) {
+            return match error {
+                yshell_config::SessionTreeError::Name(name_error) => {
+                    self.set_new_folder_name_error(&raw_name, &name_error);
+                    Ok(self.projection())
+                }
+                other => Err(AppError::from_error(other)),
+            };
+        }
+        // The parent must be expanded so the new folder is visible in the tree.
+        if let Some(parent) = parent_id.as_deref() {
+            self.collapsed_saved_folders.remove(parent);
+        }
+        // Save = create and close (same as the Session Editor).
+        self.folder_editor.visible = false;
+        self.set_folder_editor_status(
+            "folder-defaults-created",
+            format!("Created folder `{folder_name}`."),
+            folder_name.clone(),
+            String::new(),
+        );
+        match parent_id.as_deref() {
+            Some(_) => self.set_status_kind(
+                "session-folder-created",
+                format!("Created folder `{folder_name}` under `{parent_label}`."),
+                folder_name,
+                parent_label,
+            ),
+            None => self.set_status_kind(
+                "session-folder-created-root",
+                format!(
+                    "Created folder `{folder_name}` in the session tree root and persisted it under sessions/."
+                ),
+                folder_name,
+                String::new(),
+            ),
+        }
         Ok(self.projection())
     }
 

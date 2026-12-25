@@ -5,6 +5,8 @@
 
 pub mod accessibility;
 pub mod auth_dialogs;
+pub mod context_menu_anchor;
+pub mod dock_resize;
 pub mod find_dialog;
 pub mod folder_editor;
 pub mod host_keys_dialog;

@@ -55,6 +55,7 @@ use yshell_gpui_wire::projection::ShellProjection;
 use crate::terminal_input::quick_connect_prefer_text;
 
 use super::accessibility;
+use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
 use super::shell::ShellView;
@@ -1726,6 +1727,32 @@ fn quick_command_menu_target_alive(view: &QuickCommandsView, menu: &QuickCommand
         QuickCommandMenuKind::Row { id } => view.rows.iter().any(|row| &row.id == id),
         QuickCommandMenuKind::Group { id } => view.groups.iter().any(|group| &group.id == id),
     }
+}
+
+/// Width of the row / group context-menu card in logical pixels.
+const QUICK_COMMAND_MENU_WIDTH: f32 = 208.0;
+
+/// Estimated `(width, height)` of the row / group context-menu card: 26 px
+/// items, 1 px hairline separators (`my_1`), `gap_0p5` between children and
+/// `p_1` padding. The row menu gains one "Move to group" entry when groups
+/// exist; the group menu has four entries and one separator. Used only to
+/// keep the card inside the viewport.
+#[must_use]
+fn quick_command_menu_size(view: &QuickCommandsView, menu: &QuickCommandMenu) -> (f32, f32) {
+    let height = match &menu.kind {
+        // Edit, Duplicate, Copy command, [Move to group], ─, Move up,
+        // Move down, ─, Delete
+        QuickCommandMenuKind::Row { .. } => {
+            if view.has_groups() {
+                252.0
+            } else {
+                224.0
+            }
+        }
+        // Rename group, Move group up, Move group down, ─, Delete group
+        QuickCommandMenuKind::Group { .. } => 129.0,
+    };
+    (QUICK_COMMAND_MENU_WIDTH, height)
 }
 
 /// One entry of the local Quick Commands row / group context menu. Disabled
@@ -3688,15 +3715,15 @@ impl ShellView {
             return div().into_any_element();
         }
         let card = self.quick_command_menu_card(menu, view, theme, closing_serial, cx);
-        let menu_layer = deferred(
-            anchored()
-                .position(gpui::point(
-                    px(menu.anchor_x as f32),
-                    px(menu.anchor_y as f32),
-                ))
-                .child(card),
-        )
-        .with_priority(11);
+        // Window-space top-left: the pointer anchor kept whenever the card
+        // fits, otherwise clamped into the viewport with an 8 px margin.
+        let (x, y) = context_menu_origin(
+            (menu.anchor_x as f32, menu.anchor_y as f32),
+            quick_command_menu_size(view, menu),
+            (menu.viewport_width as f32, menu.viewport_height as f32),
+        );
+        let menu_layer =
+            deferred(anchored().position(gpui::point(px(x), px(y))).child(card)).with_priority(11);
         if !interactive {
             return menu_layer.into_any_element();
         }
@@ -5425,5 +5452,65 @@ mod text_edit_model_tests {
         projection.quick_command_editor_label_text = "Disk".to_owned();
         let other = QuickCommandsView::from_projection(&projection, &echoed);
         assert_eq!(other.field_caret(QuickCommandField::Label), Caret::at(4));
+    }
+
+    #[test]
+    fn row_and_group_menu_origin_is_clamped_into_the_viewport() {
+        let mut view = QuickCommandsView::default();
+        let row_menu = QuickCommandMenu {
+            kind: QuickCommandMenuKind::Row {
+                id: "cmd-1".to_owned(),
+            },
+            anchor_x: 24,
+            anchor_y: 48,
+            viewport_width: 1000,
+            viewport_height: 700,
+        };
+        let group_menu = QuickCommandMenu {
+            kind: QuickCommandMenuKind::Group {
+                id: "group-1".to_owned(),
+            },
+            ..row_menu.clone()
+        };
+        // Without groups the row menu has 7 items + 2 separators; the group
+        // menu has 4 items + 1 separator.
+        assert_eq!(quick_command_menu_size(&view, &row_menu), (208.0, 224.0));
+        assert_eq!(quick_command_menu_size(&view, &group_menu), (208.0, 129.0));
+        view.groups.push(QuickCommandGroup {
+            id: "group-1".to_owned(),
+            name: "Group".to_owned(),
+        });
+        // With groups the row menu gains "Move to group" (8 items + 2 sep).
+        assert_eq!(quick_command_menu_size(&view, &row_menu), (208.0, 252.0));
+
+        let viewport = (1000.0, 700.0);
+        for menu in [&row_menu, &group_menu] {
+            let (w, h) = quick_command_menu_size(&view, menu);
+            let anchor = (menu.anchor_x as f32, menu.anchor_y as f32);
+            assert_eq!(
+                context_menu_origin(anchor, (w, h), viewport),
+                anchor,
+                "a pointer with room for the card keeps the exact click position"
+            );
+            assert_eq!(
+                context_menu_origin((995.0, 695.0), (w, h), viewport),
+                (1000.0 - w - 8.0, 700.0 - h - 8.0),
+                "a click near the bottom-right edge is clamped inside the viewport"
+            );
+        }
+
+        let source = include_str!("quick_commands.rs");
+        let layer_start = source
+            .find("fn quick_command_menu_layer(")
+            .expect("menu layer fn");
+        let layer_end = source[layer_start..]
+            .find("fn quick_command_menu_card(")
+            .expect("next fn after menu layer")
+            + layer_start;
+        let layer = &source[layer_start..layer_end];
+        assert!(layer.contains("context_menu_origin("));
+        assert!(layer.contains("deferred("));
+        assert!(layer.contains("anchored()"));
+        assert!(layer.contains("quick_command_menu_size(view, menu)"));
     }
 }

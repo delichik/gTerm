@@ -1747,6 +1747,11 @@ pub struct ShellProjection {
     // the same row shape as the Session Editor override slices above.
     /// `folder_editor_visible`: the Folder Editor modal is open.
     pub folder_editor_visible: bool,
+    /// `folder_editor_is_new`: the Folder Editor is creating a new folder
+    /// (`folder_editor_name_text` is then the editable name draft and the
+    /// parent path is `folder_editor_path_text`); false = editing an existing
+    /// folder's defaults.
+    pub folder_editor_is_new: bool,
     /// `folder_editor_name_text`: name of the target folder.
     pub folder_editor_name_text: String,
     /// `folder_editor_path_text`: path/breadcrumb of the target folder.

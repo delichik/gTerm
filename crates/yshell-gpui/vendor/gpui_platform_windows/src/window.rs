@@ -585,7 +585,7 @@ impl WindowsWindow {
             hide_dwm_border(hwnd, windows_build_number);
         }
         this.state.border_offset.update(hwnd)?;
-        let placement =
+        let (placement, intended_bounds) =
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
         if params.show {
             let mut placement = placement;
@@ -593,39 +593,55 @@ impl WindowsWindow {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
             }
             unsafe { SetWindowPlacement(hwnd, &placement)? };
-            // Task-86: WS_POPUP|WS_CAPTION (`WindowKind::Dialog`) windows only
-            // receive their non-client frame after the first show; the border
-            // offset measured right after creation was 0, so the placement rect
-            // was treated as the client size. Re-measure and grow the OUTER
-            // rect by the frame so the client area equals `params.bounds.size`:
-            // GPUI's viewport/layout then match the visible client exactly (no
-            // 29 px bottom clipping of full-page dialog layouts).
-            if params.kind == WindowKind::Dialog {
-                let prev_w = this.state.border_offset.width_offset.get();
-                let prev_h = this.state.border_offset.height_offset.get();
-                this.state.border_offset.update(hwnd)?;
-                let extra_w = this.state.border_offset.width_offset.get() - prev_w;
-                let extra_h = this.state.border_offset.height_offset.get() - prev_h;
-                if extra_w > 0 || extra_h > 0 {
-                    let mut rect = placement.rcNormalPosition;
-                    let left_extra = extra_w / 2;
-                    let top_extra = extra_h / 2;
-                    rect.left -= left_extra;
-                    rect.top -= top_extra;
-                    rect.right += extra_w - left_extra;
-                    rect.bottom += extra_h - top_extra;
-                    unsafe {
-                        SetWindowPos(
-                            hwnd,
-                            None,
-                            rect.left,
-                            rect.top,
-                            rect.right - rect.left,
-                            rect.bottom - rect.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        )?;
-                    }
+            // Re-measure and settle the window on the exact requested bounds
+            // after the first show. Two Windows behaviours made the initial
+            // `SetWindowPlacement` rect unreliable:
+            //  * WS_POPUP|WS_CAPTION (`WindowKind::Dialog`) windows only
+            //    receive their non-client frame after the first show, so the
+            //    border offset measured right after creation was 0 and the
+            //    client area ended up smaller than `params.bounds.size`;
+            //  * when the window is created on one monitor and
+            //    `SetWindowPlacement` moves it to a monitor with a different
+            //    DPI, Windows sends WM_DPICHANGED. GPUI's handler adopts the
+            //    system-suggested rect, which is the already-target-sized
+            //    window scaled by `newDpi / oldDpi` — a dialog created on the
+            //    primary and placed on a 150 % monitor became 1.5× its
+            //    logical size (and shifted), i.e. it covered the screen.
+            // Re-apply `intended_bounds` (logical px, resolved by
+            // `retrieve_window_placement`) at the window's final DPI so the
+            // client area is exactly the requested size at the requested
+            // position. No-op when nothing moved or scaled.
+            this.state.border_offset.update(hwnd)?;
+            let scale_factor = this.state.scale_factor.get();
+            let target = calculate_window_rect(
+                intended_bounds.to_device_pixels(scale_factor),
+                &this.state.border_offset,
+            );
+            let mut actual = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut actual)? };
+            let target_w = target.right - target.left;
+            let target_h = target.bottom - target.top;
+            let actual_w = actual.right - actual.left;
+            let actual_h = actual.bottom - actual.top;
+            if (actual_w - target_w).abs() > 1
+                || (actual_h - target_h).abs() > 1
+                || (actual.left - target.left).abs() > 1
+                || (actual.top - target.top).abs() > 1
+            {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        target.left,
+                        target.top,
+                        target_w,
+                        target_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )?;
                 }
+                // The frame metrics can differ after landing on the final
+                // monitor/DPI; keep them current for later resizes.
+                this.state.border_offset.update(hwnd)?;
             }
         } else {
             this.state.initial_placement.set(Some(WindowOpenStatus {
@@ -1640,7 +1656,7 @@ fn retrieve_window_placement(
     display: WindowsDisplay,
     initial_bounds: Bounds<Pixels>,
     border_offset: &WindowBorderOffset,
-) -> Result<WINDOWPLACEMENT> {
+) -> Result<(WINDOWPLACEMENT, Bounds<Pixels>)> {
     let mut placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
@@ -1659,9 +1675,9 @@ fn retrieve_window_placement(
     // monitor Windows picked by default, which can have a different DPI than `display`
     // and would otherwise throw off the physical position (e.g. leaving the window
     // partially off-screen when moved to a monitor with a different scale factor).
-    let bounds = bounds.to_device_pixels(display.scale_factor());
-    placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
-    Ok(placement)
+    let device_bounds = bounds.to_device_pixels(display.scale_factor());
+    placement.rcNormalPosition = calculate_window_rect(device_bounds, border_offset);
+    Ok((placement, bounds))
 }
 
 fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, backdrop_type: u32) {

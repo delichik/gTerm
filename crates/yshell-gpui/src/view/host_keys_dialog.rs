@@ -97,13 +97,14 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight, KeyDownEvent,
-    MouseButton, Role, SharedString, Stateful, Window,
+    anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight,
+    KeyDownEvent, MouseButton, Role, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::projection::{HostKeyEntryData, HostKeyGroupData};
 use yshell_gpui_wire::ShellProjection;
 
 use super::accessibility;
+use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
 use super::shell::ShellView;
@@ -873,15 +874,23 @@ impl KnownHostsPending {
     }
 }
 
-/// Local row context-menu state (right-click on a key entry): the target key
-/// and the window-space anchor point.
+/// Local row context-menu state (right-click on a key entry): the target key,
+/// the window-space anchor point and the window viewport captured when the
+/// menu opened (used to clamp the card inside the window).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KnownHostsRowMenu {
     pub group: i32,
     pub entry: i32,
     pub anchor_x: f32,
     pub anchor_y: f32,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
 }
+
+/// Estimated size `(width, height)` of the row-menu card: 200 px wide, two
+/// 28 px items, one hairline separator (`my_1`), `gap_1` between the three
+/// children and `p_1` padding. Used only to keep the card inside the viewport.
+const KNOWN_HOSTS_ROW_MENU_SIZE: (f32, f32) = (200.0, 81.0);
 
 /// Actions offered by the per-entry right-click menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2283,11 +2292,14 @@ impl ShellView {
             return;
         }
         self.known_hosts.focus = KnownHostsFocus::List;
+        let viewport = window.viewport_size();
         self.known_hosts.open_row_menu(KnownHostsRowMenu {
             group,
             entry,
             anchor_x,
             anchor_y,
+            viewport_width: viewport.width.as_f32(),
+            viewport_height: viewport.height.as_f32(),
         });
         self.known_hosts_select(group, entry, window, cx);
         cx.notify();
@@ -2821,29 +2833,8 @@ impl ShellView {
         if let Some(menu) = self.known_hosts.row_menu {
             // Clicking anywhere outside the menu dismisses it without
             // touching the manager behind (the scrim only lives while open).
-            let scrim = div()
-                .id("known-hosts-row-menu-scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, _window, cx| {
-                        cx.stop_propagation();
-                        this.known_hosts.close_row_menu();
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _ev, _window, cx| {
-                        cx.stop_propagation();
-                        this.known_hosts.close_row_menu();
-                        cx.notify();
-                    }),
-                );
             root = root
-                .child(scrim)
+                .child(known_hosts_row_menu_scrim(&menu, cx))
                 .child(self.known_hosts_row_menu(menu, theme, None, cx));
         }
         Some(root)
@@ -2881,9 +2872,6 @@ impl ShellView {
                         cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
             })
-            .absolute()
-            .left(px(menu.anchor_x))
-            .top(px(menu.anchor_y))
             .w(px(200.0))
             .flex()
             .flex_col()
@@ -2937,7 +2925,7 @@ impl ShellView {
             .child(div().h(px(1.0)).w_full().my_1().bg(theme.border))
             .child(remove);
         let reduce_motion = self.state().settings.reduce_motion;
-        match closing_serial {
+        let faded: AnyElement = match closing_serial {
             // Menus only fade in (opacity, 140 ms), never slide / rise / scale.
             // The key carries the close serial, so replacing an open menu
             // replays the fade-in instead of reusing the old animation state.
@@ -2953,7 +2941,18 @@ impl ShellView {
                 crate::view::motion::enter_id(format!("known-hosts-row-menu-fade-out-{serial}")),
                 reduce_motion,
             ),
-        }
+        };
+        // Window-space top-left clamped into the viewport. `deferred` +
+        // `anchored` keeps the card above every ancestor's clip / padding
+        // (the native tool window's `pt(8)` root inset must not shift it).
+        let (x, y) = context_menu_origin(
+            (menu.anchor_x, menu.anchor_y),
+            KNOWN_HOSTS_ROW_MENU_SIZE,
+            (menu.viewport_width, menu.viewport_height),
+        );
+        deferred(anchored().position(gpui::point(px(x), px(y))).child(faded))
+            .with_priority(11)
+            .into_any_element()
     }
 
     fn known_hosts_manager_card(
@@ -3989,6 +3988,42 @@ impl ShellView {
     }
 }
 
+/// Transparent full-window click-catcher behind the open row menu: a left or
+/// right click outside the card dismisses the menu without reaching the
+/// manager behind it. Painted through `deferred` + `anchored` (window
+/// coordinates, viewport-sized) so the tool window's root inset / clip mask
+/// cannot shift or clip it.
+fn known_hosts_row_menu_scrim(menu: &KnownHostsRowMenu, cx: &mut Context<ShellView>) -> AnyElement {
+    let scrim = div()
+        .id("known-hosts-row-menu-scrim")
+        .occlude()
+        .w(px(menu.viewport_width.max(1.0)))
+        .h(px(menu.viewport_height.max(1.0)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.known_hosts.close_row_menu();
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.known_hosts.close_row_menu();
+                cx.notify();
+            }),
+        );
+    deferred(
+        anchored()
+            .position(gpui::point(px(0.0), px(0.0)))
+            .child(scrim),
+    )
+    .with_priority(10)
+    .into_any_element()
+}
+
 fn toolbar_button_id(button: KnownHostsToolbarButton) -> &'static str {
     match button {
         KnownHostsToolbarButton::Add => "known-hosts-add",
@@ -4548,6 +4583,8 @@ mod tests {
             entry: 0,
             anchor_x: 0.0,
             anchor_y: 0.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         });
         state.sync(&view);
         assert!(state.rendered_open);
@@ -4578,6 +4615,8 @@ mod tests {
             entry: 0,
             anchor_x: 0.0,
             anchor_y: 0.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         });
         state.inline_error = Some("boom".to_owned());
         view.visible = false;
@@ -4960,6 +4999,8 @@ mod tests {
                 entry: 1,
                 anchor_x: 120.0,
                 anchor_y: 64.0,
+                viewport_width: 1000.0,
+                viewport_height: 700.0,
             }),
             ..KnownHostsState::default()
         };
@@ -5717,6 +5758,8 @@ mod text_menu_caps_tests {
             entry: 1,
             anchor_x: 120.0,
             anchor_y: 64.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         };
         let mut state = KnownHostsState::default();
         state.open_row_menu(menu);
@@ -5738,6 +5781,8 @@ mod text_menu_caps_tests {
             entry: 0,
             anchor_x: 8.0,
             anchor_y: 9.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         };
         state.open_row_menu(other);
         assert_eq!(state.row_menu, Some(other));
@@ -5748,5 +5793,38 @@ mod text_menu_caps_tests {
         state.clear_row_menu_closing();
         assert_eq!(state.row_menu_closing, None);
         assert_eq!(state.row_menu, Some(other));
+    }
+
+    #[test]
+    fn row_menu_is_window_anchored_deferred_and_clamped_into_the_viewport() {
+        let source = include_str!("host_keys_dialog.rs");
+        let menu_start = source
+            .find("fn known_hosts_row_menu(")
+            .expect("row menu fn");
+        let menu_end = source[menu_start..]
+            .find("fn known_hosts_manager_card(")
+            .expect("next fn after row menu")
+            + menu_start;
+        let menu = &source[menu_start..menu_end];
+        // Window-space anchoring: deferred + anchored, no overlay-relative
+        // absolute left/top (which the tool window's pt(8) root would shift).
+        assert!(menu.contains("deferred(anchored().position("));
+        assert!(menu.contains("context_menu_origin("));
+        assert!(!menu.contains(".absolute()"));
+        assert!(!menu.contains(".left(px(menu.anchor_x))"));
+        assert!(source.contains("known_hosts_row_menu_scrim(&menu, cx)"));
+
+        let anchor = (24.0, 48.0);
+        let viewport = (1000.0, 700.0);
+        assert_eq!(
+            context_menu_origin(anchor, KNOWN_HOSTS_ROW_MENU_SIZE, viewport),
+            anchor,
+            "a pointer with room for the card keeps the exact click position"
+        );
+        assert_eq!(
+            context_menu_origin((995.0, 695.0), KNOWN_HOSTS_ROW_MENU_SIZE, viewport),
+            (1000.0 - 200.0 - 8.0, 700.0 - 81.0 - 8.0),
+            "a click near the bottom-right edge is clamped inside the viewport"
+        );
     }
 }

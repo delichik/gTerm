@@ -371,6 +371,102 @@ impl SessionTreeStore {
         Ok(())
     }
 
+    /// Moves a saved session into `target_folder_id`, persisting it under
+    /// `new_name`, and mirrors the move in the in-memory tree.
+    ///
+    /// The file is renamed before the in-memory tree is touched; the rename is
+    /// rolled back if writing the moved profile fails. `new_name` must not
+    /// collide with another session or sub-folder of the target (callers
+    /// allocate a sibling-unique name first). Moving a session into its
+    /// current folder only renames it.
+    pub fn move_session(
+        &self,
+        folders: &mut [FolderProfile],
+        session_id: &str,
+        target_folder_id: &str,
+        new_name: &str,
+    ) -> Result<SessionProfile, SessionTreeError> {
+        let validated = validate_entry_name(new_name)?;
+        let (source_folder_id, session) = find_session_with_parent(folders, session_id)
+            .map(|(folder_id, session)| (folder_id.to_owned(), session.clone()))
+            .ok_or_else(|| SessionTreeError::NotFound(session_id.to_owned()))?;
+        let target_folder = find_folder(folders, target_folder_id)
+            .ok_or_else(|| SessionTreeError::NotFound(target_folder_id.to_owned()))?;
+        if source_folder_id == target_folder_id {
+            if session.name == validated {
+                return Ok(session);
+            }
+            let mut updated = session;
+            updated.name = validated;
+            self.update_session(folders, updated)?;
+            return find_session(folders, session_id)
+                .cloned()
+                .ok_or_else(|| SessionTreeError::NotFound(session_id.to_owned()));
+        }
+        let sibling_names: Vec<&str> = target_folder
+            .sessions
+            .iter()
+            .filter(|candidate| candidate.id != session_id)
+            .map(|candidate| candidate.name.as_str())
+            .chain(
+                target_folder
+                    .folders
+                    .iter()
+                    .map(|folder| folder.name.as_str()),
+            )
+            .collect();
+        if name_collides(&validated, sibling_names) {
+            return Err(NameError::Collision { name: validated }.into());
+        }
+        let old_path = self
+            .path_for_folder(folders, &source_folder_id)?
+            .join(format!("{}.toml", session.name));
+        let target_dir = self.ensure_folder(folders, target_folder_id)?;
+        let new_path = target_dir.join(format!("{validated}.toml"));
+        if new_path.exists() {
+            return Err(NameError::Collision { name: validated }.into());
+        }
+        let renamed_file = old_path.exists();
+        if renamed_file {
+            fs::rename(&old_path, &new_path)?;
+        }
+        let mut moved = session;
+        moved.name = validated.clone();
+        // The file name and the persisted `name` field must agree; rewrite the
+        // renamed file (or create it when the source had no file yet).
+        if let Err(error) = atomic_write_toml(&new_path, &moved) {
+            if renamed_file {
+                let _ = fs::rename(&new_path, &old_path);
+            } else {
+                let _ = fs::remove_file(&new_path);
+            }
+            return Err(error);
+        }
+        // From here on the file lives in the target folder; mirror that in
+        // memory and roll the file back if the in-memory tree cannot follow.
+        let Some(removed) = remove_session(folders, session_id) else {
+            if renamed_file {
+                let _ = fs::rename(&new_path, &old_path);
+            } else {
+                let _ = fs::remove_file(&new_path);
+            }
+            return Err(SessionTreeError::NotFound(session_id.to_owned()));
+        };
+        let Some(target) = find_folder_mut(folders, target_folder_id) else {
+            if let Some(source) = find_folder_mut(folders, &source_folder_id) {
+                source.sessions.push(removed);
+            }
+            if renamed_file {
+                let _ = fs::rename(&new_path, &old_path);
+            } else {
+                let _ = fs::remove_file(&new_path);
+            }
+            return Err(SessionTreeError::NotFound(target_folder_id.to_owned()));
+        };
+        target.sessions.push(moved.clone());
+        Ok(moved)
+    }
+
     /// Removes a session from memory and deletes its file.
     pub fn delete_session(
         &self,

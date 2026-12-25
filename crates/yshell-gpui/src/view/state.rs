@@ -1156,11 +1156,14 @@ pub enum ShellAction {
     },
     /// Session menu > Edit Session: Host `load_selected_saved_session_into_editor`.
     EditSelectedSavedSession,
-    /// Saved Sessions toolbar > New Folder...: open the local folder-name
-    /// prompt. Submitting sends Host `create_root_saved_folder([name])`.
+    /// Saved Sessions toolbar > New Folder...: open the Host Folder Editor in
+    /// new-folder mode at the session tree root
+    /// (`open_new_folder_editor([])`). The Host projects `folder_editor_visible`
+    /// + `folder_editor_is_new`; nothing is created until Save succeeds.
     NewFolder,
-    /// Folder context menu > New Folder Here...: open the prompt for a child
-    /// of `parent_id` (`create_saved_folder_in_parent([parent, name])`).
+    /// Folder context menu > New Folder Here...: open the Host Folder Editor in
+    /// new-folder mode under `parent_id`
+    /// (`open_new_folder_editor([parent_id])`).
     NewFolderIn {
         parent_id: String,
         parent_name: String,
@@ -1431,6 +1434,16 @@ impl ShellAction {
             ShellAction::EditFolderDefaults { folder_id } => {
                 Some(call("open_folder_editor", vec![folder_id.clone()]))
             }
+            ShellAction::NewFolder => Some(call("open_new_folder_editor", vec![])),
+            ShellAction::NewFolderIn {
+                parent_id,
+                parent_name,
+            } => {
+                // `parent_name` is menu metadata only; the Host resolves the
+                // parent by id when it opens the Folder Editor.
+                let _ = parent_name;
+                Some(call("open_new_folder_editor", vec![parent_id.clone()]))
+            }
             ShellAction::EditSelectedSavedSession => {
                 Some(call("load_selected_saved_session_into_editor", vec![]))
             }
@@ -1446,10 +1459,8 @@ impl ShellAction {
             | ShellAction::OpenSessionsManager
             | ShellAction::OpenFind
             | ShellAction::OpenTerminalLink { .. }
-            | ShellAction::NewFolder
             | ShellAction::CancelNewFolder
             | ShellAction::EditSavedSession { .. }
-            | ShellAction::NewFolderIn { .. }
             | ShellAction::RenameFolderPrompt { .. }
             | ShellAction::RenameSessionPrompt { .. }
             | ShellAction::RenameTabPrompt { .. }

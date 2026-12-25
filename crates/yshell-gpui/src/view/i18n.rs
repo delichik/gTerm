@@ -637,6 +637,10 @@ static TABLE: &[(&str, &str)] = &[
     ("Move to Remote", "移动到远端"),
     ("Move to Right", "移到右侧"),
     ("Move to Top", "移到顶部"),
+    (
+        "Moved saved session `{0}` to `{1}`.",
+        "已将已保存会话 `{0}` 移至 `{1}`。",
+    ),
     ("Moved tab to pane {0}.", "已将标签移动到窗格 {0}。"),
     ("Multi-line paste", "多行粘贴"),
     ("Multi-line paste is blocked in Settings → Terminal.", "多行粘贴已在“设置 → 终端”中阻止。"),
@@ -2108,6 +2112,14 @@ static EXTRA: &[(&str, &str)] = &[
     ("In the sync group", "已在同步组"),
     ("Not in the sync group", "未加入同步组"),
     ("Open SFTP Panel", "打开 SFTP 面板"),
+    // GPUI-only variant of the `session-moved` status: the Host renames a
+    // moved session when the target folder already has a sibling with that
+    // name. `language::localize_status` fills `{0}` = original name,
+    // `{1}` = target folder, `{2}` = resulting name.
+    (
+        "Moved saved session `{0}` to `{1}` as `{2}`.",
+        "已将已保存会话 `{0}` 移至 `{1}`，并重命名为 `{2}`。",
+    ),
 ];
 
 /// Translate an English UI string to the active GPUI language.

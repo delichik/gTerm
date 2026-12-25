@@ -77,6 +77,7 @@ use super::state::{
 };
 use super::sync_input;
 use super::text_context_menu;
+use super::text_edit;
 use super::theme::Theme;
 use super::theme_manager_dialog::{ThemeManagerScrollState, ThemeManagerState};
 use super::tool_window::ToolWindowKind;
@@ -111,6 +112,17 @@ fn shell_tr(en: &'static str) -> &'static str {
             "删除已保存会话 `{0}`？此操作无法撤销。"
         }
         "Delete Session" => "删除会话",
+        // Saved Sessions tree inline rename validation / Host errors.
+        "Name cannot be empty." => "名称不能为空。",
+        "Name cannot be . or .." => "名称不能为 . 或 ..",
+        "Name cannot end with a period." => "名称不能以句点结尾。",
+        "Name cannot contain `{0}`." => "名称不能包含 `{0}`。",
+        "Name cannot contain control characters." => "名称不能包含控制字符。",
+        "Name contains invalid characters." => "名称包含非法字符。",
+        "That name is already in use." => "该名称已被使用。",
+        "This item no longer exists." => "该项目已不存在。",
+        "Rename failed. Try again." => "重命名失败，请重试。",
+        "Rename timed out. Try again." => "重命名超时，请重试。",
         // Tab strip, tool stripe and dialog aria labels.
         "Tab: {0}" => "标签页：{0}",
         "Close {0}" => "关闭 {0}",
@@ -593,6 +605,360 @@ pub(crate) struct LocalPromptSeed {
     pub sftp_local_dialog: Option<super::sftp_panel::SftpLocalDialog>,
 }
 
+/// Payload of a Saved Sessions session row dragged onto a folder row.
+///
+/// Only session rows attach `on_drag` with this type and only folder rows
+/// attach a matching `on_drop`, so OS file drops and other drag sources can
+/// never trigger a session move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionDragPayload {
+    pub(crate) session_id: String,
+    pub(crate) label: String,
+}
+
+/// Host call emitted when a dragged session is dropped on a folder row. The
+/// Host owns the move and its persistence; the Shell never edits the tree
+/// optimistically.
+pub(crate) fn move_saved_session_to_folder_action(
+    session_id: &str,
+    folder_id: &str,
+) -> ShellAction {
+    ShellAction::HostUiCall {
+        method: "move_saved_session_to_folder",
+        args: vec![
+            HostArg::Str(session_id.to_owned()),
+            HostArg::Str(folder_id.to_owned()),
+        ],
+    }
+}
+
+/// How long an inline Saved Sessions rename waits for the Host projection
+/// before it is released with an honest error (the Host call already ran).
+pub(crate) const SAVED_RENAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Local validation failure of an inline Saved Sessions name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SavedRenameProblem {
+    Empty,
+    Reserved,
+    TrailingDot,
+    Forbidden(char),
+    Control,
+}
+
+impl SavedRenameProblem {
+    /// Localized message shown in red under the edited row and as its tooltip.
+    #[must_use]
+    pub(crate) fn message(self) -> String {
+        match self {
+            SavedRenameProblem::Empty => shell_tr("Name cannot be empty.").to_owned(),
+            SavedRenameProblem::Reserved => shell_tr("Name cannot be . or ..").to_owned(),
+            SavedRenameProblem::TrailingDot => {
+                shell_tr("Name cannot end with a period.").to_owned()
+            }
+            SavedRenameProblem::Forbidden(ch) => {
+                shell_fmt("Name cannot contain `{0}`.", &[&ch.to_string()])
+            }
+            SavedRenameProblem::Control => {
+                shell_tr("Name cannot contain control characters.").to_owned()
+            }
+        }
+    }
+}
+
+/// Validate a draft name with the config layer's entry-name rules (trimmed,
+/// non-empty, not `.`/`..`, no trailing period, no path/Windows-forbidden
+/// characters, no control characters). Returns the trimmed name the Host call
+/// would send.
+pub(crate) fn validate_saved_rename_name(name: &str) -> Result<String, SavedRenameProblem> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(SavedRenameProblem::Empty);
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(SavedRenameProblem::Reserved);
+    }
+    if trimmed.ends_with('.') {
+        return Err(SavedRenameProblem::TrailingDot);
+    }
+    if let Some(ch) = trimmed
+        .chars()
+        .find(|ch| matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err(SavedRenameProblem::Forbidden(ch));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(SavedRenameProblem::Control);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Localized message for a Host `rename_saved_*` rejection (the text after
+/// the method prefix in the worker's `HostEvent::Error`). Known Host sentences
+/// map to concise local copy; anything else keeps the raw detail.
+#[must_use]
+pub(crate) fn saved_rename_host_error(detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        return shell_tr("Rename failed. Try again.").to_owned();
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("already exists")
+        || lower.contains("collision")
+        || lower.contains("already in use")
+    {
+        return shell_tr("That name is already in use.").to_owned();
+    }
+    if lower.contains("cannot be empty") || lower.contains("must not be empty") {
+        return shell_tr("Name cannot be empty.").to_owned();
+    }
+    if lower.contains("control character") {
+        return shell_tr("Name cannot contain control characters.").to_owned();
+    }
+    if lower.contains("must not contain") || lower.contains("forbidden") {
+        if let Some(ch) = detail
+            .chars()
+            .find(|ch| matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        {
+            return shell_fmt("Name cannot contain `{0}`.", &[&ch.to_string()]);
+        }
+        return shell_tr("Name contains invalid characters.").to_owned();
+    }
+    if lower.contains("reserved") {
+        return shell_tr("Name cannot be . or ..").to_owned();
+    }
+    if lower.contains("not found") || lower.contains("no longer exists") {
+        return shell_tr("This item no longer exists.").to_owned();
+    }
+    shell_tr("Rename failed: {0}").replace("{0}", detail)
+}
+
+/// Inline rename draft for one row of the left-dock Saved Sessions tree.
+/// View-local: the Host-projected tree is never patched optimistically.
+#[derive(Debug, Clone)]
+pub(crate) struct SavedRename {
+    /// Opaque Host id of the row being renamed (session or folder).
+    pub(crate) id: String,
+    /// Folder rows call `rename_saved_folder`; session rows call
+    /// `rename_saved_session`.
+    pub(crate) folder: bool,
+    /// Host-projected label the edit started from (trimmed comparison base).
+    pub(crate) original: String,
+    /// Current draft text.
+    pub(crate) text: String,
+    /// Caret / selection over `text` (char indices).
+    pub(crate) caret: text_edit::Caret,
+    /// Localized local-validation or Host error. `Some` paints the field red,
+    /// shows the hint line + tooltip and blocks commit.
+    pub(crate) error: Option<String>,
+    /// A Host `rename_saved_*` call is in flight; the editor waits for the
+    /// authoritative projection before closing (keys are swallowed meanwhile).
+    pub(crate) pending: bool,
+    /// Host status baseline captured when the call was dispatched.
+    status_baseline: String,
+    /// Row label baseline captured when the call was dispatched.
+    label_baseline: String,
+    sent_at: std::time::Instant,
+}
+
+/// Host call for a valid inline rename: folders call `rename_saved_folder`,
+/// sessions `rename_saved_session` (the same existing Host methods the old
+/// prompt used). The Host owns validation/persistence and the projection.
+pub(crate) fn saved_rename_action(id: &str, name: &str, folder: bool) -> ShellAction {
+    ShellAction::HostUiCall {
+        method: if folder {
+            "rename_saved_folder"
+        } else {
+            "rename_saved_session"
+        },
+        args: vec![HostArg::Str(id.to_owned()), HostArg::Str(name.to_owned())],
+    }
+}
+
+/// What Enter / Tab / blur should do with the current draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SavedRenameCommit {
+    Invalid(String),
+    Unchanged,
+    Submit {
+        id: String,
+        name: String,
+        folder: bool,
+    },
+}
+
+/// The Host's answer to a pending inline rename, derived from the fresh
+/// projection (row label) and status (`session-renamed` vs worker error).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SavedRenameAnswer {
+    Pending,
+    Renamed,
+    Rejected(String),
+}
+
+impl SavedRename {
+    #[must_use]
+    pub(crate) fn start(id: String, label: String, folder: bool) -> Self {
+        let label = if label.trim().is_empty() {
+            id.clone()
+        } else {
+            label
+        };
+        let caret = text_edit::Caret::end_of(&label);
+        Self {
+            id,
+            folder,
+            original: label.clone(),
+            text: label,
+            caret,
+            error: None,
+            pending: false,
+            status_baseline: String::new(),
+            label_baseline: String::new(),
+            sent_at: std::time::Instant::now(),
+        }
+    }
+
+    /// Recompute the local error from the current draft (after every edit).
+    pub(crate) fn revalidate(&mut self) {
+        self.error = validate_saved_rename_name(&self.text)
+            .err()
+            .map(SavedRenameProblem::message);
+    }
+
+    /// Validate the draft for Enter / Tab / blur.
+    pub(crate) fn decide_commit(&mut self) -> SavedRenameCommit {
+        match validate_saved_rename_name(&self.text) {
+            Err(problem) => {
+                let message = problem.message();
+                self.error = Some(message.clone());
+                SavedRenameCommit::Invalid(message)
+            }
+            Ok(name) => {
+                self.error = None;
+                if name == self.original.trim() {
+                    SavedRenameCommit::Unchanged
+                } else {
+                    SavedRenameCommit::Submit {
+                        id: self.id.clone(),
+                        name,
+                        folder: self.folder,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remember the Host call was dispatched (the editor stays open).
+    pub(crate) fn begin_host_commit(
+        &mut self,
+        status_text: &str,
+        label: &str,
+        now: std::time::Instant,
+    ) {
+        self.pending = true;
+        // A previous rejection may still be the current status text; never let
+        // an identical repeated error look like "no answer" on a retry.
+        self.status_baseline = if status_text.starts_with("rename_saved_folder:")
+            || status_text.starts_with("rename_saved_session:")
+        {
+            String::new()
+        } else {
+            status_text.to_owned()
+        };
+        self.label_baseline = label.to_owned();
+        self.sent_at = now;
+    }
+
+    /// Resolve a pending Host commit against a fresh projection. Success is
+    /// the Host-projected label change or the Host's `session-renamed` status;
+    /// a worker `rename_saved_*: …` error keeps the draft open with the error.
+    pub(crate) fn resolve_host_answer(
+        &mut self,
+        status_kind: &str,
+        status_text: &str,
+        row_label: &str,
+        now: std::time::Instant,
+    ) -> SavedRenameAnswer {
+        if !self.pending {
+            return SavedRenameAnswer::Pending;
+        }
+        if row_label != self.label_baseline {
+            self.pending = false;
+            self.error = None;
+            return SavedRenameAnswer::Renamed;
+        }
+        if status_text != self.status_baseline {
+            // The worker's error text is `rename_saved_*: …`. Check it before
+            // the success kind: a failed call leaves `status_kind` at its
+            // previous value, which may itself be a stale `session-renamed`.
+            let detail = status_text
+                .strip_prefix("rename_saved_folder:")
+                .or_else(|| status_text.strip_prefix("rename_saved_session:"))
+                .map(str::trim);
+            if let Some(detail) = detail {
+                let message = saved_rename_host_error(detail);
+                self.pending = false;
+                self.error = Some(message.clone());
+                return SavedRenameAnswer::Rejected(message);
+            }
+            if status_kind == "session-renamed" {
+                self.pending = false;
+                self.error = None;
+                return SavedRenameAnswer::Renamed;
+            }
+        }
+        if now.saturating_duration_since(self.sent_at) >= SAVED_RENAME_TIMEOUT {
+            self.pending = false;
+            let message = shell_tr("Rename timed out. Try again.").to_owned();
+            self.error = Some(message.clone());
+            return SavedRenameAnswer::Rejected(message);
+        }
+        SavedRenameAnswer::Pending
+    }
+}
+
+/// Floating pill that follows the cursor while a saved session is dragged.
+pub(crate) struct SessionDragPreview {
+    pub(crate) label: String,
+    /// Pointer position inside the dragged row at drag start. GPUI paints the
+    /// preview at `mouse - offset`; re-adding the offset places the pill just
+    /// below/right of the cursor.
+    pub(crate) offset: gpui::Point<gpui::Pixels>,
+    pub(crate) theme: Theme,
+}
+
+impl Render for SessionDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let left = self.offset.x + px(10.0);
+        let top = self.offset.y + px(10.0);
+        div().pl(left).pt(top).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .max_w(px(240.0))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(self.theme.accent)
+                .bg(self.theme.menu_bg)
+                .shadow_md()
+                .text_xs()
+                .text_color(self.theme.text_primary)
+                .child(icons::icon("terminal", 12.0, self.theme.accent))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(SharedString::from(self.label.clone())),
+                ),
+        )
+    }
+}
+
 /// Height of the in-window menu bar (below the native titlebar).
 const MENU_BAR_H: f32 = 30.0;
 
@@ -615,6 +981,10 @@ pub struct ShellView {
     /// In-flight splitter drag (handle geometry copied from the Host
     /// projection at mouse down); `None` when not dragging.
     split_drag: Option<SplitDragState>,
+    /// In-flight dock-edge resize drag (left / right dock width, bottom dock
+    /// height). Local gesture state only: the Host owns the layout through
+    /// `panel_width_preview` / `panel_width_commit`; `None` when not dragging.
+    dock_resize: Option<super::dock_resize::DockResizeDrag>,
     /// Logical-pixel rectangle of the split workspace recorded by its paint
     /// probe; converts splitter pointer positions into Host ratios.
     split_area: Rc<RefCell<Option<SplitArea>>>,
@@ -756,6 +1126,12 @@ pub struct ShellView {
     pub(crate) confirm_prompt: Option<ConfirmPrompt>,
     /// Keyboard focus of the local text prompt (field / Cancel / Submit).
     pub(crate) text_prompt_focus: TextPromptFocus,
+    /// Inline rename draft for one Saved Sessions tree row (view-local; the
+    /// Host projection stays authoritative).
+    pub(crate) saved_rename: Option<SavedRename>,
+    /// Window-space bounds of the inline rename field, recorded by a paint
+    /// probe; a capture-phase mouse-down outside it commits the draft.
+    saved_rename_bounds: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
     /// Keyboard focus of the destructive confirm prompt (Cancel default).
     pub(crate) confirm_prompt_focus: DestructiveConfirmFocus,
     /// Keyboard focus of the Host-driven Close Tabs confirmation (Cancel
@@ -984,6 +1360,7 @@ impl ShellView {
             terminal_secondary: TerminalSlot::Empty,
             terminal_leaves: BTreeMap::new(),
             split_drag: None,
+            dock_resize: None,
             split_area: Rc::new(RefCell::new(None)),
             secondary_viewport_metrics: Rc::new(RefCell::new(None)),
             leaf_viewport_metrics: Rc::new(RefCell::new(BTreeMap::new())),
@@ -1033,6 +1410,8 @@ impl ShellView {
             text_prompt: None,
             confirm_prompt: None,
             text_prompt_focus: TextPromptFocus::Field,
+            saved_rename: None,
+            saved_rename_bounds: Rc::new(RefCell::new(None)),
             confirm_prompt_focus: DestructiveConfirmFocus::Cancel,
             close_tabs_focus: DestructiveConfirmFocus::Cancel,
             window_close_focus: DestructiveConfirmFocus::Cancel,
@@ -1404,6 +1783,32 @@ impl ShellView {
         // popup/prompt the same way the other Host-driven modals do.
         let sftp_dialog_visible = state.sftp.subdialog_visible();
         self.state = state;
+        // Saved Sessions tree inline rename: a modal overlay, Quick Connect or
+        // a layout that hides the Sessions dock ends the local edit; otherwise
+        // a pending Host rename is resolved against the fresh projection.
+        if self.saved_rename.is_some() {
+            let blocked = modal
+                || auth_visible
+                || editor_visible
+                || folder_editor_visible
+                || known_hosts_visible
+                || proxies_visible
+                || theme_manager_visible
+                || private_keys_visible
+                || logging_visible
+                || sftp_dialog_visible
+                || self.about_visible
+                || self.settings_dialog.open
+                || self.find_dialog.open
+                || self.sessions_manager.open
+                || self.state.quick_connect.visible
+                || !self.state.layout().contains(DockPanel::Sessions);
+            if blocked {
+                self.end_saved_rename(cx);
+            } else {
+                self.reconcile_saved_rename(cx);
+            }
+        }
         // A freshly shown Close Tabs confirmation starts on the safe Cancel
         // button; the same prompt keeps whatever Tab moved the ring to.
         if close_tabs_became_visible {
@@ -1736,7 +2141,11 @@ impl ShellView {
                 || self.surface_active(ToolWindowKind::Find)
                 || self.surface_active(ToolWindowKind::SessionsManager)
                 || self.surface_active(ToolWindowKind::Logging)
-                || self.quick_commands_modal_active(),
+                || self.quick_commands_modal_active()
+                // The Saved Sessions tree inline rename is a single-line text
+                // surface of its own: the terminal behind it must not receive
+                // platform text input (WM_CHAR / IME / paste) while editing.
+                || self.saved_rename.is_some(),
             matches!(
                 self.state.workspace_content(),
                 WorkspaceContent::Terminal { .. }
@@ -1756,6 +2165,17 @@ impl ShellView {
     /// the `EntityInputHandler` path agree on who owns text.
     fn terminal_owns_text_input(&self, window: &Window) -> bool {
         self.terminal_content_owns_keyboard() && self.focus.is_focused(window)
+    }
+
+    /// Whether the Saved Sessions tree inline rename currently owns platform
+    /// text input (IME commits / platform paste) in this main window. The
+    /// keydown path is handled separately by `handle_saved_rename_key`; this
+    /// predicate only opens the commit-only platform text path for the draft.
+    fn saved_rename_owns_text_input(&self, window: &Window) -> bool {
+        self.tool_kind.is_none()
+            && self.saved_rename.is_some()
+            && self.focus.is_focused(window)
+            && self.state.layout().contains(DockPanel::Sessions)
     }
 
     /// Stage E / E5: whether this entity is an independent tool window that
@@ -2636,53 +3056,14 @@ impl ShellView {
                 }
                 return;
             }
-            ShellAction::NewFolder => {
-                self.text_prompt = Some(TextPrompt {
-                    kind: TextPromptKind::NewFolder {
-                        parent_id: None,
-                        parent_name: None,
-                    },
-                    value: String::new(),
-                });
-                self.text_prompt_focus = TextPromptFocus::Field;
-                self.ime.set_accepts_text(false);
-                cx.notify();
-                return;
-            }
-            ShellAction::NewFolderIn {
-                parent_id,
-                parent_name,
-            } => {
-                self.text_prompt = Some(TextPrompt {
-                    kind: TextPromptKind::NewFolder {
-                        parent_id: Some(parent_id.clone()),
-                        parent_name: Some(parent_name.clone()),
-                    },
-                    value: String::new(),
-                });
-                self.text_prompt_focus = TextPromptFocus::Field;
-                self.ime.set_accepts_text(false);
-                cx.notify();
-                return;
-            }
             ShellAction::RenameFolderPrompt { id, name } => {
-                self.text_prompt = Some(TextPrompt {
-                    kind: TextPromptKind::RenameFolder { id: id.clone() },
-                    value: name.clone(),
-                });
-                self.text_prompt_focus = TextPromptFocus::Field;
-                self.ime.set_accepts_text(false);
-                cx.notify();
+                // Saved Sessions tree Rename… edits the row label in place
+                // (Enter / blur commits to the Host, Esc cancels).
+                self.start_saved_rename(id, name, window, cx);
                 return;
             }
             ShellAction::RenameSessionPrompt { id, name } => {
-                self.text_prompt = Some(TextPrompt {
-                    kind: TextPromptKind::RenameSession { id: id.clone() },
-                    value: name.clone(),
-                });
-                self.text_prompt_focus = TextPromptFocus::Field;
-                self.ime.set_accepts_text(false);
-                cx.notify();
+                self.start_saved_rename(id, name, window, cx);
                 return;
             }
             ShellAction::RenameTabPrompt { id, name } => {
@@ -2852,6 +3233,11 @@ impl ShellView {
             _ => {}
         }
         let changed = self.state.apply_local(&action);
+        // A local layout change (focus mode, sidebar / panel toggle) can hide
+        // the Sessions dock; an inline rename cannot outlive its editor.
+        if self.saved_rename.is_some() && !self.state.layout().contains(DockPanel::Sessions) {
+            self.end_saved_rename(cx);
+        }
         let mut focus_changed = false;
         if let Some(panel) = toggled_panel {
             if self.state.panel_visible(panel) {
@@ -3623,6 +4009,19 @@ impl ShellView {
             cx.stop_propagation();
             return;
         }
+        // Dock-edge resize drag: Esc restores the size the drag started from
+        // (preview the original width/height back, then persist) and ends the
+        // gesture; every other key is swallowed while dragging so nothing
+        // leaks into the terminal.
+        if self.tool_kind.is_none() && self.dock_resize.is_some() {
+            if ev.keystroke.key.eq_ignore_ascii_case("escape")
+                || ev.keystroke.key.eq_ignore_ascii_case("esc")
+            {
+                self.cancel_dock_resize(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         // Splitter drag (Stage F): the drag only paints a local ghost until the
         // button is released. Esc cancels it locally (no Host call, the Host
         // layout stays where it was); every other key is swallowed so typing
@@ -3818,6 +4217,15 @@ impl ShellView {
             // A popup owns the keyboard (menus are transient); a click on a
             // menu item closes it and dispatches its action. Up/Down/Enter are
             // the keyboard menu path; other keys are swallowed while open.
+            cx.stop_propagation();
+            return;
+        }
+        // Saved Sessions tree inline rename owns the keyboard while active:
+        // typing edits the draft, Enter / Tab commits, Esc cancels, and every
+        // other key is consumed so nothing leaks into the dock / terminal.
+        // It sits below the modals / prompts / popups above (those win if they
+        // are open) and above the dock / chrome / shortcut handlers.
+        if self.saved_rename.is_some() && self.handle_saved_rename_key(ev, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -4359,6 +4767,18 @@ impl EntityInputHandler for ShellView {
         // A platform paste ends any pending composition; the old preedit is
         // discarded, never committed.
         let had_preedit = self.ime_preedit.clear();
+        // Saved Sessions tree inline rename: a platform paste appends to the
+        // local draft (single-line: control characters / line breaks dropped).
+        if self.saved_rename_owns_text_input(window) {
+            self.ime.set_accepts_text(false);
+            if let Some(text) = item.text() {
+                self.saved_rename_append(&text, cx);
+            }
+            if had_preedit {
+                cx.notify();
+            }
+            return;
+        }
         // Stage E / E5: a platform-initiated paste inside a tool window routes
         // its text into that tool's focused field (the tool's own Ctrl+V
         // keydown path is unchanged).
@@ -4416,6 +4836,16 @@ impl EntityInputHandler for ShellView {
         // inline preedit first; the committed text then takes the existing
         // path exactly once (raw Host input / the tool field's key handler).
         let had_preedit = self.ime_preedit.clear();
+        // Saved Sessions tree inline rename: IME commits / WM_CHAR append to
+        // the local draft and never reach the terminal IME adapter or Host.
+        if self.saved_rename_owns_text_input(window) {
+            self.ime.set_accepts_text(false);
+            self.saved_rename_append(text, cx);
+            if had_preedit {
+                cx.notify();
+            }
+            return;
+        }
         // Stage E / E5 (tool-window IME): in a tool window the committed text
         // (WM_CHAR / WM_IME_CHAR / IME GCS_RESULTSTR / platform paste) is routed
         // into the tool's focused text field through its own key handler. It
@@ -4470,6 +4900,18 @@ impl EntityInputHandler for ShellView {
         // tracked here only. It is never sent to the PTY / Host, never inserted
         // into a tool field's buffer and never written to a Host-projected
         // value. An empty `new_text` (Microsoft Pinyin Esc) clears it.
+        if self.saved_rename_owns_text_input(window) {
+            // Inline Saved Sessions rename: track the composing text only;
+            // the field paints it inline at the caret, nothing is committed
+            // until `replace_text_in_range` receives the result string.
+            self.ime.set_accepts_text(false);
+            let changed = self.ime_preedit.mark(new_text, new_selected_range);
+            if changed {
+                window.invalidate_character_coordinates();
+                cx.notify();
+            }
+            return;
+        }
         if self.tool_kind.is_some() {
             self.ime.set_accepts_text(false);
             let changed = if self.tool_owns_text_input(window) {
@@ -4582,7 +5024,9 @@ impl EntityInputHandler for ShellView {
         // Stage F / task-4: Quick Connect is a main-window text surface too; it
         // owns the IME context while visible (terminal behind it does not), so
         // real composition/commit reaches its Host-backed field.
-        self.terminal_owns_text_input(window) || self.quick_connect_owns_text_input(window)
+        self.terminal_owns_text_input(window)
+            || self.quick_connect_owns_text_input(window)
+            || self.saved_rename_owns_text_input(window)
     }
 }
 
@@ -4785,6 +5229,13 @@ impl Render for ShellView {
                 column = column.child(self.dock_panel(&theme, *panel, viewport.width.as_f32(), cx));
             }
             body = body.child(column);
+            // Drag strip on the left dock's inner (right) edge: dragging it
+            // rightwards widens the dock (Host panel_width_preview "left").
+            body = body.child(self.dock_resize_handle(
+                &theme,
+                super::dock_resize::DockResizeSide::Left,
+                cx,
+            ));
         }
 
         let mut center = div()
@@ -4853,6 +5304,13 @@ impl Render for ShellView {
             ));
         }
         if !bottom_panels.is_empty() {
+            // Drag strip on the bottom dock's top edge: dragging it upwards
+            // makes the dock taller (Host panel_width_preview "bottom").
+            center = center.child(self.dock_resize_handle(
+                &theme,
+                super::dock_resize::DockResizeSide::Bottom,
+                cx,
+            ));
             let mut row = div()
                 .id("bottom-dock")
                 .flex()
@@ -4875,6 +5333,13 @@ impl Render for ShellView {
         body = body.child(center);
 
         if !right_panels.is_empty() {
+            // Drag strip on the right dock's inner (left) edge: dragging it
+            // leftwards widens the dock (Host panel_width_preview "right").
+            body = body.child(self.dock_resize_handle(
+                &theme,
+                super::dock_resize::DockResizeSide::Right,
+                cx,
+            ));
             let mut column = div()
                 .id("right-dock")
                 .flex()
@@ -4914,6 +5379,9 @@ impl Render for ShellView {
         // effect on the flex layout or terminal geometry, and neither owns a
         // hitbox. No Host positional drag/indicator state is rendered.
         body = body.child(self.panel_drag_probe(cx));
+        // Capture-phase pointer probe for dock-edge resizing. Paints nothing
+        // and owns no hitbox; the visible handles above start the gesture.
+        body = body.child(self.dock_resize_probe(cx));
         if let Some(overlay) = self.panel_drag_overlay(&theme, &state, viewport.width.as_f32(), cx)
         {
             body = body.child(overlay);
@@ -5118,6 +5586,36 @@ impl Render for ShellView {
                 cx,
             );
             root = root.child(layer);
+        }
+
+        // Saved Sessions tree inline rename: a capture-phase mouse-down
+        // outside the editor commits the draft (an invalid draft keeps editing
+        // and swallows the click). Registered every frame while editing.
+        if self.saved_rename.is_some() {
+            let entity = cx.entity();
+            let bounds = self.saved_rename_bounds.clone();
+            root = root.child(
+                gpui::canvas(
+                    |_bounds, _window, _cx| {},
+                    move |_bounds, _size, window, _cx| {
+                        let entity = entity.clone();
+                        let bounds = bounds.clone();
+                        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            entity.update(cx, |this, cx| {
+                                this.on_saved_rename_outside_mouse_down(ev, &bounds, window, cx);
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(0.0))
+                .h(px(0.0)),
+            );
         }
 
         root
@@ -5647,6 +6145,9 @@ impl ShellView {
                     theme,
                     &self.state,
                     panel_focus.as_ref(),
+                    self.saved_rename.as_ref(),
+                    &self.saved_rename_bounds,
+                    &self.ime_preedit,
                     cx,
                 )),
             DockPanel::Tunnels => div()
@@ -5954,6 +6455,9 @@ impl ShellView {
         theme: &Theme,
         state: &ShellState,
         focused: Option<&accessibility::PanelStop>,
+        rename: Option<&SavedRename>,
+        rename_bounds: &Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+        preedit: &super::ime_preedit::ImePreedit,
         cx: &mut Context<Self>,
     ) -> Div {
         // The Sessions dock is just the tree: its root row is the Saved
@@ -6013,6 +6517,79 @@ impl ShellView {
                 focused,
                 Some(accessibility::PanelStop::SessionsRow(focused_index)) if *focused_index == index
             );
+            // The one row being renamed in place: its label becomes the text
+            // input and the row's click / drag / context-menu handlers are not
+            // attached, so editing never selects, opens, drags or opens a menu.
+            let editing = rename.filter(|rename| rename.id == row.id);
+            if let Some(rename) = editing {
+                // In-place edit row: keep the row's indent, expand chevron /
+                // icon, height and detail, but attach none of the row's
+                // select / open / context-menu / drag handlers.
+                let row_el = div()
+                    .id(SharedString::from(format!("session-row-{}", index)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .w_full()
+                    .pl(indent)
+                    .pr_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if row_focused {
+                        theme.focus_ring
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .text_color(if row.is_folder() {
+                        theme.text_secondary
+                    } else {
+                        theme.text_primary
+                    })
+                    .when(row.is_session() && row.selected, |el| {
+                        el.bg(theme.accent_soft)
+                    })
+                    .when(row.is_folder(), |el| {
+                        el.bg(theme.selection_bg)
+                            .child(icons::icon(
+                                if row.expanded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                },
+                                12.0,
+                                theme.text_secondary,
+                            ))
+                            .child(icons::icon("folder", 14.0, theme.accent))
+                    })
+                    .when(row.is_session(), |el| {
+                        el.child(icons::icon("terminal", 14.0, theme.accent))
+                    })
+                    .child(Self::saved_rename_field(
+                        theme,
+                        rename,
+                        rename_bounds,
+                        preedit,
+                        cx,
+                    ))
+                    .when(!detail.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .max_w(px(110.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(detail.clone())),
+                        )
+                    });
+                rows = rows.child(row_el);
+                if let Some(error) = rename.error.as_ref() {
+                    rows = rows.child(Self::saved_rename_error_line(theme, indent, error));
+                }
+                continue;
+            }
 
             if row.is_folder() {
                 let id = row.id.clone();
@@ -6022,6 +6599,10 @@ impl ShellView {
                 let folder_tip = SharedString::from(label.clone());
                 let a11y_entity = cx.entity();
                 let a11y_id = id.clone();
+                // Drop target for a dragged saved session: any folder row
+                // (including the Saved Sessions root and collapsed folders)
+                // moves the session into that folder.
+                let drop_folder_id = id.clone();
                 let row_el = div()
                     .id(SharedString::from(format!("session-row-{}", index)))
                     .role(Role::Button)
@@ -6046,6 +6627,19 @@ impl ShellView {
                     .text_color(theme.text_secondary)
                     .when(row_focused, |el| el.bg(theme.selection_bg))
                     .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+                    .drag_over::<SessionDragPayload>({
+                        let theme = theme.clone();
+                        move |style, _, _, _| style.bg(theme.accent_soft)
+                    })
+                    .on_drop(
+                        cx.listener(move |this, payload: &SessionDragPayload, window, cx| {
+                            let action = move_saved_session_to_folder_action(
+                                &payload.session_id,
+                                &drop_folder_id,
+                            );
+                            this.dispatch(action, window, cx);
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, window, cx| {
@@ -6171,6 +6765,25 @@ impl ShellView {
                     .when(selected, |el| el.bg(theme.accent_soft))
                     .when(row_focused, |el| el.bg(theme.selection_bg))
                     .hover(|style| style.bg(theme.hover_bg))
+                    // Session rows are the only drag source for
+                    // `SessionDragPayload`; the pill preview follows the cursor
+                    // and the folder row's `on_drop` asks the Host to move it.
+                    .on_drag(
+                        SessionDragPayload {
+                            session_id: id.clone(),
+                            label: label.clone(),
+                        },
+                        {
+                            let theme = theme.clone();
+                            move |payload: &SessionDragPayload, position, _window, cx| {
+                                cx.new(|_| SessionDragPreview {
+                                    label: payload.label.clone(),
+                                    offset: position,
+                                    theme: theme.clone(),
+                                })
+                            }
+                        },
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -6257,6 +6870,124 @@ impl ShellView {
             }
         }
         div().flex().flex_col().flex_1().min_h_0().child(rows)
+    }
+
+    /// Inline rename field for one Saved Sessions tree row: a compact single-
+    /// line editor in the label slot, keeping the row's indent, icons, height
+    /// and detail. The draft/caret live in `SavedRename`; keys are routed by
+    /// `handle_saved_rename_key`, IME commits / paste by the platform input
+    /// handler. A local/Host error paints the border + text red, adds a
+    /// tooltip and is exposed as the field's accessible description.
+    fn saved_rename_field(
+        theme: &Theme,
+        rename: &SavedRename,
+        bounds: &Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+        preedit: &super::ime_preedit::ImePreedit,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let invalid = rename.error.is_some();
+        let text_color = if invalid {
+            theme.critical
+        } else {
+            theme.text_primary
+        };
+        let caret_color = if invalid {
+            theme.critical
+        } else {
+            theme.accent
+        };
+        let border_color = if invalid {
+            theme.critical
+        } else {
+            theme.focus_ring
+        };
+        let bounds_for_probe = bounds.clone();
+        let probe = gpui::canvas(
+            move |bounds, _window, _cx| {
+                *bounds_for_probe.borrow_mut() = Some(bounds);
+            },
+            |_bounds, _size, _window, _cx| {},
+        )
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .w(px(0.0))
+        .h(px(0.0));
+        let text_el: AnyElement = if preedit.is_active() {
+            super::ime_preedit::line_with_caret_and_preedit(
+                &rename.text,
+                rename.caret,
+                preedit,
+                13.0,
+                text_color,
+                caret_color,
+                theme.accent.opacity(0.32),
+            )
+            .into_any_element()
+        } else {
+            text_edit::line_with_caret(
+                &rename.text,
+                rename.caret,
+                13.0,
+                text_color,
+                caret_color,
+                theme.accent.opacity(0.32),
+            )
+            .into_any_element()
+        };
+        let mut field = div()
+            .id("saved-session-rename-input")
+            .role(Role::TextInput)
+            .aria_label(shell_tr("Rename"))
+            .aria_value(SharedString::from(rename.text.clone()))
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .h(px(22.0))
+            .px_2()
+            .rounded(px(4.0))
+            .bg(theme.input_bg)
+            .border_1()
+            .border_color(border_color)
+            .when(rename.pending, |el| el.opacity(0.7))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.open_text_context_menu(
+                        crate::view::text_context_menu::TextMenuTarget::SavedRename,
+                        ev.position.x.as_f32(),
+                        ev.position.y.as_f32(),
+                        cx,
+                    );
+                }),
+            )
+            .child(text_el)
+            .child(probe);
+        if let Some(error) = rename.error.as_ref() {
+            field = field.aria_description(SharedString::from(error.clone()));
+            return accessibility::with_tooltip(field, SharedString::from(error.clone()), theme);
+        }
+        field
+    }
+
+    /// Error hint line under the edited row (red, small); keeps the row's own
+    /// height untouched.
+    fn saved_rename_error_line(theme: &Theme, indent: gpui::Pixels, error: &str) -> Div {
+        div()
+            .pl(indent)
+            .pr_2()
+            .pb_1()
+            .text_xs()
+            .text_color(theme.critical)
+            .child(SharedString::from(error.to_owned()))
     }
 
     /// Centered empty state for a dock panel body.
@@ -7544,6 +8275,213 @@ impl ShellView {
         cx.notify();
     }
 
+    // ---- Dock-edge resizing (left/right width, bottom height) -------------
+    //
+    // The old Slint `tool_dock.slint` exposed resize strips on the three dock
+    // edges; the GPUI shell had dropped them, so the docks were stuck at the
+    // Host-reported size. These handlers restore that gesture with the same
+    // Host contract: preview while dragging (`panel_width_preview`), commit on
+    // release (`panel_width_commit`), and restore on Esc. The splitter drag
+    // (`split_drag`) and this drag (`dock_resize`) are mutually exclusive
+    // local states and each capture listener returns immediately unless its
+    // own state is active.
+
+    /// Visible 5 px drag strip on one dock edge. The left dock's strip sits on
+    /// its right edge, the right dock's on its left edge and the bottom dock's
+    /// on its top edge (all as `flex_none` siblings in the body layout).
+    fn dock_resize_handle(
+        &mut self,
+        theme: &Theme,
+        side: super::dock_resize::DockResizeSide,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        use super::dock_resize::DockResizeSide;
+        let dragging = self.dock_resize.is_some_and(|drag| drag.side == side);
+        let id = match side {
+            DockResizeSide::Left => "dock-resize-left",
+            DockResizeSide::Right => "dock-resize-right",
+            DockResizeSide::Bottom => "dock-resize-bottom",
+        };
+        let tip: SharedString = match side {
+            DockResizeSide::Bottom => SharedString::from("Drag to resize the bottom dock"),
+            DockResizeSide::Left | DockResizeSide::Right => {
+                SharedString::from("Drag to resize the dock")
+            }
+        };
+        let mut handle = div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(tip.clone())
+            .flex_none()
+            .cursor(if side == DockResizeSide::Bottom {
+                CursorStyle::ResizeRow
+            } else {
+                CursorStyle::ResizeColumn
+            })
+            .bg(if dragging {
+                theme.accent
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(move |style| style.bg(theme.accent))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.begin_dock_resize(side, ev, cx);
+                }),
+            );
+        handle = match side {
+            DockResizeSide::Bottom => handle.w_full().h(px(5.0)),
+            DockResizeSide::Left | DockResizeSide::Right => handle.w(px(5.0)).h_full(),
+        };
+        accessibility::with_tooltip(handle, tip, theme)
+    }
+
+    /// Invisible capture-phase pointer probe for dock-edge resizing (same
+    /// pattern as `panel_drag_probe`): paints nothing, owns no hitbox, and only
+    /// listens while the window delivers mouse moves / releases.
+    pub(crate) fn dock_resize_probe(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let entity_for_move = entity.clone();
+        let entity_for_up = entity;
+        gpui::canvas(
+            |_bounds, _window, _cx| {},
+            move |_bounds, _size, window, _cx| {
+                let entity = entity_for_move.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    entity.update(cx, |this, cx| this.on_dock_resize_move(ev, window, cx));
+                });
+                let entity = entity_for_up.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    entity.update(cx, |this, cx| this.on_dock_resize_end(ev, window, cx));
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// Mouse-down on a dock edge strip: remember the side, the pointer
+    /// coordinate on its drag axis and the dock's current (Host-projected)
+    /// size. Nothing is sent until the pointer moves.
+    fn begin_dock_resize(
+        &mut self,
+        side: super::dock_resize::DockResizeSide,
+        ev: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        use super::dock_resize::DockResizeSide;
+        let start_size = {
+            let state = self.state();
+            // Same effective sizes the render uses for the dock columns.
+            match side {
+                DockResizeSide::Left => state.left_dock_width.max(160.0),
+                DockResizeSide::Right => state.right_dock_width.max(180.0),
+                DockResizeSide::Bottom => state.bottom_dock_height.max(120.0),
+            }
+        };
+        self.popup = None;
+        self.dock_resize = Some(super::dock_resize::DockResizeDrag::new(
+            side,
+            (ev.position.x.as_f32(), ev.position.y.as_f32()),
+            start_size,
+        ));
+        cx.notify();
+    }
+
+    /// Capture-phase pointer move while dragging a dock edge: ask the Host to
+    /// preview the new size (in-memory only, not persisted). Identical rounded
+    /// sizes are not re-sent.
+    fn on_dock_resize_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut drag) = self.dock_resize else {
+            return;
+        };
+        let Some(size) = drag.preview_size((ev.position.x.as_f32(), ev.position.y.as_f32())) else {
+            return;
+        };
+        self.dock_resize = Some(drag);
+        cx.stop_propagation();
+        self.dispatch(
+            ShellAction::HostUiCall {
+                method: "panel_width_preview",
+                args: vec![
+                    HostArg::Str(drag.side.as_str().to_owned()),
+                    HostArg::Int(i64::from(size)),
+                ],
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Capture-phase release: persist the previewed dock layout on the Host
+    /// and end the gesture.
+    fn on_dock_resize_end(
+        &mut self,
+        _ev: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.dock_resize.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        let _ = drag;
+        self.dispatch(
+            ShellAction::HostUiCall {
+                method: "panel_width_commit",
+                args: Vec::new(),
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Esc during a dock-edge drag: preview the size the drag started from,
+    /// then commit, so the persisted layout matches what the user sees and the
+    /// dock snaps back.
+    fn cancel_dock_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.dock_resize.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        let original = i64::from(drag.start_size.round() as i32);
+        self.dispatch(
+            ShellAction::HostUiCall {
+                method: "panel_width_preview",
+                args: vec![
+                    HostArg::Str(drag.side.as_str().to_owned()),
+                    HostArg::Int(original),
+                ],
+            },
+            window,
+            cx,
+        );
+        self.dispatch(
+            ShellAction::HostUiCall {
+                method: "panel_width_commit",
+                args: Vec::new(),
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
     /// Centered notice on the dark terminal backdrop (waiting / no tabs / QC closed).
     fn workspace_notice(
         theme: &Theme,
@@ -8329,8 +9267,8 @@ impl ShellView {
             .bg(theme.window_bg)
             .border_b_1()
             .border_color(theme.border)
-            // Clicking blank space in the menu bar (logo, gaps, version
-            // label) dismisses an open Top menu. The popup scrim starts below
+            // Clicking blank space in the menu bar (gaps, version label)
+            // dismisses an open Top menu. The popup scrim starts below
             // the bar so it cannot catch these clicks; title clicks stop
             // propagation and handle their own toggle/switch above.
             .on_mouse_down(
@@ -8353,14 +9291,8 @@ impl ShellView {
                     }
                 }),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .pr_2()
-                    .child(icons::icon("terminal", icons::ICON_MD, theme.accent)),
-            )
+            // No brand icon: the six menu titles start directly at the bar's
+            // left padding (the title's own `px_2` provides its hover inset).
             .child(titles);
         let version = state.flags.app_version_text.trim();
         if !version.is_empty() {
@@ -9109,6 +10041,345 @@ impl ShellView {
         }
     }
 
+    // ---- Saved Sessions tree inline rename ---------------------------------
+
+    /// Start inline rename for one Saved Sessions tree row. Only real rows
+    /// from the current Host projection can be renamed, and the built-in root
+    /// folder (`saved-sessions`) never can. The draft is seeded from the
+    /// Host-projected label; nothing is patched or sent until Enter / blur.
+    fn start_saved_rename(
+        &mut self,
+        id: &str,
+        _name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A Host rename already in flight keeps owning the row until the Host
+        // answers; starting another draft would drop its pending state.
+        if self
+            .saved_rename
+            .as_ref()
+            .is_some_and(|rename| rename.pending)
+        {
+            return;
+        }
+        let Some(row) = self.state.session_tree.iter().find(|row| row.id == id) else {
+            return;
+        };
+        let folder = row.is_folder();
+        if !folder && !row.is_session() {
+            return;
+        }
+        if folder && id == "saved-sessions" {
+            return;
+        }
+        let label = if row.label.trim().is_empty() {
+            row.id.clone()
+        } else {
+            row.label.clone()
+        };
+        self.popup = None;
+        self.text_prompt = None;
+        self.text_menu.close();
+        self.ime.set_accepts_text(false);
+        *self.saved_rename_bounds.borrow_mut() = None;
+        self.saved_rename = Some(SavedRename::start(id.to_owned(), label, folder));
+        // The root focus handle owns keydown + platform text input (IME
+        // commits / paste) while the inline editor is open.
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// End the local inline edit (cancel / Host-confirmed / row gone).
+    fn end_saved_rename(&mut self, cx: &mut Context<Self>) {
+        let had = self.saved_rename.take().is_some();
+        *self.saved_rename_bounds.borrow_mut() = None;
+        if had && self.text_menu.is_open() {
+            self.text_menu.close();
+        }
+        if had {
+            cx.notify();
+        }
+    }
+
+    /// Esc: drop the draft and keep the Host-projected name. No Host call.
+    fn cancel_saved_rename(&mut self, cx: &mut Context<Self>) {
+        self.end_saved_rename(cx);
+    }
+
+    /// Resolve a pending Host rename from the fresh projection: a changed row
+    /// label or the Host `session-renamed` status closes the editor; a worker
+    /// `rename_saved_*: …` error (or timeout) keeps the draft open in red.
+    fn reconcile_saved_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = self.saved_rename.as_ref() else {
+            return;
+        };
+        let Some(row) = self
+            .state
+            .session_tree
+            .iter()
+            .find(|row| row.id == rename.id)
+        else {
+            self.end_saved_rename(cx);
+            return;
+        };
+        if !rename.pending {
+            return;
+        }
+        let row_label = row.label.clone();
+        let status_kind = self.state.status.status_kind.clone();
+        let status_text = self.state.status.status_text.clone();
+        let now = std::time::Instant::now();
+        let Some(rename) = self.saved_rename.as_mut() else {
+            return;
+        };
+        match rename.resolve_host_answer(&status_kind, &status_text, &row_label, now) {
+            SavedRenameAnswer::Pending => {}
+            SavedRenameAnswer::Renamed => self.end_saved_rename(cx),
+            SavedRenameAnswer::Rejected(_) => cx.notify(),
+        }
+    }
+
+    fn saved_rename_append(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(rename) = self.saved_rename.as_mut() {
+            let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
+            if cleaned.is_empty() {
+                return;
+            }
+            if text_edit::insert(&mut rename.text, &mut rename.caret, &cleaned) {
+                rename.revalidate();
+                cx.notify();
+            }
+        }
+    }
+
+    fn saved_rename_backspace(&mut self, cx: &mut Context<Self>) {
+        if let Some(rename) = self.saved_rename.as_mut() {
+            if text_edit::backspace(&mut rename.text, &mut rename.caret) {
+                rename.revalidate();
+                cx.notify();
+            }
+        }
+    }
+
+    fn saved_rename_delete(&mut self, cx: &mut Context<Self>) {
+        if let Some(rename) = self.saved_rename.as_mut() {
+            if text_edit::delete(&mut rename.text, &mut rename.caret) {
+                rename.revalidate();
+                cx.notify();
+            }
+        }
+    }
+
+    fn saved_rename_move(
+        &mut self,
+        motion: text_edit::Motion,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rename) = self.saved_rename.as_mut() {
+            if text_edit::move_caret(&rename.text, &mut rename.caret, motion, extend) {
+                cx.notify();
+            }
+        }
+    }
+
+    fn saved_rename_select_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(rename) = self.saved_rename.as_mut() {
+            if text_edit::select_all(&rename.text, &mut rename.caret) {
+                cx.notify();
+            }
+        }
+    }
+
+    fn saved_rename_cut(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let rename = self.saved_rename.as_mut()?;
+        let cut = text_edit::cut(&mut rename.text, &mut rename.caret)?;
+        rename.revalidate();
+        cx.notify();
+        Some(cut)
+    }
+
+    /// Commit the inline draft: returns `true` when the editor closed or the
+    /// Host call was dispatched, `false` when the draft is invalid (the editor
+    /// stays open, red, with its error tooltip / hint).
+    fn try_commit_saved_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(rename) = self.saved_rename.as_mut() else {
+            return true;
+        };
+        if rename.pending {
+            return true;
+        }
+        match rename.decide_commit() {
+            SavedRenameCommit::Invalid(_) => {
+                cx.notify();
+                false
+            }
+            SavedRenameCommit::Unchanged => {
+                self.end_saved_rename(cx);
+                true
+            }
+            SavedRenameCommit::Submit { id, name, folder } => {
+                let label = self
+                    .state
+                    .session_tree
+                    .iter()
+                    .find(|row| row.id == id)
+                    .map(|row| row.label.clone())
+                    .unwrap_or_default();
+                let status_text = self.state.status.status_text.clone();
+                if let Some(rename) = self.saved_rename.as_mut() {
+                    rename.begin_host_commit(&status_text, &label, std::time::Instant::now());
+                }
+                self.dispatch(saved_rename_action(&id, &name, folder), window, cx);
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    /// Capture-phase mouse-down outside the inline editor: commit on blur.
+    /// An invalid draft keeps editing and swallows the click so it cannot
+    /// select / toggle / open a row behind the error; a pending Host call or
+    /// the open text-field context menu leaves the click to its owner.
+    fn on_saved_rename_outside_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        bounds: &Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rename) = self.saved_rename.as_ref() else {
+            return;
+        };
+        if rename.pending || self.text_menu.is_open() {
+            return;
+        }
+        let Some(bounds) = *bounds.borrow() else {
+            return;
+        };
+        if bounds.contains(&ev.position) {
+            return;
+        }
+        if !self.try_commit_saved_rename(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Keys while the Saved Sessions tree inline rename is active: typing,
+    /// paste, caret/selection edits, Enter / Tab (commit), Esc (cancel). Every
+    /// key is consumed so nothing reaches the terminal / dock / shortcuts.
+    fn handle_saved_rename_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(rename) = self.saved_rename.as_ref() else {
+            return false;
+        };
+        if rename.pending {
+            return true;
+        }
+        let keystroke = &ev.keystroke;
+        let modifiers = keystroke.modifiers;
+        if let Some(text) = quick_connect_prefer_text(
+            ev.prefer_character_input,
+            modifiers.control,
+            modifiers.alt,
+            keystroke.key_char.as_deref(),
+        ) {
+            if let Some(text) = text {
+                self.saved_rename_append(text, cx);
+            }
+            return true;
+        }
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            if modifiers.control && !modifiers.alt && !modifiers.platform {
+                let letter = |target: char| {
+                    let target = target.to_string();
+                    keystroke.key.eq_ignore_ascii_case(&target)
+                        || keystroke
+                            .key_char
+                            .as_deref()
+                            .is_some_and(|ch| ch.eq_ignore_ascii_case(&target))
+                };
+                let motion = match keystroke.key.as_str() {
+                    "left" | "arrowleft" | "arrow_left" => Some(text_edit::Motion::WordLeft),
+                    "right" | "arrowright" | "arrow_right" => Some(text_edit::Motion::WordRight),
+                    "home" => Some(text_edit::Motion::Home),
+                    "end" => Some(text_edit::Motion::End),
+                    _ => None,
+                };
+                if let Some(motion) = motion {
+                    self.saved_rename_move(motion, modifiers.shift, cx);
+                    return true;
+                }
+                if letter('v') {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.saved_rename_append(&text, cx);
+                    }
+                    return true;
+                }
+                if letter('a') {
+                    self.saved_rename_select_all(cx);
+                    return true;
+                }
+                if letter('c') {
+                    if let Some(text) = self
+                        .saved_rename
+                        .as_ref()
+                        .and_then(|rename| rename.caret.selection(&rename.text))
+                        .map(str::to_owned)
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    return true;
+                }
+                if letter('x') {
+                    if let Some(text) = self.saved_rename_cut(cx) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    return true;
+                }
+            }
+            return true;
+        }
+        match keystroke.key.as_str() {
+            "escape" | "esc" => self.cancel_saved_rename(cx),
+            "enter" | "return" | "tab" => {
+                self.try_commit_saved_rename(window, cx);
+            }
+            "backspace" | "bs" => self.saved_rename_backspace(cx),
+            "delete" | "del" => self.saved_rename_delete(cx),
+            "left" | "arrowleft" | "arrow_left" | "right" | "arrowright" | "arrow_right"
+            | "home" | "end" => {
+                let motion = match keystroke.key.as_str() {
+                    "left" | "arrowleft" | "arrow_left" => text_edit::Motion::Left,
+                    "right" | "arrowright" | "arrow_right" => text_edit::Motion::Right,
+                    "home" => text_edit::Motion::Home,
+                    _ => text_edit::Motion::End,
+                };
+                self.saved_rename_move(motion, modifiers.shift, cx);
+            }
+            "space" => self.saved_rename_append(" ", cx),
+            "up" | "arrowup" | "arrow_up" | "down" | "arrowdown" | "arrow_down" => {}
+            _ => {
+                if let Some(text) = keystroke
+                    .key_char
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                {
+                    self.saved_rename_append(text, cx);
+                } else if keystroke.key.chars().count() == 1 {
+                    let text = keystroke.key.clone();
+                    self.saved_rename_append(&text, cx);
+                }
+            }
+        }
+        true
+    }
+
     /// Destructive confirmation: the card opens on Cancel; Tab moves the ring
     /// Cancel ↔ Delete and Enter / Space only activate the focused button. Esc
     /// cancels. The red button is never triggered by a default Enter.
@@ -9648,19 +10919,11 @@ impl ShellView {
                     .child(SharedString::from(status.connection_target.clone())),
             );
         }
-        let status_display = status.display_status_text();
-        if !status_display.is_empty() {
-            left = left.child(accessibility::with_tooltip(
-                div()
-                    .id("status-bar-display")
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.text_secondary)
-                    .child(SharedString::from(status_display.clone())),
-                SharedString::from(status_display),
-                theme,
-            ));
-        }
+        // The left side only carries the persistent connection state (dot +
+        // label + target). Per-operation Host sentences ("已打开新标签。" …)
+        // are intentionally not shown: the user asked to drop the routine
+        // bottom-left operation notes. Selection / SYNC / REC / dimensions on
+        // the right stay untouched.
         let mut right = div().flex().flex_row().items_center().gap_3().flex_none();
         // Live selection readout on the right, independent of the transient
         // Host status sentence so dragging never overwrites or flickers it.
@@ -10939,6 +12202,313 @@ mod tests {
         assert_eq!(
             DestructiveConfirmFocus::Confirm.other(),
             DestructiveConfirmFocus::Cancel
+        );
+    }
+
+    /// Saved Sessions drag/drop: dropping a session payload on any folder row
+    /// emits the Host `move_saved_session_to_folder` call with the session id
+    /// first and the target folder id second. The action is a plain Host call:
+    /// the Shell applies no optimistic local tree edit.
+    #[test]
+    fn session_drag_payload_emits_host_move_call_for_folder_targets() {
+        let payload = SessionDragPayload {
+            session_id: "saved-one".to_owned(),
+            label: "One".to_owned(),
+        };
+        assert_eq!(payload.session_id, "saved-one");
+        let root_action =
+            move_saved_session_to_folder_action(&payload.session_id, "saved-sessions");
+        assert_eq!(
+            root_action,
+            ShellAction::HostUiCall {
+                method: "move_saved_session_to_folder",
+                args: vec![
+                    HostArg::Str("saved-one".to_owned()),
+                    HostArg::Str("saved-sessions".to_owned()),
+                ],
+            }
+        );
+        let mut state = ShellState::default();
+        assert!(
+            !state.apply_local(&root_action),
+            "moving a session must wait for the Host projection"
+        );
+        let nested_action = move_saved_session_to_folder_action(&payload.session_id, "folder-prod");
+        assert_eq!(
+            nested_action,
+            ShellAction::HostUiCall {
+                method: "move_saved_session_to_folder",
+                args: vec![
+                    HostArg::Str("saved-one".to_owned()),
+                    HostArg::Str("folder-prod".to_owned()),
+                ],
+            }
+        );
+        assert!(!state.apply_local(&nested_action));
+    }
+
+    // -----------------------------------------------------------------------
+    // Saved Sessions tree inline rename
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn saved_rename_local_validation_matches_config_name_rules() {
+        use super::validate_saved_rename_name as validate;
+        use super::SavedRenameProblem as P;
+        assert_eq!(validate("  Work  "), Ok("Work".to_owned()));
+        assert_eq!(validate("工作"), Ok("工作".to_owned()));
+        assert_eq!(validate("a b"), Ok("a b".to_owned()));
+        assert_eq!(validate(""), Err(P::Empty));
+        assert_eq!(validate("   \t "), Err(P::Empty));
+        assert_eq!(validate("."), Err(P::Reserved));
+        assert_eq!(validate(".."), Err(P::Reserved));
+        assert_eq!(validate("work."), Err(P::TrailingDot));
+        assert_eq!(validate("work. "), Err(P::TrailingDot));
+        assert_eq!(validate("a/b"), Err(P::Forbidden('/')));
+        assert_eq!(validate("a\\b"), Err(P::Forbidden('\\')));
+        assert_eq!(validate("a:b"), Err(P::Forbidden(':')));
+        assert_eq!(validate("a*b"), Err(P::Forbidden('*')));
+        assert_eq!(validate("a?b"), Err(P::Forbidden('?')));
+        assert_eq!(validate("a\"b"), Err(P::Forbidden('"')));
+        assert_eq!(validate("a<b"), Err(P::Forbidden('<')));
+        assert_eq!(validate("a>b"), Err(P::Forbidden('>')));
+        assert_eq!(validate("a|b"), Err(P::Forbidden('|')));
+        assert_eq!(validate("a\u{7}b"), Err(P::Control));
+        assert_eq!(validate("a\nb"), Err(P::Control));
+        assert_eq!(validate("a\0b"), Err(P::Control));
+        assert!(validate("bad/name.").is_err());
+    }
+
+    #[test]
+    fn saved_rename_copy_localizes_validation_and_host_errors() {
+        i18n::set_active_language(crate::view::language::Language::ZhCn);
+        assert_eq!(
+            validate_saved_rename_name("").unwrap_err().message(),
+            "名称不能为空。"
+        );
+        assert_eq!(
+            validate_saved_rename_name("a/b").unwrap_err().message(),
+            "名称不能包含 `/`。"
+        );
+        assert_eq!(
+            saved_rename_host_error("name `Work` already exists in this location"),
+            "该名称已被使用。"
+        );
+        assert_eq!(
+            saved_rename_host_error("a folder named `Work` already exists"),
+            "该名称已被使用。"
+        );
+        assert_eq!(
+            saved_rename_host_error("folder name cannot be empty"),
+            "名称不能为空。"
+        );
+        assert_eq!(
+            saved_rename_host_error("folder name must not contain `/` or null characters"),
+            "名称不能包含 `/`。"
+        );
+        assert_eq!(
+            saved_rename_host_error("saved session `gone` was not found"),
+            "该项目已不存在。"
+        );
+        assert_eq!(
+            saved_rename_host_error("name `a` must not contain control characters"),
+            "名称不能包含控制字符。"
+        );
+        assert!(saved_rename_host_error("disk is read-only").starts_with("重命名失败："));
+        assert!(saved_rename_host_error("disk is read-only").contains("disk is read-only"));
+        assert_eq!(saved_rename_host_error("   "), "重命名失败，请重试。");
+        i18n::set_active_language(crate::view::language::Language::EnUs);
+        assert_eq!(
+            validate_saved_rename_name("a/b").unwrap_err().message(),
+            "Name cannot contain `/`."
+        );
+        assert_eq!(
+            saved_rename_host_error("already exists"),
+            "That name is already in use."
+        );
+        i18n::set_active_language(crate::view::language::Language::ZhCn);
+    }
+
+    #[test]
+    fn saved_rename_draft_validates_live_and_commits_only_valid_changes() {
+        use text_edit::{Caret, Motion};
+        let mut rename = SavedRename::start("saved-1".to_owned(), "Prod".to_owned(), false);
+        assert_eq!(rename.text, "Prod");
+        assert_eq!(rename.caret, Caret::at(4));
+        assert!(rename.error.is_none());
+        // Unchanged name: no Host call, editor closes (Unchanged).
+        assert_eq!(rename.decide_commit(), SavedRenameCommit::Unchanged);
+
+        // Typing invalid input turns the draft red immediately on revalidate.
+        rename.text = "bad/name".to_owned();
+        rename.caret = Caret::end_of(&rename.text);
+        rename.revalidate();
+        assert_eq!(
+            rename.error.as_deref(),
+            Some(
+                validate_saved_rename_name("bad/name")
+                    .unwrap_err()
+                    .message()
+                    .as_str()
+            )
+        );
+        // Enter on an invalid name keeps editing (Invalid), never submits.
+        match rename.decide_commit() {
+            SavedRenameCommit::Invalid(message) => {
+                assert_eq!(
+                    message,
+                    validate_saved_rename_name("bad/name")
+                        .unwrap_err()
+                        .message()
+                )
+            }
+            other => panic!("invalid draft must not commit: {other:?}"),
+        }
+        assert!(rename.error.is_some());
+
+        // Empty / whitespace-only is invalid too.
+        rename.text = "   ".to_owned();
+        rename.caret = Caret::at(3);
+        assert!(matches!(
+            rename.decide_commit(),
+            SavedRenameCommit::Invalid(_)
+        ));
+
+        // A valid changed name submits the trimmed value; editing clears the error.
+        rename.text = "  Prod 2  ".to_owned();
+        rename.caret = Caret::end_of(&rename.text);
+        rename.revalidate();
+        assert!(rename.error.is_none());
+        assert_eq!(
+            rename.decide_commit(),
+            SavedRenameCommit::Submit {
+                id: "saved-1".to_owned(),
+                name: "Prod 2".to_owned(),
+                folder: false,
+            }
+        );
+
+        // Text-edit helpers keep the draft/caret model consistent.
+        let mut draft = SavedRename::start("f".to_owned(), "abc".to_owned(), true);
+        assert!(text_edit::insert(&mut draft.text, &mut draft.caret, "你"));
+        draft.revalidate();
+        assert_eq!(draft.text, "abc你");
+        assert!(text_edit::move_caret(
+            &draft.text,
+            &mut draft.caret,
+            Motion::Left,
+            false
+        ));
+        assert!(text_edit::backspace(&mut draft.text, &mut draft.caret));
+        draft.revalidate();
+        assert_eq!(draft.text, "abc");
+        assert!(draft.error.is_none());
+
+        // Folder drafts call the folder Host method; sessions the session one.
+        assert_eq!(
+            saved_rename_action("folder-1", "Work 2", true),
+            ShellAction::HostUiCall {
+                method: "rename_saved_folder",
+                args: vec![
+                    HostArg::Str("folder-1".to_owned()),
+                    HostArg::Str("Work 2".to_owned()),
+                ],
+            }
+        );
+        assert_eq!(
+            saved_rename_action("saved-1", "Prod 2", false),
+            ShellAction::HostUiCall {
+                method: "rename_saved_session",
+                args: vec![
+                    HostArg::Str("saved-1".to_owned()),
+                    HostArg::Str("Prod 2".to_owned()),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn saved_rename_waits_for_host_answer_and_keeps_draft_on_rejection_or_timeout() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut rename = SavedRename::start("folder-1".to_owned(), "Work".to_owned(), true);
+        rename.text = "Production".to_owned();
+        rename.caret = text_edit::Caret::end_of(&rename.text);
+        assert!(matches!(
+            rename.decide_commit(),
+            SavedRenameCommit::Submit { .. }
+        ));
+        rename.begin_host_commit("Idle", "Work", start);
+        assert!(rename.pending);
+        // The commit stays pending while the projection is still the old tree.
+        assert_eq!(
+            rename.resolve_host_answer("", "Idle", "Work", start + Duration::from_millis(20)),
+            SavedRenameAnswer::Pending
+        );
+        assert!(rename.pending);
+
+        // Host success: the projection carries the new label → close.
+        assert_eq!(
+            rename.resolve_host_answer(
+                "session-renamed",
+                "Renamed folder to `Production`.",
+                "Production",
+                start + Duration::from_millis(30)
+            ),
+            SavedRenameAnswer::Renamed
+        );
+        assert!(!rename.pending);
+        assert!(rename.error.is_none());
+
+        // Host success without a label change (status only) also closes.
+        let mut renamed = SavedRename::start("saved-1".to_owned(), "One".to_owned(), false);
+        renamed.text = "Two".to_owned();
+        renamed.begin_host_commit("Idle", "One", start);
+        assert_eq!(
+            renamed.resolve_host_answer(
+                "session-renamed",
+                "Renamed saved session `saved-1`.",
+                "One",
+                start + Duration::from_millis(30)
+            ),
+            SavedRenameAnswer::Renamed
+        );
+
+        // Host rejection (worker error prefix) keeps the draft + error, never
+        // pretends success.
+        let mut rejected = SavedRename::start("folder-1".to_owned(), "Work".to_owned(), true);
+        rejected.text = "Prod".to_owned();
+        rejected.begin_host_commit("Idle", "Work", start);
+        let answer = rejected.resolve_host_answer(
+            "session-renamed",
+            "rename_saved_folder: a folder named `Prod` already exists",
+            "Work",
+            start + Duration::from_millis(30),
+        );
+        assert_eq!(
+            answer,
+            SavedRenameAnswer::Rejected(saved_rename_host_error("already exists"))
+        );
+        assert!(!rejected.pending);
+        assert_eq!(rejected.error.as_deref(), Some("该名称已被使用。"));
+        assert_eq!(rejected.text, "Prod", "the draft survives the rejection");
+        // Retrying the same valid changed name re-submits (never silently drops).
+        assert!(matches!(
+            rejected.decide_commit(),
+            SavedRenameCommit::Submit { .. }
+        ));
+
+        // No answer at all: timeout releases the wait with an honest error.
+        let mut timed_out = SavedRename::start("saved-1".to_owned(), "One".to_owned(), false);
+        timed_out.text = "Two".to_owned();
+        timed_out.begin_host_commit("Idle", "One", start);
+        let late = start + SAVED_RENAME_TIMEOUT + Duration::from_millis(1);
+        let answer = timed_out.resolve_host_answer("", "Idle", "One", late);
+        assert!(matches!(answer, SavedRenameAnswer::Rejected(_)));
+        assert!(!timed_out.pending);
+        assert_eq!(
+            timed_out.error.as_deref(),
+            Some(shell_tr("Rename timed out. Try again."))
         );
     }
 }

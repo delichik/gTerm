@@ -89,16 +89,19 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, Rgba, Role, SharedString, Stateful, Window,
+    anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::projection::SavedSessionStatusRow;
 use yshell_gpui_wire::ShellProjection;
 
 use super::accessibility;
+use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
-use super::shell::ShellView;
+use super::shell::{
+    move_saved_session_to_folder_action, SessionDragPayload, SessionDragPreview, ShellView,
+};
 use super::state::{HostArg, SessionTreeRow, ShellAction};
 use super::text_edit::{self, Caret, Motion};
 use super::theme::Theme;
@@ -106,12 +109,14 @@ use crate::terminal_input::quick_connect_prefer_text;
 
 /// Dialog title / accessible name.
 pub const SESSIONS_MANAGER_TITLE: &str = "Sessions Manager";
-/// Card width in logical pixels (960-like manager). The native Sessions Manager
-/// window is exactly this size: full-bleed content with the same 16 px padding.
-pub(crate) const MANAGER_CARD_WIDTH: f32 = 960.0;
-/// Card height in logical pixels (680-like manager); clamps to the window. The
-/// native Sessions Manager window is exactly this size (full-bleed).
-pub(crate) const MANAGER_CARD_HEIGHT: f32 = 680.0;
+/// Card width in logical pixels. The native Sessions Manager window is exactly
+/// this size: full-bleed content with the same 16 px padding. 880 px still
+/// leaves the tree rows (name + host + status) plenty of room while staying
+/// comfortably inside a 125–150 % DPI laptop's logical work area.
+pub(crate) const MANAGER_CARD_WIDTH: f32 = 880.0;
+/// Card height in logical pixels; clamps to the window. The native Sessions
+/// Manager window is exactly this size (full-bleed).
+pub(crate) const MANAGER_CARD_HEIGHT: f32 = 620.0;
 /// How long a `connect_all_saved_sessions` Host call may stay in flight
 /// before the local pending guard clears with an honest notice.
 pub const CONNECT_ALL_TIMEOUT: Duration = Duration::from_secs(6);
@@ -662,14 +667,37 @@ pub enum SessionsManagerRowMenuKind {
     Blank,
 }
 
-/// Local right-click menu state: target + window-space anchor (rounded
-/// pixels). The menu is a pure opacity fade (see `motion::fade_popup_in` /
-/// `motion::fade_popup_out`).
+/// Local right-click menu state: target + window-space anchor and the window
+/// viewport (rounded pixels, captured when the menu opened so the card can be
+/// clamped inside the window). The menu is a pure opacity fade (see
+/// `motion::fade_popup_in` / `motion::fade_popup_out`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionsManagerRowMenu {
     pub kind: SessionsManagerRowMenuKind,
     pub anchor_x: i32,
     pub anchor_y: i32,
+    pub viewport_width: i32,
+    pub viewport_height: i32,
+}
+
+/// Width of the row-menu card in logical pixels.
+const SESSIONS_MANAGER_ROW_MENU_WIDTH: f32 = 220.0;
+
+/// Estimated height of the row-menu card for each target kind: 26 px items,
+/// 1 px hairline separators (`my_1`), `gap_0p5` between children and `p_1`
+/// padding. Used only to keep the card inside the viewport.
+#[must_use]
+fn sessions_manager_row_menu_height(kind: &SessionsManagerRowMenuKind) -> f32 {
+    match kind {
+        // Connect, Open in New Tab, ─, Edit Session, Rename, Duplicate,
+        // Open SFTP, ─, Delete...
+        SessionsManagerRowMenuKind::Session { .. } => 224.0,
+        // New Session Here, New Folder..., ─, Rename..., Delete..., ─,
+        // Edit Folder Defaults…
+        SessionsManagerRowMenuKind::Folder { .. } => 168.0,
+        // New Session, New Folder..., ─, Expand All, Collapse All, ─, Refresh
+        SessionsManagerRowMenuKind::Blank => 168.0,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1248,10 +1276,13 @@ impl ShellView {
         if let Some(index) = row_index {
             self.sessions_manager_select_row(index, window, cx);
         }
+        let viewport = window.viewport_size();
         self.sessions_manager.open_row_menu(SessionsManagerRowMenu {
             kind,
             anchor_x: ev.position.x.as_f32().round() as i32,
             anchor_y: ev.position.y.as_f32().round() as i32,
+            viewport_width: viewport.width.as_f32().round() as i32,
+            viewport_height: viewport.height.as_f32().round() as i32,
         });
         cx.notify();
     }
@@ -1385,8 +1416,8 @@ impl ShellView {
         cx.notify();
     }
 
-    /// Close the manager and open the local New Folder prompt (Host call when
-    /// the prompt is submitted).
+    /// Close the manager and ask the Host for the New Folder editor
+    /// (`open_new_folder_editor`, Folder Editor in new-folder mode).
     fn sessions_manager_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sessions_manager.close();
         self.dispatch(ShellAction::NewFolder, window, cx);
@@ -1633,8 +1664,8 @@ impl ShellView {
         );
     }
 
-    /// Folder-menu New Folder…: close the manager and open the existing local
-    /// folder-name prompt for a child of this folder.
+    /// Folder-menu New Folder…: close the manager and ask the Host for the New
+    /// Folder editor under this folder (`open_new_folder_editor([folder_id])`).
     fn sessions_manager_menu_new_folder_here(
         &mut self,
         folder_id: &str,
@@ -2870,6 +2901,9 @@ impl ShellView {
                     let a11y_collapse_id = row_id.clone();
                     let menu_id = row_id.clone();
                     let menu_label = label.clone();
+                    // Dragged session rows can be dropped on any folder row
+                    // (including the Saved Sessions root and collapsed folders).
+                    let drop_folder_id = row_id.clone();
                     list = list.child(
                         div()
                             .id(SharedString::from(format!("sessions-manager-row-{index}")))
@@ -2896,6 +2930,19 @@ impl ShellView {
                                 el.border_1().border_color(theme.focus_ring)
                             })
                             .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+                            .drag_over::<SessionDragPayload>({
+                                let theme = theme.clone();
+                                move |style, _, _, _| style.bg(theme.accent_soft)
+                            })
+                            .on_drop(cx.listener(
+                                move |this, payload: &SessionDragPayload, window, cx| {
+                                    let action = move_saved_session_to_folder_action(
+                                        &payload.session_id,
+                                        &drop_folder_id,
+                                    );
+                                    this.dispatch(action, window, cx);
+                                },
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -3070,6 +3117,24 @@ impl ShellView {
                         el.border_1().border_color(theme.focus_ring)
                     })
                     .hover(|style| style.bg(theme.hover_bg))
+                    // Session rows drag as `SessionDragPayload`; folder rows
+                    // above accept the drop and ask the Host to move it.
+                    .on_drag(
+                        SessionDragPayload {
+                            session_id: row_id.clone(),
+                            label: label.clone(),
+                        },
+                        {
+                            let theme = theme.clone();
+                            move |payload: &SessionDragPayload, position, _window, cx| {
+                                cx.new(|_| SessionDragPreview {
+                                    label: payload.label.clone(),
+                                    offset: position,
+                                    theme: theme.clone(),
+                                })
+                            }
+                        },
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -3359,7 +3424,7 @@ impl ShellView {
                 }
             }
             if let Some(menu) = row_menu.as_ref() {
-                let menu_scrim = manager_menu_scrim(cx);
+                let menu_scrim = manager_menu_scrim(menu, cx);
                 let menu_card = self.sessions_manager_row_menu(
                     menu,
                     pending,
@@ -3416,7 +3481,7 @@ impl ShellView {
             }
         }
         if let Some(menu) = row_menu.as_ref() {
-            let menu_scrim = manager_menu_scrim(cx);
+            let menu_scrim = manager_menu_scrim(menu, cx);
             let menu_card = self.sessions_manager_row_menu(
                 menu,
                 pending,
@@ -3472,9 +3537,6 @@ impl ShellView {
                         cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
             })
-            .absolute()
-            .left(px(menu.anchor_x as f32))
-            .top(px(menu.anchor_y as f32))
             .w(px(220.0))
             .flex()
             .flex_col()
@@ -3732,7 +3794,7 @@ impl ShellView {
                     ));
             }
         }
-        match closing_serial {
+        let faded: gpui::AnyElement = match closing_serial {
             // Menus only fade in (opacity, 140 ms), never slide / rise / scale.
             // The key carries the close serial, so replacing an open menu
             // replays the fade-in instead of reusing the old animation state.
@@ -3751,7 +3813,21 @@ impl ShellView {
                 )),
                 reduce_motion,
             ),
-        }
+        };
+        // Window-space top-left clamped into the viewport. `deferred` +
+        // `anchored` keeps the card above every ancestor's clip / padding
+        // (the native tool window's `pt(8)` root inset must not shift it).
+        let (x, y) = context_menu_origin(
+            (menu.anchor_x as f32, menu.anchor_y as f32),
+            (
+                SESSIONS_MANAGER_ROW_MENU_WIDTH,
+                sessions_manager_row_menu_height(&menu.kind),
+            ),
+            (menu.viewport_width as f32, menu.viewport_height as f32),
+        );
+        deferred(anchored().position(gpui::point(px(x), px(y))).child(faded))
+            .with_priority(11)
+            .into_any_element()
     }
 }
 
@@ -3764,13 +3840,15 @@ fn manager_menu_separator(theme: &Theme) -> Div {
 }
 
 /// Transparent full-window scrim behind the local row menu: a left or right
-/// click outside the menu closes only the menu.
-fn manager_menu_scrim(cx: &mut Context<ShellView>) -> Stateful<Div> {
-    div()
+/// click outside the menu closes only the menu. Painted through `deferred` +
+/// `anchored` (window coordinates, viewport-sized) so the tool window's root
+/// inset / clip mask cannot shift or clip it.
+fn manager_menu_scrim(menu: &SessionsManagerRowMenu, cx: &mut Context<ShellView>) -> AnyElement {
+    let scrim = div()
         .id("sessions-manager-row-menu-scrim")
         .occlude()
-        .absolute()
-        .inset_0()
+        .w(px(menu.viewport_width.max(1) as f32))
+        .h(px(menu.viewport_height.max(1) as f32))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _ev, _window, cx| {
@@ -3788,7 +3866,14 @@ fn manager_menu_scrim(cx: &mut Context<ShellView>) -> Stateful<Div> {
         .on_mouse_down(
             MouseButton::Middle,
             cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-        )
+        );
+    deferred(
+        anchored()
+            .position(gpui::point(px(0.0), px(0.0)))
+            .child(scrim),
+    )
+    .with_priority(10)
+    .into_any_element()
 }
 
 /// One row of the local Sessions Manager context menu. Disabled entries are
@@ -5223,6 +5308,8 @@ mod text_edit_model_tests {
             },
             anchor_x: 120,
             anchor_y: 240,
+            viewport_width: 1000,
+            viewport_height: 700,
         };
         state.row_menu = Some(session_menu.clone());
         // A projection that still contains the target keeps the menu open.
@@ -5244,6 +5331,8 @@ mod text_edit_model_tests {
             },
             anchor_x: 10,
             anchor_y: 20,
+            viewport_width: 1000,
+            viewport_height: 700,
         });
         state.request_delete("saved-prod-db", "Prod DB");
         assert!(state.row_menu.is_none());
@@ -5253,6 +5342,8 @@ mod text_edit_model_tests {
             kind: SessionsManagerRowMenuKind::Blank,
             anchor_x: 0,
             anchor_y: 0,
+            viewport_width: 1000,
+            viewport_height: 700,
         });
         state.begin_action(SessionActionKind::Duplicate, &tree, "status", now);
         assert!(state.row_menu.is_none());
@@ -5262,6 +5353,8 @@ mod text_edit_model_tests {
             kind: SessionsManagerRowMenuKind::Blank,
             anchor_x: 0,
             anchor_y: 0,
+            viewport_width: 1000,
+            viewport_height: 700,
         });
         state.close();
         assert!(state.row_menu.is_none());
@@ -5282,6 +5375,8 @@ mod text_edit_model_tests {
             kind: SessionsManagerRowMenuKind::Blank,
             anchor_x: 12,
             anchor_y: 34,
+            viewport_width: 1000,
+            viewport_height: 700,
         };
         state.open_row_menu(menu.clone());
         assert_eq!(state.row_menu.as_ref(), Some(&menu));
@@ -5302,6 +5397,8 @@ mod text_edit_model_tests {
             kind: SessionsManagerRowMenuKind::Blank,
             anchor_x: 90,
             anchor_y: 90,
+            viewport_width: 1000,
+            viewport_height: 700,
         };
         state.open_row_menu(other.clone());
         assert_eq!(state.row_menu.as_ref(), Some(&other));
@@ -5459,5 +5556,61 @@ mod text_edit_model_tests {
         state.delete_focus = DeleteConfirmFocus::Delete;
         state.request_delete("saved-two", "Two");
         assert_eq!(state.delete_focus, DeleteConfirmFocus::Cancel);
+    }
+
+    #[test]
+    fn row_menu_is_window_anchored_deferred_and_clamped_into_the_viewport() {
+        let viewport = (1000.0, 700.0);
+        let session = SessionsManagerRowMenuKind::Session {
+            id: "saved-one".to_owned(),
+            label: "One".to_owned(),
+        };
+        let folder = SessionsManagerRowMenuKind::Folder {
+            id: "folder-one".to_owned(),
+            label: "One".to_owned(),
+        };
+        // Session: 7 items + 2 separators. Folder / blank: 5 items + 2
+        // separators. Overestimating is harmless; these match the card.
+        assert_eq!(sessions_manager_row_menu_height(&session), 224.0);
+        assert_eq!(sessions_manager_row_menu_height(&folder), 168.0);
+        assert_eq!(
+            sessions_manager_row_menu_height(&SessionsManagerRowMenuKind::Blank),
+            168.0
+        );
+        for kind in [session, folder, SessionsManagerRowMenuKind::Blank] {
+            let height = sessions_manager_row_menu_height(&kind);
+            let anchor = (24.0, 48.0);
+            assert_eq!(
+                context_menu_origin(anchor, (SESSIONS_MANAGER_ROW_MENU_WIDTH, height), viewport),
+                anchor,
+                "a pointer with room for the card keeps the exact click position"
+            );
+            assert_eq!(
+                context_menu_origin(
+                    (995.0, 695.0),
+                    (SESSIONS_MANAGER_ROW_MENU_WIDTH, height),
+                    viewport
+                ),
+                (1000.0 - 220.0 - 8.0, 700.0 - height - 8.0),
+                "a click near the bottom-right edge is clamped inside the viewport"
+            );
+        }
+
+        let source = include_str!("sessions_manager.rs");
+        let menu_start = source
+            .find("fn sessions_manager_row_menu(")
+            .expect("row menu fn");
+        let menu_end = source[menu_start..]
+            .find("fn manager_menu_separator(")
+            .expect("next fn after row menu")
+            + menu_start;
+        let menu = &source[menu_start..menu_end];
+        // Window-space anchoring: deferred + anchored, no overlay-relative
+        // absolute left/top (which the tool window's pt(8) root would shift).
+        assert!(menu.contains("deferred(anchored().position("));
+        assert!(menu.contains("context_menu_origin("));
+        assert!(!menu.contains(".left(px(menu.anchor_x as f32))"));
+        assert!(menu.contains("fn manager_menu_scrim("));
+        assert!(source.contains("manager_menu_scrim(menu, cx)"));
     }
 }

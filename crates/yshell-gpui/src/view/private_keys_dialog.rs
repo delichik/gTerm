@@ -129,13 +129,14 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, rgba, AnyElement, ClipboardItem, Context, Div, FontWeight, KeyDownEvent,
-    MouseButton, Role, SharedString, Stateful, Window,
+    anchored, deferred, div, prelude::*, px, rgba, AnyElement, ClipboardItem, Context, Div,
+    FontWeight, KeyDownEvent, MouseButton, Role, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::projection::PrivateKeyRowData;
 use yshell_gpui_wire::ShellProjection;
 
 use super::accessibility;
+use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
 use super::shell::ShellView;
@@ -2183,13 +2184,22 @@ pub struct PrivateKeysPendingBaseline {
 }
 
 /// Local row context-menu state (right-click on a managed key row): the
-/// right-clicked row index and the window-space anchor point.
+/// right-clicked row index, the window-space anchor point and the window
+/// viewport captured when the menu opened (used to clamp the card inside the
+/// window).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrivateKeysRowMenu {
     pub index: i32,
     pub anchor_x: f32,
     pub anchor_y: f32,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
 }
+
+/// Estimated size `(width, height)` of the row-menu card: 200 px wide, five
+/// 28 px items, two hairline separators (`my_1`), `gap_1` between the seven
+/// children and `p_1` padding. Used only to keep the card inside the viewport.
+const PRIVATE_KEYS_ROW_MENU_SIZE: (f32, f32) = (200.0, 190.0);
 
 /// Actions offered by the per-row right-click menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4542,10 +4552,13 @@ impl ShellView {
             return;
         }
         self.private_keys.focus = PrivateKeysFocus::List;
+        let viewport = window.viewport_size();
         self.private_keys.open_row_menu(PrivateKeysRowMenu {
             index,
             anchor_x,
             anchor_y,
+            viewport_width: viewport.width.as_f32(),
+            viewport_height: viewport.height.as_f32(),
         });
         if view.selected_row_index() != Some(index) {
             // Host owns the selection; the menu action planner re-checks it.
@@ -5417,29 +5430,8 @@ impl ShellView {
                     // Clicking anywhere outside the menu dismisses it without
                     // touching the manager behind (the scrim only lives while
                     // open).
-                    let scrim = div()
-                        .id("private-keys-row-menu-scrim")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                this.private_keys.close_row_menu();
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                this.private_keys.close_row_menu();
-                                cx.notify();
-                            }),
-                        );
                     root = root
-                        .child(scrim)
+                        .child(private_keys_row_menu_scrim(&menu, cx))
                         .child(self.private_keys_row_menu(menu, theme, None, cx));
                 }
                 Some(root)
@@ -5557,9 +5549,6 @@ impl ShellView {
                         cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
             })
-            .absolute()
-            .left(px(menu.anchor_x))
-            .top(px(menu.anchor_y))
             .w(px(200.0))
             .flex()
             .flex_col()
@@ -5658,7 +5647,7 @@ impl ShellView {
             ))
         };
         let reduce_motion = self.state().settings.reduce_motion;
-        match closing_serial {
+        let faded: AnyElement = match closing_serial {
             // Menus only fade in (opacity, 140 ms), never slide or scale. The
             // key carries the close serial, so replacing an open menu replays
             // the fade-in instead of reusing the old animation state.
@@ -5674,7 +5663,18 @@ impl ShellView {
                 crate::view::motion::enter_id(format!("private-keys-row-menu-fade-out-{serial}")),
                 reduce_motion,
             ),
-        }
+        };
+        // Window-space top-left clamped into the viewport. `deferred` +
+        // `anchored` keeps the card above every ancestor's clip / padding
+        // (the native tool window's `pt(8)` root inset must not shift it).
+        let (x, y) = context_menu_origin(
+            (menu.anchor_x, menu.anchor_y),
+            PRIVATE_KEYS_ROW_MENU_SIZE,
+            (menu.viewport_width, menu.viewport_height),
+        );
+        deferred(anchored().position(gpui::point(px(x), px(y))).child(faded))
+            .with_priority(11)
+            .into_any_element()
     }
 
     fn private_keys_manager_card(
@@ -7645,6 +7645,45 @@ impl ShellView {
     }
 }
 
+/// Transparent full-window click-catcher behind the open row menu: a left or
+/// right click outside the card dismisses the menu without reaching the
+/// manager behind it. Painted through `deferred` + `anchored` (window
+/// coordinates, viewport-sized) so the tool window's root inset / clip mask
+/// cannot shift or clip it.
+fn private_keys_row_menu_scrim(
+    menu: &PrivateKeysRowMenu,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let scrim = div()
+        .id("private-keys-row-menu-scrim")
+        .occlude()
+        .w(px(menu.viewport_width.max(1.0)))
+        .h(px(menu.viewport_height.max(1.0)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.private_keys.close_row_menu();
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.private_keys.close_row_menu();
+                cx.notify();
+            }),
+        );
+    deferred(
+        anchored()
+            .position(gpui::point(px(0.0), px(0.0)))
+            .child(scrim),
+    )
+    .with_priority(10)
+    .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8979,6 +9018,8 @@ mod tests {
             index: 0,
             anchor_x: 10.0,
             anchor_y: 20.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         });
         assert_eq!(
             intent(&view, &menu_state, "escape"),
@@ -9093,6 +9134,8 @@ mod tests {
             index: 0,
             anchor_x: 12.0,
             anchor_y: 24.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         };
         let mut state = synced(&view);
         state.row_menu = Some(menu);
@@ -11161,13 +11204,19 @@ mod tests {
         assert!(menu.contains("private-keys-row-menu-fade-out-{serial}"));
         assert!(!menu.contains("translate"));
         assert!(!menu.contains(".scale("));
+        // Window-space anchoring: deferred + anchored and a clamped origin.
+        assert!(menu.contains("deferred(anchored().position("));
+        assert!(menu.contains("context_menu_origin("));
+        assert!(!menu.contains(".left(px(menu.anchor_x))"));
 
         // Overlay: the menu sits above an outside-click scrim.
         let overlay = region(
             "pub(crate) fn private_keys_overlay(",
             "fn private_keys_row_menu(",
         );
-        assert!(overlay.contains("private-keys-row-menu-scrim"));
+        assert!(source.contains("fn private_keys_row_menu_scrim("));
+        assert!(source.contains("\"private-keys-row-menu-scrim\""));
+        assert!(overlay.contains("private_keys_row_menu_scrim(&menu, cx)"));
         assert!(overlay.contains("private_keys_row_menu(menu, theme, None, cx)"));
 
         // Details: short empty state; structured rows only with a selection.
@@ -12284,6 +12333,8 @@ mod text_edit_model_tests {
             index: 0,
             anchor_x: 120.0,
             anchor_y: 64.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         };
         let mut state = PrivateKeysState::default();
         state.open_row_menu(menu);
@@ -12304,6 +12355,8 @@ mod text_edit_model_tests {
             index: 1,
             anchor_x: 8.0,
             anchor_y: 9.0,
+            viewport_width: 1000.0,
+            viewport_height: 700.0,
         };
         state.open_row_menu(other);
         assert_eq!(state.row_menu, Some(other));
@@ -12314,5 +12367,21 @@ mod text_edit_model_tests {
         state.clear_row_menu_closing();
         assert_eq!(state.row_menu_closing, None);
         assert_eq!(state.row_menu, Some(other));
+    }
+
+    #[test]
+    fn row_menu_origin_keeps_the_pointer_and_clamps_into_the_viewport() {
+        let anchor = (24.0, 48.0);
+        let viewport = (1000.0, 700.0);
+        assert_eq!(
+            context_menu_origin(anchor, PRIVATE_KEYS_ROW_MENU_SIZE, viewport),
+            anchor,
+            "a pointer with room for the card keeps the exact click position"
+        );
+        assert_eq!(
+            context_menu_origin((995.0, 695.0), PRIVATE_KEYS_ROW_MENU_SIZE, viewport),
+            (1000.0 - 200.0 - 8.0, 700.0 - 190.0 - 8.0),
+            "a click near the bottom-right edge is clamped inside the viewport"
+        );
     }
 }

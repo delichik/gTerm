@@ -69,8 +69,12 @@ impl AppRuntime {
 
         // N9：掉线/关闭的源或目标在这里自动收敛（标签级状态机只读标签与会话表）。
         let sync_changed = self.reconcile_input_sync();
+        // The focused shell may have reported a new cwd (OSC 7 / OSC 9;9);
+        // move a still-following SFTP pane with it. In-process runtimes have
+        // no SFTP control worker, so this poll is also their follow trigger.
+        let cwd_follow_changed = self.sync_sftp_cwd_follow();
 
-        Ok(active_changed || background_state_changed || sync_changed)
+        Ok(active_changed || background_state_changed || sync_changed || cwd_follow_changed)
     }
 
     pub fn poll_all_terminal_outputs(&mut self) -> AppResult<Option<AppProjection>> {

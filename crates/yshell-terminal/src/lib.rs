@@ -2,6 +2,7 @@
 
 pub mod cell;
 pub mod color;
+pub mod cwd;
 pub mod grid;
 pub mod input;
 pub mod keys;
@@ -14,6 +15,7 @@ pub mod selection;
 
 pub use cell::{CellStyle, TerminalCell};
 pub use color::{CellColor, TerminalColor};
+pub use cwd::{normalize_reported_cwd, parse_osc7_cwd, parse_osc9_9_cwd};
 pub use grid::{
     normalize_line_width, TerminalGrid, TerminalModes, DEFAULT_SCROLLBACK_LINES,
     DEFAULT_SCROLLBACK_MAX_CELLS,

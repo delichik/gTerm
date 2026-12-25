@@ -489,6 +489,9 @@ and Folder Editor work, 1:1 by name and type from
 - **Folder Editor** (L2172-2183, populated from `runtime/folder_editor.rs`;
   N5 folder-level defaults):
   - `folder_editor_visible`: the modal is open.
+  - `folder_editor_is_new`: true when the modal is creating a new folder
+    (`folder_editor_name_text` is then the editable name draft and
+    `folder_editor_path_text` the parent folder path; Save creates the folder).
   - `folder_editor_name_text` / `folder_editor_path_text`: target folder name
     and path/breadcrumb.
   - `folder_editor_status_text`: inline status English fallback; `""` when

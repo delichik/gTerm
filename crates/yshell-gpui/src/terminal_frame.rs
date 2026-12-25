@@ -2816,6 +2816,26 @@ mod tests {
         assert!(state.folder_editor.status_kind_text.is_empty());
     }
 
+    /// New-folder mode flag: `folder_editor_is_new` maps 1:1 from the Host
+    /// projection and is cleared together with the rest of the mirror.
+    #[test]
+    fn folder_editor_new_mode_flag_maps_from_projection() {
+        let projection = ShellProjection::from_value(serde_json::json!({
+            "folder_editor_visible": true,
+            "folder_editor_is_new": true,
+            "folder_editor_path_text": "Root / Ops"
+        }))
+        .expect("new folder editor projection decodes");
+        let state = state_from_projection(&projection, &crate::view::ShellState::default());
+        assert!(state.folder_editor.visible);
+        assert!(state.folder_editor.is_new);
+        assert_eq!(state.folder_editor.path_text, "Root / Ops");
+        let gone = ShellProjection::from_value(serde_json::json!({})).unwrap();
+        let state = state_from_projection(&gone, &state);
+        assert!(!state.folder_editor.visible);
+        assert!(!state.folder_editor.is_new);
+    }
+
     /// Phase 13: `state_from_projection` maps every Host `host_keys_*` /
     /// `hosts_*` field into `ShellState::known_hosts`. Groups/entries and the
     /// sub-dialog drafts are mirrored even while the modal is hidden (the view

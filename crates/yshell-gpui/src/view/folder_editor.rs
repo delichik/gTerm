@@ -2,6 +2,13 @@
 //! Appearance (theme reference + fonts), Terminal (scrollback limits) and
 //! Logging (enabled / format / directory).
 //!
+//! The same surface hosts **New Folder** (`folder_editor_is_new`): an editable
+//! folder-name input plus the same three default groups — no session-only
+//! fields (host / port / authentication). `Save` sends `save_new_folder_editor`
+//! (the Host validates the name, creates the folder with only the explicit
+//! overrides and closes the editor); `Cancel` / Esc / × send
+//! `close_folder_editor` and create nothing.
+//!
 //! ## Host ownership
 //!
 //! Everything shown here is a 1:1 mirror of the wire projection's
@@ -35,6 +42,9 @@
 //!   (scheme / font / log format): `folder_editor_field_selected([key, index])`
 //!   with the Host-projected option index (a JSON integer).
 //! * `reset_all_folder_editor`, `save_folder_editor`, `close_folder_editor`.
+//! * new-folder mode: `update_new_folder_editor_name` on every name edit and
+//!   `save_new_folder_editor` on Save (Reset All is hidden; Cancel creates
+//!   nothing).
 //!
 //! ## Save / pending / errors
 //!
@@ -76,7 +86,8 @@
 //! Keyboard map (pure router: [`folder_key_intent`]):
 //!
 //! * Tab / Shift+Tab: next / previous focusable (all field rows, then Reset
-//!   All, Close, Save; wrapping).
+//!   All, Close, Save; wrapping). In new-folder mode the name input is the
+//!   first stop, Reset All is hidden, and the buttons read Cancel / Create.
 //! * Up / Down: previous / next focus on non-choice rows; on a choice row
 //!   (scheme, font, log format) Up/Left cycles to the previous option and
 //!   Down/Right to the next option (wrapping), dispatching the Host select
@@ -150,7 +161,9 @@ pub const FOLDER_SAVE_TIMEOUT_MESSAGE: &str =
 /// Prefix of the worker's `HostEvent::Error` text for a rejected
 /// `save_folder_editor` call: `format!("{method}: {error}")`.
 const FOLDER_SAVE_ERROR_PREFIX: &str = "save_folder_editor";
+const FOLDER_CREATE_ERROR_PREFIX: &str = "save_new_folder_editor";
 const FOLDER_SAVE_ERROR_EN: &str = "Could not save the folder defaults";
+const FOLDER_CREATE_ERROR_EN: &str = "Could not create the folder";
 
 /// Localized Chinese for Folder Editor strings the shared `i18n` catalog does
 /// not cover. Catalog-backed strings fall through to `i18n::t` (and unknown
@@ -176,6 +189,21 @@ fn folder_tr(en: &'static str) -> &'static str {
         "Per session" => "按会话生效",
         "No options are available." => "没有可用选项。",
         "No settings reported by the Host." => "Host 未报告任何设置。",
+        // New-folder mode (the Folder Editor creates the folder on Save).
+        "Folder name" => "文件夹名称",
+        "Set a name and any defaults. The folder is created when you save." => {
+            "设置名称和默认项，保存后创建文件夹。"
+        }
+        "Folder name must not be empty." => "请输入文件夹名称。",
+        "This name is reserved. Choose another." => "该名称不可用，请换一个。",
+        "A folder name cannot contain / \\ : * ? \" < > |." => {
+            "文件夹名称不能包含 / \\ : * ? \" < > |。"
+        }
+        "A folder name cannot contain control characters." => "文件夹名称不能包含控制字符。",
+        "A folder with this name already exists here." => "此位置已有同名文件夹。",
+        "Could not create the folder: {0}" => "无法创建文件夹：{0}",
+        "Created folder `{0}`." => "已创建文件夹 `{0}`。",
+        "New Folder — {0}" => "新建文件夹 — {0}",
         _ => i18n::t(en),
     }
 }
@@ -290,6 +318,11 @@ fn folder_field_from_wire(row: &TriStateFieldData) -> FolderTriStateField {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FolderEditorView {
     pub visible: bool,
+    /// New-folder mode: `name_text` is the editable name draft and `path_text`
+    /// is the parent folder path. Save creates the folder (Host
+    /// `save_new_folder_editor`) instead of saving defaults for an existing
+    /// folder.
+    pub is_new: bool,
     pub name_text: String,
     pub path_text: String,
     pub status_text: String,
@@ -302,9 +335,19 @@ pub struct FolderEditorView {
 }
 
 impl FolderEditorView {
+    /// Dialog title for the current mode.
+    pub fn title(&self) -> &'static str {
+        if self.is_new {
+            "New Folder"
+        } else {
+            "Edit Folder Defaults"
+        }
+    }
+
     pub fn from_projection(projection: &ShellProjection) -> Self {
         Self {
             visible: projection.folder_editor_visible,
+            is_new: projection.folder_editor_is_new,
             name_text: projection.folder_editor_name_text.clone(),
             path_text: projection.folder_editor_path_text.clone(),
             status_text: projection.folder_editor_status_text.clone(),
@@ -464,6 +507,8 @@ pub fn folder_status_is_error(kind: &str) -> bool {
             | "folder-defaults-invalid-field"
             | "folder-defaults-logging-toggle-invalid"
             | "folder-defaults-logging-format-invalid"
+            | "folder-defaults-new-name-required"
+            | "folder-defaults-new-name-invalid"
     )
 }
 
@@ -503,12 +548,33 @@ pub fn folder_status_display(view: &FolderEditorView) -> String {
         ),
         "folder-defaults-saved" => folder_fmt("Saved folder defaults for `{0}`.", &[p1]),
         "folder-defaults-opened" => folder_fmt("Opened folder defaults for `{0}`.", &[p1]),
+        "folder-defaults-created" => folder_fmt("Created folder `{0}`.", &[p1]),
+        "folder-defaults-new-name-required" => {
+            folder_tr("Folder name must not be empty.").to_owned()
+        }
+        "folder-defaults-new-name-invalid" => match p1 {
+            "reserved" => folder_tr("This name is reserved. Choose another.").to_owned(),
+            "forbidden" => {
+                folder_tr("A folder name cannot contain / \\ : * ? \" < > |.").to_owned()
+            }
+            "control" => folder_tr("A folder name cannot contain control characters.").to_owned(),
+            "collision" => folder_tr("A folder with this name already exists here.").to_owned(),
+            _ => view.status_text.clone(),
+        },
         _ => view.status_text.clone(),
     }
 }
 
-/// Localized dialog aria label (Host folder name kept verbatim).
+/// Localized dialog title / aria label (Host folder name kept verbatim).
 pub fn folder_dialog_label(view: &FolderEditorView) -> String {
+    if view.is_new {
+        let path = view.path_text.trim();
+        return if path.is_empty() {
+            folder_tr("New Folder").to_owned()
+        } else {
+            folder_fmt("New Folder — {0}", &[path])
+        };
+    }
     let name = view.name_text.trim();
     if name.is_empty() {
         folder_tr("Folder Defaults").to_owned()
@@ -583,6 +649,32 @@ pub fn folder_save_action() -> ShellAction {
 /// `close_folder_editor` — cancel / Esc / × / backdrop.
 pub fn folder_close_action() -> ShellAction {
     folder_action("close_folder_editor")
+}
+
+/// `save_new_folder_editor` — validates the name + overrides, creates the
+/// folder (with its `.folder.toml` overrides) and closes the editor. The Host
+/// keeps the modal open on failure.
+pub fn folder_new_save_action() -> ShellAction {
+    folder_action("save_new_folder_editor")
+}
+
+/// The Save call for the current mode: `save_new_folder_editor` while creating
+/// a folder, `save_folder_editor` while editing an existing folder's defaults.
+pub fn folder_submit_action(view: &FolderEditorView) -> ShellAction {
+    if view.is_new {
+        folder_new_save_action()
+    } else {
+        folder_save_action()
+    }
+}
+
+/// `update_new_folder_editor_name([full_name])` — full name draft value (never
+/// deltas); ignored by the Host in edit mode.
+fn folder_name_action(name: &str) -> ShellAction {
+    folder_ui_call(
+        "update_new_folder_editor_name",
+        vec![HostArg::Str(name.to_owned())],
+    )
 }
 
 /// A tri-state target of one row.
@@ -674,6 +766,8 @@ pub fn folder_choice_cycle_action(field: &FolderTriStateField, delta: i32) -> Op
 pub enum FolderFocus {
     #[default]
     None,
+    /// The new-folder name input (new-folder mode only; first Tab stop).
+    Name,
     /// A tri-state row, keyed by `field.key`.
     Row(String),
     ResetAll,
@@ -681,14 +775,21 @@ pub enum FolderFocus {
     Save,
 }
 
-/// Tab order: every field row in Host group order, then Reset All, Close and
-/// Save.
+/// Tab order: in new-folder mode the name input first, then every field row in
+/// Host group order, then Close and Save (Reset All is hidden while creating);
+/// in edit mode every field row, then Reset All, Close and Save.
 pub fn folder_focusables(view: &FolderEditorView) -> Vec<FolderFocus> {
-    let mut focusables: Vec<FolderFocus> = view
-        .all_fields()
-        .map(|field| FolderFocus::Row(field.key.clone()))
-        .collect();
-    focusables.push(FolderFocus::ResetAll);
+    let mut focusables: Vec<FolderFocus> = Vec::new();
+    if view.is_new {
+        focusables.push(FolderFocus::Name);
+    }
+    focusables.extend(
+        view.all_fields()
+            .map(|field| FolderFocus::Row(field.key.clone())),
+    );
+    if !view.is_new {
+        focusables.push(FolderFocus::ResetAll);
+    }
     focusables.push(FolderFocus::Close);
     focusables.push(FolderFocus::Save);
     focusables
@@ -724,6 +825,7 @@ fn folder_initial_focus(view: &FolderEditorView) -> FolderFocus {
 /// Whether the focused row is an editable explicit text / number input.
 pub fn folder_focus_is_text(view: &FolderEditorView, focus: &FolderFocus) -> bool {
     match focus {
+        FolderFocus::Name => view.is_new,
         FolderFocus::Row(key) => view
             .field(key)
             .is_some_and(|field| field.accepts_text() && field.is_explicit()),
@@ -892,12 +994,47 @@ pub fn folder_key_intent(
             // Enter must never trigger the bulk reset; use Space or a click.
             FolderFocus::ResetAll => FolderKeyIntent::Ignore,
             FolderFocus::Close => FolderKeyIntent::CloseRequest,
-            FolderFocus::Save | FolderFocus::Row(_) | FolderFocus::None => FolderKeyIntent::Save,
+            FolderFocus::Save | FolderFocus::Name | FolderFocus::Row(_) | FolderFocus::None => {
+                FolderKeyIntent::Save
+            }
         };
     }
 
     // 5. Focused control.
     match &state.focus {
+        FolderFocus::Name => {
+            if !view.is_new {
+                return FolderKeyIntent::Ignore;
+            }
+            if is_up {
+                return FolderKeyIntent::FocusPrev;
+            }
+            if is_down {
+                return FolderKeyIntent::FocusNext;
+            }
+            if is_backspace {
+                return FolderKeyIntent::Backspace;
+            }
+            if is_delete {
+                return FolderKeyIntent::DeleteForward;
+            }
+            if is_left {
+                return FolderKeyIntent::MoveCaret(Motion::Left, mods.shift);
+            }
+            if is_right {
+                return FolderKeyIntent::MoveCaret(Motion::Right, mods.shift);
+            }
+            if is_home {
+                return FolderKeyIntent::MoveCaret(Motion::Home, mods.shift);
+            }
+            if is_end {
+                return FolderKeyIntent::MoveCaret(Motion::End, mods.shift);
+            }
+            if let Some(text) = printable_key_text(key, key_char) {
+                return FolderKeyIntent::Append(text);
+            }
+            FolderKeyIntent::Ignore
+        }
         FolderFocus::Row(field_key) => {
             let Some(field) = view.field(field_key) else {
                 return FolderKeyIntent::Ignore;
@@ -1008,6 +1145,12 @@ pub struct FolderTextDraft {
 #[derive(Debug, Clone, Default)]
 pub struct FolderEditorState {
     pub focus: FolderFocus,
+    /// Local new-folder name draft (new-folder mode). Host
+    /// `folder_editor_name_text` echoes never overwrite it while the editor
+    /// stays open on the same target.
+    pub name_draft: String,
+    /// Caret + selection of the name draft (char indices into `name_draft`).
+    pub name_caret: Caret,
     pub text_draft: Option<FolderTextDraft>,
     /// Caret + selection of the focused text / number draft (char indices
     /// into `text_draft.value`).
@@ -1027,10 +1170,15 @@ pub struct FolderEditorState {
     /// Inline failure text for the last save attempt (cleared on the next
     /// edit / control action, the next save attempt or when the modal closes).
     pub save_error: Option<String>,
+    /// Host save call the pending state belongs to: `save_folder_editor` or
+    /// `save_new_folder_editor` (empty before the first save).
+    save_prefix: &'static str,
     /// Whether the previous `sync` saw the modal open.
     rendered_open: bool,
-    /// `(name_text, path_text)` the focus / draft were initialized for.
-    rendered_target: Option<(String, String)>,
+    /// `(is_new, name_text, path_text)` the focus / draft were initialized
+    /// for. In new-folder mode `name_text` is excluded so the Host's name
+    /// echoes never re-target (and re-initialize) the open editor.
+    rendered_target: Option<(bool, String, String)>,
 }
 
 fn folder_view_status_signature(view: &FolderEditorView) -> String {
@@ -1043,6 +1191,10 @@ fn folder_view_status_signature(view: &FolderEditorView) -> String {
 fn filter_single_line_input(text: &str) -> String {
     text.chars().filter(|ch| !ch.is_control()).collect()
 }
+
+/// Maximum characters accepted in the new-folder name input (same budget as
+/// the old folder-name prompt).
+const FOLDER_NAME_MAX_CHARS: usize = 120;
 
 /// Filter text for a tri-state input: `number` keeps ASCII digits only;
 /// text keeps single-line printable characters (spaces and non-ASCII kept).
@@ -1063,7 +1215,12 @@ fn save_error_from_status_for(status_text: &str, prefix: &str) -> Option<String>
     if detail.is_empty() {
         Some(FOLDER_SAVE_TIMEOUT_MESSAGE.to_owned())
     } else {
-        Some(format!("{FOLDER_SAVE_ERROR_EN}: {detail}"))
+        let label = if prefix == FOLDER_CREATE_ERROR_PREFIX {
+            FOLDER_CREATE_ERROR_EN
+        } else {
+            FOLDER_SAVE_ERROR_EN
+        };
+        Some(format!("{label}: {detail}"))
     }
 }
 
@@ -1071,7 +1228,9 @@ fn save_error_from_status_for(status_text: &str, prefix: &str) -> Option<String>
 /// `save_error` keeps its English form (unit-tested); the Host failure detail
 /// after the colon stays verbatim.
 fn folder_save_error_display(error: &str) -> String {
-    if let Some(detail) = error.strip_prefix("Could not save the folder defaults: ") {
+    if let Some(detail) = error.strip_prefix("Could not create the folder: ") {
+        folder_fmt("Could not create the folder: {0}", &[detail])
+    } else if let Some(detail) = error.strip_prefix("Could not save the folder defaults: ") {
         folder_fmt("Could not save the folder defaults: {0}", &[detail])
     } else if error == FOLDER_SAVE_TIMEOUT_MESSAGE {
         folder_tr(FOLDER_SAVE_TIMEOUT_MESSAGE).to_owned()
@@ -1096,9 +1255,17 @@ impl FolderEditorState {
             *self = Self::default();
             return;
         }
-        let target = (view.name_text.clone(), view.path_text.clone());
+        let target = if view.is_new {
+            // The Host echoes the name draft back as `name_text`; keep the
+            // target independent of it so typing never re-initializes focus.
+            (true, String::new(), view.path_text.clone())
+        } else {
+            (false, view.name_text.clone(), view.path_text.clone())
+        };
         if !self.rendered_open || self.rendered_target.as_ref() != Some(&target) {
             self.focus = folder_initial_focus(view);
+            self.name_draft = view.name_text.clone();
+            self.name_caret = Caret::end_of(&self.name_draft);
             self.text_draft = None;
             self.text_caret = Caret::default();
             self.save_pending = false;
@@ -1136,6 +1303,12 @@ impl FolderEditorState {
     fn normalize_focus(&mut self, view: &FolderEditorView) {
         match &self.focus {
             FolderFocus::None => self.focus = folder_initial_focus(view),
+            FolderFocus::Name if !view.is_new => {
+                self.focus = folder_initial_focus(view);
+            }
+            FolderFocus::ResetAll if view.is_new => {
+                self.focus = folder_initial_focus(view);
+            }
             FolderFocus::Row(key) if view.field(key).is_none() => {
                 self.focus = folder_initial_focus(view);
             }
@@ -1147,6 +1320,11 @@ impl FolderEditorState {
     pub fn begin_save(&mut self, view: &FolderEditorView, status_text: &str, now: Instant) {
         self.save_pending = true;
         self.save_started = Some(now);
+        self.save_prefix = if view.is_new {
+            FOLDER_CREATE_ERROR_PREFIX
+        } else {
+            FOLDER_SAVE_ERROR_PREFIX
+        };
         self.save_status_baseline = status_text.to_owned();
         self.projection_status_baseline = folder_view_status_signature(view);
         self.save_error = None;
@@ -1166,7 +1344,12 @@ impl FolderEditorState {
         }
         let fresh_status = status_text.trim() != self.save_status_baseline.trim();
         let failure = if fresh_status {
-            save_error_from_status_for(status_text, FOLDER_SAVE_ERROR_PREFIX)
+            let prefix = if self.save_prefix.is_empty() {
+                FOLDER_SAVE_ERROR_PREFIX
+            } else {
+                self.save_prefix
+            };
+            save_error_from_status_for(status_text, prefix)
         } else {
             None
         };
@@ -1214,6 +1397,47 @@ impl FolderEditorState {
         }
     }
 
+    /// Displayed new-folder name draft (new-folder mode).
+    #[must_use]
+    pub fn name_value(&self) -> &str {
+        self.name_draft.as_str()
+    }
+
+    /// Caret used to paint the new-folder name input.
+    #[must_use]
+    pub fn name_caret_for(&self) -> Caret {
+        let mut caret = self.name_caret;
+        caret.clamp(&self.name_draft);
+        caret
+    }
+
+    /// Insert typed / pasted text into the new-folder name draft.
+    fn append_name_text(&mut self, view: &FolderEditorView, text: &str) -> bool {
+        if !view.is_new {
+            return false;
+        }
+        let filtered = filter_single_line_input(text);
+        if filtered.is_empty() {
+            return false;
+        }
+        let mut caret = self.name_caret;
+        caret.clamp(&self.name_draft);
+        let len = self.name_draft.chars().count();
+        let selected = caret
+            .selected_range()
+            .map_or(0, |(start, end)| end.saturating_sub(start));
+        let room = FOLDER_NAME_MAX_CHARS.saturating_sub(len.saturating_sub(selected));
+        let addition: String = filtered.chars().take(room).collect();
+        if addition.is_empty() {
+            return false;
+        }
+        if !text_edit::insert(&mut self.name_draft, &mut caret, &addition) {
+            return false;
+        }
+        self.name_caret = caret;
+        true
+    }
+
     /// Create the local draft for the focused explicit text row if it is not
     /// already there; a new draft starts with the caret at the end of the Host
     /// value.
@@ -1235,6 +1459,9 @@ impl FolderEditorState {
     /// row's caret, replacing any selection. Returns `true` when the draft
     /// changed (the caller then dispatches the full value).
     pub fn append_to_focus(&mut self, view: &FolderEditorView, text: &str) -> bool {
+        if matches!(self.focus, FolderFocus::Name) {
+            return self.append_name_text(view, text);
+        }
         let FolderFocus::Row(key) = self.focus.clone() else {
             return false;
         };
@@ -1280,6 +1507,18 @@ impl FolderEditorState {
     /// Backspace the focused explicit text row (selection first, else the
     /// character before the caret). Returns `true` when the draft changed.
     pub fn backspace_focus(&mut self, view: &FolderEditorView) -> bool {
+        if matches!(self.focus, FolderFocus::Name) {
+            if !view.is_new {
+                return false;
+            }
+            let mut caret = self.name_caret;
+            caret.clamp(&self.name_draft);
+            if !text_edit::backspace(&mut self.name_draft, &mut caret) {
+                return false;
+            }
+            self.name_caret = caret;
+            return true;
+        }
         let FolderFocus::Row(key) = self.focus.clone() else {
             return false;
         };
@@ -1306,6 +1545,18 @@ impl FolderEditorState {
 
     /// Delete forward in the focused explicit text row (selection first).
     pub fn delete_focus(&mut self, view: &FolderEditorView) -> bool {
+        if matches!(self.focus, FolderFocus::Name) {
+            if !view.is_new {
+                return false;
+            }
+            let mut caret = self.name_caret;
+            caret.clamp(&self.name_draft);
+            if !text_edit::delete(&mut self.name_draft, &mut caret) {
+                return false;
+            }
+            self.name_caret = caret;
+            return true;
+        }
         let FolderFocus::Row(key) = self.focus.clone() else {
             return false;
         };
@@ -1339,6 +1590,18 @@ impl FolderEditorState {
         motion: Motion,
         extend: bool,
     ) -> bool {
+        if matches!(self.focus, FolderFocus::Name) {
+            if !view.is_new {
+                return false;
+            }
+            let mut caret = self.name_caret;
+            caret.clamp(&self.name_draft);
+            if text_edit::move_caret(&self.name_draft, &mut caret, motion, extend) {
+                self.name_caret = caret;
+                return true;
+            }
+            return false;
+        }
         let FolderFocus::Row(key) = self.focus.clone() else {
             return false;
         };
@@ -1366,6 +1629,18 @@ impl FolderEditorState {
 
     /// Select all of the focused text row (Ctrl+A). Local only.
     pub fn select_all_focus(&mut self, view: &FolderEditorView) -> bool {
+        if matches!(self.focus, FolderFocus::Name) {
+            if !view.is_new {
+                return false;
+            }
+            let mut caret = self.name_caret;
+            caret.clamp(&self.name_draft);
+            if text_edit::select_all(&self.name_draft, &mut caret) {
+                self.name_caret = caret;
+                return true;
+            }
+            return false;
+        }
         let FolderFocus::Row(key) = self.focus.clone() else {
             return false;
         };
@@ -1394,6 +1669,11 @@ impl FolderEditorState {
     /// Selected text of the focused draft (Ctrl+C), if any.
     #[must_use]
     pub fn copy_focus_selection(&self, _view: &FolderEditorView) -> Option<String> {
+        if matches!(self.focus, FolderFocus::Name) {
+            let mut caret = self.name_caret;
+            caret.clamp(&self.name_draft);
+            return caret.selection(&self.name_draft).map(str::to_owned);
+        }
         let FolderFocus::Row(key) = &self.focus else {
             return None;
         };
@@ -1405,6 +1685,16 @@ impl FolderEditorState {
 
     /// Cut the focused draft's selection (Ctrl+X): returns the removed text.
     pub fn cut_focus_selection(&mut self, view: &FolderEditorView) -> Option<String> {
+        if matches!(self.focus, FolderFocus::Name) {
+            if !view.is_new {
+                return None;
+            }
+            let mut caret = self.name_caret;
+            caret.clamp(&self.name_draft);
+            let cut = text_edit::cut(&mut self.name_draft, &mut caret)?;
+            self.name_caret = caret;
+            return Some(cut);
+        }
         let FolderFocus::Row(key) = self.focus.clone() else {
             return None;
         };
@@ -1428,6 +1718,9 @@ impl FolderEditorState {
     /// The `update_folder_editor_field` call for the current draft, when the
     /// focused row has one.
     pub fn focus_edit_action(&self, view: &FolderEditorView) -> Option<ShellAction> {
+        if matches!(self.focus, FolderFocus::Name) {
+            return view.is_new.then(|| folder_name_action(&self.name_draft));
+        }
         let FolderFocus::Row(key) = &self.focus else {
             return None;
         };
@@ -1448,6 +1741,18 @@ impl FolderEditorState {
         &self,
         view: &FolderEditorView,
     ) -> crate::view::text_context_menu::TextMenuCaps {
+        if matches!(self.focus, FolderFocus::Name) {
+            if !view.is_new {
+                return crate::view::text_context_menu::TextMenuCaps::default();
+            }
+            return crate::view::text_context_menu::TextMenuCaps {
+                has_selection: self.name_caret_for().has_selection(),
+                has_text: !self.name_draft.is_empty(),
+                editable: !self.save_pending,
+                masked: false,
+                paste_available: false,
+            };
+        }
         let FolderFocus::Row(key) = &self.focus else {
             return crate::view::text_context_menu::TextMenuCaps::default();
         };
@@ -1713,6 +2018,7 @@ type FolderFocusCallback = Rc<dyn Fn(&mut ShellView, &mut Window, &mut Context<S
 fn folder_input(
     id: SharedString,
     aria_label: SharedString,
+    placeholder: SharedString,
     value: &str,
     caret: Caret,
     active: bool,
@@ -1720,12 +2026,11 @@ fn folder_input(
     cx: &mut Context<ShellView>,
     on_focus: FolderFocusCallback,
 ) -> Stateful<Div> {
-    let placeholder = folder_tr("Value");
     let mut el = div()
         .id(id)
         .role(Role::TextInput)
         .aria_label(aria_label)
-        .aria_placeholder(placeholder);
+        .aria_placeholder(placeholder.clone());
     if !value.is_empty() {
         el = el.aria_value(SharedString::from(value.to_owned()));
     }
@@ -1838,6 +2143,17 @@ impl ShellView {
         let focus = FolderFocus::Row(key.to_owned());
         if self.folder_editor.focus != focus {
             self.folder_editor.focus = focus;
+            cx.notify();
+        }
+    }
+
+    /// Focus the new-folder name input (new-folder mode only).
+    fn folder_editor_focus_name(&mut self, cx: &mut Context<Self>) {
+        if self.folder_editor.save_pending || !self.state().folder_editor.is_new {
+            return;
+        }
+        if self.folder_editor.focus != FolderFocus::Name {
+            self.folder_editor.focus = FolderFocus::Name;
             cx.notify();
         }
     }
@@ -2070,7 +2386,7 @@ impl ShellView {
         let status_text = self.state().status.status_text.clone();
         self.folder_editor
             .begin_save(&view, &status_text, Instant::now());
-        self.dispatch(folder_save_action(), window, cx);
+        self.dispatch(folder_submit_action(&view), window, cx);
         cx.notify();
     }
 
@@ -2242,6 +2558,12 @@ impl ShellView {
             .px_5()
             .py_4()
             .overflow_y_scroll();
+        if view.is_new {
+            // The native tool window has no in-card header (OS titlebar only),
+            // so the new-folder title + name input live at the top of the body.
+            let show_heading = self.tool_kind.is_some();
+            body = body.child(self.folder_editor_new_name_block(&view, theme, show_heading, cx));
+        }
         body = body.child(self.folder_editor_group(
             &view,
             "Appearance",
@@ -2340,8 +2662,15 @@ impl ShellView {
         cx: &mut Context<ShellView>,
     ) -> Div {
         let pending = self.folder_editor.save_pending;
-        let title = folder_tr("Edit Folder Defaults");
-        let name = view.name_text.trim();
+        let title = folder_tr(view.title());
+        // In new-folder mode `name_text` is the editable draft (shown in the
+        // body input, not as header meta); the meta line only shows the parent
+        // path.
+        let name = if view.is_new {
+            ""
+        } else {
+            view.name_text.trim()
+        };
         let path = view.path_text.trim();
         let has_meta = !name.is_empty() || !path.is_empty();
 
@@ -2378,7 +2707,11 @@ impl ShellView {
         let mut close = div()
             .id("folder-editor-close")
             .role(Role::Button)
-            .aria_label(folder_tr("Close Folder Defaults"))
+            .aria_label(folder_tr(if view.is_new {
+                "Cancel"
+            } else {
+                "Close Folder Defaults"
+            }))
             .size(px(24.0))
             .flex_none()
             .flex()
@@ -2430,6 +2763,70 @@ impl ShellView {
                     .when(has_meta, |el| el.child(meta)),
             )
             .child(close)
+    }
+
+    /// New-folder mode: optional title block (native tool window only) + the
+    /// editable folder-name input.
+    fn folder_editor_new_name_block(
+        &self,
+        view: &FolderEditorView,
+        theme: &Theme,
+        show_heading: bool,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let focused = self.folder_editor.focus == FolderFocus::Name;
+        let value = self.folder_editor.name_value();
+        let caret = self.folder_editor.name_caret_for();
+        let label = SharedString::from(folder_tr("Folder name"));
+        let input = folder_input(
+            SharedString::from("folder-editor-new-name"),
+            label.clone(),
+            label.clone(),
+            value,
+            caret,
+            focused,
+            theme,
+            cx,
+            Rc::new(|this, _window, cx| this.folder_editor_focus_name(cx)),
+        );
+        let mut col = div().flex().flex_col().gap_2().w_full().flex_none();
+        if show_heading {
+            col = col
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(folder_tr(view.title())),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(folder_tr(
+                            "Set a name and any defaults. The folder is created when you save.",
+                        )),
+                );
+        }
+        col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .flex_none()
+                .child(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(label),
+                )
+                .child(input),
+        )
     }
 
     /// One group (Appearance / Terminal / Logging): heading, Host hint and
@@ -2756,6 +3153,7 @@ impl ShellView {
             let input = folder_input(
                 SharedString::from(format!("folder-editor-{key}")),
                 row_label.clone(),
+                SharedString::from(folder_tr("Value")),
                 value,
                 caret,
                 focused,
@@ -2872,18 +3270,22 @@ impl ShellView {
             }
         }
 
-        let reset = folder_button(
-            "folder-editor-reset-all",
-            "Reset All",
-            FolderButtonKind::Secondary,
-            !pending,
-            theme,
-            cx,
-            |this, window, cx| this.folder_editor_reset_all(window, cx),
-        );
+        // Reset All only makes sense for an existing folder's stored
+        // overrides; a new folder already starts fully inherited.
+        let reset = (!view.is_new).then(|| {
+            folder_button(
+                "folder-editor-reset-all",
+                "Reset All",
+                FolderButtonKind::Secondary,
+                !pending,
+                theme,
+                cx,
+                |this, window, cx| this.folder_editor_reset_all(window, cx),
+            )
+        });
         let close = folder_button(
             "folder-editor-cancel",
-            "Close",
+            if view.is_new { "Cancel" } else { "Close" },
             FolderButtonKind::Secondary,
             !pending,
             theme,
@@ -2892,13 +3294,25 @@ impl ShellView {
         );
         let save = folder_button(
             "folder-editor-save",
-            if pending { "Saving…" } else { "Save" },
+            if pending {
+                "Saving…"
+            } else if view.is_new {
+                "Create"
+            } else {
+                "Save"
+            },
             FolderButtonKind::Primary,
             !pending,
             theme,
             cx,
             |this, window, cx| this.folder_editor_submit_save(window, cx),
         );
+
+        let mut actions = div().flex().flex_row().items_center().gap_2().flex_none();
+        if let Some(reset) = reset {
+            actions = actions.child(reset);
+        }
+        actions = actions.child(close).child(save);
 
         div()
             .flex_none()
@@ -2913,17 +3327,7 @@ impl ShellView {
             .border_t_1()
             .border_color(theme.border)
             .child(left)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .flex_none()
-                    .child(reset)
-                    .child(close)
-                    .child(save),
-            )
+            .child(actions)
     }
 }
 
@@ -2998,6 +3402,7 @@ mod tests {
     fn open_view() -> FolderEditorView {
         FolderEditorView {
             visible: true,
+            is_new: false,
             name_text: "Prod".to_owned(),
             path_text: "Root / Prod".to_owned(),
             status_text:
@@ -3081,6 +3486,7 @@ mod tests {
     fn projection_maps_every_folder_editor_field_and_stays_empty_when_absent() {
         let empty = FolderEditorView::from_projection(&ShellProjection::default());
         assert!(!empty.visible);
+        assert!(!empty.is_new);
         assert!(empty.name_text.is_empty());
         assert!(empty.path_text.is_empty());
         assert!(empty.status_text.is_empty());
@@ -3092,6 +3498,7 @@ mod tests {
 
         let projection = ShellProjection::from_value(serde_json::json!({
             "folder_editor_visible": true,
+            "folder_editor_is_new": true,
             "folder_editor_name_text": "Prod",
             "folder_editor_path_text": "Root / Prod",
             "folder_editor_status_text": "Editing defaults for `Prod`.",
@@ -3124,6 +3531,7 @@ mod tests {
         .expect("folder editor projection decodes");
         let view = FolderEditorView::from_projection(&projection);
         assert!(view.visible);
+        assert!(view.is_new);
         assert_eq!(view.name_text, "Prod");
         assert_eq!(view.path_text, "Root / Prod");
         assert_eq!(view.status_text, "Editing defaults for `Prod`.");
@@ -3162,6 +3570,7 @@ mod tests {
         }))
         .unwrap();
         let partial = FolderEditorView::from_projection(&partial);
+        assert!(!partial.is_new);
         assert!(partial.appearance_fields.is_empty());
         assert_eq!(partial.terminal_fields.len(), 1);
         assert!(partial.logging_fields.is_empty());
@@ -4271,6 +4680,217 @@ mod tests {
         assert_eq!(folder_dialog_label(&unnamed), "文件夹默认值");
         let named = folder_fmt("Folder Defaults — {0}", &["Ops"]);
         assert_eq!(named, "文件夹默认值 — Ops");
+    }
+
+    /// New-folder mode view: empty name draft, all rows inherited, parent path
+    /// shown as the folder path.
+    fn new_view() -> FolderEditorView {
+        let mut view = open_view();
+        view.is_new = true;
+        view.name_text.clear();
+        view.path_text = "Root / Prod".to_owned();
+        view.status_text.clear();
+        view.status_kind_text.clear();
+        view.status_param_1_text.clear();
+        view.status_param_2_text.clear();
+        for field in view
+            .appearance_fields
+            .iter_mut()
+            .chain(view.terminal_fields.iter_mut())
+            .chain(view.logging_fields.iter_mut())
+        {
+            field.state = "inherit".to_owned();
+        }
+        view
+    }
+
+    #[test]
+    fn new_folder_mode_tabs_name_first_and_hides_reset_all() {
+        let view = new_view();
+        let focusables = folder_focusables(&view);
+        assert_eq!(focusables[0], FolderFocus::Name);
+        assert!(!focusables.contains(&FolderFocus::ResetAll));
+        assert_eq!(focusables.last(), Some(&FolderFocus::Save));
+        assert!(folder_focus_is_text(&view, &FolderFocus::Name));
+        assert!(!folder_focus_is_text(&open_view(), &FolderFocus::Name));
+        // Shift+Tab from the name input wraps to Save; Tab leaves Name for the
+        // first tri-state row; a stale ResetAll focus normalizes to Name.
+        assert_eq!(
+            folder_next_focus(&view, &FolderFocus::Name, false),
+            Some(FolderFocus::Save)
+        );
+        assert_eq!(
+            folder_next_focus(&view, &FolderFocus::Name, true),
+            Some(FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()))
+        );
+        let mut state = FolderEditorState::default();
+        state.focus = FolderFocus::ResetAll;
+        state.sync(&view);
+        assert_eq!(state.focus, FolderFocus::Name);
+        assert!(state.name_draft.is_empty());
+        // Edit-mode view never focuses a name input.
+        let edit = open_view();
+        assert!(!folder_focusables(&edit).contains(&FolderFocus::Name));
+    }
+
+    #[test]
+    fn new_folder_name_input_edits_locally_and_dispatches_full_value() {
+        let view = new_view();
+        let mut state = FolderEditorState::default();
+        state.sync(&view);
+        assert_eq!(state.focus, FolderFocus::Name);
+        assert_eq!(state.name_value(), "");
+        assert_eq!(state.name_caret_for(), Caret::at(0));
+        assert!(state.append_to_focus(&view, "Lab"));
+        assert_eq!(state.name_value(), "Lab");
+        // A late Host echo of an older prefix must not roll back typing.
+        let mut stale = view.clone();
+        stale.name_text = "L".to_owned();
+        state.sync(&stale);
+        assert_eq!(state.name_value(), "Lab");
+        assert_eq!(state.focus, FolderFocus::Name);
+        // The Host echo of the new value is still the same local draft.
+        let mut echo = view.clone();
+        echo.name_text = "Lab".to_owned();
+        state.sync(&echo);
+        assert_eq!(state.name_value(), "Lab");
+        match state.focus_edit_action(&echo) {
+            Some(ShellAction::HostUiCall { method, args }) => {
+                assert_eq!(method, "update_new_folder_editor_name");
+                assert_eq!(args, vec![HostArg::Str("Lab".to_owned())]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        // Backspace, caret movement, selection, copy/cut work on the name.
+        assert!(state.backspace_focus(&echo));
+        assert_eq!(state.name_value(), "La");
+        assert!(state.move_focus_caret(&echo, Motion::Home, false));
+        assert!(state.append_to_focus(&echo, "X"));
+        assert_eq!(state.name_value(), "XLa");
+        assert!(state.select_all_focus(&echo));
+        assert_eq!(state.copy_focus_selection(&echo).as_deref(), Some("XLa"));
+        let cut = state.cut_focus_selection(&echo).expect("cut name");
+        assert_eq!(cut, "XLa");
+        assert_eq!(state.name_value(), "");
+        // Control characters and newlines are filtered out of the name.
+        assert!(!state.append_to_focus(&echo, "\r\n\t"));
+        assert_eq!(state.name_value(), "");
+        let caps = state.text_menu_caps(&echo);
+        assert!(caps.editable && !caps.masked);
+        // The name input never edits an edit-mode view.
+        let edit = open_view();
+        state.focus = FolderFocus::Name;
+        assert!(!state.append_to_focus(&edit, "x"));
+        assert_eq!(state.focus_edit_action(&edit), None);
+        assert!(!folder_focus_is_text(&edit, &FolderFocus::Name));
+    }
+
+    #[test]
+    fn new_folder_mode_saves_with_save_new_folder_editor_and_reports_errors() {
+        let view = new_view();
+        let mut state = FolderEditorState::default();
+        state.sync(&view);
+        assert_call(
+            &folder_submit_action(&view),
+            "save_new_folder_editor",
+            vec![],
+        );
+        assert_call(
+            &folder_submit_action(&open_view()),
+            "save_folder_editor",
+            vec![],
+        );
+        // Enter on the name input submits Save; typing appends to the name;
+        // Tab moves on; Esc closes (cancels, nothing created).
+        assert_eq!(intent(&view, &state, "enter", None), FolderKeyIntent::Save);
+        assert_eq!(
+            intent(&view, &state, "a", Some("a")),
+            FolderKeyIntent::Append("a".to_owned())
+        );
+        assert_eq!(
+            intent(&view, &state, "tab", None),
+            FolderKeyIntent::FocusNext
+        );
+        assert_eq!(
+            intent(&view, &state, "escape", None),
+            FolderKeyIntent::CloseRequest
+        );
+        let t0 = Instant::now();
+        state.begin_save(&view, "Ready", t0);
+        state.observe_status(
+            "save_new_folder_editor: disk full",
+            t0 + Duration::from_millis(100),
+        );
+        assert!(!state.save_pending);
+        assert_eq!(
+            state.save_error.as_deref(),
+            Some("Could not create the folder: disk full")
+        );
+        assert_eq!(
+            folder_save_error_display("Could not create the folder: disk full"),
+            "无法创建文件夹：disk full"
+        );
+        // A Host name error keeps the modal open (status changed while visible).
+        state.begin_save(&view, "Ready", t0);
+        let mut rejected = view.clone();
+        rejected.status_kind_text = "folder-defaults-new-name-required".to_owned();
+        state.sync(&rejected);
+        assert!(!state.save_pending);
+        assert!(state.save_error.is_none());
+        assert_eq!(folder_status_display(&rejected), "请输入文件夹名称。");
+        assert!(folder_status_is_error("folder-defaults-new-name-required"));
+        assert!(folder_status_is_error("folder-defaults-new-name-invalid"));
+    }
+
+    #[test]
+    fn new_folder_mode_labels_statuses_and_title_localize() {
+        let view = new_view();
+        assert_eq!(view.title(), "New Folder");
+        assert_eq!(folder_tr(view.title()), "新建文件夹");
+        assert_eq!(folder_dialog_label(&view), "新建文件夹 — Root / Prod");
+        let mut root = view.clone();
+        root.path_text.clear();
+        assert_eq!(folder_dialog_label(&root), "新建文件夹");
+        assert_eq!(open_view().title(), "Edit Folder Defaults");
+        assert_eq!(
+            folder_status_display(&status_view(
+                "folder-defaults-new-name-required",
+                "",
+                "",
+                "x"
+            )),
+            "请输入文件夹名称。"
+        );
+        for (reason, expected) in [
+            ("reserved", "该名称不可用，请换一个。"),
+            ("forbidden", "文件夹名称不能包含 / \\ : * ? \" < > |。"),
+            ("control", "文件夹名称不能包含控制字符。"),
+            ("collision", "此位置已有同名文件夹。"),
+        ] {
+            assert_eq!(
+                folder_status_display(&status_view(
+                    "folder-defaults-new-name-invalid",
+                    reason,
+                    "",
+                    "fallback"
+                )),
+                expected
+            );
+        }
+        assert_eq!(
+            folder_status_display(&status_view(
+                "folder-defaults-new-name-invalid",
+                "other",
+                "",
+                "Host fallback"
+            )),
+            "Host fallback"
+        );
+        assert_eq!(
+            folder_tr("Set a name and any defaults. The folder is created when you save."),
+            "设置名称和默认项，保存后创建文件夹。"
+        );
+        assert_eq!(folder_tr("Folder name"), "文件夹名称");
     }
 }
 

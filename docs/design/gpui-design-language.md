@@ -5,6 +5,7 @@
 > GPUI `gterm-ui-gpui` 是当前版本唯一发布/启动 Shell（D50；Slint `gterm-ui` 源码暂留磁盘但已移出编译/发布/启动链，无回退）；旧 `docs-old/prototypes/**` 的 WinUI3 / Fluent 视觉原型**不再使用**，Longbridge `gpui-kit` **不使用**。
 > Token 的**实际值**以 [`crates/yshell-gpui/src/view/theme.rs`](../../crates/yshell-gpui/src/view/theme.rs) 为准；本文记录设计意图、规则与当前基线。两者不一致时：以 `theme.rs` 为“现在实际”，以本文为“应达成”，并在实现/文档收口时统一，不允许默默漂移。
 > **2026-12-24 晚（已过编译/静态检查；未测试/未实机）**：工具窗 full-bleed/固定尺寸、菜单纯透明度动效、行级操作进右键菜单、Sessions dock 只留树、选区统计、Tunnels 图标按钮/tooltip、SFTP 本地目录开关/拖拽、Theme Editor 实时预览等改动在工作树中；已通过 `cargo check`/`cargo fmt --check`/`cargo clippy -D warnings`（仅编译/静态检查，未运行任何测试），未提交、未实机验证、未截图；规则见 §12 与 [`main-shell.md`](main-shell.md) §17。
+> **2026-12-25 工作树（仅编译，未运行测试/未实机/未截图）**：状态栏左下不再显示 Host 操作说明句；dock 边缘可拖拽调宽/高；工具窗内容适配尺寸 + owner 锚点 + DPI/最大化防御；Saved Sessions 会话行可拖到文件夹（pill 预览 + `accent_soft` drop 高亮）；SFTP 跟随终端 cwd、底栏常驻提示移除；规则见 §13 与 [`main-shell.md`](main-shell.md) §18。**editor-ux**：Session Editor 的 Username 移入 Authentication、新建文件夹改用 Folder Editor 新建模式，规则见 §14。
 
 ---
 
@@ -110,10 +111,10 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 
 ```
 [OS 原生标题栏：gTerm · 系统最小化/最大化/关闭]     ← 不自绘
-[菜单栏 30px：terminal logo · File Edit Session View Tools Help · …… · gTerm <version>]
+[菜单栏 30px：File Edit Session View Tools Help · …… · gTerm <version>（无品牌图标）]
 [标签条 34px：活动标签/连接点/关闭/+ ····· Sessions Docks Focus]
 [body：左 Dock | workspace（+ 底部 Dock） | 右 Dock]   ← 细 1px 边框分隔
-[状态栏 24px：● 连接态 目标 状态文字 ······ SYNC/REC/尺寸/编码/后端]
+[状态栏 24px：● 连接态 目标 ······ 选区/SYNC/REC/尺寸/编码/后端]
 [浮层：About / 弹出菜单 / 关闭确认 modal（按优先级覆盖）]
 ```
 
@@ -150,8 +151,8 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 - **唯一来源**：`ui/icons/svg/*.svg`，共 **34 个**：`blank, check, chevron-down, chevron-left, chevron-right, clear, close, code, connect, copy, download, edit, eye, file, folder, globe, home, link, minus, more, paste, pause, play, plus, refresh, search, settings, shield, sync, terminal, trash, up, upload, warning`。
 - **规格**：20×20 viewBox、1.5px 圆头描边、单色白墨（`stroke="#ffffff"` 或单白填充）；GPUI 把 SVG 当 **alpha mask** 用元素 `text_color` 上色，所以**不需要 per-theme 图标文件**，颜色传 theme token（空闲 `text_secondary`、活动 `text_primary`、accent/状态色按语义）。
 - **嵌入**：`crates/yshell-gpui/src/assets.rs` 用 `include_bytes!` 编译进二进制（`Assets` 注册到 `application().with_assets(...)`）；`view/icons.rs` 提供 `icon(name, size, color)`、`icon_button(...)`；未知名字 debug 断言、release 回退 `blank`。
-- **尺寸**：`ICON_SM = 14`（标签关闭、状态 chip、菜单尾部）；`ICON_MD = 16`（菜单栏、工具栏、右键菜单前导）；`ICON_LG = 18`（空态/overlay）。命中区 = 图标 + 8px（22/24/26）。
-- **规则**：同一行只用一种图标尺寸；菜单/工具条的图标列固定宽度对齐；不混用 emoji/Unicode 符号作为长期主图标。**v2 已接入的 SVG**：菜单栏 `terminal` logo、标签 `terminal`/`plus` 图标与连接态着色、标签关闭、新建标签 `+`、各管理器图标工具栏（Known Hosts/Proxies/Private Keys/Theme Manager/Sessions Manager/Quick Commands/Session Editor）、Tunnels Start/Stop/Add、Sessions 树 folder/terminal 等（见 `shell.rs::icon_action_button` 与 `view/icons.rs`）；部分旧按钮仍保留 `×` 等文本符号，后续继续替换，不把文本符号当设计规范。
+- **尺寸**：`ICON_SM = 14`（标签关闭、状态 chip、菜单尾部）；`ICON_MD = 16`（工具栏、右键菜单前导）；`ICON_LG = 18`（空态/overlay）。命中区 = 图标 + 8px（22/24/26）。
+- **规则**：同一行只用一种图标尺寸；菜单/工具条的图标列固定宽度对齐；不混用 emoji/Unicode 符号作为长期主图标。**v2 已接入的 SVG**：标签 `terminal`/`plus` 图标与连接态着色、标签关闭、新建标签 `+`、各管理器图标工具栏（Known Hosts/Proxies/Private Keys/Theme Manager/Sessions Manager/Quick Commands/Session Editor）、Tunnels Start/Stop/Add、Sessions 树 folder/terminal 等（见 `shell.rs::icon_action_button` 与 `view/icons.rs`）；部分旧按钮仍保留 `×` 等文本符号，后续继续替换，不把文本符号当设计规范。
 - 旧 `docs-old/prototypes/_icons/` 的 Fluent 图标不用于 GPUI v2。
 
 ---
@@ -161,7 +162,7 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 ### 5.1 原生标题栏与菜单栏
 
 - 原生 OS 标题栏：标题 `gTerm`；系统窗口按钮；不自绘 caption、不做自定义拖拽区、不做 Mica。
-- 窗内菜单栏（高 30）：左侧 accent 色 `terminal` SVG + 六个菜单标题 `File / Edit / Session / View / Tools / Help`；右侧 `gTerm <version>`（来自 Host `app_version_text`，空则隐藏）。
+- 窗内菜单栏（高 30）：**无品牌图标**（2026-12-25 用户要求移除左侧 accent `terminal` SVG 及容器）；左侧直接从六个菜单标题 `File / Edit / Session / View / Tools / Help` 开始（标题自身的 `px_2` 提供 hover 内边距，bar 左 padding 保留）；右侧 `gTerm <version>`（来自 Host `app_version_text`，空则隐藏）。
 - 标题项：12.5px、weight 500、`text_secondary`；hover `menu_hover_bg` + `text_primary`；打开时 `selection_bg` + `text_primary`；点击切换开/关；同一时间只开一个顶层菜单。
 - 菜单内容与启用规则见 [`main-shell.md`](main-shell.md) §3；禁用项必须有具体 hint（已建模，说明缺哪个能力），不能只说“暂不支持”。原生 tooltip（约 400ms）已接：菜单标题、禁用原因、图标按钮等可悬停显示说明（见 §5.4）。
 
@@ -196,7 +197,8 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 ### 5.5 标签、Dock 行、空态
 
 - **标签**：高 26；活动 `tab_active_bg` + `text_primary` + 1px border；空闲透明 + `text_secondary`；hover `hover_bg`；前导 SVG 图标（`terminal` / `plus`），连接中的终端图标用 `success` 着色、否则 `text_muted`（v2 已用图标着色替代独立连接圆点）；AI 来源 10px semibold `AI` 徽标（`accent_soft`）；关闭用 SVG `close` 按钮（20 热区，`stop_propagation` 不触发选标签）；`+` 新建用 SVG `plus`；旧的 `Sessions / Docks / Focus` 标签条开关已移除（D40 工具条取代）。
-- **Dock 行**：选中 `accent_soft` 或 `selection_bg`；hover `hover_bg`；文件夹/会话用 chevron/图标 + 缩进（每级 12px）；标题 `text_secondary` 12 semibold；计数/详情 `text_muted` 12。
+- **Dock 行**：选中 `accent_soft` 或 `selection_bg`；hover `hover_bg`；文件夹/会话用 chevron/图标 + 缩进（每级 12px）；标题 `text_secondary` 12 semibold；计数/详情 `text_muted` 12。**拖放反馈（2026-12-25）**：拖起 Saved Sessions 会话行时显示跟随指针的 pill 预览（`menu_bg` + accent 边框 + `shadow_md` + terminal 图标 + 会话名，超宽截断）；目标文件夹行在 `drag_over` 时以 `accent_soft` 高亮。只支持 session → folder。
+- **Dock 边缘拖拽**：左/右 dock 的内侧边与底部 dock 的上缘各有一条窄拖拽带；hover/拖动中 accent 高亮，光标为列/行 resize，tooltip 说明可拖动；拖动中不重排内容，只走 Host 尺寸预览，松开持久化，Esc 还原（§13）。
 - **空态**：居中、`text_secondary` 标题 + `text_muted` 说明；只在 Host 明确空/未上报时显示，文案说明真实原因；不放假数据。**例外**：Sessions dock 空态只有单行 `暂无会话数据`（en-US `No session data`），不加第二行说明；Sessions dock 只显示树，无顶部 `SAVED SESSIONS` 工具栏与底部 `New Folder` 按钮（Refresh/Expand All/Collapse All/New Folder/New Session 在空白右键菜单）。
 
 ---
@@ -339,7 +341,7 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 > 状态：以下规则对应源码已改，并已通过编译与静态检查（`cargo check --offline --workspace --all-targets`、`cargo fmt --all --check`、`cargo clippy --offline --workspace --all-targets --all-features --locked -- -D warnings` 均 exit 0、无 warning）；**仅编译/静态检查，未运行任何测试，未截图验收**；逐项实现位置与边界见 [`main-shell.md`](main-shell.md) §17 与 status §2.8。
 > 最终状态：theme-editor-preview 已接；41 个改动/新增 `.rs` 已统一 rustfmt；static-review-2 静态审查（除 `sftp_panel` 最后一轮复审）未发现已知阻塞项；仍未运行测试/实机验证/截图。
 
-- **原生工具窗**：所有工具窗（含无模式 Find/SessionsManager/QuickCommands）native titlebar 是唯一标题栏；内容 full-bleed（无 scrim/居中圆角卡片/重复内层标题/×）；仅内嵌 in-shell 卡片保留旧样式；工具窗 root 顶部统一 8px 留白。无模式三窗仍 `WindowKind::Normal`（不抢 owner 主窗），但固定尺寸、不可拉伸/最小化/最大化：Find 560×280（across-tabs 560×500）、SessionsManager 960×680、QuickCommands 480×560。子页/子对话框在 native 窗内 full-bleed，保留紧凑子页标题（不是第二层标题栏）。
+- **原生工具窗**：所有工具窗（含无模式 Find/SessionsManager/QuickCommands）native titlebar 是唯一标题栏；内容 full-bleed（无 scrim/居中圆角卡片/重复内层标题/×）；仅内嵌 in-shell 卡片保留旧样式；工具窗 root 顶部统一 8px 留白。无模式三窗仍 `WindowKind::Normal`（不抢 owner 主窗），但固定尺寸、不可拉伸/最小化/最大化：Find 560×280（across-tabs 560×500）、SessionsManager 960×680、QuickCommands 480×560。子页/子对话框在 native 窗内 full-bleed，保留紧凑子页标题（不是第二层标题栏）。**2026-12-25 更新**：尺寸表改为内容适配（SessionsManager 等数值已变），并增加 owner 主窗实时锚点与 DPI/最大化防御，见 §13；本条中的尺寸数字是 2026-12-24 时点。
 - **菜单动效**：popup/context menu 纯透明度淡入 140ms / 淡出 110ms，无位移/缩放；`EnterKind::Popup` 位移 0；Dialog 8px、Panel 6px 不变；reduce_motion 立即静态；位置保持原锚点；Top 菜单已打开时 hover 另一个标题即时切换（无动画）；点击外部（含菜单栏空白处）收起。覆盖 Shell 主 popup/文本右键菜单与全部行菜单（Known Hosts/Proxies/Private Keys/Theme Manager/Sessions Manager/Quick Commands/Session Editor/SFTP）；ghost 非交互，切层/Host 对话框接管/目标消失时可能不绘制或立即消失。
 - **行级操作进右键菜单**：工具栏只留全局/创建动作的 icon 按钮 + tooltip，Close 在右下 footer。Known Hosts（Add/Import/Export/Clear All；行 Edit/Remove）、Proxies（+ New；行 Edit/Duplicate/Test/Remove）、Private Keys（+ Generate/Import；行 Rename/Test/Export/Deploy/Remove）、Theme Manager（+ New；行 Edit/Duplicate/Delete）、Sessions Manager（搜索 + New Session/New Folder 图标；会话/文件夹/空白三套菜单；footer Connect / Connect All + 最右 Close）、Quick Commands（行内只留 Run；行右键 Edit/Duplicate/Copy command/Move to group/Up/Down/Delete；组头右键 Rename/Move group up/down/Delete；顶部 Add/New group 图标）、Session Editor（Login 工具条只留 Add Keys/Add Wait，行右键 Edit/Duplicate/Move Up/Down/To Top/To Bottom/Delete；Tunnels 工具条只留 Add Tunnel/Clear Tunnels，行右键 Edit/Duplicate/Delete）。
 - **Sessions dock**：只显示树（根行 = Saved Sessions 文件夹，folder/terminal SVG 图标）；无顶部工具栏/底部 New Folder 按钮；Refresh/Expand All/Collapse All/New Folder/New Session 在空白右键菜单；空态只有单行 `暂无会话数据`。
@@ -348,3 +350,28 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 - **SFTP**：`[ui] sftp_show_local_directory`（默认 true）、`[ui] sftp_download_directory`（默认 None/空）；隐藏本地目录时只显示远程 pane、上传禁用并提示；下载由 Host `resolve_sftp_download_dir` 解析（本地可见→当前目录；隐藏→配置目录或系统 Downloads）。Windows 拖入（Explorer→远程 pane）已接 `HostArg::StrList` + `.on_drop` → `drop_on_remote`（已过编译/静态检查，未测试未实机）；拖出到 Explorer 需 vendor 自写 OLE 且远程先落盘，本轮不做；macOS/Wayland 拖出、Linux 拖入、X11、虚拟文件边界见 main-shell §17.6；拖到终端不自动上传。
 - **SFTP dock 右键菜单与工具条**：`sftp-toolbar` 统一 icon-only + tooltip，只留 Upload Selected / Download Selected / New Folder；dock 常驻 `sftp-remote-ops` 行已删，行级/空白动作进右键菜单（remote 文件/目录/多选/空白、local 行/空白各自菜单；Open、Edit Remote File、Download、Rename...、Delete...、Change Permissions、Copy、Copy Remote Path、Properties、New Folder、Refresh、Show hidden files、Paste、Parent/Root、Home、Upload to Remote、Move to Remote 等真实动作）；菜单 deferred+anchored 窗口级 scrim、viewport 夹取、纯 opacity 淡入淡出、Esc 只关菜单、右键先选中、远端项需 Host selection 与目标一致。**split leaf 例外**：保留 icon-only `remote-ops` 行（New Folder/Rename/Delete/Remote Edit/Properties/Chmod），leaf 右键仅选中不开菜单。明确跳过且未伪造：Download To.../Copy To...、Upload Here.../Upload Files...、local Delete Selected、local Rename/Properties/New Folder。详见 main-shell §17.7。
 - **Theme Editor 实时预览**：管理器右侧预览保留；编辑子页（`theme_manager_editor_card`）顶部固定 `Preview`/`预览` 标题 + `theme-editor-preview-box`（500×150），数据为 Host `theme_manager_preview` 帧（示例终端文本；无帧/坏帧回退文案，不伪造终端文本）；编辑草稿颜色时 Host palette 取自 editor draft，实时刷新；预览固定在表单上方，名称/角色色/ANSI 表单可滚动；in-shell 与 native 均生效。详见 main-shell §17.8。
+
+---
+
+## 13. 2026-12-25 工作树规则增补（仅编译，未运行测试/未实机/未截图）
+
+> 状态：以下规则对应源码已在工作树中（HEAD `fb50bfe`，未提交/未 push）；**只跑编译，未运行任何测试、未实机/截图验证**；`cargo check --offline --workspace --all-targets --target-dir target` exit 0（见 status §2.9）。实现位置与边界见 [`main-shell.md`](main-shell.md) §18。`sftp-table` 的 SFTP 文件表列宽拖动、横向滚动、字号图标已定稿（工作树中），规则见本节与 main-shell §18.7。
+
+- **状态栏**：左侧只保留连接状态点 + 连接标签 + 连接目标；不再显示每次操作的 Host 说明文字（`display_status_text` 不渲染）。右侧选区统计、SYNC chip、REC、尺寸、encoding、backend 不变；chip 仍只在 Host flag/字段为真时显示，不本地伪造。左下 "已打开…" 等长句不再出现，减少状态栏噪声。
+- **Dock 边缘拖拽**：左/右 dock 的内侧边与底部 dock 的上缘各有窄拖拽带，hover/拖动中 accent 高亮、列/行 resize 光标、tooltip；拖动中只走 Host `panel_width_preview([side,width])`（整数去重、仅内存预览），松开 `panel_width_commit` 持久化；Esc 还原起始尺寸并 commit；拖动中其它键吞掉。手势状态纯本地，与 splitter 拖拽互斥；Host 是尺寸权威。
+- **工具窗尺寸/定位**：所有工具窗按内容适配尺寸（管理器、Logging、Session/FolderEditor、各提示窗、Auth/SFTP 子对话框/WindowClose 动态尺寸），不再沿用旧浮动卡片的大尺寸表；具体数值以 `tool_window.rs` 为准。弹窗以 owner 主窗当前实时 bounds 中心为锚点（owner 未知时 active/last-focused/first main），clamp 到主窗所在显示器 work area；主窗移动/最大化/副屏后新弹窗跟随。打开时与稳态检查实际 client size，被最大化或大于 desired+容差 → resize 回 desired，小于 desired 的工作区 clamp 不纠正；vendored Windows 平台层在最终 DPI 下重新落位。未实机验证 mixed-DPI/第二屏。
+- **Saved Sessions 拖拽**：仅会话行可拖（pill 预览），仅文件夹行可接收（`accent_soft` drop 高亮）；dock 树与 Sessions Manager 均支持，含根 Saved Sessions 与折叠文件夹；drop → Host `move_saved_session_to_folder`，Host 负责 no-op/unique 改名/失败回滚，Shell 不乐观改树。只支持 session → folder，不支持文件夹拖拽/排序。
+- **SFTP 跟随 cwd**：终端 OSC 7 / OSC 9;9 → `reported_cwd` → Host 跟随；只在 active 远端 SSH tab、SFTP 视图已链接到该 tab、会话 Connected 且非本地、仍在 follow 模式，且当前目录在默认 `/`、上次跟随路径或尚未跟随时采用；手动导航后停止；未知/本地/UNC 不用；默认 `/` 是既有默认，不主动安装 shell 钩子；跟随目录列举失败回退 `/` 不标 Failed；per-tab 停放/恢复。详见 main-shell §18.4。
+- **SFTP 底栏**：常驻选择摘要/提示句移除；只有真实 listing error 或 SFTP 不可用时显示底栏提示（remote-edit 条不变）；`footer_hint` 纯函数保留。不伪造错误，不把常规摘要伪装成问题。
+- **SFTP 文件表（sftp-table 定稿）**：列宽拖动 per side（`SftpColumnWidths`，本地视图状态不落盘；默认 Name 120 / Size 64 / Modified 112 / Permissions 88，clamp 范围 Name 96–640 / Size 60–200 / Modified 108–260 / Permissions 76–180）；列头右缘 8px 手柄、capture 探针跟随、松手定宽、左键丢失取消还原；SFTP dock 焦点下 Esc 取消还原、其它键吞掉；拖动不触发行选择/排序、不调用 Host。横向滚动：外层 `overflow_x_scroll` + 固定 `total_width` 内容列，列头与行同步横移；普通滚轮纵向，Shift+滚轮/倾斜滚轮/触控板横向；表底 10px 自绘 overlay 滚动条（4px 轨道/滑块、仅溢出时出现，可拖滑块/点轨道跳转，不调用 Host）；dock 与 split leaf、local 与 remote 的滚动偏移各自独立。字号/图标：行高 26，行 Name 12.5px、Size/Modified/Permissions 12px，列头 12px（列头行高 24），行内图标 14.5px（16px 盒），pane 头部图标按钮 24px、SFTP 操作图标按钮 26px。详见 main-shell §18.7。**仅编译，未运行测试/未实机。**
+- **菜单栏**：移除左侧 accent `terminal` 品牌图标及其外层容器（`shell.rs::menu_bar`）；bar 左 padding 保留，六个菜单标题直接起头并保持左对齐，不出现空洞/塌陷；标题、Alt/F10 助记符、hover 切换、空白点击收起、右侧 `gTerm <version>` 不变；无品牌 logo 点击目标。详见 main-shell §18.8。**仅编译，未实机。**
+- **i18n**：`session-moved` 中英文补齐（普通 + 同名自动改名的 `as` 句式）；`session-moved` 是本轮唯一新增 literal status kind。
+
+---
+
+## 14. 2026-12-25 editor-ux：Session Editor 与新建文件夹（仅编译，未运行测试/未实机/未截图）
+
+> 状态：对应源码在工作树中（HEAD `fb50bfe`，未提交/未 push）；仅编译确认，未运行测试/未实机。实现位置见 [`main-shell.md`](main-shell.md) §19 与 status §2.10。
+
+- **Session Editor 分区**：General 只保留 Folder（只读，Host 有时）/Name/Host/Port；Authentication 为 继承条 → Username → Auth method 分段 → 当前方法字段（Password / Passphrase 等）。字段绑定、校验与保存调用不变；只是把所有认证方式共用的 Username 放到认证分区首位；键盘焦点顺序随之调整。
+- **新建文件夹**：New Folder / New Folder Here（dock 与 Sessions Manager）打开 Folder Editor 新建模式（投影 `folder_editor_is_new`），不再用只输名字的 TextPrompt；顶部名称输入（第一焦点）+ Appearance/Terminal/Logging 三组继承/显式/重置默认项，无 IP/端口/认证等会话专有字段；footer 为 `取消`/`创建`（新建模式隐藏 Reset All）；保存校验通过后 Host 创建 `.folder.toml` 并展开父目录，取消/Esc/×/遮罩不创建；原生窗口仍是 `gTerm - Folder Editor`（zh-CN 现有 i18n 为 `gTerm - 文件夹编辑器`），内容区标题 `新建文件夹`；状态 `folder-defaults-new-name-required` / `folder-defaults-new-name-invalid` / `folder-defaults-created` 由 `folder_editor.rs` 的 `folder_tr`/`folder_fmt` 本地中文化（未改共享 `language.rs`/`i18n.rs`/`.po`）。详见 main-shell §19.2。

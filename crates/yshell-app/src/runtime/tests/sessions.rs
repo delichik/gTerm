@@ -484,3 +484,361 @@ fn session_tree_row_includes_icon_name_from_profile() {
         .expect("tree row");
     assert_eq!(row.icon_name, "globe");
 }
+
+/// Nested saved-session tree used by the drag-to-folder move tests.
+///
+/// ```text
+/// Saved Sessions (saved-sessions)
+/// ├── One (saved-one)
+/// ├── Prod (folder-prod)
+/// │   ├── Prod DB (saved-prod-db)
+/// │   └── Nested (folder-nested)
+/// │       └── Nested Box (saved-nested)
+/// └── Staging (folder-staging)
+/// ```
+fn saved_session_move_store(config_dir: &Path) -> ConfigStore {
+    let store = ConfigStore::new(config_dir);
+    let mut document = ConfigDocument::default();
+    let mut root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+    let mut one = SessionProfile::new("saved-one", "One", "one.example.test");
+    one.username = Some("ops".to_owned());
+    one.notes = Some("keep this profile intact".to_owned());
+    one.tags = vec!["prod".to_owned()];
+    root.sessions.push(one);
+    let mut prod = FolderProfile::new("folder-prod", "Prod");
+    prod.sessions.push(SessionProfile::new(
+        "saved-prod-db",
+        "Prod DB",
+        "db.example.test",
+    ));
+    let mut nested = FolderProfile::new("folder-nested", "Nested");
+    nested.sessions.push(SessionProfile::new(
+        "saved-nested",
+        "Nested Box",
+        "nested.example.test",
+    ));
+    prod.folders.push(nested);
+    root.folders.push(prod);
+    root.folders
+        .push(FolderProfile::new("folder-staging", "Staging"));
+    document.folders.push(root);
+    store.save_all(&document).expect("save config");
+    store
+}
+
+fn disk_session_exists(runtime: &AppRuntime, relative: &str) -> bool {
+    runtime.config_store.sessions_dir().join(relative).exists()
+}
+
+#[test]
+fn move_saved_session_to_folder_persists_and_projects_new_location() {
+    let temp = tempdir().expect("tempdir");
+    let _store = saved_session_move_store(temp.path());
+    let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+
+    let moved = runtime
+        .move_saved_session_to_folder("saved-one", Some("folder-prod"))
+        .expect("move session into folder");
+    assert_eq!(moved.status_kind, "session-moved");
+    assert_eq!(moved.status_param_2, "Prod");
+    assert!(moved
+        .status_text
+        .contains("Moved saved session `One` to `Prod`."));
+    // Host projection: appended to Prod's sessions, shown at depth 2.
+    let outline = moved
+        .session_tree_rows
+        .iter()
+        .map(|row| (row.id.as_str(), row.depth))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        outline,
+        vec![
+            ("saved-sessions", 0),
+            ("folder-prod", 1),
+            ("saved-prod-db", 2),
+            ("saved-one", 2),
+            ("folder-nested", 2),
+            ("saved-nested", 3),
+            ("folder-staging", 1),
+        ]
+    );
+    assert!(moved
+        .session_tree_rows
+        .iter()
+        .any(|row| row.id == "saved-one" && row.selected));
+
+    // SessionProfile fields survive the move untouched.
+    let profile = runtime
+        .config_document
+        .find_session("saved-one")
+        .expect("moved profile");
+    assert_eq!(profile.name, "One");
+    assert_eq!(profile.host, "one.example.test");
+    assert_eq!(profile.username.as_deref(), Some("ops"));
+    assert_eq!(profile.notes.as_deref(), Some("keep this profile intact"));
+    assert_eq!(profile.tags, vec!["prod".to_owned()]);
+    assert!(runtime
+        .config_document
+        .find_folder("saved-sessions")
+        .expect("root")
+        .sessions
+        .iter()
+        .all(|session| session.id != "saved-one"));
+    assert_eq!(
+        runtime
+            .config_document
+            .find_folder("folder-prod")
+            .expect("prod")
+            .sessions
+            .last()
+            .map(|session| session.id.as_str()),
+        Some("saved-one")
+    );
+
+    // Disk: the old file is gone, the new one lives under Prod.
+    assert!(!disk_session_exists(&runtime, "Saved Sessions/One.toml"));
+    assert!(disk_session_exists(
+        &runtime,
+        "Saved Sessions/Prod/One.toml"
+    ));
+
+    // Reload from disk: a fresh runtime sees the moved session under Prod.
+    let reloaded = AppRuntime::new(temp.path().to_path_buf()).expect("runtime reload");
+    let rows = reloaded.projection().session_tree_rows;
+    let prod_index = rows
+        .iter()
+        .position(|row| row.id == "folder-prod")
+        .expect("prod row");
+    let nested_index = rows
+        .iter()
+        .position(|row| row.id == "folder-nested")
+        .expect("nested row");
+    let moved_index = rows
+        .iter()
+        .position(|row| row.id == "saved-one")
+        .expect("moved row after reload");
+    assert!(moved_index > prod_index && moved_index < nested_index);
+    assert_eq!(rows[moved_index].depth, 2);
+    assert!(reloaded
+        .config_document
+        .find_folder("folder-prod")
+        .expect("prod after reload")
+        .sessions
+        .iter()
+        .any(|session| session.id == "saved-one"));
+}
+
+#[test]
+fn move_saved_session_to_folder_handles_nested_and_root_targets() {
+    let temp = tempdir().expect("tempdir");
+    let _store = saved_session_move_store(temp.path());
+    let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+
+    // Cross-level: Prod's direct session -> its nested child folder.
+    let nested = runtime
+        .move_saved_session_to_folder("saved-prod-db", Some("folder-nested"))
+        .expect("move into nested folder");
+    assert!(nested
+        .session_tree_rows
+        .iter()
+        .any(|row| row.id == "saved-prod-db" && row.depth == 3));
+    assert!(!disk_session_exists(
+        &runtime,
+        "Saved Sessions/Prod/Prod DB.toml"
+    ));
+    assert!(disk_session_exists(
+        &runtime,
+        "Saved Sessions/Prod/Nested/Prod DB.toml"
+    ));
+
+    // Nested -> root via `None`.
+    let root = runtime
+        .move_saved_session_to_folder("saved-nested", None)
+        .expect("move nested session to root");
+    let outline = root
+        .session_tree_rows
+        .iter()
+        .map(|row| (row.id.as_str(), row.depth))
+        .collect::<Vec<_>>();
+    let nested_box = outline
+        .iter()
+        .position(|(id, _)| *id == "saved-nested")
+        .expect("root session row");
+    let prod = outline
+        .iter()
+        .position(|(id, _)| *id == "folder-prod")
+        .expect("prod row");
+    assert_eq!(outline[nested_box], ("saved-nested", 1));
+    // Root sessions render before the root's child folders.
+    assert!(nested_box < prod);
+    assert!(disk_session_exists(
+        &runtime,
+        "Saved Sessions/Nested Box.toml"
+    ));
+    assert!(!disk_session_exists(
+        &runtime,
+        "Saved Sessions/Prod/Nested/Nested Box.toml"
+    ));
+    assert!(runtime
+        .config_document
+        .find_folder("folder-nested")
+        .expect("nested")
+        .sessions
+        .iter()
+        .all(|session| session.id != "saved-nested"));
+
+    // Any of None / "" / "saved-sessions" targets the built-in root.
+    let _ = runtime
+        .move_saved_session_to_folder("saved-one", Some("folder-prod"))
+        .expect("move one to prod");
+    let back = runtime
+        .move_saved_session_to_folder("saved-one", Some(""))
+        .expect("empty id targets root");
+    assert!(back
+        .session_tree_rows
+        .iter()
+        .any(|row| row.id == "saved-one" && row.depth == 1));
+    let _ = runtime
+        .move_saved_session_to_folder("saved-prod-db", Some("saved-sessions"))
+        .expect("explicit root id");
+    assert!(runtime
+        .config_document
+        .find_folder("saved-sessions")
+        .expect("root")
+        .sessions
+        .iter()
+        .any(|session| session.id == "saved-prod-db"));
+    assert!(runtime
+        .config_document
+        .find_folder("folder-nested")
+        .expect("nested")
+        .sessions
+        .is_empty());
+}
+
+#[test]
+fn move_saved_session_to_folder_rejects_invalid_moves_without_mutating() {
+    let temp = tempdir().expect("tempdir");
+    let _store = saved_session_move_store(temp.path());
+    let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+    let before_rows = runtime.projection().session_tree_rows;
+    let before_status = runtime.projection().status_text;
+
+    // Missing session.
+    let missing_session = runtime
+        .move_saved_session_to_folder("saved-missing", Some("folder-prod"))
+        .expect_err("missing session");
+    assert!(missing_session.message.contains("was not found"));
+    // Missing target folder.
+    let missing_folder = runtime
+        .move_saved_session_to_folder("saved-one", Some("folder-missing"))
+        .expect_err("missing folder");
+    assert!(missing_folder.message.contains("was not found"));
+    // A session id is not a folder target.
+    let session_as_folder = runtime
+        .move_saved_session_to_folder("saved-one", Some("saved-prod-db"))
+        .expect_err("session id is not a folder");
+    assert!(session_as_folder.message.contains("was not found"));
+    // Empty session id.
+    let empty = runtime
+        .move_saved_session_to_folder("  ", Some("folder-prod"))
+        .expect_err("empty session id");
+    assert!(empty.message.contains("was not found"));
+
+    let after_rows = runtime.projection().session_tree_rows;
+    assert_eq!(
+        before_rows, after_rows,
+        "failed moves must not mutate the tree"
+    );
+    assert_eq!(runtime.projection().status_text, before_status);
+    assert!(disk_session_exists(&runtime, "Saved Sessions/One.toml"));
+    assert!(runtime
+        .config_document
+        .find_folder("saved-sessions")
+        .expect("root")
+        .sessions
+        .iter()
+        .any(|session| session.id == "saved-one"));
+
+    // Same-folder move is an honest no-op: no rename, no status change.
+    let noop = runtime
+        .move_saved_session_to_folder("saved-prod-db", Some("folder-prod"))
+        .expect("same-folder move");
+    assert_eq!(noop.session_tree_rows, before_rows);
+    assert_eq!(noop.status_text, before_status);
+    assert_eq!(
+        runtime
+            .config_document
+            .find_folder("folder-prod")
+            .expect("prod")
+            .sessions
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["saved-prod-db"]
+    );
+}
+
+#[test]
+fn move_saved_session_to_folder_renames_on_sibling_collision() {
+    let temp = tempdir().expect("tempdir");
+    let store = ConfigStore::new(temp.path());
+    let mut document = ConfigDocument::default();
+    let mut root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+    let mut moving = SessionProfile::new("saved-one", "One", "one.example.test");
+    moving.username = Some("ops".to_owned());
+    moving.notes = Some("keep me".to_owned());
+    root.sessions.push(moving);
+    let mut prod = FolderProfile::new("folder-prod", "Prod");
+    prod.sessions.push(SessionProfile::new(
+        "saved-prod-one",
+        "One",
+        "prod-one.example.test",
+    ));
+    root.folders.push(prod);
+    document.folders.push(root);
+    store.save_all(&document).expect("save config");
+    let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+
+    let moved = runtime
+        .move_saved_session_to_folder("saved-one", Some("folder-prod"))
+        .expect("collision move");
+    assert_eq!(moved.status_kind, "session-moved");
+    assert!(
+        moved.status_text.contains("as `One 2`"),
+        "{}",
+        moved.status_text
+    );
+    let profile = runtime
+        .config_document
+        .find_session("saved-one")
+        .expect("moved profile");
+    assert_eq!(profile.name, "One 2");
+    assert_eq!(profile.host, "one.example.test");
+    assert_eq!(profile.username.as_deref(), Some("ops"));
+    assert_eq!(profile.notes.as_deref(), Some("keep me"));
+    // The existing sibling kept its name/file; both profiles survive on disk.
+    assert_eq!(
+        runtime
+            .config_document
+            .find_session("saved-prod-one")
+            .map(|session| session.name.as_str()),
+        Some("One")
+    );
+    assert!(disk_session_exists(
+        &runtime,
+        "Saved Sessions/Prod/One.toml"
+    ));
+    assert!(disk_session_exists(
+        &runtime,
+        "Saved Sessions/Prod/One 2.toml"
+    ));
+    assert!(!disk_session_exists(&runtime, "Saved Sessions/One.toml"));
+    let reloaded = AppRuntime::new(temp.path().to_path_buf()).expect("runtime reload");
+    assert!(reloaded.config_document.find_session("saved-one").is_some());
+    assert!(reloaded
+        .config_document
+        .find_session("saved-prod-one")
+        .is_some());
+    assert_eq!(reloaded.saved_session_profiles().len(), 2);
+}
