@@ -42,8 +42,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    div, img, point, prelude::*, px, relative, rgba, size, AnyElement, AnyView, App, Bounds,
-    ClipboardItem, Context, CursorStyle, DispatchPhase, Div, ElementInputHandler,
+    div, img, point, prelude::*, px, relative, rgba, size, AnimationExt, AnyElement, AnyView, App,
+    Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Div, ElementInputHandler,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyDownEvent, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage,
     Role, ScrollEvent, SharedString, Stateful, Subscription, Task, Toggled, UTF16Selection, Window,
@@ -52,12 +52,17 @@ use gpui::{
 
 use super::accessibility;
 use super::auth_dialogs::AuthDialogsState;
+use super::dock_resize::{
+    DockResizeSide, ResizeHandleKey, SplitResizeDrag, SplitResizeGeometry, SplitResizeSide,
+    HANDLE_FADE_MS, SPLIT_HANDLE_THICKNESS,
+};
 use super::find_dialog::FindDialogState;
 use super::folder_editor::FolderEditorState;
 use super::host_keys_dialog::KnownHostsState;
 use super::i18n;
 use super::icons;
 use super::logging_dialog::LoggingDialogState;
+use super::mcp_control;
 use super::menu::{
     build_panel_context_menu, build_sessions_context_menu, build_tab_context_menu,
     build_terminal_context_menu_with_link, build_top_menu, shortcut_action, MenuItem,
@@ -1017,6 +1022,10 @@ pub struct ShellView {
     /// OS light/dark appearance last observed from the window; combined with
     /// the Host `mode_index` by `Theme::from_app_theme`.
     system_dark: bool,
+    /// Last native titlebar light/dark mode pushed for the window. `None`
+    /// until the first sync of a newly built window, so creating a tool window
+    /// always adopts the resolved app theme (even when the OS is the opposite).
+    titlebar_dark: Option<bool>,
     _appearance_subscription: Option<Subscription>,
     /// Left-button selection gesture state for the terminal bitmap.
     pointer: TerminalPointer,
@@ -1209,6 +1218,17 @@ pub struct ShellView {
     /// Panel-area logical `(width, height)` recorded by the same probe; sizes
     /// the visibility-button targets and clamps the optional drag chip.
     pub(crate) panel_area_size: Rc<RefCell<Option<(f32, f32)>>>,
+    /// Pane-header close × currently held down. The close is dispatched on a
+    /// left-button release that is still inside the same button; a press only
+    /// records this transient pressed state.
+    pane_close_pressed: Option<DockPanel>,
+    /// Hover/press driven opacity fade for the three dock resize strips and
+    /// the three dock-internal split dividers.
+    handle_fade: super::dock_resize::HandleFadeState,
+    /// In-flight dock-internal split drag (left / right / bottom paired
+    /// panes). Like `dock_resize`, local gesture state only: the Host owns the
+    /// ratio through `panel_split_preview` / `panel_split_commit`.
+    split_resize: Option<super::dock_resize::SplitResizeDrag>,
     /// Task-48 / D47: `Some(kind)` when this view is the root of an independent
     /// native OS tool window (`view/tool_window.rs`) and renders only that tool
     /// surface instead of the main shell chrome. `None` = a main shell window.
@@ -1230,6 +1250,10 @@ pub struct ShellView {
     /// connections) set by the binary when Host `request_close_window`
     /// answered `confirm_quit`. Rendered by `view/window_manager.rs`.
     pub(crate) window_close_quit_prompt: Option<i32>,
+    /// View-local state of the Host-driven MCP consent dialog (checkbox,
+    /// keyboard focus, duplicate-submit guard). Visibility and the pending
+    /// request stay Host-owned (`ShellState::mcp_consent_visible`).
+    pub(crate) mcp_consent: mcp_control::McpConsentUi,
 }
 
 impl EventEmitter<ShellAction> for ShellView {}
@@ -1374,6 +1398,7 @@ impl ShellView {
             ime_caret_probe: super::ime_preedit::new_caret_probe(),
             ime_handler: None,
             system_dark: false,
+            titlebar_dark: None,
             _appearance_subscription: None,
             pointer: TerminalPointer::new(),
             scrollbar: TerminalScrollbar::new(),
@@ -1433,10 +1458,14 @@ impl ShellView {
             panel_drag: None,
             panel_area_origin: Rc::new(RefCell::new(None)),
             panel_area_size: Rc::new(RefCell::new(None)),
+            pane_close_pressed: None,
+            handle_fade: super::dock_resize::HandleFadeState::default(),
+            split_resize: None,
             tool_kind: None,
             native_tool_windows: BTreeSet::new(),
             window_close_dont_ask: false,
             window_close_quit_prompt: None,
+            mcp_consent: mcp_control::McpConsentUi::default(),
         };
         // Mirror the Host-projected `[ui] reduce_motion` preference into GPUI
         // so the same value also governs built-in GPUI animations.
@@ -1459,6 +1488,12 @@ impl ShellView {
     /// so `stop_propagation` in the modal key handlers is too late).
     #[must_use]
     pub fn ctrl_q_blocked(&self) -> bool {
+        // The Host-driven MCP consent dialog is modal over the shell: while it
+        // is visible a plain Ctrl+Q must not quit the app before the user has
+        // resolved the pending control request.
+        if self.state.mcp_consent_visible {
+            return true;
+        }
         let local = super::tool_window::LocalPromptFlags {
             quit_prompt: self.window_close_quit_prompt.is_some(),
             panel_gesture: self.panel_gesture_active(),
@@ -1517,6 +1552,7 @@ impl ShellView {
             && !self.text_prompt_active()
             && !self.confirm_prompt_active()
             && !self.about_active()
+            && !self.state.mcp_consent_visible
     }
 
     /// Open one top-level menu from the keyboard (Alt+<letter>): the popup is
@@ -1767,6 +1803,8 @@ impl ShellView {
     pub fn set_state(&mut self, state: ShellState, cx: &mut Context<Self>) {
         let modal = state.close_tabs_confirm.visible;
         let close_tabs_became_visible = modal && !self.state.close_tabs_confirm.visible;
+        let mcp_consent_became_visible =
+            state.mcp_consent_visible && !self.state.mcp_consent_visible;
         let window_close_became_visible = state.flags.close_window_confirm_visible
             && !self.state.flags.close_window_confirm_visible;
         let qc_became_visible = state.quick_connect.visible && !self.state.quick_connect.visible;
@@ -1813,6 +1851,13 @@ impl ShellView {
         // button; the same prompt keeps whatever Tab moved the ring to.
         if close_tabs_became_visible {
             self.close_tabs_focus = DestructiveConfirmFocus::Cancel;
+        }
+        // MCP consent: every fresh request starts on the safe defaults
+        // (Reject focused, "Don't ask again" unchecked, no in-flight guard).
+        // While the Host keeps the same dialog visible the user's checkbox and
+        // focus survive projections; once it closes everything resets.
+        if mcp_consent_became_visible || !self.state.mcp_consent_visible {
+            self.mcp_consent.reset();
         }
         if window_close_became_visible {
             self.window_close_focus = DestructiveConfirmFocus::Cancel;
@@ -1865,6 +1910,7 @@ impl ShellView {
         // must stay open (verifier-3 BUG-2).
         if modal
             || qc_became_visible
+            || mcp_consent_became_visible
             || auth_visible
             || editor_visible
             || folder_editor_visible
@@ -2062,11 +2108,13 @@ impl ShellView {
     pub fn observe_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.system_dark = window_is_dark(window.appearance());
         self.sync_theme();
+        self.apply_titlebar_theme(window);
         let subscription = cx.observe_window_appearance(window, |this, window, cx| {
             let dark = window_is_dark(window.appearance());
             if dark != this.system_dark {
                 this.system_dark = dark;
                 this.sync_theme();
+                this.apply_titlebar_theme(window);
                 cx.notify();
             }
         });
@@ -2079,6 +2127,20 @@ impl ShellView {
         let resolved = Theme::from_app_theme(&self.state.app_theme, self.system_dark);
         if self.theme != resolved {
             self.theme = resolved;
+        }
+    }
+
+    /// Paint the native titlebar for the resolved application theme (not the
+    /// OS appearance): light app theme -> light titlebar, dark -> dark. Only
+    /// calls the platform when the value changes, so the per-render check is
+    /// free once settled. New windows start with `titlebar_dark == None` and
+    /// therefore adopt the app theme on their first sync, including tool
+    /// windows opened while the app theme differs from the OS.
+    fn apply_titlebar_theme(&mut self, window: &mut Window) {
+        let dark = self.theme.dark;
+        if self.titlebar_dark != Some(dark) {
+            self.titlebar_dark = Some(dark);
+            window.set_titlebar_dark_mode(dark);
         }
     }
 
@@ -2131,6 +2193,7 @@ impl ShellView {
             // Editors, Known Hosts, Proxies, Find and Logging. Any of them
             // takes platform text input away from the terminal behind it.
             self.text_prompt_active()
+                || self.state.mcp_consent_visible
                 || self.confirm_prompt_active()
                 || self.surface_active(ToolWindowKind::SessionEditor)
                 || self.surface_active(ToolWindowKind::FolderEditor)
@@ -2375,6 +2438,7 @@ impl ShellView {
         // interactive; the explicit overlay check keeps that invariant local.
         if self.state.quick_connect.visible
             || self.close_tabs_confirm_active()
+            || self.state.mcp_consent_visible
             || !matches!(
                 self.state.workspace_content(),
                 WorkspaceContent::Terminal { .. }
@@ -2434,6 +2498,7 @@ impl ShellView {
         if self.state.split.is_split()
             || self.state.quick_connect.visible
             || self.close_tabs_confirm_active()
+            || self.state.mcp_consent_visible
             || !matches!(
                 self.state.workspace_content(),
                 WorkspaceContent::Terminal { .. }
@@ -3429,6 +3494,26 @@ impl ShellView {
                 self.ime.set_accepts_text(false);
                 cx.notify();
             }
+            ChromeStop::StatusMcpExit => {
+                // Real Host action: end AI control. The agent has to request
+                // control (and consent) again; the chip disappears when the
+                // Host projection drops `mcp_controlling`.
+                if self.state.mcp_controlling {
+                    self.dispatch(
+                        ShellAction::HostUiCall {
+                            method: "exit_mcp_control",
+                            args: Vec::new(),
+                        },
+                        window,
+                        cx,
+                    );
+                    if self.menu_mnemonics_allowed() && self.state.mcp_controlling {
+                        self.chrome_focus = Some(stop);
+                    }
+                }
+                self.ime.set_accepts_text(false);
+                cx.notify();
+            }
             ChromeStop::Stripe(panel) => {
                 self.dispatch(ShellAction::TogglePanel(panel), window, cx);
                 if self.dock_focus.is_some() {
@@ -3930,6 +4015,18 @@ impl ShellView {
         // chord; record it before any branch so releasing Alt afterwards never
         // arms the menu bar. (A bare Alt tap has no keydown and arms on release.)
         self.menu_bar.note_key_while_alt();
+        // Host-driven MCP consent dialog: the highest-priority modal in every
+        // main window. It owns every keydown (Esc rejects, Tab moves the safe
+        // focus ring, Enter/Space only activate the focused control) and emits
+        // the real Host `resolve_mcp_consent` call; nothing reaches the
+        // terminal, Quick Connect, menus, popups or other overlays behind it.
+        // Tool windows never render the consent surface and keep their own
+        // modal key contract.
+        if self.state.mcp_consent_visible && self.tool_kind.is_none() {
+            self.handle_mcp_consent_key(ev, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         // E12 (task-87): an open text-field context menu owns the keyboard
         // first — Esc closes, Up/Down move over the enabled rows, Enter
         // activates, any other key closes it without reaching the field or the
@@ -4018,6 +4115,19 @@ impl ShellView {
                 || ev.keystroke.key.eq_ignore_ascii_case("esc")
             {
                 self.cancel_dock_resize(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        // Dock-internal paired-split drag (LeftTop/LeftBottom,
+        // RightTop/RightBottom, BottomLeft/BottomRight): Esc restores the
+        // drag-start ratio through the Host and commits, then ends the
+        // gesture; every other key is swallowed while dragging.
+        if self.tool_kind.is_none() && self.split_resize.is_some() {
+            if ev.keystroke.key.eq_ignore_ascii_case("escape")
+                || ev.keystroke.key.eq_ignore_ascii_case("esc")
+            {
+                self.cancel_split_resize(window, cx);
             }
             cx.stop_propagation();
             return;
@@ -4625,6 +4735,95 @@ impl ShellView {
         }
         // Everything else (including printable text) is consumed.
     }
+
+    /// One keydown for the Host-driven MCP consent dialog.
+    ///
+    /// Safety contract: the dialog opens with **Reject** focused and Enter /
+    /// Space only activate the focused control, so a reflexive Enter rejects
+    /// rather than grants. Esc always rejects. Tab / Shift+Tab cycle
+    /// Reject → Allow → Checkbox. Every key is consumed by the caller; a
+    /// repeated decision while one is in flight is ignored by
+    /// [`Self::mcp_consent_submit`] (the Host projection still owns closing).
+    fn handle_mcp_consent_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use mcp_control::McpConsentKeyAction as ConsentKey;
+        if self.mcp_consent_submitting() {
+            return;
+        }
+        let keystroke = &ev.keystroke;
+        let modifiers = keystroke.modifiers;
+        match mcp_control::consent_key_action(
+            keystroke.key.as_str(),
+            modifiers.control,
+            modifiers.alt,
+            modifiers.shift,
+            modifiers.platform,
+            self.mcp_consent.focus,
+        ) {
+            ConsentKey::Reject => self.mcp_consent_submit(false, window, cx),
+            ConsentKey::Accept => self.mcp_consent_submit(true, window, cx),
+            ConsentKey::ToggleDontAsk => self.mcp_consent_toggle_dont_ask(window, cx),
+            ConsentKey::Focus(focus) => {
+                self.mcp_consent.focus = focus;
+                cx.notify();
+            }
+            ConsentKey::None => {}
+        }
+    }
+
+    /// Whether a consent decision was sent to the Host and is still in flight
+    /// (short guard that ignores double activations; see
+    /// [`mcp_control::CONSENT_RETRY_WINDOW`]).
+    pub(crate) fn mcp_consent_submitting(&self) -> bool {
+        self.mcp_consent.submitting(std::time::Instant::now())
+    }
+
+    /// Toggle the view-local "Don't ask again" checkbox. Nothing is persisted
+    /// until the user accepts: the Host only saves the preference when the
+    /// `resolve_mcp_consent` call carries `dont_ask_again = true` with accept.
+    pub(crate) fn mcp_consent_toggle_dont_ask(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mcp_consent_submitting() {
+            return;
+        }
+        self.mcp_consent.dont_ask_again = !self.mcp_consent.dont_ask_again;
+        cx.notify();
+    }
+
+    /// Send the real Host `resolve_mcp_consent([accept, dont_ask_again])` call.
+    ///
+    /// No optimistic local close: the dialog stays until the Host projection
+    /// drops `mcp_consent_visible` (the Host state machine is authoritative and
+    /// completes the blocked `request_control` worker only on that decision).
+    pub(crate) fn mcp_consent_submit(
+        &mut self,
+        accept: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mcp_consent_submitting() {
+            return;
+        }
+        self.mcp_consent.note_submitted();
+        let args = mcp_control::consent_host_args(accept, self.mcp_consent.dont_ask_again);
+        self.ime.set_accepts_text(false);
+        self.dispatch(
+            ShellAction::HostUiCall {
+                method: "resolve_mcp_consent",
+                args,
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
 }
 
 impl Focusable for ShellView {
@@ -4690,6 +4889,7 @@ impl ShellView {
             || self.split_drag.is_some()
             || self.text_menu.is_open()
             || self.close_tabs_confirm_active()
+            || self.state.mcp_consent_visible
             || self.quick_commands_modal_active()
             || self.sftp_keyboard_active()
             || self.text_prompt_active()
@@ -5040,6 +5240,7 @@ impl Render for ShellView {
             self.system_dark = system_dark;
             self.sync_theme();
         }
+        self.apply_titlebar_theme(window);
         let theme = self.theme.clone();
         let state = self.state.clone();
         let viewport = window.viewport_size();
@@ -5099,6 +5300,7 @@ impl Render for ShellView {
         if self.key_handler.is_some()
             || state.quick_connect.visible
             || self.close_tabs_confirm_active()
+            || state.mcp_consent_visible
             || self.about_active()
             || self.popup.is_some()
             || self.surface_active(ToolWindowKind::Settings)
@@ -5127,6 +5329,7 @@ impl Render for ShellView {
         // scroll either.
         if !state.quick_connect.visible
             && !self.close_tabs_confirm_active()
+            && !state.mcp_consent_visible
             && !self.surface_active(ToolWindowKind::Settings)
             && !self.surface_active(ToolWindowKind::Auth)
             && !self.text_prompt_active()
@@ -5187,6 +5390,35 @@ impl Render for ShellView {
         let left_panels = layout.left_panels();
         let right_panels = layout.right_panels();
         let bottom_panels = layout.bottom_panels();
+        // Per-slot visible panels (slot order, not just the flattened lists) so
+        // each paired side / bottom slot can be drawn at its share.
+        let left_top_visible = layout.left_top.filter(|panel| left_panels.contains(panel));
+        let left_bottom_visible = layout
+            .left_bottom
+            .filter(|panel| left_panels.contains(panel));
+        let right_top_visible = layout
+            .right_top
+            .filter(|panel| right_panels.contains(panel));
+        let right_bottom_visible = layout
+            .right_bottom
+            .filter(|panel| right_panels.contains(panel));
+        let bottom_left_visible = layout
+            .bottom_left
+            .filter(|panel| bottom_panels.contains(panel));
+        let bottom_right_visible = layout
+            .bottom_right
+            .filter(|panel| bottom_panels.contains(panel));
+        // Reset stale hover state for resize handles that are not mounted in
+        // this layout (their dock/split closed while the pointer was over the
+        // line, so no hover-leave callback can arrive).
+        self.handle_fade.prune_unmounted([
+            !left_panels.is_empty(),
+            !right_panels.is_empty(),
+            !bottom_panels.is_empty(),
+            left_top_visible.is_some() && left_bottom_visible.is_some(),
+            right_top_visible.is_some() && right_bottom_visible.is_some(),
+            bottom_left_visible.is_some() && bottom_right_visible.is_some(),
+        ]);
 
         let mut body = div()
             .id("shell-body")
@@ -5222,20 +5454,46 @@ impl Render for ShellView {
                 .border_r_1()
                 .border_color(theme.border)
                 .overflow_hidden();
-            for (index, panel) in left_panels.iter().enumerate() {
-                if index > 0 {
-                    column = column.child(div().flex_none().h(px(1.0)).w_full().bg(theme.border));
+            match (left_top_visible, left_bottom_visible) {
+                (Some(top), Some(bottom)) => {
+                    // Paired left slots: LeftTop takes `left_split_ratio` of
+                    // the column height, with the draggable divider between.
+                    let ratio = state.left_split_ratio;
+                    column = column
+                        .child(self.split_pane_box(
+                            &theme,
+                            "left-top-pane",
+                            top,
+                            ratio,
+                            false,
+                            viewport.width.as_f32(),
+                            cx,
+                        ))
+                        .child(self.split_resize_handle(&theme, SplitResizeSide::Left, cx))
+                        .child(self.split_pane_box(
+                            &theme,
+                            "left-bottom-pane",
+                            bottom,
+                            1.0 - ratio,
+                            false,
+                            viewport.width.as_f32(),
+                            cx,
+                        ));
                 }
-                column = column.child(self.dock_panel(&theme, *panel, viewport.width.as_f32(), cx));
+                (Some(top), None) => {
+                    column =
+                        column.child(self.dock_panel(&theme, top, viewport.width.as_f32(), cx));
+                }
+                (None, Some(bottom)) => {
+                    column =
+                        column.child(self.dock_panel(&theme, bottom, viewport.width.as_f32(), cx));
+                }
+                (None, None) => {}
             }
             body = body.child(column);
             // Drag strip on the left dock's inner (right) edge: dragging it
             // rightwards widens the dock (Host panel_width_preview "left").
-            body = body.child(self.dock_resize_handle(
-                &theme,
-                super::dock_resize::DockResizeSide::Left,
-                cx,
-            ));
+            body = body.child(self.dock_resize_handle(&theme, DockResizeSide::Left, cx));
         }
 
         let mut center = div()
@@ -5306,11 +5564,7 @@ impl Render for ShellView {
         if !bottom_panels.is_empty() {
             // Drag strip on the bottom dock's top edge: dragging it upwards
             // makes the dock taller (Host panel_width_preview "bottom").
-            center = center.child(self.dock_resize_handle(
-                &theme,
-                super::dock_resize::DockResizeSide::Bottom,
-                cx,
-            ));
+            center = center.child(self.dock_resize_handle(&theme, DockResizeSide::Bottom, cx));
             let mut row = div()
                 .id("bottom-dock")
                 .flex()
@@ -5322,11 +5576,39 @@ impl Render for ShellView {
                 .border_t_1()
                 .border_color(theme.border)
                 .overflow_hidden();
-            for (index, panel) in bottom_panels.iter().enumerate() {
-                if index > 0 {
-                    row = row.child(div().flex_none().w(px(1.0)).h_full().bg(theme.border));
+            match (bottom_left_visible, bottom_right_visible) {
+                (Some(left), Some(right)) => {
+                    // Paired bottom slots: BottomLeft takes
+                    // `bottom_split_ratio` of the row width, divider between.
+                    let ratio = state.bottom_split_ratio;
+                    row = row
+                        .child(self.split_pane_box(
+                            &theme,
+                            "bottom-left-pane",
+                            left,
+                            ratio,
+                            true,
+                            viewport.width.as_f32(),
+                            cx,
+                        ))
+                        .child(self.split_resize_handle(&theme, SplitResizeSide::Bottom, cx))
+                        .child(self.split_pane_box(
+                            &theme,
+                            "bottom-right-pane",
+                            right,
+                            1.0 - ratio,
+                            true,
+                            viewport.width.as_f32(),
+                            cx,
+                        ));
                 }
-                row = row.child(self.dock_panel(&theme, *panel, viewport.width.as_f32(), cx));
+                (Some(left), None) => {
+                    row = row.child(self.dock_panel(&theme, left, viewport.width.as_f32(), cx));
+                }
+                (None, Some(right)) => {
+                    row = row.child(self.dock_panel(&theme, right, viewport.width.as_f32(), cx));
+                }
+                (None, None) => {}
             }
             center = center.child(row);
         }
@@ -5335,11 +5617,7 @@ impl Render for ShellView {
         if !right_panels.is_empty() {
             // Drag strip on the right dock's inner (left) edge: dragging it
             // leftwards widens the dock (Host panel_width_preview "right").
-            body = body.child(self.dock_resize_handle(
-                &theme,
-                super::dock_resize::DockResizeSide::Right,
-                cx,
-            ));
+            body = body.child(self.dock_resize_handle(&theme, DockResizeSide::Right, cx));
             let mut column = div()
                 .id("right-dock")
                 .flex()
@@ -5351,11 +5629,39 @@ impl Render for ShellView {
                 .border_l_1()
                 .border_color(theme.border)
                 .overflow_hidden();
-            for (index, panel) in right_panels.iter().enumerate() {
-                if index > 0 {
-                    column = column.child(div().flex_none().h(px(1.0)).w_full().bg(theme.border));
+            match (right_top_visible, right_bottom_visible) {
+                (Some(top), Some(bottom)) => {
+                    let ratio = state.right_split_ratio;
+                    column = column
+                        .child(self.split_pane_box(
+                            &theme,
+                            "right-top-pane",
+                            top,
+                            ratio,
+                            false,
+                            viewport.width.as_f32(),
+                            cx,
+                        ))
+                        .child(self.split_resize_handle(&theme, SplitResizeSide::Right, cx))
+                        .child(self.split_pane_box(
+                            &theme,
+                            "right-bottom-pane",
+                            bottom,
+                            1.0 - ratio,
+                            false,
+                            viewport.width.as_f32(),
+                            cx,
+                        ));
                 }
-                column = column.child(self.dock_panel(&theme, *panel, viewport.width.as_f32(), cx));
+                (Some(top), None) => {
+                    column =
+                        column.child(self.dock_panel(&theme, top, viewport.width.as_f32(), cx));
+                }
+                (None, Some(bottom)) => {
+                    column =
+                        column.child(self.dock_panel(&theme, bottom, viewport.width.as_f32(), cx));
+                }
+                (None, None) => {}
             }
             body = body.child(column);
         }
@@ -5382,6 +5688,9 @@ impl Render for ShellView {
         // Capture-phase pointer probe for dock-edge resizing. Paints nothing
         // and owns no hitbox; the visible handles above start the gesture.
         body = body.child(self.dock_resize_probe(cx));
+        // Same capture-phase move/up probe for the three dock-internal split
+        // dividers (no paint, no hitbox).
+        body = body.child(self.split_resize_probe(cx));
         if let Some(overlay) = self.panel_drag_overlay(&theme, &state, viewport.width.as_f32(), cx)
         {
             body = body.child(overlay);
@@ -5402,7 +5711,11 @@ impl Render for ShellView {
         // it never appears twice; `surface_active` also checks the raw
         // Shell-local / Host-projected visibility.
         if self.surface_active(ToolWindowKind::Settings) {
-            if let Some(overlay) = self.settings_dialog_overlay(&theme, cx) {
+            if let Some(overlay) = self.settings_dialog_overlay(
+                &theme,
+                (viewport.width.as_f32(), viewport.height.as_f32()),
+                cx,
+            ) {
                 root = root.child(overlay);
             }
         }
@@ -5587,11 +5900,24 @@ impl Render for ShellView {
             );
             root = root.child(layer);
         }
+        // Host-driven MCP consent dialog: painted last, above every other
+        // overlay (including the text-field context menu), so it truly is
+        // modal in the main window. Visibility is the Host projection; the
+        // overlay owns every mouse/key event while it is shown and the Host
+        // only drops the flag after `resolve_mcp_consent` was answered.
+        if state.mcp_consent_visible {
+            root = root.child(mcp_control::consent_overlay(
+                &theme,
+                &self.mcp_consent,
+                self.mcp_consent_submitting(),
+                cx,
+            ));
+        }
 
         // Saved Sessions tree inline rename: a capture-phase mouse-down
         // outside the editor commits the draft (an invalid draft keeps editing
         // and swallows the click). Registered every frame while editing.
-        if self.saved_rename.is_some() {
+        if self.saved_rename.is_some() && !state.mcp_consent_visible {
             let entity = cx.entity();
             let bounds = self.saved_rename_bounds.clone();
             root = root.child(
@@ -6112,22 +6438,10 @@ impl ShellView {
                 }),
             )
             .child(i18n::t(title))
-            .child(Self::focus_ring_wrap(
-                Self::ghost_icon_button(
-                    SharedString::from(format!("panel-close-{}", panel.host_id())),
-                    "×",
-                    SharedString::from(shell_fmt("Hide {0}", &[i18n::t(title)])),
-                    theme,
-                    cx,
-                    ShellAction::TogglePanel(panel),
-                    22.0,
-                ),
-                matches!(
-                    panel_focus.as_ref(),
-                    Some(accessibility::PanelStop::Hide(target)) if *target == panel
-                ),
-                theme,
-            ));
+            // Pane close ×: press only arms it; the Host hide intent is sent on
+            // a release still inside the button. No focus-ring wrapper (the
+            // old conditional blue border); hover/pressed background only.
+            .child(self.pane_close_button(theme, panel, cx));
 
         // Every arm yields the same `Stateful<Div>` body type: the Sessions,
         // Tunnels and Quick Commands bodies are plain `Div`s, so they are
@@ -6573,7 +6887,9 @@ impl ShellView {
                         preedit,
                         cx,
                     ))
-                    .when(!detail.is_empty(), |el| {
+                    // Rename keeps the folder's count badge; a session's
+                    // connection detail is intentionally not shown.
+                    .when(row.is_folder() && !detail.is_empty(), |el| {
                         el.child(
                             div()
                                 .flex_none()
@@ -6842,18 +7158,7 @@ impl ShellView {
                             .min_w_0()
                             .truncate()
                             .child(SharedString::from(label)),
-                    )
-                    .when(!detail.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .max_w(px(110.0))
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(detail.clone())),
-                        )
-                    });
+                    );
                 rows = rows.child(accessibility::with_tooltip(row_el, session_tip, theme));
             } else {
                 // Unknown future row kind: show the Host label read-only
@@ -7313,6 +7618,18 @@ impl ShellView {
                         .bg(theme.text_muted)
                         .opacity(0.75),
                 );
+        }
+
+        // MCP AI-control glow: a paint-only overlay (no listeners, no occluder)
+        // around the real terminal workspace. It is hidden while the Quick
+        // Connect overlay fills the workspace (that is not a terminal view),
+        // and reduce_motion mounts it at a static opacity with no animation.
+        if state.mcp_controlling && is_terminal && !state.quick_connect.visible {
+            workspace = workspace.child(mcp_control::controlling_glow(
+                theme,
+                state.settings.reduce_motion,
+                false,
+            ));
         }
 
         if state.quick_connect.visible {
@@ -8124,6 +8441,18 @@ impl ShellView {
             }
         }
 
+        // MCP AI-control glow for the split workspace: same paint-only overlay
+        // as the single pane (pointer/keyboard/IME transparent), covering the
+        // whole split area so every leaf shows AI is controlling. Hidden while
+        // the focused leaf's Quick Connect overlay owns the workspace.
+        if state.mcp_controlling && !state.quick_connect.visible {
+            root = root.child(mcp_control::controlling_glow(
+                theme,
+                state.settings.reduce_motion,
+                true,
+            ));
+        }
+
         root
     }
 
@@ -8286,17 +8615,19 @@ impl ShellView {
     // local states and each capture listener returns immediately unless its
     // own state is active.
 
-    /// Visible 5 px drag strip on one dock edge. The left dock's strip sits on
-    /// its right edge, the right dock's on its left edge and the bottom dock's
-    /// on its top edge (all as `flex_none` siblings in the body layout).
+    /// 5 px drag strip on one dock edge. The left dock's strip sits on its right
+    /// edge, the right dock's on its left edge and the bottom dock's on its top
+    /// edge (all as `flex_none` siblings in the body layout). The accent line is
+    /// always accent-coloured but its opacity is driven by `HandleFadeState`:
+    /// transparent at rest (hitbox stays hoverable), a short pure-opacity fade
+    /// in on hover / drag start and fade out on leave / drag end. No travel.
     fn dock_resize_handle(
         &mut self,
         theme: &Theme,
-        side: super::dock_resize::DockResizeSide,
+        side: DockResizeSide,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        use super::dock_resize::DockResizeSide;
-        let dragging = self.dock_resize.is_some_and(|drag| drag.side == side);
+    ) -> AnyElement {
+        let key = ResizeHandleKey::from(side);
         let id = match side {
             DockResizeSide::Left => "dock-resize-left",
             DockResizeSide::Right => "dock-resize-right",
@@ -8308,7 +8639,7 @@ impl ShellView {
                 SharedString::from("Drag to resize the dock")
             }
         };
-        let mut handle = div()
+        let handle = div()
             .id(id)
             .role(Role::Button)
             .aria_label(tip.clone())
@@ -8318,24 +8649,30 @@ impl ShellView {
             } else {
                 CursorStyle::ResizeColumn
             })
-            .bg(if dragging {
-                theme.accent
-            } else {
-                rgba(0x00000000)
-            })
-            .hover(move |style| style.bg(theme.accent))
+            .bg(theme.accent)
+            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                if this.handle_fade.hovered(key, *hovered) {
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.begin_dock_resize(side, ev, cx);
+                    this.begin_dock_resize(side, ev, window, cx);
                 }),
             );
-        handle = match side {
+        let handle = match side {
             DockResizeSide::Bottom => handle.w_full().h(px(5.0)),
             DockResizeSide::Left | DockResizeSide::Right => handle.w(px(5.0)).h_full(),
         };
-        accessibility::with_tooltip(handle, tip, theme)
+        let handle = accessibility::with_tooltip(handle, tip, theme);
+        Self::resize_handle_with_fade(
+            handle,
+            key,
+            &self.handle_fade,
+            self.state.settings.reduce_motion,
+        )
     }
 
     /// Invisible capture-phase pointer probe for dock-edge resizing (same
@@ -8373,11 +8710,11 @@ impl ShellView {
     /// size. Nothing is sent until the pointer moves.
     fn begin_dock_resize(
         &mut self,
-        side: super::dock_resize::DockResizeSide,
+        side: DockResizeSide,
         ev: &MouseDownEvent,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use super::dock_resize::DockResizeSide;
         let start_size = {
             let state = self.state();
             // Same effective sizes the render uses for the dock columns.
@@ -8393,6 +8730,7 @@ impl ShellView {
             (ev.position.x.as_f32(), ev.position.y.as_f32()),
             start_size,
         ));
+        self.handle_fade.press(ResizeHandleKey::from(side));
         cx.notify();
     }
 
@@ -8439,7 +8777,7 @@ impl ShellView {
             return;
         };
         cx.stop_propagation();
-        let _ = drag;
+        self.handle_fade.release(ResizeHandleKey::from(drag.side));
         self.dispatch(
             ShellAction::HostUiCall {
                 method: "panel_width_commit",
@@ -8459,6 +8797,7 @@ impl ShellView {
             return;
         };
         cx.stop_propagation();
+        self.handle_fade.release(ResizeHandleKey::from(drag.side));
         let original = i64::from(drag.start_size.round() as i32);
         self.dispatch(
             ShellAction::HostUiCall {
@@ -8474,6 +8813,332 @@ impl ShellView {
         self.dispatch(
             ShellAction::HostUiCall {
                 method: "panel_width_commit",
+                args: Vec::new(),
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    // ---- Dock-internal paired-split dividers -------------------------------
+    //
+    // LeftTop/LeftBottom share the left column by `left_split_ratio`,
+    // RightTop/RightBottom share the right column by `right_split_ratio`, and
+    // BottomLeft/BottomRight share the bottom row by `bottom_split_ratio`. The
+    // divider is a 5 px accent strip between the two panes (only mounted when
+    // both panes of that side are visible) whose opacity fades in/out with the
+    // shared handle fade state. Dragging sends the existing Host
+    // `panel_split_preview([side, 0, pointer])` on every changed integer pixel;
+    // the Host projection updates the ratio live, release sends
+    // `panel_split_commit`, and Esc previews the original ratio back and
+    // commits. Mutually exclusive with `dock_resize`, `panel_drag`,
+    // `split_drag` and the SFTP/scrollbar pointer gestures because the capture
+    // probe stops propagation whenever `split_resize` is active.
+
+    /// Wrap a handle element in its opacity fade: a one-shot opacity-only GPUI
+    /// animation keyed by `(handle, serial, fade_in/out)`, or a static opacity
+    /// for the resting hidden/visible phases (and for reduce-motion). The
+    /// element is never unmounted, so its hitbox stays hoverable at opacity 0.
+    fn resize_handle_with_fade(
+        handle: Stateful<Div>,
+        key: ResizeHandleKey,
+        fade: &super::dock_resize::HandleFadeState,
+        reduce_motion: bool,
+    ) -> AnyElement {
+        let plan = fade.plan(key, reduce_motion);
+        let Some((serial, fade_in)) = plan.animation else {
+            return handle.opacity(plan.opacity).into_any_element();
+        };
+        let animation = gpui::Animation::new(std::time::Duration::from_millis(HANDLE_FADE_MS))
+            .with_easing(gpui::ease_out_quint());
+        let id = gpui::ElementId::Name(SharedString::from(format!(
+            "resize-handle-fade-{}-{}-{}",
+            key.label(),
+            serial,
+            if fade_in { "in" } else { "out" }
+        )));
+        handle
+            .with_animation(id, animation, move |el, delta| {
+                let opacity = if fade_in {
+                    delta.clamp(0.0, 1.0)
+                } else {
+                    (1.0 - delta).clamp(0.0, 1.0)
+                };
+                el.opacity(opacity)
+            })
+            .into_any_element()
+    }
+
+    /// 5 px divider between the two visible panes of one dock side. Horizontal
+    /// for the left/right columns (drag = ResizeRow), vertical for the bottom
+    /// row (drag = ResizeColumn). Accent line faded by hover/press state.
+    fn split_resize_handle(
+        &mut self,
+        theme: &Theme,
+        side: SplitResizeSide,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = ResizeHandleKey::from(side);
+        let id = match side {
+            SplitResizeSide::Left => "split-resize-left",
+            SplitResizeSide::Right => "split-resize-right",
+            SplitResizeSide::Bottom => "split-resize-bottom",
+        };
+        let tip: SharedString = match side {
+            SplitResizeSide::Left | SplitResizeSide::Right => {
+                SharedString::from(shell_tr("Drag to resize the top and bottom panes"))
+            }
+            SplitResizeSide::Bottom => {
+                SharedString::from(shell_tr("Drag to resize the left and right panes"))
+            }
+        };
+        let handle = div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(tip.clone())
+            .flex_none()
+            .cursor(if side.is_horizontal() {
+                CursorStyle::ResizeRow
+            } else {
+                CursorStyle::ResizeColumn
+            })
+            .bg(theme.accent)
+            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                if this.handle_fade.hovered(key, *hovered) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.begin_split_resize(side, ev, window, cx);
+                }),
+            );
+        let handle = if side.is_horizontal() {
+            handle.w_full().h(px(SPLIT_HANDLE_THICKNESS))
+        } else {
+            handle.w(px(SPLIT_HANDLE_THICKNESS)).h_full()
+        };
+        let handle = accessibility::with_tooltip(handle, tip, theme);
+        Self::resize_handle_with_fade(
+            handle,
+            key,
+            &self.handle_fade,
+            self.state.settings.reduce_motion,
+        )
+    }
+
+    /// Flex-grow wrapper that gives one pane of a paired region its split
+    /// share. `horizontal` is true for a row of side-by-side bottom panes;
+    /// false for a column of stacked side panes.
+    fn split_pane_box(
+        &mut self,
+        theme: &Theme,
+        id: &'static str,
+        panel: DockPanel,
+        grow: f32,
+        horizontal: bool,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let panel_el = self.dock_panel(theme, panel, viewport_width, cx);
+        let wrapper = div()
+            .id(id)
+            .flex()
+            .flex_basis(px(0.0))
+            .flex_grow(grow.max(0.0))
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden();
+        if horizontal {
+            wrapper.flex_row().child(panel_el)
+        } else {
+            wrapper.flex_col().child(panel_el)
+        }
+    }
+
+    /// Invisible capture-phase pointer probe for dock-internal split dividers
+    /// (same pattern as `dock_resize_probe`): no paint, no hitbox; only
+    /// listens for moves/releases anywhere in the window.
+    pub(crate) fn split_resize_probe(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let entity_for_move = entity.clone();
+        let entity_for_up = entity;
+        gpui::canvas(
+            |_bounds, _window, _cx| {},
+            move |_bounds, _size, window, _cx| {
+                let entity = entity_for_move.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    entity.update(cx, |this, cx| this.on_split_resize_move(ev, window, cx));
+                });
+                let entity = entity_for_up.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    entity.update(cx, |this, cx| this.on_split_resize_end(ev, window, cx));
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// Mouse-down on a split divider: snapshot the rendered local geometry and
+    /// the Host effective side widths, remember the current ratio, and mark the
+    /// handle pressed (it stays visible while dragged). The Host pointer is
+    /// derived from the local pointer against the Host's fixed default content
+    /// area, so GPUI never needs to report its own body size. No ratio is sent
+    /// until the pointer moves.
+    fn begin_split_resize(
+        &mut self,
+        side: SplitResizeSide,
+        _ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((body_width, body_height)) = *self.panel_area_size.borrow() else {
+            return;
+        };
+        if !(body_width.is_finite()
+            && body_height.is_finite()
+            && body_width > 0.0
+            && body_height > 0.0)
+        {
+            return;
+        }
+        if self.panel_area_origin.borrow().is_none() {
+            return;
+        }
+        let (geometry, start_ratio) = {
+            let state = &self.state;
+            let layout = state.layout();
+            let left_visible = !layout.left_panels().is_empty();
+            let right_visible = !layout.right_panels().is_empty();
+            let geometry = SplitResizeGeometry {
+                body_width,
+                body_height,
+                left_width: state.left_dock_width.max(160.0),
+                right_width: state.right_dock_width.max(180.0),
+                left_visible,
+                right_visible,
+                host_left_effective_width: state.left_effective_width,
+                host_right_effective_width: state.right_effective_width,
+            };
+            let ratio = match side {
+                SplitResizeSide::Left => state.left_split_ratio,
+                SplitResizeSide::Right => state.right_split_ratio,
+                SplitResizeSide::Bottom => state.bottom_split_ratio,
+            };
+            (geometry, ratio)
+        };
+        self.popup = None;
+        self.split_resize = Some(SplitResizeDrag::new(side, start_ratio, geometry));
+        self.handle_fade.press(ResizeHandleKey::from(side));
+        cx.notify();
+    }
+
+    /// Capture-phase pointer move while dragging a split divider. Converts the
+    /// window pointer into body-relative coordinates, then sends the Host the
+    /// integer content-area pointer (`panel_split_preview`) that yields the
+    /// pointer-following ratio. Dedupes identical integer pointers.
+    fn on_split_resize_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut drag) = self.split_resize else {
+            return;
+        };
+        // Lost the button (release outside the window / focus loss): restore
+        // the start ratio and end the gesture instead of following hover.
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.cancel_split_resize(window, cx);
+            return;
+        }
+        let Some((origin_x, origin_y)) = *self.panel_area_origin.borrow() else {
+            return;
+        };
+        let rel_x = ev.position.x.as_f32() - origin_x;
+        let rel_y = ev.position.y.as_f32() - origin_y;
+        let Some(pointer) = drag.preview_pointer(rel_x, rel_y) else {
+            return;
+        };
+        self.split_resize = Some(drag);
+        cx.stop_propagation();
+        self.dispatch(
+            ShellAction::HostUiCall {
+                method: "panel_split_preview",
+                args: vec![
+                    HostArg::Str(drag.side.as_str().to_owned()),
+                    HostArg::Int(0),
+                    HostArg::Int(i64::from(pointer)),
+                ],
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Capture-phase release: persist the last previewed ratio on the Host
+    /// (`panel_split_commit`) and end the gesture. Releasing outside the 5 px
+    /// line is fine: the drag was captured, so the release still lands here.
+    fn on_split_resize_end(
+        &mut self,
+        ev: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let Some(drag) = self.split_resize.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        self.handle_fade.release(ResizeHandleKey::from(drag.side));
+        self.dispatch(
+            ShellAction::HostUiCall {
+                method: "panel_split_commit",
+                args: Vec::new(),
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Esc (or lost-button) cancel for a split drag: preview the drag-start
+    /// ratio back through the Host, commit so the persisted layout matches,
+    /// and end the gesture.
+    fn cancel_split_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.split_resize.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        self.handle_fade.release(ResizeHandleKey::from(drag.side));
+        self.dispatch(
+            ShellAction::HostUiCall {
+                method: "panel_split_preview",
+                args: vec![
+                    HostArg::Str(drag.side.as_str().to_owned()),
+                    HostArg::Int(0),
+                    HostArg::Int(i64::from(drag.restore_pointer())),
+                ],
+            },
+            window,
+            cx,
+        );
+        self.dispatch(
+            ShellAction::HostUiCall {
+                method: "panel_split_commit",
                 args: Vec::new(),
             },
             window,
@@ -9192,7 +9857,7 @@ impl ShellView {
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
                         // The menu-bar container closes a Top menu on a blank
                         // click; a title click must not also bubble into that
                         // handler (it toggles/switches the menu itself).
@@ -9207,7 +9872,10 @@ impl ShellView {
                         } else {
                             Some(PopupMenu::Top {
                                 menu,
-                                anchor_x: ev.position.x.as_f32(),
+                                // Menus always anchor under their own title,
+                                // never under the mouse click point. Same
+                                // fixed anchor as keyboard / hover-switch.
+                                anchor_x: accessibility::keyboard_menu_anchor_x(menu),
                             })
                         };
                         if this.popup.is_some() {
@@ -10924,7 +11592,18 @@ impl ShellView {
         // are intentionally not shown: the user asked to drop the routine
         // bottom-left operation notes. Selection / SYNC / REC / dimensions on
         // the right stay untouched.
-        let mut right = div().flex().flex_row().items_center().gap_3().flex_none();
+        // The right chip group may shrink below its content width when the
+        // window is narrow; `overflow_hidden` clips the trailing readouts
+        // instead of pushing them outside the bar. Selection / SYNC / REC and
+        // the MCP exit chip are ordered before the dimensions and encoding so
+        // they keep their space longest.
+        let mut right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .min_w_0()
+            .overflow_hidden();
         // Live selection readout on the right, independent of the transient
         // Host status sentence so dragging never overwrites or flickers it.
         if let Some(selection_summary) = status.selection_summary_text() {
@@ -10957,6 +11636,14 @@ impl ShellView {
                     .text_color(theme.critical)
                     .child(shell_tr("● REC")),
             );
+        }
+        // MCP control: the Host-projected "AI is controlling" chip. A click
+        // (or the chrome-ring stop with F6 + Enter) sends the real Host
+        // `exit_mcp_control` call; the chip disappears only when the Host
+        // projection reports the lock released.
+        if state.mcp_controlling {
+            let mcp_focused = matches!(focused, Some(accessibility::ChromeStop::StatusMcpExit));
+            right = right.child(mcp_control::status_bar_chip(theme, mcp_focused, cx));
         }
         if status.cols > 0 && status.rows > 0 {
             right = right.child(format!("{}×{}", status.cols, status.rows));
@@ -11147,6 +11834,80 @@ impl ShellView {
                 theme.text_secondary,
             ));
         // B6: icon-only control — delayed hover tooltip mirrors its label.
+        accessibility::with_tooltip(button, aria_label, theme)
+    }
+
+    /// Pane-header close ×. Mouse-down only records the pressed state and stops
+    /// propagation; the hide intent (`TogglePanel`) is dispatched on a
+    /// left-button release that is still over this same button. Releasing
+    /// elsewhere clears the press without dispatching. Hover/pressed background
+    /// only: no focus-ring wrapper, so no stray blue border can appear.
+    fn pane_close_button(
+        &self,
+        theme: &Theme,
+        panel: DockPanel,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let title = panel.title();
+        let aria_label = SharedString::from(shell_fmt("Hide {0}", &[i18n::t(title)]));
+        let pressed = self.pane_close_pressed == Some(panel);
+        let button = div()
+            .id(SharedString::from(format!(
+                "panel-close-{}",
+                panel.host_id()
+            )))
+            .role(Role::Button)
+            .aria_label(aria_label.clone())
+            .size(px(22.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_color(theme.text_muted)
+            .when(pressed, |el| {
+                el.bg(theme.hover_bg).text_color(theme.text_primary)
+            })
+            .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    if this.pane_close_pressed != Some(panel) {
+                        this.pane_close_pressed = Some(panel);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    // GPUI only fires this when the hitbox is still hovered, so
+                    // a release outside the × never reaches here.
+                    cx.stop_propagation();
+                    if this.pane_close_pressed.take() == Some(panel) {
+                        this.dispatch(ShellAction::TogglePanel(panel), window, cx);
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| {
+                    if this.pane_close_pressed == Some(panel) {
+                        this.pane_close_pressed = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down_out(cx.listener(move |this, _ev, _window, cx| {
+                if this.pane_close_pressed == Some(panel) {
+                    this.pane_close_pressed = None;
+                    cx.notify();
+                }
+            }))
+            .child("×");
         accessibility::with_tooltip(button, aria_label, theme)
     }
 

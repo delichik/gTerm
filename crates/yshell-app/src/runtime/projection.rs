@@ -465,6 +465,7 @@ impl AppRuntime {
             settings_debug_logging_enabled: self.config_document.ui.debug_logging,
             settings_confirm_close_session: self.config_document.ui.confirm_close_session,
             settings_confirm_quit_app: self.config_document.ui.confirm_quit_app,
+            settings_resident_in_tray: self.config_document.ui.resident_in_tray,
             settings_mcp_enabled: self.config_document.ui.mcp_enabled,
             settings_mcp_port_text: self.config_document.ui.mcp_port.to_string(),
             settings_mcp_listen_lan: self.config_document.ui.mcp_listen
@@ -478,7 +479,7 @@ impl AppRuntime {
             settings_mcp_auto_approve_control: self.config_document.ui.mcp_auto_approve_control,
             settings_mcp_status_text: self.mcp_status_kind().to_owned(),
             settings_mcp_boundaries_text: self.mcp_status_detail(),
-            settings_mcp_host_config_text: yshell_mcp::MCP_HOST_CONFIG_SNIPPET.to_owned(),
+            settings_mcp_host_config_text: self.mcp_host_config_text(),
             mcp_controlling: self.mcp.is_controlling(),
             mcp_consent_visible: self.mcp.consent_visible(),
             settings_debug_log_dir_text: self.debug_log_dir().display().to_string(),
@@ -533,6 +534,9 @@ impl AppRuntime {
             folder_editor_appearance_fields,
             folder_editor_terminal_fields,
             folder_editor_logging_fields,
+            folder_editor_inherit_appearance: self.folder_editor.inherit_appearance,
+            folder_editor_inherit_terminal: self.folder_editor.inherit_terminal,
+            folder_editor_inherit_logging: self.folder_editor.inherit_logging,
             saved_folder_selected: self.selected_saved_folder_id.is_some(),
             editor_appearance_fields,
             editor_terminal_fields,
@@ -2235,6 +2239,9 @@ pub struct AppProjection {
     pub settings_confirm_close_session: bool,
     /// Whether quitting the application asks for confirmation.
     pub settings_confirm_quit_app: bool,
+    /// Windows：关闭最后一个窗口后 Host（含已启用的 MCP）继续驻留托盘。
+    /// 与 [`Self::settings_mcp_enabled`] 独立：常驻不会启用 MCP。
+    pub settings_resident_in_tray: bool,
     /// Whether the GUI hosts the MCP IPC endpoint.
     pub settings_mcp_enabled: bool,
     /// Settings → MCP → Port (decimal text for the input).
@@ -2259,7 +2266,8 @@ pub struct AppProjection {
     /// `SettingsWindow` wiring lives in `dialog_windows.rs` (owned by a parallel
     /// task); the long product-boundaries copy is no longer shown in Settings.
     pub settings_mcp_boundaries_text: String,
-    /// Stdio MCP host config snippet.
+    /// HTTP MCP client config snippet generated from the configured
+    /// `mcp_listen` host + `mcp_port` (`/mcp` Streamable HTTP endpoint).
     pub settings_mcp_host_config_text: String,
     /// AI currently holds the MCP control lock.
     pub mcp_controlling: bool,
@@ -2324,6 +2332,12 @@ pub struct AppProjection {
     pub folder_editor_appearance_fields: Vec<TriStateFieldData>,
     pub folder_editor_terminal_fields: Vec<TriStateFieldData>,
     pub folder_editor_logging_fields: Vec<TriStateFieldData>,
+    /// Page-level Inherit switches of the Folder Editor (one per section):
+    /// `true` = the whole section follows the parent chain and saves no
+    /// override; `false` = every field of the section is an explicit override.
+    pub folder_editor_inherit_appearance: bool,
+    pub folder_editor_inherit_terminal: bool,
+    pub folder_editor_inherit_logging: bool,
     /// Selected saved-session tree node is a folder (menu entry enabling).
     pub saved_folder_selected: bool,
     // --- N5：Session Editor 外观/终端覆盖 ----------------------------------------
@@ -3074,7 +3088,7 @@ pub struct PanelDragIndicator {
 }
 
 /// D40：内容区布局投影（图标条 + Left/Right/Bottom 面板框 + 分栏手柄 + 拖拽指示）。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LayoutProjection {
     pub stripe_width_px: i32,
     pub left_width_px: i32,
@@ -3083,6 +3097,15 @@ pub struct LayoutProjection {
     pub left_effective_width_px: i32,
     pub right_effective_width_px: i32,
     pub bottom_effective_height_px: i32,
+    /// 同侧配对槽位同开时的内部上下/左右分割比例（0.20..0.80）。
+    /// `left_split_ratio` / `right_split_ratio` 为 Top 占比，`bottom_split_ratio`
+    /// 为 BottomLeft 占比。
+    #[serde(default = "default_split_ratio_half")]
+    pub left_split_ratio: f32,
+    #[serde(default = "default_split_ratio_half")]
+    pub right_split_ratio: f32,
+    #[serde(default = "default_split_ratio_bottom")]
+    pub bottom_split_ratio: f32,
     pub sftp_docked_bottom: bool,
     pub nav_rail_active: bool,
     pub nav_rail_available: bool,
@@ -3108,6 +3131,14 @@ fn round_px(value: f32) -> i32 {
     }
 }
 
+fn default_split_ratio_half() -> f32 {
+    0.5
+}
+
+fn default_split_ratio_bottom() -> f32 {
+    0.62
+}
+
 fn layout_projection(view: &PanelLayoutView) -> LayoutProjection {
     LayoutProjection {
         stripe_width_px: round_px(view.stripe_width),
@@ -3117,6 +3148,9 @@ fn layout_projection(view: &PanelLayoutView) -> LayoutProjection {
         left_effective_width_px: round_px(view.left_effective_width),
         right_effective_width_px: round_px(view.right_effective_width),
         bottom_effective_height_px: round_px(view.bottom_effective_height),
+        left_split_ratio: view.left_split_ratio,
+        right_split_ratio: view.right_split_ratio,
+        bottom_split_ratio: view.bottom_split_ratio,
         sftp_docked_bottom: view.sftp_docked_bottom,
         nav_rail_active: view.rail_active,
         nav_rail_available: view.rail_available,

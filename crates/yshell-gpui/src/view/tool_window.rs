@@ -1030,8 +1030,16 @@ impl ShellView {
         };
         let paint_scope =
             super::ime_preedit::paint_scope(tool_preedit, self.ime_caret_probe.clone());
+        let overlay_viewport = window.viewport_size();
         let overlay = match kind {
-            ToolWindowKind::Settings => self.settings_dialog_overlay(theme, cx),
+            ToolWindowKind::Settings => self.settings_dialog_overlay(
+                theme,
+                (
+                    overlay_viewport.width.as_f32(),
+                    overlay_viewport.height.as_f32(),
+                ),
+                cx,
+            ),
             ToolWindowKind::Logging => self.logging_dialog_overlay(theme, cx),
             ToolWindowKind::Find => self.find_dialog_overlay(theme, cx),
             ToolWindowKind::SessionsManager => self.sessions_manager_overlay(theme, cx),

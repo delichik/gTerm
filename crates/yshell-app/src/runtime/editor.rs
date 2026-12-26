@@ -890,6 +890,20 @@ impl SessionThemeDraft {
             || self.scrollback_max_cells.explicit
     }
 
+    /// Whole-page override switch: `explicit == true` turns every Appearance
+    /// field (theme reference / fonts / scrollback) into a local override
+    /// seeded with the currently displayed effective value; `false` is only
+    /// ever paired with the full parent reset in
+    /// [`AppRuntime::set_editor_inherit_terminal_style`].
+    fn set_all_explicit(&mut self, explicit: bool) {
+        self.theme.color_scheme.explicit = explicit;
+        self.theme.font_family.explicit = explicit;
+        self.theme.font_size.explicit = explicit;
+        self.theme.backup_font.explicit = explicit;
+        self.scrollback_lines.explicit = explicit;
+        self.scrollback_max_cells.explicit = explicit;
+    }
+
     fn refresh_sources(
         &mut self,
         parent: TerminalProfile,
@@ -949,6 +963,12 @@ impl AppRuntime {
     ) -> AppProjection {
         let explicit = matches!(action, ThemeFieldAction::SetExplicit);
         let parent = self.editor.theme.parent.clone();
+        if explicit {
+            // Page-level Inherit is all-or-nothing: turning this page Custom
+            // materialises every field from the effective inherited value.
+            self.editor.inherit_terminal_style = false;
+            self.editor.theme.set_all_explicit(true);
+        }
         if let Some(field) = self.editor.theme.theme.field_mut(key) {
             field.explicit = explicit;
         }
@@ -969,13 +989,22 @@ impl AppRuntime {
             }
             _ => {}
         }
-        self.editor.inherit_terminal_style = false;
+        // Legacy per-field "back to Inherit" actions keep the page Custom
+        // while an override remains; the page inherits again when the last
+        // override is cleared.
+        if !explicit && !self.editor.theme.has_explicit_field() {
+            self.editor.inherit_terminal_style = true;
+        }
         self.projection()
     }
 
     /// Updates the draft text of one editor theme field (typing implies an
     /// explicit override at the session level).
     pub fn update_editor_theme_field(&mut self, key: &str, value: &str) -> AppProjection {
+        if self.editor.inherit_terminal_style {
+            self.editor.inherit_terminal_style = false;
+            self.editor.theme.set_all_explicit(true);
+        }
         if let Some(field) = self.editor.theme.theme.field_mut(key) {
             field.text = value.to_owned();
             field.explicit = true;
@@ -992,17 +1021,19 @@ impl AppRuntime {
                 _ => {}
             }
         }
-        self.editor.inherit_terminal_style = false;
         self.projection()
     }
 
     /// Picks a color scheme for the edited session (built-in + user themes).
     pub fn select_editor_scheme_index(&mut self, index: i32) -> AppProjection {
         if let Some(id) = color_scheme_id_at(&self.theme_catalog, index) {
+            if self.editor.inherit_terminal_style {
+                self.editor.inherit_terminal_style = false;
+                self.editor.theme.set_all_explicit(true);
+            }
             let field = &mut self.editor.theme.theme.color_scheme;
             field.text = id;
             field.explicit = true;
-            self.editor.inherit_terminal_style = false;
         }
         self.projection()
     }
@@ -1012,10 +1043,13 @@ impl AppRuntime {
         let labels = appearance_font_preset_labels();
         if let Ok(index) = usize::try_from(index) {
             if let Some(label) = labels.get(index) {
+                if self.editor.inherit_terminal_style {
+                    self.editor.inherit_terminal_style = false;
+                    self.editor.theme.set_all_explicit(true);
+                }
                 let field = &mut self.editor.theme.theme.font_family;
                 field.text = label.clone();
                 field.explicit = true;
-                self.editor.inherit_terminal_style = false;
             }
         }
         self.projection()
@@ -1952,16 +1986,9 @@ impl AppRuntime {
             // 回到父级：丢掉本级终端覆盖（预览随即回到父级解析值）。
             self.reset_all_editor_theme();
         } else {
-            // Custom：把父级配色拷贝成本级显式值（"已从父级拷贝"）。
-            let parent_scheme = self
-                .editor_parent_resolved()
-                .terminal
-                .color_scheme
-                .clone()
-                .unwrap_or_else(|| "yshell-default".to_owned());
-            let field = &mut self.editor.theme.theme.color_scheme;
-            field.text = parent_scheme;
-            field.explicit = true;
+            // Custom：整页变为显式覆盖，初值取当前展示的继承有效值，
+            // 因此保存时本页每个字段都会写入本级覆盖。
+            self.editor.theme.set_all_explicit(true);
         }
         self.projection()
     }
@@ -3345,5 +3372,65 @@ mod session_editor_tests {
             .config_document
             .auth_profiles
             .contains_key("folder-auth"));
+    }
+
+    #[test]
+    fn appearance_inherit_is_one_page_level_switch() {
+        let (_temp, mut runtime) = test_runtime();
+        let session_id = save_new_session(&mut runtime, "appearance-inherit", "edge.example.com");
+        runtime
+            .load_selected_saved_session_into_editor()
+            .expect("load");
+        assert!(runtime.editor.inherit_terminal_style);
+        assert!(runtime
+            .editor_appearance_fields()
+            .iter()
+            .all(|field| field.state == "inherit"));
+        assert!(runtime
+            .editor_terminal_fields()
+            .iter()
+            .all(|field| field.state == "inherit"));
+
+        // Custom: every field on the page becomes an explicit override seeded
+        // from the effective inherited value.
+        runtime.set_editor_inherit_terminal_style(false);
+        assert!(!runtime.editor.inherit_terminal_style);
+        assert!(runtime
+            .editor_appearance_fields()
+            .iter()
+            .all(|field| field.state == "explicit"));
+        assert!(runtime
+            .editor_terminal_fields()
+            .iter()
+            .all(|field| field.state == "explicit"));
+        runtime.save_editor_to_saved_session().expect("save custom");
+        let session = runtime
+            .config_document
+            .find_session(&session_id)
+            .expect("saved session")
+            .clone();
+        let terminal = session.terminal.expect("explicit terminal override");
+        assert!(terminal.color_scheme.is_some());
+        assert!(terminal.font_family.is_some());
+        assert!(terminal.font_size.is_some());
+
+        // Inherit again: nothing is written at the session level.
+        runtime
+            .load_selected_saved_session_into_editor()
+            .expect("reload");
+        runtime.set_editor_inherit_terminal_style(true);
+        assert!(runtime
+            .editor_appearance_fields()
+            .iter()
+            .all(|field| field.state == "inherit"));
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save inherit");
+        assert!(runtime
+            .config_document
+            .find_session(&session_id)
+            .expect("saved session")
+            .terminal
+            .is_none());
     }
 }

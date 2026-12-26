@@ -429,6 +429,7 @@ fn sample_projection() -> Value {
         "settings_security_known_hosts_count": 1,
         "settings_security_private_keys_count": 0,
         "settings_security_proxies_count": 0,
+        "settings_resident_in_tray": false,
         "settings_mcp_enabled": false,
         "settings_mcp_port_text": "18765",
         "settings_mcp_listen_lan": false,
@@ -439,6 +440,9 @@ fn sample_projection() -> Value {
         "settings_mcp_status_text": "disabled",
         "settings_mcp_boundaries_text": "",
         "settings_mcp_host_config_text": "{\n  \"mcpServers\": {\n    \"gterm\": {\n      \"url\": \"http://127.0.0.1:18765/mcp\"\n    }\n  }\n}",
+        // MCP control lock / consent dialog are idle in this sample.
+        "mcp_controlling": false,
+        "mcp_consent_visible": false,
         "some_future_field": {"nested": [1, 2, 3]},
         "unknown_modal_visible": true
     })
@@ -1316,6 +1320,7 @@ fn present_fields_with_wrong_json_types_error_instead_of_defaulting() {
         json!({"settings_security_private_keys_count": 1.5}),
         json!({"settings_security_proxies_count": false}),
         // Phase 4 Settings v1: MCP.
+        json!({"settings_resident_in_tray": "true"}),
         json!({"settings_mcp_enabled": "true"}),
         json!({"settings_mcp_port_text": 18765}),
         json!({"settings_mcp_listen_lan": "false"}),
@@ -1326,6 +1331,8 @@ fn present_fields_with_wrong_json_types_error_instead_of_defaulting() {
         json!({"settings_mcp_status_text": ["disabled"]}),
         json!({"settings_mcp_boundaries_text": 1}),
         json!({"settings_mcp_host_config_text": {"mcpServers": {}}}),
+        json!({"mcp_controlling": 1}),
+        json!({"mcp_consent_visible": "true"}),
         // Phase 6 Auth multi-method prompt: strict bools / i32 / Strings /
         // Vec<AuthKeyOption> / Vec<AuthPromptQuestion>, never coerced.
         json!({"auth_prompt_visible": "true"}),
@@ -2612,6 +2619,7 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     assert_eq!(sample.settings_security_known_hosts_count, 1);
     assert_eq!(sample.settings_security_private_keys_count, 0);
     assert_eq!(sample.settings_security_proxies_count, 0);
+    assert!(!sample.settings_resident_in_tray);
     assert!(!sample.settings_mcp_enabled);
     assert_eq!(sample.settings_mcp_port_text, "18765");
     assert!(!sample.settings_mcp_listen_lan);
@@ -2622,6 +2630,8 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     assert_eq!(sample.settings_mcp_status_text, "disabled");
     assert_eq!(sample.settings_mcp_boundaries_text, "");
     assert!(sample.settings_mcp_host_config_text.contains("mcpServers"));
+    assert!(!sample.mcp_controlling);
+    assert!(!sample.mcp_consent_visible);
 
     // Round-trip keeps the real JSON scalar shapes: bools stay bools, `i32`
     // stays a number, strings stay strings, `Vec<String>` stays an array of
@@ -2892,6 +2902,7 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     // ---- Settings → MCP (enabled + ready, LAN listen, detail = host:port) --
     let mcp_host_config = "{\n  \"mcpServers\": {\n    \"gterm\": {\n      \"url\": \"http://0.0.0.0:18766/mcp\"\n    }\n  }\n}";
     let mut mcp = sample_projection();
+    mcp["settings_resident_in_tray"] = json!(true);
     mcp["settings_mcp_enabled"] = json!(true);
     mcp["settings_mcp_port_text"] = json!("18766");
     mcp["settings_mcp_listen_lan"] = json!(true);
@@ -2903,6 +2914,7 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     mcp["settings_mcp_boundaries_text"] = json!("0.0.0.0:18766");
     mcp["settings_mcp_host_config_text"] = json!(mcp_host_config);
     let mcp_state = ShellProjection::from_value(mcp).expect("mcp state decodes");
+    assert!(mcp_state.settings_resident_in_tray);
     assert!(mcp_state.settings_mcp_enabled);
     assert_eq!(mcp_state.settings_mcp_port_text, "18766");
     assert!(mcp_state.settings_mcp_listen_lan);
@@ -2920,6 +2932,29 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     .expect("mcp state round-trips");
     assert_eq!(mcp_roundtrip, mcp_state);
 
+    // ---- MCP control lock + pending consent dialog -------------------------
+    // The Host flips both booleans; the GPUI shell reads them for the consent
+    // dialog and the status-bar / terminal "AI controlling" indicators.
+    let mut controlling = sample_projection();
+    controlling["mcp_controlling"] = json!(true);
+    controlling["mcp_consent_visible"] = json!(false);
+    let controlling_state =
+        ShellProjection::from_value(controlling).expect("controlling state decodes");
+    assert!(controlling_state.mcp_controlling);
+    assert!(!controlling_state.mcp_consent_visible);
+
+    let mut asking = sample_projection();
+    asking["mcp_controlling"] = json!(false);
+    asking["mcp_consent_visible"] = json!(true);
+    let asking_state = ShellProjection::from_value(asking).expect("consent state decodes");
+    assert!(!asking_state.mcp_controlling);
+    assert!(asking_state.mcp_consent_visible);
+    let asking_roundtrip = ShellProjection::from_value(
+        serde_json::to_value(&asking_state).expect("consent state serializes"),
+    )
+    .expect("consent state round-trips");
+    assert_eq!(asking_roundtrip, asking_state);
+
     // ---- Missing fields take serde defaults --------------------------------
     let empty = ShellProjection::from_json("{}").expect("empty projection decodes");
     for flag in [
@@ -2935,11 +2970,14 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
         empty.settings_master_password_set,
         empty.settings_master_password_locked,
         empty.settings_master_password_unlock_visible,
+        empty.settings_resident_in_tray,
         empty.settings_mcp_enabled,
         empty.settings_mcp_listen_lan,
         empty.settings_mcp_view_user_connections,
         empty.settings_mcp_control_user_connections,
         empty.settings_mcp_auto_approve_control,
+        empty.mcp_controlling,
+        empty.mcp_consent_visible,
     ] {
         assert!(!flag);
     }
@@ -3467,7 +3505,7 @@ fn real_host_projection_sample_decodes_when_available() {
         projection.saved_session_selection_id_text,
     );
     eprintln!(
-        "  phase4: auth=(password={}/{}, host_key={}/{}/{:?}/{:?}/{:?}) unlock=({}/{:?}) settings=(lang={:?}, close_confirm={}, quit_confirm={}, debug_log={}) appearance=(visible={}, font={:?}, index={}/{}, size={:?}, backup={:?}, status={:?}) terminal=(indices={}/{}/{}/{}, auto_copy={}, scrollback={:?}/{:?}) sftp=(hidden={}, conflict={}, editor={}/{}, custom_visible={}, path={:?}, status={}/{:?}) security=(set={}, locked={}, status={:?}, counts={}/{}/{}) mcp=(enabled={}, port={:?}, lan={}, view={}, control={}, auto={}, status={:?}, detail={:?}, host_config_chars={})",
+        "  phase4: auth=(password={}/{}, host_key={}/{}/{:?}/{:?}/{:?}) unlock=({}/{:?}) settings=(lang={:?}, close_confirm={}, quit_confirm={}, debug_log={}) appearance=(visible={}, font={:?}, index={}/{}, size={:?}, backup={:?}, status={:?}) terminal=(indices={}/{}/{}/{}, auto_copy={}, scrollback={:?}/{:?}) sftp=(hidden={}, conflict={}, editor={}/{}, custom_visible={}, path={:?}, status={}/{:?}) security=(set={}, locked={}, status={:?}, counts={}/{}/{}) mcp=(resident={}, enabled={}, port={:?}, lan={}, view={}, control={}, auto={}, status={:?}, detail={:?}, host_config_chars={})",
         projection.password_prompt_visible,
         projection.password_prompt_host_text,
         projection.host_key_prompt_visible,
@@ -3509,6 +3547,7 @@ fn real_host_projection_sample_decodes_when_available() {
         projection.settings_security_known_hosts_count,
         projection.settings_security_private_keys_count,
         projection.settings_security_proxies_count,
+        projection.settings_resident_in_tray,
         projection.settings_mcp_enabled,
         projection.settings_mcp_port_text,
         projection.settings_mcp_listen_lan,

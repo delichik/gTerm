@@ -798,8 +798,12 @@ fn dispatch_inner(runtime: &mut AppRuntime, method: &str, args: &Value) -> Resul
             let is_last = runtime.is_last_window(window_id);
             let confirm_close = runtime.confirm_close_session_enabled();
             let confirm_quit = runtime.confirm_quit_app_enabled();
+            // 常驻托盘（仅 Windows）：普通关闭最后一个窗口不再是“退出应用”，不再
+            // 弹退出确认（confirm_quit_app 只对非常驻的最后窗口关闭 / 显式 Quit
+            // 有意义）。非 Windows 没有托盘，始终按旧行为确认。
+            let resident = cfg!(windows) && runtime.resident_in_tray();
             let action = if is_last {
-                if active > 0 && confirm_quit {
+                if active > 0 && confirm_quit && !resident {
                     "confirm_quit"
                 } else {
                     runtime.close_window_tabs(window_id);

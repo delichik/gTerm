@@ -904,6 +904,13 @@ pub struct UiProfile {
     /// Confirm before quitting the application (last window close / Quit).
     #[serde(default = "default_true")]
     pub confirm_quit_app: bool,
+    /// Keep gTerm running in the Windows notification area (常驻托盘) after the
+    /// last window closes, so an enabled MCP endpoint stays reachable.
+    ///
+    /// Default off: closing the last window quits gTerm. Independent of
+    /// [`Self::mcp_enabled`] — residency never enables MCP by itself.
+    #[serde(default)]
+    pub resident_in_tray: bool,
     /// When true, the GUI hosts the local MCP IPC endpoint for `yshell --mcp`.
     /// Default off: MCP is opt-in from Settings → MCP.
     #[serde(default)]
@@ -967,6 +974,7 @@ impl Default for UiProfile {
             debug_logging: false,
             confirm_close_session: true,
             confirm_quit_app: true,
+            resident_in_tray: false,
             mcp_enabled: false,
             mcp_port: default_mcp_port(),
             mcp_listen: McpListenMode::default(),
@@ -2774,6 +2782,24 @@ collapsed = true
         let parsed = ConfigDocument::from_toml_str("schema_version = 2\n").expect("parse");
         assert!(parsed.ui.confirm_close_session);
         assert!(parsed.ui.confirm_quit_app);
+    }
+
+    #[test]
+    fn resident_in_tray_defaults_off_and_round_trips() {
+        // 旧配置没有这个字段：默认关闭（窗口全关即退出），且常驻不会顺带打开 MCP。
+        let defaulted = ConfigDocument::from_toml_str("schema_version = 2\n").expect("parse");
+        assert!(!defaulted.ui.resident_in_tray);
+        assert!(!defaulted.ui.mcp_enabled);
+        assert!(!UiProfile::default().resident_in_tray);
+
+        let mut document = ConfigDocument::default();
+        document.ui.resident_in_tray = true;
+        let toml = document.to_toml_string().expect("serialize");
+        assert!(toml.contains("resident_in_tray = true"));
+        let reparsed = ConfigDocument::from_toml_str(&toml).expect("parse");
+        assert!(reparsed.ui.resident_in_tray);
+        // 与 mcp_enabled 独立：常驻打开不代表 MCP 打开。
+        assert!(!reparsed.ui.mcp_enabled);
     }
 
     #[test]

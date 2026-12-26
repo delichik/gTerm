@@ -370,17 +370,17 @@ pub fn closed_menu_mnemonic(
     top_menu_for_mnemonic(letter)
 }
 
-/// Approximate window-space left edge of a top-level menu title, used as the
-/// popup anchor when a menu is opened from the keyboard (there is no pointer
-/// x). The menu bar is `px_2` + icon + titles with `px_2` horizontal padding;
-/// the per-character estimate mirrors the text_xs metrics closely enough to
-/// place the popup under the right title. `popup_layer` clamps the result to
-/// the viewport, so the estimate never pushes a popup off-screen.
+/// Approximate window-space x of a top-level menu title's label, used as the
+/// fixed popup anchor whenever that menu opens (mouse click, hover switch or
+/// keyboard): the popup's left edge lines up with the title text instead of
+/// following the pointer. The menu bar is `px_2` followed by the titles (no
+/// brand icon) with `px_2` horizontal title padding; `TITLE_PAD_X / 2.0` is
+/// that left padding. The per-character estimate mirrors the text_xs metrics
+/// closely enough, and `popup_layer` clamps the result to the viewport.
 pub fn keyboard_menu_anchor_x(menu: TopMenu) -> f32 {
     const BAR_LEFT: f32 = 8.0;
-    const ICON_PLUS_GAP: f32 = 26.0;
     const TITLE_PAD_X: f32 = 16.0;
-    let mut x = BAR_LEFT + ICON_PLUS_GAP;
+    let mut x = BAR_LEFT;
     for candidate in TopMenu::ALL {
         if candidate == menu {
             return x + TITLE_PAD_X / 2.0;
@@ -506,9 +506,13 @@ pub enum ChromeStop {
     /// One D40 tool-stripe visibility button.
     Stripe(DockPanel),
     /// The status-bar Sync Input chip (stop the group, or dismiss a residual
-    /// notice). It is the only actionable status-bar chip today; it joins the
-    /// ring only while `sync_input::chip_visible` reports it rendered.
+    /// notice). It joins the ring only while `sync_input::chip_visible`
+    /// reports it rendered.
     StatusSync,
+    /// The status-bar "AI controlling — Exit" chip (Host `exit_mcp_control`).
+    /// Joins the ring only while the Host projects `mcp_controlling`, so a
+    /// keyboard user can always end AI control with F6 + Enter.
+    StatusMcpExit,
 }
 
 /// Region of the chrome ring; used for F6 region stepping and for roving
@@ -538,7 +542,7 @@ impl ChromeStop {
             | ChromeStop::SplitTab { .. }
             | ChromeStop::SplitNewTab { .. } => ChromeRegion::TabStrip,
             ChromeStop::Stripe(_) => ChromeRegion::ToolStripe,
-            ChromeStop::StatusSync => ChromeRegion::StatusBar,
+            ChromeStop::StatusSync | ChromeStop::StatusMcpExit => ChromeRegion::StatusBar,
         }
     }
 }
@@ -597,6 +601,9 @@ pub fn chrome_stops(state: &ShellState) -> Vec<ChromeStop> {
     }
     if sync_input::chip_visible(&state.sync_input) {
         stops.push(ChromeStop::StatusSync);
+    }
+    if state.mcp_controlling {
+        stops.push(ChromeStop::StatusMcpExit);
     }
     stops
 }
@@ -1334,6 +1341,11 @@ mod tests {
 
     #[test]
     fn keyboard_menu_anchor_increases_left_to_right_and_stays_on_screen() {
+        // The menu bar has no brand icon: the first title label starts at the
+        // bar's 8 px left padding + the title's 8 px left padding = 16 px. The
+        // popup's left edge uses this anchor, so File's menu aligns with its
+        // label (the old icon-plus-gap estimate wrongly put it at 42 px).
+        assert_eq!(keyboard_menu_anchor_x(TopMenu::File), 16.0);
         let mut previous = 0.0;
         for menu in TopMenu::ALL {
             let x = keyboard_menu_anchor_x(menu);
@@ -1740,6 +1752,35 @@ mod tests {
         notice.sync_input.notice_kind_text = "member-removed".into();
         notice.sync_input.notice_param_text = "shell".into();
         assert!(chrome_stops(&notice).contains(&ChromeStop::StatusSync));
+    }
+
+    #[test]
+    fn mcp_exit_chip_joins_the_status_region_only_while_ai_controls() {
+        let plain = state_with_tabs();
+        assert!(!chrome_stops(&plain).contains(&ChromeStop::StatusMcpExit));
+        assert_eq!(
+            chrome_region_step(&chrome_stops(&plain), Some(ChromeRegion::ToolStripe), 1),
+            Some(ChromeStop::TopMenu(TopMenu::File)),
+            "without the MCP chip the StatusBar region is skipped"
+        );
+
+        let mut controlling = state_with_tabs();
+        controlling.mcp_controlling = true;
+        let stops = chrome_stops(&controlling);
+        assert_eq!(stops.last(), Some(&ChromeStop::StatusMcpExit));
+        assert_eq!(ChromeStop::StatusMcpExit.region(), ChromeRegion::StatusBar);
+        assert_eq!(
+            chrome_region_step(&stops, Some(ChromeRegion::ToolStripe), 1),
+            Some(ChromeStop::StatusMcpExit)
+        );
+        assert_eq!(
+            chrome_step(&stops, Some(&ChromeStop::StatusMcpExit), 1),
+            Some(ChromeStop::TopMenu(TopMenu::File))
+        );
+        assert_eq!(
+            chrome_region_step(&stops, Some(ChromeRegion::StatusBar), 1),
+            Some(ChromeStop::TopMenu(TopMenu::File))
+        );
     }
 
     #[test]

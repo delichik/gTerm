@@ -106,6 +106,14 @@ pub fn role_exe_for(role: ProcessRole, current: Option<&Path>) -> PathBuf {
 /// `spawn_shell` is true for the default `yshell` entry: the Host spawns one GUI
 /// Shell child, waits for it to attach and shuts down when the last window closes
 /// (or when the Shell dies). `--host` runs with `spawn_shell = false`.
+///
+/// A GUI Host (`spawn_shell = true`) shows the Windows tray icon for its whole
+/// lifetime. With `[ui] resident_in_tray` enabled, the last window closing (the
+/// Shell exiting) no longer ends the Host: it stays in the tray and keeps an
+/// enabled MCP endpoint serving, and the tray re-launches the Shell on demand.
+/// Explicit quits (tray “退出 gTerm” / application Quit) still shut the Host
+/// down. `--host` (headless debug, `spawn_shell = false`) shows no tray and
+/// keeps the old behaviour.
 pub fn run_host_headless(config_dir: PathBuf, spawn_shell: bool) -> AppResult<()> {
     let runtime = AppRuntime::new(config_dir)?;
     // The Host is the only process that owns configuration state; give it a
@@ -116,6 +124,11 @@ pub fn run_host_headless(config_dir: PathBuf, spawn_shell: bool) -> AppResult<()
         eprintln!("yshell: host logging initialisation failed: {error}");
     }
     let host = super::service::HostService::start(runtime)?;
+    // 只有带托盘的 GUI 入口（gterm / gterm --shell）才能常驻，且托盘仅 Windows：
+    // `gterm --host` headless 调试入口不显示托盘，即使配置里开了常驻也保持旧行为；
+    // 非 Windows 没有托盘，同样不常驻（配置值仅保存偏好，不改变生命周期）。
+    host.borrow_mut()
+        .set_tray_host(spawn_shell && cfg!(windows));
     tracing::info!(
         generation = host.borrow().generation(),
         pid = current_pid(),
@@ -142,61 +155,86 @@ pub fn run_host_headless(config_dir: PathBuf, spawn_shell: bool) -> AppResult<()
             return Err(error);
         }
     }
-    let shell_deadline = if spawn_shell {
-        Some(Instant::now() + Duration::from_secs(30))
+    // 正常 GUI Host（`gterm` / `gterm --shell`）在整个 Host 生命周期显示托盘；
+    // `--host` headless 调试入口（spawn_shell = false）不显示，保持原行为。
+    // 托盘线程只通过线程安全的 TrayBridge（ShellInbox + HostWakeup + 原子退出
+    // 标志）与 Host 交互，绝不触碰非 Send 的 HostService。
+    let tray = if spawn_shell {
+        Some(super::tray::TrayHandle::start(host.borrow().tray_bridge()))
     } else {
         None
     };
 
-    // Wait until a Shell attaches or we are asked to quit. After the first
-    // Shell has attached and later detached to zero windows, supervisor_tick
-    // requests shutdown.
+    // 等待一次 Shell 启动附着：Some(30s 期限)。附着成功后清空；托盘重新拉起
+    // Shell 时在下面重新计时。附着前就退出或超时都是启动失败（即使常驻也必须
+    // 报错退出，不能静默挂起）。
+    let mut attach_deadline = spawn_shell.then(|| Instant::now() + Duration::from_secs(30));
     let mut saw_shell = false;
-    loop {
-        let shutdown = match host.borrow_mut().supervisor_tick() {
+    let result: AppResult<()> = loop {
+        let tick_shutdown = match host.borrow_mut().supervisor_tick() {
             Ok(shutdown) => shutdown,
             Err(error) => {
                 tracing::error!(%error, "host supervisor tick failed");
-                return Err(error);
+                let _ = host.borrow_mut().begin_shutdown();
+                break Err(error);
             }
         };
         if host.borrow().shell_registry_shell_count() > 0 {
             saw_shell = true;
+            attach_deadline = None;
+        } else if attach_deadline.is_none() && host.borrow().shell_spawn_pending() {
+            // 托盘“打开 gTerm”/第二次启动要求重新拉起 Shell：给它一个新的期限。
+            attach_deadline = Some(Instant::now() + Duration::from_secs(30));
         }
-        // A Shell that dies before attaching (startup failure) or never attaches
-        // must not leave a headless Host lingering.
-        if !saw_shell {
-            if host.borrow().shell_spawn_failed() {
-                tracing::error!("GPUI GUI Shell exited before attaching to the Host");
-                let _ = host.borrow_mut().begin_shutdown();
-                return Err(AppError::new(
-                    "GPUI GUI Shell exited before attaching to the Host",
-                ));
+        // 托盘“退出 gTerm”：显式退出，常驻与否都必须真正 begin_shutdown。
+        if host.borrow().take_tray_quit_request() {
+            tracing::info!("tray requested gTerm quit");
+            if let Err(error) = host
+                .borrow_mut()
+                .dispatch(super::api::HostCommand::RequestShutdown)
+            {
+                tracing::error!(%error, "failed to dispatch the tray shutdown request");
+                break Err(error);
             }
-            if shell_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        }
+        // 已经真正进入关机序列（显式退出 / 非常驻下窗口自然关完）→ 正常退出。
+        // 放在启动失败判断之前：用户已要求退出时，不再把并发的 Shell 退出报成错误。
+        if tick_shutdown || host.borrow().shutdown_requested() {
+            break Ok(());
+        }
+        if host.borrow().shell_spawn_failed() {
+            tracing::error!("GPUI GUI Shell exited before attaching to the Host");
+            let _ = host.borrow_mut().begin_shutdown();
+            break Err(AppError::new(
+                "GPUI GUI Shell exited before attaching to the Host",
+            ));
+        }
+        if let Some(deadline) = attach_deadline {
+            if Instant::now() >= deadline {
                 tracing::error!("GPUI GUI Shell did not attach within 30s");
                 let _ = host.borrow_mut().begin_shutdown();
-                return Err(AppError::new(
+                break Err(AppError::new(
                     "timed out waiting for the GPUI GUI Shell to attach",
                 ));
             }
         }
-        if shutdown {
-            break;
-        }
-        // If we already had a shell and now have none with zero windows, exit.
-        if saw_shell
+        // 非常驻：Shell 已附着过、现在没有 Shell 也没有窗口（最后一个窗口自然
+        // 关完）→ 结束 Host，保持旧行为。常驻：Host 留在托盘里继续跑。
+        if !host.borrow().resident_in_tray()
+            && saw_shell
             && host.borrow().shell_registry_shell_count() == 0
             && host.borrow().window_count() == 0
         {
             host.borrow_mut().begin_shutdown()?;
-            break;
+            break Ok(());
         }
         let wakeup = host.borrow().wakeup();
         wakeup.wait_timeout(Duration::from_millis(16));
-    }
+    };
+    // Stop the tray thread / remove the icon before the Host reports exit.
+    drop(tray);
     tracing::info!(saw_shell, "host supervisor loop exited");
-    Ok(())
+    result
 }
 
 /// Session worker process — owns SSH/PTY for one session (D38 Phase 2).

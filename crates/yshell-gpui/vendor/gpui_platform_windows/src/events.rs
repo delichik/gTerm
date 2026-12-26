@@ -1281,7 +1281,12 @@ impl WindowsWindowInner {
 
                     callback();
                     self.state.callbacks.appearance_changed.set(Some(callback));
-                    configure_dwm_dark_mode(handle, new_appearance);
+                    // The app may paint the titlebar for its own resolved
+                    // light/dark theme. Only follow the OS here while no
+                    // explicit titlebar override is set.
+                    if self.state.titlebar_appearance.get().is_none() {
+                        configure_dwm_dark_mode(handle, new_appearance);
+                    }
                 }
             }
         }

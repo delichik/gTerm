@@ -1492,38 +1492,61 @@ fn settings_preview_uses_the_window_scale_factor() {
 }
 
 #[test]
-fn settings_preview_does_not_clamp_the_profile_font_size() {
+fn settings_preview_uses_default_terminal_typography_regardless_of_profile_draft() {
     let temp = tempdir().expect("tempdir");
     let mut runtime =
         AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
     runtime.open_settings_appearance();
     runtime.note_ui_scale_factor(1.0);
     let area = crate::runtime::theme::PREVIEW_AREA_PX;
+    let default = yshell_terminal::TerminalRenderer::with_scale_factor(16.0, 1.0).cell_size();
 
-    // 40 px used to be clamped to 20 px for the preview only.
-    runtime.update_settings_appearance_font_size("40");
     let frame = preview_frame(&runtime);
-    let forty = yshell_terminal::TerminalRenderer::with_font_size(40.0).cell_size();
-    let twenty = yshell_terminal::TerminalRenderer::with_font_size(20.0).cell_size();
-    assert_eq!((frame.cell_width, frame.cell_height), forty);
-    assert!(
-        frame.cell_width > twenty.0,
-        "preview font size must not be clamped to 20 px"
-    );
-
-    // The fixed preview box cannot hold the full sample at 40 px: the grid is
-    // reduced (fewer rows/columns) instead of the bitmap being scaled.
-    let (columns, rows) = crate::runtime::theme::preview_grid_size(area, 1.0, forty);
-    assert_eq!(frame.width, u32::from(columns) * u32::from(forty.0));
-    assert_eq!(frame.height, u32::from(rows) * u32::from(forty.1));
+    assert_eq!((frame.cell_width, frame.cell_height), default);
+    let (columns, rows) = crate::runtime::theme::preview_grid_size(area, 1.0, default);
+    assert_eq!(frame.width, u32::from(columns) * u32::from(default.0));
+    assert_eq!(frame.height, u32::from(rows) * u32::from(default.1));
     assert!(frame.width as f32 <= area.0);
     assert!(frame.height as f32 <= area.1);
 
-    // The old 8 px preview floor is gone as well: 6 px is a valid profile size.
-    runtime.update_settings_appearance_font_size("6");
+    // Huge and tiny profile drafts change only the real terminal; the preview
+    // stays on the default font size so its sample remains readable.
+    for size in ["40", "6"] {
+        runtime.update_settings_appearance_font_size(size);
+        let frame = preview_frame(&runtime);
+        assert_eq!(
+            (frame.cell_width, frame.cell_height),
+            default,
+            "preview must ignore the {size} px profile draft"
+        );
+    }
+
+    // A custom (here non-existent) draft font file must not replace the
+    // default preview face either; the frame stays alive at the default metrics.
+    runtime.update_settings_appearance_font_family("C:\\missing\\preview-custom.ttf");
     let frame = preview_frame(&runtime);
-    let six = yshell_terminal::TerminalRenderer::with_font_size(6.0).cell_size();
-    assert_eq!((frame.cell_width, frame.cell_height), six);
+    assert_eq!((frame.cell_width, frame.cell_height), default);
+}
+
+#[test]
+fn theme_manager_preview_uses_default_terminal_typography() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    runtime.note_ui_scale_factor(1.0);
+    // Persisted font settings are small/custom, but the Theme Manager preview
+    // (like the Settings and Session Editor previews) keeps the default font
+    // family and default size so its palette sample stays readable.
+    runtime.config_document.terminal.font_size = Some(6);
+    runtime.config_document.terminal.font_family =
+        Some("C:\\missing\\theme-manager-custom.ttf".to_owned());
+    let opened = runtime.open_theme_manager();
+    let frame = opened
+        .theme_manager_preview
+        .as_ref()
+        .expect("Theme Manager preview frame");
+    let default = yshell_terminal::TerminalRenderer::with_scale_factor(16.0, 1.0).cell_size();
+    assert_eq!((frame.cell_width, frame.cell_height), default);
 }
 
 #[test]
@@ -1645,12 +1668,16 @@ fn settings_preview_updates_immediately_on_theme_change() {
         color_rgba(dracula.background)
     );
 
-    // Font/fallback-font edits also re-render the preview on the same call.
+    // Font/fallback-font drafts do not change the preview typography any more:
+    // the sample always uses the default terminal font/size while the palette
+    // (above) still follows the draft immediately.
     runtime.update_settings_appearance_font_size("22");
     let cell = preview_frame(&runtime);
+    let default = yshell_terminal::TerminalRenderer::with_scale_factor(16.0, 1.0).cell_size();
     assert_eq!(
         (cell.cell_width, cell.cell_height),
-        yshell_terminal::TerminalRenderer::with_font_size(22.0).cell_size()
+        default,
+        "preview font size stays at the default 16 px despite the draft edit"
     );
     runtime.update_settings_appearance_backup_font("/nonexistent/preview-font.ttf");
     assert!(
@@ -1873,22 +1900,24 @@ fn session_editor_choice_combo_updates_the_draft_and_preview() {
     assert_eq!(row.value, font_label);
     assert!(font_selected.session_editor_preview.is_some());
 
-    // Font-size edits change the preview cell metrics on the same call; there is
-    // no preview-only 8-20 clamp.
+    // Font-size edits only change the real terminal; every preview keeps the
+    // default terminal typography so a tiny draft size never shrinks the sample.
+    let default = yshell_terminal::TerminalRenderer::with_scale_factor(16.0, 1.0).cell_size();
     let resized = runtime.update_editor_theme_field("appearance.font_size", "22");
     let frame = resized
         .session_editor_preview
         .expect("preview after a font-size edit");
     assert_eq!(
         (frame.cell_width, frame.cell_height),
-        yshell_terminal::TerminalRenderer::with_font_size(22.0).cell_size()
+        default,
+        "the preview ignores the 22 px editor draft"
     );
     let huge = runtime.update_editor_theme_field("appearance.font_size", "40");
     let frame = huge.session_editor_preview.expect("preview at 40 px");
     assert_eq!(
         (frame.cell_width, frame.cell_height),
-        yshell_terminal::TerminalRenderer::with_font_size(40.0).cell_size(),
-        "large sizes must not be clamped to 20 px for the preview"
+        default,
+        "large draft sizes never enlarge the preview either"
     );
 
     // Invalid text keeps the inherited size and the preview alive (save still

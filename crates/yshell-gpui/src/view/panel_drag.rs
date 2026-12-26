@@ -22,12 +22,15 @@
 //!   placeholder at the canonical stripe-button position of a slot that has
 //!   no button right now (default: `LeftBottom`). A target is valid only when
 //!   its slot differs from the source panel's slot.
-//! * While the pointer is over a valid target the overlay paints a
-//!   border-only, `rounded_md`, 2 px `theme.accent` frame **exactly 28×28** at
-//!   that target's rect (over the real button or over the empty-slot
-//!   placeholder): no fill and no large rectangle. A small floating chip with
-//!   the panel icon/title follows the pointer. Nothing else on the pane or
-//!   header is highlighted.
+//! * While the pointer is over a valid target the overlay previews the
+//!   **whole target slot's region** — the rectangle the panel will occupy once
+//!   it opens — with a translucent `theme.accent` fill and a 2 px accent
+//!   border. The slot region is computed from the same layout the shell
+//!   renders (dock widths, bottom height, paired split ratios, and the current
+//!   visibility of the sibling slot). The 28×28 visibility button under the
+//!   pointer still gets its small accent outline, and a floating chip with the
+//!   panel icon/title follows the pointer. The overlay paints only and owns no
+//!   hitbox.
 //! * Release over a valid target sends the Host
 //!   `panel_action([source_panel_id, "move-<slot>"])` — `move-left-top`,
 //!   `move-left-bottom`, `move-bottom-left`, `move-right-top`,
@@ -58,6 +61,7 @@ use gpui::{
     MouseUpEvent, Stateful, Window,
 };
 
+use super::dock_resize::{clamp_split_ratio, DOCK_HANDLE_THICKNESS, SPLIT_HANDLE_THICKNESS};
 use super::i18n;
 use super::icons;
 use super::shell::ShellView;
@@ -384,6 +388,183 @@ pub fn visibility_drop_target(
         .find(|target| target.slot != source_slot && target.contains(pointer_x, pointer_y))
 }
 
+/// Rectangle a target slot will occupy once the dragged panel is opened there,
+/// in body-relative logical px. Purely descriptive: the overlay paints it, the
+/// drop hit-test still uses the 28×28 visibility buttons.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlotPreviewRect {
+    pub slot: DockSlot,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl SlotPreviewRect {
+    /// Whether a body-relative point lies inside the preview rectangle.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+}
+
+/// Compute where `slot` lands after opening, mirroring the shell render:
+///
+/// * tool stripes are 36 px each and hidden in focus mode (no targets then);
+/// * side columns are `left_dock_width.max(160)` / `right_dock_width.max(180)`
+///   plus their 5 px dock resize strip; the bottom row is
+///   `bottom_dock_height.max(120)` tall inside the center column;
+/// * when the **sibling slot on the same side is already visible**, the target
+///   takes its split share (`left_split_ratio` / `right_split_ratio` Top share;
+///   `bottom_split_ratio` BottomLeft share) minus the 5 px split divider.
+///   Otherwise (target already solo, or dock currently closed) it takes the
+///   whole column / bottom row — exactly what opening it would produce.
+///
+/// Ratios are clamped to the Host 0.20..0.80 range. A target whose dock is
+/// currently hidden still gets its future rect: the column width / bottom
+/// height come from the persisted layout widths and the center span uses the
+/// currently visible side columns.
+pub fn slot_preview_rect(
+    state: &ShellState,
+    body_width: f32,
+    body_height: f32,
+    slot: DockSlot,
+) -> Option<SlotPreviewRect> {
+    if state.focus_mode
+        || !(body_width.is_finite()
+            && body_height.is_finite()
+            && body_width > 0.0
+            && body_height > 0.0)
+    {
+        return None;
+    }
+    let layout = state.layout();
+    let left = layout.left_panels();
+    let right = layout.right_panels();
+    let bottom = layout.bottom_panels();
+    let left_visible = !left.is_empty();
+    let right_visible = !right.is_empty();
+    let left_top_visible = layout.left_top.is_some_and(|panel| left.contains(&panel));
+    let left_bottom_visible = layout
+        .left_bottom
+        .is_some_and(|panel| left.contains(&panel));
+    let right_top_visible = layout.right_top.is_some_and(|panel| right.contains(&panel));
+    let right_bottom_visible = layout
+        .right_bottom
+        .is_some_and(|panel| right.contains(&panel));
+    let bottom_left_visible = layout
+        .bottom_left
+        .is_some_and(|panel| bottom.contains(&panel));
+    let bottom_right_visible = layout
+        .bottom_right
+        .is_some_and(|panel| bottom.contains(&panel));
+
+    let left_w = state.left_dock_width.max(160.0);
+    let right_w = state.right_dock_width.max(180.0);
+    let bottom_h = state.bottom_dock_height.max(120.0);
+    let left_x = STRIPE_WIDTH;
+    let right_x = (body_width - STRIPE_WIDTH - right_w).max(0.0);
+    let left_block = if left_visible {
+        left_w + DOCK_HANDLE_THICKNESS
+    } else {
+        0.0
+    };
+    let right_block = if right_visible {
+        right_w + DOCK_HANDLE_THICKNESS
+    } else {
+        0.0
+    };
+    let center_x = STRIPE_WIDTH + left_block;
+    let center_w = (body_width - 2.0 * STRIPE_WIDTH - left_block - right_block).max(0.0);
+
+    // A column split leaves `body_height - 5` px to share between the panes;
+    // the bottom row leaves `center_w - 5` px.
+    let column_avail = (body_height - SPLIT_HANDLE_THICKNESS).max(0.0);
+    let row_avail = (center_w - SPLIT_HANDLE_THICKNESS).max(0.0);
+    let left_ratio = clamp_split_ratio(state.left_split_ratio, 0.5);
+    let right_ratio = clamp_split_ratio(state.right_split_ratio, 0.5);
+    let bottom_ratio = clamp_split_ratio(state.bottom_split_ratio, 0.62);
+    let left_top_h = column_avail * left_ratio;
+    let right_top_h = column_avail * right_ratio;
+    let bottom_left_w = row_avail * bottom_ratio;
+    let bottom_y = (body_height - bottom_h).max(0.0);
+
+    let rect = |x: f32, y: f32, width: f32, height: f32| {
+        Some(SlotPreviewRect {
+            slot,
+            x,
+            y,
+            width: width.max(0.0),
+            height: height.max(0.0),
+        })
+    };
+    match slot {
+        DockSlot::LeftTop => {
+            // Only takes a share when the bottom sibling is already visible;
+            // otherwise opening this slot leaves it as the solo full-height pane.
+            let height = if left_bottom_visible {
+                left_top_h
+            } else {
+                body_height
+            };
+            rect(left_x, 0.0, left_w, height)
+        }
+        DockSlot::LeftBottom => {
+            if left_top_visible {
+                rect(
+                    left_x,
+                    left_top_h + SPLIT_HANDLE_THICKNESS,
+                    left_w,
+                    column_avail - left_top_h,
+                )
+            } else {
+                rect(left_x, 0.0, left_w, body_height)
+            }
+        }
+        DockSlot::RightTop => {
+            let height = if right_bottom_visible {
+                right_top_h
+            } else {
+                body_height
+            };
+            rect(right_x, 0.0, right_w, height)
+        }
+        DockSlot::RightBottom => {
+            if right_top_visible {
+                rect(
+                    right_x,
+                    right_top_h + SPLIT_HANDLE_THICKNESS,
+                    right_w,
+                    column_avail - right_top_h,
+                )
+            } else {
+                rect(right_x, 0.0, right_w, body_height)
+            }
+        }
+        DockSlot::BottomLeft => {
+            // BottomLeft gets the left share only when BottomRight is already
+            // visible (the only bottom sibling in the six-slot model).
+            let width = if bottom_right_visible {
+                bottom_left_w
+            } else {
+                center_w
+            };
+            rect(center_x, bottom_y, width, bottom_h)
+        }
+        DockSlot::BottomRight => {
+            if bottom_left_visible {
+                rect(
+                    center_x + bottom_left_w + SPLIT_HANDLE_THICKNESS,
+                    bottom_y,
+                    row_avail - bottom_left_w,
+                    bottom_h,
+                )
+            } else {
+                rect(center_x, bottom_y, center_w, bottom_h)
+            }
+        }
+    }
+}
+
 /// Body-relative position of the optional floating drag chip for a body-relative
 /// pointer: offset by (14, 14) and clamped inside the measured body.
 pub(crate) fn drag_chip_position(
@@ -603,11 +784,12 @@ impl ShellView {
     }
 
     /// Drag overlay painted inside the body after every other child: (a) the
-    /// **same-size 28×28 border-only blue frame** on the valid target button /
-    /// empty-slot placeholder under the pointer, and (b) the optional small
-    /// floating chip with the dragged panel's icon/title following the pointer.
-    /// Only while this view's visibility-button drag is active. Pure view
-    /// feedback: no Host state is touched while dragging.
+    /// **whole target slot region** the dragged panel will occupy once opened
+    /// (translucent accent fill + 2 px accent border), (b) the same-size 28×28
+    /// accent outline on the visibility button / empty-slot placeholder under
+    /// the pointer, and (c) the small floating chip with the dragged panel's
+    /// icon/title following the pointer. Pure paint: no hitbox, no Host state
+    /// is touched while dragging.
     pub(crate) fn panel_drag_overlay(
         &self,
         theme: &Theme,
@@ -625,9 +807,27 @@ impl ShellView {
 
         let mut layer = div().absolute().inset_0();
         if let Some(target) = target {
-            // Border only, rounded, theme accent, exactly the 28×28 visibility
-            // button rect (over the real button, or over the empty-slot
-            // placeholder). No fill, no slot-sized rectangle.
+            // Where the panel will land: the complete target DockSlot region
+            // (half of the column/row when its sibling pane is visible, the
+            // full region when it opens solo). Translucent wash + 2 px accent
+            // border, no hitbox.
+            if let Some(rect) = slot_preview_rect(state, body_width, body_height, target.slot) {
+                layer = layer.child(
+                    div()
+                        .id("panel-drag-slot-preview")
+                        .absolute()
+                        .left(px(rect.x))
+                        .top(px(rect.y))
+                        .w(px(rect.width))
+                        .h(px(rect.height))
+                        .rounded_md()
+                        .bg(theme.accent.opacity(0.14))
+                        .border_2()
+                        .border_color(theme.accent),
+                );
+            }
+            // The button-sized outline under the pointer stays as the drop
+            // affordance cue on top of the slot preview.
             layer = layer.child(
                 div()
                     .id("panel-drag-target-frame")
@@ -1095,6 +1295,211 @@ mod tests {
             assert_ne!(action, "move-left");
             assert_ne!(action, "move-right");
             assert_ne!(action, "move-bottom");
+        }
+    }
+
+    fn assert_preview(
+        rect: Option<SlotPreviewRect>,
+        slot: DockSlot,
+        expected: (f32, f32, f32, f32),
+    ) {
+        let rect = rect.unwrap_or_else(|| panic!("no preview rect for {slot:?}"));
+        assert_eq!(rect.slot, slot);
+        let (x, y, width, height) = expected;
+        for (actual, want, name) in [
+            (rect.x, x, "x"),
+            (rect.y, y, "y"),
+            (rect.width, width, "width"),
+            (rect.height, height, "height"),
+        ] {
+            assert!(
+                (actual - want).abs() < 0.01,
+                "{slot:?} {name}: got {actual}, want {want} (rect {rect:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn slot_preview_uses_dock_widths_and_the_visible_sibling_share() {
+        // Legacy default layout: Sessions is the only left pane; Tunnels and
+        // Quick Commands are both visible on the right; no bottom row.
+        let state = default_state();
+        let (w, h) = (1280.0, 746.0);
+        let left_w = state.left_dock_width.max(160.0);
+        let right_w = state.right_dock_width.max(180.0);
+        assert_eq!((left_w, right_w), (240.0, 260.0));
+        let right_x = w - 36.0 - right_w;
+        let column_avail = h - 5.0;
+        // Left top is already solo -> full column height.
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::LeftTop),
+            DockSlot::LeftTop,
+            (36.0, 0.0, left_w, h),
+        );
+        // Left bottom is hidden: opening it pairs with LeftTop at 50 %, so the
+        // preview is the bottom half (not a 28×28 button, not the whole column).
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::LeftBottom),
+            DockSlot::LeftBottom,
+            (36.0, column_avail * 0.5 + 5.0, left_w, column_avail * 0.5),
+        );
+        // Right has both panes already visible -> each gets its 50 % share.
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::RightTop),
+            DockSlot::RightTop,
+            (right_x, 0.0, right_w, column_avail * 0.5),
+        );
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::RightBottom),
+            DockSlot::RightBottom,
+            (
+                right_x,
+                column_avail * 0.5 + 5.0,
+                right_w,
+                column_avail * 0.5,
+            ),
+        );
+        // Bottom row is closed: opening either corner is solo -> whole center
+        // span between the visible left/right columns (36 + 240 + 5 ..).
+        let center_x = 36.0 + left_w + 5.0;
+        let center_w = w - 72.0 - (left_w + 5.0) - (right_w + 5.0);
+        assert_eq!((center_x, center_w), (281.0, 698.0));
+        let bottom_y = h - state.bottom_dock_height.max(120.0);
+        assert_eq!(bottom_y, 526.0);
+        for slot in [DockSlot::BottomLeft, DockSlot::BottomRight] {
+            assert_preview(
+                slot_preview_rect(&state, w, h, slot),
+                slot,
+                (center_x, bottom_y, center_w, 220.0),
+            );
+        }
+        // Every value in between the 28×28 visibility button is inside the
+        // preview: the preview is the slot region, not the button.
+        let preview = slot_preview_rect(&state, w, h, DockSlot::BottomLeft).expect("rect");
+        assert!(preview.contains(center_x + 300.0, bottom_y + 100.0));
+        assert!(!preview.contains(center_x - 1.0, bottom_y + 100.0));
+    }
+
+    #[test]
+    fn bottom_split_preview_splits_by_bottom_ratio_when_both_corners_are_visible() {
+        let mut state = default_state();
+        // SFTP + Transfers shown on the bottom row (legacy fixed-slot fallback
+        // mirrors SFTP into left-bottom, but `left_panels()` filters it out).
+        state.docks.sftp = true;
+        state.docks.transfers = true;
+        state.docks.quick_commands = false;
+        let (w, h) = (1280.0, 746.0);
+        let layout = state.layout();
+        assert_eq!(layout.bottom_panels().len(), 2);
+        let left_w = state.left_dock_width.max(160.0);
+        let right_w = state.right_dock_width.max(180.0);
+        let center_x = 36.0 + left_w + 5.0;
+        let center_w = w - 72.0 - (left_w + 5.0) - (right_w + 5.0);
+        let avail = center_w - 5.0;
+        let left_w = avail * 0.62;
+        let right_w = avail - left_w;
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::BottomLeft),
+            DockSlot::BottomLeft,
+            (center_x, h - 220.0, left_w, 220.0),
+        );
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::BottomRight),
+            DockSlot::BottomRight,
+            (center_x + left_w + 5.0, h - 220.0, right_w, 220.0),
+        );
+        // Right dock now shows only RightTop: opening RightBottom would split
+        // the right column at the right ratio.
+        let right_x = w - 36.0 - state.right_dock_width.max(180.0);
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::RightBottom),
+            DockSlot::RightBottom,
+            (right_x, (h - 5.0) * 0.5 + 5.0, 260.0, (h - 5.0) * 0.5),
+        );
+    }
+
+    #[test]
+    fn slot_preview_follows_custom_split_ratios_and_returns_none_in_focus_mode() {
+        use crate::view::PanelSlot;
+        let mut state = default_state();
+        state.panel_slots = vec![
+            PanelSlot {
+                panel: DockPanel::Sessions,
+                slot: DockSlot::LeftTop,
+                active: true,
+            },
+            PanelSlot {
+                panel: DockPanel::Sftp,
+                slot: DockSlot::LeftBottom,
+                active: true,
+            },
+            PanelSlot {
+                panel: DockPanel::Transfers,
+                slot: DockSlot::BottomRight,
+                active: false,
+            },
+            PanelSlot {
+                panel: DockPanel::Tunnels,
+                slot: DockSlot::RightTop,
+                active: true,
+            },
+            PanelSlot {
+                panel: DockPanel::QuickCommands,
+                slot: DockSlot::RightBottom,
+                active: true,
+            },
+        ];
+        state.docks.sftp = true;
+        state.left_split_ratio = 0.30;
+        state.right_split_ratio = 0.70;
+        state.bottom_split_ratio = 0.40;
+        let (w, h) = (1280.0, 746.0);
+        let layout = state.layout();
+        assert_eq!(layout.left_panels().len(), 2);
+        assert_eq!(layout.right_panels().len(), 2);
+        assert!(layout.bottom_panels().is_empty());
+        let avail = h - 5.0;
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::LeftTop),
+            DockSlot::LeftTop,
+            (36.0, 0.0, 240.0, avail * 0.30),
+        );
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::LeftBottom),
+            DockSlot::LeftBottom,
+            (36.0, avail * 0.30 + 5.0, 240.0, avail * 0.70),
+        );
+        let right_x = w - 36.0 - 260.0;
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::RightTop),
+            DockSlot::RightTop,
+            (right_x, 0.0, 260.0, avail * 0.70),
+        );
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::RightBottom),
+            DockSlot::RightBottom,
+            (right_x, avail * 0.70 + 5.0, 260.0, avail * 0.30),
+        );
+        // Bottom row stays hidden here; opening BottomLeft would fill the
+        // center span (281..979 in this layout).
+        assert_preview(
+            slot_preview_rect(&state, w, h, DockSlot::BottomLeft),
+            DockSlot::BottomLeft,
+            (281.0, 526.0, 698.0, 220.0),
+        );
+        // Unusable measurements or focus mode (no stripes / handles) -> None.
+        assert!(slot_preview_rect(&state, 0.0, h, DockSlot::LeftTop).is_none());
+        assert!(slot_preview_rect(&state, w, f32::NAN, DockSlot::LeftTop).is_none());
+        state.focus_mode = true;
+        for slot in [
+            DockSlot::LeftTop,
+            DockSlot::LeftBottom,
+            DockSlot::RightTop,
+            DockSlot::RightBottom,
+            DockSlot::BottomLeft,
+            DockSlot::BottomRight,
+        ] {
+            assert!(slot_preview_rect(&state, w, h, slot).is_none());
         }
     }
 }

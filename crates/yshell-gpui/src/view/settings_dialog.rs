@@ -11,7 +11,7 @@
 //! * **General** switches and the **MCP** switches / key actions are persisted
 //!   immediately by their Host setters (`set_confirm_close_session`,
 //!   `set_confirm_quit_app`, `set_debug_logging`, `set_mcp_enabled`,
-//!   `set_mcp_listen_lan`, `set_mcp_view_user_connections`,
+//!   `set_resident_in_tray`, `set_mcp_listen_lan`, `set_mcp_view_user_connections`,
 //!   `set_mcp_control_user_connections`, `set_mcp_auto_approve_control`,
 //!   `generate_mcp_api_key`) — they are not part of the Settings draft, so
 //!   closing does not undo them. The Host has no draft/save path for MCP.
@@ -92,8 +92,9 @@
 //!
 //! The custom SFTP editor path stays read-only. Font family is selectable from
 //! the Host-projected `settings_appearance_font_options` (system mono presets +
-//! bundled DejaVu + the current imported path), via click, keyboard ←/→ and
-//! Enter (dispatched through `update_settings_appearance_font_family`), or a
+//! bundled DejaVu + the current imported path) through a searchable dropdown
+//! (click / Enter / Space, then filter with typing and pick with click / ↑↓ /
+//! Enter; dispatched through `update_settings_appearance_font_family`), or a
 //! custom `.ttf` / `.otf` file returned by the native `Browse…` open-file dialog
 //! (run on GPUI's background executor; the picked path goes through the same
 //! Host draft action). The optional single **Backup font** has its own native
@@ -137,16 +138,20 @@
 //!   * `ShellState.settings: SettingsView`, mapped from the wire projection in
 //!     `terminal_frame::state_from_projection`.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton,
-    PathPromptOptions, Rgba, Role, SharedString, Stateful, Toggled, Window,
+    anchored, deferred, div, point, prelude::*, px, AnyElement, Bounds, ClipboardItem, Context,
+    Div, FontWeight, KeyDownEvent, MouseButton, PathPromptOptions, Pixels, Rgba, Role,
+    ScrollHandle, SharedString, Stateful, Toggled, Window,
 };
 use yshell_gpui_wire::ShellProjection;
 
 use crate::terminal_input::quick_connect_prefer_text;
 
+use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
 use super::language;
@@ -202,6 +207,23 @@ const MCP_COMMIT_TIMEOUT: Duration = Duration::from_secs(6);
 /// expires and Settings becomes responsive again.
 const STYLES_OPEN_GUARD_TIMEOUT: Duration = Duration::from_millis(600);
 
+/// Geometry of the Appearance font-family dropdown (window-space popup).
+/// Every option row is 32 px tall; at most 8 rows are visible and the list
+/// scrolls for the remaining matches. Width/height feed the viewport clamp.
+const FONT_MENU_WIDTH: f32 = 320.0;
+const FONT_MENU_ROW_HEIGHT: f32 = 32.0;
+const FONT_MENU_MAX_VISIBLE_ROWS: usize = 8;
+const FONT_MENU_SEARCH_HEIGHT: f32 = 36.0;
+const FONT_MENU_PADDING: f32 = 8.0;
+
+/// One Settings choice row: label + description left, segmented control right.
+/// The segmented track is the single choice-control style shared by every
+/// Settings radio/choice/segmented control (theme mode, language, terminal
+/// middle/right click, multi-line paste, wide lines, SFTP conflict action and
+/// external editor, MCP listen).
+const SETTINGS_SEGMENT_HEIGHT: f32 = 24.0;
+const SETTINGS_SEGMENT_RADIUS: f32 = 4.0;
+
 // ---------------------------------------------------------------------------
 // Local localization
 // ---------------------------------------------------------------------------
@@ -244,6 +266,10 @@ fn settings_tr(en: &'static str) -> &'static str {
         "Open the Host Terminal Styles manager to preview, edit and choose the default terminal theme. Changes there are saved by the Host." => "打开宿主的“终端样式”管理器，预览、编辑并选择默认终端配色。此处的更改由宿主保存。",
         "Terminal font size in logical pixels (6–72). Applied to open terminals on Save." => "终端字号（逻辑像素，6–72）。保存后应用到已打开的终端。",
         "Font family" => "字体",
+        "Font family options" => "字体选项",
+        "Font family: {name}" => "字体：{name}",
+        "Search fonts…" => "搜索字体…",
+        "No matching fonts" => "没有匹配的字体",
         "Choose from the Host font options. Applied to the open terminal when you save." => "从 Host 提供的字体选项中选择；保存后应用到已打开的终端。",
         "Choose from the Host font options or browse for a custom .ttf/.otf font file. Applied to the open terminal when you save." => "从 Host 提供的字体选项中选择，或浏览选择自定义 .ttf/.otf 字体文件；保存后应用到已打开的终端。",
         "Optional fallback font file (.ttf/.otf) for glyphs the primary font lacks. Applied to open terminals on Save." => "主字体缺少字形时使用的可选备用字体文件（.ttf/.otf）；保存后应用到已打开的终端。",
@@ -342,6 +368,8 @@ fn settings_tr(en: &'static str) -> &'static str {
         // MCP.
         "Enable MCP" => "启用 MCP",
         "Host the local MCP endpoint so AI hosts can connect. Off by default." => "托管本地 MCP 端点，供 AI 宿主连接。默认关闭。",
+        "Keep running in the tray after closing windows" => "关闭窗口后继续驻留托盘",
+        "Close all windows and keep the Host and an enabled MCP endpoint running in the background. Reopen or quit from the tray. MCP does not run when it is disabled." => "关闭所有窗口后 Host 与已启用的 MCP 继续在后台运行；可从托盘打开或退出。未启用 MCP 时不会运行 MCP。",
         "Local = 127.0.0.1; LAN = 0.0.0.0. LAN is less safe without an API key." => "本地 = 127.0.0.1；局域网 = 0.0.0.0。未设置 API 密钥时，局域网安全性较低。",
         "Local MCP listen port (1–65535). Press Enter or Apply to save." => "本地 MCP 监听端口（1–65535）。按 Enter 或“应用”保存。",
         "MCP port" => "MCP 端口",
@@ -595,6 +623,9 @@ pub struct SettingsView {
 
     // MCP (every MCP control persists immediately; the projected API key is
     // only ever rendered masked / never copied into the edit buffer).
+    /// Windows 常驻托盘（`settings_resident_in_tray`）：关闭最后一个窗口后
+    /// Host（含已启用的 MCP）继续驻留托盘；与 `mcp_enabled` 独立。
+    pub resident_in_tray: bool,
     pub mcp_enabled: bool,
     pub mcp_port_text: String,
     pub mcp_listen_lan: bool,
@@ -738,6 +769,7 @@ impl SettingsView {
             known_hosts_count: projection.settings_security_known_hosts_count,
             private_keys_count: projection.settings_security_private_keys_count,
             proxies_count: projection.settings_security_proxies_count,
+            resident_in_tray: projection.settings_resident_in_tray,
             mcp_enabled: projection.settings_mcp_enabled,
             mcp_port_text: projection.settings_mcp_port_text.clone(),
             mcp_listen_lan: projection.settings_mcp_listen_lan,
@@ -975,6 +1007,9 @@ pub enum SettingsEdit {
     SftpDownloadDirectory(String),
     SftpConflictAction(i32),
     SftpExternalEditor(i32),
+    /// `set_resident_in_tray([bool])`: immediate Host persist of `[ui]
+    /// resident_in_tray`; not part of the Save draft. Independent of MCP.
+    ResidentInTray(bool),
     McpEnabled(bool),
     McpListenLan(bool),
     McpViewUserConnections(bool),
@@ -1088,6 +1123,7 @@ impl SettingsEdit {
                 vec![Int(i64::from(*index))],
             ),
             SettingsEdit::McpEnabled(value) => ("set_mcp_enabled", vec![Bool(*value)]),
+            SettingsEdit::ResidentInTray(value) => ("set_resident_in_tray", vec![Bool(*value)]),
             SettingsEdit::McpListenLan(value) => ("set_mcp_listen_lan", vec![Bool(*value)]),
             SettingsEdit::McpViewUserConnections(value) => {
                 ("set_mcp_view_user_connections", vec![Bool(*value)])
@@ -1341,13 +1377,14 @@ enum SettingsKeyAction {
     /// Activate the highlighted option of the focused General-page language
     /// segmented control (`set_ui_language` with the option's Host value).
     ActivateLanguage,
-    /// Step the Host-projected font-family option by `delta` (`←` / `→` while
-    /// the Appearance font-family selector is focused). The Shell waits for the
-    /// updated `settings_appearance_font_index` projection; nothing is faked.
-    FontStep(i32),
-    /// `Enter` / `Space` while the font-family selector is focused: re-send the
-    /// currently projected option through the same Host call as a click.
-    FontConfirm,
+    /// `Enter` / `Space` while the Appearance font-family selector is focused
+    /// (or a click on the selector): open the local searchable dropdown. No
+    /// Host call; the Host-projected selection is unchanged.
+    OpenFontMenu,
+    /// `Enter` inside the open font dropdown (or a click on one of its rows):
+    /// dispatch the highlighted Host option through the same
+    /// `update_settings_appearance_font_family` edit as every other choice.
+    FontMenuSelect,
     /// `Enter` / `Space` on any other focused Settings control (toggle,
     /// segmented choice, swatch, stepper / browse / reset / security / MCP
     /// button, footer Close / Save). The ShellView activates exactly the
@@ -1396,6 +1433,7 @@ pub enum SettingsFocus {
     MasterAction(MasterPasswordAction),
     // MCP
     McpEnabled,
+    ResidentInTray,
     McpListen,
     McpPort,
     McpPortApply,
@@ -1490,6 +1528,7 @@ fn settings_focus_stops(dialog: &SettingsDialogState, view: &SettingsView) -> Ve
         }
         SettingsTab::Mcp => {
             stops.push(McpEnabled);
+            stops.push(ResidentInTray);
             stops.push(McpListen);
             stops.push(McpPort);
             stops.push(McpPortApply);
@@ -1597,6 +1636,40 @@ fn route_settings_key(
     input: &SettingsKeyInput<'_>,
 ) -> SettingsKeyAction {
     let key = input.key;
+    // Open Appearance font-family dropdown owns the keyboard: Esc closes only
+    // the dropdown (not Settings), Up/Down move the highlight, Enter selects
+    // the highlighted Host option, printable text filters the font list, and a
+    // click anywhere outside is handled by the popup scrim, which also closes
+    // only the dropdown. Nothing is optimistically selected here.
+    if dialog.tab == SettingsTab::Appearance && dialog.font_menu_open {
+        if input.control || input.alt || input.platform {
+            return SettingsKeyAction::None;
+        }
+        match key {
+            "escape" | "esc" => dialog.close_font_menu(),
+            "up" | "arrowup" | "arrow_up" => dialog.step_font_menu_highlight(-1),
+            "down" | "arrowdown" | "arrow_down" => dialog.step_font_menu_highlight(1),
+            "enter" | "return" => {
+                if dialog.font_menu_highlight.is_some() {
+                    return SettingsKeyAction::FontMenuSelect;
+                }
+            }
+            "tab" => {
+                dialog.close_font_menu();
+                dialog.focus_step(!input.shift);
+            }
+            "backspace" | "bs" => dialog.backspace_font_menu_query(),
+            "space" => dialog.append_font_menu_query(" "),
+            _ => {
+                if let Some(text) = input.key_char.filter(|text| !text.is_empty()) {
+                    dialog.append_font_menu_query(text);
+                } else if key.chars().count() == 1 {
+                    dialog.append_font_menu_query(key);
+                }
+            }
+        }
+        return SettingsKeyAction::None;
+    }
     // Esc closes the dialog from anywhere, including while a field is focused
     // (the existing Settings close/discard semantics).
     if matches!(key, "escape" | "esc") {
@@ -1722,17 +1795,14 @@ fn route_settings_key(
     }
 
     if dialog.tab == SettingsTab::Appearance && dialog.appearance_font_focus {
-        // Font-family selector focused: ← / → cycle the Host-projected options
-        // (the Shell dispatches `update_settings_appearance_font_family` with
-        // the label and waits for the projection); Enter / Space re-send the
-        // currently selected option; Tab moves on to the Terminal styles entry
-        // and Shift+Tab blurs. Up / Down and every other chord are swallowed
-        // while the selector is focused, so nothing leaks to a tab switch,
-        // the terminal or Quick Connect.
+        // Font-family selector focused (dropdown closed): Enter / Return /
+        // Space open the searchable dropdown (the Shell owns that state);
+        // Tab moves on to the Terminal styles entry and Shift+Tab blurs.
+        // ←/→/↑/↓ and every other chord are swallowed while the selector is
+        // focused, so nothing leaks to a tab switch, the terminal or Quick
+        // Connect and the committed value only changes through the dropdown.
         match key {
-            "left" | "arrowleft" | "arrow_left" => return SettingsKeyAction::FontStep(-1),
-            "right" | "arrowright" | "arrow_right" => return SettingsKeyAction::FontStep(1),
-            "enter" | "return" | "space" => return SettingsKeyAction::FontConfirm,
+            "enter" | "return" | "space" => return SettingsKeyAction::OpenFontMenu,
             "tab" => dialog.focus_step(!input.shift),
             _ => {}
         }
@@ -1870,6 +1940,24 @@ pub struct SettingsDialogState {
     /// reopen/close, and never persisted: the Host remains the authority on
     /// Save for missing files and Windows Fonts-directory rejection.
     pub font_pick_error: Option<String>,
+    /// Appearance font-family dropdown open (local UI state only; the selected
+    /// value still comes from the Host projection).
+    pub font_menu_open: bool,
+    /// Case-insensitive search text typed while the font dropdown is open.
+    pub font_menu_query: String,
+    /// Highlighted original option index (index into `font_menu_options`).
+    /// Keyboard Up/Down move it; Enter dispatches exactly this option.
+    pub font_menu_highlight: Option<usize>,
+    /// Original option indices matching `font_menu_query`, in Host order.
+    font_menu_filtered: Vec<usize>,
+    /// Snapshot of the Host-projected font options used for filtering/keyboard
+    /// navigation without needing the `SettingsView` in the key router.
+    font_menu_options: Vec<String>,
+    /// Keeps the keyboard-highlighted font option scrolled into view.
+    font_menu_scroll: ScrollHandle,
+    /// Window-space bounds of the selector trigger, recorded by its prepaint
+    /// listener. Anchors and viewport-clamps the dropdown popup.
+    font_menu_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// Keyboard focus on the General page's language segmented control. Tab
     /// focuses it; ← / → move the highlighted option; Enter / Space dispatches
     /// `set_ui_language`. The committed selection always comes from the
@@ -1945,6 +2033,13 @@ impl Default for SettingsDialogState {
             font_browse_in_flight: false,
             backup_browse_in_flight: false,
             font_pick_error: None,
+            font_menu_open: false,
+            font_menu_query: String::new(),
+            font_menu_highlight: None,
+            font_menu_filtered: Vec::new(),
+            font_menu_options: Vec::new(),
+            font_menu_scroll: ScrollHandle::new(),
+            font_menu_anchor: Rc::new(RefCell::new(None)),
             language_focus: false,
             language_focus_index: 0,
             language_index: 0,
@@ -2036,7 +2131,116 @@ impl SettingsDialogState {
         self.appearance_styles_opening = None;
         self.focus = None;
         self.focus_stops.clear();
+        self.close_font_menu();
+        *self.font_menu_anchor.borrow_mut() = None;
         self.reset_mcp_local();
+    }
+
+    /// Open the Appearance font-family dropdown for the Host-projected
+    /// `options`, highlighting the currently projected option (or the first
+    /// option when the Host index is unset / out of range).
+    pub fn open_font_menu(&mut self, options: &[String], selected_index: i32) {
+        self.font_menu_options = options.to_vec();
+        self.font_menu_open = true;
+        self.font_menu_query.clear();
+        self.font_menu_filtered = filtered_font_option_indices(&self.font_menu_options, "");
+        let selected = usize::try_from(selected_index)
+            .ok()
+            .filter(|index| *index < options.len());
+        self.font_menu_highlight = selected.or_else(|| self.font_menu_filtered.first().copied());
+        if let Some(position) = self.font_menu_highlight_position() {
+            self.font_menu_scroll.scroll_to_item(position);
+        }
+    }
+
+    /// Close the font dropdown (Esc / click outside / option chosen / tab
+    /// change). Focus remains on the selector stop; no Host value changes.
+    pub fn close_font_menu(&mut self) {
+        self.font_menu_open = false;
+        self.font_menu_query.clear();
+        self.font_menu_filtered.clear();
+        self.font_menu_highlight = None;
+    }
+
+    /// Replace the search text: re-filter the Host options and highlight the
+    /// first match.
+    pub fn set_font_menu_query(&mut self, query: String) {
+        self.font_menu_query = query;
+        self.font_menu_filtered =
+            filtered_font_option_indices(&self.font_menu_options, &self.font_menu_query);
+        self.font_menu_highlight = self.font_menu_filtered.first().copied();
+        self.font_menu_scroll.scroll_to_item(0);
+    }
+
+    /// Append typed search text (printable keys / Space / IME commit text).
+    pub fn append_font_menu_query(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut query = self.font_menu_query.clone();
+        query.push_str(text);
+        self.set_font_menu_query(query);
+    }
+
+    /// Remove the last search character (Backspace); no-op when already empty.
+    pub fn backspace_font_menu_query(&mut self) {
+        let mut query = self.font_menu_query.clone();
+        if query.pop().is_some() {
+            self.set_font_menu_query(query);
+        }
+    }
+
+    /// Move the keyboard highlight through the filtered matches (wrapping).
+    /// The committed Host selection is never touched.
+    pub fn step_font_menu_highlight(&mut self, delta: i32) {
+        let count = self.font_menu_filtered.len();
+        if count == 0 {
+            self.font_menu_highlight = None;
+            return;
+        }
+        let current = self.font_menu_highlight_position().unwrap_or(0);
+        let count_i32 = i32::try_from(count).unwrap_or(i32::MAX);
+        let next = (i32::try_from(current).unwrap_or(0) + delta).rem_euclid(count_i32) as usize;
+        self.font_menu_highlight = self.font_menu_filtered.get(next).copied();
+        self.font_menu_scroll.scroll_to_item(next);
+    }
+
+    /// Label of the highlighted filtered option (Enter dispatches it through
+    /// the normal `update_settings_appearance_font_family` edit).
+    #[must_use]
+    pub fn font_menu_selected_label(&self) -> Option<String> {
+        let index = self.font_menu_highlight?;
+        self.font_menu_options.get(index).cloned()
+    }
+
+    fn font_menu_highlight_position(&self) -> Option<usize> {
+        let highlight = self.font_menu_highlight?;
+        self.font_menu_filtered
+            .iter()
+            .position(|index| *index == highlight)
+    }
+
+    /// Keep the open dropdown consistent with the latest projection: option
+    /// list, search filter and a still-valid highlight; close it when the user
+    /// left the Appearance tab.
+    fn sync_font_menu(&mut self, view: &SettingsView) {
+        if !self.font_menu_open {
+            return;
+        }
+        if self.tab != SettingsTab::Appearance {
+            self.close_font_menu();
+            return;
+        }
+        self.font_menu_options = view.font_options.clone();
+        self.font_menu_filtered =
+            filtered_font_option_indices(&self.font_menu_options, &self.font_menu_query);
+        if self
+            .font_menu_highlight
+            .is_some_and(|highlight| self.font_menu_filtered.contains(&highlight))
+        {
+            return;
+        }
+        self.font_menu_highlight = self.font_menu_filtered.first().copied();
     }
 
     /// Rebuild the enabled/visible stop list of the active section for the
@@ -2044,6 +2248,7 @@ impl SettingsDialogState {
     /// or became disabled). Keeps the legacy per-control focus flags in sync
     /// while [`Self::focus`] is set.
     pub fn observe_view(&mut self, view: &SettingsView) {
+        self.sync_font_menu(view);
         self.focus_stops = settings_focus_stops(self, view);
         if let Some(stop) = self.focus {
             if self.focus_stops.contains(&stop) {
@@ -2256,6 +2461,7 @@ impl SettingsDialogState {
     /// section blurs every MCP field and drops an unsubmitted key draft (the
     /// dirty port draft is kept so an edit can be resumed).
     pub fn select_tab(&mut self, tab: SettingsTab) {
+        self.close_font_menu();
         if self.tab != tab {
             self.mcp_focus = None;
             self.cancel_mcp_key_edit();
@@ -2801,42 +3007,23 @@ fn stepped_font_size(current: Option<i32>, delta: i32) -> Option<String> {
     Some(next.to_string())
 }
 
-/// Next Host-projected font-family option index for `←` / `→` (wraps around
-/// the option list). Returns `None` for an empty list, an out-of-range delta,
-/// or a single-option list so no redundant Host call is dispatched.
-///
-/// `current` is the Host-projected `settings_appearance_font_index`; when the
-/// Host reports `-1` / an out-of-range index the step starts from the first
-/// option, matching `SettingsAppearanceDraft::font_index`'s fallback.
-fn stepped_font_index(options_len: usize, current: i32, delta: i32) -> Option<i32> {
-    if options_len == 0 || !matches!(delta, -1 | 1) {
-        return None;
-    }
-    let len = i32::try_from(options_len).ok()?;
-    let current = if (0..len).contains(&current) {
-        current
-    } else {
-        0
-    };
-    let next = (current + delta).rem_euclid(len);
-    (next != current).then_some(next)
-}
-
-/// Label to re-send on `Enter` / `Space` while the font-family selector is
-/// focused: the Host-projected option at `font_index`, falling back to the
-/// first option when the projected index is unset / out of range. `None` when
-/// the Host reports no options at all (the selector is then read-only).
-fn font_confirm_label(options: &[String], font_index: i32) -> Option<&str> {
-    let len = i32::try_from(options.len()).ok()?;
-    let index = if (0..len).contains(&font_index) {
-        font_index
-    } else {
-        0
-    };
-    usize::try_from(index)
-        .ok()
-        .and_then(|i| options.get(i))
-        .map(String::as_str)
+/// Indices of the Host font options matching `query` (case-insensitive
+/// substring of the full Host label — a custom font's absolute path — or of
+/// its short display label). Empty query returns every option in Host order.
+fn filtered_font_option_indices(options: &[String], query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    options
+        .iter()
+        .enumerate()
+        .filter(|(_, label)| {
+            needle.is_empty()
+                || label.to_lowercase().contains(&needle)
+                || font_chip_display_label(label)
+                    .to_lowercase()
+                    .contains(&needle)
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// Display label for an accent swatch index (`APP_ACCENT_IDS` order).
@@ -3115,10 +3302,10 @@ pub fn font_picker_unavailable_hint() -> Option<&'static str> {
     font_picker_unavailable_hint_for(font_picker::AVAILABLE)
 }
 
-/// Short visible label for a font-family chip. Host options are preset names
+/// Short visible label for a font-family option. Host options are preset names
 /// or the absolute path of a custom font file; a long path is shown by its
-/// file name only, keeping the chip readable (the full path remains the Host
-/// value, the selection payload and the chip's aria label).
+/// file name only, keeping the trigger / dropdown row readable (the full path
+/// remains the Host value, the selection payload and the row's aria label).
 #[must_use]
 pub fn font_chip_display_label(label: &str) -> String {
     let trimmed = label.trim();
@@ -3263,7 +3450,7 @@ impl ShellView {
                 return;
             }
             SettingsEdit::FontFamily(_) => {
-                // Keep the selector's keyboard focus (a click on a chip sets
+                // Keep the selector's keyboard focus (a click on the trigger sets
                 // it before dispatching); only the MCP fields are blurred.
                 self.settings_dialog.save_failed = false;
                 self.settings_dialog.font_pick_error = None;
@@ -3320,7 +3507,7 @@ impl ShellView {
     /// picker on GPUI's background executor (pre-filled with the current path
     /// when it is an existing file) and feed the chosen path to the Host
     /// through the same `update_settings_appearance_font_family` draft action
-    /// as a preset chip. Cancel changes nothing; the completion only applies
+    /// as a preset option. Cancel changes nothing; the completion only applies
     /// while Settings is still open on Appearance with no save pending.
     fn settings_browse_font_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let busy = self.settings_dialog.save_pending
@@ -3552,6 +3739,7 @@ impl ShellView {
     pub(crate) fn settings_dialog_overlay(
         &mut self,
         theme: &Theme,
+        viewport: (f32, f32),
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         if !self.settings_dialog.open {
@@ -3592,6 +3780,8 @@ impl ShellView {
         let save_failed = self.settings_dialog.save_failed;
         let appearance_styles_focus = self.settings_dialog.appearance_styles_focus;
         let appearance_font_focus = self.settings_dialog.appearance_font_focus;
+        let appearance_font_menu_open = self.settings_dialog.font_menu_open;
+        let appearance_font_anchor = self.settings_dialog.font_menu_anchor.clone();
         let font_browse_busy = self.settings_dialog.font_browse_in_flight
             || self.settings_dialog.backup_browse_in_flight;
         let font_pick_error = self.settings_dialog.font_pick_error.clone();
@@ -3736,6 +3926,8 @@ impl ShellView {
                 &view,
                 appearance_styles_focus,
                 appearance_font_focus,
+                appearance_font_menu_open,
+                appearance_font_anchor,
                 font_browse_busy,
                 save_pending,
                 font_pick_error.as_deref(),
@@ -3897,34 +4089,42 @@ impl ShellView {
         );
 
         let root = div().id("settings-scrim").occlude().flex().flex_col();
-        if embedded {
-            return Some(root.size_full().bg(theme.window_bg).child(card));
+        let root = if embedded {
+            root.size_full().bg(theme.window_bg).child(card)
+        } else {
+            root.absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .bg(theme.scrim)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.apply_settings_edit(SettingsEdit::CloseSettings, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .child(card)
+        };
+        let mut root = root;
+        if self.settings_dialog.font_menu_open && active == SettingsTab::Appearance {
+            // Font dropdown is painted in window coordinates above the whole
+            // dialog (deferred + anchored), viewport-clamped; its full-window
+            // transparent scrim closes only the dropdown on an outside click.
+            for layer in self.settings_font_menu_layers(&view, theme, viewport, cx) {
+                root = root.child(layer);
+            }
         }
-        let scrim = root
-            .absolute()
-            .inset_0()
-            .items_center()
-            .justify_center()
-            .p_4()
-            .bg(theme.scrim)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.apply_settings_edit(SettingsEdit::CloseSettings, window, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            )
-            .child(card);
-
-        Some(scrim)
+        Some(root)
     }
 
     /// Modal keyboard contract.
@@ -4024,34 +4224,29 @@ impl ShellView {
                 let index = self.settings_dialog.language_focus_index;
                 self.apply_settings_edit(SettingsEdit::SetLanguage(index), window, cx);
             }
-            SettingsKeyAction::FontStep(delta) => {
-                // ← / → on the focused font-family selector: dispatch the
-                // neighbouring Host-projected option label through
-                // `update_settings_appearance_font_family`. The next
-                // projection moves `settings_appearance_font_index`; the Shell
-                // never advances the selection locally.
+            SettingsKeyAction::OpenFontMenu => {
+                // Enter / Space (or a click) on the focused font-family
+                // selector opens the searchable dropdown; opening it is local
+                // and never changes the Host-projected selection.
                 let view = self.state().settings.clone();
-                if let Some(next) =
-                    stepped_font_index(view.font_options.len(), view.font_index, delta)
-                {
-                    if let Some(label) = view.font_options.get(next as usize) {
-                        self.apply_settings_edit(
-                            SettingsEdit::FontFamily(label.clone()),
-                            window,
-                            cx,
-                        );
-                    }
+                if !view.font_options.is_empty() && !self.settings_dialog.save_pending {
+                    self.settings_dialog
+                        .open_font_menu(&view.font_options, view.font_index);
+                    cx.notify();
                 } else {
                     cx.notify();
                 }
             }
-            SettingsKeyAction::FontConfirm => {
-                // Enter / Space: re-send the selected Host option (the same
-                // call as clicking its chip), or the first option when the
-                // projected index is unset. No options -> nothing to send.
-                let view = self.state().settings.clone();
-                if let Some(label) = font_confirm_label(&view.font_options, view.font_index) {
-                    let label = label.to_owned();
+            SettingsKeyAction::FontMenuSelect => {
+                // Enter inside the dropdown (or a click on one of its rows):
+                // dispatch the highlighted Host option through the normal
+                // `update_settings_appearance_font_family` edit; the next
+                // projection moves the selected row. Never optimistically
+                // change the host-projected value.
+                if let Some(label) = self.settings_dialog.font_menu_selected_label() {
+                    self.settings_dialog.close_font_menu();
+                    self.settings_dialog
+                        .set_settings_focus(Some(SettingsFocus::FontFamily));
                     self.apply_settings_edit(SettingsEdit::FontFamily(label), window, cx);
                 } else {
                     cx.notify();
@@ -4140,10 +4335,11 @@ impl ShellView {
                 }
             }
             F::FontFamily => {
-                if let Some(label) = font_confirm_label(&view.font_options, view.font_index) {
-                    let label = label.to_owned();
-                    self.apply_settings_edit(SettingsEdit::FontFamily(label), window, cx);
+                if view.font_options.is_empty() || self.settings_dialog.save_pending {
+                    cx.notify();
                 } else {
+                    self.settings_dialog
+                        .open_font_menu(&view.font_options, view.font_index);
                     cx.notify();
                 }
             }
@@ -4208,6 +4404,11 @@ impl ShellView {
             F::McpEnabled => {
                 self.apply_settings_edit(SettingsEdit::McpEnabled(!view.mcp_enabled), window, cx)
             }
+            F::ResidentInTray => self.apply_settings_edit(
+                SettingsEdit::ResidentInTray(!view.resident_in_tray),
+                window,
+                cx,
+            ),
             F::McpListen => self.apply_settings_edit(
                 SettingsEdit::McpListenLan(!view.mcp_listen_lan),
                 window,
@@ -4366,25 +4567,120 @@ fn switch_control(theme: &Theme, on: bool) -> Div {
         }))
 }
 
-fn radio_dot(theme: &Theme, selected: bool) -> Div {
-    let dot = div()
-        .flex_none()
-        .size(px(14.0))
-        .rounded_full()
-        .border_1()
-        .border_color(if selected {
-            theme.accent
-        } else {
-            theme.text_muted
-        })
+/// The one Settings segmented/choice-control style.
+///
+/// * Every choice row keeps the Settings configuration-item layout: label
+///   (13 px) + description (12 px muted) on the left, the control right-
+///   aligned on the same row.
+/// * The control is a segmented track (`control_bg`, 4 px radius, 2 px padding,
+///   2 px gap) with 24 px-high options (`text_xs`, 10 px horizontal padding,
+///   4 px option radius); the track wraps inside 360 px for long Host-projected
+///   option lists (SFTP external editors) and stays on one line otherwise.
+///   Selected = `accent_soft` fill + primary text +
+///   semibold; idle options are secondary text and only tint primary on hover.
+/// * Keyboard focus is one row-level 1 px `focus_ring` border (the same
+///   border the toggle rows use), never per-option borders or radio dots. A
+///   pending keyboard choice (language pending option) gets the neutral
+///   `control_hover_bg` wash instead of the accent selected fill.
+///
+/// Theme mode, language, terminal middle/right click, multi-line paste, wide
+/// lines, SFTP conflict action, SFTP external editor and MCP listen all use
+/// these helpers. Colour accent swatches stay a colour picker.
+fn settings_segmented_track(theme: &Theme) -> Div {
+    div()
         .flex()
+        .flex_row()
+        .flex_wrap()
         .items_center()
-        .justify_center();
-    if selected {
-        dot.child(div().size(px(6.0)).rounded_full().bg(theme.accent))
-    } else {
-        dot
+        .gap_0p5()
+        .flex_none()
+        .max_w(px(360.0))
+        .p(px(2.0))
+        .rounded_md()
+        .bg(theme.control_bg)
+}
+
+/// One option inside a [`settings_segmented_track`].
+fn settings_segment(
+    theme: &Theme,
+    id: SharedString,
+    label: SharedString,
+    selected: bool,
+    highlighted: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::ListItem)
+        .aria_label(label.clone())
+        .aria_selected(selected)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(SETTINGS_SEGMENT_HEIGHT))
+        .px_2p5()
+        .rounded(px(SETTINGS_SEGMENT_RADIUS))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(if selected {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        })
+        .when(selected, |el| {
+            el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(highlighted && !selected, |el| {
+            el.bg(theme.control_hover_bg).text_color(theme.text_primary)
+        })
+        .hover(|style| style.text_color(theme.text_primary))
+        .child(label)
+}
+
+/// Shared row shell for every Settings choice control: the Settings config
+/// item layout (label + description left, control right) with the unified row
+/// focus border.
+fn settings_choice_layout(
+    title: &'static str,
+    description: &'static str,
+    control: impl IntoElement,
+    focused: bool,
+    theme: &Theme,
+) -> Div {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .flex_none()
+        .px_3()
+        .py_2p5()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(theme.text_primary)
+                        .child(settings_tr(title)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(settings_tr(description)),
+                ),
+        )
+        .child(control);
+    if focused {
+        row = row.border_1().border_color(theme.focus_ring);
     }
+    row
 }
 
 /// Read-only key/value row (no hover, no click, no Host call).
@@ -4814,85 +5110,28 @@ impl ShellView {
         selected: i32,
         edit: fn(i32) -> SettingsEdit,
     ) -> Div {
-        let mut track = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_0p5()
-            .flex_none()
-            .p(px(2.0))
-            .rounded_md()
-            .bg(theme.control_bg);
+        let mut track = settings_segmented_track(theme);
         for &(label, index) in options {
             let is_selected = index == selected;
             let label = settings_tr(label);
-            let option = div()
-                .id(SharedString::from(format!("{id}-option-{index}")))
-                .role(Role::ListItem)
-                .aria_label(label)
-                .aria_selected(is_selected)
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(24.0))
-                .px_2p5()
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .text_xs()
-                .text_color(if is_selected {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                })
-                .when(is_selected, |el| {
-                    el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
-                })
-                .hover(|style| style.text_color(theme.text_primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.settings_dialog.set_settings_focus(Some(stop));
-                        this.apply_settings_edit(edit(index), window, cx);
-                    }),
-                )
-                .child(label);
+            let option = settings_segment(
+                theme,
+                SharedString::from(format!("{id}-option-{index}")),
+                SharedString::from(label),
+                is_selected,
+                false,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.settings_dialog.set_settings_focus(Some(stop));
+                    this.apply_settings_edit(edit(index), window, cx);
+                }),
+            );
             track = track.child(option);
         }
-        let mut row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_4()
-            .flex_none()
-            .px_3()
-            .py_2p5()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.text_primary)
-                            .child(settings_tr(title)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(settings_tr(description)),
-                    ),
-            )
-            .child(track);
-        if focus == Some(stop) {
-            row = row.border_1().border_color(theme.focus_ring);
-        }
-        row
+        settings_choice_layout(title, description, track, focus == Some(stop), theme)
     }
 
     /// General → Language: a real segmented control backed by the Host
@@ -4907,89 +5146,35 @@ impl ShellView {
         theme: &Theme,
         cx: &mut Context<ShellView>,
     ) -> Stateful<Div> {
-        let mut track = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_0p5()
-            .flex_none()
-            .p(px(2.0))
-            .rounded_md()
-            .bg(theme.control_bg);
+        let mut track = settings_segmented_track(theme);
         for &(label, index) in language::LANGUAGE_OPTIONS {
             let is_selected = index == selected;
             let is_focused = focused == Some(index);
             let label = settings_tr(label);
-            let option = div()
-                .id(SharedString::from(format!(
-                    "settings-language-option-{index}"
-                )))
-                .role(Role::ListItem)
-                .aria_label(label)
-                .aria_selected(is_selected)
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(24.0))
-                .px_2p5()
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .text_xs()
-                .text_color(if is_selected {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                })
-                .when(is_selected, |el| {
-                    el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(is_focused, |el| {
-                    el.border_1().border_color(theme.focus_ring)
-                })
-                .hover(|style| style.text_color(theme.text_primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.apply_settings_edit(SettingsEdit::SetLanguage(index), window, cx);
-                    }),
-                )
-                .child(label);
+            let option = settings_segment(
+                theme,
+                SharedString::from(format!("settings-language-option-{index}")),
+                SharedString::from(label),
+                is_selected,
+                is_focused,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.apply_settings_edit(SettingsEdit::SetLanguage(index), window, cx);
+                }),
+            );
             track = track.child(option);
         }
-        div()
-            .id("settings-language-row")
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_4()
-            .flex_none()
-            .px_3()
-            .py_2p5()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.text_primary)
-                            .child(settings_tr("Language")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(settings_tr(
-                                "Applies to menus, dialogs and the status bar. Saved by the Host immediately.",
-                            )),
-                    ),
-            )
-            .child(track)
+        settings_choice_layout(
+            "Language",
+            "Applies to menus, dialogs and the status bar. Saved by the Host immediately.",
+            track,
+            focused.is_some(),
+            theme,
+        )
+        .id("settings-language-row")
     }
 
     /// Row with a secondary action button on the right (e.g. Reset defaults).
@@ -5045,27 +5230,27 @@ impl ShellView {
             ))
     }
 
-    /// Selectable terminal font-family row for Settings → Appearance.
+    /// Terminal font-family selector for Settings → Appearance.
     ///
-    /// Every chip is one of the Host-projected `font_options`
-    /// (`settings_appearance_font_options`); the highlighted one is the
-    /// Host-projected `font_index` (`settings_appearance_font_index`).
-    /// Clicking a chip dispatches
-    /// `update_settings_appearance_font_family([label])` and gives the selector
-    /// keyboard focus. While focused, `←` / `→` step through the same Host call
-    /// and `Enter` / `Space` re-send the selected option (handled by
-    /// `route_settings_key`). The highlight is never advanced locally: the
-    /// Host projection moves it. Values are persisted by `Save` together with
-    /// the rest of Appearance, and the built-in fallback paths (system mono
-    /// presets + bundled DejaVu) are the Host's fixed discovery list. The
-    /// adjacent **Browse…** button opens the native `.ttf`/`.otf` picker and
-    /// dispatches the chosen path through the same Host draft action, so a
-    /// custom primary font file becomes the selected (Host-projected) option
-    /// and is validated/persisted by Save.
+    /// The row keeps the Settings config-item layout: label + description on
+    /// the left, a full-width dropdown trigger on the right (current font name
+    /// + chevron), with **Browse…** preserved underneath. Click / `Enter` /
+    /// `Space` open a searchable floating option list (handled by
+    /// `route_settings_key`, painted by the overlay from `font_menu_*` state):
+    /// each option row is 32 px high, the current Host-projected option
+    /// (`settings_appearance_font_index`) is accent-highlighted, and the list
+    /// scrolls. Picking an option dispatches
+    /// `update_settings_appearance_font_family([label])`; the highlight is
+    /// never advanced locally — the Host projection moves it. The adjacent
+    /// **Browse…** button opens the native `.ttf`/`.otf` picker and dispatches
+    /// the chosen path through the same Host draft action. Values are
+    /// persisted by `Save` together with the rest of Appearance.
     fn settings_font_family_row(
         theme: &Theme,
         view: &SettingsView,
         font_focused: bool,
+        font_menu_open: bool,
+        font_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
         browse_enabled: bool,
         focus: Option<SettingsFocus>,
         cx: &mut Context<ShellView>,
@@ -5141,91 +5326,90 @@ impl ShellView {
             );
         }
 
-        let mut chips = div()
-            .id("settings-font-family-options")
+        // Current value: the Host-projected selected option wins; fall back to
+        // the raw Host family text when the projected index is unset. A custom
+        // file path is shown by its file name only (the full path stays the
+        // Host value and is used for search/selection).
+        let raw_family = usize::try_from(view.font_index)
+            .ok()
+            .and_then(|index| view.font_options.get(index))
+            .cloned()
+            .unwrap_or_else(|| view.font_family_text.trim().to_owned());
+        let current_display = if raw_family.is_empty() {
+            settings_tr("Host default").to_owned()
+        } else {
+            font_chip_display_label(&raw_family)
+        };
+        let aria_label = settings_tr("Font family: {name}")
+            .replace("{name}", &current_display)
+            .to_owned();
+        let options_for_open = view.font_options.clone();
+        let selected_index = view.font_index;
+        let current_for_trigger = current_display.clone();
+        let trigger = div()
+            .id("settings-font-family-trigger")
+            .role(Role::ComboBox)
+            .aria_label(SharedString::from(aria_label))
+            .aria_value(SharedString::from(current_display))
+            .aria_expanded(font_menu_open)
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
-            .justify_end()
-            .gap_1()
-            .flex_none()
-            .max_w(px(360.0))
+            .justify_between()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .h(px(30.0))
+            .px_2p5()
             .rounded_md()
-            .p(px(2.0));
-        if font_focused {
-            chips = chips
-                .border_1()
-                .border_color(theme.focus_ring)
-                .bg(theme.control_bg.opacity(0.35));
-        }
-        for (index, label) in view.font_options.iter().enumerate() {
-            let index_i = i32::try_from(index).unwrap_or(i32::MAX);
-            let selected = index_i == view.font_index;
-            // A custom font option is the full Host path; keep the chip
-            // readable by showing only its file name (the full path stays the
-            // Host value and is announced through the chip's aria label).
-            let display_label = font_chip_display_label(label);
-            let label = label.clone();
-            let label_for_click = label.clone();
-            let chip = div()
-                .id(SharedString::from(format!("settings-font-option-{index}")))
-                .role(Role::ListItem)
-                .aria_label(SharedString::from(format!(
-                    "{}: {}",
-                    settings_tr("Font family"),
-                    label
-                )))
-                .aria_selected(selected)
-                .h(px(26.0))
-                .px_2p5()
-                .rounded_md()
-                .border_1()
-                .border_color(if selected { theme.accent } else { theme.border })
-                .bg(if selected {
-                    theme.accent_soft
-                } else {
-                    theme.control_bg
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .max_w(px(220.0))
-                .min_w_0()
-                .truncate()
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if selected {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                })
-                .hover(|style| {
-                    style
-                        .bg(theme.control_hover_bg)
-                        .text_color(theme.text_primary)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
+            .border_1()
+            .border_color(if font_focused || font_menu_open {
+                theme.focus_ring
+            } else {
+                theme.input_border
+            })
+            .bg(theme.input_bg)
+            .cursor_pointer()
+            .hover(|style| style.border_color(theme.focus_ring))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    this.settings_dialog
+                        .set_settings_focus(Some(SettingsFocus::FontFamily));
+                    if !this.settings_dialog.font_menu_open && !this.settings_dialog.save_pending {
                         this.settings_dialog
-                            .set_settings_focus(Some(SettingsFocus::FontFamily));
-                        this.apply_settings_edit(
-                            SettingsEdit::FontFamily(label_for_click.clone()),
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .child(SharedString::from(display_label));
-            chips = chips.child(chip);
-        }
+                            .open_font_menu(&options_for_open, selected_index);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .text_color(theme.text_primary)
+                    .child(SharedString::from(current_for_trigger)),
+            )
+            .child(icons::icon(
+                "chevron-down",
+                icons::ICON_SM,
+                theme.text_secondary,
+            ));
+        // Record the trigger's window-space bounds during prepaint; the popup
+        // anchors just below it and is clamped into the viewport.
+        let anchor = font_anchor;
+        let trigger_probe = div()
+            .flex_none()
+            .w_full()
+            .on_children_prepainted(move |children, _window, _cx| {
+                if let Some(bounds) = children.first() {
+                    *anchor.borrow_mut() = Some(*bounds);
+                }
+            })
+            .child(trigger);
         row.child(
             div()
                 .flex()
@@ -5233,9 +5417,252 @@ impl ShellView {
                 .items_end()
                 .gap_1()
                 .flex_none()
-                .child(chips)
+                .w(px(FONT_MENU_WIDTH))
+                .child(trigger_probe)
                 .child(browse),
         )
+    }
+
+    /// Paint the open Appearance font-family dropdown: a full-window
+    /// transparent click-catcher plus the popup card, both `deferred` +
+    /// `anchored` in window coordinates (`with_priority` above the dialog) so
+    /// the tool-window root inset / body scroll clip cannot shift or cut them.
+    fn settings_font_menu_layers(
+        &self,
+        view: &SettingsView,
+        theme: &Theme,
+        viewport: (f32, f32),
+        cx: &mut Context<ShellView>,
+    ) -> Vec<AnyElement> {
+        let dialog = &self.settings_dialog;
+        let filtered = &dialog.font_menu_filtered;
+        let visible_rows = filtered.len().clamp(1, FONT_MENU_MAX_VISIBLE_ROWS);
+        let list_height = visible_rows as f32 * FONT_MENU_ROW_HEIGHT;
+        let popup_height = FONT_MENU_SEARCH_HEIGHT + list_height + FONT_MENU_PADDING * 2.0;
+        let width = FONT_MENU_WIDTH;
+        let (x, y) = match *dialog.font_menu_anchor.borrow() {
+            Some(anchor) => {
+                let below = anchor.bottom().as_f32() + 4.0;
+                let above = anchor.origin.y.as_f32() - popup_height - 4.0;
+                let preferred_y = if below + popup_height <= viewport.1 - 8.0 || above < 8.0 {
+                    below
+                } else {
+                    above
+                };
+                let preferred_x = anchor.right().as_f32() - width;
+                context_menu_origin((preferred_x, preferred_y), (width, popup_height), viewport)
+            }
+            None => context_menu_origin(
+                ((viewport.0 - width - 8.0).max(8.0), 96.0),
+                (width, popup_height),
+                viewport,
+            ),
+        };
+
+        // Transparent full-window layer behind the popup: any outside click
+        // closes only the dropdown (never Settings or a control behind it) and
+        // is swallowed so nothing leaks to the dialog underneath.
+        let scrim = div()
+            .id("settings-font-menu-scrim")
+            .occlude()
+            .w(px(viewport.0.max(1.0)))
+            .h(px(viewport.1.max(1.0)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    this.settings_dialog.close_font_menu();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    this.settings_dialog.close_font_menu();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    this.settings_dialog.close_font_menu();
+                    cx.notify();
+                }),
+            );
+        let scrim_layer = deferred(anchored().position(point(px(0.0), px(0.0))).child(scrim))
+            .with_priority(10)
+            .into_any_element();
+
+        let query = dialog.font_menu_query.clone();
+        let query_text = if query.is_empty() {
+            settings_tr("Search fonts…").to_owned()
+        } else {
+            query.clone()
+        };
+        let query_color = if query.is_empty() {
+            theme.text_muted
+        } else {
+            theme.text_primary
+        };
+        let search = div()
+            .id("settings-font-menu-search")
+            .role(Role::SearchInput)
+            .aria_label(settings_tr("Search fonts…"))
+            .aria_placeholder(settings_tr("Search fonts…"))
+            .when(!query.is_empty(), |el| {
+                el.aria_value(SharedString::from(query.clone()))
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .h(px(FONT_MENU_SEARCH_HEIGHT))
+            .px_3()
+            .child(icons::icon("search", icons::ICON_SM, theme.text_muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .text_color(query_color)
+                    .child(SharedString::from(query_text)),
+            );
+
+        let mut list = div()
+            .id("settings-font-menu-list")
+            .role(Role::ListBox)
+            .aria_label(settings_tr("Font family options"))
+            .flex()
+            .flex_col()
+            .w_full()
+            .flex_none()
+            .h(px(list_height))
+            .overflow_y_scroll()
+            .track_scroll(&dialog.font_menu_scroll);
+        if filtered.is_empty() {
+            list = list.child(
+                div()
+                    .id("settings-font-menu-empty")
+                    .role(Role::Label)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w_full()
+                    .h(px(FONT_MENU_ROW_HEIGHT))
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(settings_tr("No matching fonts")),
+            );
+        } else {
+            for &option_index in filtered {
+                let Some(label) = view.font_options.get(option_index).cloned() else {
+                    continue;
+                };
+                let selected = i32::try_from(option_index)
+                    .map(|index| index == view.font_index)
+                    .unwrap_or(false);
+                let highlighted = dialog.font_menu_highlight == Some(option_index);
+                let display_label = font_chip_display_label(&label);
+                let label_for_click = label.clone();
+                let option = div()
+                    .id(SharedString::from(format!(
+                        "settings-font-option-{option_index}"
+                    )))
+                    .role(Role::ListBoxOption)
+                    .aria_label(SharedString::from(label.clone()))
+                    .aria_selected(selected)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .w_full()
+                    .h(px(FONT_MENU_ROW_HEIGHT))
+                    .flex_none()
+                    .px_3()
+                    .cursor_pointer()
+                    .text_size(px(13.0))
+                    .text_color(if selected {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    })
+                    .when(selected, |el| {
+                        el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(highlighted && !selected, |el| {
+                        el.bg(theme.menu_hover_bg).text_color(theme.text_primary)
+                    })
+                    .when(highlighted, |el| {
+                        el.border_1().border_color(theme.focus_ring)
+                    })
+                    .hover(|style| style.bg(theme.menu_hover_bg).text_color(theme.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            cx.stop_propagation();
+                            this.settings_dialog.close_font_menu();
+                            this.settings_dialog
+                                .set_settings_focus(Some(SettingsFocus::FontFamily));
+                            this.apply_settings_edit(
+                                SettingsEdit::FontFamily(label_for_click.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(display_label)),
+                    )
+                    .when(selected, |el| {
+                        el.child(icons::icon("check", icons::ICON_SM, theme.accent))
+                    });
+                list = list.child(option);
+            }
+        }
+
+        let popup = div()
+            .id("settings-font-menu")
+            .occlude()
+            .flex()
+            .flex_col()
+            .w(px(width))
+            .h(px(popup_height))
+            .pt(px(FONT_MENU_PADDING))
+            .pb(px(FONT_MENU_PADDING))
+            .rounded_md()
+            .border_1()
+            .border_color(theme.menu_border)
+            .bg(theme.menu_bg)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .child(search)
+            .child(list);
+        let popup_layer = deferred(anchored().position(point(px(x), px(y))).child(popup))
+            .with_priority(11)
+            .into_any_element();
+
+        vec![scrim_layer, popup_layer]
     }
 
     /// Square icon stepper button. `edit == None` renders a disabled control
@@ -5480,6 +5907,8 @@ impl ShellView {
         view: &SettingsView,
         styles_focused: bool,
         font_focused: bool,
+        font_menu_open: bool,
+        font_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
         font_browse_busy: bool,
         save_pending: bool,
         font_pick_error: Option<&str>,
@@ -5820,8 +6249,8 @@ impl ShellView {
                     )),
             );
 
-        // Backup chip: like the custom-primary chips, a long absolute path is
-        // shown by its file name only so the row layout stays readable. The
+        // Backup value: like a custom primary font option, a long absolute path
+        // is shown by its file name only so the row layout stays readable. The
         // full path remains the Host value and is announced through the aria
         // label (and is what Save persists).
         let backup_path = view.backup_font_text.trim().to_owned();
@@ -5925,6 +6354,8 @@ impl ShellView {
             theme,
             view,
             font_focused,
+            font_menu_open,
+            font_anchor,
             font_browse_enabled,
             focus,
             cx,
@@ -6266,31 +6697,32 @@ impl ShellView {
         // External editor: options come from the Host projection; the selected
         // index is sent straight back (never guessed from the label).
         let mut editor_group = settings_group(theme);
-        editor_group = editor_group.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .flex_none()
-                .px_3()
-                .py_2p5()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(theme.text_primary)
-                        .child(settings_tr("External editor")),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(settings_tr(
-                            "Editor opened for remote files. Options are reported by the Host.",
-                        )),
-                ),
-        );
         let options = view.sftp_editor_options.clone();
         if options.is_empty() {
+            // Same label/description header, then the honest empty state.
+            editor_group = editor_group.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .flex_none()
+                    .px_3()
+                    .py_2p5()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_primary)
+                            .child(settings_tr("External editor")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(settings_tr(
+                                "Editor opened for remote files. Options are reported by the Host.",
+                            )),
+                    ),
+            );
             editor_group =
                 editor_group
                     .child(settings_divider(theme))
@@ -6301,57 +6733,46 @@ impl ShellView {
                         theme,
                     ));
         } else {
+            // Same Settings choice row style as the static choice rows: label
+            // + description left, a right-aligned segmented control right. The
+            // individual option focus stops (`SftpEditor(index)`) are kept, so
+            // Tab order and Host index dispatch are unchanged.
+            let mut track = settings_segmented_track(theme);
+            let mut any_focused = false;
             for (index, label) in options.iter().enumerate() {
                 let index_i = i32::try_from(index).unwrap_or(i32::MAX);
                 let selected = index_i == view.sftp_editor_index;
                 let option_focused = focus == Some(SettingsFocus::SftpEditor(index));
-                let label = label.clone();
-                let option = div()
-                    .id(SharedString::from(format!("settings-sftp-editor-{index}")))
-                    .role(Role::ListItem)
-                    .aria_label(SharedString::from(label.clone()))
-                    .aria_selected(selected)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .flex_none()
-                    .px_3()
-                    .py_2()
-                    .when(option_focused, |el| {
-                        el.border_1().border_color(theme.focus_ring)
-                    })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.settings_dialog
-                                .set_settings_focus(Some(SettingsFocus::SftpEditor(index)));
-                            this.apply_settings_edit(
-                                SettingsEdit::SftpExternalEditor(index_i),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .child(radio_dot(theme, selected))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.0))
-                            .text_color(if selected {
-                                theme.text_primary
-                            } else {
-                                theme.text_secondary
-                            })
-                            .child(SharedString::from(label)),
-                    );
-                editor_group = editor_group.child(settings_divider(theme)).child(option);
+                any_focused |= option_focused;
+                let option = settings_segment(
+                    theme,
+                    SharedString::from(format!("settings-sftp-editor-{index}")),
+                    SharedString::from(label.clone()),
+                    selected,
+                    option_focused,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.settings_dialog
+                            .set_settings_focus(Some(SettingsFocus::SftpEditor(index)));
+                        this.apply_settings_edit(
+                            SettingsEdit::SftpExternalEditor(index_i),
+                            window,
+                            cx,
+                        );
+                    }),
+                );
+                track = track.child(option);
             }
+            editor_group = editor_group.child(settings_choice_layout(
+                "External editor",
+                "Editor opened for remote files. Options are reported by the Host.",
+                track,
+                any_focused,
+                theme,
+            ));
         }
         if view.sftp_editor_custom_visible {
             let path = if view.sftp_editor_path_text.trim().is_empty() {
@@ -6585,6 +7006,20 @@ impl ShellView {
             cx,
             move |this, window, cx| {
                 this.apply_settings_edit(SettingsEdit::McpEnabled(!enabled), window, cx);
+            },
+        ));
+        let resident = view.resident_in_tray;
+        server = server.child(Self::settings_toggle_row(
+            "settings-resident-in-tray",
+            "Keep running in the tray after closing windows",
+            "Close all windows and keep the Host and an enabled MCP endpoint running in the background. Reopen or quit from the tray. MCP does not run when it is disabled.",
+            resident,
+            SettingsFocus::ResidentInTray,
+            focus,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.apply_settings_edit(SettingsEdit::ResidentInTray(!resident), window, cx);
             },
         ));
         server = server.child(settings_divider(theme));
@@ -7372,6 +7807,7 @@ mod tests {
         p.settings_security_known_hosts_count = 3;
         p.settings_security_private_keys_count = 2;
         p.settings_security_proxies_count = 1;
+        p.settings_resident_in_tray = true;
         p.settings_mcp_enabled = true;
         p.settings_mcp_port_text = "18765".to_owned();
         p.settings_mcp_listen_lan = true;
@@ -7382,7 +7818,7 @@ mod tests {
         p.settings_mcp_status_text = "ready".to_owned();
         p.settings_mcp_boundaries_text = "0.0.0.0:18765".to_owned();
         p.settings_mcp_host_config_text =
-            "{\n  \"mcpServers\": {\n    \"gterm\": {\n      \"url\": \"http://127.0.0.1:18765/mcp\"\n    }\n  }\n}"
+            "{\n  \"mcpServers\": {\n    \"gterm\": {\n      \"url\": \"http://0.0.0.0:18765/mcp\"\n    }\n  }\n}"
                 .to_owned();
         p
     }
@@ -7509,6 +7945,8 @@ mod tests {
         assert_eq!(view.known_hosts_count, 3);
         assert_eq!(view.private_keys_count, 2);
         assert_eq!(view.proxies_count, 1);
+        // 常驻托盘（Windows），与 MCP 开关独立。
+        assert!(view.resident_in_tray);
         // MCP.
         assert!(view.mcp_enabled);
         assert_eq!(view.mcp_port_text, "18765");
@@ -7520,9 +7958,44 @@ mod tests {
         assert_eq!(view.mcp_status_text, "ready");
         assert_eq!(view.mcp_boundaries_text, "0.0.0.0:18765");
         assert!(view.mcp_host_config_text.contains("\"mcpServers\""));
+        assert!(view
+            .mcp_host_config_text
+            .contains("http://0.0.0.0:18765/mcp"));
         // Advanced drafts.
         assert_eq!(view.scrollback_lines(), Some(10_000));
         assert_eq!(view.scrollback_max_cells(), Some(2_000_000));
+    }
+
+    #[test]
+    fn resident_in_tray_is_independent_of_mcp_and_dispatches_set_resident_in_tray() {
+        // 常驻开启、MCP 关闭：两个开关各自映射，互不推导。
+        let mut projection = ShellProjection::default();
+        projection.settings_resident_in_tray = true;
+        projection.settings_mcp_enabled = false;
+        let view = SettingsView::from_projection(&projection);
+        assert!(view.resident_in_tray);
+        assert!(!view.mcp_enabled);
+
+        // 旧 Host 投影缺字段：常驻与 MCP 都是关闭（serde default）。
+        let empty = SettingsView::from_projection(&ShellProjection::default());
+        assert!(!empty.resident_in_tray);
+        assert!(!empty.mcp_enabled);
+
+        // 开关直接立即发 Host UiCall，不属于 Save draft。
+        assert_eq!(
+            SettingsEdit::ResidentInTray(true).to_action(),
+            ShellAction::HostUiCall {
+                method: "set_resident_in_tray",
+                args: vec![HostArg::Bool(true)],
+            }
+        );
+        assert_eq!(
+            SettingsEdit::ResidentInTray(false).to_action(),
+            ShellAction::HostUiCall {
+                method: "set_resident_in_tray",
+                args: vec![HostArg::Bool(false)],
+            }
+        );
     }
 
     #[test]
@@ -8005,6 +8478,11 @@ mod tests {
             (
                 SettingsEdit::McpEnabled(true),
                 "set_mcp_enabled",
+                vec![Bool(true)],
+            ),
+            (
+                SettingsEdit::ResidentInTray(true),
+                "set_resident_in_tray",
                 vec![Bool(true)],
             ),
             (
@@ -8545,12 +9023,12 @@ mod tests {
         );
         assert_eq!(dialog.tab, SettingsTab::Mcp);
 
-        // Tab walks the MCP section in visual order: Enable → Listen → Port →
-        // Apply → Edit key → Generate key → View user → Control user →
-        // Auto-approve → Close → Save → Enable.
+        // Tab walks the MCP section in visual order: Enable → Resident in tray
+        // → Listen → Port → Apply → Edit key → Generate key → View user →
+        // Control user → Auto-approve → Close → Save → Enable.
         dialog.observe_view(&view);
         let mut forward = Vec::new();
-        for _ in 0..11 {
+        for _ in 0..12 {
             assert_eq!(
                 route_settings_key(&mut dialog, &plain_key("tab", None)),
                 SettingsKeyAction::None
@@ -8561,6 +9039,7 @@ mod tests {
             forward,
             vec![
                 Some(SettingsFocus::McpEnabled),
+                Some(SettingsFocus::ResidentInTray),
                 Some(SettingsFocus::McpListen),
                 Some(SettingsFocus::McpPort),
                 Some(SettingsFocus::McpPortApply),
@@ -9781,6 +10260,7 @@ mod tests {
             stops_for(SettingsTab::Mcp, &view, false),
             vec![
                 McpEnabled,
+                ResidentInTray,
                 McpListen,
                 McpPort,
                 McpPortApply,
@@ -9802,6 +10282,7 @@ mod tests {
             stops_for(SettingsTab::Mcp, &disabled, false),
             vec![
                 McpEnabled,
+                ResidentInTray,
                 McpListen,
                 McpPort,
                 McpPortApply,
@@ -9832,8 +10313,15 @@ mod tests {
         dialog.observe_view(&view);
         let stops = settings_focus_stops(&dialog, &view);
         assert_eq!(
-            &stops[..5],
-            &[McpEnabled, McpListen, McpPort, McpPortApply, McpApiKey]
+            &stops[..6],
+            &[
+                McpEnabled,
+                ResidentInTray,
+                McpListen,
+                McpPort,
+                McpPortApply,
+                McpApiKey
+            ]
         );
         assert!(stops.contains(&McpSaveKey));
         assert!(stops.contains(&McpCancelKey));
@@ -9949,7 +10437,7 @@ mod tests {
         assert!(dialog.appearance_font_focus);
         assert_eq!(
             route_settings_key(&mut dialog, &plain_key("space", Some(" "))),
-            SettingsKeyAction::FontConfirm
+            SettingsKeyAction::OpenFontMenu
         );
         // Section changes clear both the generalized ring and legacy flags.
         dialog.select_tab(SettingsTab::Terminal);
@@ -9996,47 +10484,153 @@ mod appearance_font_reduce_motion_tests {
     }
 
     #[test]
-    fn font_family_option_step_wraps_and_tolerates_unset_host_index() {
-        assert_eq!(stepped_font_index(0, 0, 1), None);
-        assert_eq!(stepped_font_index(1, 0, 1), None);
-        assert_eq!(stepped_font_index(1, 0, -1), None);
-        // Forward / backward wrap around the Host-provided list.
-        assert_eq!(stepped_font_index(3, 0, 1), Some(1));
-        assert_eq!(stepped_font_index(3, 1, 1), Some(2));
-        assert_eq!(stepped_font_index(3, 2, 1), Some(0));
-        assert_eq!(stepped_font_index(3, 0, -1), Some(2));
-        assert_eq!(stepped_font_index(3, 2, -1), Some(1));
-        // `-1` (unset) / out-of-range Host indexes step from the first option,
-        // mirroring `SettingsAppearanceDraft::font_index`'s fallback.
-        assert_eq!(stepped_font_index(3, -1, 1), Some(1));
-        assert_eq!(stepped_font_index(3, 99, 1), Some(1));
-        assert_eq!(stepped_font_index(3, 99, -1), Some(2));
-        // Unsolicited deltas never dispatch.
-        assert_eq!(stepped_font_index(3, 1, 0), None);
-        assert_eq!(stepped_font_index(3, 1, 2), None);
-        assert_eq!(stepped_font_index(3, 1, -2), None);
-    }
-
-    #[test]
-    fn font_family_confirm_label_prefers_host_index_then_first_option() {
+    fn font_family_dropdown_filters_and_highlights_host_options() {
         let options = vec![
             "Cascadia Mono".to_owned(),
             "Consolas".to_owned(),
             "DejaVu Sans Mono".to_owned(),
         ];
+        // Empty query keeps every Host option in order; the projected index is
+        // the initial highlight, falling back to the first option when unset /
+        // out of range. This is highlight state only, never a selection.
+        let mut dialog = SettingsDialogState::default();
+        dialog.open = true;
+        dialog.tab = SettingsTab::Appearance;
+        dialog.open_font_menu(&options, 1);
+        assert!(dialog.font_menu_open);
+        assert_eq!(dialog.font_menu_filtered, vec![0, 1, 2]);
+        assert_eq!(dialog.font_menu_highlight, Some(1));
         assert_eq!(
-            font_confirm_label(&options, 1),
-            Some("Consolas"),
-            "Enter / Space re-sends the projected selection"
+            dialog.font_menu_selected_label().as_deref(),
+            Some("Consolas")
+        );
+        dialog.open_font_menu(&options, -1);
+        assert_eq!(dialog.font_menu_highlight, Some(0));
+        dialog.open_font_menu(&options, 99);
+        assert_eq!(dialog.font_menu_highlight, Some(0));
+
+        // Case-insensitive substring search over the display/full label.
+        dialog.set_font_menu_query("mono".to_owned());
+        assert_eq!(dialog.font_menu_filtered, vec![0, 2]);
+        assert_eq!(dialog.font_menu_highlight, Some(0));
+        dialog.step_font_menu_highlight(1);
+        assert_eq!(dialog.font_menu_highlight, Some(2));
+        dialog.step_font_menu_highlight(1);
+        assert_eq!(dialog.font_menu_highlight, Some(0), "highlight wraps");
+        dialog.append_font_menu_query(" ");
+        assert_eq!(dialog.font_menu_query, "mono ");
+        dialog.set_font_menu_query("cons".to_owned());
+        assert_eq!(dialog.font_menu_filtered, vec![1]);
+        assert_eq!(
+            dialog.font_menu_selected_label().as_deref(),
+            Some("Consolas")
+        );
+        dialog.set_font_menu_query("nothing".to_owned());
+        assert!(dialog.font_menu_filtered.is_empty());
+        assert_eq!(dialog.font_menu_highlight, None);
+        assert_eq!(dialog.font_menu_selected_label(), None);
+        dialog.backspace_font_menu_query();
+        assert_eq!(dialog.font_menu_query, "nothin");
+        dialog.close_font_menu();
+        assert!(!dialog.font_menu_open);
+        assert!(dialog.font_menu_query.is_empty());
+        assert_eq!(dialog.font_menu_highlight, None);
+
+        // A custom font's absolute path stays the Host value but displays and
+        // searches by its file name.
+        let custom = vec!["C:\\Users\\me\\Fonts\\My Mono.otf".to_owned()];
+        dialog.open_font_menu(&custom, 0);
+        dialog.set_font_menu_query("my mono".to_owned());
+        assert_eq!(dialog.font_menu_filtered, vec![0]);
+        dialog.set_font_menu_query("users".to_owned());
+        assert_eq!(
+            dialog.font_menu_filtered,
+            vec![0],
+            "search also matches the full Host path"
+        );
+    }
+
+    #[test]
+    fn font_family_dropdown_keyboard_owns_escape_arrows_text_and_enter() {
+        let options = vec![
+            "Cascadia Mono".to_owned(),
+            "Consolas".to_owned(),
+            "DejaVu Sans Mono".to_owned(),
+        ];
+        let mut dialog = SettingsDialogState::default();
+        dialog.open = true;
+        dialog.tab = SettingsTab::Appearance;
+        dialog.observe_view(&SettingsView {
+            loaded: true,
+            font_options: options.clone(),
+            font_index: 1,
+            ..SettingsView::default()
+        });
+        dialog.set_settings_focus(Some(SettingsFocus::FontFamily));
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("enter", None)),
+            SettingsKeyAction::OpenFontMenu
+        );
+        dialog.open_font_menu(&options, 1);
+        // Up/Down only move the dropdown highlight (no tab switch, no local
+        // selection, focus stays on the selector stop).
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("down", None)),
+            SettingsKeyAction::None
+        );
+        assert_eq!(dialog.font_menu_highlight, Some(2));
+        assert_eq!(dialog.tab, SettingsTab::Appearance);
+        assert!(dialog.appearance_font_focus);
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("up", None)),
+            SettingsKeyAction::None
+        );
+        assert_eq!(dialog.font_menu_highlight, Some(1));
+        // Typing filters the list; Backspace removes one search character.
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("c", Some("c"))),
+            SettingsKeyAction::None
+        );
+        assert_eq!(dialog.font_menu_query, "c");
+        assert_eq!(dialog.font_menu_filtered, vec![0, 1]);
+        assert_eq!(dialog.font_menu_highlight, Some(0));
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("backspace", None)),
+            SettingsKeyAction::None
+        );
+        assert_eq!(dialog.font_menu_query, "");
+        assert_eq!(dialog.font_menu_filtered, vec![0, 1, 2]);
+        // Enter dispatches the highlighted option; the Shell waits for the Host
+        // projection to move the selected value.
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("enter", None)),
+            SettingsKeyAction::FontMenuSelect
         );
         assert_eq!(
-            font_confirm_label(&options, -1),
-            Some("Cascadia Mono"),
-            "unset Host index falls back to the first option"
+            dialog.font_menu_selected_label().as_deref(),
+            Some("Cascadia Mono")
         );
-        assert_eq!(font_confirm_label(&options, 99), Some("Cascadia Mono"));
-        assert_eq!(font_confirm_label(&options, -7), Some("Cascadia Mono"));
-        assert_eq!(font_confirm_label(&[], 0), None);
+        // Esc closes only the dropdown; Settings stays open and the selector
+        // keeps its focus (a second Esc closes Settings).
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("escape", None)),
+            SettingsKeyAction::None
+        );
+        assert!(!dialog.font_menu_open);
+        assert!(dialog.open);
+        assert_eq!(dialog.focus, Some(SettingsFocus::FontFamily));
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("escape", None)),
+            SettingsKeyAction::Close
+        );
+        // With the dropdown open, Tab closes it and moves the focus ring on.
+        dialog.open_font_menu(&options, 1);
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("tab", None)),
+            SettingsKeyAction::None
+        );
+        assert!(!dialog.font_menu_open);
+        assert_eq!(dialog.focus, Some(SettingsFocus::FontBrowse));
     }
 
     #[test]
@@ -10065,21 +10659,20 @@ mod appearance_font_reduce_motion_tests {
         assert!(!dialog.appearance_styles_focus);
         assert!(dialog.appearance_font_focus);
 
-        // ← / → emit a Host-backed step (the Shell maps the delta to
-        // `update_settings_appearance_font_family` with the projected option);
-        // they never switch Settings sections while the selector is focused.
-        for (key, delta) in [
-            ("left", -1),
-            ("arrowleft", -1),
-            ("arrow_left", -1),
-            ("right", 1),
-            ("arrowright", 1),
-            ("arrow_right", 1),
+        // ← / → are swallowed while the closed selector is focused: they never
+        // step a Host option any more and never switch Settings sections.
+        for key in [
+            "left",
+            "arrowleft",
+            "arrow_left",
+            "right",
+            "arrowright",
+            "arrow_right",
         ] {
             assert_eq!(
                 route_settings_key(&mut dialog, &plain_key(key, None)),
-                SettingsKeyAction::FontStep(delta),
-                "{key} steps the font-family option"
+                SettingsKeyAction::None,
+                "{key} is consumed by the focused selector"
             );
             assert_eq!(dialog.tab, SettingsTab::Appearance, "{key} moved the tab");
             assert!(
@@ -10087,12 +10680,17 @@ mod appearance_font_reduce_motion_tests {
                 "{key} dropped the selector focus"
             );
         }
-        // Enter / Return / Space re-send the projected selection to the Host.
+        // Enter / Return / Space open the searchable dropdown; no Host value
+        // changes until the user picks an option.
         for (key, ch) in [("enter", None), ("return", None), ("space", Some(" "))] {
             assert_eq!(
                 route_settings_key(&mut dialog, &plain_key(key, ch)),
-                SettingsKeyAction::FontConfirm,
-                "{key} confirms the selected option"
+                SettingsKeyAction::OpenFontMenu,
+                "{key} opens the font-family dropdown"
+            );
+            assert!(
+                !dialog.font_menu_open,
+                "{key} only routes; Shell opens the menu"
             );
         }
         // Up / Down / printable keys / command chords are swallowed while the
@@ -10202,9 +10800,15 @@ mod appearance_font_reduce_motion_tests {
         dialog.appearance_font_focus = true;
         assert_eq!(
             route_settings_key(&mut dialog, &plain_key("right", None)),
-            SettingsKeyAction::FontStep(1),
-            "routing itself is pure; apply_settings_edit guards the dispatch"
+            SettingsKeyAction::None,
+            "the closed selector no longer steps a Host option"
         );
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("enter", None)),
+            SettingsKeyAction::OpenFontMenu,
+            "routing itself is pure; the Shell handler guards opening while saving"
+        );
+        assert!(!dialog.font_menu_open);
         dialog.appearance_font_focus = false;
         assert_eq!(
             route_settings_key(&mut dialog, &plain_key("enter", None)),

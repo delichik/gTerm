@@ -158,6 +158,45 @@ fn reduce_motion_setting_persists_to_the_config_file() {
 }
 
 #[test]
+fn resident_in_tray_setting_persists_without_enabling_mcp() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    assert!(!runtime.config_document.ui.resident_in_tray);
+    assert!(!runtime.resident_in_tray());
+    assert!(!runtime.projection().settings_resident_in_tray);
+
+    let resident = runtime
+        .set_resident_in_tray(true)
+        .expect("save resident in tray");
+    assert!(runtime.config_document.ui.resident_in_tray);
+    assert!(runtime.resident_in_tray());
+    assert!(resident.settings_resident_in_tray);
+    // 常驻不会顺手启用 MCP，也不会改 mcp_enabled。
+    assert!(!resident.settings_mcp_enabled);
+    assert!(!runtime.config_document.ui.mcp_enabled);
+    assert!(!runtime.mcp_enabled());
+    let toml = fs::read_to_string(temp.path().join("config.toml")).expect("read config");
+    assert!(toml.contains("resident_in_tray = true"), "{toml}");
+    assert!(toml.contains("mcp_enabled = false"), "{toml}");
+
+    let reloaded =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("reloaded runtime");
+    assert!(reloaded.config_document.ui.resident_in_tray);
+    assert!(reloaded.projection().settings_resident_in_tray);
+    assert!(!reloaded.mcp_enabled());
+
+    let mut runtime = reloaded;
+    let ordinary = runtime
+        .set_resident_in_tray(false)
+        .expect("stop resident in tray");
+    assert!(!ordinary.settings_resident_in_tray);
+    assert!(!runtime.resident_in_tray());
+    let toml = fs::read_to_string(temp.path().join("config.toml")).expect("read config");
+    assert!(toml.contains("resident_in_tray = false"), "{toml}");
+}
+
+#[test]
 fn status_kind_expires_when_text_is_overwritten() {
     let temp = tempdir().expect("tempdir");
     let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");

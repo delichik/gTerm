@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use yshell_config::{
     AccentColor, AppearanceMode, ColorTheme, ConfigDocument, ConfigWarning, FolderProfile,
@@ -1502,16 +1503,6 @@ impl SettingsAppearanceDraft {
         lookup_scheme_palette(Some(&self.color_scheme), catalog)
     }
 
-    pub(crate) fn font_selection(&self) -> FontSelection {
-        FontSelection {
-            primary: primary_font_from_name(&self.font_family),
-            fallback_files: normalize_backup_font(&self.backup_font_text)
-                .map(PathBuf::from)
-                .into_iter()
-                .collect(),
-        }
-    }
-
     /// Parsed font size, or `None` when the text is empty/invalid.
     pub(crate) fn font_size(&self) -> Option<u16> {
         let value = self.font_size_text.trim().parse::<u16>().ok()?;
@@ -2157,7 +2148,9 @@ impl AppRuntime {
     /// Parity with the live terminal (TERM-2):
     /// * the window's real scale factor is applied, so cell metrics and glyphs
     ///   are rasterized at `font_size * scale_factor` physical pixels;
-    /// * the profile's resolved font size is used as-is (no preview-only clamp);
+    /// * previews always use the **default** terminal typography (bundled
+    ///   default font family at `DEFAULT_FONT_SIZE`), independent of the
+    ///   user's/draft's font family and size, so the sample stays readable;
     /// * the grid is floored into [`PREVIEW_AREA_PX`] (shared with the Session
     ///   Editor preview), so a font that does not fit yields fewer rows/columns
     ///   instead of a stretched bitmap.
@@ -2166,8 +2159,7 @@ impl AppRuntime {
             return None;
         }
         let palette = self.settings_appearance_palette();
-        let font = self.settings_appearance.font_selection();
-        let font_size = resolve_font_size(self.settings_appearance.font_size());
+        let (font, font_size) = preview_terminal_font();
         Some(self.settings_preview_renderer.render(
             palette,
             font,
@@ -2189,9 +2181,10 @@ impl AppRuntime {
     /// future theme manager, TERM-1):
     /// * the current editor draft is resolved exactly like saving would resolve
     ///   it (inherit → parent, explicit → draft value), so the preview follows
-    ///   the combo/font choices immediately;
-    /// * the real window DPR is applied and the profile font size is used
-    ///   as-is (no preview-only 8–20 clamp);
+    ///   the combo/colour choices immediately;
+    /// * the real window DPR is applied, and the preview always renders with
+    ///   the default terminal font family and `DEFAULT_FONT_SIZE`, so a small
+    ///   draft size or custom font never shrinks the sample;
     /// * the grid is floored into [`PREVIEW_AREA_PX`] — the *same* bitmap area
     ///   as the Settings preview, so both surfaces show an identical grid;
     /// * the localized + CJK sample, block cursor and selection decorations
@@ -2205,11 +2198,11 @@ impl AppRuntime {
         }
         let resolved = self.editor_theme_resolved_terminal();
         let palette = resolve_palette(&resolved, &self.theme_catalog);
-        let (font, _rejected) = resolve_font(&resolved);
+        let (font, font_size) = preview_terminal_font();
         Some(self.editor_preview_renderer.render(
             palette,
             font,
-            resolve_font_size(resolved.font_size),
+            font_size,
             self.ui_scale_factor(),
             PREVIEW_AREA_PX,
             self.ui_language(),
@@ -2220,24 +2213,34 @@ impl AppRuntime {
     ///
     /// Returns `None` while the modal page is closed. The palette comes from the
     /// editor draft while a theme is being edited (so color-picker changes show
-    /// immediately) and from the selected row otherwise. The font stack/font
-    /// size come from the persisted global terminal profile, because fonts stay
+    /// immediately) and from the selected row otherwise. Like the other live
+    /// previews, the sample uses the default terminal font and size: fonts stay
     /// in Settings while the manager only owns color themes.
     pub(crate) fn theme_manager_preview_frame(&self) -> Option<TerminalFrame> {
         if !self.theme_manager_visible {
             return None;
         }
-        let profile = &self.config_document.terminal;
-        let (font, _rejected) = resolve_font(profile);
+        let (font, font_size) = preview_terminal_font();
         Some(self.theme_manager_preview_renderer.render(
             self.theme_manager_palette(),
             font,
-            resolve_font_size(profile.font_size),
+            font_size,
             self.ui_scale_factor(),
             THEME_MANAGER_PREVIEW_AREA_PX,
             self.ui_language(),
         ))
     }
+}
+
+/// Terminal typography shared by every live preview surface (Settings
+/// Appearance, Session Editor Terminal Style, and Theme Manager): the default
+/// profile font (bundled default mono, no user custom faces) at the default
+/// font size. User/draft font edits only affect the real terminal; previews
+/// stay readable instead of inheriting a tiny draft size or an odd custom face.
+fn preview_terminal_font() -> (FontSelection, f32) {
+    static DEFAULT_FONT: OnceLock<FontSelection> = OnceLock::new();
+    let font = DEFAULT_FONT.get_or_init(|| resolve_font(&TerminalProfile::default()).0);
+    (font.clone(), resolve_font_size(None))
 }
 
 // ---------------------------------------------------------------------------

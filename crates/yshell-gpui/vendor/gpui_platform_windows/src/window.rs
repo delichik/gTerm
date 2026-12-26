@@ -52,6 +52,11 @@ pub struct WindowsWindowState {
     pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
     pub border_offset: WindowBorderOffset,
     pub appearance: Cell<WindowAppearance>,
+    /// Explicit titlebar light/dark override chosen by the application
+    /// (`PlatformWindow::set_titlebar_dark_mode`). `None` lets the titlebar
+    /// follow the OS appearance. Kept separate from `appearance`, which always
+    /// reports the OS value.
+    pub titlebar_appearance: Cell<Option<WindowAppearance>>,
     pub background_appearance: Cell<WindowBackgroundAppearance>,
     pub scale_factor: Cell<f32>,
     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
@@ -168,6 +173,7 @@ impl WindowsWindowState {
             fullscreen_restore_bounds: Cell::new(fullscreen_restore_bounds),
             border_offset,
             appearance: Cell::new(appearance),
+            titlebar_appearance: Cell::new(None),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
@@ -753,6 +759,16 @@ impl PlatformWindow for WindowsWindow {
 
     fn appearance(&self) -> WindowAppearance {
         self.state.appearance.get()
+    }
+
+    fn set_titlebar_dark_mode(&self, dark: bool) {
+        let appearance = if dark {
+            WindowAppearance::Dark
+        } else {
+            WindowAppearance::Light
+        };
+        self.state.titlebar_appearance.set(Some(appearance));
+        configure_dwm_dark_mode(self.inner.hwnd, appearance);
     }
 
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {

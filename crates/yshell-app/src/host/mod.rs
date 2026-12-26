@@ -18,6 +18,7 @@ pub mod shell_inbox;
 pub mod shell_ipc;
 pub mod shell_jobs;
 pub mod spawn;
+pub mod tray;
 
 #[allow(unused_imports)]
 pub use api::{HostCommand, HostEvent, ProcessRole};

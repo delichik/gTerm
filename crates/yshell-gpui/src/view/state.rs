@@ -1648,6 +1648,14 @@ pub struct ShellState {
     /// splitters. Mapped from the Host projection in `state_from_projection`;
     /// nothing here is locally invented (see `view::split_workspace`).
     pub split: SplitWorkspaceState,
+    /// Host-projected: AI currently holds the MCP control lock
+    /// (`mcp_controlling`). Drives the status-bar "AI controlling — Exit" chip
+    /// and the terminal-workspace control glow.
+    pub mcp_controlling: bool,
+    /// Host-projected: an MCP `request_control` is waiting for the user
+    /// (`mcp_consent_visible`). Drives the modal consent dialog; the Host is
+    /// authoritative and keeps this true until the dialog is resolved.
+    pub mcp_consent_visible: bool,
     pub status: StatusInfo,
     /// Host-projected terminal middle-click action index
     /// (`settings_terminal_middle_click_index`): `0` paste, `1` do nothing.
@@ -1676,6 +1684,19 @@ pub struct ShellState {
     pub right_dock_width: f32,
     /// Bottom dock height in px (from Host layout; default [`metrics::BOTTOM_DOCK_H`]).
     pub bottom_dock_height: f32,
+    /// Left column vertical split ratio: LeftTop share (0.20..0.80) from the
+    /// Host `layout.left_split_ratio`.
+    pub left_split_ratio: f32,
+    /// Right column vertical split ratio: RightTop share (0.20..0.80).
+    pub right_split_ratio: f32,
+    /// Bottom row horizontal split ratio: BottomLeft share (0.20..0.80).
+    pub bottom_split_ratio: f32,
+    /// Host-computed effective left dock width (0 when the Host collapses the
+    /// side). Used only to map the bottom split drag pointer to the Host's
+    /// content-area coordinates.
+    pub left_effective_width: f32,
+    /// Host-computed effective right dock width (0 when collapsed).
+    pub right_effective_width: f32,
 }
 
 impl Default for ShellState {
@@ -1711,6 +1732,8 @@ impl Default for ShellState {
             sync_input: SyncInputView::default(),
             quick_commands: QuickCommandsView::default(),
             split: SplitWorkspaceState::default(),
+            mcp_controlling: false,
+            mcp_consent_visible: false,
             status: StatusInfo::default(),
             terminal_middle_click_index: 0,
             terminal_right_click_index: 0,
@@ -1719,6 +1742,11 @@ impl Default for ShellState {
             left_dock_width: metrics::SIDEBAR_W,
             right_dock_width: metrics::RIGHT_DOCK_W,
             bottom_dock_height: metrics::BOTTOM_DOCK_H,
+            left_split_ratio: 0.5,
+            right_split_ratio: 0.5,
+            bottom_split_ratio: 0.62,
+            left_effective_width: 0.0,
+            right_effective_width: 0.0,
         }
     }
 }

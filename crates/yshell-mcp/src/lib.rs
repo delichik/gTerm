@@ -9,8 +9,8 @@ mod protocol;
 
 pub use http::{handle_http_connection, tool_descriptors, McpHttpState};
 pub use protocol::{
-    ConnectedSessionInfo, IpcErrorBody, IpcRequest, IpcResponse, IpcResult, OutputMode,
-    SavedSessionInfo, MCP_BOUNDARIES_TEXT, MCP_HOST_CONFIG_SNIPPET, METHOD_CONNECT_SAVED,
+    mcp_host_config_snippet, ConnectedSessionInfo, IpcErrorBody, IpcRequest, IpcResponse,
+    IpcResult, OutputMode, SavedSessionInfo, MCP_BOUNDARIES_TEXT, METHOD_CONNECT_SAVED,
     METHOD_DISCONNECT_SESSION, METHOD_DUPLICATE_SESSION, METHOD_GET_MCP_INFO, METHOD_GET_SESSION,
     METHOD_LIST_CONNECTED, METHOD_LIST_SAVED, METHOD_LIST_SESSIONS, METHOD_RELEASE_CONTROL,
     METHOD_REQUEST_CONTROL, METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_RUN,

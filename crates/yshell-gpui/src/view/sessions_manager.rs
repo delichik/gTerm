@@ -3202,18 +3202,7 @@ impl ShellView {
                                                 .truncate()
                                                 .child(SharedString::from(label))
                                         },
-                                    )
-                                    .when(!detail.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .flex_none()
-                                                .max_w(px(180.0))
-                                                .truncate()
-                                                .text_xs()
-                                                .text_color(theme.text_muted)
-                                                .child(SharedString::from(detail.clone())),
-                                        )
-                                    }),
+                                    ),
                             )
                             .when(!status_error.trim().is_empty(), |el| {
                                 el.child(

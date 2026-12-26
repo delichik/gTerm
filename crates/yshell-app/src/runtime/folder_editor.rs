@@ -17,9 +17,9 @@ use super::panels::{
 use super::theme::{
     appearance_font_preset_labels, color_scheme_id_at, parse_scrollback, resolve_palette,
     scheme_display_name, theme_field_rows, ThemeDraft, ThemeFieldAction, ThemeFieldDraft,
-    ThemeFieldError, ThemeSources, TriStateFieldData, KEY_COLOR_SCHEME, KEY_FONT_FAMILY,
-    KEY_LOGGING_DIRECTORY, KEY_LOGGING_ENABLED, KEY_LOGGING_FORMAT, KEY_SCROLLBACK_LINES,
-    KEY_SCROLLBACK_MAX_CELLS, LOG_FORMAT_RAW,
+    ThemeFieldError, ThemeSources, TriStateFieldData, KEY_BACKUP_FONT, KEY_COLOR_SCHEME,
+    KEY_FONT_FAMILY, KEY_FONT_SIZE, KEY_LOGGING_DIRECTORY, KEY_LOGGING_ENABLED, KEY_LOGGING_FORMAT,
+    KEY_SCROLLBACK_LINES, KEY_SCROLLBACK_MAX_CELLS, LOG_FORMAT_RAW,
 };
 use super::*;
 
@@ -48,6 +48,12 @@ pub(crate) struct FolderEditorState {
     pub(crate) logging_enabled: ThemeFieldDraft,
     pub(crate) logging_format: ThemeFieldDraft,
     pub(crate) logging_directory: ThemeFieldDraft,
+    /// Page-level Inherit switches: one per section (Appearance / Terminal /
+    /// Logging). `true` = the whole section follows the parent chain; `false`
+    /// = every field of that section is a local override.
+    pub(crate) inherit_appearance: bool,
+    pub(crate) inherit_terminal: bool,
+    pub(crate) inherit_logging: bool,
     /// I18N-1：内联状态的模板 id 与参数；`status_text` 保留为英文回退。
     pub(crate) status_text: String,
     pub(crate) status_kind: String,
@@ -87,6 +93,9 @@ impl Default for FolderEditorState {
                 text: parent_logging.directory.clone().unwrap_or_default(),
                 explicit: false,
             },
+            inherit_appearance: true,
+            inherit_terminal: true,
+            inherit_logging: true,
             sources: ThemeSources::resolve(&[], &parent_terminal, &parent_logging),
             parent_terminal,
             parent_logging,
@@ -180,8 +189,29 @@ impl AppRuntime {
             &self.config_document.terminal,
             &self.config_document.logging,
         );
-        let terminal_explicit = own_terminal.is_some();
-        let logging_explicit = own_logging.is_some();
+        let theme_draft =
+            ThemeDraft::from_resolved(&parent_terminal, own_terminal.as_ref(), &self.theme_catalog);
+        let appearance_explicit = theme_draft.has_explicit_field();
+        // Per-section Inherit is inferred from the stored values exactly like
+        // the per-field tri-state: an own value equal to the parent-resolved
+        // value is inherited, a different value is a local override.
+        let lines_explicit = own_terminal
+            .as_ref()
+            .is_some_and(|own| own.scrollback_lines != parent_terminal.scrollback_lines);
+        let cells_explicit = own_terminal
+            .as_ref()
+            .is_some_and(|own| own.scrollback_max_cells != parent_terminal.scrollback_max_cells);
+        let enabled_explicit = own_logging
+            .as_ref()
+            .is_some_and(|own| own.enabled != parent_logging.enabled);
+        let format_explicit = own_logging
+            .as_ref()
+            .is_some_and(|own| own.format != parent_logging.format);
+        let directory_explicit = own_logging
+            .as_ref()
+            .is_some_and(|own| own.directory != parent_logging.directory);
+        let terminal_explicit = lines_explicit || cells_explicit;
+        let logging_explicit = enabled_explicit || format_explicit || directory_explicit;
         let current_terminal = own_terminal.as_ref().unwrap_or(&parent_terminal);
         let current_logging = own_logging.as_ref().unwrap_or(&parent_logging);
 
@@ -192,31 +222,30 @@ impl AppRuntime {
             folder_id: folder_id.to_owned(),
             folder_name: folder_name.clone(),
             folder_path,
-            theme: ThemeDraft::from_resolved(
-                &parent_terminal,
-                own_terminal.as_ref(),
-                &self.theme_catalog,
-            ),
+            theme: theme_draft,
             scrollback_lines: ThemeFieldDraft {
                 text: current_terminal.scrollback_lines.to_string(),
-                explicit: terminal_explicit,
+                explicit: lines_explicit,
             },
             scrollback_max_cells: ThemeFieldDraft {
                 text: current_terminal.scrollback_max_cells.to_string(),
-                explicit: terminal_explicit,
+                explicit: cells_explicit,
             },
             logging_enabled: ThemeFieldDraft {
                 text: if current_logging.enabled { "on" } else { "off" }.to_owned(),
-                explicit: logging_explicit,
+                explicit: enabled_explicit,
             },
             logging_format: ThemeFieldDraft {
                 text: current_logging.format.clone(),
-                explicit: logging_explicit,
+                explicit: format_explicit,
             },
             logging_directory: ThemeFieldDraft {
                 text: current_logging.directory.clone().unwrap_or_default(),
-                explicit: logging_explicit,
+                explicit: directory_explicit,
             },
+            inherit_appearance: !appearance_explicit,
+            inherit_terminal: !terminal_explicit,
+            inherit_logging: !logging_explicit,
             sources,
             parent_terminal,
             parent_logging,
@@ -300,6 +329,9 @@ impl AppRuntime {
                 text: parent_logging.directory.clone().unwrap_or_default(),
                 explicit: false,
             },
+            inherit_appearance: true,
+            inherit_terminal: true,
+            inherit_logging: true,
             sources,
             parent_terminal,
             parent_logging,
@@ -356,6 +388,121 @@ impl AppRuntime {
         self.projection()
     }
 
+    /// Whole-section Inherit switch (`appearance` / `terminal` / `logging`) for
+    /// the Folder Editor. Host-owned; the UI only dispatches this call.
+    pub fn set_folder_editor_inherit(&mut self, section: &str, inherit: bool) -> AppProjection {
+        let parent_terminal = self.folder_editor.parent_terminal.clone();
+        let parent_logging = self.folder_editor.parent_logging.clone();
+        match section {
+            "appearance" => {
+                if inherit == self.folder_editor.inherit_appearance {
+                    return self.projection();
+                }
+                self.folder_editor.inherit_appearance = inherit;
+                if inherit {
+                    self.folder_editor.theme =
+                        ThemeDraft::from_resolved(&parent_terminal, None, &self.theme_catalog);
+                } else {
+                    self.folder_editor.theme.color_scheme.explicit = true;
+                    self.folder_editor.theme.font_family.explicit = true;
+                    self.folder_editor.theme.font_size.explicit = true;
+                    self.folder_editor.theme.backup_font.explicit = true;
+                }
+            }
+            "terminal" => {
+                if inherit == self.folder_editor.inherit_terminal {
+                    return self.projection();
+                }
+                self.folder_editor.inherit_terminal = inherit;
+                if inherit {
+                    self.folder_editor.scrollback_lines.text =
+                        parent_terminal.scrollback_lines.to_string();
+                    self.folder_editor.scrollback_lines.explicit = false;
+                    self.folder_editor.scrollback_max_cells.text =
+                        parent_terminal.scrollback_max_cells.to_string();
+                    self.folder_editor.scrollback_max_cells.explicit = false;
+                } else {
+                    self.folder_editor.scrollback_lines.explicit = true;
+                    self.folder_editor.scrollback_max_cells.explicit = true;
+                }
+            }
+            "logging" => {
+                if inherit == self.folder_editor.inherit_logging {
+                    return self.projection();
+                }
+                self.folder_editor.inherit_logging = inherit;
+                if inherit {
+                    self.folder_editor.logging_enabled.text =
+                        if parent_logging.enabled { "on" } else { "off" }.to_owned();
+                    self.folder_editor.logging_format.text = parent_logging.format.clone();
+                    self.folder_editor.logging_directory.text =
+                        parent_logging.directory.clone().unwrap_or_default();
+                    self.folder_editor.logging_enabled.explicit = false;
+                    self.folder_editor.logging_format.explicit = false;
+                    self.folder_editor.logging_directory.explicit = false;
+                } else {
+                    self.folder_editor.logging_enabled.explicit = true;
+                    self.folder_editor.logging_format.explicit = true;
+                    self.folder_editor.logging_directory.explicit = true;
+                }
+            }
+            _ => {}
+        }
+        self.folder_editor_sync_inherit_flags();
+        self.clear_folder_editor_status();
+        self.projection()
+    }
+
+    /// Keep the three page-level Inherit switches consistent with the
+    /// per-field explicit flags after legacy per-field actions.
+    fn folder_editor_sync_inherit_flags(&mut self) {
+        let appearance_explicit = self.folder_editor.theme.has_explicit_field();
+        let terminal_explicit = self.folder_editor.scrollback_lines.explicit
+            || self.folder_editor.scrollback_max_cells.explicit;
+        let logging_explicit = self.folder_editor.logging_enabled.explicit
+            || self.folder_editor.logging_format.explicit
+            || self.folder_editor.logging_directory.explicit;
+        self.folder_editor.inherit_appearance = !appearance_explicit;
+        self.folder_editor.inherit_terminal = !terminal_explicit;
+        self.folder_editor.inherit_logging = !logging_explicit;
+    }
+
+    /// Switching one field to Custom materialises every sibling of that section
+    /// as an explicit override (page-level Inherit is all-or-nothing).
+    fn folder_editor_make_section_custom(&mut self, section: &'static str) {
+        match section {
+            "appearance" => {
+                self.folder_editor.inherit_appearance = false;
+                self.folder_editor.theme.color_scheme.explicit = true;
+                self.folder_editor.theme.font_family.explicit = true;
+                self.folder_editor.theme.font_size.explicit = true;
+                self.folder_editor.theme.backup_font.explicit = true;
+            }
+            "terminal" => {
+                self.folder_editor.inherit_terminal = false;
+                self.folder_editor.scrollback_lines.explicit = true;
+                self.folder_editor.scrollback_max_cells.explicit = true;
+            }
+            "logging" => {
+                self.folder_editor.inherit_logging = false;
+                self.folder_editor.logging_enabled.explicit = true;
+                self.folder_editor.logging_format.explicit = true;
+                self.folder_editor.logging_directory.explicit = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// The section a field key belongs to (Appearance / Terminal / Logging).
+    pub(crate) fn folder_editor_section_of(key: &str) -> &'static str {
+        match key {
+            KEY_COLOR_SCHEME | KEY_FONT_FAMILY | KEY_FONT_SIZE | KEY_BACKUP_FONT => "appearance",
+            KEY_SCROLLBACK_LINES | KEY_SCROLLBACK_MAX_CELLS => "terminal",
+            KEY_LOGGING_ENABLED | KEY_LOGGING_FORMAT | KEY_LOGGING_DIRECTORY => "logging",
+            _ => "",
+        }
+    }
+
     /// Applies a three-state control action to one field.
     pub fn folder_editor_field_action(
         &mut self,
@@ -368,6 +515,10 @@ impl AppRuntime {
             ThemeFieldAction::SetExplicit => true,
             ThemeFieldAction::SetInherit | ThemeFieldAction::Reset => false,
         };
+        if explicit {
+            let section = Self::folder_editor_section_of(key);
+            self.folder_editor_make_section_custom(section);
+        }
         if let Some(field) = self.folder_editor.theme.field_mut(key) {
             field.explicit = explicit;
         }
@@ -409,6 +560,7 @@ impl AppRuntime {
             }
             _ => {}
         }
+        self.folder_editor_sync_inherit_flags();
         self.clear_folder_editor_status();
         self.projection()
     }
@@ -416,6 +568,10 @@ impl AppRuntime {
     /// Updates the draft text of one field (typing in the editor). Editing a
     /// field implies an explicit override at this level.
     pub fn update_folder_editor_field(&mut self, key: &str, value: &str) -> AppProjection {
+        let section = Self::folder_editor_section_of(key);
+        if !section.is_empty() {
+            self.folder_editor_make_section_custom(section);
+        }
         if let Some(field) = self.folder_editor.theme.field_mut(key) {
             field.text = value.to_owned();
             field.explicit = true;
@@ -468,6 +624,7 @@ impl AppRuntime {
 
     /// Toggles the "session logging" field of the Folder Editor draft.
     pub fn toggle_folder_editor_logging(&mut self) -> AppProjection {
+        self.folder_editor_make_section_custom("logging");
         let field = &mut self.folder_editor.logging_enabled;
         field.text = if field.text == "on" { "off" } else { "on" }.to_owned();
         field.explicit = true;
@@ -478,6 +635,7 @@ impl AppRuntime {
     /// Picks a color scheme from the option list (built-in + user themes).
     pub fn select_folder_editor_scheme_index(&mut self, index: i32) -> AppProjection {
         if let Some(id) = color_scheme_id_at(&self.theme_catalog, index) {
+            self.folder_editor_make_section_custom("appearance");
             let field = &mut self.folder_editor.theme.color_scheme;
             field.text = id;
             field.explicit = true;
@@ -491,6 +649,7 @@ impl AppRuntime {
         let labels = appearance_font_preset_labels();
         if let Ok(index) = usize::try_from(index) {
             if let Some(label) = labels.get(index) {
+                self.folder_editor_make_section_custom("appearance");
                 let field = &mut self.folder_editor.theme.font_family;
                 field.text = label.clone();
                 field.explicit = true;
@@ -502,6 +661,7 @@ impl AppRuntime {
 
     /// Picks the logging format from the option list (`raw` first).
     pub fn select_folder_editor_log_format_index(&mut self, index: i32) -> AppProjection {
+        self.folder_editor_make_section_custom("logging");
         let field = &mut self.folder_editor.logging_format;
         field.text = if index == 0 {
             LOG_FORMAT_RAW
@@ -540,6 +700,9 @@ impl AppRuntime {
             text: parent_logging.directory.clone().unwrap_or_default(),
             explicit: false,
         };
+        self.folder_editor.inherit_appearance = true;
+        self.folder_editor.inherit_terminal = true;
+        self.folder_editor.inherit_logging = true;
         self.set_folder_editor_status(
             "folder-defaults-reset",
             "Cleared every override for this folder; Save persists the reset.".to_owned(),

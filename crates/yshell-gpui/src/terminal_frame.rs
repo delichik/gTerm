@@ -857,6 +857,11 @@ pub fn state_from_projection(
     // the Host reports no active multi-leaf split the state stays empty and the
     // single-pane workspace renders exactly as before.
     state.split = crate::view::SplitWorkspaceState::from_projection(projection);
+    // MCP control: the Host owns both flags. `mcp_controlling` drives the
+    // status-bar exit chip + terminal control glow; `mcp_consent_visible`
+    // drives the modal consent dialog (no local optimistic clearing).
+    state.mcp_controlling = projection.mcp_controlling;
+    state.mcp_consent_visible = projection.mcp_consent_visible;
     state.status = StatusInfo {
         connection: ConnectionState::from_wire(&projection.status_connection_state_text),
         connection_text: projection.status_connection_state_text.clone(),
@@ -896,6 +901,16 @@ pub fn state_from_projection(
     if layout.bottom_height_px > 0 {
         state.bottom_dock_height = layout.bottom_height_px as f32;
     }
+    // Paired-split ratios + effective side widths are Host-owned; clamp ratios
+    // to the Host range (missing fields already default in the wire type).
+    state.left_split_ratio =
+        crate::view::dock_resize::clamp_split_ratio(layout.left_split_ratio, 0.5);
+    state.right_split_ratio =
+        crate::view::dock_resize::clamp_split_ratio(layout.right_split_ratio, 0.5);
+    state.bottom_split_ratio =
+        crate::view::dock_resize::clamp_split_ratio(layout.bottom_split_ratio, 0.62);
+    state.left_effective_width = layout.left_effective_width_px.max(0) as f32;
+    state.right_effective_width = layout.right_effective_width_px.max(0) as f32;
     let qc = projection.quick_connect();
     let visible_changed = previous.quick_connect.visible != qc.visible;
     let active_changed = previous.active_tab != state.active_tab;
@@ -1674,6 +1689,34 @@ mod tests {
             state.terminal_scroll_offset
         )
         .is_none());
+    }
+
+    #[test]
+    fn projection_maps_mcp_control_lock_and_pending_consent() {
+        let projection = ShellProjection::from_value(serde_json::json!({
+            "mcp_controlling": true,
+            "mcp_consent_visible": false
+        }))
+        .expect("mcp control projection decodes");
+        let state = state_from_projection(&projection, &crate::view::ShellState::default());
+        assert!(state.mcp_controlling);
+        assert!(!state.mcp_consent_visible);
+
+        let asking = ShellProjection::from_value(serde_json::json!({
+            "mcp_controlling": false,
+            "mcp_consent_visible": true
+        }))
+        .expect("mcp consent projection decodes");
+        let state = state_from_projection(&asking, &crate::view::ShellState::default());
+        assert!(!state.mcp_controlling);
+        assert!(state.mcp_consent_visible);
+
+        // Missing in an older payload -> both default to false (no dialog,
+        // no control indicators); the wire struct owns those defaults.
+        let legacy = ShellProjection::from_value(serde_json::json!({})).expect("legacy decodes");
+        let state = state_from_projection(&legacy, &crate::view::ShellState::default());
+        assert!(!state.mcp_controlling);
+        assert!(!state.mcp_consent_visible);
     }
 
     // --- projection -> view state -------------------------------------------

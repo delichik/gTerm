@@ -873,7 +873,9 @@ fn handle_main_action(
             }
         }
         ShellAction::Quit => {
-            worker.shutdown();
+            // Explicit quit (File → Quit / menu / Ctrl+Q / unlock dialog's
+            // Quit): also ends a resident Host, its MCP and tray.
+            worker.quit_application();
             app.quit();
         }
         // ---- Task-48 / B2 multi-window ----
@@ -1487,7 +1489,7 @@ fn handle_tool_action(
             // The per-window Ctrl+Q interceptor already swallows Ctrl+Q while
             // a tool window owns the keyboard; an explicit Quit action still
             // shuts the worker down cleanly.
-            worker.shutdown();
+            worker.quit_application();
             app.quit();
         }
         // In-tool Close intent: the same Host close method as Esc / the native
@@ -2640,7 +2642,7 @@ fn run() {
             {
                 let worker_for_quit = worker.clone();
                 cx.on_action(move |_: &Quit, cx| {
-                    worker_for_quit.shutdown();
+                    worker_for_quit.quit_application();
                     cx.quit();
                 });
             }

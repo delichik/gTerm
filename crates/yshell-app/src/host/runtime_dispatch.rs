@@ -644,6 +644,13 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "set_resident_in_tray" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_resident_in_tray(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
         "update_mcp_port" => {
             let a0 = arg_str(&args, 0)?;
             let port = a0
@@ -1017,6 +1024,13 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             &runtime.request_close_session_editor_modal(),
         )),
         "close_folder_editor" => Ok(projection_json(&runtime.close_folder_editor())),
+        "set_folder_editor_inherit" => {
+            let section = arg_str(&args, 0)?;
+            let inherit = arg_bool(&args, 1)?;
+            Ok(projection_json(
+                &runtime.set_folder_editor_inherit(&section, inherit),
+            ))
+        }
         "save_folder_editor" => runtime
             .save_folder_editor()
             .map(|p| projection_json(&p))
@@ -1039,6 +1053,21 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .resolve_sftp_conflict(&a0)
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
+        }
+        // Host-authoritative MCP consent decision. The GPUI consent dialog and
+        // the legacy Slint confirm window both send [accept, dont_ask_again];
+        // the Host completes the blocked `request_control` worker and projects
+        // `mcp_consent_visible` / `mcp_controlling` only after this call.
+        "resolve_mcp_consent" => {
+            let accept = arg_bool(&args, 0)?;
+            let dont_ask_again = arg_bool(&args, 1).unwrap_or(false);
+            let decision = if accept {
+                crate::runtime::mcp::McpConsentDecision::Accept { dont_ask_again }
+            } else {
+                crate::runtime::mcp::McpConsentDecision::Reject
+            };
+            runtime.resolve_mcp_consent(decision);
+            Ok(projection_json(&runtime.projection()))
         }
         "cancel_sftp_conflict" => Ok(projection_json(&runtime.cancel_sftp_conflict())),
         "close_sftp_properties" => Ok(projection_json(&runtime.close_sftp_properties())),
@@ -2071,6 +2100,37 @@ mod tests {
                 )
                 .expect("secondary size dispatch");
                 assert_eq!(secondary, Value::Bool(false));
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    /// `set_resident_in_tray([bool])` persists `[ui] resident_in_tray` on the
+    /// Host, projects it back and leaves MCP untouched.
+    #[test]
+    fn set_resident_in_tray_arm_persists_and_projects_without_touching_mcp() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+                let on = dispatch(&mut runtime, "set_resident_in_tray", json!([true]))
+                    .expect("set_resident_in_tray(true)");
+                assert_eq!(on["settings_resident_in_tray"], Value::Bool(true));
+                // 常驻独立于 MCP：不会启用 MCP，也不改 mcp_enabled 的投影值。
+                assert_eq!(on["settings_mcp_enabled"], Value::Bool(false));
+                assert!(runtime.resident_in_tray());
+                assert!(!runtime.mcp_enabled());
+
+                let off = dispatch(&mut runtime, "set_resident_in_tray", json!([false]))
+                    .expect("set_resident_in_tray(false)");
+                assert_eq!(off["settings_resident_in_tray"], Value::Bool(false));
+                assert!(!runtime.resident_in_tray());
+
+                // 非 bool 参数被拒绝（与其他 bool 开关一致）。
+                assert!(dispatch(&mut runtime, "set_resident_in_tray", json!([])).is_err());
             })
             .expect("spawn test thread")
             .join()

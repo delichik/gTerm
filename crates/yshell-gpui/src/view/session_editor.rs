@@ -134,13 +134,15 @@
 //!   * `ShellView::handle_session_editor_key(ev, window, cx)`
 //!   * `ShellView::set_state` calls `session_editor.sync(&state.editor)`.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    anchored, deferred, div, prelude::*, px, AnyElement, Context, Div, FontWeight, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, ScrollEvent, SharedString, Stateful,
-    Window,
+    anchored, deferred, div, img, prelude::*, px, AnyElement, Context, Div, FontWeight,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Rgba, Role, ScrollEvent,
+    SharedString, Stateful, Window,
 };
+use yshell_gpui_wire::projection::ThemePreviewFrame;
 use yshell_gpui_wire::ShellProjection;
 
 use super::accessibility;
@@ -215,6 +217,8 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Proxy" => "代理",
         "Tunnels" => "隧道",
         "Appearance" => "外观",
+        "Preview" => "预览",
+        "No preview frame from the host." => "主机尚未提供预览。",
         "Terminal Style" => "终端样式",
         // ---- inheritance -------------------------------------------------
         "Inherit from parent" => "从父级继承",
@@ -310,6 +314,16 @@ fn editor_tr(en: &'static str) -> &'static str {
             "此平台没有可用的系统文件选择器。请直接输入图片路径。"
         }
         "Notes are saved with the session." => "备注随会话保存。",
+        "Shown in the session list." => "显示在会话列表中。",
+        "Host name or IP address." => "主机名或 IP 地址。",
+        "SSH port (1-65535)." => "SSH 端口（1-65535）。",
+        "Override the parent defaults on this page." => "在本页覆盖父级默认值。",
+        "Login user name." => "登录用户名。",
+        "Choose how this session authenticates." => "选择此会话的认证方式。",
+        "Managed proxy profile used for this session." => "此会话使用的托管代理配置。",
+        "Leave blank to keep the saved password." => "留空以保留已保存的密码。",
+        "Search fonts" => "搜索字体",
+        "No matches." => "没有匹配项。",
         "No color schemes are available." => "没有可用的配色方案。",
         // ---- auth test / save --------------------------------------------
         "Run Auth Test to validate the current editor fields without saving." => {
@@ -380,6 +394,18 @@ pub const SAVE_TIMEOUT_MESSAGE: &str = "Save did not complete. Check the fields 
 /// `save_editor_to_saved_session` call: `format!("{method}: {error}")`.
 #[cfg_attr(not(test), allow(dead_code))]
 const SAVE_ERROR_PREFIX: &str = "save_editor_to_saved_session";
+
+/// Logical height of the Host-rendered Session Editor Appearance preview
+/// (`PREVIEW_AREA_PX` in the Host theme renderer is 738x126; the image is
+/// contained in the row width so the in-shell 720px modal also fits).
+pub const SESSION_EDITOR_PREVIEW_HEIGHT: f32 = 126.0;
+
+/// Appearance dropdown picker geometry (logical pixels).
+const THEME_PICKER_WIDTH: f32 = 320.0;
+const THEME_PICKER_ROW_HEIGHT: f32 = 30.0;
+const THEME_PICKER_MAX_ROWS: usize = 8;
+const THEME_PICKER_SEARCH_HEIGHT: f32 = 38.0;
+const THEME_PICKER_PADDING: f32 = 6.0;
 
 // ---------------------------------------------------------------------------
 // View model (pure mirror of the wire projection)
@@ -689,6 +715,11 @@ pub struct SessionEditorView {
     // ---- Appearance / Terminal / Icon / Notes ----------------------------
     pub appearance_fields: Vec<EditorTriStateField>,
     pub terminal_fields: Vec<EditorTriStateField>,
+    /// `session_editor_preview`: Host-rendered terminal preview frame for the
+    /// Appearance section (`None` when the Host has not produced a frame).
+    pub preview: Option<ThemePreviewFrame>,
+    /// `session_editor_preview_background`: preview surface RGB.
+    pub preview_background: [u8; 3],
     pub scheme_options: Vec<String>,
     pub scheme_index: i32,
     pub icon_index: i32,
@@ -822,6 +853,8 @@ impl SessionEditorView {
                 .iter()
                 .map(tri_state_from_wire)
                 .collect(),
+            preview: projection.session_editor_preview.clone(),
+            preview_background: projection.session_editor_preview_background,
             scheme_options: projection.editor_scheme_options.clone(),
             scheme_index: projection.editor_scheme_index,
             icon_index: projection.editor_icon_index,
@@ -1712,6 +1745,18 @@ pub enum EditorKeyIntent {
     SaveTunnelDialog,
     /// A row context menu is open: Esc closes only the menu.
     DismissRowMenu,
+    /// Appearance dropdown picker: move the highlighted row by `delta`.
+    PickerMove(i32),
+    /// Appearance dropdown picker: commit the highlighted row.
+    PickerConfirm,
+    /// Appearance dropdown picker: close without choosing.
+    PickerClose,
+    /// Appearance dropdown picker: append text to the font search box.
+    PickerType(String),
+    /// Appearance dropdown picker: remove the last search character.
+    PickerBackspace,
+    /// Open the Appearance dropdown picker for the focused choice row.
+    PickerOpen,
 }
 
 /// The focusables of the active context (sub-dialog first, else section).
@@ -1733,10 +1778,18 @@ pub fn editor_focusables(view: &SessionEditorView) -> Vec<EditorFocus> {
             .collect();
     }
     match view.section() {
-        EditorSection::General => [EditorField::Name, EditorField::Host, EditorField::Port]
-            .into_iter()
-            .map(EditorFocus::Field)
-            .collect(),
+        EditorSection::General => {
+            let mut focus: Vec<EditorFocus> =
+                [EditorField::Name, EditorField::Host, EditorField::Port]
+                    .into_iter()
+                    .map(EditorFocus::Field)
+                    .collect();
+            if view.icon_index == 3 {
+                focus.push(EditorFocus::IconCustom);
+            }
+            focus.push(EditorFocus::Notes);
+            focus
+        }
         EditorSection::Authentication => {
             let method = view.auth_method();
             [
@@ -1749,7 +1802,7 @@ pub fn editor_focusables(view: &SessionEditorView) -> Vec<EditorFocus> {
             .map(EditorFocus::Field)
             .collect()
         }
-        EditorSection::Appearance => {
+        EditorSection::Appearance if !view.inherit_terminal_style => {
             let mut focus = Vec::new();
             for field in view.all_theme_fields() {
                 if field.accepts_text() {
@@ -1758,12 +1811,9 @@ pub fn editor_focusables(view: &SessionEditorView) -> Vec<EditorFocus> {
                     focus.push(EditorFocus::ThemeChoice(field.key.clone()));
                 }
             }
-            if view.icon_index == 3 {
-                focus.push(EditorFocus::IconCustom);
-            }
-            focus.push(EditorFocus::Notes);
             focus
         }
+        EditorSection::Appearance => Vec::new(),
         EditorSection::LoginScript | EditorSection::Proxy | EditorSection::Tunnels => Vec::new(),
     }
 }
@@ -1797,12 +1847,11 @@ pub fn focus_is_text(view: &SessionEditorView, focus: &EditorFocus) -> bool {
                 && !view.login_step_dialog_visible
                 && !view.tunnel_dialog_visible
         }
-        EditorFocus::Notes | EditorFocus::ThemeText(_) => {
-            view.section() == EditorSection::Appearance
+        EditorFocus::Notes => view.section() == EditorSection::General,
+        EditorFocus::ThemeText(_) => {
+            view.section() == EditorSection::Appearance && !view.inherit_terminal_style
         }
-        EditorFocus::IconCustom => {
-            view.section() == EditorSection::Appearance && view.icon_index == 3
-        }
+        EditorFocus::IconCustom => view.section() == EditorSection::General && view.icon_index == 3,
         EditorFocus::ThemeChoice(_) => false,
         EditorFocus::Login(field) => view.login_step_dialog_visible && field.is_text(),
         EditorFocus::Tunnel(field) => view.tunnel_dialog_visible && field.is_text(),
@@ -1818,6 +1867,7 @@ pub fn focus_is_toggle(view: &SessionEditorView, focus: &EditorFocus) -> bool {
         EditorFocus::Tunnel(EditorTunnelField::Enabled) => view.tunnel_dialog_visible,
         EditorFocus::ThemeChoice(_) => {
             view.section() == EditorSection::Appearance
+                && !view.inherit_terminal_style
                 && !view.login_step_dialog_visible
                 && !view.tunnel_dialog_visible
         }
@@ -2288,6 +2338,36 @@ pub fn editor_key_intent(
         return EditorKeyIntent::Ignore;
     }
 
+    // 2b. An open Appearance dropdown picker owns the keyboard: Up/Down move
+    //     the highlighted row, Enter commits, Esc and outside clicks close.
+    //     Font pickers additionally accept printable search text.
+    if let Some(picker) = state.theme_picker.as_ref() {
+        if is_escape {
+            return EditorKeyIntent::PickerClose;
+        }
+        if is_enter {
+            return EditorKeyIntent::PickerConfirm;
+        }
+        if is_up {
+            return EditorKeyIntent::PickerMove(-1);
+        }
+        if is_down {
+            return EditorKeyIntent::PickerMove(1);
+        }
+        if is_backspace {
+            return EditorKeyIntent::PickerBackspace;
+        }
+        if mods.control || mods.alt || mods.platform {
+            return EditorKeyIntent::Ignore;
+        }
+        if picker_searchable(&picker.key) {
+            if let Some(text) = printable_key_text(key, key_char, &lower) {
+                return EditorKeyIntent::PickerType(text);
+            }
+        }
+        return EditorKeyIntent::Ignore;
+    }
+
     // 3. An open row context menu owns the keyboard: Esc only closes the
     //    menu; every other key (dead keys included) is swallowed.
     if state.row_menu.is_some() {
@@ -2470,6 +2550,9 @@ pub fn editor_key_intent(
     if is_escape {
         return EditorKeyIntent::CloseRequest;
     }
+    if is_enter && matches!(focus, EditorFocus::ThemeChoice(_)) {
+        return EditorKeyIntent::PickerOpen;
+    }
     if is_enter {
         return EditorKeyIntent::Save;
     }
@@ -2497,14 +2580,8 @@ pub fn editor_key_intent(
         EditorSection::General | EditorSection::Authentication | EditorSection::Appearance => {}
     }
     if matches!(focus, EditorFocus::ThemeChoice(_)) {
-        if is_left || is_up {
-            return EditorKeyIntent::CycleOption(-1);
-        }
-        if is_right || is_down {
-            return EditorKeyIntent::CycleOption(1);
-        }
         if is_space {
-            return EditorKeyIntent::ToggleControl;
+            return EditorKeyIntent::PickerOpen;
         }
         return EditorKeyIntent::Ignore;
     }
@@ -3512,6 +3589,49 @@ pub struct ThemeTextDraft {
     pub value: String,
 }
 
+/// Open Appearance dropdown picker (local UI state only). The Host projection
+/// remains the source of truth for the current value and option list; this
+/// only remembers which row's popup is open, the optional font search filter,
+/// the highlighted row and the window-space anchor / viewport used to clamp
+/// the deferred popup into the window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorThemePicker {
+    pub key: String,
+    pub query: String,
+    pub highlight: usize,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+}
+
+/// Whether the dropdown shows a search box (font presets can be numerous).
+pub fn picker_searchable(key: &str) -> bool {
+    key == KEY_FONT_FAMILY
+}
+
+/// Host option indices of a choice field matching the picker query, in Host
+/// order. An empty query returns every option.
+pub fn picker_filtered_options(field: &EditorTriStateField, query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    field
+        .options
+        .iter()
+        .enumerate()
+        .filter(|(_, label)| needle.is_empty() || label.to_lowercase().contains(&needle))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Initial highlighted row for an opened picker: the filtered position of the
+/// Host-projected selected option, else the first row.
+pub fn picker_initial_highlight(field: &EditorTriStateField, filtered: &[usize]) -> usize {
+    filtered
+        .iter()
+        .position(|index| i32::try_from(*index).ok() == Some(field.selected))
+        .unwrap_or(0)
+}
+
 /// Local buffers of the Login Script step sub-dialog.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoginStepBuffers {
@@ -3575,6 +3695,8 @@ pub struct SessionEditorState {
     pub focus: EditorFocus,
     /// Local draft of the focused tri-state text / number / hex row.
     pub theme_text: Option<ThemeTextDraft>,
+    /// Open Appearance dropdown picker (scheme / font-family).
+    pub theme_picker: Option<EditorThemePicker>,
     /// Caret + selection of the focused single-line text control (char
     /// indices into the focused buffer; seeded at the end on first edit/paint
     /// and when entering a control).
@@ -3648,6 +3770,7 @@ impl Default for SessionEditorState {
             icon_custom: String::new(),
             focus: EditorFocus::None,
             theme_text: None,
+            theme_picker: None,
             text_caret: Caret::default(),
             text_caret_focus: None,
             login: LoginStepBuffers::default(),
@@ -3779,6 +3902,7 @@ impl SessionEditorState {
             self.login_dialog_open = view.login_step_dialog_visible;
             self.tunnel_dialog_open = view.tunnel_dialog_visible;
             self.theme_text = None;
+            self.theme_picker = None;
             self.row_menu = None;
             self.row_menu_closing = None;
             self.focus = EditorFocus::None;
@@ -3841,6 +3965,7 @@ impl SessionEditorState {
 
         self.normalize_focus(view);
         self.prune_row_menu(view);
+        self.prune_theme_picker(view);
     }
 
     /// Clear every buffer and transient flag (modal closed).
@@ -3855,6 +3980,7 @@ impl SessionEditorState {
         self.icon_custom.clear();
         self.focus = EditorFocus::None;
         self.theme_text = None;
+        self.theme_picker = None;
         self.text_caret = Caret::default();
         self.text_caret_focus = None;
         self.login = LoginStepBuffers::default();
@@ -3895,6 +4021,28 @@ impl SessionEditorState {
             });
         if !keep {
             self.close_row_menu();
+        }
+    }
+
+    /// Drop an open Appearance dropdown picker once its row, section or layer
+    /// no longer matches the projection (section switch, Inherit turned on,
+    /// pending save, sub-dialog / discard layer opening, modal close).
+    fn prune_theme_picker(&mut self, view: &SessionEditorView) {
+        let Some(picker) = self.theme_picker.as_ref() else {
+            return;
+        };
+        let keep = !self.save_pending
+            && view.visible
+            && view.section() == EditorSection::Appearance
+            && !view.inherit_terminal_style
+            && !view.login_step_dialog_visible
+            && !view.tunnel_dialog_visible
+            && !view.discard_visible()
+            && view
+                .theme_field(&picker.key)
+                .is_some_and(|field| field.is_choice() && !field.options.is_empty());
+        if !keep {
+            self.theme_picker = None;
         }
     }
 
@@ -4687,28 +4835,6 @@ fn editor_note(theme: &Theme, text: impl Into<SharedString>) -> Div {
         )
 }
 
-/// Selected-state radio dot for the managed-key list.
-fn radio_dot(theme: &Theme, selected: bool) -> Div {
-    let dot = div()
-        .flex_none()
-        .size(px(14.0))
-        .rounded_full()
-        .border_1()
-        .border_color(if selected {
-            theme.accent
-        } else {
-            theme.text_muted
-        })
-        .flex()
-        .items_center()
-        .justify_center();
-    if selected {
-        dot.child(div().size(px(6.0)).rounded_full().bg(theme.accent))
-    } else {
-        dot
-    }
-}
-
 /// One single-line input box. The caller wires `on_focus` (which sets the
 /// matching `EditorFocus`); the focused field shows the accent focus border
 /// and caret. Secret fields render one bullet per character and expose only
@@ -4871,8 +4997,10 @@ fn editor_tag(label: impl Into<SharedString>, active: bool, theme: &Theme) -> Di
         .child(label.into())
 }
 
-/// A switch-like toggle pill (Inherit / tokens / enabled). The Host owns the
-/// state; clicking emits `on_click` (the caller dispatches the toggle call).
+/// Settings-style inline switch with its label (tokens / enabled). The Host
+/// owns the state; clicking emits `on_click` (the caller dispatches the toggle
+/// call). Matches the Settings switch track/knob/colours: 32x18, accent when
+/// on, knob right.
 #[allow(clippy::too_many_arguments)]
 fn editor_toggle_pill(
     id: SharedString,
@@ -4887,111 +5015,24 @@ fn editor_toggle_pill(
     let label: SharedString = label.into();
     let mut el = div()
         .id(id)
-        .role(Role::CheckBox)
+        .role(Role::Switch)
         .aria_label(aria_label.into())
-        .aria_selected(checked)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .flex_none()
-        .h(px(26.0))
-        .px_2p5()
-        .rounded_md()
-        .border_1()
-        .border_color(if checked {
-            theme.accent
+        .aria_toggled(if checked {
+            gpui::Toggled::True
         } else {
-            theme.input_border
+            gpui::Toggled::False
         })
-        .when(checked, |el| el.bg(theme.accent_soft))
-        .text_xs()
-        .text_color(if checked {
-            theme.accent
-        } else {
-            theme.text_secondary
-        });
-    if enabled {
-        el = el
-            .cursor_pointer()
-            .hover(move |style| {
-                style.bg(if checked {
-                    theme.accent_soft
-                } else {
-                    theme.hover_bg
-                })
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
-    } else {
-        el = el.opacity(0.5).cursor_not_allowed();
-    }
-    el.child(
-        div()
-            .flex_none()
-            .size(px(12.0))
-            .rounded(px(3.0))
-            .border_1()
-            .border_color(if checked {
-                theme.accent
-            } else {
-                theme.text_muted
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(checked, |el| {
-                el.child(div().size(px(6.0)).rounded(px(1.5)).bg(theme.accent))
-            }),
-    )
-    .child(label)
-}
-
-/// One selectable radio-style option row (proxy picker, icon preset rows).
-#[allow(clippy::too_many_arguments)]
-fn editor_radio_row(
-    id: SharedString,
-    label: impl Into<SharedString>,
-    detail: Option<SharedString>,
-    selected: bool,
-    enabled: bool,
-    theme: &Theme,
-    cx: &mut Context<ShellView>,
-    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
-) -> Stateful<Div> {
-    let label: SharedString = label.into();
-    let mut el = div()
-        .id(id)
-        .role(Role::ListItem)
-        .aria_label(label.clone())
-        .aria_selected(selected)
         .flex()
         .flex_row()
         .items_center()
         .gap_2()
-        .w_full()
         .flex_none()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .border_1()
-        .border_color(if selected { theme.accent } else { theme.border })
-        .when(selected, |el| el.bg(theme.accent_soft));
+        .text_size(px(13.0))
+        .text_color(theme.text_primary);
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(move |style| {
-                style.bg(if selected {
-                    theme.accent_soft
-                } else {
-                    theme.hover_bg
-                })
-            })
+            .hover(move |style| style.text_color(theme.text_primary))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, window, cx| {
@@ -5002,23 +5043,8 @@ fn editor_radio_row(
     } else {
         el = el.opacity(0.5).cursor_not_allowed();
     }
-    let mut text = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
-        div()
-            .text_size(px(13.0))
-            .text_color(theme.text_primary)
-            .truncate()
-            .child(label),
-    );
-    if let Some(detail) = detail.filter(|text| !text.is_empty()) {
-        text = text.child(
-            div()
-                .text_xs()
-                .text_color(theme.text_muted)
-                .truncate()
-                .child(detail),
-        );
-    }
-    el.child(radio_dot(theme, selected)).child(text)
+    el.child(label)
+        .child(super::settings_style::switch_control(theme, checked))
 }
 
 /// Convert a projected sRGB triple into a GPUI colour (scheme swatches).
@@ -5117,75 +5143,6 @@ fn editor_segment(
         el = el.opacity(0.5).cursor_not_allowed();
     }
     el.child(label)
-}
-
-/// One selectable managed-key row. Clicking it sends `select_editor_key`.
-fn editor_key_row(
-    index: i32,
-    option: &EditorKeyOption,
-    selected: bool,
-    theme: &Theme,
-    cx: &mut Context<ShellView>,
-) -> Stateful<Div> {
-    let label = option.display_label().to_owned();
-    let detail = option.detail.trim().to_owned();
-    div()
-        .id(SharedString::from(format!("session-editor-key-{index}")))
-        .role(Role::ListItem)
-        .aria_label(SharedString::from(label.clone()))
-        .aria_selected(selected)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .w_full()
-        .flex_none()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .border_1()
-        .border_color(if selected { theme.accent } else { theme.border })
-        .when(selected, |el| el.bg(theme.accent_soft))
-        .cursor_pointer()
-        .hover(move |style| {
-            style.bg(if selected {
-                theme.accent_soft
-            } else {
-                theme.hover_bg
-            })
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.session_editor_select_key(index, window, cx);
-            }),
-        )
-        .child(radio_dot(theme, selected))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(theme.text_primary)
-                        .truncate()
-                        .child(SharedString::from(label)),
-                )
-                .when(!detail.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .truncate()
-                            .child(SharedString::from(detail)),
-                    )
-                }),
-        )
 }
 
 /// Full-window scrim: `theme.scrim`, centered card, `occlude()` so nothing
@@ -5497,6 +5454,264 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         self.session_editor_emit(scheme_select_action(index), window, cx);
+    }
+
+    /// Open the Appearance dropdown picker for the focused choice row. The
+    /// trigger click passes the window-space point below the wide selector;
+    /// keyboard open uses a viewport-centred fallback. Highlight starts on the
+    /// Host-projected selected option (no optimistic selection).
+    fn session_editor_open_theme_picker(
+        &mut self,
+        anchor: Option<(f32, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.state().editor.clone();
+        let EditorFocus::ThemeChoice(key) = self.session_editor.focus.clone() else {
+            return;
+        };
+        if self.session_editor.save_pending
+            || view.section() != EditorSection::Appearance
+            || view.inherit_terminal_style
+            || view.login_step_dialog_visible
+            || view.tunnel_dialog_visible
+            || view.discard_visible()
+        {
+            return;
+        }
+        let Some(field) = view.theme_field(&key) else {
+            return;
+        };
+        if !field.is_choice() || field.options.is_empty() {
+            return;
+        }
+        let filtered = picker_filtered_options(field, "");
+        let highlight = picker_initial_highlight(field, &filtered);
+        let viewport = window.viewport_size();
+        let viewport_width = viewport.width.as_f32();
+        let viewport_height = viewport.height.as_f32();
+        let (anchor_x, anchor_y) = anchor.unwrap_or_else(|| {
+            (
+                viewport_width / 2.0 - THEME_PICKER_WIDTH / 2.0,
+                viewport_height * 0.28,
+            )
+        });
+        self.session_editor.theme_picker = Some(EditorThemePicker {
+            key,
+            query: String::new(),
+            highlight,
+            anchor_x,
+            anchor_y,
+            viewport_width,
+            viewport_height,
+        });
+        cx.notify();
+    }
+
+    /// Commit option `option_index` (Host order) of the open picker through
+    /// the row's real Host call, then close the popup. The visible selection
+    /// only moves when the Host projection echoes it.
+    fn session_editor_pick_theme_option(
+        &mut self,
+        option_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.state().editor.clone();
+        let Some(picker) = self.session_editor.theme_picker.clone() else {
+            return;
+        };
+        let Some(field) = view.theme_field(&picker.key) else {
+            return;
+        };
+        let Ok(option_index) = i32::try_from(option_index) else {
+            return;
+        };
+        let Some(action) = tri_state_choice_action(field, option_index) else {
+            return;
+        };
+        self.session_editor.theme_picker = None;
+        self.session_editor_emit(action, window, cx);
+        cx.notify();
+    }
+
+    /// Deferred window-anchored dropdown popup for the open Appearance picker.
+    /// Shows every Host option (font presets have a search box), 30px rows,
+    /// hover highlight, the Host-projected current row marked selected, an
+    /// empty state and a clamped position inside the viewport.
+    fn session_editor_theme_picker(
+        &self,
+        view: &SessionEditorView,
+        picker: &EditorThemePicker,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> AnyElement {
+        let Some(field) = view.theme_field(&picker.key) else {
+            return div().into_any_element();
+        };
+        let filtered = picker_filtered_options(field, &picker.query);
+        let searchable = picker_searchable(&picker.key);
+        let rows_height =
+            (filtered.len().min(THEME_PICKER_MAX_ROWS) as f32) * THEME_PICKER_ROW_HEIGHT;
+        let body_height = if filtered.is_empty() {
+            34.0
+        } else {
+            rows_height
+        };
+        let total_height = body_height
+            + if searchable {
+                THEME_PICKER_SEARCH_HEIGHT
+            } else {
+                0.0
+            }
+            + THEME_PICKER_PADDING * 2.0;
+        let (x, y) = context_menu_origin(
+            (picker.anchor_x, picker.anchor_y),
+            (THEME_PICKER_WIDTH, total_height),
+            (picker.viewport_width, picker.viewport_height),
+        );
+        let mut card = div()
+            .id("session-editor-theme-picker")
+            .role(Role::Menu)
+            .aria_label(SharedString::from(editor_theme_label(&field.label)))
+            .occlude()
+            .flex()
+            .flex_col()
+            .w(px(THEME_PICKER_WIDTH))
+            .max_h(px(total_height + 2.0))
+            .p(px(THEME_PICKER_PADDING))
+            .rounded_md()
+            .border_1()
+            .border_color(theme.menu_border)
+            .bg(theme.menu_bg)
+            .shadow_lg()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            );
+        if searchable {
+            let query = picker.query.trim();
+            let mut search = div()
+                .id("session-editor-theme-picker-search")
+                .role(Role::TextInput)
+                .aria_label(SharedString::from(editor_tr("Search fonts")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .flex_none()
+                .h(px(30.0))
+                .px_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.focus_ring)
+                .bg(theme.input_bg)
+                .text_size(px(13.0));
+            if query.is_empty() {
+                search = search.child(
+                    div()
+                        .text_color(theme.text_muted)
+                        .child(editor_tr("Search fonts")),
+                );
+            } else {
+                search = search.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.text_primary)
+                        .child(SharedString::from(picker.query.clone())),
+                );
+            }
+            card = card.child(div().flex().flex_none().pb(px(4.0)).child(search));
+        }
+        let list = div()
+            .id("session-editor-theme-picker-list")
+            .flex()
+            .flex_col()
+            .w_full()
+            .flex_none()
+            .max_h(px(body_height))
+            .overflow_y_scroll()
+            .on_scroll(cx.listener(|_this, _ev: &ScrollEvent, _window, cx| {
+                cx.stop_propagation();
+            }));
+        let current = field.selected;
+        let mut list = list;
+        if filtered.is_empty() {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(34.0))
+                    .px_2()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(editor_tr("No matches.")),
+            );
+        } else {
+            for (position, option_index) in filtered.iter().enumerate() {
+                let Some(label) = field.options.get(*option_index) else {
+                    continue;
+                };
+                let selected = i32::try_from(*option_index).ok() == Some(current);
+                let highlighted = picker.highlight == position;
+                let label = SharedString::from(label.clone());
+                let host_index = *option_index;
+                let mut row = div()
+                    .id(SharedString::from(format!(
+                        "session-editor-theme-picker-option-{host_index}"
+                    )))
+                    .role(Role::ListItem)
+                    .aria_label(label.clone())
+                    .aria_selected(selected)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .flex_none()
+                    .h(px(THEME_PICKER_ROW_HEIGHT))
+                    .px_2p5()
+                    .rounded(px(4.0))
+                    .text_size(px(13.0))
+                    .text_color(if selected {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    })
+                    .when(selected || highlighted, |el| {
+                        el.bg(theme.accent_soft).text_color(theme.text_primary)
+                    })
+                    .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            cx.stop_propagation();
+                            this.session_editor_pick_theme_option(host_index, window, cx);
+                        }),
+                    )
+                    .child(div().min_w_0().truncate().child(label));
+                if selected {
+                    row = row.child(div().flex_none().child(icons::icon(
+                        "check",
+                        12.0,
+                        theme.accent,
+                    )));
+                }
+                list = list.child(row);
+            }
+        }
+        card = card.child(list);
+        deferred(anchored().position(gpui::point(px(x), px(y))).child(card))
+            .with_priority(13)
+            .into_any_element()
     }
 
     /// Auth Test button -> `test_editor_auth`; the result is rendered from the
@@ -5857,7 +6072,10 @@ impl ShellView {
 
     // ---- Appearance / theme / icon actions --------------------------------
 
-    /// Toggle one tri-state row between Inherit and Explicit.
+    /// Toggle one tri-state row between Inherit and Explicit (legacy per-field
+    /// path kept for the Host OS-window API / tests; the GPUI editor now uses
+    /// one page-level Inherit switch).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn session_editor_toggle_tri_state(
         &mut self,
         key: &str,
@@ -5882,7 +6100,9 @@ impl ShellView {
         self.session_editor_emit(tri_state_toggle_action(&field), window, cx);
     }
 
-    /// Cycle one tri-state choice row by `delta` and focus it.
+    /// Cycle one tri-state choice row by `delta` and focus it (legacy; the GPUI
+    /// Appearance selectors are dropdown pickers now).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn session_editor_cycle_theme_choice(
         &mut self,
         key: &str,
@@ -6065,6 +6285,65 @@ impl ShellView {
     ) {
         match intent {
             EditorKeyIntent::Ignore => {}
+            EditorKeyIntent::PickerOpen => self.session_editor_open_theme_picker(None, window, cx),
+            EditorKeyIntent::PickerMove(delta) => {
+                let view = self.state().editor.clone();
+                if let Some(picker) = self.session_editor.theme_picker.as_mut() {
+                    if let Some(field) = view.theme_field(&picker.key) {
+                        let filtered = picker_filtered_options(field, &picker.query);
+                        let len = filtered.len();
+                        if len == 0 {
+                            picker.highlight = 0;
+                        } else {
+                            let current = i32::try_from(picker.highlight.min(len - 1)).unwrap_or(0);
+                            picker.highlight = (current + delta)
+                                .rem_euclid(i32::try_from(len).unwrap_or(1))
+                                as usize;
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            EditorKeyIntent::PickerConfirm => {
+                let view = self.state().editor.clone();
+                let Some(picker) = self.session_editor.theme_picker.clone() else {
+                    return;
+                };
+                let Some(field) = view.theme_field(&picker.key) else {
+                    return;
+                };
+                let filtered = picker_filtered_options(field, &picker.query);
+                let Some(option_index) = filtered.get(picker.highlight).copied() else {
+                    return;
+                };
+                let Ok(option_index) = i32::try_from(option_index) else {
+                    return;
+                };
+                let Some(action) = tri_state_choice_action(field, option_index) else {
+                    return;
+                };
+                self.session_editor.theme_picker = None;
+                self.session_editor_emit(action, window, cx);
+                cx.notify();
+            }
+            EditorKeyIntent::PickerClose => {
+                self.session_editor.theme_picker = None;
+                cx.notify();
+            }
+            EditorKeyIntent::PickerType(text) => {
+                if let Some(picker) = self.session_editor.theme_picker.as_mut() {
+                    picker.query.push_str(&text);
+                    picker.highlight = 0;
+                    cx.notify();
+                }
+            }
+            EditorKeyIntent::PickerBackspace => {
+                if let Some(picker) = self.session_editor.theme_picker.as_mut() {
+                    picker.query.pop();
+                    picker.highlight = 0;
+                    cx.notify();
+                }
+            }
             EditorKeyIntent::DismissRowMenu => {
                 if self.session_editor.row_menu.is_some() {
                     self.session_editor.close_row_menu();
@@ -6144,9 +6423,6 @@ impl ShellView {
                 let view = self.state().editor.clone();
                 if focus_is_tunnel_kind(&view, &self.session_editor.focus) {
                     self.session_editor_cycle_tunnel_kind(delta, window, cx);
-                } else if let EditorFocus::ThemeChoice(key) = &self.session_editor.focus {
-                    let key = key.clone();
-                    self.session_editor_cycle_theme_choice(&key, delta, window, cx);
                 }
             }
             EditorKeyIntent::ToggleControl => {
@@ -6162,9 +6438,8 @@ impl ShellView {
                     {
                         self.session_editor_toggle_tunnel_enabled(window, cx);
                     }
-                    EditorFocus::ThemeChoice(key) => {
-                        let key = key.clone();
-                        self.session_editor_toggle_tri_state(&key, window, cx);
+                    EditorFocus::ThemeChoice(_) => {
+                        self.session_editor_open_theme_picker(None, window, cx);
                     }
                     _ => {}
                 }
@@ -6292,7 +6567,9 @@ impl ShellView {
             )
     }
 
-    /// General section: folder (read-only), Name, Host, Port.
+    /// General section: folder (read-only), Name, Host, Port and the general
+    /// session configuration (icon + notes). Styled with the shared
+    /// Settings-style rows (label/description left, control right).
     fn session_editor_general_section(
         &self,
         view: &SessionEditorView,
@@ -6301,17 +6578,7 @@ impl ShellView {
     ) -> Div {
         let focus = &self.session_editor.focus;
         let active = |field: EditorField| *focus == EditorFocus::Field(field);
-        let mut group = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .flex_none()
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.surface_bg);
+        let mut group = super::settings_style::group(theme);
 
         if let Some(folder) = view.folder_value() {
             let mut value = div()
@@ -6329,8 +6596,8 @@ impl ShellView {
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_xs()
-                        .text_color(theme.text_secondary)
+                        .text_size(px(13.0))
+                        .text_color(theme.text_primary)
                         .child(SharedString::from(folder)),
                 );
             if !view.folder_known {
@@ -6342,7 +6609,16 @@ impl ShellView {
                         .child(editor_tr("Folder not found")),
                 );
             }
-            group = group.child(editor_form_row("Folder", false, value, theme));
+            group = group
+                .child(super::settings_style::input_row(
+                    editor_tr("Folder"),
+                    "",
+                    false,
+                    value,
+                    false,
+                    theme,
+                ))
+                .child(super::settings_style::divider(theme));
         }
 
         let name_field = editor_text_field(
@@ -6379,10 +6655,38 @@ impl ShellView {
             cx,
         );
 
+        group = group
+            .child(super::settings_style::input_row(
+                editor_tr("Name"),
+                editor_tr("Shown in the session list."),
+                true,
+                name_field,
+                active(EditorField::Name),
+                theme,
+            ))
+            .child(super::settings_style::divider(theme))
+            .child(super::settings_style::input_row(
+                editor_tr("Host"),
+                editor_tr("Host name or IP address."),
+                true,
+                host_field,
+                active(EditorField::Host),
+                theme,
+            ))
+            .child(super::settings_style::divider(theme))
+            .child(super::settings_style::input_row(
+                editor_tr("Port"),
+                editor_tr("SSH port (1-65535)."),
+                true,
+                port_field,
+                active(EditorField::Port),
+                theme,
+            ))
+            .child(super::settings_style::divider(theme))
+            .child(self.session_editor_icon_block(view, theme, cx))
+            .child(super::settings_style::divider(theme))
+            .child(self.session_editor_notes_block(view, theme, cx));
         group
-            .child(editor_form_row("Name", true, name_field, theme))
-            .child(editor_form_row("Host", true, host_field, theme))
-            .child(editor_form_row("Port", true, port_field, theme))
     }
 
     /// Authentication section: Username + method segmented control + the
@@ -6397,24 +6701,16 @@ impl ShellView {
         let method = view.auth_method();
         let focus = &self.session_editor.focus;
         let active = |field: EditorField| *focus == EditorFocus::Field(field);
-        let mut group = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .flex_none()
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.surface_bg);
-
-        group = group.child(self.session_editor_inherit_bar(
+        let pending = self.session_editor.save_pending;
+        let mut notices: Vec<Div> = Vec::new();
+        let mut col = div().flex().flex_col().gap_3().w_full().flex_none();
+        col = col.child(self.session_editor_inherit_bar(
             view,
             EditorInheritScope::Authentication,
             theme,
             cx,
         ));
+        let mut group = super::settings_style::group(theme);
 
         // --- Username: shared by every auth method -------------------------
         let username_field = editor_text_field(
@@ -6428,56 +6724,42 @@ impl ShellView {
             theme,
             cx,
         );
-        group = group.child(editor_form_row("Username", false, username_field, theme));
+        group = group
+            .child(super::settings_style::input_row(
+                editor_tr("Username"),
+                editor_tr("Login user name."),
+                false,
+                username_field,
+                active(EditorField::Username),
+                theme,
+            ))
+            .child(super::settings_style::divider(theme));
 
-        // --- Auth method: four Host methods in one segmented track ----------
-        let mut track = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_0p5()
-            .flex_none()
-            .p(px(2.0))
-            .rounded_md()
-            .bg(theme.control_bg);
-        for option in EditorAuthMethod::ALL {
-            let selected = option == method;
-            let option_el = div()
-                .id(SharedString::from(format!(
-                    "session-editor-method-{}",
-                    option.id()
-                )))
-                .role(Role::ListItem)
-                .aria_label(editor_tr(option.label()))
-                .aria_selected(selected)
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(24.0))
-                .px_2p5()
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .text_xs()
-                .text_color(if selected {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                })
-                .when(selected, |el| {
-                    el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
-                })
-                .hover(|style| style.text_color(theme.text_primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.session_editor_set_auth_method(option, window, cx);
-                    }),
+        // --- Auth method: one Settings-style choice row --------------------
+        let method_options: Vec<(SharedString, bool)> = EditorAuthMethod::ALL
+            .into_iter()
+            .map(|option| {
+                (
+                    SharedString::from(editor_tr(option.label())),
+                    option == method,
                 )
-                .child(editor_tr(option.label()));
-            track = track.child(option_el);
-        }
-        group = group.child(editor_form_row("Auth method", false, track, theme));
+            })
+            .collect();
+        group = group.child(super::settings_style::choice_row(
+            "session-editor-method",
+            editor_tr("Auth method"),
+            editor_tr("Choose how this session authenticates."),
+            &method_options,
+            !pending,
+            false,
+            theme,
+            cx,
+            Rc::new(|this, index, window, cx| {
+                if let Some(option) = EditorAuthMethod::ALL.get(index) {
+                    this.session_editor_set_auth_method(*option, window, cx);
+                }
+            }),
+        ));
 
         // --- Password / keyboard-interactive saved response ----------------
         if method.uses_password_field() {
@@ -6490,82 +6772,46 @@ impl ShellView {
             } else {
                 "Password"
             };
-            let mut control = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .w_full()
-                .child(editor_text_field(
-                    "session-editor-password",
-                    EditorField::Password,
-                    &self.session_editor.password,
-                    self.session_editor.caret_for_focus(view),
-                    true,
-                    placeholder,
-                    active(EditorField::Password),
-                    theme,
-                    cx,
-                ));
-            let mut hint = div().flex().flex_row().items_center().gap_2().w_full();
-            if has_stored {
-                hint = hint
-                    .child(
-                        div()
-                            .flex_none()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(3.0))
-                            .bg(theme.accent_soft)
-                            .text_xs()
-                            .text_color(theme.accent)
-                            .child(editor_tr("Stored password")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(editor_tr("Leave blank to keep it.")),
-                    );
+            let description = if has_stored {
+                editor_tr("Leave blank to keep the saved password.")
             } else if keyboard {
-                hint = hint.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(editor_tr(
-                            "Stored as the saved keyboard-interactive response.",
-                        )),
-                );
+                editor_tr("Stored as the saved keyboard-interactive response.")
             } else {
-                hint = hint.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(editor_tr("Stored for this session when you save.")),
-                );
-            }
-            control = control.child(hint);
+                editor_tr("Stored for this session when you save.")
+            };
+            let password_field = editor_text_field(
+                "session-editor-password",
+                EditorField::Password,
+                &self.session_editor.password,
+                self.session_editor.caret_for_focus(view),
+                true,
+                placeholder,
+                active(EditorField::Password),
+                theme,
+                cx,
+            );
+            group = group.child(super::settings_style::input_row(
+                editor_tr("Password"),
+                description,
+                !has_stored,
+                password_field,
+                active(EditorField::Password),
+                theme,
+            ));
             if keyboard {
-                control = control.child(editor_note(
+                notices.push(editor_note(
                     theme,
                     editor_tr(
                         "Keyboard-interactive challenges are answered when you connect. The value above is stored as the saved response.",
                     ),
                 ));
             }
-            group = group.child(editor_form_row("Password", !has_stored, control, theme));
         }
 
         // --- Private key: managed-key list, legacy hint, passphrase --------
         if method.uses_key_field() {
-            let mut keys = div().flex().flex_col().gap_1().w_full().flex_none();
             if view.selected_key_missing {
-                keys = keys.child(editor_warning(
+                notices.push(editor_warning(
                     theme,
                     editor_tr(
                         "The selected managed key is no longer available. Choose another key.",
@@ -6573,8 +6819,10 @@ impl ShellView {
                 ));
             }
             if view.key_options.is_empty() {
-                keys = keys.child(
+                notices.push(
                     div()
+                        .w_full()
+                        .px_3()
                         .text_xs()
                         .text_color(theme.text_muted)
                         .child(editor_tr(
@@ -6582,21 +6830,48 @@ impl ShellView {
                         )),
                 );
             } else {
-                for (index, option) in view.key_options.iter().enumerate() {
-                    let index_i32 = i32::try_from(index).unwrap_or(i32::MAX);
-                    let selected = view.selected_key_index == index_i32;
-                    keys = keys.child(editor_key_row(index_i32, option, selected, theme, cx));
-                }
-                if !view.selected_key_missing {
-                    keys = keys.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(editor_tr("Keys are managed in Private Keys.")),
-                    );
+                let key_options: Vec<(SharedString, bool)> = view
+                    .key_options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, option)| {
+                        (
+                            SharedString::from(option.display_label().to_owned()),
+                            view.selected_key_index == index as i32,
+                        )
+                    })
+                    .collect();
+                group = group.child(super::settings_style::divider(theme)).child(
+                    super::settings_style::choice_column_row(
+                        "session-editor-key",
+                        editor_tr("Private key"),
+                        editor_tr("Keys are managed in Private Keys."),
+                        &key_options,
+                        !pending,
+                        false,
+                        theme,
+                        cx,
+                        Rc::new(|this, index, window, cx| {
+                            if let Ok(index) = i32::try_from(index) {
+                                this.session_editor_select_key(index, window, cx);
+                            }
+                        }),
+                    ),
+                );
+                if let Some(selected) = view.selected_key() {
+                    let detail = selected.detail.trim();
+                    if !detail.is_empty() {
+                        notices.push(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(detail.to_owned())),
+                        );
+                    }
                 }
             }
-            group = group.child(editor_labeled_block("Private key", keys, theme));
 
             if view.has_legacy_key() {
                 let legacy = div()
@@ -6625,26 +6900,36 @@ impl ShellView {
                                 editor_tr("Legacy key path. Select a managed key to migrate this session.")
                             }),
                     );
-                group = group.child(editor_labeled_block("Legacy key", legacy, theme));
+                group = group.child(super::settings_style::divider(theme)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .w_full()
+                        .flex_none()
+                        .px_3()
+                        .py_2p5()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(theme.text_primary)
+                                .child(editor_tr("Legacy key")),
+                        )
+                        .child(legacy),
+                );
             }
 
-            let mut passphrase_control =
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w_full()
-                    .child(editor_text_field(
-                        "session-editor-passphrase",
-                        EditorField::Passphrase,
-                        &self.session_editor.passphrase,
-                        self.session_editor.caret_for_focus(view),
-                        true,
-                        "Empty = ask when needed",
-                        active(EditorField::Passphrase),
-                        theme,
-                        cx,
-                    ));
+            let passphrase_field = editor_text_field(
+                "session-editor-passphrase",
+                EditorField::Passphrase,
+                &self.session_editor.passphrase,
+                self.session_editor.caret_for_focus(view),
+                true,
+                "Empty = ask when needed",
+                active(EditorField::Passphrase),
+                theme,
+                cx,
+            );
             let passphrase_hint = if view.legacy_key_has_passphrase {
                 editor_tr(
                     "A passphrase is already stored for the legacy key. Leave blank to keep it.",
@@ -6652,28 +6937,26 @@ impl ShellView {
             } else {
                 editor_tr("Optional. Leave blank to be asked when the key is needed.")
             };
-            passphrase_control = passphrase_control.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(passphrase_hint),
+            group = group.child(super::settings_style::divider(theme)).child(
+                super::settings_style::input_row(
+                    editor_tr("Passphrase"),
+                    passphrase_hint,
+                    false,
+                    passphrase_field,
+                    active(EditorField::Passphrase),
+                    theme,
+                ),
             );
-            group = group.child(editor_form_row(
-                "Passphrase",
-                false,
-                passphrase_control,
-                theme,
-            ));
         }
 
         if method == EditorAuthMethod::Agent {
-            group = group.child(editor_note(
+            notices.push(editor_note(
                 theme,
                 editor_tr("SSH agent authentication. No password or key is stored for this session; the agent must hold the key when you connect."),
             ));
         }
         if method == EditorAuthMethod::Unknown {
-            group = group.child(editor_warning(
+            notices.push(editor_warning(
                 theme,
                 editor_tr(
                     "The Host reported an unknown authentication method. Choose a method above.",
@@ -6681,9 +6964,11 @@ impl ShellView {
             ));
         }
 
-        group = group.child(self.session_editor_auth_test_banner(view, theme));
-
-        group
+        col = col.child(group);
+        for notice in notices {
+            col = col.child(notice);
+        }
+        col.child(self.session_editor_auth_test_banner(view, theme))
     }
 
     /// Footer: inline validation / save failure text on the left, Test
@@ -6954,9 +7239,10 @@ impl ShellView {
             .child(card)
     }
 
-    /// Page-level Inherit bar: label + Inherit/Custom toggle, and while
-    /// Inheriting the Host source line and the resolved parent summary /
-    /// "no parent" explanation. The toggle only dispatches the Host call.
+    /// Page-level Inherit row: one Settings-style switch for the whole page
+    /// (label + description left, switch right), with the Host source line and
+    /// resolved parent summary while inheriting. The switch only dispatches
+    /// the Host call; the UI never flips it locally.
     fn session_editor_inherit_bar(
         &self,
         view: &SessionEditorView,
@@ -6966,53 +7252,33 @@ impl ShellView {
     ) -> Div {
         let inherit = view.inherit(scope);
         let pending = self.session_editor.save_pending;
-        let toggle = editor_toggle_pill(
+        let detail = if inherit {
+            view.inherit_detail_line(scope)
+        } else {
+            editor_tr("Override the parent defaults on this page.").to_owned()
+        };
+        let switch = super::settings_style::toggle_row(
             SharedString::from(format!("session-editor-inherit-{}", scope.id())),
-            editor_tr(if inherit { "Inherit" } else { "Custom" }),
+            SharedString::from(editor_tr("Inherit from parent")),
             editor_tr("Inherit from parent"),
+            SharedString::from(detail),
             inherit,
+            false,
             !pending,
             theme,
             cx,
-            move |this, window, cx| this.session_editor_toggle_inherit(scope, window, cx),
+            Rc::new(move |this, window, cx| this.session_editor_toggle_inherit(scope, window, cx)),
         );
-        let mut bar = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .flex_none()
-            .p_2()
-            .rounded_md()
-            .bg(theme.control_bg)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .w_full()
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(icons::icon("shield", 13.0, theme.text_muted)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(editor_tr("Inherit from parent")),
-                    )
-                    .child(toggle),
-            );
+        let mut bar = super::settings_style::group(theme).child(switch);
         if inherit {
             if let Some(source) = view.inherit_source_line(scope) {
-                bar = bar.child(
+                bar = bar.child(super::settings_style::divider(theme)).child(
                     div()
                         .w_full()
-                        .text_xs()
+                        .flex_none()
+                        .px_3()
+                        .py_2()
+                        .text_sm()
                         .text_color(theme.text_muted)
                         .child(SharedString::from(source)),
                 );
@@ -7020,8 +7286,11 @@ impl ShellView {
             bar = bar.child(
                 div()
                     .w_full()
-                    .text_xs()
+                    .flex_none()
+                    .px_3()
+                    .pb_2p5()
                     .text_color(theme.text_muted)
+                    .text_size(px(11.0))
                     .child(SharedString::from(view.inherit_detail_line(scope))),
             );
         }
@@ -7346,42 +7615,35 @@ impl ShellView {
         col =
             col.child(self.session_editor_inherit_bar(view, EditorInheritScope::Proxy, theme, cx));
         let rows = view.proxy_option_rows();
-        let mut list = div()
-            .id("session-editor-proxy-list")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .flex_none();
-        for (index, raw_label) in rows.iter().enumerate() {
-            let index_i32 = index as i32;
-            let label: SharedString = if index == 0 {
-                SharedString::from(editor_tr("No Proxy"))
-            } else {
-                SharedString::from(raw_label.clone())
-            };
-            let detail: Option<SharedString> = if index == 0 {
-                None
-            } else {
-                view.proxy_options
-                    .get(index - 1)
-                    .map(|option| option.detail.trim().to_owned())
-                    .filter(|detail| !detail.is_empty())
-                    .map(SharedString::from)
-            };
-            let selected = view.proxy_option_index == index_i32;
-            list = list.child(editor_radio_row(
-                SharedString::from(format!("session-editor-proxy-{index}")),
-                label,
-                detail,
-                selected,
+        let options: Vec<(SharedString, bool)> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, raw_label)| {
+                let label: SharedString = if index == 0 {
+                    SharedString::from(editor_tr("No Proxy"))
+                } else {
+                    SharedString::from(raw_label.clone())
+                };
+                (label, view.proxy_option_index == index as i32)
+            })
+            .collect();
+        col = col.child(super::settings_style::group(theme).child(
+            super::settings_style::choice_column_row(
+                "session-editor-proxy",
+                editor_tr("Proxy"),
+                editor_tr("Managed proxy profile used for this session."),
+                &options,
                 !pending,
+                false,
                 theme,
                 cx,
-                move |this, window, cx| this.session_editor_choose_proxy(index_i32, window, cx),
-            ));
-        }
-        col = col.child(list);
+                Rc::new(|this, index, window, cx| {
+                    if let Ok(index) = i32::try_from(index) {
+                        this.session_editor_choose_proxy(index, window, cx);
+                    }
+                }),
+            ),
+        ));
         if rows.len() <= 1 {
             col = col.child(editor_note(
                 theme,
@@ -7615,8 +7877,9 @@ impl ShellView {
         self.session_editor_emit(kind.set_action(), window, cx);
     }
 
-    /// Appearance section: Inherit bar, reset-all, optional color-scheme
-    /// fallback cycler, tri-state Appearance + Terminal rows, icon and notes.
+    /// Appearance section: one page-level Inherit switch, live terminal
+    /// preview, reset-all and the Settings-style Appearance + Terminal value
+    /// rows. Icon and notes are general session configuration (General page).
     fn session_editor_appearance_section(
         &self,
         view: &SessionEditorView,
@@ -7631,6 +7894,23 @@ impl ShellView {
             theme,
             cx,
         ));
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .flex_none()
+                .child(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(editor_tr("Preview")),
+                )
+                .child(self.session_editor_preview_box(view, theme)),
+        );
         if !view.inherit_terminal_style {
             col = col.child(
                 div()
@@ -7661,15 +7941,54 @@ impl ShellView {
                     )),
             );
         }
+        let mut group = super::settings_style::group(theme);
+        let mut first = true;
         if !view.appearance_has_scheme_field() {
-            col = col.child(self.session_editor_scheme_fallback(view, theme, cx));
+            group = group.child(self.session_editor_scheme_fallback(view, theme, cx));
+            first = false;
         }
         for field in view.all_theme_fields() {
-            col = col.child(self.session_editor_tri_state_row(view, field, theme, cx));
+            if !first {
+                group = group.child(super::settings_style::divider(theme));
+            }
+            first = false;
+            group = group.child(self.session_editor_tri_state_row(view, field, theme, cx));
         }
-        col = col.child(self.session_editor_icon_block(view, theme, cx));
-        col = col.child(self.session_editor_notes_block(view, theme, cx));
-        col
+        col.child(group)
+    }
+
+    /// Fixed Appearance preview box painted from the Host-rendered
+    /// `session_editor_preview` frame (RGBA8 -> BGRA8 `img`) over
+    /// `session_editor_preview_background`. No frame yet falls back to the
+    /// surface colour plus a short notice; nothing is drawn locally.
+    fn session_editor_preview_box(&self, view: &SessionEditorView, theme: &Theme) -> Stateful<Div> {
+        let surface = super::theme_manager_dialog::rgb_color(view.preview_background);
+        let preview = div()
+            .id("session-editor-preview")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .h(px(SESSION_EDITOR_PREVIEW_HEIGHT))
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .bg(surface);
+        match view
+            .preview
+            .as_ref()
+            .and_then(super::theme_manager_dialog::theme_preview_image)
+        {
+            Some(image) => preview.child(img(image).size_full().object_fit(ObjectFit::Contain)),
+            None => preview.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(editor_tr("No preview frame from the host.")),
+            ),
+        }
     }
 
     /// Fallback color-scheme cycler used only when the Host did not include a
@@ -7751,12 +8070,15 @@ impl ShellView {
                 cx,
                 move |this, window, cx| this.session_editor_select_scheme(right_index, window, cx),
             ));
-        editor_labeled_block("Color scheme", row, theme)
+        super::settings_style::input_row(editor_tr("Color scheme"), "", false, row, false, theme)
     }
 
-    /// One tri-state override row: label, Inherit/Explicit toggle pill, source
-    /// line (+ palette swatches), value control (choice cycler / text input /
-    /// read-only value) and the Host hint.
+    /// One Settings-style Appearance / Terminal value row: label + hint (+
+    /// source line / palette swatches while Custom) on the left, value control
+    /// on the right. Inherit is per page, so there is no per-field Inherit
+    /// pill: while the page inherits each row is read-only and shows the
+    /// effective inherited value; while Custom the control is editable (choice
+    /// rows open the dropdown picker, text rows accept typing).
     fn session_editor_tri_state_row(
         &self,
         view: &SessionEditorView,
@@ -7765,6 +8087,7 @@ impl ShellView {
         cx: &mut Context<ShellView>,
     ) -> Stateful<Div> {
         let pending = self.session_editor.save_pending;
+        let page_inherit = view.inherit_terminal_style;
         let key = field.key.clone();
         let explicit = field.is_explicit();
         let focused = self.session_editor.focus == EditorFocus::ThemeText(key.clone())
@@ -7774,99 +8097,123 @@ impl ShellView {
         } else {
             editor_theme_label(&field.label)
         };
-
-        let toggle_key = key.clone();
-        let state_toggle = editor_toggle_pill(
-            SharedString::from(format!("session-editor-theme-{key}-state")),
-            editor_tr(field.state_label()),
-            editor_tr(if explicit { "Explicit" } else { "Inherit" }),
-            explicit,
-            !pending,
-            theme,
-            cx,
-            move |this, window, cx| this.session_editor_toggle_tri_state(&toggle_key, window, cx),
+        let hint = field.hint.trim();
+        let mut left = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
+            div()
+                .text_size(px(13.0))
+                .text_color(theme.text_primary)
+                .truncate()
+                .child(SharedString::from(label.clone())),
         );
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .child(
+        if !hint.is_empty() {
+            left = left.child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .truncate()
-                    .child(SharedString::from(label.clone())),
-            )
-            .child(state_toggle);
-
-        let mut source_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
                     .text_size(px(11.0))
-                    .text_color(if explicit {
-                        theme.accent
-                    } else {
-                        theme.text_muted
-                    })
-                    .child(SharedString::from(theme_source_label(field))),
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(editor_theme_hint(hint))),
             );
-        if field.is_choice() && key == KEY_COLOR_SCHEME && !field.swatches.is_empty() {
-            let mut swatches = div().flex().flex_row().items_center().gap_1().flex_none();
-            for rgb in field.swatches.iter().take(8) {
-                swatches = swatches.child(
+        }
+        if !page_inherit {
+            let mut source_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .w_full()
+                .flex_none()
+                .child(
                     div()
-                        .size(px(10.0))
-                        .rounded(px(2.0))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(rgba_from_rgb(*rgb)),
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(if explicit {
+                            theme.accent
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(SharedString::from(theme_source_label(field))),
                 );
+            if field.is_choice() && key == KEY_COLOR_SCHEME && !field.swatches.is_empty() {
+                for rgb in field.swatches.iter().take(8) {
+                    source_row = source_row.child(
+                        div()
+                            .flex_none()
+                            .size(px(10.0))
+                            .rounded(px(2.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(rgba_from_rgb(*rgb)),
+                    );
+                }
             }
-            source_row = source_row.child(swatches);
+            left = left.child(source_row);
         }
 
-        let value_el: Div = if field.is_choice() {
-            let option_count = field.options.len();
-            let enabled = !pending && option_count > 0;
-            let current_label = field.display_value();
-            let current_label = if current_label.trim().is_empty() {
+        let value_el: AnyElement = if page_inherit {
+            let display = if field.is_choice() {
+                field.display_value()
+            } else if field.value.trim().is_empty() {
                 "—".to_owned()
             } else {
-                current_label
+                field.value.clone()
             };
-            let prev_key = key.clone();
-            let next_key = key.clone();
-            let focus_key = key.clone();
-            let center_label = if option_count == 0 {
+            div()
+                .w_full()
+                .h(px(30.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.control_bg)
+                .opacity(0.65)
+                .text_size(px(13.0))
+                .text_color(theme.text_secondary)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(SharedString::from(display)),
+                )
+                .into_any_element()
+        } else if field.is_choice() {
+            let option_count = field.options.len();
+            let enabled = !pending && option_count > 0;
+            let current_label = if option_count == 0 {
                 editor_tr("No options are available.").to_owned()
             } else {
-                current_label
+                let current = field.display_value();
+                if current.trim().is_empty() {
+                    "—".to_owned()
+                } else {
+                    current
+                }
             };
-            let mut center = div()
+            let focus_key = key.clone();
+            let mut trigger = div()
                 .id(SharedString::from(format!(
                     "session-editor-theme-{key}-value"
                 )))
+                .role(Role::Button)
+                .aria_label(SharedString::from(label.clone()))
+                .aria_value(SharedString::from(current_label.clone()))
                 .flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
+                .flex_row()
                 .items_center()
-                .px_1()
-                .rounded(px(4.0))
+                .justify_between()
+                .gap_2()
+                .w_full()
+                .h(px(30.0))
+                .px_2()
+                .rounded_md()
+                .border_1()
+                .border_color(if focused && enabled {
+                    theme.focus_ring
+                } else {
+                    theme.input_border
+                })
+                .bg(theme.input_bg)
                 .text_size(px(13.0))
                 .text_color(if option_count == 0 {
                     theme.text_muted
@@ -7877,15 +8224,16 @@ impl ShellView {
                     div()
                         .min_w_0()
                         .truncate()
-                        .child(SharedString::from(center_label)),
-                );
-            if !pending {
-                center = center
+                        .child(SharedString::from(current_label)),
+                )
+                .child(icons::icon("chevron-down", 14.0, theme.text_secondary));
+            if enabled {
+                trigger = trigger
                     .cursor_pointer()
-                    .hover(move |style| style.bg(theme.hover_bg))
+                    .hover(|style| style.bg(theme.hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, _window, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             let view = this.state().editor.clone();
                             this.session_editor_set_focus(
@@ -7893,48 +8241,18 @@ impl ShellView {
                                 EditorFocus::ThemeChoice(focus_key.clone()),
                                 cx,
                             );
+                            this.session_editor_open_theme_picker(
+                                Some((
+                                    ev.position.x.as_f32() - 140.0,
+                                    ev.position.y.as_f32() + 22.0,
+                                )),
+                                window,
+                                cx,
+                            );
                         }),
                     );
             }
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .w_full()
-                .flex_none()
-                .h(px(32.0))
-                .rounded_md()
-                .border_1()
-                .border_color(if focused {
-                    theme.focus_ring
-                } else {
-                    theme.input_border
-                })
-                .bg(theme.input_bg)
-                .child(editor_chevron_button(
-                    SharedString::from(format!("session-editor-theme-{key}-prev")),
-                    "chevron-left",
-                    editor_tr("Previous"),
-                    enabled,
-                    theme,
-                    cx,
-                    move |this, window, cx| {
-                        this.session_editor_cycle_theme_choice(&prev_key, -1, window, cx)
-                    },
-                ))
-                .child(center)
-                .child(editor_chevron_button(
-                    SharedString::from(format!("session-editor-theme-{key}-next")),
-                    "chevron-right",
-                    editor_tr("Next"),
-                    enabled,
-                    theme,
-                    cx,
-                    move |this, window, cx| {
-                        this.session_editor_cycle_theme_choice(&next_key, 1, window, cx)
-                    },
-                ))
+            trigger.into_any_element()
         } else if field.accepts_text() {
             let focus_key = key.clone();
             let input = editor_focus_input(
@@ -7949,18 +8267,22 @@ impl ShellView {
                 theme,
                 cx,
             );
-            div().w_full().flex_none().child(input)
+            div().w_full().flex_none().child(input).into_any_element()
         } else {
             div()
                 .w_full()
-                .flex_none()
-                .text_xs()
+                .h(px(30.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .text_size(px(13.0))
                 .text_color(theme.text_secondary)
                 .child(SharedString::from(if field.value.trim().is_empty() {
                     "—".to_owned()
                 } else {
                     field.value.clone()
                 }))
+                .into_any_element()
         };
 
         let mut row = div()
@@ -7968,37 +8290,34 @@ impl ShellView {
                 "session-editor-theme-row-{key}"
             )))
             .flex()
-            .flex_col()
-            .gap_1p5()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_4()
             .w_full()
             .flex_none()
-            .p_2p5()
-            .rounded_md()
-            .border_1()
-            .border_color(if focused {
-                theme.focus_ring
-            } else {
-                theme.border
-            })
-            .bg(theme.surface_bg)
-            .child(header)
-            .child(source_row)
-            .child(value_el);
-        let hint = field.hint.trim();
-        if !hint.is_empty() {
-            row = row.child(
+            .px_3()
+            .py_2p5()
+            .child(left)
+            .child(
                 div()
-                    .w_full()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(editor_theme_hint(hint))),
+                    .flex_none()
+                    .w(px(300.0))
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(value_el),
             );
+        if focused && !page_inherit {
+            row = row.border_1().border_color(theme.focus_ring);
         }
         row
     }
 
-    /// Icon block: preview glyph, four Host icon index options, reset and —
-    /// when `Custom image` is selected — the typed custom path plus the real
+    /// Icon row (General): preview glyph, four Host icon index options as a
+    /// Settings choice track on the right of the label + description, reset and
+    /// — when `Custom image` is selected — the typed custom path plus the real
     /// native Browse button (disabled only while unavailable / saving).
     fn session_editor_icon_block(
         &self,
@@ -8013,73 +8332,88 @@ impl ShellView {
             3 => "★",
             _ => "•",
         };
+        let options: Vec<(SharedString, bool)> = (0..=3i32)
+            .map(|index| {
+                (
+                    SharedString::from(editor_tr(icon_option_label(index))),
+                    view.icon_index == index,
+                )
+            })
+            .collect();
+        let track = super::settings_style::choice_track(
+            "session-editor-icon",
+            &options,
+            !pending,
+            theme,
+            cx,
+            Rc::new(|this, index, window, cx| {
+                if let Ok(index) = i32::try_from(index) {
+                    this.session_editor_select_icon_index(index, window, cx);
+                }
+            }),
+        );
         let mut block = div()
             .id("session-editor-icon-block")
             .flex()
             .flex_col()
-            .gap_2()
             .w_full()
             .flex_none()
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.surface_bg)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .justify_between()
+                    .gap_4()
                     .w_full()
                     .flex_none()
+                    .px_3()
+                    .py_2p5()
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
                             .flex_1()
                             .min_w_0()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(editor_tr("Session icon")),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(theme.text_primary)
+                                            .child(editor_tr("Session icon")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(22.0))
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(theme.input_border)
+                                            .bg(theme.control_bg)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(glyph),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(editor_tr("Shown in the session list.")),
+                            ),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(26.0))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme.input_border)
-                            .bg(theme.control_bg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(glyph),
-                    ),
+                    .child(track),
             );
-        let mut track = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_0p5()
-            .flex_none()
-            .p(px(2.0))
-            .rounded_md()
-            .bg(theme.control_bg);
-        for index in 0..=3i32 {
-            let selected = view.icon_index == index;
-            track = track.child(editor_segment(
-                SharedString::from(format!("session-editor-icon-{index}")),
-                editor_tr(icon_option_label(index)),
-                selected,
-                !pending,
-                theme,
-                cx,
-                move |this, window, cx| this.session_editor_select_icon_index(index, window, cx),
-            ));
-        }
-        block = block.child(track);
         if view.icon_index == 3 {
             let browse_enabled = icon_browse_enabled(
                 pending || self.session_editor.icon_pick_in_flight,
@@ -8106,7 +8440,16 @@ impl ShellView {
                 theme,
                 cx,
             );
-            block = block.child(div().w_full().flex_none().child(input));
+            block = block.child(div().w_full().flex_none().child(
+                super::settings_style::input_row(
+                    editor_tr("Custom image path"),
+                    "",
+                    false,
+                    input,
+                    self.session_editor.focus == EditorFocus::IconCustom,
+                    theme,
+                ),
+            ));
             block = block.child(
                 div()
                     .flex()
@@ -8115,6 +8458,8 @@ impl ShellView {
                     .gap_2()
                     .w_full()
                     .flex_none()
+                    .px_3()
+                    .pb_2p5()
                     .child(editor_button(
                         "session-editor-icon-browse",
                         "Browse",
@@ -8142,6 +8487,8 @@ impl ShellView {
                 .justify_end()
                 .w_full()
                 .flex_none()
+                .px_3()
+                .pb_2p5()
                 .child(editor_button(
                     "session-editor-icon-reset",
                     "Reset to default",
@@ -8178,35 +8525,16 @@ impl ShellView {
         let _ = view;
         div()
             .id("session-editor-notes-block")
-            .flex()
-            .flex_col()
-            .gap_2()
             .w_full()
             .flex_none()
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(if active {
-                theme.focus_ring
-            } else {
-                theme.border
-            })
-            .bg(theme.surface_bg)
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .child(editor_tr("Notes")),
-            )
-            .child(div().w_full().flex_none().child(input))
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(editor_tr("Notes are saved with the session.")),
-            )
+            .child(super::settings_style::input_row(
+                editor_tr("Notes"),
+                editor_tr("Notes are saved with the session."),
+                false,
+                input,
+                active,
+                theme,
+            ))
     }
 
     /// Login Script step sub-dialog layer (Host-projected `editor_login_step_*`).
@@ -9056,6 +9384,20 @@ impl ShellView {
                     .child(self.session_editor_row_menu(&view, &menu, theme, None, cx));
             }
         }
+        // Appearance dropdown picker popup (window-anchored deferred layer
+        // above the editor card and below no Host sub-dialog / discard / menu).
+        if let Some(picker) = self.session_editor.theme_picker.clone() {
+            if !view.discard_visible()
+                && !view.login_step_dialog_visible
+                && !view.tunnel_dialog_visible
+                && self.session_editor.row_menu.is_none()
+                && view.section() == EditorSection::Appearance
+            {
+                layer = layer
+                    .child(session_editor_theme_picker_scrim(&picker, cx))
+                    .child(self.session_editor_theme_picker(&view, &picker, theme, cx));
+            }
+        }
         Some(layer)
     }
 
@@ -9347,6 +9689,60 @@ fn session_editor_row_menu_scrim(menu: &EditorRowMenu, cx: &mut Context<ShellVie
             .child(scrim),
     )
     .with_priority(10)
+    .into_any_element()
+}
+
+/// Transparent full-window click-catcher behind the open Appearance dropdown
+/// picker. Any click outside the popup closes it without touching the editor
+/// behind; wheel scrolling is swallowed. Deferred + anchored in window
+/// coordinates so the tool-window root inset / clip cannot shift it.
+fn session_editor_theme_picker_scrim(
+    picker: &EditorThemePicker,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let scrim = div()
+        .id("session-editor-theme-picker-scrim")
+        .w(px(picker.viewport_width.max(1.0)))
+        .h(px(picker.viewport_height.max(1.0)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                if this.session_editor.theme_picker.is_some() {
+                    this.session_editor.theme_picker = None;
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                if this.session_editor.theme_picker.is_some() {
+                    this.session_editor.theme_picker = None;
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                if this.session_editor.theme_picker.is_some() {
+                    this.session_editor.theme_picker = None;
+                    cx.notify();
+                }
+            }),
+        )
+        .on_scroll(cx.listener(|_this, _ev: &ScrollEvent, _window, cx| {
+            cx.stop_propagation();
+        }));
+    deferred(
+        anchored()
+            .position(gpui::point(px(0.0), px(0.0)))
+            .child(scrim),
+    )
+    .with_priority(12)
     .into_any_element()
 }
 
@@ -11037,6 +11433,7 @@ mod tests {
                 EditorFocus::Field(EditorField::Name),
                 EditorFocus::Field(EditorField::Host),
                 EditorFocus::Field(EditorField::Port),
+                EditorFocus::Notes,
             ]
         );
 
@@ -11089,6 +11486,7 @@ mod tests {
         assert!(editor_focusables(&view).is_empty());
 
         view.section_text = "terminal-style".to_owned();
+        view.inherit_terminal_style = false;
         view.icon_index = 0;
         view.appearance_fields = vec![
             tri_state(
@@ -11125,20 +11523,19 @@ mod tests {
                 EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned()),
                 EditorFocus::ThemeText("appearance.font_size".to_owned()),
                 EditorFocus::ThemeText("terminal.scrollback_lines".to_owned()),
-                EditorFocus::Notes,
             ]
         );
+        // Icon and notes are general session configuration: they live on the
+        // General page, not in Appearance.
+        view.section_text = "general".to_owned();
         view.icon_index = 3;
-        assert_eq!(
-            editor_focusables(&view),
-            vec![
-                EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned()),
-                EditorFocus::ThemeText("appearance.font_size".to_owned()),
-                EditorFocus::ThemeText("terminal.scrollback_lines".to_owned()),
-                EditorFocus::IconCustom,
-                EditorFocus::Notes,
-            ]
-        );
+        let focus = editor_focusables(&view);
+        assert!(focus.contains(&EditorFocus::IconCustom));
+        assert_eq!(focus.last(), Some(&EditorFocus::Notes));
+        // While Appearance inherits, its value rows are read-only and skipped.
+        view.section_text = "terminal-style".to_owned();
+        view.inherit_terminal_style = true;
+        assert!(editor_focusables(&view).is_empty());
     }
 
     #[test]
@@ -11199,7 +11596,7 @@ mod tests {
         let mut view = edit_view();
         let mut focus = EditorFocus::Field(EditorField::Name);
         let mut forward = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             forward.push(focus.clone());
             focus = next_focus(&view, &focus, true).unwrap();
         }
@@ -11209,6 +11606,7 @@ mod tests {
                 EditorFocus::Field(EditorField::Name),
                 EditorFocus::Field(EditorField::Host),
                 EditorFocus::Field(EditorField::Port),
+                EditorFocus::Notes,
             ]
         );
         assert_eq!(focus, EditorFocus::Field(EditorField::Name));
@@ -11257,8 +11655,10 @@ mod tests {
         assert_eq!(next_focus(&view, &EditorFocus::None, true), None);
         assert_eq!(next_focus(&view, &EditorFocus::None, false), None);
 
-        // Appearance focusable order wraps Notes -> first theme choice.
+        // Appearance focusable order is its theme rows only (unless the page
+        // inherits, in which case its rows are read-only and skipped).
         view.section_text = "terminal-style".to_owned();
+        view.inherit_terminal_style = false;
         view.appearance_fields = vec![tri_state(
             KEY_COLOR_SCHEME,
             "Color scheme",
@@ -11271,9 +11671,15 @@ mod tests {
         view.terminal_fields.clear();
         view.icon_index = 0;
         assert_eq!(
-            next_focus(&view, &EditorFocus::Notes, true),
+            next_focus(
+                &view,
+                &EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned()),
+                true
+            ),
             Some(EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned()))
         );
+        view.inherit_terminal_style = true;
+        assert_eq!(next_focus(&view, &EditorFocus::None, true), None);
     }
 
     #[test]
@@ -11313,10 +11719,14 @@ mod tests {
         ));
 
         view.section_text = "terminal-style".to_owned();
+        assert!(!focus_is_text(&view, &EditorFocus::Notes));
+        view.section_text = "general".to_owned();
         assert!(focus_is_text(&view, &EditorFocus::Notes));
         assert!(!focus_is_text(&view, &EditorFocus::IconCustom));
         view.icon_index = 3;
         assert!(focus_is_text(&view, &EditorFocus::IconCustom));
+        view.section_text = "terminal-style".to_owned();
+        view.inherit_terminal_style = false;
         assert!(focus_is_text(
             &view,
             &EditorFocus::ThemeText("appearance.font_size".to_owned())
@@ -11326,6 +11736,15 @@ mod tests {
             &EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned())
         ));
         assert!(focus_is_toggle(
+            &view,
+            &EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned())
+        ));
+        view.inherit_terminal_style = true;
+        assert!(!focus_is_text(
+            &view,
+            &EditorFocus::ThemeText("appearance.font_size".to_owned())
+        ));
+        assert!(!focus_is_toggle(
             &view,
             &EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned())
         ));
@@ -11388,6 +11807,7 @@ mod tests {
 
         // Appearance focuses the first tri-state row.
         view.section_text = "terminal-style".to_owned();
+        view.inherit_terminal_style = false;
         state.sync(&view);
         assert_eq!(
             state.focus,
@@ -12477,6 +12897,7 @@ mod tests {
     fn theme_text_typing_and_actions_send_full_values_keyed_by_field() {
         let mut view = advanced_view();
         view.section_text = "terminal-style".to_owned();
+        view.inherit_terminal_style = false;
         let key = "appearance.font_size";
         view.appearance_fields
             .iter_mut()
@@ -12676,6 +13097,7 @@ mod tests {
     fn notes_and_icon_custom_buffers_initialize_keep_typing_and_clear() {
         let mut view = advanced_view();
         view.section_text = "terminal-style".to_owned();
+        view.inherit_terminal_style = false;
         view.icon_index = 3;
         view.icon_custom_text = "C:\\icons\\old.png".to_owned();
         view.notes_text = "old note".to_owned();
@@ -13621,6 +14043,7 @@ mod tests {
     fn key_intent_theme_choice_and_text_routes() {
         let mut view = advanced_view();
         view.section_text = "terminal-style".to_owned();
+        view.inherit_terminal_style = false;
         // Appearance section focus starts on the first tri-state choice.
         let mut state = opened_state(&view);
         assert_eq!(
@@ -13628,11 +14051,12 @@ mod tests {
             EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned())
         );
         for (key, expected) in [
-            ("left", EditorKeyIntent::CycleOption(-1)),
-            ("up", EditorKeyIntent::CycleOption(-1)),
-            ("right", EditorKeyIntent::CycleOption(1)),
-            ("down", EditorKeyIntent::CycleOption(1)),
-            ("space", EditorKeyIntent::ToggleControl),
+            ("left", EditorKeyIntent::Ignore),
+            ("up", EditorKeyIntent::Ignore),
+            ("right", EditorKeyIntent::Ignore),
+            ("down", EditorKeyIntent::Ignore),
+            ("space", EditorKeyIntent::PickerOpen),
+            ("enter", EditorKeyIntent::PickerOpen),
         ] {
             assert_eq!(
                 intent_for(&view, &state, key, None),
@@ -13647,10 +14071,6 @@ mod tests {
         assert_eq!(
             intent_for(&view, &state, "backspace", None),
             EditorKeyIntent::Ignore
-        );
-        assert_eq!(
-            intent_for(&view, &state, "enter", None),
-            EditorKeyIntent::Save
         );
         assert_eq!(
             intent_for(&view, &state, "escape", None),
@@ -13699,6 +14119,7 @@ mod tests {
         );
 
         // Notes / IconCustom focus.
+        view.section_text = "general".to_owned();
         state.set_focus(&view, EditorFocus::Notes);
         assert_eq!(
             intent_for(&view, &state, "n", Some("n")),
@@ -14011,5 +14432,143 @@ mod tests {
             "Could not save the session: disk full"
         );
         i18n::set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn appearance_dropdown_filters_fonts_and_starts_on_the_projected_selection() {
+        let field = tri_state(
+            KEY_FONT_FAMILY,
+            "Font family",
+            "choice",
+            "explicit",
+            "Consolas",
+            &["DejaVu Sans Mono", "Consolas", "Fira Code"],
+            1,
+        );
+        let all = picker_filtered_options(&field, "");
+        assert_eq!(all, vec![0, 1, 2]);
+        assert_eq!(picker_initial_highlight(&field, &all), 1);
+        assert_eq!(picker_filtered_options(&field, "  FI "), vec![2]);
+        assert_eq!(
+            picker_initial_highlight(&field, &picker_filtered_options(&field, "fi")),
+            0
+        );
+        assert!(picker_filtered_options(&field, "zzz").is_empty());
+        assert!(picker_searchable(KEY_FONT_FAMILY));
+        assert!(!picker_searchable(KEY_COLOR_SCHEME));
+        // Scheme options can also be typed-filtered in the model, but the
+        // picker only shows the search box for fonts.
+        let scheme = tri_state(
+            KEY_COLOR_SCHEME,
+            "Color scheme",
+            "choice",
+            "explicit",
+            "Solarized Dark",
+            &["gTerm Default", "Solarized Dark"],
+            1,
+        );
+        assert_eq!(picker_initial_highlight(&scheme, &[0, 1]), 1);
+    }
+
+    #[test]
+    fn appearance_dropdown_keyboard_moves_closes_and_types_only_for_fonts() {
+        let mut view = advanced_view();
+        view.section_text = "terminal-style".to_owned();
+        view.inherit_terminal_style = false;
+        let mut state = opened_state(&view);
+        state.focus = EditorFocus::ThemeChoice(KEY_FONT_FAMILY.to_owned());
+        state.theme_picker = Some(EditorThemePicker {
+            key: KEY_FONT_FAMILY.to_owned(),
+            query: String::new(),
+            highlight: 0,
+            anchor_x: 40.0,
+            anchor_y: 60.0,
+            viewport_width: 900.0,
+            viewport_height: 700.0,
+        });
+        let mods = EditorKeyMods::default();
+        assert_eq!(
+            editor_key_intent(&view, &state, "down", None, false, mods),
+            EditorKeyIntent::PickerMove(1)
+        );
+        assert_eq!(
+            editor_key_intent(&view, &state, "up", None, false, mods),
+            EditorKeyIntent::PickerMove(-1)
+        );
+        assert_eq!(
+            editor_key_intent(&view, &state, "enter", None, false, mods),
+            EditorKeyIntent::PickerConfirm
+        );
+        assert_eq!(
+            editor_key_intent(&view, &state, "escape", None, false, mods),
+            EditorKeyIntent::PickerClose
+        );
+        assert_eq!(
+            editor_key_intent(&view, &state, "f", Some("f"), false, mods),
+            EditorKeyIntent::PickerType("f".to_owned())
+        );
+
+        // Closed picker: Enter/Space on a choice row open it instead of Save.
+        state.theme_picker = None;
+        assert_eq!(
+            editor_key_intent(&view, &state, "enter", None, false, mods),
+            EditorKeyIntent::PickerOpen
+        );
+        assert_eq!(
+            editor_key_intent(&view, &state, "space", Some(" "), false, mods),
+            EditorKeyIntent::PickerOpen
+        );
+        assert_eq!(
+            editor_key_intent(&view, &state, "left", None, false, mods),
+            EditorKeyIntent::Ignore
+        );
+    }
+
+    #[test]
+    fn general_page_owns_the_icon_and_notes_focus_controls() {
+        let mut view = edit_view();
+        view.section_text = "general".to_owned();
+        view.icon_index = 3;
+        let focus = editor_focusables(&view);
+        assert!(focus.contains(&EditorFocus::IconCustom));
+        assert_eq!(focus.last(), Some(&EditorFocus::Notes));
+        assert!(focus_is_text(&view, &EditorFocus::Notes));
+        assert!(focus_is_text(&view, &EditorFocus::IconCustom));
+
+        view.section_text = "terminal-style".to_owned();
+        view.inherit_terminal_style = false;
+        let focus = editor_focusables(&view);
+        assert!(!focus.contains(&EditorFocus::Notes));
+        assert!(!focus.contains(&EditorFocus::IconCustom));
+        assert!(!focus_is_text(&view, &EditorFocus::Notes));
+
+        // While the page inherits, its value rows are read-only and skipped.
+        view.inherit_terminal_style = true;
+        assert!(editor_focusables(&view).is_empty());
+        assert!(!focus_is_text(
+            &view,
+            &EditorFocus::ThemeText("appearance.font_size".to_owned())
+        ));
+    }
+
+    #[test]
+    fn session_editor_preview_maps_the_wire_frame_and_background() {
+        let frame = ThemePreviewFrame {
+            width: 2,
+            height: 1,
+            cell_width: 1,
+            cell_height: 1,
+            rgba: vec![1, 2, 3, 255, 4, 5, 6, 255],
+        };
+        let mut projection = projection_with_editor();
+        projection.session_editor_preview = Some(frame.clone());
+        projection.session_editor_preview_background = [16, 32, 48];
+        let view = SessionEditorView::from_projection(&projection);
+        assert_eq!(view.preview, Some(frame));
+        assert_eq!(view.preview_background, [16, 32, 48]);
+        let hidden = ShellProjection::default();
+        let view = SessionEditorView::from_projection(&hidden);
+        assert_eq!(view.preview, None);
+        assert_eq!(view.preview_background, [0, 0, 0]);
     }
 }

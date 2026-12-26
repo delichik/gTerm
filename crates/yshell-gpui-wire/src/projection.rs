@@ -348,7 +348,7 @@ pub struct PanelDragIndicator {
 }
 
 /// Render-relevant layout subset of `LayoutProjection`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct LayoutProjection {
     pub stripe_width_px: i32,
@@ -358,6 +358,17 @@ pub struct LayoutProjection {
     pub left_effective_width_px: i32,
     pub right_effective_width_px: i32,
     pub bottom_effective_height_px: i32,
+    /// Mirrors `LayoutProjection.left_split_ratio` / `right_split_ratio`: the
+    /// LeftTop / RightTop share (0.20..0.80) when both panes of that side are
+    /// open. Older payloads without the field default to 0.5.
+    #[serde(default = "default_side_split_ratio")]
+    pub left_split_ratio: f32,
+    #[serde(default = "default_side_split_ratio")]
+    pub right_split_ratio: f32,
+    /// Mirrors `LayoutProjection.bottom_split_ratio`: the BottomLeft share
+    /// (0.20..0.80) when both bottom panes are open. Default 0.62.
+    #[serde(default = "default_bottom_split_ratio")]
+    pub bottom_split_ratio: f32,
     pub sftp_docked_bottom: bool,
     /// Mirrors `LayoutProjection.nav_rail_active`. The current Host
     /// `compute_panel_layout` hardcodes `rail_active: false`
@@ -389,6 +400,14 @@ pub struct LayoutProjection {
     /// panel drag has a valid drop target (`panel_drag_start` /
     /// `panel_drag_move`), `None` after drop/cancel or over the workspace.
     pub drag_indicator: Option<PanelDragIndicator>,
+}
+
+fn default_side_split_ratio() -> f32 {
+    0.5
+}
+
+fn default_bottom_split_ratio() -> f32 {
+    0.62
 }
 
 impl LayoutProjection {
@@ -1620,6 +1639,15 @@ pub struct ShellProjection {
     /// `editor_terminal_fields`: tri-state Terminal override rows
     /// (`TriStateFieldData`; scrollback limits).
     pub editor_terminal_fields: Vec<TriStateFieldData>,
+    /// `session_editor_preview`: Session Editor Appearance live preview
+    /// frame; `None` unless the editor is open on Appearance and the Host
+    /// produced a frame. Mirrors Host
+    /// `Option<yshell_terminal::TerminalFrame>` with the wire
+    /// [`ThemePreviewFrame`] (Host `surface_background` ignored).
+    pub session_editor_preview: Option<ThemePreviewFrame>,
+    /// `session_editor_preview_background`: surface background RGB behind the
+    /// Session Editor preview, following the preview palette.
+    pub session_editor_preview_background: [u8; 3],
     // Legacy inline Tunnels form fields: the Host still projects them, but
     // the Tunnels section is a list + dialog (`editor_tunnels` /
     // `editor_tunnel_dialog_*`); these are not the tunnel-list source.
@@ -1778,6 +1806,16 @@ pub struct ShellProjection {
     /// `folder_editor_logging_fields`: tri-state Logging rows (enabled /
     /// format / directory; Host `TriStateFieldData` rows).
     pub folder_editor_logging_fields: Vec<TriStateFieldData>,
+    /// `folder_editor_inherit_appearance`: whole-page Inherit switch of the
+    /// Appearance section (`true` = follow the parent chain, `false` = every
+    /// field is an explicit folder override).
+    pub folder_editor_inherit_appearance: bool,
+    /// `folder_editor_inherit_terminal`: whole-page Inherit switch of the
+    /// Terminal section (scrollback).
+    pub folder_editor_inherit_terminal: bool,
+    /// `folder_editor_inherit_logging`: whole-page Inherit switch of the
+    /// Logging section.
+    pub folder_editor_inherit_logging: bool,
 
     // Tunnels dock (active session's configured forwards + summary/empty kind).
     pub tunnels_summary_kind_text: String,
@@ -2350,6 +2388,11 @@ pub struct ShellProjection {
     pub settings_security_proxies_count: i32,
 
     // Settings → MCP (all flat `settings_mcp_*` fields).
+    /// `settings_resident_in_tray`: Windows-only 常驻托盘 — closing the last
+    /// window keeps the Host (and an enabled MCP endpoint) running in the
+    /// notification area. Independent of `settings_mcp_enabled`.
+    #[serde(default)]
+    pub settings_resident_in_tray: bool,
     /// `settings_mcp_enabled`: the GUI hosts the MCP IPC endpoint.
     pub settings_mcp_enabled: bool,
     /// `settings_mcp_port_text`: MCP port input text (decimal).
@@ -2373,9 +2416,21 @@ pub struct ShellProjection {
     /// or failure message; empty when the kind has no detail). The name is
     /// historical: it no longer carries the long product-boundaries copy.
     pub settings_mcp_boundaries_text: String,
-    /// `settings_mcp_host_config_text`: stdio MCP host config snippet (JSON
-    /// text).
+    /// `settings_mcp_host_config_text`: HTTP MCP client config snippet (JSON
+    /// text) advertising the configured `mcp_listen` host, `mcp_port` and the
+    /// `/mcp` Streamable HTTP endpoint.
     pub settings_mcp_host_config_text: String,
+    /// `mcp_controlling`: AI currently holds the MCP control lock
+    /// (Host `AppProjection.mcp_controlling`). Drives the status-bar exit chip
+    /// and the terminal-workspace "AI is controlling" glow.
+    #[serde(default)]
+    pub mcp_controlling: bool,
+    /// `mcp_consent_visible`: the Host is waiting for the user to approve an
+    /// MCP `request_control`. Drives the modal consent dialog in every main
+    /// window; the Host owns the pending state and only clears it when the
+    /// user resolves it.
+    #[serde(default)]
+    pub mcp_consent_visible: bool,
 
     // --- Phase 13: Known Hosts manager (`host_keys_*`) + Add / Import /
     // Export sub-dialog fields (`hosts_*`). Copied 1:1 from Host

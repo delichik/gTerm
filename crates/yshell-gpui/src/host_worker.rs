@@ -222,6 +222,20 @@ impl HostWorker {
         let _ = self.tx.send(command);
     }
 
+    /// Explicit application quit (File → Quit / Ctrl+Q / menu Quit): tell the
+    /// Host first (`host_request_shutdown`) so a resident Host, its MCP daemon
+    /// and the tray icon exit too, then run the normal graceful teardown.
+    ///
+    /// Only for explicit quit actions — never for closing the last window,
+    /// which in resident mode must leave the Host running in the tray.
+    pub fn quit_application(&self) {
+        self.send(HostCommand::UiCall {
+            method: "host_request_shutdown".to_owned(),
+            args: Value::Null,
+        });
+        self.shutdown();
+    }
+
     /// Ask the worker to detach and wait for it. Bounded and idempotent.
     ///
     /// The graceful path is always tried first: `HostCommand::Shutdown` lets the

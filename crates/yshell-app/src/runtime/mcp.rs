@@ -6,8 +6,8 @@ use base64::Engine as _;
 use yshell_config::McpListenMode;
 use yshell_core::{CommandDispatcher, SessionCommand, SessionState};
 use yshell_mcp::{
-    ConnectedSessionInfo, IpcErrorBody, IpcRequest, IpcResponse, IpcResult, OutputMode,
-    SavedSessionInfo, MCP_BOUNDARIES_TEXT, MCP_HOST_CONFIG_SNIPPET, METHOD_CONNECT_SAVED,
+    mcp_host_config_snippet, ConnectedSessionInfo, IpcErrorBody, IpcRequest, IpcResponse,
+    IpcResult, OutputMode, SavedSessionInfo, MCP_BOUNDARIES_TEXT, METHOD_CONNECT_SAVED,
     METHOD_DISCONNECT_SESSION, METHOD_DUPLICATE_SESSION, METHOD_GET_MCP_INFO, METHOD_GET_SESSION,
     METHOD_LIST_CONNECTED, METHOD_LIST_SAVED, METHOD_LIST_SESSIONS, METHOD_RELEASE_CONTROL,
     METHOD_REQUEST_CONTROL, METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_SCREENSHOT,
@@ -201,6 +201,19 @@ impl AppRuntime {
             McpListenerStatus::Failed { message } => message.clone(),
             McpListenerStatus::Disabled => String::new(),
         }
+    }
+
+    /// Client-facing MCP Host config snippet for the endpoint configured in
+    /// Settings. Mirrors the configured listen host (`127.0.0.1` Local /
+    /// `0.0.0.0` LAN, exactly like [`Self::mcp_status_detail`]) and
+    /// `mcp_port`; it only renders display/client configuration and never
+    /// binds or changes the listener.
+    #[must_use]
+    pub fn mcp_host_config_text(&self) -> String {
+        mcp_host_config_snippet(
+            self.config_document.ui.mcp_listen.bind_host(),
+            self.config_document.ui.mcp_port,
+        )
     }
 
     #[must_use]
@@ -432,21 +445,30 @@ impl AppRuntime {
                 } else if let Some(sender) = sender {
                     let _ = sender.send(Err("control request was cancelled".to_owned()));
                 }
+                self.ui_dirty = true;
             }
             McpConsentDecision::Reject => {
-                self.mcp.phase = McpControlPhase::Idle;
-                if let Some(sender) = sender {
+                // Reject only resolves the pending consent dialog. A late /
+                // duplicate Reject (e.g. an Esc arriving after the same dialog
+                // was already accepted) must never drop control that is
+                // already held: only AwaitingConsent -> Idle is legal here.
+                if matches!(self.mcp.phase, McpControlPhase::AwaitingConsent { .. }) {
+                    self.mcp.phase = McpControlPhase::Idle;
+                    if let Some(sender) = sender {
+                        let _ = sender.send(Err("user denied AI control".to_owned()));
+                    }
+                    self.set_status_kind(
+                        "mcp-control-denied",
+                        "AI control request was denied.".to_owned(),
+                        String::new(),
+                        String::new(),
+                    );
+                    self.ui_dirty = true;
+                } else if let Some(sender) = sender {
                     let _ = sender.send(Err("user denied AI control".to_owned()));
                 }
-                self.set_status_kind(
-                    "mcp-control-denied",
-                    "AI control request was denied.".to_owned(),
-                    String::new(),
-                    String::new(),
-                );
             }
         }
-        self.ui_dirty = true;
     }
 
     /// Drop control when the MCP bridge for `client_id` disconnects.
@@ -530,7 +552,7 @@ impl AppRuntime {
                     status: self.mcp_status_text(),
                     control: self.mcp_control_state_label().to_owned(),
                     boundaries: MCP_BOUNDARIES_TEXT.to_owned(),
-                    host_config: MCP_HOST_CONFIG_SNIPPET.to_owned(),
+                    host_config: self.mcp_host_config_text(),
                 },
             ),
             METHOD_LIST_SAVED => match self.mcp_list_saved_sessions() {
@@ -1432,6 +1454,133 @@ mod tests {
     }
 
     #[test]
+    fn request_control_waits_for_consent_and_accept_grants_it() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+        // Without auto-approve the worker must stay blocked until the user
+        // answers: the Host projects the pending dialog and no control lock.
+        assert!(runtime.mcp.consent_visible());
+        assert!(!runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp.controlling_client_id(), Some("client-a"));
+        assert_eq!(runtime.mcp_status_kind(), "awaiting-consent");
+        let projection = runtime.projection();
+        assert!(projection.mcp_consent_visible);
+        assert!(!projection.mcp_controlling);
+
+        runtime.resolve_mcp_consent(McpConsentDecision::Accept {
+            dont_ask_again: false,
+        });
+        rx.try_recv()
+            .expect("request_control reply is sent on consent")
+            .expect("control granted");
+        assert!(!runtime.mcp.consent_visible());
+        assert!(runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp_status_kind(), "controlling");
+        assert_eq!(runtime.mcp_control_state_label(), "controlling");
+        let projection = runtime.projection();
+        assert!(!projection.mcp_consent_visible);
+        assert!(projection.mcp_controlling);
+        // The default "Don't ask again" is unchecked, so the preference is not
+        // silently persisted by granting once.
+        assert!(!runtime.config_document.ui.mcp_auto_approve_control);
+    }
+
+    #[test]
+    fn reject_consent_clears_lock_and_allows_a_new_request() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+        runtime.resolve_mcp_consent(McpConsentDecision::Reject);
+        let error = rx
+            .try_recv()
+            .expect("request_control reply is sent on rejection")
+            .expect_err("rejected");
+        assert!(error.contains("denied"));
+        assert!(!runtime.mcp.consent_visible());
+        assert!(!runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp_control_state_label(), "idle");
+        let projection = runtime.projection();
+        assert!(!projection.mcp_consent_visible);
+        assert!(!projection.mcp_controlling);
+
+        // A second request starts a fresh consent dialog (still safe default).
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-b".into(), tx);
+        assert!(runtime.mcp.consent_visible());
+        runtime.resolve_mcp_consent(McpConsentDecision::Accept {
+            dont_ask_again: true,
+        });
+        rx.try_recv().expect("second reply").expect("granted");
+        assert!(runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp.controlling_client_id(), Some("client-b"));
+        assert!(runtime.config_document.ui.mcp_auto_approve_control);
+    }
+
+    #[test]
+    fn dispatch_resolve_mcp_consent_reaches_host_state_machine() {
+        use crate::host::runtime_dispatch::dispatch;
+
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+
+        // Reject through the exact Host UiCall the GPUI dialog emits.
+        let rejected = dispatch(
+            &mut runtime,
+            "resolve_mcp_consent",
+            serde_json::json!([false, false]),
+        )
+        .expect("reject dispatch");
+        assert_eq!(rejected["mcp_consent_visible"], serde_json::json!(false));
+        assert_eq!(rejected["mcp_controlling"], serde_json::json!(false));
+        rx.try_recv().expect("reply").expect_err("rejected");
+        assert!(!runtime.mcp.consent_visible());
+
+        // Accept through the same call: Host projection flips to controlling.
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-b".into(), tx);
+        let accepted = dispatch(
+            &mut runtime,
+            "resolve_mcp_consent",
+            serde_json::json!([true, false]),
+        )
+        .expect("accept dispatch");
+        assert_eq!(accepted["mcp_consent_visible"], serde_json::json!(false));
+        assert_eq!(accepted["mcp_controlling"], serde_json::json!(true));
+        rx.try_recv().expect("reply").expect("granted");
+        assert!(runtime.mcp.is_controlling());
+    }
+
+    #[test]
+    fn stale_reject_does_not_drop_control_already_granted() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        runtime.set_mcp_auto_approve_control(true).expect("auto");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+        rx.try_recv().expect("reply").expect("granted");
+        assert!(runtime.mcp.is_controlling());
+        // A late/duplicate Reject (dialog already answered) must not release
+        // the active control lock; only AwaitingConsent can be rejected.
+        runtime.resolve_mcp_consent(McpConsentDecision::Reject);
+        assert!(runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp_status_kind(), "controlling");
+        assert_eq!(runtime.mcp.controlling_client_id(), Some("client-a"));
+    }
+
+    #[test]
     fn list_saved_does_not_need_control() {
         let dir = tempdir().expect("tempdir");
         let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
@@ -1474,6 +1623,88 @@ mod tests {
         };
         assert!(boundaries.contains("Cannot"));
         assert!(host_config.contains("/mcp"));
+        // The snippet advertises the endpoint configured in Settings (default
+        // Local port 18765), never a hard-coded stale URL.
+        assert!(host_config.contains("http://127.0.0.1:18765/mcp"));
+        assert!(!host_config.contains("0.0.0.0"));
+    }
+
+    #[test]
+    fn host_config_snippet_tracks_configured_port_and_listen_mode() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+
+        // Pull the host config through the real MCP `get_mcp_info` reply too.
+        let info_host_config = |runtime: &mut AppRuntime| -> String {
+            let response = runtime.handle_mcp_ipc(IpcRequest {
+                id: 9,
+                method: METHOD_GET_MCP_INFO.to_owned(),
+                params: serde_json::json!({}),
+                token: "secret".into(),
+                client_id: "client-a".into(),
+            });
+            assert!(response.error.is_none());
+            match response.result {
+                Some(IpcResult::McpInfo { host_config, .. }) => host_config,
+                other => panic!("expected McpInfo, got {other:?}"),
+            }
+        };
+
+        // Default: Local 127.0.0.1, default port 18765.
+        let default_snippet = runtime.projection().settings_mcp_host_config_text;
+        assert!(default_snippet.contains("http://127.0.0.1:18765/mcp"));
+        assert_eq!(info_host_config(&mut runtime), default_snippet);
+
+        // Changing the port changes both the Settings projection and the MCP
+        // client-facing snippet (and drops the stale 18765 URL).
+        runtime.set_mcp_port(18766).expect("set port");
+        let projection = runtime.projection();
+        assert_eq!(projection.settings_mcp_port_text, "18766");
+        assert!(projection
+            .settings_mcp_host_config_text
+            .contains("http://127.0.0.1:18766/mcp"));
+        assert!(!projection.settings_mcp_host_config_text.contains("18765"));
+        let local_18766 = info_host_config(&mut runtime);
+        assert_eq!(local_18766, projection.settings_mcp_host_config_text);
+
+        // LAN switches the advertised host to the configured listen address
+        // (0.0.0.0, same as the Settings status line), keeping the new port.
+        runtime.generate_mcp_api_key().expect("LAN key");
+        runtime
+            .set_mcp_listen_mode(McpListenMode::Lan)
+            .expect("lan mode");
+        let projection = runtime.projection();
+        assert!(projection.settings_mcp_listen_lan);
+        assert!(projection
+            .settings_mcp_host_config_text
+            .contains("http://0.0.0.0:18766/mcp"));
+        assert!(!projection
+            .settings_mcp_host_config_text
+            .contains("127.0.0.1"));
+        let lan_snippet = info_host_config(&mut runtime);
+        assert_eq!(lan_snippet, projection.settings_mcp_host_config_text);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&lan_snippet).expect("LAN snippet is valid JSON");
+        assert_eq!(
+            parsed["mcpServers"]["gterm"]["url"],
+            "http://0.0.0.0:18766/mcp"
+        );
+
+        // Switching back to Local restores 127.0.0.1 with the same port.
+        runtime
+            .set_mcp_listen_mode(McpListenMode::Local)
+            .expect("local mode");
+        let projection = runtime.projection();
+        assert!(!projection.settings_mcp_listen_lan);
+        assert!(projection
+            .settings_mcp_host_config_text
+            .contains("http://127.0.0.1:18766/mcp"));
+        assert_eq!(
+            info_host_config(&mut runtime),
+            projection.settings_mcp_host_config_text
+        );
     }
 
     #[test]

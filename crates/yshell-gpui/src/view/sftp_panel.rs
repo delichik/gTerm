@@ -18,13 +18,18 @@
 //! * `Stacked` (< 340 px, e.g. the SFTP panel moved into a side dock): local
 //!   pane above the remote pane; compact columns.
 //!
-//! The toolbar is icon-only with tooltips in every layout and keeps only the
-//! global actions (Upload selected / Download selected / New Folder). Row-level
-//! actions (Open, Edit Remote File, Download, Rename, Delete, Change
-//! Permissions, Copy / Copy Path, Properties) and the blank-area actions (New
-//! Folder, Refresh, hidden files, Copy Current Path, Paste, Parent / Root or
-//! Home) live in the dock's right-click menu, which fades in/out by opacity
-//! only and owns Esc / outside-click dismissal while open.
+//! The dock has no permanent toolbar: the routine session-status line and its
+//! Upload / Download / New Folder buttons were removed to give the lists back
+//! that row. Those actions, the row-level actions (Open, Edit Remote File,
+//! Download, Rename, Delete, Change Permissions, Copy / Copy Path, Properties)
+//! and the blank-area actions (New Folder, Refresh, hidden files, Copy Current
+//! Path, Paste, Parent / Root or Home) live in the dock's right-click menu,
+//! which fades in/out by opacity only and owns Esc / outside-click dismissal
+//! while open. A split leaf (its keys belong to the terminal) keeps a compact
+//! icon-only status + ops toolbar. Each file pane's header keeps the navigation
+//! (home / parent / refresh / hidden / collapse, breadcrumbs), and both row
+//! lists (horizontal and vertical) draw their own overlay scrollbar while the
+//! tracked container overflows.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -43,6 +48,7 @@ use yshell_gpui_wire::projection::{
 };
 
 use super::accessibility;
+use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
 use super::shell::ShellView;
@@ -1122,14 +1128,24 @@ pub const SFTP_TABLE_INSET_X: f32 = 6.0;
 pub const SFTP_COLUMN_GAP: f32 = 6.0;
 /// Height of the sortable column-header row.
 pub const SFTP_COLUMN_HEADER_HEIGHT: f32 = 24.0;
-/// Height of the horizontal scrollbar overlay under each file table.
+/// Cross-axis size of a scrollbar canvas: the band under each file table that
+/// hosts the horizontal bar, and the strip at the right edge of the rows that
+/// hosts the vertical bar.
 pub const SFTP_SCROLLBAR_HEIGHT: f32 = 10.0;
-/// Drawn thickness of the horizontal scrollbar track / thumb.
-pub const SFTP_SCROLLBAR_THICKNESS: f32 = 4.0;
-/// Inset of the scrollbar track from the pane's left / right edge.
+/// Drawn thickness of both scrollbar tracks / thumbs (6 px, a rounded pill
+/// that stays clearly visible on the dark pane background).
+pub const SFTP_SCROLLBAR_THICKNESS: f32 = 6.0;
+/// Inset of a scrollbar track from both ends along the scroll axis.
 pub const SFTP_SCROLLBAR_INSET: f32 = 4.0;
-/// Smallest thumb length (px) so a very wide table stays draggable.
+/// Corner radius of the track / thumb pill (half the thickness).
+pub const SFTP_SCROLLBAR_RADIUS: f32 = SFTP_SCROLLBAR_THICKNESS / 2.0;
+/// Smallest thumb length (px) so a very wide table / long list stays draggable.
 pub const SFTP_SCROLLBAR_MIN_THUMB: f32 = 28.0;
+/// Width of the vertical rail shown when the local pane is collapsed.
+pub const SFTP_COLLAPSED_RAIL_WIDTH: f32 = 36.0;
+/// Width of the SFTP row context-menu card (logical px); the anchor math and
+/// the card itself share this so a clamped menu never leaves the viewport.
+pub const SFTP_ROW_MENU_WIDTH: f32 = 220.0;
 
 /// One resizable column of the SFTP file tables. The drag handle on a
 /// column's right edge resizes that column.
@@ -1290,73 +1306,261 @@ impl SftpColumnDrag {
     }
 }
 
-/// Thumb geometry of the horizontal table scrollbar in track-local px:
-/// `Some((thumb_left, thumb_width))` only when the table actually overflows.
-/// `viewport_width` / `max_offset_x` come from the tracked [`ScrollHandle`];
-/// `offset_x` is GPUI's scroll offset (zero or negative px).
-pub fn sftp_scrollbar_thumb(
-    viewport_width: f32,
-    max_offset_x: f32,
-    offset_x: f32,
-) -> Option<(f32, f32)> {
-    if !viewport_width.is_finite() || !max_offset_x.is_finite() || !offset_x.is_finite() {
-        return None;
-    }
-    if viewport_width <= 0.0 || max_offset_x <= 0.0 {
-        return None;
-    }
-    let content_width = viewport_width + max_offset_x;
-    let thumb_width = (viewport_width * viewport_width / content_width)
-        .max(SFTP_SCROLLBAR_MIN_THUMB)
-        .min(viewport_width);
-    let travel = (viewport_width - thumb_width).max(0.0);
-    let scrolled = (-offset_x).clamp(0.0, max_offset_x);
-    let thumb_left = scrolled / max_offset_x * travel;
-    Some((thumb_left, thumb_width))
+/// Which axis one table scrollbar scrolls along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SftpScrollAxis {
+    /// The bar in the band under the file rows; drives the outer x-scroll.
+    Horizontal,
+    /// The bar at the right edge of the rows; drives the inner y-scroll list.
+    Vertical,
 }
 
-/// Painted hit-test data of one horizontal scrollbar frame (window-space px).
+impl SftpScrollAxis {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+        }
+    }
+}
+
+/// Thumb geometry of one table scrollbar along its track, in track-local px:
+/// `Some((thumb_start, thumb_length))` only when the tracked container
+/// actually overflows. `track_length` / `max_offset` come from the tracked
+/// [`ScrollHandle`]; `offset` is GPUI's scroll offset (zero or negative px).
+/// Both axes use the same math: the thumb length is the viewport / content
+/// ratio of the track, clamped to a draggable minimum, and its position maps
+/// `0..=max_offset` onto the remaining travel.
+pub fn sftp_scrollbar_thumb(track_length: f32, max_offset: f32, offset: f32) -> Option<(f32, f32)> {
+    if !track_length.is_finite() || !max_offset.is_finite() || !offset.is_finite() {
+        return None;
+    }
+    if track_length <= 0.0 || max_offset <= 0.0 {
+        return None;
+    }
+    let content_length = track_length + max_offset;
+    let thumb_length = (track_length * track_length / content_length)
+        .max(SFTP_SCROLLBAR_MIN_THUMB)
+        .min(track_length);
+    let travel = (track_length - thumb_length).max(0.0);
+    let scrolled = (-offset).clamp(0.0, max_offset);
+    let thumb_start = scrolled / max_offset * travel;
+    Some((thumb_start, thumb_length))
+}
+
+/// Drawn rectangle of one scrollbar track inside its canvas bounds, in
+/// window-space logical px.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SftpScrollbarTrack {
+    pub axis: SftpScrollAxis,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl SftpScrollbarTrack {
+    /// Length of the track along its scroll axis (the text "viewport").
+    pub fn length(&self) -> f32 {
+        match self.axis {
+            SftpScrollAxis::Horizontal => self.width,
+            SftpScrollAxis::Vertical => self.height,
+        }
+    }
+
+    /// Whether a window-space point lies inside the drawn track rectangle.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        x >= self.left
+            && x <= self.left + self.width
+            && y >= self.top
+            && y <= self.top + self.height
+    }
+}
+
+/// Track rectangle for one scrollbar canvas placed at `origin` with `size`
+/// (window logical px). Both orientations draw a 6 px pill centred across the
+/// canvas and inset 4 px from both ends along the scroll axis:
+/// * horizontal — a full-width 10 px band under the table;
+/// * vertical — a 10 px strip at the right edge of the row viewport.
+pub fn sftp_scrollbar_track(
+    axis: SftpScrollAxis,
+    origin: (f32, f32),
+    size: (f32, f32),
+) -> SftpScrollbarTrack {
+    let (x, y) = origin;
+    let (w, h) = size;
+    match axis {
+        SftpScrollAxis::Horizontal => SftpScrollbarTrack {
+            axis,
+            left: x + SFTP_SCROLLBAR_INSET,
+            top: y + ((h - SFTP_SCROLLBAR_THICKNESS) / 2.0).max(0.0),
+            width: (w - SFTP_SCROLLBAR_INSET * 2.0).max(0.0),
+            height: SFTP_SCROLLBAR_THICKNESS,
+        },
+        SftpScrollAxis::Vertical => SftpScrollbarTrack {
+            axis,
+            left: x + ((w - SFTP_SCROLLBAR_THICKNESS) / 2.0).max(0.0),
+            top: y + SFTP_SCROLLBAR_INSET,
+            width: SFTP_SCROLLBAR_THICKNESS,
+            height: (h - SFTP_SCROLLBAR_INSET * 2.0).max(0.0),
+        },
+    }
+}
+
+/// Painted hit-test data of one scrollbar frame (window-space logical px).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SftpScrollbarHit {
-    track_left: f32,
-    track_top: f32,
-    track_width: f32,
-    track_height: f32,
+    track: SftpScrollbarTrack,
     thumb_left: f32,
+    thumb_top: f32,
     thumb_width: f32,
+    thumb_height: f32,
+    /// Free room of the thumb inside the track, along the scroll axis.
     travel: f32,
-    max_offset_x: f32,
+    /// Maximum scroll offset along the scroll axis (positive px).
+    max_offset: f32,
 }
 
-/// An in-flight horizontal scrollbar-thumb drag. Like the column drag, the
-/// new offset is always derived from the press-time snapshot and the
-/// window-space pointer x, never accumulated.
+impl SftpScrollbarHit {
+    /// Build this frame's hit data from the drawn track and the tracked
+    /// handle's current `max_offset` / `offset` along its axis. `None` when
+    /// the container does not overflow (the bar is not drawn at all).
+    fn new(track: SftpScrollbarTrack, max_offset: f32, offset: f32) -> Option<Self> {
+        let (thumb_start, thumb_length) = sftp_scrollbar_thumb(track.length(), max_offset, offset)?;
+        let (thumb_left, thumb_top, thumb_width, thumb_height) = match track.axis {
+            SftpScrollAxis::Horizontal => (
+                track.left + thumb_start,
+                track.top,
+                thumb_length,
+                track.height,
+            ),
+            SftpScrollAxis::Vertical => (
+                track.left,
+                track.top + thumb_start,
+                track.width,
+                thumb_length,
+            ),
+        };
+        Some(Self {
+            track,
+            thumb_left,
+            thumb_top,
+            thumb_width,
+            thumb_height,
+            travel: (track.length() - thumb_length).max(0.0),
+            max_offset,
+        })
+    }
+
+    fn axis(&self) -> SftpScrollAxis {
+        self.track.axis
+    }
+
+    fn contains(&self, x: f32, y: f32) -> bool {
+        self.track.contains(x, y)
+    }
+
+    fn on_thumb(&self, x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        x >= self.thumb_left
+            && x <= self.thumb_left + self.thumb_width
+            && y >= self.thumb_top
+            && y <= self.thumb_top + self.thumb_height
+    }
+
+    /// Pointer coordinate along the scroll axis.
+    fn main(&self, x: f32, y: f32) -> f32 {
+        match self.track.axis {
+            SftpScrollAxis::Horizontal => x,
+            SftpScrollAxis::Vertical => y,
+        }
+    }
+
+    /// Track origin along the scroll axis (window-space x or y).
+    fn track_main(&self) -> f32 {
+        match self.track.axis {
+            SftpScrollAxis::Horizontal => self.track.left,
+            SftpScrollAxis::Vertical => self.track.top,
+        }
+    }
+
+    /// Thumb origin along the scroll axis (window-space x or y).
+    fn thumb_main(&self) -> f32 {
+        match self.track.axis {
+            SftpScrollAxis::Horizontal => self.thumb_left,
+            SftpScrollAxis::Vertical => self.thumb_top,
+        }
+    }
+
+    /// Thumb length along the scroll axis.
+    fn thumb_length(&self) -> f32 {
+        match self.track.axis {
+            SftpScrollAxis::Horizontal => self.thumb_width,
+            SftpScrollAxis::Vertical => self.thumb_height,
+        }
+    }
+
+    /// Thumb position after centring it on a track click at `pointer` (the
+    /// along-axis pointer coordinate): `Some((thumb_main, offset))`, or
+    /// `None` when the thumb cannot travel.
+    fn jump_thumb_main(&self, pointer: f32) -> Option<(f32, f32)> {
+        if !pointer.is_finite() || self.max_offset <= 0.0 || self.travel <= 0.0 {
+            return None;
+        }
+        let new_left =
+            (pointer - self.track_main() - self.thumb_length() / 2.0).clamp(0.0, self.travel);
+        Some((
+            self.track_main() + new_left,
+            -(new_left / self.travel * self.max_offset),
+        ))
+    }
+}
+
+/// An in-flight scrollbar-thumb drag (horizontal or vertical). Like the
+/// column drag, the new offset is always derived from the press-time snapshot
+/// and the window-space pointer coordinate along the drag's axis, never
+/// accumulated.
 #[derive(Debug, Clone)]
 pub struct SftpScrollbarDrag {
     pub side: SftpPane,
-    /// Tracked scroll handle of the table whose scrollbar is being dragged.
+    pub axis: SftpScrollAxis,
+    /// Tracked scroll handle of the container whose scrollbar is dragged.
     pub handle: ScrollHandle,
-    pub start_pointer_x: f32,
-    /// Window-space x of the thumb's left edge at press.
-    pub start_thumb_x: f32,
-    /// Window-space x of the track's left edge.
-    pub track_left: f32,
-    /// Thumb travel inside the track (track width - thumb width).
+    /// Along-axis pointer coordinate (window x / y) at press.
+    pub start_pointer: f32,
+    /// Along-axis window coordinate of the thumb's leading edge at press.
+    pub start_thumb: f32,
+    /// Along-axis window coordinate of the track's leading edge.
+    pub track_start: f32,
+    /// Thumb travel inside the track (track length - thumb length).
     pub travel: f32,
-    pub max_offset_x: f32,
+    pub max_offset: f32,
 }
 
 impl SftpScrollbarDrag {
-    /// New horizontal scroll offset (GPUI convention: zero or negative px)
-    /// for a pointer at `pointer_x`.
-    pub fn offset_x_at(&self, pointer_x: f32) -> f32 {
-        if self.travel <= 0.0 || self.max_offset_x <= 0.0 {
+    /// New scroll offset along the drag's axis (GPUI convention: zero or
+    /// negative px) for a pointer at `pointer` (window x for horizontal,
+    /// window y for vertical).
+    pub fn offset_at(&self, pointer: f32) -> f32 {
+        if !pointer.is_finite() || self.travel <= 0.0 || self.max_offset <= 0.0 {
             return 0.0;
         }
-        let delta = pointer_x - self.start_pointer_x;
-        let delta = if delta.is_finite() { delta } else { 0.0 };
-        let thumb_left = (self.start_thumb_x + delta - self.track_left).clamp(0.0, self.travel);
-        -(thumb_left / self.travel * self.max_offset_x)
+        let delta = pointer - self.start_pointer;
+        let thumb = (self.start_thumb + delta - self.track_start).clamp(0.0, self.travel);
+        -(thumb / self.travel * self.max_offset)
+    }
+}
+
+/// Write `offset` (zero or negative px) to the only axis the handle scrolls.
+fn sftp_set_scroll_offset(handle: &ScrollHandle, axis: SftpScrollAxis, offset: f32) {
+    match axis {
+        SftpScrollAxis::Horizontal => handle.set_offset(point(px(offset), px(0.0))),
+        SftpScrollAxis::Vertical => handle.set_offset(point(px(0.0), px(offset))),
     }
 }
 
@@ -2906,14 +3110,19 @@ pub struct SftpPanelState {
     pub column_widths: [SftpColumnWidths; 2],
     /// In-flight column-boundary drag; local, cleared on release or cancel.
     pub column_drag: Option<SftpColumnDrag>,
-    /// Horizontal scroll handles of the file tables, keyed by render-scope
-    /// prefix + side (`""` for the dock, `"split-<pane>-"` for an inline
-    /// leaf) so the dock and a split leaf keep independent offsets and
-    /// scrollbars. The outer x-scroll container tracks them and the scrollbar
-    /// overlay reads the live offset / max offset / viewport.
+    /// Scroll handles of the file tables, keyed by render-scope prefix + side
+    /// (`""` for the dock, `"split-<pane>-"` for an inline leaf). The outer
+    /// x-scroll container tracks `<prefix><side>` (horizontal bar) and the
+    /// inner y-scroll list tracks `<prefix>list-<side>` (vertical bar), so the
+    /// dock and a split leaf keep independent offsets and scrollbars, and the
+    /// two axes of one table never share an offset. Both overlays read the
+    /// live offset / max offset / viewport from these tracked handles.
     pub table_scroll: RefCell<BTreeMap<String, ScrollHandle>>,
-    /// In-flight horizontal scrollbar-thumb drag; local.
+    /// In-flight scrollbar-thumb drag (horizontal or vertical); local.
     pub table_scroll_drag: Option<SftpScrollbarDrag>,
+    /// Scrollbar key currently under the pointer (or being dragged), shared
+    /// with the painted overlays so the thumb of that one bar brightens.
+    pub hovered_scrollbar: Rc<RefCell<Option<String>>>,
     /// Inline remote rename / new-folder placeholder draft (SFTP dock only).
     /// View-local: the Host listing stays authoritative and the placeholder is
     /// never reported as a real row.
@@ -2961,6 +3170,7 @@ impl Default for SftpPanelState {
             column_drag: None,
             table_scroll: RefCell::new(BTreeMap::new()),
             table_scroll_drag: None,
+            hovered_scrollbar: Rc::new(RefCell::new(None)),
             inline_edit: None,
             inline_edit_bounds: Rc::new(RefCell::new(None)),
             inline_edit_refocus: false,
@@ -2983,6 +3193,19 @@ impl SftpPanelState {
     /// local or remote), created on first use.
     pub fn table_scroll_handle(&self, scope_prefix: &str, side: SftpPane) -> ScrollHandle {
         let key = format!("{scope_prefix}{}", side.id());
+        self.table_scroll
+            .borrow_mut()
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+
+    /// Tracked vertical scroll handle of one table's row list (dock or split
+    /// leaf, local or remote), created on first use. Kept in the same map as
+    /// the horizontal handles but under a `list-` key so the two axes of one
+    /// table stay independent.
+    pub fn list_scroll_handle(&self, scope_prefix: &str, side: SftpPane) -> ScrollHandle {
+        let key = format!("{scope_prefix}list-{}", side.id());
         self.table_scroll
             .borrow_mut()
             .entry(key)
@@ -3743,60 +3966,74 @@ impl ShellView {
         }
     }
 
-    /// Left press on a pane's horizontal scrollbar. A press on the thumb starts
-    /// a thumb drag; a press on the bare track first jumps so the thumb is
-    /// centred on the pointer, then continues as a drag. Only local view state
-    /// and the table's [`ScrollHandle`] change; no Host call is made.
+    /// Left press on a pane's horizontal or vertical scrollbar. A press on the
+    /// thumb starts a thumb drag; a press on the bare track first jumps so the
+    /// thumb is centred on the pointer, then continues as a drag. `pointer` is
+    /// the along-axis window coordinate (x for horizontal, y for vertical).
+    /// Only local view state and the tracked [`ScrollHandle`] change; no Host
+    /// call is made.
+    #[allow(clippy::too_many_arguments)]
     fn begin_sftp_scrollbar_drag(
         &mut self,
         side: SftpPane,
-        pointer_x: f32,
+        key: &str,
         hit: &SftpScrollbarHit,
+        pointer: f32,
         jump_to_pointer: bool,
         handle: &ScrollHandle,
         cx: &mut Context<Self>,
     ) {
-        if hit.max_offset_x <= 0.0 || hit.travel <= 0.0 {
+        if hit.max_offset <= 0.0 || hit.travel <= 0.0 {
             return;
         }
-        let mut thumb_left = hit.thumb_left;
+        let axis = hit.axis();
+        let mut thumb_main = hit.thumb_main();
         if jump_to_pointer {
-            let new_left =
-                (pointer_x - hit.track_left - hit.thumb_width / 2.0).clamp(0.0, hit.travel);
-            thumb_left = hit.track_left + new_left;
-            let offset_x = -(new_left / hit.travel * hit.max_offset_x);
-            handle.set_offset(point(px(offset_x), px(0.0)));
+            let Some((jumped_thumb, offset)) = hit.jump_thumb_main(pointer) else {
+                return;
+            };
+            thumb_main = jumped_thumb;
+            sftp_set_scroll_offset(handle, axis, offset);
         }
+        *self.sftp_panel.hovered_scrollbar.borrow_mut() = Some(key.to_owned());
         self.sftp_panel.table_scroll_drag = Some(SftpScrollbarDrag {
             side,
+            axis,
             handle: handle.clone(),
-            start_pointer_x: pointer_x,
-            start_thumb_x: thumb_left,
-            track_left: hit.track_left,
+            start_pointer: pointer,
+            start_thumb: thumb_main,
+            track_start: hit.track_main(),
             travel: hit.travel,
-            max_offset_x: hit.max_offset_x,
+            max_offset: hit.max_offset,
         });
         cx.notify();
     }
 
-    /// Capture-phase pointer move while the horizontal scrollbar thumb is
-    /// dragged: the tracked handle follows the pointer (clamped to the range).
+    /// Capture-phase pointer move while a scrollbar thumb is dragged: the
+    /// tracked handle follows the pointer along the drag's axis (clamped to
+    /// the range). A move reporting the left button released ends the drag.
     fn on_sftp_scrollbar_drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = self.sftp_panel.table_scroll_drag.take() else {
             return;
         };
         cx.stop_propagation();
         if ev.pressed_button != Some(MouseButton::Left) {
+            *self.sftp_panel.hovered_scrollbar.borrow_mut() = None;
             cx.notify();
             return;
         }
-        let offset_x = drag.offset_x_at(ev.position.x.as_f32());
-        drag.handle.set_offset(point(px(offset_x), px(0.0)));
+        let pointer = match drag.axis {
+            SftpScrollAxis::Horizontal => ev.position.x.as_f32(),
+            SftpScrollAxis::Vertical => ev.position.y.as_f32(),
+        };
+        sftp_set_scroll_offset(&drag.handle, drag.axis, drag.offset_at(pointer));
         self.sftp_panel.table_scroll_drag = Some(drag);
         cx.notify();
     }
 
-    /// Capture-phase left release: finish the horizontal scrollbar drag.
+    /// Capture-phase left release: finish the scrollbar drag at the release
+    /// position and let the next pointer move decide whether the bar is still
+    /// hovered.
     fn on_sftp_scrollbar_drag_end(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
         if ev.button != MouseButton::Left {
             return;
@@ -3805,9 +4042,41 @@ impl ShellView {
             return;
         };
         cx.stop_propagation();
-        let offset_x = drag.offset_x_at(ev.position.x.as_f32());
-        drag.handle.set_offset(point(px(offset_x), px(0.0)));
+        let pointer = match drag.axis {
+            SftpScrollAxis::Horizontal => ev.position.x.as_f32(),
+            SftpScrollAxis::Vertical => ev.position.y.as_f32(),
+        };
+        sftp_set_scroll_offset(&drag.handle, drag.axis, drag.offset_at(pointer));
+        *self.sftp_panel.hovered_scrollbar.borrow_mut() = None;
         cx.notify();
+    }
+
+    /// Capture-phase pointer move over a scrollbar: remember which bar is
+    /// hovered so its painted thumb can brighten. Only a change of the hovered
+    /// bar notifies; inert while a drag owns the pointer.
+    fn on_sftp_scrollbar_hover(&mut self, key: &str, inside: bool, cx: &mut Context<Self>) {
+        if self.sftp_panel.table_scroll_drag.is_some() {
+            return;
+        }
+        let changed = {
+            let mut hovered = self.sftp_panel.hovered_scrollbar.borrow_mut();
+            if inside {
+                if hovered.as_deref() == Some(key) {
+                    false
+                } else {
+                    *hovered = Some(key.to_owned());
+                    true
+                }
+            } else if hovered.as_deref() == Some(key) {
+                *hovered = None;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Invisible window pointer probe painted only while a column drag is in
@@ -4112,120 +4381,106 @@ impl ShellView {
         }
 
         let gates = action_gates(&sftp);
-        let (status_text, tone) = match surface {
-            SftpSurface::Dock => sftp_session_status(&sftp),
-            SftpSurface::Split { .. } => {
-                if sftp.available {
-                    (i18n::t("Connected").to_owned(), SftpStatusTone::Ready)
-                } else {
-                    (i18n::t("Disconnected").to_owned(), SftpStatusTone::Idle)
-                }
-            }
-        };
-        let status_hint: SharedString = sftp_tr("SFTP session status").into();
-        let mut toolbar = div()
-            .id(scope.id("sftp-toolbar"))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .h(px(30.0))
-            .flex_none()
-            .px_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(10.0))
-                    .child(
-                        div()
-                            .size(px(6.0))
-                            .rounded(px(3.0))
-                            .bg(tone_color(theme, tone)),
-                    ),
-            )
-            .child(
-                div()
-                    .id(scope.id("sftp-session-status"))
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(match tone {
-                        SftpStatusTone::Failed => theme.critical,
-                        SftpStatusTone::Ready => theme.text_secondary,
-                        SftpStatusTone::Idle => theme.text_muted,
-                    })
-                    .aria_label(SharedString::from(status_text.clone()))
-                    .aria_description(status_hint)
-                    .child(SharedString::from(status_text)),
-            );
-
-        let upload_hint: SharedString = sftp_tr(gates.upload.hint).into();
-        let download_hint: SharedString = sftp_tr(gates.download.hint).into();
-        // Hidden local pane: the Host resolves an empty target to the default
-        // download directory instead of the (invisible) local pane path.
-        let download_dir = if sftp.shows_local_directory() {
-            sftp.local.path_text.clone()
-        } else {
-            String::new()
-        };
-
-        // Global / common actions only: Upload selected, Download selected and
-        // (where the focused Host tab can serve the prompt) New Folder. The
-        // row-level actions (Rename / Delete / Edit Remote File / Change
-        // Permissions / Properties) live in the right-click menu. Every
-        // toolbar button is icon-only with an accessible label + tooltip in
-        // Wide, Compact and Stacked alike; the gates stay identical.
-        toolbar = toolbar
-            .child(sftp_icon_action_button(
-                scope.id("sftp-upload-selected"),
-                "upload",
-                SharedString::from(sftp_tr("Upload Selected")),
-                upload_hint,
-                theme,
-                gates.upload.enabled,
-                upload_selected_action(),
-                surface,
-                cx,
-                26.0,
-            ))
-            .child(sftp_icon_action_button(
-                scope.id("sftp-download-selected"),
-                "download",
-                SharedString::from(sftp_tr("Download Selected")),
-                download_hint,
-                theme,
-                gates.download.enabled,
-                download_selected_action(&download_dir),
-                surface,
-                cx,
-                26.0,
-            ));
-        // The dock toolbar keeps New Folder; a split leaf already shows its
-        // own icon-only ops row below (same element ids must stay unique).
-        if allow_remote_ops && matches!(surface, SftpSurface::Dock) {
-            toolbar = toolbar.child(sftp_op_icon_button(
-                theme,
-                SftpOp::NewFolder,
-                gates.new_folder,
-                &scope,
-                cx,
-            ));
-        }
-
         let show_local = sftp.shows_local_directory();
         let local_focused = body_focused && show_local && focused_pane == SftpPane::Local;
         let remote_focused = body_focused && (!show_local || focused_pane == SftpPane::Remote);
 
-        // Dock: row-level actions live in the right-click menu, so there is no
-        // permanent row-action button strip. Split leaf: keys belong to the
-        // terminal, so its focused ops stay reachable as icon-only buttons.
-        let mut body = body.child(toolbar);
+        // Dock: the 30 px routine "SFTP session is ready" status line and its
+        // Upload / Download / New Folder buttons were removed from the panel
+        // strip — the pane headers already carry the navigation, and the same
+        // actions stay reachable from the right-click menus (local row / blank
+        // for upload, remote row / multi-selection for download, remote file /
+        // folder / blank for New Folder). Real problems still surface in the
+        // footer strip below (`sftp-footer`) and each pane's error state. Only
+        // a split leaf keeps the compact status + icon toolbar: its keys belong
+        // to the terminal and it opens no dock context menu, so those buttons
+        // plus `remote_ops_row` are its route to the operations.
+        if !matches!(surface, SftpSurface::Dock) {
+            let (status_text, tone) = if sftp.available {
+                (i18n::t("Connected").to_owned(), SftpStatusTone::Ready)
+            } else {
+                (i18n::t("Disconnected").to_owned(), SftpStatusTone::Idle)
+            };
+            let status_hint: SharedString = sftp_tr("SFTP session status").into();
+            let upload_hint: SharedString = sftp_tr(gates.upload.hint).into();
+            let download_hint: SharedString = sftp_tr(gates.download.hint).into();
+            // Hidden local pane: the Host resolves an empty target to the
+            // default download directory instead of the (invisible) local path.
+            let download_dir = if show_local {
+                sftp.local.path_text.clone()
+            } else {
+                String::new()
+            };
+            let toolbar = div()
+                .id(scope.id("sftp-toolbar"))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .h(px(30.0))
+                .flex_none()
+                .px_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(10.0))
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(tone_color(theme, tone)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(scope.id("sftp-session-status"))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(match tone {
+                            SftpStatusTone::Failed => theme.critical,
+                            SftpStatusTone::Ready => theme.text_secondary,
+                            SftpStatusTone::Idle => theme.text_muted,
+                        })
+                        .aria_label(SharedString::from(status_text.clone()))
+                        .aria_description(status_hint)
+                        .child(SharedString::from(status_text)),
+                )
+                .child(sftp_icon_action_button(
+                    scope.id("sftp-upload-selected"),
+                    "upload",
+                    SharedString::from(sftp_tr("Upload Selected")),
+                    upload_hint,
+                    theme,
+                    gates.upload.enabled,
+                    upload_selected_action(),
+                    surface,
+                    cx,
+                    26.0,
+                ))
+                .child(sftp_icon_action_button(
+                    scope.id("sftp-download-selected"),
+                    "download",
+                    SharedString::from(sftp_tr("Download Selected")),
+                    download_hint,
+                    theme,
+                    gates.download.enabled,
+                    download_selected_action(&download_dir),
+                    surface,
+                    cx,
+                    26.0,
+                ));
+            body = body.child(toolbar);
+        }
+        // Split leaf: keys belong to the terminal, so its focused ops stay
+        // reachable as icon-only buttons (the dock has no permanent row-action
+        // strip; row-level actions live in its right-click menu).
         if allow_remote_ops && !matches!(surface, SftpSurface::Dock) {
             body = body.child(remote_ops_row(theme, &gates, &scope, cx));
         }
@@ -4902,28 +5157,32 @@ fn sftp_row_menu_scrim(menu: &SftpRowMenu, cx: &mut Context<ShellView>) -> AnyEl
 }
 
 /// Estimated height of the context-menu card, used only to keep it inside the
-/// viewport. Overestimating is harmless.
+/// viewport. Mirrors the card's `p_1` (8 px), 26 px rows, `gap_0p5` (2 px
+/// between every pair of children) and separators (`my_0p5` 2 px + 1 px line +
+/// 2 px gap = 7 px), so the bottom-edge clamp does not leave the card hanging
+/// past the viewport and flipping it unexpectedly. Overestimating is harmless.
 fn sftp_row_menu_height(items: &[SftpMenuItem]) -> f32 {
     let mut height = 8.0;
     for item in items {
         if item.separator_before {
-            height += 5.0;
+            height += 7.0;
         }
         height += 26.0;
     }
     height + items.len().saturating_sub(1) as f32 * 2.0
 }
 
-/// Window-space top-left of the menu card: anchored at the pointer, clamped
-/// into the viewport with a 4 px margin.
+/// Window-space top-left of the menu card. The pointer anchor captured by the
+/// right-click handler (`MouseDownEvent::position`, window / client logical
+/// px) is kept exactly whenever the whole card fits; near the right / bottom
+/// edge it is clamped into the viewport by the shared `context_menu_origin`
+/// math (8 px margin) every other local row / blank menu uses, so the card
+/// never leaves the window.
 fn sftp_row_menu_origin(menu: &SftpRowMenu, height: f32) -> (f32, f32) {
-    const MENU_W: f32 = 220.0;
-    const MARGIN: f32 = 4.0;
-    let max_x = (menu.viewport_width - MENU_W - MARGIN).max(MARGIN);
-    let max_y = (menu.viewport_height - height - MARGIN).max(MARGIN);
-    (
-        menu.anchor_x.clamp(MARGIN, max_x),
-        menu.anchor_y.clamp(MARGIN, max_y),
+    context_menu_origin(
+        (menu.anchor_x, menu.anchor_y),
+        (SFTP_ROW_MENU_WIDTH, height.max(0.0)),
+        (menu.viewport_width, menu.viewport_height),
     )
 }
 
@@ -4958,7 +5217,7 @@ fn sftp_row_menu_card(
                     cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                 )
         })
-        .w(px(220.0))
+        .w(px(SFTP_ROW_MENU_WIDTH))
         .flex()
         .flex_col()
         .gap_0p5()
@@ -5787,7 +6046,14 @@ fn remote_edit_bar(
     bar
 }
 
-/// The narrow strip/row shown when the Host reports `local_collapsed = true`.
+/// The strip/rail shown when the Host reports `local_collapsed = true`.
+///
+/// Side-by-side layouts get a slim icon-only rail (the old 34 px column wrapped
+/// "本地文件" into two ugly lines): one 36 px-wide, full-height hit target with
+/// the chevron and the "Expand local pane" tooltip / aria label. Stacked layout
+/// has room for a 30 px row with the chevron plus a single-line, non-wrapping
+/// label. The whole rail / row is the button — hover highlight, pointer cursor
+/// and click expanding through `toggle_local_collapsed_action`.
 fn collapsed_local_column(
     theme: &Theme,
     mode: SftpLayoutMode,
@@ -5795,60 +6061,59 @@ fn collapsed_local_column(
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
     let surface = scope.surface();
-    let mut strip = div()
+    let label: SharedString = sftp_tr("Expand local pane").into();
+    let hint: SharedString = sftp_tr("Expand the local file pane.").into();
+    let action = toggle_local_collapsed_action();
+    let expand = move |this: &mut ShellView, window: &mut Window, cx: &mut Context<ShellView>| {
+        this.sftp_prepare_pointer(surface, None, window, cx);
+        this.dispatch(action.clone(), window, cx);
+    };
+    let row = div()
         .id(scope.id("sftp-local-collapsed"))
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .aria_description(hint.clone())
         .flex()
-        .items_center()
-        .gap_1()
         .flex_none()
+        .items_center()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme.hover_bg))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _ev, window, cx| {
-                this.sftp_prepare_pointer(surface, None, window, cx);
+                cx.stop_propagation();
+                expand(this, window, cx);
             }),
-        );
-    if mode.is_stacked() {
-        strip = strip
-            .flex_row()
+        )
+        .child(icons::icon("chevron-right", 14.0, theme.text_secondary));
+    let strip = if mode.is_stacked() {
+        row.flex_row()
+            .gap_1()
             .h(px(30.0))
             .w_full()
             .px_2()
             .border_b_1()
-            .border_color(theme.border);
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_secondary)
+                    .child(SharedString::from(sftp_tr("Local files"))),
+            )
     } else {
-        strip = strip
-            .flex_col()
-            .w(px(34.0))
+        row.flex_col()
+            .justify_start()
+            .w(px(SFTP_COLLAPSED_RAIL_WIDTH))
             .h_full()
-            .pt_1()
+            .pt(px(8.0))
             .border_r_1()
-            .border_color(theme.border);
-    }
-    strip
-        .child(icon_action_button_with(
-            scope.id("sftp-local-expand"),
-            "chevron-right",
-            SharedString::from(sftp_tr("Expand local pane")),
-            SharedString::from(sftp_tr("Expand the local file pane.")),
-            theme,
-            true,
-            {
-                let action = toggle_local_collapsed_action();
-                move |this: &mut ShellView, window: &mut Window, cx: &mut Context<ShellView>| {
-                    this.sftp_prepare_pointer(surface, None, window, cx);
-                    this.dispatch(action.clone(), window, cx);
-                }
-            },
-            cx,
-            24.0,
-        ))
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(12.0))
-                .text_color(theme.text_muted)
-                .child(sftp_tr("Local files")),
-        )
+            .border_color(theme.border)
+    };
+    accessibility::with_tooltip(strip, label, theme)
 }
 
 /// Compact 24 px icon button for pane toolbars.
@@ -6709,68 +6974,88 @@ fn pane_state_block(
     block
 }
 
-/// Overlay horizontal scrollbar of one file table, painted with a canvas so
-/// the thumb geometry always uses the current frame's tracked offset / max
-/// offset (GPUI paints no scrollbar chrome itself). The thumb and the bare
-/// track are interactive through capture-phase window listeners; the canvas
-/// owns no hitbox, so row clicks outside the 10 px bar pass straight through.
-/// Like the terminal scrollbar, it only appears while the table overflows.
-fn sftp_horizontal_scrollbar(
+/// Overlay scrollbar of one file table axis, painted with a canvas so the
+/// thumb geometry always uses the current frame's tracked offset / max offset
+/// (GPUI paints no scrollbar chrome itself). `axis` picks the horizontal bar
+/// in the 10 px band under the rows (driving the tracked x-scroll viewport)
+/// or the vertical bar in the 10 px strip at the right edge of the rows
+/// (driving the tracked y-scroll list). Both draw a 6 px rounded track / thumb
+/// pill and only appear while their tracked container actually overflows.
+///
+/// The thumb and the bare track are interactive through capture-phase window
+/// listeners; the canvas owns no hitbox, so row clicks outside the drawn bar
+/// pass straight through. Hovering (or dragging) brightens the thumb. Like
+/// the terminal scrollbar, there is no chrome when there is nothing to scroll.
+#[allow(clippy::too_many_arguments)]
+fn sftp_scrollbar(
     theme: &Theme,
+    key: String,
     side: SftpPane,
+    axis: SftpScrollAxis,
     handle: &ScrollHandle,
+    hovered: Rc<RefCell<Option<String>>>,
     cx: &mut Context<ShellView>,
 ) -> impl IntoElement {
     let track_color = theme.text_muted.opacity(0.18);
     let thumb_color = theme.text_muted.opacity(0.75);
+    let hover_color = theme.text_muted.opacity(0.95);
     let handle = handle.clone();
     let entity = cx.entity();
+    let hovered_for_paint = hovered;
     let geometry: Rc<RefCell<Option<SftpScrollbarHit>>> = Rc::new(RefCell::new(None));
     let geometry_for_paint = geometry.clone();
-    gpui::canvas(
+    let key_for_paint = key.clone();
+    let canvas = gpui::canvas(
         |_bounds, _window, _cx| {},
         move |bounds, _size, window, _cx| {
-            let viewport_w = bounds.size.width.as_f32();
-            let max_offset_x = handle.max_offset().x.as_f32();
-            let offset_x = handle.offset().x.as_f32();
-            let track_left = bounds.origin.x.as_f32() + SFTP_SCROLLBAR_INSET;
-            let track_width = (viewport_w - SFTP_SCROLLBAR_INSET * 2.0).max(0.0);
-            let Some((thumb_left, thumb_width)) =
-                sftp_scrollbar_thumb(track_width, max_offset_x, offset_x)
-            else {
+            let origin = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
+            let canvas_size = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+            let track = sftp_scrollbar_track(axis, origin, canvas_size);
+            let (max_offset, offset) = match axis {
+                SftpScrollAxis::Horizontal => {
+                    (handle.max_offset().x.as_f32(), handle.offset().x.as_f32())
+                }
+                SftpScrollAxis::Vertical => {
+                    (handle.max_offset().y.as_f32(), handle.offset().y.as_f32())
+                }
+            };
+            let Some(hit) = SftpScrollbarHit::new(track, max_offset, offset) else {
                 *geometry_for_paint.borrow_mut() = None;
                 return;
             };
-            let track_top = bounds.origin.y.as_f32()
-                + (bounds.size.height.as_f32() - SFTP_SCROLLBAR_THICKNESS) / 2.0;
+            let highlighted =
+                { hovered_for_paint.borrow().as_deref() == Some(key_for_paint.as_str()) };
             let track_bounds = Bounds::new(
-                point(px(track_left), px(track_top)),
-                size(px(track_width), px(SFTP_SCROLLBAR_THICKNESS)),
+                point(px(track.left), px(track.top)),
+                size(px(track.width), px(track.height)),
             );
-            window.paint_quad(gpui::fill(track_bounds, track_color));
+            window.paint_quad(
+                gpui::fill(track_bounds, track_color).corner_radii(px(SFTP_SCROLLBAR_RADIUS)),
+            );
             let thumb_bounds = Bounds::new(
-                point(px(track_left + thumb_left), px(track_top)),
-                size(px(thumb_width), px(SFTP_SCROLLBAR_THICKNESS)),
+                point(px(hit.thumb_left), px(hit.thumb_top)),
+                size(px(hit.thumb_width), px(hit.thumb_height)),
             );
-            window.paint_quad(gpui::fill(thumb_bounds, thumb_color));
-            let travel = (track_width - thumb_width).max(0.0);
-            *geometry_for_paint.borrow_mut() = Some(SftpScrollbarHit {
-                track_left,
-                track_top,
-                track_width,
-                track_height: SFTP_SCROLLBAR_THICKNESS,
-                thumb_left: track_left + thumb_left,
-                thumb_width,
-                travel,
-                max_offset_x,
-            });
+            window.paint_quad(
+                gpui::fill(
+                    thumb_bounds,
+                    if highlighted {
+                        hover_color
+                    } else {
+                        thumb_color
+                    },
+                )
+                .corner_radii(px(SFTP_SCROLLBAR_RADIUS)),
+            );
+            *geometry_for_paint.borrow_mut() = Some(hit);
 
             // Press on the thumb → drag it; press on the bare track → jump the
-            // thumb under the pointer first, then keep dragging. A press
-            // outside the bar is never consumed.
+            // thumb centre under the pointer first, then keep dragging. A press
+            // outside the drawn bar is never consumed.
             let entity_down = entity.clone();
             let geometry_down = geometry_for_paint.clone();
             let handle_down = handle.clone();
+            let key_down = key_for_paint.clone();
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, _window, cx| {
                 if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
                     return;
@@ -6780,17 +7065,22 @@ fn sftp_horizontal_scrollbar(
                 };
                 let x = ev.position.x.as_f32();
                 let y = ev.position.y.as_f32();
-                if x < hit.track_left
-                    || x > hit.track_left + hit.track_width
-                    || y < hit.track_top
-                    || y > hit.track_top + hit.track_height
-                {
+                if !hit.contains(x, y) {
                     return;
                 }
                 cx.stop_propagation();
-                let on_thumb = x >= hit.thumb_left && x <= hit.thumb_left + hit.thumb_width;
+                let on_thumb = hit.on_thumb(x, y);
+                let pointer = hit.main(x, y);
                 entity_down.update(cx, |this, cx| {
-                    this.begin_sftp_scrollbar_drag(side, x, &hit, !on_thumb, &handle_down, cx);
+                    this.begin_sftp_scrollbar_drag(
+                        side,
+                        &key_down,
+                        &hit,
+                        pointer,
+                        !on_thumb,
+                        &handle_down,
+                        cx,
+                    );
                 });
             });
             let entity_move = entity.clone();
@@ -6807,24 +7097,52 @@ fn sftp_horizontal_scrollbar(
                 }
                 entity_up.update(cx, |this, cx| this.on_sftp_scrollbar_drag_end(ev, cx));
             });
+            // Hover feedback: the canvas has no hitbox, so the drawn rectangle
+            // is checked on every captured move; only enter / leave notifies.
+            let entity_hover = entity.clone();
+            let geometry_hover = geometry_for_paint.clone();
+            let key_hover = key_for_paint.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let inside = geometry_hover.borrow().as_ref().is_some_and(|hit| {
+                    hit.contains(ev.position.x.as_f32(), ev.position.y.as_f32())
+                });
+                entity_hover.update(cx, |this, cx| {
+                    this.on_sftp_scrollbar_hover(&key_hover, inside, cx)
+                });
+            });
         },
-    )
-    .absolute()
-    .left(px(0.0))
-    .right(px(0.0))
-    .bottom(px(0.0))
-    .h(px(SFTP_SCROLLBAR_HEIGHT))
+    );
+    match axis {
+        SftpScrollAxis::Horizontal => canvas
+            .absolute()
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .h(px(SFTP_SCROLLBAR_HEIGHT))
+            .into_any_element(),
+        SftpScrollAxis::Vertical => canvas
+            .absolute()
+            .right(px(0.0))
+            .top(px(SFTP_COLUMN_HEADER_HEIGHT))
+            .bottom(px(SFTP_SCROLLBAR_HEIGHT))
+            .w(px(SFTP_SCROLLBAR_HEIGHT))
+            .into_any_element(),
+    }
 }
 
-/// Horizontally scrollable file table. The column header and the vertically
-/// scrollable row list share one fixed-width content column, so they scroll
-/// sideways together. The outer container only handles the x axis and the
-/// inner list only the y axis (`restrict_scroll_to_axis`), which means:
+/// Scrollable file table. The column header and the row list share one
+/// fixed-width content column, so they scroll sideways together. The outer
+/// container only handles the x axis and the inner list only the y axis
+/// (`restrict_scroll_to_axis`), which means:
 /// * plain wheel → inner list scrolls the rows;
 /// * Shift + wheel, a tilt wheel or a horizontal trackpad gesture → outer
 ///   container scrolls the header and rows sideways;
 /// * the overlay horizontal scrollbar (thumb drag / track click) drives the
-///   same tracked handle;
+///   outer tracked handle; the overlay vertical scrollbar drives the inner
+///   list's tracked handle;
 /// * the content column is `max(table_width, viewport)`, so a table narrower
 ///   than the pane still fills it (full-width row highlight) and a wider one
 ///   gets a real horizontal scroll range.
@@ -6837,8 +7155,22 @@ fn scrolling_table(
     header: Stateful<Div>,
     list: Stateful<Div>,
     handle: &ScrollHandle,
+    list_handle: &ScrollHandle,
+    hovered: Rc<RefCell<Option<String>>>,
     cx: &mut Context<ShellView>,
 ) -> impl IntoElement {
+    let horizontal_key = format!(
+        "{}scroll-{}-{}",
+        scope.prefix,
+        side.id(),
+        SftpScrollAxis::Horizontal.id()
+    );
+    let vertical_key = format!(
+        "{}scroll-{}-{}",
+        scope.prefix,
+        side.id(),
+        SftpScrollAxis::Vertical.id()
+    );
     div()
         .relative()
         .flex()
@@ -6875,7 +7207,27 @@ fn scrolling_table(
                         .child(list),
                 ),
         )
-        .child(sftp_horizontal_scrollbar(theme, side, handle, cx))
+        // The vertical bar overlays the right edge of the rows only (below the
+        // 24 px column header and above the 10 px horizontal band); the
+        // horizontal bar fills the band at the bottom.
+        .child(sftp_scrollbar(
+            theme,
+            vertical_key,
+            side,
+            SftpScrollAxis::Vertical,
+            list_handle,
+            hovered.clone(),
+            cx,
+        ))
+        .child(sftp_scrollbar(
+            theme,
+            horizontal_key,
+            side,
+            SftpScrollAxis::Horizontal,
+            handle,
+            hovered,
+            cx,
+        ))
 }
 
 /// Local pane: header + sortable columns + scrollable rows (or error/empty
@@ -6901,6 +7253,7 @@ fn local_pane(
         .map(|drag| drag.column);
     let table_width = widths.total_width(mode, show_permissions);
     let scroll_handle = panel.table_scroll_handle(&scope.prefix, SftpPane::Local);
+    let list_scroll_handle = panel.list_scroll_handle(&scope.prefix, SftpPane::Local);
 
     let mut pane = div()
         .id(scope.id("sftp-local-pane"))
@@ -6975,6 +7328,7 @@ fn local_pane(
                 .w_full()
                 .overflow_y_scroll()
                 .restrict_scroll_to_axis()
+                .track_scroll(&list_scroll_handle)
                 .pt_0p5()
                 .pb(px(SFTP_SCROLLBAR_HEIGHT))
                 .gap_0p5();
@@ -7001,6 +7355,8 @@ fn local_pane(
                 header,
                 list,
                 &scroll_handle,
+                &list_scroll_handle,
+                panel.hovered_scrollbar.clone(),
                 cx,
             ));
         }
@@ -7132,6 +7488,7 @@ fn remote_pane(
         .map(|drag| drag.column);
     let table_width = widths.total_width(mode, show_permissions);
     let scroll_handle = panel.table_scroll_handle(&scope.prefix, SftpPane::Remote);
+    let list_scroll_handle = panel.list_scroll_handle(&scope.prefix, SftpPane::Remote);
 
     let mut pane = div()
         .id(scope.id("sftp-remote-pane"))
@@ -7215,6 +7572,7 @@ fn remote_pane(
                 .w_full()
                 .overflow_y_scroll()
                 .restrict_scroll_to_axis()
+                .track_scroll(&list_scroll_handle)
                 .pt_0p5()
                 .pb(px(SFTP_SCROLLBAR_HEIGHT))
                 .gap_0p5();
@@ -7373,6 +7731,8 @@ fn remote_pane(
                 header,
                 list,
                 &scroll_handle,
+                &list_scroll_handle,
+                panel.hovered_scrollbar.clone(),
                 cx,
             ));
         }
@@ -7824,6 +8184,7 @@ impl ShellView {
             if matches!(ev.keystroke.key.as_str(), "escape" | "esc") {
                 self.cancel_sftp_column_drag(cx);
                 if self.sftp_panel.table_scroll_drag.take().is_some() {
+                    *self.sftp_panel.hovered_scrollbar.borrow_mut() = None;
                     cx.notify();
                 }
             }
@@ -10573,7 +10934,7 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_scrollbar_thumb_only_exists_while_the_table_overflows() {
+    fn scrollbar_thumb_only_exists_while_the_tracked_container_overflows() {
         // No overflow: nothing to draw or drag.
         assert_eq!(sftp_scrollbar_thumb(400.0, 0.0, 0.0), None);
         assert_eq!(sftp_scrollbar_thumb(0.0, 100.0, 0.0), None);
@@ -10604,35 +10965,180 @@ mod tests {
         // clamps at both ends.
         let drag = SftpScrollbarDrag {
             side: SftpPane::Remote,
+            axis: SftpScrollAxis::Horizontal,
             handle: ScrollHandle::new(),
-            start_pointer_x: 100.0,
-            start_thumb_x: 20.0,
-            track_left: 20.0,
+            start_pointer: 100.0,
+            start_thumb: 20.0,
+            track_start: 20.0,
             travel: 200.0,
-            max_offset_x: 400.0,
+            max_offset: 400.0,
         };
-        assert_eq!(drag.offset_x_at(100.0), 0.0);
-        assert_eq!(drag.offset_x_at(200.0), -200.0);
-        assert_eq!(drag.offset_x_at(300.0), -400.0);
-        assert_eq!(drag.offset_x_at(10_000.0), -400.0);
-        assert_eq!(drag.offset_x_at(-10_000.0), 0.0);
-        assert_eq!(drag.offset_x_at(f32::NAN), 0.0);
+        assert_eq!(drag.offset_at(100.0), 0.0);
+        assert_eq!(drag.offset_at(200.0), -200.0);
+        assert_eq!(drag.offset_at(300.0), -400.0);
+        assert_eq!(drag.offset_at(10_000.0), -400.0);
+        assert_eq!(drag.offset_at(-10_000.0), 0.0);
+        assert_eq!(drag.offset_at(f32::NAN), 0.0);
         // A degenerate track never scrolls.
         let flat = SftpScrollbarDrag {
             travel: 0.0,
             ..drag
         };
-        assert_eq!(flat.offset_x_at(200.0), 0.0);
+        assert_eq!(flat.offset_at(200.0), 0.0);
 
         // Dock and inline split leaf tables keep independent scroll handles,
-        // while repeated renders of the same surface reuse one handle.
+        // the x and y axis of one table never share an offset, and repeated
+        // renders of the same surface/axis reuse one handle.
         let panel = SftpPanelState::default();
         let dock = panel.table_scroll_handle("", SftpPane::Local);
         let dock_again = panel.table_scroll_handle("", SftpPane::Local);
         let leaf = panel.table_scroll_handle("split-2-", SftpPane::Local);
+        let dock_list = panel.list_scroll_handle("", SftpPane::Local);
+        let dock_list_again = panel.list_scroll_handle("", SftpPane::Local);
+        let leaf_list = panel.list_scroll_handle("split-2-", SftpPane::Local);
+        let remote_list = panel.list_scroll_handle("", SftpPane::Remote);
         dock.set_offset(point(px(-40.0), px(0.0)));
         assert_eq!(dock_again.offset().x, px(-40.0));
         assert_eq!(leaf.offset().x, px(0.0));
+        assert_eq!(dock_list.offset().y, px(0.0));
+        dock_list.set_offset(point(px(0.0), px(-30.0)));
+        assert_eq!(dock_list_again.offset().y, px(-30.0));
+        assert_eq!(dock.offset().y, px(0.0));
+        assert_eq!(leaf_list.offset().y, px(0.0));
+        assert_eq!(remote_list.offset().y, px(0.0));
+    }
+
+    #[test]
+    fn scrollbar_tracks_both_axes_fit_their_canvas_with_a_centered_pill() {
+        // Horizontal canvas 300 x 10 at (10, 40): 6 px pill, inset 4 px at
+        // both ends, vertically centred (2 px margins).
+        let h = sftp_scrollbar_track(SftpScrollAxis::Horizontal, (10.0, 40.0), (300.0, 10.0));
+        assert_eq!(
+            h,
+            SftpScrollbarTrack {
+                axis: SftpScrollAxis::Horizontal,
+                left: 14.0,
+                top: 42.0,
+                width: 292.0,
+                height: 6.0,
+            }
+        );
+        assert_eq!(h.length(), 292.0);
+        assert!(h.contains(14.0, 42.0));
+        assert!(h.contains(306.0, 48.0));
+        assert!(!h.contains(13.9, 42.0));
+        assert!(!h.contains(100.0, 41.9));
+        assert!(!h.contains(f32::NAN, 42.0));
+
+        // Vertical canvas 10 x 200 at (110, 64): 6 px pill, 2 px side margins,
+        // inset 4 px from the top / bottom.
+        let v = sftp_scrollbar_track(SftpScrollAxis::Vertical, (110.0, 64.0), (10.0, 200.0));
+        assert_eq!(
+            v,
+            SftpScrollbarTrack {
+                axis: SftpScrollAxis::Vertical,
+                left: 112.0,
+                top: 68.0,
+                width: 6.0,
+                height: 192.0,
+            }
+        );
+        assert_eq!(v.length(), 192.0);
+        assert!(v.contains(115.0, 68.0));
+        assert!(!v.contains(111.9, 100.0));
+        assert!(!v.contains(115.0, 260.1));
+
+        // A canvas smaller than the inset never yields negative geometry.
+        let tiny = sftp_scrollbar_track(SftpScrollAxis::Vertical, (0.0, 0.0), (4.0, 4.0));
+        assert_eq!(tiny.height, 0.0);
+        assert_eq!(tiny.width, SFTP_SCROLLBAR_THICKNESS);
+        assert!(SftpScrollbarHit::new(tiny, 40.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn vertical_scrollbar_hit_test_jump_and_drag_map_the_y_axis() {
+        let track = sftp_scrollbar_track(SftpScrollAxis::Vertical, (110.0, 40.0), (10.0, 210.0));
+        // 202 px track over 404 px content: thumb is half the track, at the top
+        // while unscrolled.
+        let hit = SftpScrollbarHit::new(track, 202.0, 0.0).expect("overflowing list draws a bar");
+        assert_eq!((hit.thumb_top, hit.thumb_height), (44.0, 101.0));
+        assert_eq!((hit.thumb_left, hit.thumb_width), (112.0, 6.0));
+        assert_eq!(hit.travel, 101.0);
+        assert!(hit.contains(115.0, 100.0));
+        assert!(!hit.contains(111.5, 100.0));
+        assert!(hit.on_thumb(115.0, 60.0));
+        assert!(!hit.on_thumb(115.0, 150.0));
+        assert_eq!(hit.main(115.0, 170.0), 170.0);
+        assert_eq!(hit.track_main(), 44.0);
+        assert_eq!(hit.thumb_main(), 44.0);
+        assert_eq!(hit.thumb_length(), 101.0);
+
+        // Scrolled to the end: the thumb sits at the bottom of the track.
+        let bottom = SftpScrollbarHit::new(track, 202.0, -202.0).unwrap();
+        assert_eq!(bottom.thumb_top, 44.0 + 101.0);
+
+        // A click on the bare track centres the thumb under the pointer and
+        // maps that jump onto a zero-or-negative offset.
+        let (thumb_main, offset) = hit.jump_thumb_main(170.0).unwrap();
+        assert_eq!(thumb_main, 44.0 + 75.5);
+        assert!((offset - (-151.0)).abs() < 0.001, "offset {offset}");
+        assert_eq!(hit.jump_thumb_main(f32::NAN), None);
+        assert_eq!(SftpScrollbarHit::new(track, 0.0, 0.0), None);
+
+        // Dragging from that jumped thumb follows the pointer's y coordinate
+        // and clamps at both ends of the range.
+        let drag = SftpScrollbarDrag {
+            side: SftpPane::Remote,
+            axis: SftpScrollAxis::Vertical,
+            handle: ScrollHandle::new(),
+            start_pointer: 170.0,
+            start_thumb: thumb_main,
+            track_start: 44.0,
+            travel: 101.0,
+            max_offset: 202.0,
+        };
+        assert!((drag.offset_at(170.0) - (-151.0)).abs() < 0.001);
+        assert_eq!(drag.offset_at(271.0), -202.0);
+        assert_eq!(drag.offset_at(69.0), 0.0);
+        assert_eq!(drag.offset_at(f32::NAN), 0.0);
+
+        // The offset setter only touches the axis of the handle it belongs to.
+        let vertical = ScrollHandle::new();
+        sftp_set_scroll_offset(&vertical, SftpScrollAxis::Vertical, -50.0);
+        assert_eq!(vertical.offset(), point(px(0.0), px(-50.0)));
+        let horizontal = ScrollHandle::new();
+        sftp_set_scroll_offset(&horizontal, SftpScrollAxis::Horizontal, -70.0);
+        assert_eq!(horizontal.offset(), point(px(-70.0), px(0.0)));
+    }
+
+    #[test]
+    fn horizontal_scrollbar_hit_uses_the_x_axis_of_the_same_track_math() {
+        // 408 px canvas → 400 px track (4 px inset at both ends).
+        let track = sftp_scrollbar_track(SftpScrollAxis::Horizontal, (0.0, 0.0), (408.0, 10.0));
+        let hit = SftpScrollbarHit::new(track, 400.0, 0.0).unwrap();
+        assert_eq!((hit.thumb_left, hit.thumb_top), (4.0, 2.0));
+        assert_eq!((hit.thumb_width, hit.thumb_height), (200.0, 6.0));
+        assert!(hit.on_thumb(100.0, 5.0));
+        assert!(!hit.on_thumb(350.0, 5.0));
+        assert_eq!(hit.main(350.0, 5.0), 350.0);
+        // Clicking the bare track at x = 250 centres the 200 px thumb under the
+        // pointer: 146 px into the 200 px travel.
+        let (thumb_main, offset) = hit.jump_thumb_main(250.0).unwrap();
+        assert_eq!(thumb_main, 4.0 + 146.0);
+        assert!((offset - (-292.0)).abs() < 0.001, "offset {offset}");
+        let drag = SftpScrollbarDrag {
+            side: SftpPane::Remote,
+            axis: SftpScrollAxis::Horizontal,
+            handle: ScrollHandle::new(),
+            start_pointer: 250.0,
+            start_thumb: thumb_main,
+            track_start: 4.0,
+            travel: 200.0,
+            max_offset: 400.0,
+        };
+        assert!((drag.offset_at(250.0) - (-292.0)).abs() < 0.001);
+        assert_eq!(drag.offset_at(10_000.0), -400.0);
+        assert_eq!(drag.offset_at(-10_000.0), 0.0);
     }
 
     #[test]
@@ -12633,19 +13139,46 @@ mod tests {
         let height = sftp_row_menu_height(&items);
         assert!(height > 0.0);
         let (x, y) = sftp_row_menu_origin(&menu, height);
-        assert_eq!(x, 1000.0 - 220.0 - 4.0);
-        assert_eq!(y, (700.0 - height - 4.0).max(4.0));
-        assert!(x >= 4.0 && y >= 4.0);
-        assert!(x + 220.0 <= 1000.0);
+        // Near the right / bottom edge the shared context-menu clamp keeps the
+        // whole card inside the viewport with its 8 px margin.
+        assert_eq!(x, 1000.0 - SFTP_ROW_MENU_WIDTH - 8.0);
+        assert_eq!(y, (700.0 - height - 8.0).max(8.0));
+        assert!(x >= 8.0 && y >= 8.0);
+        assert!(x + SFTP_ROW_MENU_WIDTH <= 1000.0);
         assert!(y + height <= 700.0);
 
-        // A pointer away from the edges anchors exactly at the pointer.
+        // A pointer away from the edges anchors the card's top-left exactly at
+        // the mouse position captured by the right-click handler.
         let inside = SftpRowMenu {
+            target: menu.target.clone(),
             anchor_x: 20.0,
             anchor_y: 30.0,
             ..menu
         };
         assert_eq!(sftp_row_menu_origin(&inside, height), (20.0, 30.0));
+        let middle = SftpRowMenu {
+            target: menu.target.clone(),
+            anchor_x: 420.5,
+            anchor_y: 260.25,
+            ..menu
+        };
+        assert_eq!(sftp_row_menu_origin(&middle, height), (420.5, 260.25));
+        // Non-finite / tiny viewports fall back to the margin, never NaN or a
+        // negative origin.
+        let broken = SftpRowMenu {
+            target: menu.target.clone(),
+            anchor_x: f32::NAN,
+            anchor_y: f32::INFINITY,
+            viewport_width: 0.0,
+            viewport_height: 0.0,
+        };
+        assert_eq!(
+            sftp_row_menu_origin(&broken, height),
+            (
+                crate::view::context_menu_anchor::CONTEXT_MENU_MARGIN,
+                crate::view::context_menu_anchor::CONTEXT_MENU_MARGIN
+            )
+        );
     }
 
     #[test]
@@ -12738,17 +13271,27 @@ mod tests {
             &rest[..finish]
         };
 
-        // Dock toolbar: icon-only Upload / Download / New Folder; no text
-        // buttons and no row-action buttons.
-        let toolbar = region(
-            "let mut toolbar = div()",
-            "let show_local = sftp.shows_local_directory();",
-        );
+        // The dock no longer renders the 30 px routine session-status line or
+        // its Upload / Download / New Folder buttons: the toolbar is built and
+        // appended only inside the non-dock gate.
+        let body = region("fn sftp_tool_body(", "impl ShellView {");
+        let gate = body
+            .find("if !matches!(surface, SftpSurface::Dock) {")
+            .expect("the toolbar must be gated to split leaves");
+        let toolbar = &body[gate..];
+        let toolbar_end = toolbar
+            .find("body = body.child(toolbar);")
+            .expect("the split-leaf toolbar is appended inside its gate");
+        let toolbar = &toolbar[..toolbar_end];
+        assert!(toolbar.contains("scope.id(\"sftp-toolbar\")"));
+        assert!(toolbar.contains("scope.id(\"sftp-session-status\")"));
         assert!(toolbar.contains("sftp_icon_action_button("));
-        assert!(toolbar.contains("sftp_op_icon_button("));
-        assert!(toolbar.contains("SftpOp::NewFolder"));
         assert!(toolbar.contains("scope.id(\"sftp-upload-selected\")"));
         assert!(toolbar.contains("scope.id(\"sftp-download-selected\")"));
+        // The dock-only New Folder toolbar button is gone (New Folder stays in
+        // the remote file / folder / blank context menus).
+        assert!(!toolbar.contains("sftp_op_icon_button("));
+        assert!(!toolbar.contains("SftpOp::NewFolder"));
         assert!(!toolbar.contains("sftp_action_button("));
         assert!(!toolbar.contains("sftp_remote_ops"));
         for removed in ["sftp-open-properties", "sftp-open-chmod"] {
@@ -12757,10 +13300,32 @@ mod tests {
                 "toolbar must not contain {removed}"
             );
         }
+        // The old unconditional append is gone: one `sftp-toolbar` only, and it
+        // is never appended outside the split-leaf gate.
+        assert!(!body.contains("let mut body = body.child(toolbar);"));
+        assert_eq!(body.matches("scope.id(\"sftp-toolbar\")").count(), 1);
+        assert_eq!(body.matches("body = body.child(toolbar);").count(), 1);
+
+        // The actions that left the dock strip remain in the right-click menus
+        // (local row / blank upload, remote row / multi download, New Folder).
+        let items = region(
+            "pub fn sftp_row_menu_items(",
+            "/// Icon-only button for a Phase-16 remote operation",
+        );
+        for action in [
+            "SftpRowMenuAction::Download",
+            "SftpRowMenuAction::NewFolder",
+            "SftpRowMenuAction::Upload",
+        ] {
+            assert!(items.contains(action), "context menus must keep {action}");
+        }
+        // The routine status line is not rendered for the Dock; only real
+        // problems keep the footer (`!sftp.listing_error_text... || !available`).
+        assert!(body.contains("id(scope.id(\"sftp-footer\"))"));
+        assert!(body.contains("if !sftp.listing_error_text.trim().is_empty() || !sftp.available"));
 
         // Dock drops the row-action strip; only a focused split leaf keeps an
         // icon-only strip (its keys belong to the terminal).
-        let body = region("fn sftp_tool_body(", "impl ShellView {");
         assert!(body.contains("if allow_remote_ops && !matches!(surface, SftpSurface::Dock)"));
         assert!(body.contains("remote_ops_row(theme, &gates, &scope, cx)"));
         let ops = region("fn remote_ops_row(", "/// Bottom strip shown while");
@@ -12773,10 +13338,17 @@ mod tests {
         let rows = region("fn file_row(", "fn pane_state_block(");
         assert!(rows.contains("MouseButton::Right"));
         assert!(rows.contains("sftp_open_row_menu("));
+        // The pointer anchor is the right-click's own window-space position,
+        // captured straight from `MouseDownEvent::position` (no transformed
+        // local coordinate, no row / panel origin).
+        assert!(rows.contains("ev.position.x.as_f32()"));
+        assert!(rows.contains("ev.position.y.as_f32()"));
         let panes = region("fn local_pane(", "pub(crate) fn sftp_subdialog_visible(");
         assert!(panes.contains("MouseButton::Right"));
         assert!(panes.contains("sftp_open_blank_menu("));
         assert!(panes.contains("SftpSurface::Dock"));
+        assert!(panes.contains("ev.position.x.as_f32()"));
+        assert!(panes.contains("ev.position.y.as_f32()"));
 
         // Menu card: accessibility roles, opacity-only motion (no scale), a
         // deferred + anchored layer, a full-window scrim and the fade ghosts.
@@ -12793,6 +13365,15 @@ mod tests {
         assert!(layer.contains("crate::view::motion::fade_popup_out("));
         assert!(layer.contains("deferred("));
         assert!(layer.contains("anchored()"));
+        assert!(layer.contains("sftp_row_menu_origin(menu,"));
+        let origin = region("fn sftp_row_menu_origin(", "/// The floating card.");
+        assert!(origin.contains("context_menu_origin("));
+        assert!(origin.contains("menu.anchor_x"));
+        assert!(origin.contains("menu.anchor_y"));
+        assert!(origin.contains("menu.viewport_width"));
+        assert!(origin.contains("menu.viewport_height"));
+        // The card and its clamp share one width constant.
+        assert!(card.contains("SFTP_ROW_MENU_WIDTH"));
         let scrim = region("fn sftp_row_menu_scrim(", "fn sftp_row_menu_height(");
         assert!(scrim.contains("sftp-row-menu-scrim"));
         assert!(scrim.contains("close_row_menu()"));
@@ -12821,6 +13402,100 @@ mod tests {
         assert!(prune.contains("local_dialog_visible()"));
         assert!(prune.contains("clear_row_menu_closing()"));
         assert!(prune.contains("close_duration()"));
+    }
+
+    #[test]
+    fn sftp_tables_track_both_scroll_axes_and_the_collapsed_rail_is_icon_only() {
+        let source = include_str!("sftp_panel.rs");
+        let region = |start: &str, end: &str| -> &str {
+            let begin = source
+                .find(start)
+                .unwrap_or_else(|| panic!("missing {start}"));
+            let rest = &source[begin..];
+            let finish = rest
+                .find(end)
+                .unwrap_or_else(|| panic!("missing end marker {end} after {start}"));
+            &rest[..finish]
+        };
+
+        // Both panes track an inner vertical handle on their row list and hand
+        // it to the shared two-axis table.
+        let panes = region("fn local_pane(", "pub(crate) fn sftp_subdialog_visible(");
+        assert_eq!(
+            panes
+                .matches("panel.list_scroll_handle(&scope.prefix,")
+                .count(),
+            2,
+            "local and remote panes both create their own tracked list handle"
+        );
+        assert_eq!(
+            panes.matches(".track_scroll(&list_scroll_handle)").count(),
+            2
+        );
+        assert_eq!(panes.matches("&list_scroll_handle,").count(), 2);
+        assert!(panes.contains("panel.hovered_scrollbar.clone()"));
+
+        let table = region("fn scrolling_table(", "fn local_pane(");
+        assert!(table.contains("overflow_x_scroll()"));
+        assert!(table.contains(".track_scroll(handle)"));
+        assert!(table.contains("SftpScrollAxis::Vertical"));
+        assert!(table.contains("SftpScrollAxis::Horizontal"));
+        assert_eq!(table.matches("sftp_scrollbar(").count(), 2);
+        assert!(table.contains("list_handle"));
+
+        // The overlay painter: a 6 px rounded pill on either axis, current-frame
+        // max offset from the tracked handle (so it exists only while that
+        // container overflows), capture-phase drag + hover, canvas hitbox-free.
+        let bar = region("fn sftp_scrollbar(", "fn scrolling_table(");
+        assert!(bar.contains("sftp_scrollbar_track(axis, origin, canvas_size)"));
+        assert!(bar.contains("SftpScrollbarHit::new(track, max_offset, offset)"));
+        assert!(bar.contains("window.paint_quad("));
+        assert!(bar.contains("corner_radii(px(SFTP_SCROLLBAR_RADIUS))"));
+        assert!(bar.contains("begin_sftp_scrollbar_drag("));
+        assert!(bar.contains("on_sftp_scrollbar_drag_move"));
+        assert!(bar.contains("on_sftp_scrollbar_drag_end"));
+        assert!(bar.contains("on_sftp_scrollbar_hover"));
+        assert!(bar.contains("SftpScrollAxis::Vertical => canvas"));
+        assert!(bar.contains("top(px(SFTP_COLUMN_HEADER_HEIGHT))"));
+        assert!(bar.contains("bottom(px(SFTP_SCROLLBAR_HEIGHT))"));
+        assert!(bar.contains("hover_color"));
+        assert_eq!(SFTP_SCROLLBAR_THICKNESS, 6.0);
+        assert_eq!(SFTP_SCROLLBAR_HEIGHT, 10.0);
+        assert_eq!(SFTP_SCROLLBAR_MIN_THUMB, 28.0);
+
+        // Collapsed local pane: side-by-side gets a slim icon rail with a
+        // tooltip + aria label (no wrapped "本地文件" text); stacked gets the
+        // chevron plus one non-wrapping label. Either way the whole strip is a
+        // single button that expands through toggle_local_collapsed.
+        let rail = region(
+            "fn collapsed_local_column(",
+            "/// Compact 24 px icon button for pane toolbars.",
+        );
+        assert!(rail.contains("SFTP_COLLAPSED_RAIL_WIDTH"));
+        assert!(rail.contains("id(scope.id(\"sftp-local-collapsed\"))"));
+        assert!(rail.contains("Role::Button"));
+        assert!(rail.contains("aria_label(label.clone())"));
+        assert!(rail.contains("aria_description(hint.clone())"));
+        assert!(rail.contains("with_tooltip(strip, label, theme)"));
+        assert!(rail.contains("toggle_local_collapsed_action()"));
+        assert!(rail.contains("chevron-right"));
+        assert!(rail.contains("Expand local pane"));
+        assert!(rail.contains("Expand the local file pane."));
+        assert!(rail.contains("whitespace_nowrap()"));
+        assert!(rail.contains("truncate()"));
+        assert_eq!(rail.matches("on_mouse_down(").count(), 1);
+        assert!(!rail.contains("icon_action_button_with("));
+        assert!(!rail.contains("w(px(34.0))"));
+        let stacked_branch_end = rail.find("} else {").expect("stacked / rail branches");
+        let label_at = rail.find("\"Local files\"").expect("stacked label");
+        assert!(
+            label_at < stacked_branch_end,
+            "the text label belongs only to the wide stacked row"
+        );
+        assert!(
+            !rail[stacked_branch_end..].contains("Local files"),
+            "the vertical rail must not draw the old wrapped text label"
+        );
     }
 }
 

@@ -220,13 +220,19 @@ text is ever carried):
 - Debug logging: besides `settings_debug_logging_enabled`, the wire carries
   `settings_debug_log_dir_text` (absolute path of the `{config_dir}/logs`
   directory; `""` when the Host has none).
+- Windows tray residency: `settings_resident_in_tray` (`bool`, default false,
+  `#[serde(default)]`): GUI Host keeps running in the tray after the last window
+  closes; independent of `settings_mcp_enabled` (Windows-only product behavior).
 - MCP: `settings_mcp_enabled`, `settings_mcp_port_text`,
   `settings_mcp_listen_lan`, `settings_mcp_api_key_text`,
   `settings_mcp_view_user_connections`,
   `settings_mcp_control_user_connections`,
   `settings_mcp_auto_approve_control`, `settings_mcp_status_text`
   (kind id), `settings_mcp_boundaries_text` (status detail; historical name),
-  `settings_mcp_host_config_text` (JSON-in-a-string snippet).
+  `settings_mcp_host_config_text` (JSON-in-a-string MCP client config snippet
+  generated from the configured listen host + port, `/mcp`); plus the control
+  state `mcp_controlling` (AI holds the control lock) and `mcp_consent_visible`
+  (the Host waits for the user to answer a `request_control`).
 
 All are `#[serde(default)]`; unknown fields are ignored.
 `tests/projection_contract.rs::auth_prompts_and_settings_v1_fields_decode_real_shapes`
@@ -950,6 +956,34 @@ wire-only field was added.
   passes: 34 projection tests (33 before + 1 new) and 5 terminal tests;
   `cargo fmt --manifest-path crates/yshell-gpui-wire/Cargo.toml -- --check`
   is clean.
+
+### 2026-12-26 projection additions (dock split ratios, editor preview/inherit, MCP control/tray)
+
+The following flat fields were added to mirror the Host `AppProjection`; all
+carry `#[serde(default)]` semantics (older payloads without them still decode):
+
+- `LayoutProjection`: `left_split_ratio: f32` / `right_split_ratio: f32`
+  (Top-pane share of the paired left/right dock columns, default `0.5`) and
+  `bottom_split_ratio: f32` (BottomLeft share of the bottom row, default
+  `0.62`), each with a named `#[serde(default = ...)]`; the Host clamps the
+  usable range to `0.20..0.80`.
+- `ShellProjection`: `session_editor_preview: Option<ThemePreviewFrame>` and
+  `session_editor_preview_background: [u8; 3]` (Session Editor Appearance
+  preview frame; absent → `None` / zero background);
+  `folder_editor_inherit_appearance` / `folder_editor_inherit_terminal` /
+  `folder_editor_inherit_logging: bool` (whole-page Inherit switches);
+  `settings_resident_in_tray: bool`; `mcp_controlling: bool` (AI holds the MCP
+  control lock) and `mcp_consent_visible: bool` (Host is waiting for the user
+  to answer a `request_control`).
+- `settings_mcp_host_config_text` is generated from the configured listen host
+  + `mcp_port` (`/mcp` Streamable HTTP endpoint; `127.0.0.1` Local /
+  `0.0.0.0` LAN), not a fixed 18765/stdio snippet.
+- Contract tests
+  `crates/yshell-gpui-wire/tests/projection_contract.rs` include the new shapes,
+  their all-false/zero defaults for an empty projection, and wrong-type
+  rejection for `settings_resident_in_tray`, `mcp_controlling`,
+  `mcp_consent_visible`. These tests were extended in the same working tree
+  but **were not run** by the docs update; compilation only.
 
 ## Real Host sample decode
 

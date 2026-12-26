@@ -116,6 +116,28 @@ impl AppRuntime {
         Ok(self.projection())
     }
 
+    /// `[ui] resident_in_tray`：关闭最后一个窗口后继续驻留托盘（Windows）。
+    /// 与 [`Self::mcp_enabled`] 独立：常驻不会顺带启用 MCP。
+    #[must_use]
+    pub fn resident_in_tray(&self) -> bool {
+        self.config_document.ui.resident_in_tray
+    }
+
+    /// 持久化“关闭窗口后继续驻留托盘”偏好（Settings → MCP，立即持久化）。
+    ///
+    /// 只写 `[ui] resident_in_tray`；不碰 `mcp_enabled`，不会启动 MCP。Host
+    /// supervisor 每个 tick 实时读配置，所以切换后下一个 tick 即生效。
+    pub fn set_resident_in_tray(&mut self, enabled: bool) -> AppResult<AppProjection> {
+        if self.config_document.ui.resident_in_tray != enabled {
+            self.config_document.ui.resident_in_tray = enabled;
+            self.config_store
+                .save(&self.config_document)
+                .map_err(AppError::from_error)?;
+        }
+        self.ui_dirty = true;
+        Ok(self.projection())
+    }
+
     /// Persist the debug-logging preference and apply it to the live subscriber.
     ///
     /// The Host also publishes the cross-process control file so the GUI Shell
@@ -1223,6 +1245,10 @@ pub(crate) struct PanelLayoutView {
     pub left_effective_width: f32,
     pub right_effective_width: f32,
     pub bottom_effective_height: f32,
+    /// 同侧配对槽位同开时的内部分割比例（LT / RT / BL 占比，0.20..0.80）。
+    pub left_split_ratio: f32,
+    pub right_split_ratio: f32,
+    pub bottom_split_ratio: f32,
     pub sftp_docked_bottom: bool,
     pub rail_active: bool,
     pub rail_available: bool,
@@ -1524,6 +1550,9 @@ pub(crate) fn compute_panel_layout(
         left_effective_width,
         right_effective_width,
         bottom_effective_height,
+        left_split_ratio: layout.left_split_ratio,
+        right_split_ratio: layout.right_split_ratio,
+        bottom_split_ratio: layout.bottom_split_ratio,
         sftp_docked_bottom: sftp_slot.side() == PanelSide::Bottom,
         rail_active: false,
         rail_available: nav_rail_available(area_width),

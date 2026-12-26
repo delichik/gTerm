@@ -26,6 +26,7 @@ use super::shell_ipc::{
 };
 use super::shell_jobs::{ShellJob, ShellJobInbox};
 use super::spawn::spawn_mcp_daemon;
+use super::tray::TrayBridge;
 use super::HostWakeup;
 
 /// Which role a tracked child process plays.
@@ -73,8 +74,19 @@ pub struct HostService {
     shell_jobs: ShellJobInbox,
     /// Condvar wakeup shared with all inboxes to wake the supervisor loop immediately.
     wakeup: HostWakeup,
+    /// Thread-safe actions the Windows tray thread may request (open window /
+    /// explicit quit). The tray thread never touches `HostService` itself.
+    tray_bridge: TrayBridge,
+    /// True for the GUI entry (`gterm` / `gterm --shell`) that owns the tray
+    /// icon. `gterm --host` (headless debug) stays non-resident and shows no
+    /// tray even when `[ui] resident_in_tray` is on in the config.
+    tray_host: bool,
     /// Attached Shell processes and aggregated window counts.
     shell_registry: ShellRegistry,
+    /// Explicit Shell quit (`host_request_shutdown`) received: keep servicing
+    /// the Shell's graceful teardown for a short grace, then run
+    /// `begin_shutdown`. `Some(deadline)` while that grace is pending.
+    shell_quit_deadline: Option<Instant>,
     /// True while a GUI Shell spawn is in flight (avoids spawning duplicates for
     /// rapid `OpenWindow` requests from second launches).
     shell_spawn_pending: bool,
@@ -122,6 +134,7 @@ impl HostService {
         let mcp_inbox = McpInbox::with_wakeup(wakeup.clone());
         let shell_inbox = ShellInbox::with_wakeup(wakeup.clone());
         let shell_jobs = ShellJobInbox::with_wakeup(wakeup.clone());
+        let tray_bridge = TrayBridge::new(shell_inbox.clone(), wakeup.clone());
         let bridge = match super::bridge::start_host_bridge(
             config_dir.clone(),
             generation,
@@ -174,7 +187,10 @@ impl HostService {
             shell_inbox,
             shell_jobs,
             wakeup,
+            tray_bridge,
+            tray_host: false,
             shell_registry: ShellRegistry::new(),
+            shell_quit_deadline: None,
             shell_spawn_pending: false,
             shell_spawn_failed: false,
             shell_ever_attached: false,
@@ -189,6 +205,33 @@ impl HostService {
     #[must_use]
     pub fn wakeup(&self) -> HostWakeup {
         self.wakeup.clone()
+    }
+
+    /// Thread-safe bridge handed to the tray thread (open window / quit).
+    #[must_use]
+    pub fn tray_bridge(&self) -> TrayBridge {
+        self.tray_bridge.clone()
+    }
+
+    /// Whether the user asked gTerm to quit from the tray icon (read-and-clear).
+    #[must_use]
+    pub fn take_tray_quit_request(&self) -> bool {
+        self.tray_bridge.take_quit_request()
+    }
+
+    /// Marks this Host as the tray-owning GUI entry (`run_host_headless` with
+    /// `spawn_shell = true`). A headless `--host` Host never calls this.
+    pub fn set_tray_host(&mut self, tray_host: bool) {
+        self.tray_host = tray_host;
+    }
+
+    /// `[ui] resident_in_tray`：常驻托盘。窗口自然关完时不结束 Host；显式的
+    /// `RequestShutdown`（托盘退出 / 应用 Quit）不受它影响，始终真正退出。
+    /// 只有带托盘的 GUI Host 才能常驻：`--host` headless 调试入口始终按旧行为
+    /// 在窗口全关时退出。
+    #[must_use]
+    pub fn resident_in_tray(&self) -> bool {
+        self.tray_host && self.runtime.borrow().resident_in_tray()
     }
 
     #[must_use]
@@ -309,11 +352,31 @@ impl HostService {
         if windows != self.window_count {
             self.dispatch(HostCommand::SetWindowCount { count: windows })?;
         }
+        // 显式退出（Shell 的 `host_request_shutdown`）：先回执、再给 Shell 一小段
+        // 时间走完自己的 graceful teardown（stop_all_session_logging →
+        // set_window_count(0) → detach）。Host 在这段时间继续 tick 并应答这些
+        // UiCall，Shell 子进程退出后（或宽限期到）才真正 begin_shutdown，避免把
+        // 仍在等回执的 Shell 卡到强制终止、也让 UI 的 Quit 立即完成。
+        if let Some(deadline) = self.shell_quit_deadline {
+            if self.shell_child_exited() || Instant::now() >= deadline {
+                self.shell_quit_deadline = None;
+                self.dispatch(HostCommand::RequestShutdown)?;
+            }
+        }
         // Headless Host with zero shells after at least one attach cycle: if no
         // shells are registered and shutdown was not requested, keep waiting —
         // Shell may still be starting. Zero windows from an attached shell
         // triggers shutdown via SetWindowCount.
         Ok(self.shutdown_requested)
+    }
+
+    /// True when the Host tracks no live Shell child process (the Shell was
+    /// never Host-spawned, or it has already been reaped by `poll_children`).
+    fn shell_child_exited(&self) -> bool {
+        !self
+            .children
+            .iter()
+            .any(|tracked| tracked.role == ChildRole::Shell)
     }
 
     /// Reap exited SessionWorker / McpDaemon children and update run-state.
@@ -362,20 +425,41 @@ impl HostService {
                     let _ = self.dispatch(HostCommand::McpExited);
                 }
                 ChildRole::Shell => {
+                    // `shell_spawn_pending` is still set only while this Shell
+                    // has not attached yet: it died during (re)startup.
+                    let died_before_attaching = self.shell_spawn_pending;
                     self.shell_spawn_pending = false;
-                    match super::ensure::shell_exit_outcome(
-                        self.shell_ever_attached,
-                        self.shell_registry.shell_count(),
-                    ) {
-                        super::ensure::ShellExitOutcome::Shutdown => {
-                            // The Host entry's GUI is gone (normal quit or crash):
-                            // there is nothing left to display, so shut down.
-                            let _ = self.dispatch(HostCommand::RequestShutdown);
-                        }
-                        super::ensure::ShellExitOutcome::Ignore => {}
-                        super::ensure::ShellExitOutcome::Exhausted => {
-                            tracing::error!("GPUI GUI Shell exited before attaching to the Host");
-                            self.shell_spawn_failed = true;
+                    if died_before_attaching {
+                        // 附着前退出（首次启动或托盘重新拉起）是启动失败，不能
+                        // 因为常驻就静默等待。
+                        tracing::error!("GPUI GUI Shell exited before attaching to the Host");
+                        self.shell_spawn_failed = true;
+                    } else {
+                        match super::ensure::shell_exit_outcome(
+                            self.shell_ever_attached,
+                            self.shell_registry.shell_count(),
+                        ) {
+                            super::ensure::ShellExitOutcome::Shutdown
+                                if self.resident_in_tray() =>
+                            {
+                                // 常驻托盘：最后一个窗口自然关闭后 Shell 正常
+                                // 退出，Host 留在托盘里（已启用的 MCP 继续服务）。
+                                tracing::info!(
+                                    "GUI Shell exited; resident Host keeps running in the tray"
+                                );
+                            }
+                            super::ensure::ShellExitOutcome::Shutdown => {
+                                // The Host entry's GUI is gone (normal quit or crash):
+                                // there is nothing left to display, so shut down.
+                                let _ = self.dispatch(HostCommand::RequestShutdown);
+                            }
+                            super::ensure::ShellExitOutcome::Ignore => {}
+                            super::ensure::ShellExitOutcome::Exhausted => {
+                                tracing::error!(
+                                    "GPUI GUI Shell exited before attaching to the Host"
+                                );
+                                self.shell_spawn_failed = true;
+                            }
                         }
                     }
                 }
@@ -463,6 +547,14 @@ impl HostService {
         self.shell_spawn_failed
     }
 
+    /// Whether a spawned Shell is still on its way to attaching (used by the
+    /// Host loop to arm the 30 s attach deadline for every spawn, including
+    /// Shells re-launched from the tray after the windows were closed).
+    #[must_use]
+    pub fn shell_spawn_pending(&self) -> bool {
+        self.shell_spawn_pending
+    }
+
     fn drain_shell_jobs(&mut self) -> AppResult<()> {
         while let Some(job) = self.shell_jobs.try_pop() {
             match job {
@@ -493,6 +585,21 @@ impl HostService {
                     args,
                     reply,
                 } => {
+                    // 应用级显式退出（File > Quit / Ctrl+Q / 托盘菜单）由 Shell 以
+                    // UiCall `host_request_shutdown` 发出：它与“最后一个窗口自然关闭”
+                    // （SetWindowCount { 0 }）不同，常驻开启时也必须真正结束 Host。
+                    if method == "host_request_shutdown" {
+                        // 先把 Ok(null) 回执交给 Shell IPC 线程，并只记下退出宽限
+                        // 期；supervisor_tick 末尾看到 Shell 子进程退出（或宽限期
+                        // 到）才 dispatch(RequestShutdown) → begin_shutdown。这样
+                        // Shell 随后的 teardown UiCall（stop_all_session_logging
+                        // 等）还能被正常应答，UI 的 worker.shutdown 不必等到
+                        // grace 强制关闭连接；常驻与非驻都立即退出。
+                        let _ = reply.send(Ok(serde_json::Value::Null));
+                        self.shell_quit_deadline =
+                            Some(Instant::now() + Duration::from_millis(500));
+                        continue;
+                    }
                     let mut runtime = self.runtime.borrow_mut();
                     let result = runtime_dispatch::dispatch(&mut runtime, &method, args);
                     if result.is_ok()
@@ -764,7 +871,10 @@ impl HostService {
         match command {
             HostCommand::SetWindowCount { count } => {
                 self.window_count = count;
-                if count == 0 {
+                // 窗口数归零只是“最后一个窗口自然关闭”。常驻托盘时它不结束
+                // Host（MCP 继续运行，托盘仍可重新打开窗口）；显式退出走
+                // `RequestShutdown`（托盘“退出 gTerm”/应用 quit），始终真正关机。
+                if count == 0 && !self.resident_in_tray() {
                     self.begin_shutdown()?;
                 }
             }
@@ -860,6 +970,7 @@ impl HostService {
             return Ok(());
         }
         self.shutdown_requested = true;
+        self.shell_quit_deadline = None;
         self.pending_events.push(HostEvent::ShutdownStarted);
         // 1. MCP daemon first: it holds no session state.
         let _ = self.stop_mcp_daemon();
@@ -932,6 +1043,49 @@ mod tests {
         assert!(!host.borrow().shutdown_requested());
         // No run-state file is created anymore.
         assert!(!temp.path().join("run-state.json").exists());
+    }
+
+    #[test]
+    fn resident_host_survives_zero_windows_but_explicit_shutdown_still_ends_it() {
+        let temp = TempDir::new().expect("temp");
+        let mut runtime = runtime_in(&temp);
+        runtime.config_document.ui.resident_in_tray = true;
+        let host = HostService::start(runtime).expect("host");
+        host.borrow_mut().set_tray_host(true);
+        {
+            let mut host = host.borrow_mut();
+            host.dispatch(HostCommand::SetWindowCount { count: 1 })
+                .expect("set");
+            // 常驻：最后一个窗口自然关闭（窗口数归零）不结束 Host。
+            host.dispatch(HostCommand::SetWindowCount { count: 0 })
+                .expect("zero");
+            assert!(
+                !host.shutdown_requested(),
+                "resident Host must keep running after the last window closes"
+            );
+            // 显式退出（托盘“退出 gTerm”/应用 Quit 走 RequestShutdown）始终生效。
+            host.dispatch(HostCommand::RequestShutdown)
+                .expect("explicit quit");
+            assert!(
+                host.shutdown_requested(),
+                "explicit quit must end a resident Host"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_host_stays_non_resident_even_when_the_config_flag_is_on() {
+        let temp = TempDir::new().expect("temp");
+        let mut runtime = runtime_in(&temp);
+        runtime.config_document.ui.resident_in_tray = true;
+        let host = HostService::start(runtime).expect("host");
+        // `gterm --host`（spawn_shell = false）不显示托盘，也不标记 tray_host：
+        // 窗口数归零仍然按旧行为结束 Host，不会静默常驻。
+        assert!(!host.borrow().resident_in_tray());
+        host.borrow_mut()
+            .dispatch(HostCommand::SetWindowCount { count: 0 })
+            .expect("zero");
+        assert!(host.borrow().shutdown_requested());
     }
 
     #[test]

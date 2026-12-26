@@ -1315,6 +1315,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn resize(&mut self, size: Size<Pixels>);
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
+    /// Requests that the native titlebar follow an explicit light/dark
+    /// appearance instead of the operating system's. `dark = true` paints the
+    /// dark titlebar, `false` the light one. Platforms without a themeable
+    /// native titlebar ignore this. The OS appearance itself (and therefore
+    /// [`Self::appearance`]) is unchanged.
+    fn set_titlebar_dark_mode(&self, _dark: bool) {}
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
     fn mouse_position(&self) -> Point<Pixels>;
     fn modifiers(&self) -> Modifiers;

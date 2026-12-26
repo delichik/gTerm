@@ -3614,6 +3614,13 @@ impl Window {
         self.appearance
     }
 
+    /// Paints the native titlebar for an explicit light/dark application
+    /// theme. The operating system appearance reported by [`Self::appearance`]
+    /// stays untouched, so the app can keep following it in System mode.
+    pub fn set_titlebar_dark_mode(&self, dark: bool) {
+        self.platform_window.set_titlebar_dark_mode(dark);
+    }
+
     /// Returns the size of the drawable area within the window.
     pub fn viewport_size(&self) -> Size<Pixels> {
         self.viewport_size
