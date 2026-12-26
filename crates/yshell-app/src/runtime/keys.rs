@@ -23,7 +23,13 @@ impl AppRuntime {
         shift: bool,
         meta: bool,
     ) -> AppResult<AppProjection> {
-        let bytes = yshell_terminal::encode_key(text, ctrl, alt, shift, meta);
+        let mode = self
+            .active_session_id
+            .as_ref()
+            .and_then(|key| self.sessions.get(key))
+            .map(SessionRuntime::key_mode)
+            .unwrap_or_default();
+        let bytes = yshell_terminal::encode_key_with_mode(text, ctrl, alt, shift, meta, mode);
         let projection = self.send_active_terminal_bytes(&bytes)?;
         // N9：控制键（Ctrl+C 等）广播后给状态栏 chip 一次非阻塞提示（不弹窗）。
         // IME 组合在提交前不会到达这里，因此只有提交后的文本才会触发。
@@ -33,9 +39,31 @@ impl AppRuntime {
         Ok(projection)
     }
 
-    pub fn send_active_terminal_bytes(&mut self, bytes: &[u8]) -> AppResult<AppProjection> {
+    pub fn send_active_terminal_key_fast(
+        &mut self,
+        text: &str,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    ) -> AppResult<serde_json::Value> {
+        let mode = self
+            .active_session_id
+            .as_ref()
+            .and_then(|key| self.sessions.get(key))
+            .map(SessionRuntime::key_mode)
+            .unwrap_or_default();
+        let bytes = yshell_terminal::encode_key_with_mode(text, ctrl, alt, shift, meta, mode);
+        self.send_active_terminal_bytes_inner(&bytes)?;
+        if self.note_input_sync_control_broadcast(text, ctrl, alt, shift, meta, &bytes) {
+            self.mark_ui_dirty();
+        }
+        Ok(self.active_terminal_fast_state())
+    }
+
+    fn send_active_terminal_bytes_inner(&mut self, bytes: &[u8]) -> AppResult<()> {
         if bytes.is_empty() {
-            return Ok(self.projection());
+            return Ok(());
         }
         let session_key = self.active_session_key()?;
         let session_id = self
@@ -61,6 +89,11 @@ impl AppRuntime {
         self.broadcast_synced_input(bytes);
         // D4：正常按键/输入不写状态栏（此前每个字符都刷成 "Sent N bytes…"）。
         self.fold_logging_notice_from_session(&session_key);
+        Ok(())
+    }
+
+    pub fn send_active_terminal_bytes(&mut self, bytes: &[u8]) -> AppResult<AppProjection> {
+        self.send_active_terminal_bytes_inner(bytes)?;
         Ok(self.projection())
     }
 
@@ -272,15 +305,7 @@ impl AppRuntime {
             .sessions
             .get_mut(&session_key)
             .ok_or_else(|| AppError::new("active runtime session is missing"))?;
-        if runtime.select_screen_terminal() {
-            let characters = runtime.terminal_selection_text().chars().count();
-            self.set_status_kind(
-                "terminal-selected-screen",
-                format!("Selected {characters} characters from the visible screen."),
-                characters.to_string(),
-                String::new(),
-            );
-        } else {
+        if !runtime.select_screen_terminal() {
             self.set_status_kind(
                 "terminal-screen-empty",
                 "Visible screen is empty.".to_owned(),
@@ -288,6 +313,9 @@ impl AppRuntime {
                 String::new(),
             );
         }
+        // Success is reported by the dedicated selection statistics chip
+        // (`terminal_selection_characters/lines`, projected from the Host
+        // selection) instead of a transient status sentence.
         Ok(self.projection())
     }
 
@@ -300,6 +328,23 @@ impl AppRuntime {
 
     pub fn set_terminal_search_regex(&mut self, regex: bool) -> AppResult<AppProjection> {
         self.terminal_search_regex = regex;
+        self.refresh_terminal_search_for_active_session();
+        self.set_terminal_search_status();
+        Ok(self.projection())
+    }
+
+    pub fn set_terminal_search_case_sensitive(
+        &mut self,
+        case_sensitive: bool,
+    ) -> AppResult<AppProjection> {
+        self.terminal_search_case_sensitive = case_sensitive;
+        self.refresh_terminal_search_for_active_session();
+        self.set_terminal_search_status();
+        Ok(self.projection())
+    }
+
+    pub fn set_terminal_search_whole_word(&mut self, whole_word: bool) -> AppResult<AppProjection> {
+        self.terminal_search_whole_word = whole_word;
         self.refresh_terminal_search_for_active_session();
         self.set_terminal_search_status();
         Ok(self.projection())
@@ -378,7 +423,7 @@ impl AppRuntime {
             .and_then(SessionRuntime::terminal_render_snapshot)
     }
 
-    pub fn scroll_active_terminal(&mut self, delta: i32) -> AppResult<AppProjection> {
+    fn scroll_active_terminal_inner(&mut self, delta: i32) -> AppResult<()> {
         let Some(session_key) = self.active_session_id.clone() else {
             self.set_status_kind(
                 "terminal-scroll-none",
@@ -386,7 +431,7 @@ impl AppRuntime {
                 String::new(),
                 String::new(),
             );
-            return Ok(self.projection());
+            return Ok(());
         };
         let (offset, changed) = {
             let runtime = self
@@ -418,13 +463,20 @@ impl AppRuntime {
                 String::new(),
             );
         }
+        Ok(())
+    }
+
+    pub fn scroll_active_terminal(&mut self, delta: i32) -> AppResult<AppProjection> {
+        self.scroll_active_terminal_inner(delta)?;
         Ok(self.projection())
     }
 
-    pub fn scroll_active_terminal_to_line(
-        &mut self,
-        line_from_top: i32,
-    ) -> AppResult<AppProjection> {
+    pub fn scroll_active_terminal_fast(&mut self, delta: i32) -> AppResult<serde_json::Value> {
+        self.scroll_active_terminal_inner(delta)?;
+        Ok(self.active_terminal_fast_state())
+    }
+
+    fn scroll_active_terminal_to_line_inner(&mut self, line_from_top: i32) -> AppResult<()> {
         let Some(current_top) = self
             .active_terminal_viewport_metrics()
             .map(|metrics| metrics.top_absolute_row)
@@ -435,21 +487,104 @@ impl AppRuntime {
                 String::new(),
                 String::new(),
             );
-            return Ok(self.projection());
+            return Ok(());
         };
         let target = usize::try_from(line_from_top.max(0)).unwrap_or(usize::MAX);
-        // The viewport top is `scrollback_len - viewport_offset`, so the required
-        // delta is simply the distance to the requested absolute line; the
-        // session runtime clamps the resulting offset to `[0, scrollback_len]`.
         let delta = if target >= current_top {
             -i32::try_from(target - current_top).unwrap_or(i32::MAX)
         } else {
             i32::try_from(current_top - target).unwrap_or(i32::MAX)
         };
-        self.scroll_active_terminal(delta)
+        self.scroll_active_terminal_inner(delta)
     }
 
-    pub fn scroll_active_terminal_to_bottom(&mut self) -> AppResult<AppProjection> {
+    pub fn scroll_active_terminal_to_line(
+        &mut self,
+        line_from_top: i32,
+    ) -> AppResult<AppProjection> {
+        self.scroll_active_terminal_to_line_inner(line_from_top)?;
+        Ok(self.projection())
+    }
+
+    pub fn scroll_active_terminal_to_line_fast(
+        &mut self,
+        line_from_top: i32,
+    ) -> AppResult<serde_json::Value> {
+        self.scroll_active_terminal_to_line_inner(line_from_top)?;
+        Ok(self.active_terminal_fast_state())
+    }
+
+    /// Stage F: scroll the active terminal of one split leaf (`pane_id`) to an
+    /// absolute top line. Per-leaf scrollbar drag/track clicks use this so a
+    /// non-focused pane scrolls its own session without stealing focus.
+    fn scroll_pane_terminal_to_line_inner(
+        &mut self,
+        window_id: u64,
+        pane_id: u64,
+        line_from_top: i32,
+    ) -> AppResult<()> {
+        let Some(session_key) = self
+            .window_pane_session(window_id, pane_id)
+            .map(str::to_owned)
+        else {
+            self.set_status_kind(
+                "terminal-scroll-none",
+                "No active terminal to scroll.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            return Ok(());
+        };
+        let Some(current_top) = self
+            .sessions
+            .get(&session_key)
+            .map(|runtime| runtime.terminal_viewport_metrics().top_absolute_row)
+        else {
+            return Err(AppError::new("pane runtime session is missing"));
+        };
+        let target = usize::try_from(line_from_top.max(0)).unwrap_or(usize::MAX);
+        let delta = if target >= current_top {
+            -i32::try_from(target - current_top).unwrap_or(i32::MAX)
+        } else {
+            i32::try_from(current_top - target).unwrap_or(i32::MAX)
+        };
+        let runtime = self
+            .sessions
+            .get_mut(&session_key)
+            .ok_or_else(|| AppError::new("pane runtime session is missing"))?;
+        let changed = runtime.scroll_terminal(delta);
+        let offset = runtime.viewport_offset();
+        if offset == 0 {
+            self.set_status_kind(
+                "terminal-scrolled-bottom",
+                "Terminal scrolled to the live bottom.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+        } else if changed {
+            self.set_status_kind(
+                "terminal-scrolled-back",
+                format!("Terminal scrolled back {offset} line(s) into scrollback."),
+                offset.to_string(),
+                String::new(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Stage F: per-leaf scrollbar drag/track (`scroll_pane_terminal_to_line`'s
+    /// fast counterpart). Args from the Shell: `[window_id, pane_id, line]`.
+    pub fn scroll_pane_terminal_to_line_fast(
+        &mut self,
+        window_id: u64,
+        pane_id: u64,
+        line_from_top: i32,
+    ) -> AppResult<serde_json::Value> {
+        self.scroll_pane_terminal_to_line_inner(window_id, pane_id, line_from_top)?;
+        Ok(self.active_terminal_fast_state())
+    }
+
+    fn scroll_active_terminal_to_bottom_inner(&mut self) -> AppResult<()> {
         let Some(session_key) = self.active_session_id.clone() else {
             self.set_status_kind(
                 "terminal-scroll-none",
@@ -457,7 +592,7 @@ impl AppRuntime {
                 String::new(),
                 String::new(),
             );
-            return Ok(self.projection());
+            return Ok(());
         };
         let scrolled = self
             .sessions
@@ -472,7 +607,17 @@ impl AppRuntime {
                 String::new(),
             );
         }
+        Ok(())
+    }
+
+    pub fn scroll_active_terminal_to_bottom(&mut self) -> AppResult<AppProjection> {
+        self.scroll_active_terminal_to_bottom_inner()?;
         Ok(self.projection())
+    }
+
+    pub fn scroll_active_terminal_to_bottom_fast(&mut self) -> AppResult<serde_json::Value> {
+        self.scroll_active_terminal_to_bottom_inner()?;
+        Ok(self.active_terminal_fast_state())
     }
 
     pub fn begin_active_terminal_selection(
@@ -517,6 +662,17 @@ impl AppRuntime {
         })
     }
 
+    /// Triple-click: select the whole visual line under the absolute grid point.
+    pub fn select_line_in_active_terminal(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+    ) -> AppResult<AppProjection> {
+        self.update_active_terminal_selection_with(column, absolute_row, |runtime, point| {
+            runtime.select_line_at(point)
+        })
+    }
+
     pub fn select_all_active_terminal(&mut self) -> AppResult<AppProjection> {
         let Some(session_key) = self.active_session_id.clone() else {
             self.set_status_kind(
@@ -527,23 +683,14 @@ impl AppRuntime {
             );
             return Ok(self.projection());
         };
-        let characters = {
-            let runtime = self
-                .sessions
-                .get_mut(&session_key)
-                .ok_or_else(|| AppError::new("active runtime session is missing"))?;
-            runtime
-                .select_all_terminal()
-                .then(|| runtime.terminal_selection_text().chars().count())
-        };
-        if let Some(characters) = characters {
-            self.set_status_kind(
-                "terminal-selected-all",
-                format!("Selected {characters} characters from the terminal."),
-                characters.to_string(),
-                String::new(),
-            );
-        }
+        let runtime = self
+            .sessions
+            .get_mut(&session_key)
+            .ok_or_else(|| AppError::new("active runtime session is missing"))?;
+        // Success is reported by the dedicated selection statistics chip
+        // (`terminal_selection_characters/lines`, projected from the Host
+        // selection) instead of a transient status sentence.
+        let _ = runtime.select_all_terminal();
         Ok(self.projection())
     }
 
@@ -576,8 +723,18 @@ impl AppRuntime {
         absolute_row: u16,
         update: impl FnOnce(&mut SessionRuntime, GridPoint) -> bool,
     ) -> AppResult<AppProjection> {
+        self.update_active_terminal_selection_inner(column, absolute_row, update)?;
+        Ok(self.projection())
+    }
+
+    pub(crate) fn update_active_terminal_selection_inner(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+        update: impl FnOnce(&mut SessionRuntime, GridPoint) -> bool,
+    ) -> AppResult<()> {
         let Some(session_key) = self.active_session_id.clone() else {
-            return Ok(self.projection());
+            return Ok(());
         };
         let runtime = self
             .sessions
@@ -590,7 +747,99 @@ impl AppRuntime {
                 row: absolute_row,
             },
         );
-        Ok(self.projection())
+        Ok(())
+    }
+
+    pub(crate) fn active_terminal_fast_state(&self) -> serde_json::Value {
+        let runtime = self.active_terminal_runtime();
+        let frame_id = runtime.map_or(0, SessionRuntime::frame_id);
+        let scroll_offset =
+            i32::try_from(runtime.map_or(0, SessionRuntime::viewport_offset)).unwrap_or(i32::MAX);
+        let (scrollback_lines, viewport_rows) = runtime
+            .map(|rt| {
+                let metrics = rt.terminal_viewport_metrics();
+                let total = metrics
+                    .top_absolute_row
+                    .saturating_add(metrics.viewport_offset)
+                    .saturating_add(usize::from(metrics.rows));
+                (
+                    i32::try_from(total).unwrap_or(i32::MAX),
+                    i32::from(metrics.rows),
+                )
+            })
+            .unwrap_or((0, 0));
+        let selection_active = runtime.is_some_and(SessionRuntime::terminal_selection_active);
+        let selection_summary = runtime
+            .filter(|runtime| runtime.state == yshell_core::SessionState::Connected)
+            .and_then(SessionRuntime::terminal_selection_summary);
+        let (selection_characters, selection_lines) = selection_summary.unwrap_or((0, 0));
+        serde_json::json!({
+            "frame_id": frame_id,
+            "scroll_offset": scroll_offset,
+            "scrollback_lines": scrollback_lines,
+            "viewport_rows": viewport_rows,
+            "selection_active": selection_active,
+            "has_selection": selection_active,
+            "selection_characters": selection_characters,
+            "selection_lines": selection_lines,
+        })
+    }
+
+    pub fn begin_active_terminal_selection_fast(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+    ) -> AppResult<serde_json::Value> {
+        self.update_active_terminal_selection_inner(column, absolute_row, |runtime, point| {
+            runtime.begin_terminal_selection(point)
+        })?;
+        Ok(self.active_terminal_fast_state())
+    }
+
+    pub fn update_active_terminal_selection_fast(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+    ) -> AppResult<serde_json::Value> {
+        self.update_active_terminal_selection_inner(column, absolute_row, |runtime, point| {
+            runtime.update_terminal_selection(point)
+        })?;
+        Ok(self.active_terminal_fast_state())
+    }
+
+    pub fn finish_active_terminal_selection_fast(&mut self) -> AppResult<serde_json::Value> {
+        if let Some(session_key) = self.active_session_id.clone() {
+            let runtime = self
+                .sessions
+                .get_mut(&session_key)
+                .ok_or_else(|| AppError::new("active runtime session is missing"))?;
+            let _ = runtime.finish_terminal_selection();
+        }
+        Ok(self.active_terminal_fast_state())
+    }
+
+    pub fn select_word_in_active_terminal_fast(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+    ) -> AppResult<serde_json::Value> {
+        self.update_active_terminal_selection_inner(column, absolute_row, |runtime, point| {
+            runtime.select_word_at(point)
+        })?;
+        Ok(self.active_terminal_fast_state())
+    }
+
+    /// Triple-click fast variant: select the whole line and return the quick
+    /// state (`frame_id`, scroll geometry, selection flags) for the next paint.
+    pub fn select_line_in_active_terminal_fast(
+        &mut self,
+        column: u16,
+        absolute_row: u16,
+    ) -> AppResult<serde_json::Value> {
+        self.update_active_terminal_selection_inner(column, absolute_row, |runtime, point| {
+            runtime.select_line_at(point)
+        })?;
+        Ok(self.active_terminal_fast_state())
     }
 
     pub(crate) fn active_terminal_runtime(&self) -> Option<&SessionRuntime> {
@@ -634,6 +883,7 @@ impl AppRuntime {
                 String::new(),
             );
         }
+        self.refresh_terminal_search_for_active_session();
         Ok(self.projection())
     }
 
@@ -677,10 +927,14 @@ impl AppRuntime {
             self.terminal_search_current_index = None;
             return;
         }
+        let case_sensitive = self.terminal_search_case_sensitive;
+        let whole_word = self.terminal_search_whole_word;
         let regex = self.terminal_search_regex;
         let result = self
             .active_terminal_runtime()
-            .map(|runtime| runtime.find_visible_text(&query, false, regex))
+            .map(|runtime| {
+                runtime.find_visible_text_with_options(&query, case_sensitive, whole_word, regex)
+            })
             .transpose();
         match result {
             Ok(Some(matches)) => {
@@ -743,6 +997,8 @@ impl AppRuntime {
             self.terminal_search_across_selected = None;
             return;
         }
+        let case_sensitive = self.terminal_search_case_sensitive;
+        let whole_word = self.terminal_search_whole_word;
         let regex = self.terminal_search_regex;
         let mut invalid: Option<String> = None;
         for tab in &self.tabs {
@@ -758,7 +1014,8 @@ impl AppRuntime {
             if runtime.is_sftp() {
                 continue;
             }
-            match runtime.find_visible_text(&query, false, regex) {
+            match runtime.find_visible_text_with_options(&query, case_sensitive, whole_word, regex)
+            {
                 Ok(matches) if !matches.is_empty() => {
                     let snippet = Self::terminal_search_snippet(runtime, &query, &matches[0]);
                     let title = self.tab_display_title(&tab.tab_id);
@@ -795,26 +1052,7 @@ impl AppRuntime {
         let lines = runtime.visible_lines();
         let row = first_match.start.row as usize;
         let line = lines.get(row).map(String::as_str).unwrap_or("");
-        let q = query.trim();
-        if q.is_empty() || line.is_empty() {
-            return line.chars().take(72).collect();
-        }
-        let lower_line = line.to_lowercase();
-        let lower_q = q.to_lowercase();
-        let Some(pos) = lower_line.find(&lower_q) else {
-            return line.chars().take(72).collect();
-        };
-        let start = pos.saturating_sub(24);
-        let end = (pos + q.len() + 24).min(line.len());
-        let mut snippet = String::new();
-        if start > 0 {
-            snippet.push('…');
-        }
-        snippet.push_str(&line[start..end]);
-        if end < line.len() {
-            snippet.push('…');
-        }
-        snippet
+        terminal_search_snippet_from_line(line, query)
     }
 
     pub(crate) fn rotate_terminal_match(&mut self, forward: bool) {
@@ -914,5 +1152,68 @@ impl AppRuntime {
                 self.set_status_kind("terminal-search-found", text, query, count.to_string());
             }
         }
+    }
+}
+
+fn terminal_search_snippet_from_line(line: &str, query: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let q = query.trim();
+    if q.is_empty() || chars.is_empty() {
+        return chars.into_iter().take(72).collect();
+    }
+    let mut lower_line = String::with_capacity(line.len());
+    let mut lower_byte_to_char = Vec::with_capacity(line.len());
+    let mut buf = [0u8; 4];
+    for (char_idx, &ch) in chars.iter().enumerate() {
+        for lower in ch.to_lowercase() {
+            let encoded = lower.encode_utf8(&mut buf);
+            lower_line.push_str(encoded);
+            for _ in 0..encoded.len() {
+                lower_byte_to_char.push(char_idx);
+            }
+        }
+    }
+    let lower_q = q.to_lowercase();
+    let Some(pos) = lower_line.find(&lower_q) else {
+        return chars.into_iter().take(72).collect();
+    };
+    let end_pos = pos + lower_q.len();
+    let match_char_start = lower_byte_to_char.get(pos).copied().unwrap_or(0);
+    let match_char_end = end_pos
+        .checked_sub(1)
+        .and_then(|idx| lower_byte_to_char.get(idx).copied())
+        .map(|idx| idx + 1)
+        .unwrap_or(match_char_start)
+        .min(chars.len());
+    let start = match_char_start.saturating_sub(24);
+    let end = (match_char_end + 24).min(chars.len());
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    snippet.extend(&chars[start..end]);
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminal_search_snippet_from_line;
+
+    #[test]
+    fn terminal_search_snippet_handles_mixed_cjk_and_expanding_unicode() {
+        let prefix = "中文前缀测试".repeat(6);
+        let suffix = "更多汉字内容".repeat(6);
+        let line = format!("{prefix}Target关键字{suffix}");
+        let snippet = terminal_search_snippet_from_line(&line, "target");
+        assert!(snippet.contains("Target关键字"));
+        assert!(snippet.starts_with('…'));
+        assert!(snippet.ends_with('…'));
+
+        let expanding = format!("{}Secret{}", "İ".repeat(30), "İ".repeat(30));
+        let unicode_snippet = terminal_search_snippet_from_line(&expanding, "secret");
+        assert!(unicode_snippet.contains("Secret"));
     }
 }

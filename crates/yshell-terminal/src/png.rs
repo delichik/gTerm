@@ -1,9 +1,10 @@
-//! Minimal PNG encoder used by renderer tests to export evidence files.
-//!
-//! Only compiled for tests: it keeps the renderer dependency-free while still
-//! letting the test suite write a real PNG (uncompressed zlib blocks).
+//! Minimal PNG encoder for terminal frame export and screenshots.
 
-/// Encode an RGBA frame as a PNG byte stream.
+use std::io::Write as _;
+
+use flate2::{write::ZlibEncoder, Compression};
+
+/// Encode an RGBA frame as a compressed PNG byte stream.
 #[must_use]
 pub fn encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let mut png = Vec::new();
@@ -26,7 +27,7 @@ pub fn encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         let start = row * stride;
         raw.extend_from_slice(&rgba[start..start + stride]);
     }
-    push_chunk(&mut png, b"IDAT", &zlib_store(&raw));
+    push_chunk(&mut png, b"IDAT", &zlib_compress(&raw));
     push_chunk(&mut png, b"IEND", &[]);
     png
 }
@@ -40,26 +41,10 @@ fn push_chunk(png: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     png.extend_from_slice(&crc32(&payload).to_be_bytes());
 }
 
-/// zlib stream with uncompressed (stored) deflate blocks.
-fn zlib_store(data: &[u8]) -> Vec<u8> {
-    let mut stream = vec![0x78, 0x01];
-    let mut offset = 0;
-    if data.is_empty() {
-        stream.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
-    }
-    while offset < data.len() {
-        let remaining = data.len() - offset;
-        let block = remaining.min(0xffff);
-        let final_block = offset + block >= data.len();
-        stream.push(u8::from(final_block));
-        let length = block as u16;
-        stream.extend_from_slice(&length.to_le_bytes());
-        stream.extend_from_slice(&(!length).to_le_bytes());
-        stream.extend_from_slice(&data[offset..offset + block]);
-        offset += block;
-    }
-    stream.extend_from_slice(&adler32(data).to_be_bytes());
-    stream
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let _ = encoder.write_all(data);
+    encoder.finish().unwrap_or_default()
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -74,6 +59,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+#[cfg(test)]
 fn adler32(bytes: &[u8]) -> u32 {
     let mut a = 1u32;
     let mut b = 0u32;
@@ -95,6 +81,20 @@ mod tests {
         assert!(png.ends_with(&crc32(b"IEND").to_be_bytes()));
         assert!(png.windows(4).any(|window| window == b"IHDR"));
         assert!(png.windows(4).any(|window| window == b"IDAT"));
+    }
+
+    #[test]
+    fn compresses_uniform_rgba_frames() {
+        let width = 64u32;
+        let height = 32u32;
+        let raw_len = (width * height * 4) as usize;
+        let rgba = vec![0x22u8; raw_len];
+        let encoded = encode_rgba(width, height, &rgba);
+        assert!(
+            encoded.len() < raw_len / 4,
+            "expected compressed PNG ({}) << raw ({raw_len})",
+            encoded.len()
+        );
     }
 
     #[test]

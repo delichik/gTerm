@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use yshell_config::{
     AccentColor, AppearanceMode, ColorTheme, ConfigDocument, ConfigWarning, FolderProfile,
@@ -175,6 +176,143 @@ pub(crate) fn is_font_preset_label(name: &str) -> bool {
         || system_mono_presets()
             .iter()
             .any(|faces| faces.label.eq_ignore_ascii_case(name))
+}
+
+// ---------------------------------------------------------------------------
+// Custom font file path validation (Stage E E9)
+// ---------------------------------------------------------------------------
+
+/// Windows font folders managed by the OS: a picked custom primary/backup
+/// font must never point inside them. They hold installed system fonts (also
+/// exposed as presets) and are protected from arbitrary user file access; the
+/// Settings picker therefore has to reject them with an inline explanation.
+///
+/// On non-Windows targets this list is empty: validation still requires an
+/// existing `.ttf`/`.otf` file, while the Settings UI has no native file
+/// picker (Browse stays disabled there and the Host presets are the fallback).
+fn protected_font_dirs() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut dirs = Vec::new();
+        let system_root = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        dirs.push(system_root.join("Fonts"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
+        }
+        dirs
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Lexically normalized path components, case-folded on Windows (whose file
+/// systems are case-insensitive). `.` is dropped and `..` pops the previous
+/// component; a path that climbs above its root keeps `..` as a literal marker.
+fn lexical_path_components(path: &Path) -> Vec<String> {
+    use std::path::Component;
+    let mut out: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.last().map(String::as_str), Some("..")) || out.is_empty() {
+                    out.push("..".to_owned());
+                } else {
+                    out.pop();
+                }
+            }
+            other => {
+                let text = other.as_os_str().to_string_lossy();
+                #[cfg(windows)]
+                out.push(text.to_ascii_lowercase());
+                #[cfg(not(windows))]
+                out.push(text.into_owned());
+            }
+        }
+    }
+    out
+}
+
+/// True when `candidate` is the protected directory itself or a path below
+/// it. Existing paths are compared after `canonicalize` so junctions, short
+/// names and `..` segments resolve the same way; if either path cannot be
+/// canonicalized the normalized lexical components are compared instead.
+fn path_is_protected_font_location(candidate: &Path, protected_dirs: &[PathBuf]) -> bool {
+    for dir in protected_dirs {
+        if let (Ok(canonical_candidate), Ok(canonical_dir)) =
+            (candidate.canonicalize(), dir.canonicalize())
+        {
+            if canonical_candidate.starts_with(&canonical_dir) {
+                return true;
+            }
+        }
+        let candidate_components = lexical_path_components(candidate);
+        let dir_components = lexical_path_components(dir);
+        if candidate_components.len() >= dir_components.len()
+            && candidate_components[..dir_components.len()] == dir_components[..]
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `path` has a renderer-supported font extension: `.ttf` / `.otf`
+/// (case-insensitive, exactly one extension; `.ttc`, `.woff2`, `x.ttf.exe`
+/// etc. are rejected).
+pub(crate) fn custom_font_file_extension_supported(path: &str) -> bool {
+    Path::new(path.trim())
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("ttf") || extension.eq_ignore_ascii_case("otf")
+        })
+}
+
+/// Validates a picked/custom font path against an explicit list of protected
+/// font folders. Returns a user-facing reason on rejection. The Settings form
+/// calls [`validate_custom_font_path`]; the injected list keeps the Windows
+/// Fonts-directory rule unit-testable with temp folders on every target.
+pub(crate) fn validate_custom_font_path_against(
+    path: &str,
+    protected_dirs: &[PathBuf],
+) -> Result<(), String> {
+    let path = path.trim();
+    if !custom_font_file_extension_supported(path) {
+        return Err(format!("font file `{path}` must be a .ttf or .otf file"));
+    }
+    let candidate = Path::new(path);
+    if path_is_protected_font_location(candidate, protected_dirs) {
+        return Err(format!(
+            "font file `{path}` is inside a Windows Fonts directory; copy it to another folder and choose it there"
+        ));
+    }
+    if candidate.is_dir() {
+        return Err(format!(
+            "font file `{path}` is a directory, not a font file"
+        ));
+    }
+    if !candidate.is_file() {
+        return Err(format!("font file `{path}` was not found"));
+    }
+    Ok(())
+}
+
+/// Validates a custom primary/backup font path on Save: `.ttf`/`.otf` only,
+/// must be an existing regular file, and on Windows must not live inside an
+/// OS-managed Fonts directory (`%WINDIR%\Fonts` or the per-user
+/// `%LOCALAPPDATA%\Microsoft\Windows\Fonts`).
+pub(crate) fn validate_custom_font_path(path: &str) -> Result<(), String> {
+    validate_custom_font_path_against(path, &protected_font_dirs())
 }
 
 // ---------------------------------------------------------------------------
@@ -723,8 +861,14 @@ impl ThemeDraft {
     ) -> Self {
         let merge = |own: Option<String>, resolved: String| -> ThemeFieldDraft {
             match own {
-                Some(value) => ThemeFieldDraft::value(value, true),
-                None => ThemeFieldDraft::value(resolved, false),
+                // A terminal profile does not persist per-field explicit flags.
+                // Untouched fields are materialised into the saved profile with
+                // the inherited value, so on reload an own value that equals the
+                // resolved parent value is an inherited field, not an override.
+                // Otherwise every tri-state field would come back as explicit
+                // after the first save (BUG-11-2).
+                Some(value) if value != resolved => ThemeFieldDraft::value(value, true),
+                _ => ThemeFieldDraft::value(resolved, false),
             }
         };
         let own = own.cloned().unwrap_or_default();
@@ -1243,6 +1387,31 @@ impl AppRuntime {
             .and_then(|key| self.sessions.get(key))
             .map(|runtime| runtime.appearance().clone())
     }
+
+    /// Re-resolve the frozen appearance of every open terminal session.
+    ///
+    /// The Settings → Appearance Save path already persists the new font
+    /// family / size / palette; without this the *open* terminal kept the
+    /// snapshot appearance captured when its session was created and only
+    /// terminals opened afterwards showed the change. Re-resolving through
+    /// [`Self::appearance_for_runtime`] keeps each session's own overrides:
+    /// the newly saved global defaults are merged exactly like a new terminal
+    /// would resolve them. `configure_appearance` bumps the session frame id
+    /// so the next Host snapshot carries the new appearance and the GPUI
+    /// renderer repaints/re-measures the grid. Direct config edits outside the
+    /// Save path still leave open sessions untouched (D17).
+    pub(crate) fn recapture_open_session_appearances(&mut self) {
+        let appearances: Vec<(String, TerminalAppearance)> = self
+            .sessions
+            .iter()
+            .map(|(key, runtime)| (key.clone(), self.appearance_for_runtime(runtime)))
+            .collect();
+        for (key, appearance) in appearances {
+            if let Some(runtime) = self.sessions.get_mut(&key) {
+                runtime.configure_appearance(appearance);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1334,16 +1503,6 @@ impl SettingsAppearanceDraft {
         lookup_scheme_palette(Some(&self.color_scheme), catalog)
     }
 
-    pub(crate) fn font_selection(&self) -> FontSelection {
-        FontSelection {
-            primary: primary_font_from_name(&self.font_family),
-            fallback_files: normalize_backup_font(&self.backup_font_text)
-                .map(PathBuf::from)
-                .into_iter()
-                .collect(),
-        }
-    }
-
     /// Parsed font size, or `None` when the text is empty/invalid.
     pub(crate) fn font_size(&self) -> Option<u16> {
         let value = self.font_size_text.trim().parse::<u16>().ok()?;
@@ -1382,22 +1541,15 @@ impl SettingsAppearanceDraft {
             }
         };
         if let Some(name) = font_family.as_deref() {
-            if !is_font_preset_label(name) && !Path::new(name).is_file() {
-                return Err(ThemeFieldError::new(
-                    "appearance.font_family",
-                    format!("font file `{name}` was not found"),
-                ));
+            if !is_font_preset_label(name) {
+                validate_custom_font_path(name)
+                    .map_err(|message| ThemeFieldError::new("appearance.font_family", message))?;
             }
         }
         let backup_font = normalize_backup_font(&self.backup_font_text);
-        if let Some(missing) = backup_font
-            .as_deref()
-            .filter(|path| !Path::new(path).is_file())
-        {
-            return Err(ThemeFieldError::new(
-                "appearance.backup_font",
-                format!("font file `{missing}` was not found"),
-            ));
+        if let Some(path) = backup_font.as_deref() {
+            validate_custom_font_path(path)
+                .map_err(|message| ThemeFieldError::new("appearance.backup_font", message))?;
         }
         Ok(SettingsAppearanceTheme {
             color_scheme: self.color_scheme.clone(),
@@ -1750,6 +1902,9 @@ impl AppRuntime {
                 "built-in themes cannot be modified; clone first",
             ));
         }
+        if editor.name.trim().is_empty() {
+            return Err(AppError::new("theme name must not be empty"));
+        }
         let theme = editor.to_color_theme();
         if !theme.colors_valid() {
             return Err(AppError::new("theme has invalid color values"));
@@ -1993,7 +2148,9 @@ impl AppRuntime {
     /// Parity with the live terminal (TERM-2):
     /// * the window's real scale factor is applied, so cell metrics and glyphs
     ///   are rasterized at `font_size * scale_factor` physical pixels;
-    /// * the profile's resolved font size is used as-is (no preview-only clamp);
+    /// * previews always use the **default** terminal typography (bundled
+    ///   default font family at `DEFAULT_FONT_SIZE`), independent of the
+    ///   user's/draft's font family and size, so the sample stays readable;
     /// * the grid is floored into [`PREVIEW_AREA_PX`] (shared with the Session
     ///   Editor preview), so a font that does not fit yields fewer rows/columns
     ///   instead of a stretched bitmap.
@@ -2002,8 +2159,7 @@ impl AppRuntime {
             return None;
         }
         let palette = self.settings_appearance_palette();
-        let font = self.settings_appearance.font_selection();
-        let font_size = resolve_font_size(self.settings_appearance.font_size());
+        let (font, font_size) = preview_terminal_font();
         Some(self.settings_preview_renderer.render(
             palette,
             font,
@@ -2025,9 +2181,10 @@ impl AppRuntime {
     /// future theme manager, TERM-1):
     /// * the current editor draft is resolved exactly like saving would resolve
     ///   it (inherit → parent, explicit → draft value), so the preview follows
-    ///   the combo/font choices immediately;
-    /// * the real window DPR is applied and the profile font size is used
-    ///   as-is (no preview-only 8–20 clamp);
+    ///   the combo/colour choices immediately;
+    /// * the real window DPR is applied, and the preview always renders with
+    ///   the default terminal font family and `DEFAULT_FONT_SIZE`, so a small
+    ///   draft size or custom font never shrinks the sample;
     /// * the grid is floored into [`PREVIEW_AREA_PX`] — the *same* bitmap area
     ///   as the Settings preview, so both surfaces show an identical grid;
     /// * the localized + CJK sample, block cursor and selection decorations
@@ -2041,11 +2198,11 @@ impl AppRuntime {
         }
         let resolved = self.editor_theme_resolved_terminal();
         let palette = resolve_palette(&resolved, &self.theme_catalog);
-        let (font, _rejected) = resolve_font(&resolved);
+        let (font, font_size) = preview_terminal_font();
         Some(self.editor_preview_renderer.render(
             palette,
             font,
-            resolve_font_size(resolved.font_size),
+            font_size,
             self.ui_scale_factor(),
             PREVIEW_AREA_PX,
             self.ui_language(),
@@ -2056,24 +2213,34 @@ impl AppRuntime {
     ///
     /// Returns `None` while the modal page is closed. The palette comes from the
     /// editor draft while a theme is being edited (so color-picker changes show
-    /// immediately) and from the selected row otherwise. The font stack/font
-    /// size come from the persisted global terminal profile, because fonts stay
+    /// immediately) and from the selected row otherwise. Like the other live
+    /// previews, the sample uses the default terminal font and size: fonts stay
     /// in Settings while the manager only owns color themes.
     pub(crate) fn theme_manager_preview_frame(&self) -> Option<TerminalFrame> {
         if !self.theme_manager_visible {
             return None;
         }
-        let profile = &self.config_document.terminal;
-        let (font, _rejected) = resolve_font(profile);
+        let (font, font_size) = preview_terminal_font();
         Some(self.theme_manager_preview_renderer.render(
             self.theme_manager_palette(),
             font,
-            resolve_font_size(profile.font_size),
+            font_size,
             self.ui_scale_factor(),
             THEME_MANAGER_PREVIEW_AREA_PX,
             self.ui_language(),
         ))
     }
+}
+
+/// Terminal typography shared by every live preview surface (Settings
+/// Appearance, Session Editor Terminal Style, and Theme Manager): the default
+/// profile font (bundled default mono, no user custom faces) at the default
+/// font size. User/draft font edits only affect the real terminal; previews
+/// stay readable instead of inheriting a tiny draft size or an odd custom face.
+fn preview_terminal_font() -> (FontSelection, f32) {
+    static DEFAULT_FONT: OnceLock<FontSelection> = OnceLock::new();
+    let font = DEFAULT_FONT.get_or_init(|| resolve_font(&TerminalProfile::default()).0);
+    (font.clone(), resolve_font_size(None))
 }
 
 // ---------------------------------------------------------------------------
@@ -2165,6 +2332,7 @@ impl LivePreviewRenderer {
                 .collect(),
             cursor: content.cursor,
             selection: content.selection,
+            default_background: None,
         };
         renderer.render(&snapshot)
     }
@@ -2317,7 +2485,8 @@ pub(crate) fn preview_char_width(character: char) -> usize {
 /// cursor on that cell, mirroring a real prompt whose command has been typed
 /// (the cursor sits after the text, never past the line's last cell).
 pub(crate) fn preview_lines(palette: TerminalPalette, language: &str) -> Vec<Vec<TerminalCell>> {
-    let cell = |text: &str, foreground: TerminalColor, bold: bool| {
+    let _ = palette;
+    let cell = |text: &str, foreground: yshell_terminal::CellColor, bold: bool| {
         let mut cell = TerminalCell {
             grapheme: text.to_owned(),
             ..TerminalCell::default()
@@ -2326,7 +2495,7 @@ pub(crate) fn preview_lines(palette: TerminalPalette, language: &str) -> Vec<Vec
         cell.bold = bold;
         cell
     };
-    let line = |text: &str, foreground: TerminalColor| -> Vec<TerminalCell> {
+    let line = |text: &str, foreground: yshell_terminal::CellColor| -> Vec<TerminalCell> {
         let mut cells = Vec::with_capacity(text.chars().count());
         for character in text.chars() {
             cells.push(cell(&character.to_string(), foreground, false));
@@ -2338,33 +2507,35 @@ pub(crate) fn preview_lines(palette: TerminalPalette, language: &str) -> Vec<Vec
         }
         cells
     };
-    let mut prompt = line("user@host:~$ ", palette.ansi(2));
-    prompt.extend(line("ls --color", palette.foreground));
+    let default_fg = yshell_terminal::CellColor::Default;
+    let mut prompt = line("user@host:~$ ", yshell_terminal::CellColor::ansi(2));
+    prompt.extend(line("ls --color", default_fg));
     // The blank cell under the block cursor (column = prompt.len() - 1).
-    prompt.extend(line(" ", palette.foreground));
-    let mut listing = line("drwxr-xr-x  ", palette.foreground);
-    listing.extend(line("src", palette.ansi(4)));
-    listing.extend(line("   notes.md", palette.foreground));
-    let mut ansi = line("ansi ", palette.foreground);
+    prompt.extend(line(" ", default_fg));
+    let mut listing = line("drwxr-xr-x  ", default_fg);
+    listing.extend(line("src", yshell_terminal::CellColor::ansi(4)));
+    listing.extend(line("   notes.md", default_fg));
+    let mut ansi = line("ansi ", default_fg);
     for index in 0..8u8 {
-        let mut swatch = cell("\u{2588}", palette.ansi(index), false);
-        swatch.background = palette.ansi(index);
+        let color = yshell_terminal::CellColor::ansi(index);
+        let mut swatch = cell("\u{2588}", color, false);
+        swatch.background = color;
         ansi.push(swatch);
     }
-    let selection = line("selection row", palette.foreground);
-    let mut status = line("connected ", palette.ansi(10));
-    status.extend(line("| idle ", palette.ansi(11)));
-    status.extend(line("| failed", palette.ansi(9)));
+    let selection = line("selection row", default_fg);
+    let mut status = line("connected ", yshell_terminal::CellColor::ansi(10));
+    status.extend(line("| idle ", yshell_terminal::CellColor::ansi(11)));
+    status.extend(line("| failed", yshell_terminal::CellColor::ansi(9)));
     let [language_line, cjk_line] = preview_language_lines(preview_sample_language(language));
     vec![
-        line("gTerm terminal theme preview", palette.foreground),
+        line("gTerm terminal theme preview", default_fg),
         prompt,
         listing,
         ansi,
         selection,
         status,
-        line(language_line, palette.foreground),
-        line(cjk_line, palette.foreground),
+        line(language_line, default_fg),
+        line(cjk_line, default_fg),
     ]
 }
 

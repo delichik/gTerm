@@ -29,8 +29,19 @@ const CONNECT_JOB_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 impl AppRuntime {
     pub fn handle_quick_connect(&mut self, input: &str) -> AppResult<AppProjection> {
         let target = parse_quick_connect(input).map_err(AppError::from_error)?;
+        // Saved rows in Quick Connect only carry the canonical target; route
+        // them back to the owning saved profile so its auth/keychain/host-key
+        // policy applies and password / host-key / AuthPrompt flows mount
+        // exactly as they do when opened from the Sessions tree. A bare
+        // target with no saved row stays a Quick Connect (agent auth) session.
+        if let Some(profile_id) =
+            self.saved_profile_id_for_quick_connect_target(&target.canonical())
+        {
+            return self.open_saved_session(&profile_id);
+        }
         let runtime = SessionRuntime::from_quick_connect(target, self.allocate_runtime_ordinal());
-        self.activate_runtime_session(runtime)
+        let reuse_tab_id = self.reusable_active_tab_id();
+        self.activate_runtime_session_bound(runtime, reuse_tab_id)
     }
 
     /// 旧 `+` 行为：新建一个草稿终端标签（`SessionRuntime::draft`）。
@@ -90,8 +101,7 @@ impl AppRuntime {
         self.pending_host_key_prompt = None;
         self.set_status_kind(
             "session-hostkey-canceled",
-            "Canceled host key confirmation. No changes were written and the connection was not started."
-                .to_owned(),
+            "Canceled host key confirmation. Nothing was saved or connected.".to_owned(),
             String::new(),
             String::new(),
         );
@@ -234,6 +244,9 @@ impl AppRuntime {
         &mut self,
         session_key: &str,
     ) -> AppResult<AppProjection> {
+        // Real forwards belong to the live SessionWorker: stop them and forget
+        // the controller before the shell is dropped (the worker then exits).
+        self.detach_tunnel_session(session_key);
         let session_id = self
             .sessions
             .get(session_key)
@@ -258,14 +271,26 @@ impl AppRuntime {
             .get_mut(session_key)
             .ok_or_else(|| AppError::new("active runtime session is missing"))?;
         Self::apply_session_events(&session_id, runtime, events);
-        let sftp_status = self.sync_sftp_lifecycle_for_session(session_key, false);
-        if self
-            .sessions
-            .get(session_key)
-            .is_some_and(|runtime| runtime.is_sftp())
-        {
+        self.abort_login_script_for_session(session_key);
+        let is_active = self.active_session_id.as_deref() == Some(session_key);
+        let sftp_status = if is_active {
+            let status = self.sync_sftp_lifecycle_for_session(session_key, false);
+            if self
+                .sessions
+                .get(session_key)
+                .is_some_and(|runtime| runtime.is_sftp())
+            {
+                self.mark_sftp_tab_disconnected(session_key);
+            }
+            status
+        } else {
+            self.drop_sftp_live_client_for(session_key);
             self.mark_sftp_tab_disconnected(session_key);
-        }
+            SftpSessionLifecycle::Disconnected {
+                session_key: Some(session_key.to_owned()),
+            }
+            .legacy_status_text()
+        };
         tracing::debug!(
             target: "yshell::runtime",
             session = %session_key,
@@ -297,6 +322,10 @@ impl AppRuntime {
             );
             return Ok(self.projection());
         }
+        // A reconnect replaces the live shell/worker; old tunnel listeners must
+        // be stopped and every row returns to Idle until the new worker binds.
+        // Remember what was running so the fresh connection can restore it.
+        self.detach_tunnel_session_for_reconnect(&session_key);
         let session_id = self
             .sessions
             .get(&session_key)
@@ -402,6 +431,13 @@ impl AppRuntime {
             .sessions
             .get(session_key)
             .is_none_or(|runtime| !runtime.is_sftp());
+        // Live per-round keyboard-interactive: an empty pre-collected secret
+        // means the rounds are answered interactively by the user through the
+        // connect worker's challenge relay (`ConnectJobMessage::KeyboardChallenge`).
+        let interactive_keyboard = matches!(
+            &effective.auth,
+            AuthMethod::KeyboardInteractive { secret, .. } if secret.is_empty()
+        );
         let submitted = self
             .connect_jobs
             .as_mut()
@@ -414,6 +450,7 @@ impl AppRuntime {
                     open_shell,
                     config_dir: self.config_dir.clone(),
                     generation: self.host_generation,
+                    interactive_keyboard,
                 })
             })
             .unwrap_or(false);
@@ -492,7 +529,14 @@ impl AppRuntime {
         // Do not eagerly list SFTP on (re)connect: the synchronous test shell has no
         // SSH/SFTP backend, and a real list can block the UI thread. Mark the
         // lifecycle ready and let the SFTP panel request its listing on demand.
-        let sftp_status = self.sync_sftp_lifecycle_for_session(session_key, false);
+        let sftp_status = if shell_connected {
+            if let Some(tab_id) = self.sftp_tab_id_for_session(session_key) {
+                self.mark_sftp_tab_connected(&tab_id, session_key);
+            }
+            self.sftp_session.legacy_status_text()
+        } else {
+            self.sync_sftp_lifecycle_for_session(session_key, false)
+        };
         let host_text = self
             .sessions
             .get(session_key)
@@ -546,6 +590,7 @@ impl AppRuntime {
         transport: Option<yshell_ssh::SshTransport>,
         shell: Option<Box<dyn yshell_ssh::ShellSession>>,
         mut worker: Option<crate::host::session_ipc::SessionWorkerChild>,
+        tunnel: Option<crate::host::session_ipc::WorkerTunnelHandle>,
         password_retry: bool,
         is_reconnect: bool,
     ) -> AppResult<AppProjection> {
@@ -561,6 +606,45 @@ impl AppRuntime {
             .is_some_and(SessionRuntime::is_sftp);
         let shell_connected = shell.as_ref().is_some_and(|shell| shell.is_connected());
         let shell_present = shell.is_some();
+        // In-process connections (SFTP-only tabs / YSHELL_INPROCESS_SSH) have
+        // no SessionWorker. When they carry configured tunnels, run the same
+        // real TunnelManager on a Host-side forwarder thread over its own
+        // authenticated SSH connection built from the effective session config
+        // (same host/user/auth/host-key policy). SFTP keeps its own transport:
+        // SFTP operations switch that session to blocking mode, which must not
+        // be shared with the non-blocking tunnel pump.
+        let in_process_tunnel = if transport.is_some() && (sftp_mode || shell_connected) {
+            let has_tunnels = self
+                .sessions
+                .get(session_key)
+                .is_some_and(|runtime| !runtime.ssh_config.tunnels.is_empty());
+            if has_tunnels {
+                let ssh_config = self
+                    .sessions
+                    .get(session_key)
+                    .map(|runtime| self.effective_ssh_config(&runtime.ssh_config));
+                let events = self
+                    .connect_jobs
+                    .as_ref()
+                    .map(crate::connect_jobs::ConnectJobHandle::tunnel_events);
+                match (ssh_config, events) {
+                    (Some(ssh_config), Some(events)) => {
+                        Some(super::tunnels::TunnelController::InProcess(
+                            crate::host::session_ipc::spawn_in_process_tunnel_thread(
+                                ssh_config,
+                                session_key.to_owned(),
+                                events,
+                            ),
+                        ))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let viewport = self.viewport_pty_size();
         let logging_notice = {
             let Some(runtime) = self.sessions.get_mut(session_key) else {
@@ -616,11 +700,15 @@ impl AppRuntime {
                 self.pending_auth_prompt = None;
             }
         }
-        let sftp_status = if sftp_mode {
+        let sftp_status = if sftp_mode || shell_connected {
             if let Some(tab_id) = self.sftp_tab_id_for_session(session_key) {
                 self.mark_sftp_tab_connected(&tab_id, session_key);
             }
-            self.sftp_session.legacy_status_text()
+            if sftp_mode {
+                self.sftp_session.legacy_status_text()
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
@@ -681,8 +769,7 @@ impl AppRuntime {
                 .map(SessionRuntime::connection_target_text)
                 .unwrap_or_default();
             let message = format!(
-                "The SSH connection to {target} opened but the shell is not live. \
-                 Reconnect, or check the session worker log."
+                "Connected to {target}, but the shell is not live. Reconnect or check the worker log."
             );
             tracing::warn!(
                 session = %session_key,
@@ -702,6 +789,17 @@ impl AppRuntime {
             // Adopt only once transport/PTY attach and state transition have succeeded.
             self.pending_session_workers.push(worker);
         }
+        // Attach exactly one real controller: the SessionWorker handle when
+        // present, otherwise the in-process forwarder. Both a live terminal
+        // shell and an SFTP-only connection can forward; only a genuinely
+        // dead/unattached session gets no controller (rows stay Idle and Start
+        // reports the honest unavailable boundary).
+        let controller = tunnel
+            .map(super::tunnels::TunnelController::Worker)
+            .or(in_process_tunnel);
+        if let Some(controller) = controller.filter(|_| sftp_mode || shell_connected) {
+            self.attach_tunnel_session(session_key, controller);
+        }
         Ok(self.projection())
     }
 
@@ -719,6 +817,28 @@ impl AppRuntime {
                         runtime.connection_stage = stage;
                     }
                 }
+            }
+            ConnectJobMessage::KeyboardChallenge {
+                session_key,
+                challenge_id,
+                challenge,
+            } => {
+                self.apply_keyboard_challenge(&session_key, challenge_id, &challenge);
+            }
+            ConnectJobMessage::TunnelStatus {
+                session_key,
+                tunnel_id,
+                state,
+                bound_address,
+                message,
+            } => {
+                self.apply_tunnel_worker_status(
+                    &session_key,
+                    &tunnel_id,
+                    &state,
+                    bound_address,
+                    message,
+                );
             }
             ConnectJobMessage::Finished {
                 session_key,
@@ -753,6 +873,7 @@ impl AppRuntime {
                         transport,
                         shell,
                         worker,
+                        tunnel,
                     } => {
                         let session_id = self
                             .sessions
@@ -765,6 +886,7 @@ impl AppRuntime {
                                 transport,
                                 shell,
                                 worker,
+                                tunnel,
                                 password_retry,
                                 is_reconnect,
                             ) {
@@ -836,6 +958,9 @@ impl AppRuntime {
         session_key: &str,
         state: yshell_core::SessionState,
     ) -> AppResult<()> {
+        if state != yshell_core::SessionState::Connected {
+            self.abort_login_script_for_session(session_key);
+        }
         let session_id = self
             .sessions
             .get(session_key)
@@ -868,6 +993,76 @@ impl AppRuntime {
         self.reconnect_active_session()
     }
 
+    /// A real server keyboard-interactive round arrived from the connect worker.
+    ///
+    /// Mount (or reuse) the AuthPrompt for the session, record the server's
+    /// prompts as the active round and route the user's eventual answers back
+    /// to the blocked worker through `challenge_id`. No challenge is ever
+    /// fabricated: this only runs on an actual `SSH_MSG_USERAUTH_INFO_REQUEST`.
+    fn apply_keyboard_challenge(
+        &mut self,
+        session_key: &str,
+        challenge_id: u64,
+        challenge: &KeyboardInteractiveChallenge,
+    ) {
+        let Some(runtime) = self.sessions.get(session_key) else {
+            return;
+        };
+        let context = AuthPromptContext {
+            session_key: session_key.to_owned(),
+            profile_id: match &runtime.source {
+                SessionSource::SavedSession { profile_id } => Some(profile_id.clone()),
+                _ => None,
+            },
+            host: runtime.ssh_config.host.clone(),
+            port: runtime.ssh_config.port,
+            username: runtime.username_label().to_owned(),
+        };
+        let same_prompt = self
+            .pending_auth_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.session_key == session_key);
+        if !same_prompt {
+            let mut prompt = PendingAuthPrompt::new(
+                context.profile_id.unwrap_or_default(),
+                context.host,
+                context.port,
+                context.username,
+                Some(AuthPromptMethod::KeyboardInteractive),
+                None,
+            )
+            .with_session_key(session_key);
+            let _ = prompt.select(AuthPromptMethod::KeyboardInteractive);
+            self.pending_auth_prompt = Some(prompt);
+            self.pending_password_prompt = None;
+        }
+        let mut round_info = (0usize, 0usize);
+        if let Some(prompt) = self.pending_auth_prompt.as_mut() {
+            let _ = prompt.select(AuthPromptMethod::KeyboardInteractive);
+            prompt.begin_live_keyboard_round(challenge, challenge_id);
+            round_info = (
+                prompt.keyboard_rounds.len() + 1,
+                prompt
+                    .active_keyboard_round
+                    .as_ref()
+                    .map(|round| round.prompts.len())
+                    .unwrap_or(0),
+            );
+        }
+        // The server is blocked waiting for the user; restart the stall window
+        // so typing the round does not race the connect-job watchdog.
+        if let Some(started) = self.connect_job_started.get_mut(session_key) {
+            *started = Instant::now();
+        }
+        if let Some(runtime) = self.sessions.get_mut(session_key) {
+            runtime.connection_stage = "auth".to_owned();
+            runtime.log_runtime_event(&format!(
+                "Server keyboard-interactive challenge: round {} ({} prompts).",
+                round_info.0, round_info.1
+            ));
+        }
+    }
+
     /// UI 侧看门狗：把超过 [`CONNECT_JOB_STALL_TIMEOUT`] 仍无结果的连接任务
     /// 取消并标记失败。
     ///
@@ -883,7 +1078,18 @@ impl AppRuntime {
         let stalled: Vec<String> = self
             .connect_job_started
             .iter()
-            .filter(|(_, started)| now.duration_since(**started) >= CONNECT_JOB_STALL_TIMEOUT)
+            .filter(|(session_key, started)| {
+                now.duration_since(**started) >= CONNECT_JOB_STALL_TIMEOUT
+                    // A live keyboard-interactive round is blocked on the user,
+                    // not on a dead worker: the prompt owns the wait.
+                    && !self
+                        .pending_auth_prompt
+                        .as_ref()
+                        .is_some_and(|prompt| {
+                            prompt.session_key == (**session_key).as_str()
+                                && prompt.active_keyboard_round.is_some()
+                        })
+            })
             .map(|(session_key, _)| session_key.clone())
             .collect();
         if stalled.is_empty() {
@@ -1612,7 +1818,14 @@ impl AppRuntime {
         let logging_notice = runtime.take_logging_notice();
         self.sessions.insert(session_key.clone(), runtime);
         self.attach_or_bind_runtime_tab(reuse_tab_id.as_deref(), &tab_id_text, &session_key, false);
-        let sftp_status = self.sync_sftp_lifecycle_for_session(&session_key, false);
+        let sftp_status = if connected_now {
+            if let Some(tab_id) = self.sftp_tab_id_for_session(&session_key) {
+                self.mark_sftp_tab_connected(&tab_id, &session_key);
+            }
+            self.sftp_session.legacy_status_text()
+        } else {
+            self.sync_sftp_lifecycle_for_session(&session_key, false)
+        };
         // D15：用户向的连接状态文案（kind 供 Slint 侧 @tr 模板映射）。
         let (kind, base_text) = if shell_open_error.is_some() {
             if password_retry {
@@ -1915,6 +2128,15 @@ pub(crate) struct PendingAuthPrompt {
     pub(crate) keyboard_rounds: Vec<PendingKeyboardRound>,
     /// 进行中的 keyboard-interactive 轮次。
     pub(crate) active_keyboard_round: Option<PendingKeyboardRound>,
+    /// Live per-round keyboard-interactive state: a real server challenge is
+    /// being answered round by round through the connect worker.
+    pub(crate) keyboard_live: bool,
+    /// Answers were delivered (or an interactive attempt was started) and the
+    /// next server round / final result is pending; submit is disabled.
+    pub(crate) keyboard_waiting: bool,
+    /// Challenge id of the active live round; submitted answers are routed
+    /// back to the blocked connect worker through it.
+    pub(crate) active_keyboard_challenge_id: Option<u64>,
     cancelled: bool,
 }
 
@@ -1949,6 +2171,9 @@ impl PendingAuthPrompt {
             use_agent: false,
             keyboard_rounds: Vec::new(),
             active_keyboard_round: None,
+            keyboard_live: false,
+            keyboard_waiting: false,
+            active_keyboard_challenge_id: None,
             cancelled: false,
         }
     }
@@ -2016,6 +2241,8 @@ impl PendingAuthPrompt {
         }
         // 失败后上一轮挑战作废；历史轮次保留用于回填（不清空已填内容）。
         self.active_keyboard_round = None;
+        self.active_keyboard_challenge_id = None;
+        self.keyboard_waiting = false;
     }
 
     /// 把一次 A0 认证错误并入弹窗；非认证错误返回 `false`（宿主继续走错误路径）。
@@ -2057,6 +2284,8 @@ impl PendingAuthPrompt {
         self.password_text.clear();
         self.passphrase_text.clear();
         self.active_keyboard_round = None;
+        self.active_keyboard_challenge_id = None;
+        self.keyboard_waiting = false;
         for round in &mut self.keyboard_rounds {
             for prompt in &mut round.prompts {
                 prompt.answer.clear();
@@ -2073,6 +2302,25 @@ impl PendingAuthPrompt {
         let round = PendingKeyboardRound::from_challenge(challenge);
         self.active_keyboard_round = Some(round.clone());
         round
+    }
+
+    /// Begin one live server round delivered by the connect worker: the
+    /// challenge is a real `SSH_MSG_USERAUTH_INFO_REQUEST` and `challenge_id`
+    /// identifies the blocked prompter call that is waiting for its answers.
+    #[allow(dead_code)]
+    pub(crate) fn begin_live_keyboard_round(
+        &mut self,
+        challenge: &KeyboardInteractiveChallenge,
+        challenge_id: u64,
+    ) -> PendingKeyboardRound {
+        // A new server challenge supersedes the previous rejection message: the
+        // banner must not claim the just-accepted credentials were rejected
+        // while the next round is being typed.
+        self.last_problem = None;
+        self.keyboard_live = true;
+        self.keyboard_waiting = false;
+        self.active_keyboard_challenge_id = Some(challenge_id);
+        self.begin_keyboard_round(challenge)
     }
 
     /// 填写进行中轮次的一个作答（越界返回 false）。
@@ -2187,12 +2435,23 @@ impl PendingAuthPrompt {
     /// keyboard-interactive 主操作是否可用（有进行中的轮次）。
     #[must_use]
     pub(crate) fn keyboard_submit_enabled(&self) -> bool {
+        // An active round can be submitted. With no active round, a selected
+        // keyboard-interactive method may start the live interactive attempt
+        // (the real server challenge then arrives from the connect worker);
+        // while answers / an attempt are in flight there is nothing to submit.
         self.active_keyboard_round.is_some()
+            || (self.selected == AuthPromptMethod::KeyboardInteractive && !self.keyboard_waiting)
     }
 
     /// 当前轮是否为最后一轮（宿主判断；测试壳场景固定两轮）。
     #[must_use]
     pub(crate) fn keyboard_final_round(&self, total_rounds: usize) -> bool {
+        // Live keyboard-interactive rounds come from the server one at a time;
+        // the protocol never tells the client how many rounds there will be.
+        // Keep the primary action on "Continue" instead of guessing "final".
+        if self.keyboard_live {
+            return false;
+        }
         self.active_keyboard_round.is_some() && self.keyboard_rounds.len() + 1 >= total_rounds
     }
 
@@ -2478,6 +2737,100 @@ impl AppRuntime {
             return self.projection();
         };
         let mut prompt = prompt;
+        // Live per-round path: the server is blocked inside the connect worker
+        // waiting for this round's answers. Deliver them through the challenge
+        // relay; the next round (or the final result) arrives as a connect job
+        // message.
+        if let Some(challenge_id) = prompt.active_keyboard_challenge_id.take() {
+            let response = match prompt.submit_keyboard_round() {
+                Ok(response) => response,
+                Err(error) => {
+                    let message = error.message();
+                    self.set_status_kind(
+                        "auth-prompt-error",
+                        format!("Authentication failed: {message}"),
+                        message,
+                        String::new(),
+                    );
+                    return self.projection();
+                }
+            };
+            prompt.keyboard_live = true;
+            prompt.keyboard_waiting = true;
+            let delivered = self
+                .connect_jobs
+                .as_ref()
+                .is_some_and(|handle| handle.answer_keyboard(challenge_id, response));
+            let session_key = prompt.session_key.clone();
+            if !delivered {
+                prompt.keyboard_waiting = false;
+                self.pending_auth_prompt = Some(prompt);
+                self.set_status_kind(
+                    "auth-prompt-error",
+                    "Authentication failed: the keyboard-interactive connection is no longer waiting for answers.".to_owned(),
+                    "the keyboard-interactive connection is no longer waiting for answers".to_owned(),
+                    String::new(),
+                );
+                return self.projection();
+            }
+            self.pending_auth_prompt = Some(prompt);
+            if let Some(started) = self.connect_job_started.get_mut(&session_key) {
+                *started = Instant::now();
+            }
+            self.mark_ui_dirty();
+            return self.projection();
+        }
+        if prompt.active_keyboard_round.is_none() {
+            // No live round yet: start a real keyboard-interactive attempt with
+            // an empty pre-collected secret. The connect worker then uses the
+            // live prompter and the server's first challenge mounts the round.
+            if prompt.selected() != AuthPromptMethod::KeyboardInteractive {
+                let message = AuthPromptError::NoKeyboardChallenge.message();
+                self.set_status_kind(
+                    "auth-prompt-error",
+                    format!("Authentication failed: {message}"),
+                    message,
+                    String::new(),
+                );
+                return self.projection();
+            }
+            prompt.keyboard_live = true;
+            prompt.keyboard_waiting = true;
+            prompt.active_keyboard_round = None;
+            prompt.active_keyboard_challenge_id = None;
+            prompt.keyboard_rounds.clear();
+            let session_key = prompt.session_key.clone();
+            self.pending_auth_prompt = Some(prompt.clone());
+            let method = AuthMethod::KeyboardInteractive {
+                username: prompt.username.clone(),
+                secret: String::new(),
+            };
+            match self.retry_auth_prompt(&prompt, method) {
+                Ok(projection) => projection,
+                Err(message) => {
+                    if let Some(pending) = self
+                        .pending_auth_prompt
+                        .as_mut()
+                        .filter(|pending| pending.session_key == session_key)
+                    {
+                        pending.keyboard_waiting = false;
+                    }
+                    self.set_auth_retry_error_status(message);
+                    self.projection()
+                }
+            }
+        } else {
+            // State-machine path (no connect worker round attached): keep the
+            // legacy single-secret retry so the pure state machine stays usable
+            // without a live worker.
+            self.submit_legacy_keyboard_round(prompt)
+        }
+    }
+
+    /// Legacy keyboard-interactive submit used when an active round exists but
+    /// was not delivered by a live worker (pure state-machine/tests): use the
+    /// first non-echo answer as the single secret and reconnect.
+    fn submit_legacy_keyboard_round(&mut self, mut prompt: PendingAuthPrompt) -> AppProjection {
         if let Err(error) = prompt.submit_keyboard_round() {
             let message = error.message();
             self.set_status_kind(
@@ -2513,10 +2866,26 @@ impl AppRuntime {
     }
 
     pub fn cancel_auth_prompt(&mut self) -> AppProjection {
+        // A live keyboard-interactive attempt is blocked inside the connect
+        // worker waiting for the user. Cancel that job so the worker releases
+        // the server call promptly instead of leaving it waiting for a prompt
+        // that is gone.
+        let live_session = self.pending_auth_prompt.as_ref().and_then(|prompt| {
+            (prompt.keyboard_live || prompt.active_keyboard_challenge_id.is_some())
+                .then(|| prompt.session_key.clone())
+        });
         if let Some(prompt) = self.pending_auth_prompt.as_mut() {
             prompt.cancel();
         }
         self.pending_auth_prompt = None;
+        if let Some(session_key) = live_session {
+            if self.connect_job_started.remove(&session_key).is_some() {
+                if let Some(handle) = self.connect_jobs.as_mut() {
+                    handle.cancel(&session_key);
+                    handle.forget(&session_key);
+                }
+            }
+        }
         self.set_status_kind(
             "auth-prompt-canceled",
             "Canceled the authentication prompt. The connection was not started.".to_owned(),
@@ -2559,15 +2928,20 @@ impl AppRuntime {
 
     /// "记住密码"：写回已保存会话密码型 auth profile 的 secret store。
     fn remember_prompt_password(&mut self, prompt: &PendingAuthPrompt) {
-        let Some(secret_key) = self
+        let auth = self
             .config_document
-            .auth_profiles
-            .get(&prompt.profile_id)
-            .and_then(|auth| match &auth.method {
-                ConfigAuthMethod::Password { secret_key } => Some(secret_key.clone()),
-                _ => None,
-            })
-        else {
+            .resolve_session(&prompt.profile_id)
+            .and_then(|resolved| resolved.auth)
+            .or_else(|| {
+                self.config_document
+                    .auth_profiles
+                    .get(&prompt.profile_id)
+                    .cloned()
+            });
+        let Some(secret_key) = auth.and_then(|auth| match auth.method {
+            ConfigAuthMethod::Password { secret_key } => Some(secret_key),
+            _ => None,
+        }) else {
             return;
         };
         let password = prompt.password_text.clone();
@@ -2916,5 +3290,158 @@ mod auth_prompt_tests {
         assert!(prompt.password_text.is_empty());
         assert!(prompt.passphrase_text.is_empty());
         assert!(prompt.active_keyboard_round.is_none());
+    }
+
+    /// Live per-round keyboard-interactive state, driven by real connect-job
+    /// `KeyboardChallenge` messages: prompt mount, round 1 answers routed to
+    /// challenge 101, round 2 mounted from the server's next challenge and its
+    /// answers routed to challenge 102. No fake prompts are created.
+    #[test]
+    fn live_keyboard_rounds_mount_from_challenges_and_route_answers_to_the_worker() {
+        use crate::connect_jobs::{ConnectJobMessage, ConnectJobOutcome};
+        use yshell_ssh::SshErrorKind;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+        runtime
+            .handle_quick_connect("alice@example.com:2200")
+            .expect("connect");
+        let session_key = runtime.active_session_key().expect("active session");
+        assert!(runtime.pending_auth_prompt.is_none());
+
+        let (handle, _rx) = crate::connect_jobs::start_connect_job_worker();
+        let round1 = handle.test_register_keyboard(101);
+        let round2 = handle.test_register_keyboard(102);
+        runtime.connect_jobs = Some(handle);
+
+        // Round 1: the server's real first challenge arrives from the worker.
+        let projection = runtime.apply_connect_job_message(ConnectJobMessage::KeyboardChallenge {
+            session_key: session_key.clone(),
+            challenge_id: 101,
+            challenge: challenge(
+                "yshell-e2e",
+                "Round 1 of 2: enter your password.",
+                &[("Password: ", false), ("Login note (optional): ", true)],
+            ),
+        });
+        assert!(projection.auth_prompt_visible);
+        assert_eq!(projection.auth_prompt_selected_method, 2);
+        assert_eq!(projection.auth_prompt_challenge_round, 1);
+        assert_eq!(projection.auth_prompt_challenge_name, "yshell-e2e");
+        assert_eq!(projection.auth_prompt_challenge_prompts.len(), 2);
+        assert_eq!(
+            projection.auth_prompt_challenge_prompts[0].text,
+            "Password: "
+        );
+        assert!(!projection.auth_prompt_challenge_prompts[0].echo);
+        assert!(projection.auth_prompt_challenge_prompts[1].echo);
+        assert!(projection.auth_prompt_keyboard_submit_enabled);
+        assert!(
+            !projection.auth_prompt_keyboard_final_round,
+            "a live round must not guess that it is the final round"
+        );
+
+        let _ = runtime.update_auth_prompt_keyboard_answer(0, "hunter2");
+        let _ = runtime.update_auth_prompt_keyboard_answer(1, "");
+        let projection = runtime.submit_auth_prompt_keyboard_round();
+        assert_eq!(
+            round1
+                .recv_timeout(Duration::from_secs(2))
+                .expect("round 1 answers"),
+            KeyboardInteractiveResponse::Answers(vec!["hunter2".to_owned(), String::new()])
+        );
+        assert!(
+            !projection.auth_prompt_keyboard_submit_enabled,
+            "while the server composes the next round there is nothing to submit"
+        );
+        assert!(projection.auth_prompt_challenge_prompts.is_empty());
+
+        // Round 2: the server sends its second real challenge on the same call.
+        let projection = runtime.apply_connect_job_message(ConnectJobMessage::KeyboardChallenge {
+            session_key: session_key.clone(),
+            challenge_id: 102,
+            challenge: challenge(
+                "yshell-e2e",
+                "Round 2 of 2: confirm your password and verification code.",
+                &[("Password: ", false), ("Verification code: ", false)],
+            ),
+        });
+        assert_eq!(projection.auth_prompt_challenge_round, 2);
+        assert_eq!(projection.auth_prompt_challenge_round_total, 2);
+        assert_eq!(
+            projection.auth_prompt_challenge_instruction,
+            "Round 2 of 2: confirm your password and verification code."
+        );
+        assert_eq!(projection.auth_prompt_challenge_prompts.len(), 2);
+        assert!(projection.auth_prompt_keyboard_submit_enabled);
+        assert!(!projection.auth_prompt_keyboard_final_round);
+
+        let _ = runtime.update_auth_prompt_keyboard_answer(0, "hunter2");
+        let _ = runtime.update_auth_prompt_keyboard_answer(1, "hunter2");
+        let _projection = runtime.submit_auth_prompt_keyboard_round();
+        assert_eq!(
+            round2
+                .recv_timeout(Duration::from_secs(2))
+                .expect("round 2 answers"),
+            KeyboardInteractiveResponse::Answers(vec!["hunter2".to_owned(), "hunter2".to_owned()])
+        );
+
+        // Final result: the worker reports the real auth failure -> prompt stays
+        // mounted with the problem and no stale active round; a fresh live
+        // attempt can be started from the still-selected keyboard method.
+        let error = yshell_ssh::SshError::new(SshErrorKind::Authentication, "rejected")
+            .with_auth_context(
+                AuthMethods::parse("keyboard-interactive"),
+                AuthProblemKind::InvalidCredentials,
+            );
+        let projection = runtime.apply_connect_job_message(ConnectJobMessage::Finished {
+            session_key: session_key.clone(),
+            password_retry: false,
+            is_reconnect: true,
+            outcome: ConnectJobOutcome::Failed { error },
+        });
+        assert!(projection.auth_prompt_visible);
+        assert!(projection
+            .auth_prompt_problem_text
+            .contains("rejected these credentials"));
+        assert!(projection.auth_prompt_challenge_prompts.is_empty());
+        assert!(projection.auth_prompt_keyboard_submit_enabled);
+        assert!(runtime.pending_auth_prompt.as_ref().is_some_and(|prompt| {
+            prompt.keyboard_live
+                && !prompt.keyboard_waiting
+                && prompt.active_keyboard_challenge_id.is_none()
+        }));
+    }
+
+    #[test]
+    fn cancelling_a_live_keyboard_prompt_drops_it_and_cancels_the_blocked_job() {
+        use crate::connect_jobs::ConnectJobMessage;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+        runtime
+            .handle_quick_connect("alice@example.com:2200")
+            .expect("connect");
+        let session_key = runtime.active_session_key().expect("active session");
+        let (handle, _rx) = crate::connect_jobs::start_connect_job_worker();
+        let _round = handle.test_register_keyboard(301);
+        runtime.connect_jobs = Some(handle);
+        runtime
+            .connect_job_started
+            .insert(session_key.clone(), Instant::now());
+        let _ = runtime.apply_connect_job_message(ConnectJobMessage::KeyboardChallenge {
+            session_key: session_key.clone(),
+            challenge_id: 301,
+            challenge: challenge("", "Enter the code", &[("OTP: ", false)]),
+        });
+        assert!(runtime.projection().auth_prompt_visible);
+
+        let projection = runtime.cancel_auth_prompt();
+        assert!(!projection.auth_prompt_visible);
+        assert!(runtime.pending_auth_prompt.is_none());
+        assert!(!runtime.connect_job_started.contains_key(&session_key));
+        assert!(projection
+            .status_text
+            .contains("Canceled the authentication prompt"));
     }
 }

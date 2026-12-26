@@ -54,13 +54,35 @@ pub(crate) struct SftpTabState {
     /// Left local / right remote split ratio (0..1). Default 0.5, not
     /// persisted and not shared between tabs.
     pub(crate) column_ratio: f32,
+    /// Whether this tab's remote pane still follows the terminal's reported
+    /// working directory. Cleared for good once the user navigates manually.
+    pub(crate) cwd_follow_enabled: bool,
+    /// Last terminal cwd this tab adopted (or tried to adopt). `None` until a
+    /// report has been seen.
+    pub(crate) cwd_follow_last: Option<String>,
 }
 
 impl AppRuntime {
-    /// Whether `tab_id` is currently a SFTP tab.
+    /// Whether `tab_id` is currently a legacy SFTP tab (D40 removes SFTP tabs).
     pub(crate) fn is_sftp_tab(&self, tab_id: &str) -> bool {
         self.tab_index(tab_id)
             .is_some_and(|index| self.tabs[index].is_sftp())
+    }
+
+    /// Whether `tab_id` is a remote SSH tab that can drive the SFTP Dock panel.
+    pub(crate) fn tab_supports_sftp(&self, tab_id: &str) -> bool {
+        let Some(session_key) = self.sftp_tab_session_key(tab_id) else {
+            return false;
+        };
+        self.sessions
+            .get(&session_key)
+            .is_some_and(|runtime| !runtime.is_local())
+    }
+
+    /// Whether `tab_id` owns a live SFTP view right now (either legacy SFTP tab or D40 SFTP Dock open on an SSH tab).
+    pub(crate) fn sftp_dock_linked_for(&self, tab_id: &str) -> bool {
+        self.is_sftp_tab(tab_id)
+            || (self.panel_visible(yshell_config::PanelId::Sftp) && self.tab_supports_sftp(tab_id))
     }
 
     fn sftp_tab_session_key(&self, tab_id: &str) -> Option<String> {
@@ -68,12 +90,12 @@ impl AppRuntime {
             .and_then(|index| self.tabs[index].session_id().map(str::to_owned))
     }
 
-    /// Settings → SFTP 的「显示隐藏文件」默认值；新 SFTP 标签继承它。
+    /// Settings → SFTP 的「显示隐藏文件」默认值；新 SFTP 会话状态继承它。
     pub(crate) fn default_sftp_show_hidden(&self) -> bool {
         self.config_document.sftp.show_hidden
     }
 
-    /// Creates the parked state for a new SFTP tab (local listing included).
+    /// Creates the parked state for a tab's SFTP view (local listing included).
     fn fresh_sftp_tab_state(&self, tab_id: &str) -> SftpTabState {
         let session_key = self.sftp_tab_session_key(tab_id);
         let session = match &session_key {
@@ -108,7 +130,7 @@ impl AppRuntime {
             }
         }
         SftpTabState {
-            path: "/".to_owned(),
+            path: DEFAULT_SFTP_PATH.to_owned(),
             listing: SftpListingState::ConnectReal,
             entries: Vec::new(),
             selected_index: None,
@@ -122,6 +144,8 @@ impl AppRuntime {
             remote_edit_session: None,
             local,
             column_ratio: 0.5,
+            cwd_follow_enabled: true,
+            cwd_follow_last: None,
         }
     }
 
@@ -150,6 +174,8 @@ impl AppRuntime {
             remote_edit_session: self.remote_edit_session.clone(),
             local: self.local_pane.clone(),
             column_ratio: self.sftp_column_ratio,
+            cwd_follow_enabled: self.sftp_cwd_follow_enabled,
+            cwd_follow_last: self.sftp_cwd_follow_last.clone(),
         }
     }
 
@@ -168,57 +194,193 @@ impl AppRuntime {
         self.sftp_listing_pending = state.listing_pending;
         self.remote_edit_session = state.remote_edit_session.clone();
         self.local_pane = state.local.clone();
+        self.sftp_cwd_follow_enabled = state.cwd_follow_enabled;
+        self.sftp_cwd_follow_last = state.cwd_follow_last.clone();
     }
 
-    /// Parks the focused SFTP tab's live mirrors into `sftp_tab_states`.
+    /// Parks the currently-live tab's SFTP mirrors into `sftp_tab_states`.
+    ///
+    /// Uses `sftp_live_tab_id` instead of `active_tab_id` so unlinked/hidden
+    /// mirrors can never overwrite another tab's parked SFTP state.
     pub(crate) fn park_active_sftp_tab(&mut self) {
-        let Some(tab_id) = self.active_tab_id.clone() else {
+        let Some(tab_id) = self.sftp_live_tab_id.clone() else {
             return;
         };
-        if !self.is_sftp_tab(&tab_id) {
+        if !self.sftp_tab_states.contains_key(&tab_id) {
+            return;
+        }
+        if !self.is_sftp_tab(&tab_id) && !self.tab_supports_sftp(&tab_id) {
             return;
         }
         let state = self.capture_live_sftp_state();
         self.sftp_tab_states.insert(tab_id, state);
     }
 
-    /// Restores a parked SFTP tab into the live mirrors. Returns false when
-    /// the tab has no parked state.
+    /// Restores a parked tab's SFTP state into the live mirrors.
     pub(crate) fn restore_sftp_tab(&mut self, tab_id: &str) -> bool {
         let Some(state) = self.sftp_tab_states.get(tab_id).cloned() else {
             return false;
         };
         self.apply_sftp_tab_state(&state);
+        self.sftp_live_tab_id = Some(tab_id.to_owned());
         true
     }
 
-    /// After `active_tab_id` changes, restore the active SFTP tab's mirrors or
-    /// clear them for New Tab / Terminal pages.
-    pub(crate) fn refresh_active_view_mirrors(&mut self) {
-        let Some(tab_id) = self.active_tab_id.clone() else {
-            self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
-            self.sftp_listing = SftpListingState::RefreshNeedsSession;
-            self.sftp_listing_pending = false;
-            return;
-        };
-        if self.is_sftp_tab(&tab_id) {
-            self.restore_sftp_tab(&tab_id);
-            if let Some(session_key) = self.sftp_tab_session_key(&tab_id) {
-                let _ = self.sync_sftp_lifecycle_for_session(&session_key, false);
-                if matches!(self.sftp_listing, SftpListingState::ConnectReal) {
-                    self.sftp_listing_pending = true;
-                }
-            }
+    fn clear_unlinked_sftp_mirrors(&mut self) {
+        self.sftp_live_tab_id = None;
+        self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
+        self.sftp_listing = SftpListingState::RefreshNeedsSession;
+        self.sftp_entries.clear();
+        self.sftp_selected_index = None;
+        self.sftp_selection.clear();
+        self.sftp_selection_anchor = None;
+        self.sftp_listing_pending = false;
+    }
+
+    /// Called when the SFTP Dock panel transitions between visible and hidden.
+    pub(crate) fn on_sftp_dock_visibility_changed(&mut self, visible: bool) {
+        if visible {
+            self.refresh_active_view_mirrors();
         } else {
-            self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
-            self.sftp_listing = SftpListingState::RefreshNeedsSession;
+            self.park_active_sftp_tab();
+            self.sftp_live_tab_id = None;
             self.sftp_listing_pending = false;
         }
     }
 
-    /// Drops the parked state and live client when an SFTP tab closes.
+    /// Terminal right-click "Transfer Files" / `Ctrl+Shift+S` / Session > File Transfer:
+    /// toggles the SFTP Dock panel (default `BottomLeft`), auto-linking to the active SSH tab.
+    pub fn toggle_sftp_panel(&mut self) -> AppResult<AppProjection> {
+        self.toggle_panel_visible(yshell_config::PanelId::Sftp)
+    }
+
+    /// After `active_tab_id` or SFTP Dock visibility changes, auto-link and load
+    /// the active SSH terminal's SFTP view when the SFTP Dock panel is visible.
+    pub(crate) fn refresh_active_view_mirrors(&mut self) {
+        let Some(tab_id) = self.active_tab_id.clone() else {
+            self.park_active_sftp_tab();
+            self.clear_unlinked_sftp_mirrors();
+            return;
+        };
+        if self.sftp_dock_linked_for(&tab_id) {
+            if self.sftp_live_tab_id.as_deref() != Some(tab_id.as_str()) {
+                self.park_active_sftp_tab();
+                self.ensure_sftp_tab_state(&tab_id);
+                self.restore_sftp_tab(&tab_id);
+            }
+            // Follow the terminal's reported cwd before the first listing is
+            // queued, so opening the dock lands on the shell's directory
+            // instead of flashing the default root first.
+            self.sync_sftp_cwd_follow();
+            if let Some(session_key) = self.sftp_tab_session_key(&tab_id) {
+                let _ = self.sync_sftp_lifecycle_for_session(&session_key, false);
+                let connected = self
+                    .sessions
+                    .get(&session_key)
+                    .is_some_and(|runtime| runtime.state == yshell_core::SessionState::Connected);
+                if connected
+                    && matches!(
+                        self.sftp_listing,
+                        SftpListingState::ConnectReal
+                            | SftpListingState::SyncDisconnected
+                            | SftpListingState::RefreshNeedsSession
+                    )
+                {
+                    self.sftp_listing = SftpListingState::ConnectReal;
+                    self.sftp_listing_pending = true;
+                    if self.sftp_control_handle().is_some() {
+                        self.submit_pending_sftp_listing();
+                    }
+                }
+            }
+        } else {
+            self.park_active_sftp_tab();
+            self.clear_unlinked_sftp_mirrors();
+            if self.tab_supports_sftp(&tab_id) {
+                if let Some(session_key) = self.sftp_tab_session_key(&tab_id) {
+                    let _ = self.sync_sftp_lifecycle_for_session(&session_key, false);
+                }
+            }
+        }
+    }
+
+    /// Whether the SFTP view is still allowed to follow the terminal's cwd.
+    ///
+    /// Manual navigation (path bar, `..`, entry activation) calls
+    /// [`Self::stop_sftp_cwd_follow`]; a view that was moved by hand is never
+    /// pulled back by a later shell report.
+    fn stop_sftp_cwd_follow(&mut self) {
+        self.sftp_cwd_follow_enabled = false;
+    }
+
+    /// Follows the focused SSH terminal's reported working directory while the
+    /// SFTP view is linked to it and the user has not navigated manually.
+    ///
+    /// A report is only adopted when the remote pane is still at the default
+    /// directory or at the previously adopted cwd; otherwise the user has
+    /// moved away and following stops for this tab. Returns `true` when the
+    /// SFTP path was changed (a listing was queued or loaded).
+    pub(crate) fn sync_sftp_cwd_follow(&mut self) -> bool {
+        if !self.sftp_cwd_follow_enabled {
+            return false;
+        }
+        let Some(tab_id) = self.active_tab_id.clone() else {
+            return false;
+        };
+        if self.sftp_live_tab_id.as_deref() != Some(tab_id.as_str()) {
+            return false;
+        }
+        let Some(session_key) = self.sftp_tab_session_key(&tab_id) else {
+            return false;
+        };
+        if self.active_session_id.as_deref() != Some(session_key.as_str()) {
+            return false;
+        }
+        let cwd = {
+            let Some(runtime) = self.sessions.get(&session_key) else {
+                return false;
+            };
+            if runtime.state != yshell_core::SessionState::Connected || runtime.is_local() {
+                return false;
+            }
+            let Some(cwd) = runtime.reported_cwd() else {
+                return false;
+            };
+            cwd.to_owned()
+        };
+        // Only absolute paths that the remote pane can represent are usable.
+        let Some(target) = sftp_follow_target(&cwd) else {
+            return false;
+        };
+        if self.sftp_cwd_follow_last.as_deref() == Some(target.as_str()) {
+            return false;
+        }
+        let still_following = self.sftp_cwd_follow_last.is_none()
+            || self.sftp_path == DEFAULT_SFTP_PATH
+            || self.sftp_cwd_follow_last.as_deref() == Some(self.sftp_path.as_str());
+        if !still_following {
+            // The user navigated somewhere else: never steal the view again.
+            self.stop_sftp_cwd_follow();
+            self.park_active_sftp_tab();
+            return false;
+        }
+        self.sftp_cwd_follow_last = Some(target.clone());
+        self.sftp_path = target;
+        // Show the loading state instead of the previous directory's rows;
+        // also lets a re-activated tab re-queue the listing if this one was
+        // lost while the dock was hidden.
+        self.sftp_listing = SftpListingState::ConnectReal;
+        let _ = self.refresh_active_sftp_listing();
+        self.park_active_sftp_tab();
+        true
+    }
+
+    /// Drops the parked state and live client when a tab closes.
     pub(crate) fn drop_sftp_tab_state(&mut self, tab_id: &str) {
         self.sftp_tab_states.remove(tab_id);
+        if self.sftp_live_tab_id.as_deref() == Some(tab_id) {
+            self.sftp_live_tab_id = None;
+        }
         if let Some(session_key) = self.sftp_tab_session_key(tab_id) {
             self.drop_sftp_live_client_for(&session_key);
         }
@@ -236,13 +398,37 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// Marks an SFTP tab connected. The focused tab updates the live mirrors;
-    /// background tabs only update their parked state.
+    /// Marks a tab's SFTP state connected. When the SFTP Dock is visible on this
+    /// tab, immediately syncs and queues directory loading.
     pub(crate) fn mark_sftp_tab_connected(&mut self, tab_id: &str, session_key: &str) {
-        if self.active_tab_id.as_deref() == Some(tab_id) {
-            let _ = self.sync_sftp_lifecycle_for_session(session_key, true);
+        if self.active_tab_id.as_deref() == Some(tab_id) && self.sftp_dock_linked_for(tab_id) {
+            self.ensure_sftp_tab_state(tab_id);
+            if self.sftp_live_tab_id.as_deref() != Some(tab_id) {
+                self.restore_sftp_tab(tab_id);
+            }
+            // The shell may have reported its cwd before the SFTP dock was
+            // linked (or during reconnect); adopt it before listing.
+            self.sync_sftp_cwd_follow();
+            if matches!(
+                self.sftp_listing,
+                SftpListingState::SyncDisconnected
+                    | SftpListingState::RefreshNeedsSession
+                    | SftpListingState::ConnectReal
+            ) {
+                self.sftp_listing = SftpListingState::ConnectReal;
+            }
+            if self.sftp_control_handle().is_some() {
+                let _ = self.sync_sftp_lifecycle_for_session(session_key, false);
+                self.sftp_listing_pending = true;
+                self.submit_pending_sftp_listing();
+            } else {
+                let _ = self.sync_sftp_lifecycle_for_session(session_key, true);
+            }
             self.park_active_sftp_tab();
             return;
+        }
+        if self.active_tab_id.as_deref() == Some(tab_id) {
+            let _ = self.sync_sftp_lifecycle_for_session(session_key, false);
         }
         if let Some(state) = self.sftp_tab_states.get_mut(tab_id) {
             state.session = SftpSessionLifecycle::Ready {
@@ -263,7 +449,7 @@ impl AppRuntime {
     pub(crate) fn sftp_tab_id_for_session(&self, session_key: &str) -> Option<String> {
         self.tabs
             .iter()
-            .find(|tab| tab.is_sftp() && tab.session_id() == Some(session_key))
+            .find(|tab| tab.session_id() == Some(session_key))
             .map(|tab| tab.tab_id.clone())
     }
 
@@ -437,6 +623,15 @@ impl AppRuntime {
     }
 
     pub(crate) fn record_sftp_refresh_status(&mut self, text: String) {
+        // A remote-edit save queues a listing refresh; when that listing
+        // completes it must not overwrite the fresh `sftp-remote-edit-saved`
+        // confirmation with generic `sftp-ready` text. The GPUI save-pending
+        // guard keys off that confirmation (BUG-A3). Navigating again after
+        // the save is allowed to update the status normally once remote edit
+        // is canceled / inactive.
+        if self.remote_edit_session.is_some() && self.status_kind == "sftp-remote-edit-saved" {
+            return;
+        }
         let ready = matches!(self.sftp_session, SftpSessionLifecycle::Ready { .. });
         let failed = matches!(self.sftp_session, SftpSessionLifecycle::Failed { .. });
         if ready {
@@ -455,11 +650,13 @@ impl AppRuntime {
 
     pub fn open_sftp_path(&mut self, path: &str) -> AppResult<AppProjection> {
         let path = normalize_remote_path(path)?;
+        self.stop_sftp_cwd_follow();
         self.sftp_path = path;
         self.refresh_active_sftp_listing()
     }
 
     pub fn open_sftp_parent(&mut self) -> AppResult<AppProjection> {
+        self.stop_sftp_cwd_follow();
         self.sftp_path = parent_remote_path(&self.sftp_path);
         self.refresh_active_sftp_listing()
     }
@@ -784,7 +981,7 @@ impl AppRuntime {
     }
 
     pub(crate) fn sftp_relative_or_absolute_path(&self, target: &str) -> String {
-        if target.starts_with('/') {
+        if target.starts_with('/') || is_windows_drive_path(target) {
             normalize_remote_path(target).unwrap_or_else(|_| target.to_owned())
         } else {
             join_remote_path(&self.sftp_path, target)
@@ -871,10 +1068,6 @@ impl AppRuntime {
         self.sftp_entries = listing.entries.clone();
         self.prune_sftp_selection();
         self.reconcile_sftp_selection(selected.as_deref());
-        if listing.entries.is_empty() {
-            self.sftp_listing = SftpListingState::EmptyDirectory;
-            return;
-        }
         if self.sftp_remote_target.trim().is_empty() {
             if let Some(first_file) = listing
                 .entries
@@ -884,9 +1077,15 @@ impl AppRuntime {
                 self.sftp_remote_target = first_file.path.clone();
             }
         }
-        self.sftp_listing = SftpListingState::Rows(
-            listing
-                .entries
+        self.sftp_listing = Self::format_sftp_listing_state(&listing.entries);
+    }
+
+    fn format_sftp_listing_state(entries: &[FsEntry]) -> SftpListingState {
+        if entries.is_empty() {
+            return SftpListingState::EmptyDirectory;
+        }
+        SftpListingState::Rows(
+            entries
                 .iter()
                 .map(|entry| {
                     let prefix = match entry.kind {
@@ -903,7 +1102,7 @@ impl AppRuntime {
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
-        );
+        )
     }
 
     pub(crate) fn prepare_active_sftp_operation(
@@ -960,7 +1159,29 @@ impl AppRuntime {
                     .and_then(|client| client.list_dir(&path).map_err(AppError::from_error));
                 match list_result {
                     Ok(listing) => self.apply_sftp_listing_load(listing),
-                    Err(error) => self.apply_sftp_listing_failure(session_key, error.to_string()),
+                    Err(error) => {
+                        if self.sftp_follow_failed_for(&path) {
+                            tracing::info!(
+                                target: "yshell::app",
+                                "SFTP cwd follow: `{path}` is unavailable ({error}); falling back to `{DEFAULT_SFTP_PATH}`"
+                            );
+                            self.sftp_path = DEFAULT_SFTP_PATH.to_owned();
+                            let fallback =
+                                self.sftp_live_client_mut(session_key).and_then(|client| {
+                                    client
+                                        .list_dir(DEFAULT_SFTP_PATH)
+                                        .map_err(AppError::from_error)
+                                });
+                            match fallback {
+                                Ok(listing) => self.apply_sftp_listing_load(listing),
+                                Err(error) => {
+                                    self.apply_sftp_listing_failure(session_key, error.to_string())
+                                }
+                            }
+                        } else {
+                            self.apply_sftp_listing_failure(session_key, error.to_string())
+                        }
+                    }
                 }
             }
         }
@@ -1015,13 +1236,14 @@ impl AppRuntime {
         if !refresh_listing {
             return SftpListingPlan::Resolved(self.sftp_session.legacy_status_text());
         }
-        // Unit tests use a fake shell and have no app-owned SSH transport; do
-        // not attempt a real TCP/SSH connection to the fixture host.
+        // Unit tests without an SFTP control worker use a fake shell and have
+        // no app-owned SSH transport; do not attempt a real TCP/SSH connection.
         #[cfg(test)]
-        if self
-            .sessions
-            .get(session_key)
-            .is_some_and(|runtime| runtime.is_sftp() && runtime.transport.is_none())
+        if self.sftp_control_handle().is_none()
+            && self
+                .sessions
+                .get(session_key)
+                .is_some_and(|runtime| runtime.transport.is_none())
         {
             self.sftp_listing = SftpListingState::EmptyDirectory;
             self.sftp_listing_pending = false;
@@ -1054,6 +1276,7 @@ impl AppRuntime {
     /// Applies a failed `list_dir` result (shared by the synchronous and the
     /// off-thread listing paths) and returns the legacy status text.
     fn apply_sftp_listing_failure(&mut self, session_key: &str, error: String) -> String {
+        self.sftp_listing_pending = false;
         // Force the next refresh to open a new SSH/SFTP channel for this session.
         self.drop_sftp_live_client_for(session_key);
         self.sftp_session = SftpSessionLifecycle::Failed {
@@ -1094,7 +1317,7 @@ impl AppRuntime {
         let Some(tab_id) = self.active_tab_id.clone() else {
             return false;
         };
-        if !self.is_sftp_tab(&tab_id) {
+        if !self.sftp_dock_linked_for(&tab_id) {
             return false;
         }
         let Some(session_key) = self.sftp_tab_session_key(&tab_id) else {
@@ -1156,7 +1379,10 @@ impl AppRuntime {
     /// control worker is wired (unit tests / the in-process fallback path) the
     /// previous synchronous behaviour is kept so results are unchanged there.
     pub(crate) fn pump_sftp_control(&mut self) -> bool {
-        let mut dirty = self.apply_sftp_control_results();
+        // Adopt a terminal cwd report before applying/draining SFTP results:
+        // a stale result for the old directory is dropped by path mismatch.
+        let mut dirty = self.sync_sftp_cwd_follow();
+        dirty |= self.apply_sftp_control_results();
         if self.sftp_control_handle().is_some() {
             self.submit_due_sftp_probe();
             self.submit_pending_sftp_listing();
@@ -1253,11 +1479,30 @@ impl AppRuntime {
         self.mark_sftp_session_disconnected(session_key)
     }
 
+    /// True while the active SFTP tab is waiting for a directory listing to
+    /// finish (queued locally or in flight on the control worker).
+    pub(crate) fn is_sftp_listing_loading(&self) -> bool {
+        if self.sftp_listing_pending {
+            return true;
+        }
+        let Some(control) = self.sftp_control_handle() else {
+            return false;
+        };
+        let (Some(session_key), Some(tab_id)) = (
+            self.active_session_id.as_deref(),
+            self.active_tab_id.as_deref(),
+        ) else {
+            return false;
+        };
+        self.sftp_dock_linked_for(tab_id)
+            && control.listing_in_flight_for(session_key, tab_id, &self.sftp_path)
+    }
+
     /// Applies one off-thread directory-listing result.
     ///
-    /// The result is dropped when the tab closed, points at another session, is
-    /// no longer focused, or the user already navigated to another path while
-    /// the request was in flight.
+    /// Results for a background SFTP tab update its parked snapshot so
+    /// switching back does not show an empty directory. Results are dropped
+    /// only when the tab closed, points at another session, or navigated away.
     fn apply_sftp_listing_message(
         &mut self,
         session_key: &str,
@@ -1268,24 +1513,122 @@ impl AppRuntime {
         if self.sftp_tab_session_key(tab_id).as_deref() != Some(session_key) {
             return false;
         }
-        if self.active_tab_id.as_deref() != Some(tab_id) {
-            return false;
-        }
-        if self.sftp_path != path {
-            return false;
-        }
         let still_connected = self.sessions.get(session_key).is_some_and(|runtime| {
             runtime.state == yshell_core::SessionState::Connected && !runtime.is_local()
         });
         if !still_connected {
             return false;
         }
+        if self.active_tab_id.as_deref() != Some(tab_id) {
+            let mut drop_live_client = false;
+            if let Some(state) = self.sftp_tab_states.get_mut(tab_id) {
+                if state.path == path {
+                    state.listing_pending = false;
+                    match result {
+                        Ok(listing) => {
+                            state.path = listing.path;
+                            state.entries = listing.entries;
+                            state.selection.clear();
+                            state.selection_anchor = None;
+                            state.selected_index = (!state.entries.is_empty()).then_some(0);
+                            state.session = SftpSessionLifecycle::Ready {
+                                session_key: session_key.to_owned(),
+                            };
+                            state.listing = Self::format_sftp_listing_state(&state.entries);
+                        }
+                        Err(error) => {
+                            let followed_cwd = state.cwd_follow_enabled
+                                && state.path != DEFAULT_SFTP_PATH
+                                && state.cwd_follow_last.as_deref() == Some(state.path.as_str());
+                            if followed_cwd {
+                                // The terminal cwd is gone on this server: go
+                                // back to the default directory. The next
+                                // activation queues its listing.
+                                tracing::info!(
+                                    target: "yshell::app",
+                                    "SFTP cwd follow: `{}` is unavailable ({error}); falling back to `{DEFAULT_SFTP_PATH}`",
+                                    state.path
+                                );
+                                state.path = DEFAULT_SFTP_PATH.to_owned();
+                                state.listing_pending = true;
+                                state.listing = SftpListingState::ConnectReal;
+                                state.session = SftpSessionLifecycle::Ready {
+                                    session_key: session_key.to_owned(),
+                                };
+                            } else {
+                                state.session = SftpSessionLifecycle::Failed {
+                                    session_key: Some(session_key.to_owned()),
+                                    reason: error.clone(),
+                                };
+                                state.listing = SftpListingState::SyncFailed {
+                                    session_key: session_key.to_owned(),
+                                    path: state.path.clone(),
+                                    error,
+                                };
+                                drop_live_client = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if drop_live_client {
+                self.drop_sftp_live_client_for(session_key);
+            }
+            return false;
+        }
+        if self.sftp_path != path {
+            return false;
+        }
         let text = match result {
             Ok(listing) => self.apply_sftp_listing_load(listing),
-            Err(error) => self.apply_sftp_listing_failure(session_key, error),
+            Err(error) => {
+                if self.sftp_follow_failed_for(path) {
+                    self.begin_sftp_cwd_follow_fallback(session_key, path, &error)
+                } else {
+                    self.apply_sftp_listing_failure(session_key, error)
+                }
+            }
         };
+        self.park_active_sftp_tab();
         self.record_sftp_refresh_status(text);
         true
+    }
+
+    /// True when `path` is the terminal cwd this SFTP view adopted and the
+    /// view is still in follow mode. Failures for such paths fall back to the
+    /// default directory instead of surfacing as a failed SFTP session.
+    fn sftp_follow_failed_for(&self, path: &str) -> bool {
+        self.sftp_cwd_follow_enabled
+            && path != DEFAULT_SFTP_PATH
+            && self.sftp_cwd_follow_last.as_deref() == Some(path)
+    }
+
+    /// Handles an unavailable followed cwd on the asynchronous listing path:
+    /// queues a listing of the default directory and returns the status text
+    /// to record for it. The failed cwd stays in `cwd_follow_last` so it is
+    /// not retried until the shell reports a different directory.
+    fn begin_sftp_cwd_follow_fallback(
+        &mut self,
+        session_key: &str,
+        failed_path: &str,
+        error: &str,
+    ) -> String {
+        tracing::info!(
+            target: "yshell::app",
+            "SFTP cwd follow: `{failed_path}` is unavailable ({error}); falling back to `{DEFAULT_SFTP_PATH}`"
+        );
+        self.sftp_path = DEFAULT_SFTP_PATH.to_owned();
+        self.sftp_session = SftpSessionLifecycle::Ready {
+            session_key: session_key.to_owned(),
+        };
+        if self.sftp_control_handle().is_some() {
+            self.sftp_listing_pending = true;
+            self.sftp_listing = SftpListingState::ConnectReal;
+            self.submit_pending_sftp_listing();
+            self.sftp_session.legacy_status_text()
+        } else {
+            self.sync_sftp_lifecycle_for_session(session_key, true)
+        }
     }
 
     /// Queues the periodic liveness probe when it is due and none is running.
@@ -1303,7 +1646,7 @@ impl AppRuntime {
         let Some(tab_id) = self.active_tab_id.clone() else {
             return;
         };
-        if !self.is_sftp_tab(&tab_id) {
+        if !self.sftp_dock_linked_for(&tab_id) {
             return;
         }
         let Some(session_key) = self.sftp_tab_session_key(&tab_id) else {
@@ -1356,7 +1699,11 @@ impl AppRuntime {
             self.sftp_listing_pending = false;
             return;
         };
-        let Some(session_key) = self.active_session_id.clone() else {
+        let Some(session_key) = self
+            .active_session_id
+            .clone()
+            .or_else(|| self.sftp_tab_session_key(&active_tab_id))
+        else {
             self.sftp_listing_pending = false;
             self.sftp_session = SftpSessionLifecycle::Disconnected { session_key: None };
             self.sftp_listing = SftpListingState::RefreshNeedsSession;
@@ -1516,13 +1863,29 @@ pub(crate) fn sftp_parent_row(path: &str) -> Option<SftpRowData> {
 }
 
 fn sftp_crumbs_for(path: &str) -> Vec<SftpCrumbData> {
-    let mut crumbs = vec![SftpCrumbData {
-        label: "/".to_owned(),
-        path: "/".to_owned(),
-    }];
     let normalized = normalize_remote_path(path).unwrap_or_else(|_| "/".to_owned());
-    let mut current = String::new();
-    for part in normalized.split('/').filter(|part| !part.is_empty()) {
+    let drive_root = normalized.len() >= 3 && is_windows_drive_path(&normalized);
+    let (root_label, root_path, rest, mut current) = if drive_root {
+        let root = normalized[..3].to_owned();
+        (
+            root.clone(),
+            root.clone(),
+            normalized[3..].trim_matches('/').to_owned(),
+            root[..2].to_owned(),
+        )
+    } else {
+        (
+            "/".to_owned(),
+            "/".to_owned(),
+            normalized.trim_matches('/').to_owned(),
+            String::new(),
+        )
+    };
+    let mut crumbs = vec![SftpCrumbData {
+        label: root_label,
+        path: root_path,
+    }];
+    for part in rest.split('/').filter(|part| !part.is_empty()) {
         current.push('/');
         current.push_str(part);
         crumbs.push(SftpCrumbData {
@@ -1578,6 +1941,8 @@ pub struct SftpPaneProjection {
     pub local_selection_key: String,
     pub sftp_selection_key: String,
     pub column_ratio: f32,
+    /// Local pane collapsed flag (per-tab `local_pane.collapsed`).
+    pub local_collapsed: bool,
 }
 
 impl Default for SftpPaneProjection {
@@ -1621,6 +1986,7 @@ impl Default for SftpPaneProjection {
             local_selection_key: String::new(),
             sftp_selection_key: String::new(),
             column_ratio: 0.5,
+            local_collapsed: false,
         }
     }
 }
@@ -1773,6 +2139,7 @@ impl SftpPaneProjection {
                 .join("\n"),
             sftp_selection_key: selected_paths,
             column_ratio: state.column_ratio,
+            local_collapsed: state.local.collapsed,
         }
     }
 }
@@ -1939,10 +2306,63 @@ fn sftp_action_english_label(action_id: &str) -> &'static str {
     }
 }
 
+/// Default remote directory: the SFTP "home" target used when no usable
+/// terminal cwd is known (and the fallback when a followed cwd is gone).
+pub(crate) const DEFAULT_SFTP_PATH: &str = "/";
+
+/// Whether `path` is an absolute Windows drive path (`C:/...` or `C:\...`).
+pub(crate) fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+fn is_windows_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_windows_drive_root(path: &str) -> bool {
+    path.len() == 3 && is_windows_drive_path(path)
+}
+
+/// Maps a shell-reported cwd to a path the remote SFTP pane can navigate to.
+///
+/// POSIX absolute paths and Windows drive paths are usable. UNC paths and
+/// relative paths are not: the pane cannot represent them, so callers keep
+/// the default directory.
+fn sftp_follow_target(cwd: &str) -> Option<String> {
+    let usable = if cwd.starts_with('/') {
+        !cwd.starts_with("//")
+    } else {
+        is_windows_drive_path(cwd)
+    };
+    if !usable {
+        return None;
+    }
+    normalize_remote_path(cwd).ok()
+}
+
 pub(crate) fn normalize_remote_path(path: &str) -> AppResult<String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(AppError::new("remote path must not be empty"));
+    }
+    if is_windows_drive_path(trimmed) {
+        // SFTP uses forward slashes; `C:\Users` and `C:/Users` name the same
+        // Windows directory. Upper-case the drive letter so the path compares
+        // equal to a terminal cwd report.
+        let mut normalized = String::with_capacity(trimmed.len());
+        normalized.push(char::from(trimmed.as_bytes()[0].to_ascii_uppercase()));
+        normalized.push(':');
+        let rest = trimmed[2..].replace('\\', "/");
+        normalized.push_str(rest.trim_end_matches('/'));
+        if normalized.len() == 2 {
+            normalized.push('/');
+        }
+        return Ok(normalized);
     }
     if !trimmed.starts_with('/') {
         return Err(AppError::new(format!(
@@ -1959,26 +2379,31 @@ pub(crate) fn normalize_remote_path(path: &str) -> AppResult<String> {
 
 pub(crate) fn parent_remote_path(path: &str) -> String {
     let normalized = normalize_remote_path(path).unwrap_or_else(|_| "/".to_owned());
-    if normalized == "/" {
+    if normalized == "/" || is_windows_drive_root(&normalized) {
         return normalized;
     }
     let trimmed = normalized.trim_end_matches('/');
     match trimmed.rsplit_once('/') {
         Some(("", _)) | None => "/".to_owned(),
-        Some((parent, _)) => parent.to_owned(),
+        Some((parent, _)) => {
+            if is_windows_drive_prefix(parent) {
+                format!("{parent}/")
+            } else {
+                parent.to_owned()
+            }
+        }
     }
 }
 
 pub(crate) fn join_remote_path(base: &str, name: &str) -> String {
     let base = normalize_remote_path(base).unwrap_or_else(|_| "/".to_owned());
+    let name = name.trim_start_matches(['/', '\\']);
     if base == "/" {
-        format!("/{}", name.trim_start_matches('/'))
+        format!("/{name}")
+    } else if base.ends_with('/') {
+        format!("{base}{name}")
     } else {
-        format!(
-            "{}/{}",
-            base.trim_end_matches('/'),
-            name.trim_start_matches('/')
-        )
+        format!("{base}/{name}")
     }
 }
 
@@ -2084,5 +2509,186 @@ mod tests {
             runtime.sftp_listing,
             SftpListingState::RefreshNeedsSession
         ));
+    }
+
+    #[test]
+    fn sftp_dock_auto_links_on_show_and_preserves_state_while_hidden() {
+        use yshell_config::{FolderProfile, PanelId, SessionProfile};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+        let mut root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+        root.sessions
+            .push(SessionProfile::new("saved-0", "Server 0", "example.com"));
+        runtime.config_document.folders.push(root);
+        let first_proj = runtime.open_saved_session("saved-0").expect("open saved 0");
+        let tab0 = first_proj.active_tab_id.clone();
+
+        // Connected D38 terminal (transport is None on Host) allows Transfer Files.
+        assert!(runtime.tab_supports_sftp(&tab0));
+        assert!(first_proj.active_tab_can_switch_to_sftp);
+        assert!(first_proj.sftp_available);
+        assert!(runtime.tab_can_switch_to_sftp(&tab0));
+        assert!(!runtime.panel_visible(PanelId::Sftp));
+        assert_eq!(runtime.sftp_live_tab_id, None);
+
+        // Toggling SFTP dock visible auto-links tab0 and prepares SFTP.
+        runtime.toggle_sftp_panel().expect("show sftp dock");
+        assert!(runtime.panel_visible(PanelId::Sftp));
+        assert_eq!(runtime.sftp_live_tab_id.as_deref(), Some(tab0.as_str()));
+        assert!(runtime.sftp_ready_session_key().is_some());
+
+        // Simulate a loaded directory on tab0, then hide SFTP dock.
+        runtime.apply_sftp_listing(&DirectoryListing {
+            path: "/var/log".to_owned(),
+            entries: vec![FsEntry::file("/var/log/syslog", 128)],
+        });
+        runtime.toggle_sftp_panel().expect("hide sftp dock");
+        assert!(!runtime.panel_visible(PanelId::Sftp));
+        assert_eq!(runtime.sftp_live_tab_id, None);
+
+        // Switching to a New Tab while SFTP dock is hidden must NOT clobber tab0's parked state.
+        let new_proj = runtime.open_new_tab();
+        let tab1 = new_proj.active_tab_id.clone();
+        assert_ne!(tab0, tab1);
+        runtime.activate_tab(&tab0).expect("reactivate tab0");
+        runtime.toggle_sftp_panel().expect("reopen sftp dock");
+        assert_eq!(runtime.sftp_live_tab_id.as_deref(), Some(tab0.as_str()));
+        assert_eq!(runtime.sftp_path, "/var/log");
+        assert_eq!(runtime.sftp_entries.len(), 1);
+    }
+
+    #[test]
+    fn windows_drive_remote_paths_work_with_the_path_helpers() {
+        assert_eq!(
+            normalize_remote_path(r"c:\Users\name\").unwrap(),
+            "C:/Users/name"
+        );
+        assert_eq!(normalize_remote_path("C:/").unwrap(), "C:/");
+        assert_eq!(parent_remote_path("C:/Users/name"), "C:/Users");
+        assert_eq!(parent_remote_path("C:/Users"), "C:/");
+        assert_eq!(parent_remote_path("C:/"), "C:/");
+        assert_eq!(join_remote_path("C:/", "name"), "C:/name");
+        assert_eq!(join_remote_path("C:/Users", "name"), "C:/Users/name");
+        // Existing POSIX behavior is unchanged.
+        assert_eq!(normalize_remote_path("/srv//logs").unwrap(), "/srv//logs");
+        assert_eq!(parent_remote_path("/srv"), "/");
+        assert_eq!(join_remote_path("/", "file.txt"), "/file.txt");
+        let crumbs = sftp_crumbs_for("C:/Users/name");
+        assert_eq!(
+            crumbs
+                .iter()
+                .map(|crumb| (crumb.label.as_str(), crumb.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("C:/", "C:/"),
+                ("Users", "C:/Users"),
+                ("name", "C:/Users/name"),
+            ]
+        );
+        assert_eq!(sftp_follow_target("/srv/app"), Some("/srv/app".to_owned()));
+        assert_eq!(
+            sftp_follow_target(r"C:\Users\name"),
+            Some("C:/Users/name".to_owned())
+        );
+        assert_eq!(sftp_follow_target("relative/path"), None);
+        // UNC paths cannot be represented by the remote pane.
+        assert_eq!(sftp_follow_target("//server/share"), None);
+    }
+
+    #[test]
+    fn sftp_follows_reported_cwd_until_manual_navigation() {
+        use yshell_config::{FolderProfile, SessionProfile};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+        let mut root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+        root.sessions
+            .push(SessionProfile::new("saved-cwd", "Server", "example.com"));
+        runtime.config_document.folders.push(root);
+        runtime
+            .open_saved_session("saved-cwd")
+            .expect("open saved session");
+        let tab_id = runtime.active_tab_id.clone().expect("active tab");
+        let session_key = runtime.active_session_id.clone().expect("active session");
+
+        // The shell reports its cwd before the SFTP dock is opened.
+        runtime
+            .sessions
+            .get_mut(&session_key)
+            .expect("session")
+            .terminal_grid
+            .set_reported_cwd(Some("/srv/app".to_owned()));
+        runtime.toggle_sftp_panel().expect("show sftp dock");
+        assert_eq!(runtime.sftp_path, "/srv/app");
+        assert_eq!(runtime.sftp_cwd_follow_last.as_deref(), Some("/srv/app"));
+        assert!(runtime.sftp_cwd_follow_enabled);
+
+        // A later report moves the still-following pane.
+        runtime
+            .sessions
+            .get_mut(&session_key)
+            .expect("session")
+            .terminal_grid
+            .set_reported_cwd(Some("/srv/other".to_owned()));
+        assert!(runtime.pump_sftp_control());
+        assert_eq!(runtime.sftp_path, "/srv/other");
+
+        // Manual navigation stops following for good.
+        runtime.open_sftp_path("/etc").expect("manual navigation");
+        assert!(!runtime.sftp_cwd_follow_enabled);
+        runtime
+            .sessions
+            .get_mut(&session_key)
+            .expect("session")
+            .terminal_grid
+            .set_reported_cwd(Some("/srv/third".to_owned()));
+        runtime.pump_sftp_control();
+        assert_eq!(runtime.sftp_path, "/etc");
+        assert_eq!(runtime.sftp_cwd_follow_last.as_deref(), Some("/srv/other"));
+        assert_eq!(runtime.sftp_live_tab_id.as_deref(), Some(tab_id.as_str()));
+    }
+
+    #[test]
+    fn unavailable_followed_cwd_falls_back_to_the_default_directory() {
+        use yshell_config::{FolderProfile, SessionProfile};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+        let mut root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+        root.sessions.push(SessionProfile::new(
+            "saved-fallback",
+            "Server",
+            "example.com",
+        ));
+        runtime.config_document.folders.push(root);
+        runtime
+            .open_saved_session("saved-fallback")
+            .expect("open saved session");
+        let tab_id = runtime.active_tab_id.clone().expect("active tab");
+        let session_key = runtime.active_session_id.clone().expect("active session");
+        runtime.toggle_sftp_panel().expect("show sftp dock");
+
+        runtime.sftp_path = "/srv/gone".to_owned();
+        runtime.sftp_cwd_follow_enabled = true;
+        runtime.sftp_cwd_follow_last = Some("/srv/gone".to_owned());
+        assert!(runtime.apply_sftp_listing_message(
+            &session_key,
+            &tab_id,
+            "/srv/gone",
+            Err("no such file or directory".to_owned()),
+        ));
+        assert_eq!(runtime.sftp_path, "/");
+        assert!(matches!(
+            runtime.sftp_session,
+            SftpSessionLifecycle::Ready { .. }
+        ));
+        assert!(!matches!(
+            runtime.sftp_listing,
+            SftpListingState::SyncFailed { .. }
+        ));
+        // The failed cwd is remembered, so it is not retried on the next tick.
+        assert!(!runtime.pump_sftp_control());
+        assert_eq!(runtime.sftp_path, "/");
     }
 }

@@ -47,10 +47,30 @@ const META_RIGHT: &str = "\u{0018}";
 ///
 /// Pure modifier keys and unmapped private-use key codes produce no input.
 /// `meta` has no portable terminal encoding and is intentionally ignored.
+/// Terminal keyboard encoding modes controlled by the remote application.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyMode {
+    pub application_cursor: bool,
+}
+
 #[must_use]
 pub fn encode_key(text: &str, ctrl: bool, alt: bool, shift: bool, meta: bool) -> Vec<u8> {
+    encode_key_with_mode(text, ctrl, alt, shift, meta, KeyMode::default())
+}
+
+/// Mode-aware VT/xterm key encoding (honoring `DECCKM` `?1` application cursor mode).
+#[must_use]
+pub fn encode_key_with_mode(
+    text: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+    mode: KeyMode,
+) -> Vec<u8> {
     let _ = meta;
     let modifiers = xterm_modifier(ctrl, alt, shift);
+    let app = mode.application_cursor;
     match text {
         SHIFT | CONTROL | ALT | ALT_GR | CAPS_LOCK | SHIFT_RIGHT | CONTROL_RIGHT | META
         | META_RIGHT => Vec::new(),
@@ -66,19 +86,19 @@ pub fn encode_key(text: &str, ctrl: bool, alt: bool, shift: bool, meta: bool) ->
         BACKTAB => b"\x1b[Z".to_vec(),
         ESCAPE => b"\x1b".to_vec(),
         DELETE => tilde_sequence(3, modifiers),
-        UP_ARROW => cursor_sequence('A', modifiers),
-        DOWN_ARROW => cursor_sequence('B', modifiers),
-        RIGHT_ARROW => cursor_sequence('C', modifiers),
-        LEFT_ARROW => cursor_sequence('D', modifiers),
-        HOME => cursor_sequence('H', modifiers),
-        END => cursor_sequence('F', modifiers),
+        UP_ARROW => cursor_sequence('A', modifiers, app),
+        DOWN_ARROW => cursor_sequence('B', modifiers, app),
+        RIGHT_ARROW => cursor_sequence('C', modifiers, app),
+        LEFT_ARROW => cursor_sequence('D', modifiers, app),
+        HOME => cursor_sequence('H', modifiers, app),
+        END => cursor_sequence('F', modifiers, app),
         INSERT => tilde_sequence(2, modifiers),
         PAGE_UP => tilde_sequence(5, modifiers),
         PAGE_DOWN => tilde_sequence(6, modifiers),
-        F1 => function_sequence('P', 1, modifiers),
-        F2 => function_sequence('Q', 2, modifiers),
-        F3 => function_sequence('R', 3, modifiers),
-        F4 => function_sequence('S', 4, modifiers),
+        F1 => function_sequence('P', modifiers),
+        F2 => function_sequence('Q', modifiers),
+        F3 => function_sequence('R', modifiers),
+        F4 => function_sequence('S', modifiers),
         F5 => tilde_sequence(15, modifiers),
         F6 => tilde_sequence(17, modifiers),
         F7 => tilde_sequence(18, modifiers),
@@ -89,6 +109,81 @@ pub fn encode_key(text: &str, ctrl: bool, alt: bool, shift: bool, meta: bool) ->
         F12 => tilde_sequence(24, modifiers),
         _ => encode_text(text, ctrl, alt),
     }
+}
+
+/// Encode a symbolic key specification such as `"ctrl+c"`, `"G"`, `"ctrl++"`,
+/// `"shift+a"`, `"f1"`, `"up"`, `"insert"`, or `"space"`.
+pub fn encode_named_key(spec: &str, mode: KeyMode) -> Result<Vec<u8>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("key specification cannot be empty".to_owned());
+    }
+
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut rest = trimmed;
+
+    while let Some((prefix, tail)) = rest.split_once('+') {
+        if tail.is_empty() {
+            break;
+        }
+        match prefix.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" | "meta" => alt = true,
+            "shift" => shift = true,
+            _ => break,
+        }
+        rest = tail;
+    }
+
+    let key_lower = rest.to_ascii_lowercase();
+    let mapped = match key_lower.as_str() {
+        "enter" | "return" => RETURN.to_owned(),
+        "tab" => TAB.to_owned(),
+        "backtab" => BACKTAB.to_owned(),
+        "esc" | "escape" => ESCAPE.to_owned(),
+        "backspace" | "bs" => BACKSPACE.to_owned(),
+        "delete" | "del" => DELETE.to_owned(),
+        "insert" | "ins" => INSERT.to_owned(),
+        "up" | "arrowup" => UP_ARROW.to_owned(),
+        "down" | "arrowdown" => DOWN_ARROW.to_owned(),
+        "left" | "arrowleft" => LEFT_ARROW.to_owned(),
+        "right" | "arrowright" => RIGHT_ARROW.to_owned(),
+        "home" => HOME.to_owned(),
+        "end" => END.to_owned(),
+        "pageup" | "page_up" | "pgup" => PAGE_UP.to_owned(),
+        "pagedown" | "page_down" | "pgdn" => PAGE_DOWN.to_owned(),
+        "space" => " ".to_owned(),
+        "f1" => F1.to_owned(),
+        "f2" => F2.to_owned(),
+        "f3" => F3.to_owned(),
+        "f4" => F4.to_owned(),
+        "f5" => F5.to_owned(),
+        "f6" => F6.to_owned(),
+        "f7" => F7.to_owned(),
+        "f8" => F8.to_owned(),
+        "f9" => F9.to_owned(),
+        "f10" => F10.to_owned(),
+        "f11" => F11.to_owned(),
+        "f12" => F12.to_owned(),
+        _ if rest.chars().count() == 1 => {
+            let mut ch = rest.chars().next().unwrap_or(' ');
+            if shift && !ctrl && !alt && ch.is_ascii_lowercase() {
+                ch = ch.to_ascii_uppercase();
+            }
+            ch.to_string()
+        }
+        _ => {
+            return Err(format!("unsupported key spec '{spec}'"));
+        }
+    };
+
+    let bytes = encode_key_with_mode(&mapped, ctrl, alt, shift, false, mode);
+    if bytes.is_empty() {
+        return Err(format!("unsupported key spec '{spec}'"));
+    }
+    Ok(bytes)
 }
 
 /// Encode text that is not one of the known special keys.
@@ -139,9 +234,13 @@ const fn xterm_modifier(ctrl: bool, alt: bool, shift: bool) -> u8 {
     1 + (shift as u8) + (alt as u8) * 2 + (ctrl as u8) * 4
 }
 
-fn cursor_sequence(final_byte: char, modifiers: u8) -> Vec<u8> {
+fn cursor_sequence(final_byte: char, modifiers: u8, application_cursor: bool) -> Vec<u8> {
     if modifiers <= 1 {
-        format!("\x1b[{final_byte}").into_bytes()
+        if application_cursor {
+            format!("\x1bO{final_byte}").into_bytes()
+        } else {
+            format!("\x1b[{final_byte}").into_bytes()
+        }
     } else {
         format!("\x1b[1;{modifiers}{final_byte}").into_bytes()
     }
@@ -156,11 +255,11 @@ fn tilde_sequence(number: u8, modifiers: u8) -> Vec<u8> {
 }
 
 /// F1-F4 use SS3 without modifiers and CSI 1;{m} with modifiers.
-fn function_sequence(final_byte: char, number: u8, modifiers: u8) -> Vec<u8> {
+fn function_sequence(final_byte: char, modifiers: u8) -> Vec<u8> {
     if modifiers <= 1 {
         format!("\x1bO{final_byte}").into_bytes()
     } else {
-        format!("\x1b[{number};{modifiers}{final_byte}").into_bytes()
+        format!("\x1b[1;{modifiers}{final_byte}").into_bytes()
     }
 }
 
@@ -321,5 +420,63 @@ mod tests {
     fn unmapped_private_use_keys_produce_no_input() {
         assert_eq!(key("\u{F72E}"), Vec::<u8>::new());
         assert_eq!(key("\u{F731}"), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn f2_to_f4_with_modifiers_use_csi_1_prefix() {
+        assert_eq!(encode_key(F2, true, false, false, false), b"\x1b[1;5Q");
+        assert_eq!(encode_key(F3, false, true, false, false), b"\x1b[1;3R");
+        assert_eq!(encode_key(F4, false, false, true, false), b"\x1b[1;2S");
+    }
+
+    #[test]
+    fn application_cursor_mode_uses_ss3_for_unmodified_cursor_keys() {
+        let app = KeyMode {
+            application_cursor: true,
+        };
+        assert_eq!(
+            encode_key_with_mode(UP_ARROW, false, false, false, false, app),
+            b"\x1bOA"
+        );
+        assert_eq!(
+            encode_key_with_mode(HOME, false, false, false, false, app),
+            b"\x1bOH"
+        );
+        assert_eq!(
+            encode_key_with_mode(END, false, false, false, false, app),
+            b"\x1bOF"
+        );
+        // Modified arrows keep CSI 1;{m}{final} even in application cursor mode.
+        assert_eq!(
+            encode_key_with_mode(UP_ARROW, true, false, false, false, app),
+            b"\x1b[1;5A"
+        );
+    }
+
+    #[test]
+    fn named_key_preserves_case_plus_modifiers_and_fkeys() {
+        let normal = KeyMode::default();
+        let app = KeyMode {
+            application_cursor: true,
+        };
+        assert_eq!(encode_named_key("G", normal).expect("G"), b"G");
+        assert_eq!(encode_named_key("shift+a", normal).expect("shift+a"), b"A");
+        assert_eq!(encode_named_key("+", normal).expect("+"), b"+");
+        assert_eq!(encode_named_key("ctrl++", normal).expect("ctrl++"), b"+");
+        assert_eq!(encode_named_key("alt++", normal).expect("alt++"), b"\x1b+");
+        assert_eq!(encode_named_key("space", normal).expect("space"), b" ");
+        assert_eq!(
+            encode_named_key("insert", normal).expect("insert"),
+            b"\x1b[2~"
+        );
+        assert_eq!(encode_named_key("f1", normal).expect("f1"), b"\x1bOP");
+        assert_eq!(encode_named_key("f12", normal).expect("f12"), b"\x1b[24~");
+        assert_eq!(
+            encode_named_key("ctrl+f2", normal).expect("ctrl+f2"),
+            b"\x1b[1;5Q"
+        );
+        assert_eq!(encode_named_key("up", app).expect("up app"), b"\x1bOA");
+        assert!(encode_named_key("", normal).is_err());
+        assert!(encode_named_key("unknown_key", normal).is_err());
     }
 }

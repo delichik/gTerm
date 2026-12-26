@@ -1,0 +1,13 @@
+﻿[package]
+name = "yshell-gpui-poc"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+image = "=0.25.10"
+yshell-terminal = { path = "../../crates/yshell-terminal" }
+
+[workspace]

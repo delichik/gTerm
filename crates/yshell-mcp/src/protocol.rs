@@ -13,21 +13,36 @@ pub const METHOD_SESSION_INPUT: &str = "session_input";
 pub const METHOD_SESSION_OUTPUT: &str = "session_output";
 pub const METHOD_SESSION_RUN: &str = "session_run";
 pub const METHOD_SESSION_SEND_KEY: &str = "session_send_key";
+pub const METHOD_SESSION_STATUS: &str = "session_status";
+pub const METHOD_SESSION_SCROLL: &str = "session_scroll";
+pub const METHOD_SESSION_SCREENSHOT: &str = "session_screenshot";
 pub const METHOD_CONNECT_SAVED: &str = "connect_saved";
 pub const METHOD_DISCONNECT_SESSION: &str = "disconnect_session";
 pub const METHOD_DUPLICATE_SESSION: &str = "duplicate_session";
 
 /// Product boundaries shown in Settings and returned by `get_mcp_info`.
-pub const MCP_BOUNDARIES_TEXT: &str = "Can: list saved profiles and open terminal tabs; after you approve control, read/write terminals, run commands and wait for output, send keys (e.g. Ctrl+C), disconnect or duplicate tabs.\nCannot: fill passwords or accept host keys (do that in the gTerm GUI); control SFTP or tunnels; run without the GUI; let multiple agents hold control at once.";
+pub const MCP_BOUNDARIES_TEXT: &str = "Can: list saved profiles and open terminal tabs; after you approve control, read/write terminals, inspect terminal status/scrollback/screenshots, run commands and wait for output, send keys (e.g. Ctrl+C), disconnect or duplicate tabs.\nCannot: fill passwords or accept host keys (do that in the gTerm GUI); control SFTP or tunnels; run without the GUI; let multiple agents hold control at once.";
 
-/// Host-facing HTTP/SSE MCP config snippet (any MCP client).
-pub const MCP_HOST_CONFIG_SNIPPET: &str = r#"{
-  "mcpServers": {
-    "gterm": {
-      "url": "http://127.0.0.1:18765/mcp"
-    }
-  }
-}"#;
+/// Host-facing HTTP MCP client config snippet (any MCP client) for the
+/// endpoint actually configured in Settings.
+///
+/// `host` is the configured listen address (`127.0.0.1` for Local, `0.0.0.0`
+/// for LAN, mirroring `McpListenMode::bind_host`) and `port` the configured
+/// `mcp_port`. The snippet only advertises the Streamable HTTP endpoint
+/// `http://{host}:{port}/mcp`; the legacy SSE transport is served on the same
+/// host:port at `/sse`, so it follows the same values. This is display/client
+/// configuration only: it never binds, enables, or changes the listener.
+#[must_use]
+pub fn mcp_host_config_snippet(host: &str, port: u16) -> String {
+    let config = serde_json::json!({
+        "mcpServers": {
+            "gterm": {
+                "url": format!("http://{host}:{port}/mcp")
+            }
+        }
+    });
+    serde_json::to_string_pretty(&config).unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
@@ -112,6 +127,42 @@ pub enum IpcResult {
         state: String,
         blocker: String,
     },
+    SessionScroll {
+        tab_id: String,
+        top_line: usize,
+        viewport_offset: usize,
+        scrollback_lines: usize,
+        total_lines: usize,
+        rows: u16,
+    },
+    SessionScreenshotText {
+        tab_id: String,
+        format: String,
+        text: String,
+        columns: u16,
+        rows: u16,
+        cursor_column: u16,
+        cursor_row: u16,
+        cursor_visible: bool,
+        #[serde(default)]
+        cursor_in_viewport: bool,
+        alternate_screen: bool,
+    },
+    SessionScreenshotImage {
+        tab_id: String,
+        mime_type: String,
+        data_base64: String,
+        width: u32,
+        height: u32,
+        columns: u16,
+        rows: u16,
+        cursor_column: u16,
+        cursor_row: u16,
+        cursor_visible: bool,
+        #[serde(default)]
+        cursor_in_viewport: bool,
+        alternate_screen: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +191,30 @@ pub struct ConnectedSessionInfo {
     pub kind: String,
     /// `none` | `password` | `host_key` | `connecting` | `disconnected` | `failed`
     pub blocker: String,
+    #[serde(default)]
+    pub columns: u16,
+    #[serde(default)]
+    pub rows: u16,
+    #[serde(default)]
+    pub cursor_column: u16,
+    #[serde(default)]
+    pub cursor_row: u16,
+    #[serde(default)]
+    pub cursor_visible: bool,
+    #[serde(default)]
+    pub cursor_in_viewport: bool,
+    #[serde(default)]
+    pub top_line: usize,
+    #[serde(default)]
+    pub viewport_offset: usize,
+    #[serde(default)]
+    pub scrollback_lines: usize,
+    #[serde(default)]
+    pub total_lines: usize,
+    #[serde(default)]
+    pub alternate_screen: bool,
+    #[serde(default)]
+    pub application_cursor: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +224,7 @@ pub enum OutputMode {
     LastLine,
     LastN,
     Visible,
+    Viewport,
 }
 
 impl OutputMode {
@@ -158,6 +234,7 @@ impl OutputMode {
             "last_line" => Some(Self::LastLine),
             "last_n" => Some(Self::LastN),
             "visible" => Some(Self::Visible),
+            "viewport" => Some(Self::Viewport),
             _ => None,
         }
     }
@@ -169,6 +246,49 @@ impl OutputMode {
             Self::LastLine => "last_line",
             Self::LastN => "last_n",
             Self::Visible => "visible",
+            Self::Viewport => "viewport",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_config_snippet_default_shape_and_local_url() {
+        let snippet = mcp_host_config_snippet("127.0.0.1", 18765);
+        // Same pretty-printed shape the Settings block historically showed.
+        assert_eq!(
+            snippet,
+            "{\n  \"mcpServers\": {\n    \"gterm\": {\n      \"url\": \"http://127.0.0.1:18765/mcp\"\n    }\n  }\n}"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&snippet).expect("snippet is valid JSON");
+        assert_eq!(
+            parsed["mcpServers"]["gterm"]["url"],
+            "http://127.0.0.1:18765/mcp"
+        );
+    }
+
+    #[test]
+    fn host_config_snippet_tracks_configured_port_and_lan_bind_host() {
+        let local: serde_json::Value =
+            serde_json::from_str(&mcp_host_config_snippet("127.0.0.1", 20123))
+                .expect("local snippet is valid JSON");
+        assert_eq!(
+            local["mcpServers"]["gterm"]["url"],
+            "http://127.0.0.1:20123/mcp"
+        );
+
+        let lan = mcp_host_config_snippet("0.0.0.0", 20124);
+        assert!(lan.contains("http://0.0.0.0:20124/mcp"));
+        assert!(!lan.contains("18765"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&lan).expect("LAN snippet is valid JSON");
+        assert_eq!(
+            parsed["mcpServers"]["gterm"]["url"],
+            "http://0.0.0.0:20124/mcp"
+        );
     }
 }

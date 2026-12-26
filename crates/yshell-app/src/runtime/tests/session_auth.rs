@@ -709,6 +709,7 @@ fn saved_session_managed_key_resolves_material_and_stored_passphrase() {
         fingerprint: "SHA256:test".to_owned(),
         public_key: String::new(),
         secret_ref: material_ref.to_owned(),
+        passphrase_secret_ref: None,
         comment: None,
     });
     document.auth_profiles.insert(

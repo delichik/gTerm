@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, fs, path::Path, sync::atomic::AtomicBool};
 use crate::error::{SftpError, SftpErrorKind, SftpResult};
 use crate::fs_entry::{DirectoryListing, FsEntry, FsEntryKind};
 use crate::real::RealSftpBackend;
-use crate::tree::{BatchOpResult, TransferProgress, TreeTransferOptions, TreeTransferReport};
+use crate::tree::{
+    BatchOpResult, TransferProgress, TreeResumeState, TreeRun, TreeTransferOptions,
+    TreeTransferReport,
+};
 
 pub trait SftpBackend {
     fn list_dir(&self, path: &str) -> SftpResult<DirectoryListing>;
@@ -89,6 +92,14 @@ impl SftpClient<RealSftpBackend> {
             backend: RealSftpBackend::with_transport(transport),
         }
     }
+
+    /// Best-effort removal of crash-orphaned staging siblings
+    /// (`.yshell-part-*` / `.yshell-bak-*` / `.yshell-stage-*`) in `dir`.
+    /// Active jobs' staging files and fresh files within the orphan grace
+    /// period are never touched. Returns how many entries were removed.
+    pub fn sweep_staged_orphans(&self, dir: &str) -> SftpResult<usize> {
+        self.backend.sweep_staged_orphans(dir)
+    }
 }
 
 impl<B> SftpClient<B>
@@ -97,6 +108,21 @@ where
 {
     pub fn with_backend(backend: B) -> Self {
         Self { backend }
+    }
+
+    /// Test/diagnostic access to the wrapped backend.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Unwraps the backend (used by tests that pause the gate from inside a
+    /// backend operation and then re-run on the same state).
+    pub fn into_backend(self) -> B {
+        self.backend
     }
 
     pub fn list_dir(&self, path: &str) -> SftpResult<DirectoryListing> {
@@ -157,6 +183,52 @@ where
     ) -> SftpResult<TreeTransferReport> {
         self.backend
             .download_tree(remote_root, local_root, options, progress, cancel)
+    }
+
+    /// Upload a tree, optionally continuing a paused attempt. Returns the tree
+    /// run including whether it parked again and the state for the next
+    /// resume. The plain [`Self::upload_tree`] is exactly this with no resume
+    /// state, returning only the report.
+    pub fn upload_tree_run(
+        &mut self,
+        local_root: &Path,
+        remote_root: &str,
+        options: TreeTransferOptions,
+        progress: &mut dyn FnMut(TransferProgress),
+        cancel: &AtomicBool,
+        resume: Option<&TreeResumeState>,
+    ) -> SftpResult<TreeRun> {
+        crate::tree::upload_tree_run(
+            &mut self.backend,
+            local_root,
+            remote_root,
+            options,
+            progress,
+            cancel,
+            resume,
+        )
+    }
+
+    /// Download a tree, optionally continuing a paused attempt (see
+    /// [`Self::upload_tree_run`]).
+    pub fn download_tree_run(
+        &mut self,
+        remote_root: &str,
+        local_root: &Path,
+        options: TreeTransferOptions,
+        progress: &mut dyn FnMut(TransferProgress),
+        cancel: &AtomicBool,
+        resume: Option<&TreeResumeState>,
+    ) -> SftpResult<TreeRun> {
+        crate::tree::download_tree_run(
+            &mut self.backend,
+            remote_root,
+            local_root,
+            options,
+            progress,
+            cancel,
+            resume,
+        )
     }
 
     pub fn delete_many(&mut self, paths: &[String]) -> Vec<BatchOpResult> {
@@ -351,6 +423,29 @@ impl SftpBackend for InMemorySftpBackend {
         self.entries.insert(to.to_owned(), entry);
         if let Some(contents) = contents {
             self.contents.insert(to.to_owned(), contents);
+        }
+        // Renaming a directory moves its whole subtree, like a real SFTP
+        // server does. Without this the fake backend would strand descendants
+        // under the old prefix (the staged-tree swap renames directories).
+        let prefix = format!("{}/", from.trim_end_matches('/'));
+        let child_keys: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|candidate| candidate.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for old_path in child_keys {
+            let Some(mut child) = self.entries.remove(&old_path) else {
+                continue;
+            };
+            let suffix = &old_path[prefix.len()..];
+            let new_path = format!("{}/{}", to.trim_end_matches('/'), suffix);
+            child.path = new_path.clone();
+            child.name = suffix.rsplit('/').next().unwrap_or(suffix).to_owned();
+            self.entries.insert(new_path.clone(), child);
+            if let Some(contents) = self.contents.remove(&old_path) {
+                self.contents.insert(new_path, contents);
+            }
         }
         Ok(())
     }

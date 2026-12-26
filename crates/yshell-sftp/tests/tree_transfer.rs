@@ -139,8 +139,9 @@ fn upload_tree_transfers_nested_tree_and_reports_progress() {
 
 #[test]
 fn upload_tree_overwrite_skip_ask_and_rename_policies() {
-    // Overwrite: replace the file, merge `sub`, replace the file blocking the
-    // `blocked` directory.
+    // Overwrite: replace the whole destination tree atomically. The old tree
+    // (including files absent from the source, and the file blocking the
+    // `blocked` directory) is swapped out for the complete new tree.
     let temp = TempDir::new().expect("tempdir");
     let local = seeded_upload_local(&temp);
     let mut client = seeded_upload_client();
@@ -160,9 +161,15 @@ fn upload_tree_overwrite_skip_ask_and_rename_policies() {
     assert_eq!(report.bytes_transferred, 15);
     assert!(report.failed.is_empty());
     assert_eq!(download_text(&client, "/dest/a.txt"), "new-a");
-    assert_eq!(download_text(&client, "/dest/sub/keep.txt"), "keep");
     assert_eq!(download_text(&client, "/dest/sub/b.txt"), "new-b");
     assert_eq!(download_text(&client, "/dest/blocked/y.txt"), "new-y");
+    assert!(
+        client
+            .entry_kind("/dest/sub/keep.txt")
+            .expect("stat old-only file")
+            .is_none(),
+        "whole-tree overwrite replaces the old destination, it does not merge"
+    );
 
     // Skip: existing files are untouched, the conflicting directory subtree is
     // skipped instead of failing.
@@ -801,6 +808,435 @@ fn tree_transfer_rejects_renaming_the_transfer_root() {
         fs::read_to_string(&out).expect("read blocking root"),
         "file"
     );
+}
+
+fn staging_entries_at(client: &SftpClient, dir: &str) -> Vec<String> {
+    client
+        .list_dir(dir)
+        .map(|listing| {
+            listing
+                .entries
+                .into_iter()
+                .filter(|entry| entry.name.contains(".yshell-"))
+                .map(|entry| entry.name)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn paused_before_scan_parks_without_creating_anything() {
+    let temp = TempDir::new().expect("tempdir");
+    let local = temp.path().join("src");
+    write_file(&local, "a.txt", "aaaaa");
+    let mut client = in_memory_client();
+    client.mkdir("/src").expect("mkdir /src");
+    upload_text(&mut client, "/src/a.txt", "remote");
+    let cancel = AtomicBool::new(false);
+    let mut progress = |_event: TransferProgress| {};
+
+    // Pause before the local scan: the upload parks at the scan checkpoint.
+    let gate = std::sync::Arc::new(yshell_sftp::TransferGate::new());
+    gate.pause();
+    let run = yshell_sftp::transfer_gate::with_active_gate(std::sync::Arc::clone(&gate), || {
+        client
+            .upload_tree_run(
+                &local,
+                "/new-dest",
+                options(OverwritePolicy::Overwrite, false),
+                &mut progress,
+                &cancel,
+                None,
+            )
+            .expect("paused upload run")
+    });
+    assert!(run.parked, "{run:?}");
+    assert_eq!(run.report.completed, 0);
+    assert_eq!(run.report.bytes_transferred, 0);
+    assert!(
+        client.entry_kind("/new-dest").expect("stat").is_none(),
+        "nothing was created before the pause checkpoint"
+    );
+
+    // Pause before the remote scan: the download parks without creating the
+    // local destination directory.
+    let out = temp.path().join("out");
+    let gate = std::sync::Arc::new(yshell_sftp::TransferGate::new());
+    gate.pause();
+    let run = yshell_sftp::transfer_gate::with_active_gate(std::sync::Arc::clone(&gate), || {
+        client
+            .download_tree_run(
+                "/src",
+                &out,
+                options(OverwritePolicy::Overwrite, false),
+                &mut progress,
+                &cancel,
+                None,
+            )
+            .expect("paused download run")
+    });
+    assert!(run.parked, "{run:?}");
+    assert_eq!(run.report.completed, 0);
+    assert!(!out.exists(), "local destination must stay untouched");
+
+    // Resuming from the scan-paused state completes normally.
+    let gate = std::sync::Arc::new(yshell_sftp::TransferGate::new());
+    let run = yshell_sftp::transfer_gate::with_active_gate(std::sync::Arc::clone(&gate), || {
+        client
+            .download_tree_run(
+                "/src",
+                &out,
+                options(OverwritePolicy::Overwrite, false),
+                &mut progress,
+                &cancel,
+                Some(&run.resume),
+            )
+            .expect("resumed download run")
+    });
+    assert!(!run.parked, "{run:?}");
+    assert_eq!(run.report.bytes_transferred, 6);
+    assert_eq!(fs::read_to_string(out.join("a.txt")).expect("a"), "remote");
+}
+
+#[test]
+fn overwrite_upload_replaces_existing_tree_atomically_without_staging_leftovers() {
+    let temp = TempDir::new().expect("tempdir");
+    let local = temp.path().join("src");
+    write_file(&local, "a.txt", "new-a");
+    write_file(&local, "sub/b.txt", "new-b");
+    let mut client = in_memory_client();
+    client.mkdir("/dest").expect("mkdir /dest");
+    upload_text(&mut client, "/dest/a.txt", "old-a");
+    upload_text(&mut client, "/dest/oldonly.txt", "old-only");
+    client.mkdir("/dest/old").expect("mkdir /dest/old");
+    upload_text(&mut client, "/dest/old/stale.txt", "stale");
+
+    let cancel = AtomicBool::new(false);
+    let mut events: Vec<TransferProgress> = Vec::new();
+    let mut progress = |event: TransferProgress| events.push(event);
+    let report = client
+        .upload_tree(
+            &local,
+            "/dest",
+            options(OverwritePolicy::Overwrite, false),
+            &mut progress,
+            &cancel,
+        )
+        .expect("upload tree");
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(report.completed, 4); // root + a.txt + sub + b.txt
+    assert_eq!(report.bytes_transferred, 10);
+    assert_eq!(download_text(&client, "/dest/a.txt"), "new-a");
+    assert_eq!(download_text(&client, "/dest/sub/b.txt"), "new-b");
+    assert!(
+        client
+            .entry_kind("/dest/oldonly.txt")
+            .expect("stat")
+            .is_none(),
+        "the old tree is replaced as a whole"
+    );
+    assert!(client.entry_kind("/dest/old").expect("stat").is_none());
+    assert!(
+        staging_entries_at(&client, "/").is_empty(),
+        "staging/backup siblings are gone after the swap"
+    );
+    // Paths reported to the UI are the logical destination, never the stage.
+    assert!(events
+        .iter()
+        .all(|event| !event.path.contains(".yshell-stage-")));
+    assert!(events.iter().any(|event| event.path == "/dest/sub/b.txt"));
+    assert_eq!(events.last().expect("last").bytes_done, 10);
+}
+
+#[test]
+fn failed_staged_overwrite_keeps_the_existing_tree_and_discards_the_stage() {
+    let temp = TempDir::new().expect("tempdir");
+    let local = temp.path().join("src");
+    write_file(&local, "a.txt", "aaaaa");
+    write_file(&local, "b.txt", "bbbbb");
+    let mut client = in_memory_client();
+    client.mkdir("/dest").expect("mkdir /dest");
+    upload_text(&mut client, "/dest/old.txt", "old");
+
+    let cancel = AtomicBool::new(false);
+    let mut removed = false;
+    let mut progress = |event: TransferProgress| {
+        // Remove the second source after the first staged upload succeeded, so
+        // b.txt fails while a.txt is already written into the staging tree.
+        if !removed && event.kind == TransferItemKind::File && event.bytes_done > 0 {
+            removed = true;
+            fs::remove_file(local.join("b.txt")).expect("remove second source");
+        }
+    };
+    let report = client
+        .upload_tree(
+            &local,
+            "/dest",
+            options(OverwritePolicy::Overwrite, false),
+            &mut progress,
+            &cancel,
+        )
+        .expect("upload tree");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(
+        report.failed[0].0.ends_with("/b.txt"),
+        "{:?}",
+        report.failed
+    );
+    assert!(
+        !report.failed[0].0.contains(".yshell-stage-"),
+        "failure path is reported against the logical destination"
+    );
+    assert_eq!(report.completed, 0, "nothing was committed");
+    assert_eq!(report.bytes_transferred, 0);
+    // The existing destination is untouched and the staging tree is gone.
+    assert_eq!(download_text(&client, "/dest/old.txt"), "old");
+    assert!(client.entry_kind("/dest/a.txt").expect("stat").is_none());
+    assert!(
+        staging_entries_at(&client, "/").is_empty(),
+        "{:?}",
+        staging_entries_at(&client, "/")
+    );
+}
+
+#[test]
+fn paused_staged_overwrite_keeps_old_tree_and_resumes_to_one_atomic_swap() {
+    let temp = TempDir::new().expect("tempdir");
+    let local = temp.path().join("src");
+    write_file(&local, "a.txt", "new-a");
+    write_file(&local, "b.txt", "new-b");
+    let mut client = in_memory_client();
+    client.mkdir("/dest").expect("mkdir /dest");
+    upload_text(&mut client, "/dest/a.txt", "old-a");
+    upload_text(&mut client, "/dest/old.txt", "old-only");
+
+    let cancel = AtomicBool::new(false);
+    let gate = std::sync::Arc::new(yshell_sftp::TransferGate::new());
+    gate.set_key(Some("job-7".to_owned()));
+    let mut progress = |event: TransferProgress| {
+        // Pause as soon as the first file was written into the stage.
+        if event.kind == TransferItemKind::File && event.bytes_done > 0 {
+            gate.pause();
+        }
+    };
+    let run = yshell_sftp::transfer_gate::with_active_gate(std::sync::Arc::clone(&gate), || {
+        client
+            .upload_tree_run(
+                &local,
+                "/dest",
+                options(OverwritePolicy::Overwrite, false),
+                &mut progress,
+                &cancel,
+                None,
+            )
+            .expect("first staged run")
+    });
+    assert!(run.parked, "pause after the first item parks the run");
+    assert_eq!(run.report.completed, 2); // staged root + a.txt
+    let stage_root = run
+        .resume
+        .staged_root
+        .clone()
+        .expect("staged root recorded for resume");
+    assert_eq!(stage_root, "/dest.yshell-stage-job-7");
+    assert!(
+        run.resume.part_paths.contains(&stage_root),
+        "parked cancel cleanup knows the staged tree"
+    );
+    // Old destination is fully intact until the swap; the new content only
+    // exists in the staging sibling.
+    assert_eq!(download_text(&client, "/dest/a.txt"), "old-a");
+    assert_eq!(download_text(&client, "/dest/old.txt"), "old-only");
+    assert_eq!(
+        download_text(&client, "/dest.yshell-stage-job-7/a.txt"),
+        "new-a"
+    );
+    assert!(
+        client.entry_kind("/dest/b.txt").expect("stat").is_none(),
+        "nothing was committed to the destination yet"
+    );
+
+    // Resume: the old tree is swapped out in one commit.
+    let gate2 = std::sync::Arc::new(yshell_sftp::TransferGate::new());
+    gate2.set_key(Some("job-7".to_owned()));
+    let mut events: Vec<TransferProgress> = Vec::new();
+    let mut resumed_progress = |event: TransferProgress| events.push(event);
+    let run = yshell_sftp::transfer_gate::with_active_gate(std::sync::Arc::clone(&gate2), || {
+        client
+            .upload_tree_run(
+                &local,
+                "/dest",
+                options(OverwritePolicy::Overwrite, false),
+                &mut resumed_progress,
+                &cancel,
+                Some(&run.resume),
+            )
+            .expect("resumed staged run")
+    });
+    assert!(!run.parked, "{run:?}");
+    assert!(run.report.failed.is_empty(), "{:?}", run.report);
+    assert_eq!(
+        run.report.completed, 3,
+        "counts merge without double counting"
+    );
+    assert_eq!(run.report.bytes_transferred, 10);
+    assert_eq!(download_text(&client, "/dest/a.txt"), "new-a");
+    assert_eq!(download_text(&client, "/dest/b.txt"), "new-b");
+    assert!(
+        client.entry_kind("/dest/old.txt").expect("stat").is_none(),
+        "old-only file was removed by the whole-tree swap"
+    );
+    assert!(staging_entries_at(&client, "/").is_empty());
+    assert!(events
+        .iter()
+        .all(|event| !event.path.contains(".yshell-stage-")));
+}
+
+#[test]
+fn overwrite_download_replaces_local_tree_atomically_and_keeps_it_on_failure() {
+    let temp = TempDir::new().expect("tempdir");
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).expect("create out");
+    fs::write(out.join("old.txt"), "old-only").expect("old local file");
+    fs::write(out.join("a.txt"), "A-old").expect("old a");
+    let mut client = in_memory_client();
+    client.mkdir("/src").expect("mkdir /src");
+    upload_text(&mut client, "/src/a.txt", "A-new");
+    client.mkdir("/src/sub").expect("mkdir /src/sub");
+    upload_text(&mut client, "/src/sub/b.txt", "B");
+
+    let cancel = AtomicBool::new(false);
+    let mut progress = |_event: TransferProgress| {};
+    let report = client
+        .download_tree(
+            "/src",
+            &out,
+            options(OverwritePolicy::Overwrite, false),
+            &mut progress,
+            &cancel,
+        )
+        .expect("download tree");
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(report.completed, 4);
+    assert_eq!(fs::read_to_string(out.join("a.txt")).expect("a"), "A-new");
+    assert_eq!(fs::read_to_string(out.join("sub/b.txt")).expect("b"), "B");
+    assert!(!out.join("old.txt").exists(), "old tree was replaced");
+    let leftovers: Vec<String> = fs::read_dir(temp.path())
+        .expect("read temp")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".yshell-"))
+        .collect();
+    assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
+
+    // Failure case: the bad remote file fails, the existing local tree stays
+    // untouched and the staging directory is removed.
+    let out2 = temp.path().join("out2");
+    fs::create_dir_all(&out2).expect("create out2");
+    fs::write(out2.join("precious.txt"), "keep me").expect("precious");
+    let mut bad_client = in_memory_client();
+    bad_client.mkdir("/bad").expect("mkdir /bad");
+    upload_text(&mut bad_client, "/bad/ok.txt", "ok");
+    bad_client
+        .backend_mut()
+        .insert(FsEntry::file("/bad/missing.txt", 4));
+    let report = bad_client
+        .download_tree(
+            "/bad",
+            &out2,
+            options(OverwritePolicy::Overwrite, false),
+            &mut progress,
+            &cancel,
+        )
+        .expect("download tree with failure");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.completed, 0, "nothing was committed");
+    assert_eq!(
+        fs::read_to_string(out2.join("precious.txt")).expect("precious"),
+        "keep me"
+    );
+    assert!(!out2.join("ok.txt").exists());
+    let leftovers: Vec<String> = fs::read_dir(temp.path())
+        .expect("read temp")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".yshell-"))
+        .collect();
+    assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
+}
+
+#[test]
+fn paused_staged_download_keeps_local_tree_and_resumes() {
+    let temp = TempDir::new().expect("tempdir");
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).expect("create out");
+    fs::write(out.join("old.txt"), "old-only").expect("old local file");
+    let mut client = in_memory_client();
+    client.mkdir("/src").expect("mkdir /src");
+    upload_text(&mut client, "/src/a.txt", "AAAA");
+    upload_text(&mut client, "/src/b.txt", "BBBB");
+    let cancel = AtomicBool::new(false);
+    let gate = std::sync::Arc::new(yshell_sftp::TransferGate::new());
+    gate.set_key(Some("job-9".to_owned()));
+    let mut progress = |event: TransferProgress| {
+        if event.kind == TransferItemKind::File && event.bytes_done > 0 {
+            gate.pause();
+        }
+    };
+    let run = yshell_sftp::transfer_gate::with_active_gate(std::sync::Arc::clone(&gate), || {
+        client
+            .download_tree_run(
+                "/src",
+                &out,
+                options(OverwritePolicy::Overwrite, false),
+                &mut progress,
+                &cancel,
+                None,
+            )
+            .expect("first staged download")
+    });
+    assert!(run.parked);
+    let stage_root = run.resume.staged_root.clone().expect("staged root");
+    assert!(
+        run.resume.part_paths.contains(&stage_root),
+        "parked cancel cleanup knows the staged tree"
+    );
+    // Old local tree is intact; new content lives only in the staged sibling.
+    assert_eq!(
+        fs::read_to_string(out.join("old.txt")).expect("old"),
+        "old-only"
+    );
+    assert!(!out.join("a.txt").exists());
+    assert!(Path::new(&stage_root).join("a.txt").exists());
+
+    let gate2 = std::sync::Arc::new(yshell_sftp::TransferGate::new());
+    gate2.set_key(Some("job-9".to_owned()));
+    let mut resumed_progress = |_event: TransferProgress| {};
+    let run = yshell_sftp::transfer_gate::with_active_gate(std::sync::Arc::clone(&gate2), || {
+        client
+            .download_tree_run(
+                "/src",
+                &out,
+                options(OverwritePolicy::Overwrite, false),
+                &mut resumed_progress,
+                &cancel,
+                Some(&run.resume),
+            )
+            .expect("resumed staged download")
+    });
+    assert!(!run.parked, "{run:?}");
+    assert!(run.report.failed.is_empty(), "{:?}", run.report);
+    assert_eq!(run.report.completed, 3);
+    assert_eq!(fs::read_to_string(out.join("a.txt")).expect("a"), "AAAA");
+    assert_eq!(fs::read_to_string(out.join("b.txt")).expect("b"), "BBBB");
+    assert!(!out.join("old.txt").exists());
+    let leftovers: Vec<String> = fs::read_dir(temp.path())
+        .expect("read temp")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".yshell-"))
+        .collect();
+    assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
 }
 
 #[test]

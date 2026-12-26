@@ -331,9 +331,17 @@ fn batch_close_skips_already_closed_tabs_in_stable_order() {
     let confirmed = runtime
         .confirm_close_tabs_with(false)
         .expect("confirm batch");
-    assert_eq!(confirmed.tab_count, 0);
-    // TAB-6：零标签不再强制显示 QC；覆盖层保持关闭（D1）。
-    assert!(!confirmed.quick_connect_visible);
+    // Close All Tabs keeps the window open by opening one fresh New Tab when
+    // the window empties (6fd7093); the three remaining targets were closed.
+    assert_eq!(confirmed.tab_count, 1);
+    assert!(runtime.tabs[0].is_new_tab(), "Close All reopens a New Tab");
+    assert!(
+        !tabs.contains(&runtime.tabs[0].tab_id),
+        "the reopened New Tab is not one of the closed targets"
+    );
+    // The reopened New Tab is a Quick Connect page, so the workspace shows it
+    // instead of leaving an empty window behind.
+    assert!(confirmed.quick_connect_visible);
     assert_eq!(confirmed.status_text, "Closed 3 tab(s).");
     assert_tab_invariants(&runtime);
 }
@@ -445,7 +453,9 @@ fn disabled_batch_close_reports_disconnected_connections() {
         .request_close_tabs(CLOSE_SCOPE_ALL)
         .expect("close all");
     assert!(!closed.close_tabs_confirm_visible);
-    assert_eq!(closed.tab_count, 0);
+    // Close All Tabs reopens a fresh New Tab instead of leaving an empty window.
+    assert_eq!(closed.tab_count, 1);
+    assert!(runtime.tabs[0].is_new_tab(), "Close All reopens a New Tab");
     assert!(
         closed
             .status_text
@@ -470,7 +480,9 @@ fn dont_ask_again_disables_close_confirmation_and_persists() {
     let confirmed = runtime
         .confirm_close_tabs_with(true)
         .expect("confirm with dont-ask-again");
-    assert_eq!(confirmed.tab_count, 0);
+    // Close All Tabs reopens a fresh New Tab instead of leaving an empty window.
+    assert_eq!(confirmed.tab_count, 1);
+    assert!(runtime.tabs[0].is_new_tab(), "Close All reopens a New Tab");
     assert!(!runtime.confirm_close_session_enabled());
 
     let persisted = ConfigStore::new(temp.path())
@@ -561,7 +573,8 @@ fn background_output_updates_grid_and_background_close_refreshes_tabs() {
         .visible_text()
         .contains("bg-only"));
 
-    // 后台 shell 关闭：状态落到 disconnected，标签条投影需要刷新。
+    // 后台 shell 关闭：测试壳的断开路径让 poll 返回错误，运行时把 poll 错误
+    // 归类为 failed（带原因）；标签条投影必须随之刷新。
     runtime
         .sessions
         .get_mut(&background_session)
@@ -575,7 +588,7 @@ fn background_output_updates_grid_and_background_close_refreshes_tabs() {
         .poll_all_terminal_outputs()
         .expect("state poll")
         .expect("background state change must refresh the projection");
-    assert_eq!(projection.tabs[0].state_text, "disconnected");
+    assert_eq!(projection.tabs[0].state_text, "failed");
     assert!(!projection.tabs[0].connected);
     assert!(projection.tab_has_disconnected);
     // 活动标签不受影响。
@@ -704,19 +717,41 @@ fn opening_a_saved_session_keeps_a_live_tab_and_opens_another() {
 }
 
 #[test]
-fn opening_a_saved_session_never_consumes_the_quick_connect_page() {
+fn opening_a_saved_session_reuses_the_quick_connect_page_unless_new_tab_is_requested() {
     let temp = tempdir().expect("tempdir");
     let mut runtime = tab_runtime(temp.path(), 2);
-    // 快速连接页（New Tab）是带输入框的工作区：连接已保存会话不能把它顶掉。
+    // b81ef1b：普通打开会就地复用活动的 New Tab / 快速连接页，避免每次连接
+    // 都多出一个空闲标签（与 Quick Connect 提交一致）。
     let quick_connect_tab = runtime.open_new_tab().active_tab_id.clone();
-
     let projection = runtime.open_saved_session("saved-0").expect("open saved");
-    assert_eq!(runtime.tabs.len(), 2, "the quick connect page is kept");
+    assert_eq!(
+        runtime.tabs.len(),
+        1,
+        "the quick connect page is converted in place"
+    );
+    assert_eq!(projection.active_tab_id, quick_connect_tab);
+    assert!(
+        runtime.tabs[0].session_id().is_some() && !runtime.tabs[0].is_new_tab(),
+        "the reused tab now hosts the saved session"
+    );
+    assert_tab_invariants(&runtime);
+
+    // 会话树的 “Open in New Tab” 走单独入口：始终新开标签，保留快速连接页
+    // （sessions.rs 的 open_saved_session_in_new_tab）。
+    let kept_quick_connect_tab = runtime.open_new_tab().active_tab_id.clone();
+    let projection = runtime
+        .open_saved_session_in_new_tab("saved-1")
+        .expect("open saved in new tab");
+    assert_eq!(
+        runtime.tabs.len(),
+        3,
+        "Open in New Tab adds a tab and keeps the quick connect page"
+    );
     assert!(runtime
         .tabs
         .iter()
-        .any(|tab| tab.tab_id == quick_connect_tab));
-    assert_ne!(projection.active_tab_id, quick_connect_tab);
+        .any(|tab| tab.tab_id == kept_quick_connect_tab && tab.is_new_tab()));
+    assert_ne!(projection.active_tab_id, kept_quick_connect_tab);
     assert_tab_invariants(&runtime);
 }
 
@@ -967,5 +1002,177 @@ fn move_last_tab_out_of_pane_auto_unsplits() {
         .move_tab_to_pane(&second_tab, pane0)
         .expect("move last tab");
     assert!(!after.workspace_split.active);
+    assert_tab_invariants(&runtime);
+}
+
+/// Stage F（Q7）：3 个分屏叶各自捕获自己的真实终端快照。
+///
+/// 三叶分别属于不同 session、各自写入不同 marker；`capture_pane_terminal_snapshot`
+/// 必须按 pane id 返回该叶自己 session 的网格（互不共用），叶投影的
+/// `terminal_frame_id` 必须等于该叶 session 的 frame；只给第一叶追加输出时，
+/// 只有第一叶的 frame 前进，其余两叶的 frame/文本保持不变。
+#[test]
+fn three_split_leaves_capture_three_own_terminal_snapshots() {
+    use crate::host::shell_ipc::capture_pane_terminal_snapshot;
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 3);
+    let first_tab = open_saved_tab(&mut runtime, "saved-0");
+    let second_tab = open_saved_tab(&mut runtime, "saved-1");
+    let third_tab = open_saved_tab(&mut runtime, "saved-2");
+    runtime
+        .place_tab_split(&second_tab, 0, "right")
+        .expect("initial split");
+    let target = runtime
+        .projection()
+        .workspace_split
+        .leaves
+        .iter()
+        .find(|leaf| leaf.tabs.iter().any(|tab| tab.id == first_tab))
+        .map(|leaf| leaf.pane_id as u64)
+        .expect("first leaf");
+    let projection = runtime
+        .place_tab_split(&third_tab, target, "up")
+        .expect("nested split");
+    assert_eq!(projection.workspace_split.leaves.len(), 3);
+    assert_eq!(projection.workspace_split.pane_count, 3);
+
+    let markers = ["LEAF-ALPHA-7Q", "LEAF-BRAVO-7Q", "LEAF-CHARLIE-7Q"];
+    let mut expected: Vec<(u64, String, &'static str)> = Vec::new();
+    for (index, leaf) in projection.workspace_split.leaves.iter().enumerate() {
+        let tab = runtime
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == leaf.tab_id)
+            .unwrap_or_else(|| panic!("leaf {} active tab `{}` exists", leaf.pane_id, leaf.tab_id));
+        assert_eq!(tab.kind.mode_text(), "terminal");
+        let session = tab.session_id().expect("terminal leaf session").to_owned();
+        expected.push((
+            u64::try_from(leaf.pane_id).expect("pane id"),
+            session,
+            markers[index],
+        ));
+    }
+    assert_eq!(
+        expected
+            .iter()
+            .map(|(_, session, _)| session.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3,
+        "three leaves must belong to three distinct sessions"
+    );
+
+    for (_, session, marker) in &expected {
+        queue_shell_output(&mut runtime, session, marker);
+    }
+    runtime
+        .poll_all_terminal_outputs()
+        .expect("poll output")
+        .expect("output marks projection dirty");
+    let projection = runtime.projection();
+    assert_eq!(projection.workspace_split.leaves.len(), 3);
+
+    let mut first_frames: Vec<u64> = Vec::new();
+    for (index, (pane_id, session, marker)) in expected.iter().enumerate() {
+        let leaf = projection
+            .workspace_split
+            .leaves
+            .iter()
+            .find(|leaf| u64::try_from(leaf.pane_id).ok() == Some(*pane_id))
+            .expect("leaf in projection");
+        let snapshot = capture_pane_terminal_snapshot(&runtime, 0, *pane_id)
+            .unwrap_or_else(|| panic!("leaf {pane_id} must capture a real snapshot"));
+        assert_eq!(&snapshot.session_key, session);
+        assert_eq!(
+            snapshot.frame_id, leaf.terminal_frame_id,
+            "leaf {pane_id} projection terminal_frame_id must be its own session frame"
+        );
+        let text: String = snapshot
+            .cells
+            .iter()
+            .map(|cell| cell.grapheme.as_str())
+            .collect();
+        assert!(
+            text.contains(marker),
+            "leaf {pane_id} snapshot must carry its own marker {marker}; got {text:?}"
+        );
+        for (other_index, (_, _, other_marker)) in expected.iter().enumerate() {
+            if other_index != index {
+                assert!(
+                    !text.contains(other_marker),
+                    "leaf {pane_id} snapshot must not contain another leaf's marker {other_marker}"
+                );
+            }
+        }
+        first_frames.push(snapshot.frame_id);
+    }
+    assert!(
+        capture_pane_terminal_snapshot(&runtime, 0, 9_999).is_none(),
+        "an unknown pane id has no snapshot"
+    );
+
+    // Only leaf 0 receives more output: its frame advances and shows the new
+    // text, while leaves 1 and 2 keep their own frame and markers.
+    let mut alpha_frame = first_frames[0];
+    for _ in 0..8 {
+        queue_shell_output(&mut runtime, &expected[0].1, "ALPHA-EXTRA");
+        runtime
+            .poll_all_terminal_outputs()
+            .expect("poll alpha output");
+        let snapshot =
+            capture_pane_terminal_snapshot(&runtime, 0, expected[0].0).expect("alpha snapshot");
+        alpha_frame = snapshot.frame_id;
+        if alpha_frame != first_frames[1] && alpha_frame != first_frames[2] {
+            break;
+        }
+    }
+    assert_ne!(
+        alpha_frame, first_frames[0],
+        "output on leaf 0 must advance its own frame"
+    );
+    assert_ne!(
+        alpha_frame, first_frames[1],
+        "leaf 0's frame must be distinct from leaf 1's unchanged frame"
+    );
+    assert_ne!(
+        alpha_frame, first_frames[2],
+        "leaf 0's frame must be distinct from leaf 2's unchanged frame"
+    );
+    let alpha = capture_pane_terminal_snapshot(&runtime, 0, expected[0].0).expect("alpha snapshot");
+    let alpha_text: String = alpha
+        .cells
+        .iter()
+        .map(|cell| cell.grapheme.as_str())
+        .collect();
+    assert!(alpha_text.contains("ALPHA-EXTRA"));
+    for (pane_id, session, marker) in &expected[1..] {
+        let snapshot = capture_pane_terminal_snapshot(&runtime, 0, *pane_id)
+            .unwrap_or_else(|| panic!("leaf {pane_id} snapshot"));
+        assert_eq!(&snapshot.session_key, session);
+        let text: String = snapshot
+            .cells
+            .iter()
+            .map(|cell| cell.grapheme.as_str())
+            .collect();
+        assert!(text.contains(marker));
+        assert!(!text.contains("ALPHA-EXTRA"));
+    }
+    let projection = runtime.projection();
+    for (pane_id, _, _) in &expected[1..] {
+        let leaf = projection
+            .workspace_split
+            .leaves
+            .iter()
+            .find(|leaf| u64::try_from(leaf.pane_id).ok() == Some(*pane_id))
+            .expect("leaf");
+        let index = expected
+            .iter()
+            .position(|(pane, _, _)| pane == pane_id)
+            .expect("leaf index");
+        assert_eq!(
+            leaf.terminal_frame_id, first_frames[index],
+            "only leaf 0's frame may advance; leaf {pane_id} must keep its frame"
+        );
+    }
     assert_tab_invariants(&runtime);
 }

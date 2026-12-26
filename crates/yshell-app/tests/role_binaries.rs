@@ -1,11 +1,12 @@
 //! Process-level smoke tests for the shipped binary layout:
 //!
-//! - `yshell` is the headless **Host entry** (it becomes the singleton Host and
+//! - `gterm` is the headless **Host entry** (it becomes the singleton Host and
 //!   spawns one GUI Shell child). Tests only ever run it with a metadata command
 //!   (`--version` / `--help` / `--print-config-dir`) — never bare, because that
 //!   would start a real Host + GUI.
-//! - `yshell-shell` is the GUI Shell child (normally spawned with `--attach`).
-//! - `yshell-session-worker` / `yshell-mcp-daemon` are Host-spawned children.
+//! - `gterm-session-worker` / `gterm-mcp-daemon` are Host-spawned children.
+//! - The legacy Slint `gterm-ui` binary is no longer built, so its
+//!   process-level checks were removed with it.
 //!
 //! The bare worker/daemon role binaries must fail fast with a clear error; a
 //! directly launched GUI Shell must fail cleanly when no Host is running
@@ -19,10 +20,6 @@ use std::time::{Duration, Instant};
 
 /// Generous upper bound for a role binary that is expected to exit immediately.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// A Host-spawned Shell launched directly retries the Host bridge before it
-/// gives up (see `connect_shell_client_attached`), so allow a little longer.
-const SHELL_NO_HOST_TIMEOUT: Duration = Duration::from_secs(45);
 
 fn run(exe: &str, args: &[&str]) -> Output {
     Command::new(exe)
@@ -46,12 +43,6 @@ struct Finished {
     status: ExitStatus,
     stdout: String,
     stderr: String,
-}
-
-impl Finished {
-    fn combined_output(&self) -> String {
-        format!("{}\n{}", self.stdout, self.stderr)
-    }
 }
 
 fn run_expecting_exit(exe: &str, args: &[&OsStr], context: &str, timeout: Duration) -> Finished {
@@ -138,15 +129,16 @@ fn host_entry_reports_version_help_and_config_dir() {
 
 #[test]
 fn role_binaries_report_version_and_help() {
-    let binaries = [
-        ("gterm-ui", env!("CARGO_BIN_EXE_gterm-ui")),
+    check_version_and_help(&[
         (
             "gterm-session-worker",
             env!("CARGO_BIN_EXE_gterm-session-worker"),
         ),
         ("gterm-mcp-daemon", env!("CARGO_BIN_EXE_gterm-mcp-daemon")),
-    ];
+    ]);
+}
 
+fn check_version_and_help(binaries: &[(&str, &str)]) {
     for (name, exe) in binaries {
         let version = run(exe, &["--version"]);
         assert_success(name, &version, "--version");
@@ -201,38 +193,5 @@ fn mcp_daemon_binary_fails_clearly_without_a_token() {
     assert!(
         stderr.contains("--mcp-daemon requires --mcp-token"),
         "expected a clear mcp-daemon token error, got: {stderr:?}"
-    );
-}
-
-#[test]
-fn shell_binary_without_a_host_fails_cleanly_without_opening_a_gui() {
-    // The GUI Shell child is normally spawned by the Host with `--attach`.
-    // Launched directly against an empty config dir there is no Host to attach
-    // to, so it must report that and exit instead of opening a window.
-    let config_dir = tempfile::tempdir().expect("tempdir");
-    let output = run_expecting_exit(
-        env!("CARGO_BIN_EXE_gterm-ui"),
-        &[OsStr::new("--config-dir"), config_dir.path().as_os_str()],
-        "with an empty config dir (no Host)",
-        SHELL_NO_HOST_TIMEOUT,
-    );
-    assert!(
-        !output.status.success(),
-        "gterm-ui without a Host must exit non-zero, got {}; output: {}",
-        output.status,
-        output.combined_output()
-    );
-    let combined = output.combined_output().to_ascii_lowercase();
-    assert!(
-        !combined.trim().is_empty(),
-        "gterm-ui must explain why it cannot start, not fail silently"
-    );
-    assert!(
-        combined.contains("host") || combined.contains("attach"),
-        "expected an error mentioning the missing Host / attach, got: {combined:?}"
-    );
-    assert!(
-        !combined.contains("panicked"),
-        "gterm-ui must fail cleanly, got: {combined:?}"
     );
 }

@@ -3,29 +3,35 @@
 //! The crate owns versioned TOML configuration, profile inheritance, saved
 //! session-tree editing, Quick Connect parsing, and file-store recovery.
 
+pub mod ids;
 pub mod keys;
 pub mod names;
 pub mod paths;
+pub mod proxies;
 pub mod quick_connect;
 pub mod schema;
 pub mod sessions;
 pub mod store;
 pub mod themes;
 
+pub use ids::generate_opaque_id;
 pub use keys::{KeyCatalog, KeyCatalogError, KEYS_DIR_NAME};
 pub use names::{sanitize_entry_name, validate_entry_name, NameError};
 pub use paths::{discover_config_dir, ConfigPathError, ConfigPathResolver, OperatingSystem};
+pub use proxies::{ProxyCatalog, ProxyCatalogError, PROXIES_DIR_NAME};
 pub use quick_connect::{parse_quick_connect, QuickConnectError, QuickConnectTarget};
 pub use schema::{
     clamp_sftp_max_parallel_transfers, default_mcp_port, migrate_value,
     migrate_value_with_warnings, AccentColor, AppearanceMode, AppearanceProfile, AuthMethod,
-    AuthProfile, ConfigDocument, ConfigSchemaError, ConfigWarning, FolderProfile, HostKeyPolicy,
-    KeyProfile, LayoutProfile, LoggingProfile, LoginScriptProfile, LoginStep, LoginStepAction,
-    McpListenMode, MiddleClickAction, MultiLinePastePolicy, NewTabMode, PanelId, PanelSide,
-    PanelSlot, PrivateKeySource, ProxyProfile, ProxyProtocol, QuickConnectEntry,
-    QuickConnectProfile, ResolvedSessionProfile, RightClickAction, SessionBasicEdit,
-    SessionProfile, SftpConflictAction, SftpProfile, TerminalProfile, TunnelForward,
-    TunnelForwardKind, TunnelProfile, UiProfile, LOGIN_STEP_MAX_WAIT_MILLIS, SCHEMA_VERSION,
+    AuthProfile, ConfigDocument, ConfigSchemaError, ConfigWarning, DockSlot, FolderProfile,
+    HostKeyPolicy, KeyProfile, LayoutProfile, LoggingProfile, LoginScriptProfile, LoginStep,
+    LoginStepAction, McpListenMode, MiddleClickAction, MultiLinePastePolicy, NewTabMode, PanelId,
+    PanelSide, PanelSlot, PrivateKeySource, ProxyProfile, ProxyProtocol, QuickCommandGroupProfile,
+    QuickCommandProfile, QuickConnectEntry, QuickConnectProfile, ResolvedSessionProfile,
+    RightClickAction, SessionBasicEdit, SessionProfile, SftpConflictAction, SftpProfile,
+    TerminalProfile, TunnelForward, TunnelForwardKind, TunnelProfile, UiProfile, WideLineMode,
+    LOGIN_STEP_MAX_WAIT_MILLIS, QUICK_COMMAND_COMMAND_MAX_CHARS, QUICK_COMMAND_GROUPS_MAX,
+    QUICK_COMMAND_GROUP_NAME_MAX_CHARS, QUICK_COMMAND_LABEL_MAX_CHARS, SCHEMA_VERSION,
     SFTP_MAX_PARALLEL_TRANSFERS_MAX, SFTP_MAX_PARALLEL_TRANSFERS_MIN,
 };
 pub use sessions::{SessionTreeError, SessionTreeStore, FOLDER_META_FILE_NAME, SESSIONS_DIR_NAME};

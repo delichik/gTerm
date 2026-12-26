@@ -100,8 +100,8 @@ fn from_local_uses_local_ids_and_shell_name_targets() {
     let dropped = Arc::new(AtomicBool::new(false));
     let runtime = SessionRuntime::from_local(7, "zsh".to_owned(), injected_shell(dropped));
 
-    assert_eq!(runtime.session_id().as_str(), "local-7");
-    assert_eq!(runtime.tab_id().as_str(), "tab-local-7");
+    assert!(runtime.session_id().as_str().starts_with("session-"));
+    assert!(runtime.tab_id().as_str().starts_with("tab-"));
     assert!(runtime.is_local());
     assert_eq!(runtime.display_name, "zsh");
     assert_eq!(runtime.state, SessionState::Connected);
@@ -126,20 +126,20 @@ fn local_tab_attaches_shell_receives_input_and_drops_on_close() {
     );
 
     assert_eq!(projection.tab_count, 1);
-    assert_eq!(projection.active_tab_id, "tab-local-1");
+    assert!(projection.active_tab_id.starts_with("tab-"));
     assert_eq!(projection.tabs[0].title, "zsh");
     assert_eq!(projection.tabs[0].state_text, "connected");
     assert!(projection.has_active_session);
     assert!(!projection.quick_connect_visible);
     // 状态栏/目标摘要显示 shell 名，而不是占位 `user@example.com:22`。
     assert_eq!(projection.status_connection_target_text, "zsh");
-    assert_eq!(
-        runtime.active_session_id.as_deref(),
-        Some("local-1"),
-        "local session key"
-    );
+    let session_key = runtime
+        .active_session_id
+        .clone()
+        .expect("local session key");
+    assert!(session_key.starts_with("session-"));
 
-    let session = runtime.sessions.get("local-1").expect("local runtime");
+    let session = runtime.sessions.get(&session_key).expect("local runtime");
     assert_eq!(session.current_pty_size().columns, 100);
     assert_eq!(session.current_pty_size().rows, 30);
     assert!(session.visible_text().contains("local-shell-ready"));
@@ -147,11 +147,11 @@ fn local_tab_attaches_shell_receives_input_and_drops_on_close() {
     runtime
         .send_active_terminal_input("echo hi\n")
         .expect("local input");
-    assert!(runtime.sessions["local-1"]
+    assert!(runtime.sessions[&session_key]
         .visible_text()
         .contains("local-shell received: echo hi"));
 
-    runtime.close_tab_immediate("tab-local-1");
+    runtime.close_tab_immediate(&projection.active_tab_id);
 
     assert!(
         dropped.load(Ordering::SeqCst),
@@ -273,6 +273,11 @@ fn local_shell_accepts_input_and_returns_output_over_the_pty() {
     assert_eq!(projection.tab_count, 1);
     assert_eq!(projection.tabs[0].title, "sh");
     assert_eq!(projection.tabs[0].state_text, "connected");
+    let tab_id = projection.active_tab_id.clone();
+    let session_key = runtime
+        .active_session_id
+        .clone()
+        .expect("local session key");
 
     runtime
         .send_active_terminal_input("echo __yshell_local_io__\n")
@@ -280,7 +285,7 @@ fn local_shell_accepts_input_and_returns_output_over_the_pty() {
     let mut seen = false;
     for _ in 0..300 {
         let _ = runtime.poll_all_terminal_outputs();
-        if runtime.sessions["local-1"]
+        if runtime.sessions[&session_key]
             .visible_text()
             .contains("__yshell_local_io__")
         {
@@ -291,7 +296,7 @@ fn local_shell_accepts_input_and_returns_output_over_the_pty() {
     }
     assert!(seen, "local PTY output should reach the terminal grid");
 
-    runtime.close_tab_immediate("tab-local-1");
+    runtime.close_tab_immediate(&tab_id);
     assert!(runtime.sessions.is_empty());
     assert!(runtime.tabs.is_empty());
 }
@@ -350,13 +355,18 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
     let temp = tempdir().expect("tempdir");
     let mut runtime = tab_runtime(temp.path(), 0);
     let dropped = Arc::new(AtomicBool::new(false));
-    runtime.open_local_terminal_with_shell(
+    let projection = runtime.open_local_terminal_with_shell(
         "bash",
         test_size(90, 24),
         injected_shell(Arc::clone(&dropped)),
     );
+    let tab_id = projection.active_tab_id;
+    let session_key = runtime
+        .active_session_id
+        .clone()
+        .expect("local session key");
     // 已连接时 Disconnect 可用，Reconnect 不可用。
-    let connected_menu = runtime.prepare_tab_context_menu("tab-local-1");
+    let connected_menu = runtime.prepare_tab_context_menu(&tab_id);
     assert!(!connected_menu.tab_menu_reconnect_enabled);
     assert!(connected_menu.tab_menu_disconnect_enabled);
 
@@ -364,11 +374,11 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
     // 不能因为状态像断线的 SSH 会话就走重连路径。
     runtime
         .sessions
-        .get_mut("local-1")
+        .get_mut(&session_key)
         .expect("local runtime")
         .set_state(SessionState::Disconnected);
 
-    let menu = runtime.prepare_tab_context_menu("tab-local-1");
+    let menu = runtime.prepare_tab_context_menu(&tab_id);
     assert!(
         !menu.tab_menu_reconnect_enabled,
         "local tabs cannot reconnect"
@@ -376,18 +386,18 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
     assert!(!menu.tab_menu_disconnect_enabled);
 
     runtime
-        .reconnect_tab_session("tab-local-1")
+        .reconnect_tab_session(&tab_id)
         .expect("guarded reconnect is a no-op");
     assert!(runtime.status_text.contains("cannot be reconnected"));
     assert_eq!(runtime.tabs.len(), 1);
     assert_eq!(
-        runtime.sessions["local-1"].state,
+        runtime.sessions[&session_key].state,
         SessionState::Disconnected,
         "reconnect guard must not run an SSH connection or fake a connected state"
     );
     runtime
         .sessions
-        .get_mut("local-1")
+        .get_mut(&session_key)
         .expect("local runtime")
         .set_state(SessionState::Connected);
 
@@ -411,14 +421,18 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
     assert!(!projection.host_key_prompt_visible);
     assert!(projection
         .private_keys_deploy_summary_text
-        .contains("Open a session to the target host first"));
+        .contains("Connect to the target host first"));
     assert!(runtime.save_active_session().is_err());
 
     // 本地 shell 仍可用：守卫路径没有破坏输入/输出。
     runtime
         .send_active_terminal_input("guard-check\n")
         .expect("local shell input");
-    assert!(runtime.sessions["local-1"]
+    let session_key = runtime
+        .active_session_id
+        .clone()
+        .expect("local session key");
+    assert!(runtime.sessions[&session_key]
         .visible_text()
         .contains("guard-check"));
     assert!(!dropped.load(Ordering::SeqCst));

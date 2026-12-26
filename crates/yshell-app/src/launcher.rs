@@ -1,10 +1,11 @@
-//! Host-entry launcher for the user-facing `yshell` binary.
+//! Host-entry launcher for the user-facing `gterm` binary.
 //!
-//! `yshell` is the **Host entry** and is intentionally Slint-free: the default
+//! `gterm` is the **Host entry** and is intentionally Slint-free: the default
 //! command becomes the globally unique Host for the configuration directory and
-//! spawns the GUI Shell child (`yshell-shell --attach`). A second launch only
-//! asks the running Host to open a new window. This module must not reference
-//! `bootstrap`/`remote_shell`, otherwise the Host binary would link the whole GUI.
+//! spawns the GPUI GUI Shell child (`gterm-ui-gpui --config-dir <dir> --attach`).
+//! A second launch only asks the running Host to open a new window. This module
+//! must not reference `bootstrap`/`remote_shell`, otherwise the Host binary
+//! would link the whole Slint GUI.
 
 use std::env;
 
@@ -52,7 +53,7 @@ fn dispatch(invocation: CliInvocation) -> AppResult<()> {
             host::run_host_headless(config_dir, false)
         }
         CliCommand::AttachShell => Err(AppError::new(
-            "--attach is internal to gterm-ui; run `gterm` to open a window",
+            "--attach is internal to the GUI Shell; run `gterm` to open a window",
         )),
         CliCommand::SessionWorker {
             session_id,
@@ -97,11 +98,6 @@ fn dispatch(invocation: CliInvocation) -> AppResult<()> {
 /// sure one GUI Shell window exists. Never starts a second Host.
 fn host_entry(config_dir: Option<std::path::PathBuf>) -> AppResult<()> {
     let config_dir = cli::resolve_config_dir(config_dir)?;
-    if host::inprocess_host_requested() {
-        // Debug / test escape hatch: the full in-process GUI lives in the Shell
-        // binary; the Host entry only spawns it (Slint must not be linked here).
-        return spawn_shell_child_and_wait(&config_dir);
-    }
     if host::try_notify_existing_instance(&config_dir)? {
         return Ok(());
     }
@@ -123,12 +119,4 @@ fn host_entry(config_dir: Option<std::path::PathBuf>) -> AppResult<()> {
             Err(error)
         }
     }
-}
-
-/// Spawn `yshell-shell --attach` and wait for it (used by the in-process debug
-/// escape hatch, where the Shell itself hosts the in-process Host facade).
-fn spawn_shell_child_and_wait(config_dir: &std::path::Path) -> AppResult<()> {
-    let mut child = host::spawn_shell(config_dir)?;
-    child.wait().map_err(AppError::from_error)?;
-    Ok(())
 }

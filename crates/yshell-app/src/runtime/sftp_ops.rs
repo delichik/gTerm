@@ -161,6 +161,9 @@ impl AppRuntime {
                     String::new(),
                 );
             }
+            // Paused mid-download: the pending edit stays armed; the resumed
+            // download will complete (or fail) under the same job id.
+            SftpJobOutcome::Parked { .. } => {}
         }
     }
 
@@ -492,8 +495,8 @@ impl AppRuntime {
         self.set_status_kind(
             "sftp-remote-edit-saved",
             format!(
-                "Saved remote edit `{}` from local temp file `{local_text}`.",
-                edit_session.remote_path
+                "Saved remote edit `{}` from local temp file `{local_text}` ({transfer_id}).",
+                edit_session.remote_path,
             ),
             edit_session.remote_path,
             local_text,
@@ -686,6 +689,13 @@ impl AppRuntime {
             spec.destination_text(),
             None,
         );
+        // Batch move/delete progress is top-level item counts, not bytes.
+        if matches!(
+            spec,
+            SftpJobSpec::RemoteMove { .. } | SftpJobSpec::RemoteDelete { .. }
+        ) {
+            self.mark_transfer_progress_unit(&transfer_id, yshell_sftp::ProgressUnit::Items);
+        }
         let Some(handle) = self.sftp_jobs.as_mut() else {
             self.fail_sftp_transfer(&transfer_id, "transfer worker is unavailable".to_owned());
             return Err(AppError::new("transfer worker is unavailable"));
@@ -776,6 +786,15 @@ impl AppRuntime {
             return Err(AppError::new("no remote entries to download"));
         }
         let config = self.active_sftp_job_config()?;
+        // The default download directory may not exist yet (fresh setting).
+        // Create it before queueing so a bad destination is a real error
+        // instead of a silently failing transfer job.
+        if let Err(error) = fs::create_dir_all(local_dir) {
+            return Err(AppError::new(format!(
+                "could not create download directory `{}`: {error}",
+                local_dir.display()
+            )));
+        }
         let options = TreeTransferOptions {
             overwrite,
             follow_symlinks: false,
@@ -1064,6 +1083,10 @@ impl AppRuntime {
     }
 
     /// Downloads the remote selection (or explicit entries) into a local dir.
+    ///
+    /// An empty `local_dir` means "default download destination": the local
+    /// pane directory while it is visible, otherwise the configured default
+    /// download directory (system Downloads folder as the fallback).
     pub fn download_sftp_entries(
         &mut self,
         entries: &[(String, bool)],
@@ -1071,8 +1094,12 @@ impl AppRuntime {
         policy_id: &str,
     ) -> AppResult<AppProjection> {
         let policy = Self::policy_from_id(policy_id)?;
-        let local_dir = local_fs::normalize_local_dir(local_dir, &self.local_pane.dir)
-            .map_err(AppError::from_error)?;
+        let local_dir = if local_dir.trim().is_empty() {
+            self.sftp_download_directory()
+        } else {
+            local_fs::normalize_local_dir(local_dir, &self.local_pane.dir)
+                .map_err(AppError::from_error)?
+        };
         self.submit_download_entries(entries, &local_dir, policy)?;
         Ok(self.projection())
     }
@@ -1269,18 +1296,151 @@ impl AppRuntime {
                 bytes_done,
                 bytes_total,
             } => {
-                update_sftp_transfer_progress(
-                    &mut self.transfer_queue,
-                    &id,
-                    bytes_done,
-                    Some(bytes_total),
-                );
+                // Never move a terminal row's progress again: late chunks from
+                // a worker racing a cancel must not rewrite the cancelled row.
+                let terminal = self
+                    .transfer_queue
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == id)
+                    .is_some_and(|task| {
+                        matches!(
+                            task.status,
+                            yshell_sftp::TransferStatus::Completed
+                                | yshell_sftp::TransferStatus::Cancelled
+                        )
+                    });
+                if !terminal {
+                    update_sftp_transfer_progress(
+                        &mut self.transfer_queue,
+                        &id,
+                        bytes_done,
+                        Some(bytes_total),
+                    );
+                }
+            }
+            SftpJobMessage::Parked {
+                id,
+                report,
+                resume_state,
+            } => {
+                // The worker thread is gone; this is deliberately not a
+                // terminal outcome. Store the state so a later `resume`
+                // re-submits the job from its saved phase/offset.
+                if let Some(handle) = self.sftp_jobs.as_mut() {
+                    handle.park(&id, (*resume_state).clone());
+                }
+                let status = self
+                    .transfer_queue
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == id)
+                    .map(|task| task.status);
+                match status {
+                    Some(yshell_sftp::TransferStatus::Paused) => {
+                        // Keep the paused row and reflect the bytes confirmed
+                        // before the worker parked (never regress progress).
+                        if let Some(task) = self
+                            .transfer_queue
+                            .tasks
+                            .iter_mut()
+                            .find(|task| task.id == id)
+                        {
+                            let done = report.bytes_transferred.max(task.bytes_done);
+                            task.bytes_done = match task.total_bytes {
+                                Some(total) => done.min(total),
+                                None => done,
+                            };
+                        }
+                    }
+                    // The user resumed before the Parked message was drained:
+                    // immediately submit a fresh job carrying the resume state.
+                    Some(yshell_sftp::TransferStatus::Queued)
+                    | Some(yshell_sftp::TransferStatus::Running) => {
+                        let resubmitted = self
+                            .sftp_jobs
+                            .as_mut()
+                            .is_some_and(|handle| handle.resume(&id));
+                        if resubmitted {
+                            if let Some(task) = self
+                                .transfer_queue
+                                .tasks
+                                .iter_mut()
+                                .find(|task| task.id == id)
+                            {
+                                task.status = yshell_sftp::TransferStatus::Running;
+                            }
+                        }
+                    }
+                    // Terminal or removed row: a parked state is useless.
+                    _ => {
+                        if let Some(handle) = self.sftp_jobs.as_mut() {
+                            handle.forget(&id);
+                        }
+                    }
+                }
             }
             SftpJobMessage::Finished { id, outcome } => {
                 let spec = self.sftp_jobs.as_ref().and_then(|handle| handle.spec(&id));
-                if let Some(handle) = self.sftp_jobs.as_mut() {
-                    handle.forget(&id);
+                // Late-result guard (Host side): once a row reached a terminal
+                // state, a racing worker outcome must not overwrite it. The
+                // typical case is a genuine I/O error or a late `Completed`
+                // arriving just after the user cancelled: the row stays
+                // `cancelled` (or `completed`) and only bookkeeping/panes are
+                // refreshed. Worker-side tagging converts post-cancel failures
+                // to `Cancelled`; this guard covers the in-flight message race.
+                let existing_status = self
+                    .transfer_queue
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == id)
+                    .map(|task| task.status);
+                if matches!(
+                    existing_status,
+                    Some(
+                        yshell_sftp::TransferStatus::Completed
+                            | yshell_sftp::TransferStatus::Cancelled
+                    )
+                ) {
+                    tracing::warn!(
+                        target: "yshell::app",
+                        "ignoring late SFTP worker outcome for transfer `{id}` that is already terminal"
+                    );
+                    if let Some(handle) = self.sftp_jobs.as_mut() {
+                        handle.forget(&id);
+                    }
+                    self.pending_move_cleanup.remove(&id);
+                    if matches!(outcome, SftpJobOutcome::Completed(_)) {
+                        if let Some(spec) = spec.as_ref() {
+                            if matches!(
+                                spec,
+                                SftpJobSpec::UploadFile { .. }
+                                    | SftpJobSpec::UploadTree { .. }
+                                    | SftpJobSpec::RemoteCopyFile { .. }
+                                    | SftpJobSpec::RemoteCopyTree { .. }
+                                    | SftpJobSpec::RemoteMove { .. }
+                                    | SftpJobSpec::RemoteDelete { .. }
+                            ) {
+                                let _ = self.refresh_active_sftp_listing();
+                            }
+                            if matches!(
+                                spec,
+                                SftpJobSpec::DownloadFile { .. } | SftpJobSpec::DownloadTree { .. }
+                            ) {
+                                let _ = self.refresh_local_pane();
+                            }
+                        }
+                    }
+                    return self.projection();
                 }
+                // Parked outcomes are delivered through `SftpJobMessage::Parked`
+                // (non-terminal) so they never reach the Finished folding below.
+                if matches!(&outcome, SftpJobOutcome::Parked { .. }) {
+                    return self.projection();
+                }
+                // Failed jobs keep their spec in the worker handle so Retry can
+                // genuinely resubmit the same job (BUG-12-2). Terminal
+                // non-failed jobs drop it below once their queue state is set.
                 // 远端编辑的挂起下载：就绪后启用编辑条（下载在后台，页面不卡）。
                 self.finish_pending_remote_edit(&id, &outcome);
                 let direction = spec
@@ -1295,6 +1455,10 @@ impl AppRuntime {
                 let mut moved_cleanly = false;
                 match outcome {
                     SftpJobOutcome::Completed(report) => {
+                        // For a single-file Rename conflict the worker writes a
+                        // numbered sibling; use the actual path in the summary
+                        // and status (BUG-12-3).
+                        let destination = report.actual_destination.clone().unwrap_or(destination);
                         if !report.conflicts.is_empty() {
                             if let Some(spec) = spec.clone() {
                                 let policy_id = spec
@@ -1363,6 +1527,21 @@ impl AppRuntime {
                             reason,
                             String::new(),
                         );
+                    }
+                    SftpJobOutcome::Parked { .. } => {}
+                }
+                // Keep the failed job's spec so retry_sftp_transfer can submit
+                // it again under the same id; drop it for all terminal
+                // non-failed outcomes and for skipped-only (cancelled) rows.
+                let final_status = self
+                    .transfer_queue
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == id)
+                    .map(|task| task.status);
+                if let Some(handle) = self.sftp_jobs.as_mut() {
+                    if final_status != Some(yshell_sftp::TransferStatus::Failed) {
+                        handle.forget(&id);
                     }
                 }
                 if moved_cleanly {
@@ -1453,7 +1632,7 @@ impl AppRuntime {
         entries: &[(String, bool)],
         move_source: bool,
     ) -> AppResult<AppProjection> {
-        let local_dir = self.local_pane.dir.clone();
+        let local_dir = self.sftp_download_directory();
         let transfer_ids =
             self.submit_download_entries(entries, &local_dir, OverwritePolicy::Ask)?;
         if move_source {

@@ -57,16 +57,6 @@ msgctxt "MainWindow"
 msgid "Open a session before saving it."
 msgstr "Open a session before saving it."
 
-#: ui/main_window.slint:1394
-msgctxt "MainWindow"
-msgid "Import/Export"
-msgstr "Import/Export"
-
-#: ui/main_window.slint:1396
-msgctxt "MainWindow"
-msgid "Not in this version."
-msgstr "Not in this version."
-
 #: ui/main_window.slint:1398
 msgctxt "MainWindow"
 msgid "Settings..."
@@ -176,16 +166,6 @@ msgstr "Duplicate Tab"
 msgctxt "MainWindow"
 msgid "Edit Session"
 msgstr "Edit Session"
-
-#: ui/main_window.slint:1476 ui/main_window.slint:1809
-msgctxt "MainWindow"
-msgid "Open SFTP"
-msgstr "Open SFTP"
-
-#: ui/main_window.slint:1480 ui/main_window.slint:1663
-msgctxt "MainWindow"
-msgid "Connect the terminal before switching to SFTP."
-msgstr "Connect the terminal before switching to SFTP."
 
 #: ui/main_window.slint:1483 ui/main_window.slint:1490
 msgctxt "MainWindow"
@@ -312,16 +292,6 @@ msgctxt "MainWindow"
 msgid "Select Screen"
 msgstr "Select Screen"
 
-#: ui/main_window.slint:1605
-msgctxt "MainWindow"
-msgid "Find Regex..."
-msgstr "Find Regex..."
-
-#: ui/main_window.slint:1610
-msgctxt "MainWindow"
-msgid "Find Across SSH"
-msgstr "Find Across SSH"
-
 #: ui/main_window.slint:1617 ui/main_window.slint:1671
 msgctxt "MainWindow"
 msgid "Start Logging..."
@@ -386,11 +356,6 @@ msgstr "End all sync"
 msgctxt "MainWindow"
 msgid "Input sync is not active."
 msgstr "Input sync is not active."
-
-#: ui/main_window.slint:1658 ui/main_window.slint:1786
-msgctxt "MainWindow"
-msgid "Switch to SFTP"
-msgstr "Switch to SFTP"
 
 #: ui/main_window.slint:1694 ui/text_formats.slint:1741
 msgctxt "MainWindow"
@@ -492,16 +457,6 @@ msgctxt "MainWindow"
 msgid "This tab is already in the main window."
 msgstr "This tab is already in the main window."
 
-#: ui/main_window.slint:1786
-msgctxt "MainWindow"
-msgid "Switch to Terminal"
-msgstr "Switch to Terminal"
-
-#: ui/main_window.slint:1792
-msgctxt "MainWindow"
-msgid "Connect the session before switching modes."
-msgstr "Connect the session before switching modes."
-
 #: ui/main_window.slint:1804
 msgctxt "MainWindow"
 msgid "Open in New Tab"
@@ -516,26 +471,6 @@ msgstr "Rename"
 msgctxt "MainWindow"
 msgid "Duplicate"
 msgstr "Duplicate"
-
-#: ui/main_window.slint:1830
-msgctxt "MainWindow"
-msgid "Favorite"
-msgstr "Favorite"
-
-#: ui/main_window.slint:1831 ui/main_window.slint:1856 ui/main_window.slint:1864 ui/main_window.slint:1882
-msgctxt "MainWindow"
-msgid "Not available in this version."
-msgstr "Not available in this version."
-
-#: ui/main_window.slint:1834
-msgctxt "MainWindow"
-msgid "Export Session"
-msgstr "Export Session"
-
-#: ui/main_window.slint:1835
-msgctxt "MainWindow"
-msgid "Exporting sessions is not available in this build."
-msgstr "Exporting sessions is not available in this build."
 
 #: ui/main_window.slint:1838 ui/main_window.slint:1863
 msgctxt "MainWindow"
@@ -557,45 +492,20 @@ msgctxt "MainWindow"
 msgid "New Folder..."
 msgstr "New Folder..."
 
-#: ui/main_window.slint:1867
-msgctxt "MainWindow"
-msgid "Connect All"
-msgstr "Connect All"
-
 #: ui/main_window.slint:1871
 msgctxt "MainWindow"
 msgid "Edit Folder Defaults…"
 msgstr "Edit Folder Defaults…"
-
-#: ui/main_window.slint:1886
-msgctxt "MainWindow"
-msgid "Import Config..."
-msgstr "Import Config..."
-
-#: ui/main_window.slint:1888
-msgctxt "MainWindow"
-msgid "Importing configuration files is not available in this build."
-msgstr "Importing configuration files is not available in this build."
 
 #: ui/main_window.slint:1891
 msgctxt "MainWindow"
 msgid "Expand All"
 msgstr "Expand All"
 
-#: ui/main_window.slint:1893
-msgctxt "MainWindow"
-msgid "Expand All is not available in this build."
-msgstr "Expand All is not available in this build."
-
 #: ui/main_window.slint:1896
 msgctxt "MainWindow"
 msgid "Collapse All"
 msgstr "Collapse All"
-
-#: ui/main_window.slint:1898
-msgctxt "MainWindow"
-msgid "Collapse All is not available in this build."
-msgstr "Collapse All is not available in this build."
 
 #: ui/main_window.slint:1901
 msgctxt "MainWindow"
@@ -633,11 +543,6 @@ msgstr "Connect"
 msgctxt "AuthPromptDialog"
 msgid "Sign in to {0}"
 msgstr "Sign in to {0}"
-
-#: ui/components/auth_prompt_dialog.slint:206
-msgctxt "AuthPromptDialog"
-msgid "Pick a method the server accepts. You can switch and retry without losing what you typed."
-msgstr "Pick a method the server accepts. You can switch and retry without losing what you typed."
 
 #: ui/components/auth_prompt_dialog.slint:220
 msgctxt "AuthPromptDialog"
@@ -854,16 +759,6 @@ msgctxt "HostKeyDialog"
 msgid "Verify the host key before continuing."
 msgstr "Verify the host key before continuing."
 
-#: ui/components/host_key_dialog.slint:112
-msgctxt "HostKeyDialog"
-msgid "Compare the fingerprint with a trusted source, then trust once or save it for next time."
-msgstr "Compare the fingerprint with a trusted source, then trust once or save it for next time."
-
-#: ui/components/host_key_dialog.slint:122
-msgctxt "HostKeyDialog"
-msgid "The presented key does not match the stored key. This may indicate a man-in-the-middle attack. Replace and Trust will overwrite the stored key; do so only if you verified the new key elsewhere."
-msgstr "The presented key does not match the stored key. This may indicate a man-in-the-middle attack. Replace and Trust will overwrite the stored key; do so only if you verified the new key elsewhere."
-
 #: ui/components/host_key_dialog.slint:130
 msgctxt "HostKeyDialog"
 msgid "Known hosts"
@@ -1024,11 +919,6 @@ msgctxt "LoggingDialog"
 msgid "Starts from now — existing scrollback is not written."
 msgstr "Starts from now — existing scrollback is not written."
 
-#: ui/components/logging_dialog.slint:351
-msgctxt "LoggingDialog"
-msgid "Local input is written to the log in plain text, including passwords you type interactively. Confirm before enabling."
-msgstr "Local input is written to the log in plain text, including passwords you type interactively. Confirm before enabling."
-
 #: ui/components/logging_dialog.slint:354
 msgctxt "LoggingDialog"
 msgid "I understand local input will be recorded"
@@ -1100,41 +990,6 @@ msgctxt "PanelFrame"
 msgid "Panel options"
 msgstr "Panel options"
 
-#: ui/components/panel_frame.slint:262
-msgctxt "PanelFrame"
-msgid "Move to Left"
-msgstr "Move to Left"
-
-#: ui/components/panel_frame.slint:267
-msgctxt "PanelFrame"
-msgid "This panel is already on the left."
-msgstr "This panel is already on the left."
-
-#: ui/components/panel_frame.slint:270
-msgctxt "PanelFrame"
-msgid "Move to Right"
-msgstr "Move to Right"
-
-#: ui/components/panel_frame.slint:275
-msgctxt "PanelFrame"
-msgid "This panel is already on the right."
-msgstr "This panel is already on the right."
-
-#: ui/components/panel_frame.slint:278
-msgctxt "PanelFrame"
-msgid "Expand"
-msgstr "Expand"
-
-#: ui/components/panel_frame.slint:278
-msgctxt "PanelFrame"
-msgid "Collapse"
-msgstr "Collapse"
-
-#: ui/components/panel_frame.slint:283
-msgctxt "PanelFrame"
-msgid "This panel cannot be collapsed."
-msgstr "This panel cannot be collapsed."
-
 #: ui/components/panel_frame.slint:286
 msgctxt "PanelFrame"
 msgid "Hide"
@@ -1149,11 +1004,6 @@ msgstr "This panel cannot be hidden."
 msgctxt "PasswordPromptDialog"
 msgid "Password"
 msgstr "Password"
-
-#: ui/components/password_prompt_dialog.slint:62
-msgctxt "PasswordPromptDialog"
-msgid "Used for this connection only. It is not saved unless you choose to remember it elsewhere."
-msgstr "Used for this connection only. It is not saved unless you choose to remember it elsewhere."
 
 #: ui/components/password_prompt_dialog.slint:88
 msgctxt "PasswordPromptDialog"
@@ -1386,11 +1236,6 @@ msgctxt "SftpContextMenu"
 msgid "Root directory (/)"
 msgstr "Root directory (/)"
 
-#: ui/components/sftp_panel.slint:949 ui/components/sftp_panel.slint:972
-msgctxt "SftpContextMenu"
-msgid "Switch to Terminal"
-msgstr "Switch to Terminal"
-
 #: ui/components/sftp_panel.slint:953
 msgctxt "SftpContextMenu"
 msgid "Download Selected"
@@ -1591,11 +1436,6 @@ msgctxt "SftpConflictDialog"
 msgid "Conflicting paths"
 msgstr "Conflicting paths"
 
-#: ui/components/sftp_panel.slint:1437
-msgctxt "SftpConflictDialog"
-msgid "Overwrite replaces them, Rename keeps both by adding a number, Skip leaves them untouched."
-msgstr "Overwrite replaces them, Rename keeps both by adding a number, Skip leaves them untouched."
-
 #: ui/components/sftp_panel.slint:1456 ui/components/sftp_panel.slint:1457
 msgctxt "SftpConflictDialog"
 msgid "Cancel"
@@ -1721,16 +1561,6 @@ msgctxt "StatusBar"
 msgid "Dismiss input sync notice"
 msgstr "Dismiss input sync notice"
 
-#: ui/components/status_bar.slint:346
-msgctxt "StatusBar"
-msgid "Recording — open logging menu"
-msgstr "Recording — open logging menu"
-
-#: ui/components/status_bar.slint:347
-msgctxt "StatusBar"
-msgid "Logging — open logging menu"
-msgstr "Logging — open logging menu"
-
 #: ui/components/sync_input_banner.slint:52
 msgctxt "MainWindow"
 msgid "Input Sync"
@@ -1783,10 +1613,10 @@ msgstr "Copy error"
 
 #: ui/components/terminal_view.slint:352
 msgctxt "TerminalView"
-msgid "scrolled back {n} line"
-msgid_plural "scrolled back {n} lines"
-msgstr[0] "scrolled back {n} line"
-msgstr[1] "scrolled back {n} lines"
+msgid "{n} line below"
+msgid_plural "{n} lines below"
+msgstr[0] "{n} line below"
+msgstr[1] "{n} lines below"
 
 #: ui/components/terminal_view.slint:360
 msgctxt "TerminalView"
@@ -2422,55 +2252,20 @@ msgctxt "ProxiesPage"
 msgid "Name"
 msgstr "Name"
 
-#: ui/pages/proxies.slint:425
-msgctxt "ProxiesPage"
-msgid "Proxy name"
-msgstr "Proxy name"
-
 #: ui/pages/proxies.slint:431
 msgctxt "ProxiesPage"
 msgid "Protocol"
 msgstr "Protocol"
-
-#: ui/pages/proxies.slint:444
-msgctxt "ProxiesPage"
-msgid "Host"
-msgstr "Host"
-
-#: ui/pages/proxies.slint:449
-msgctxt "ProxiesPage"
-msgid "Proxy host"
-msgstr "Proxy host"
-
-#: ui/pages/proxies.slint:455
-msgctxt "ProxiesPage"
-msgid "Port"
-msgstr "Port"
 
 #: ui/pages/proxies.slint:466
 msgctxt "ProxiesPage"
 msgid "Username"
 msgstr "Username"
 
-#: ui/pages/proxies.slint:471
-msgctxt "ProxiesPage"
-msgid "Proxy username (optional)"
-msgstr "Proxy username (optional)"
-
 #: ui/pages/proxies.slint:477
 msgctxt "ProxiesPage"
 msgid "Password"
 msgstr "Password"
-
-#: ui/pages/proxies.slint:484
-msgctxt "ProxiesPage"
-msgid "Leave blank to keep the saved password"
-msgstr "Leave blank to keep the saved password"
-
-#: ui/pages/proxies.slint:485
-msgctxt "ProxiesPage"
-msgid "Proxy password (optional)"
-msgstr "Proxy password (optional)"
 
 #: ui/pages/proxies.slint:491 ui/pages/proxies.slint:495
 msgctxt "ProxiesPage"
@@ -2486,16 +2281,6 @@ msgstr "On"
 msgctxt "ProxiesPage"
 msgid "Off"
 msgstr "Off"
-
-#: ui/pages/proxies.slint:556
-msgctxt "ProxiesPage"
-msgid "Cancel"
-msgstr "Cancel"
-
-#: ui/pages/proxies.slint:561
-msgctxt "ProxiesPage"
-msgid "Save"
-msgstr "Save"
 
 #: ui/pages/quick_connect.slint:141 ui/pages/quick_connect.slint:142
 msgctxt "QuickConnectRowItem"
@@ -2676,23 +2461,6 @@ msgstr "Tunnels"
 msgctxt "SessionEditor"
 msgid "Terminal Style"
 msgstr "Terminal Style"
-
-#. SFTP / 高级本版本无字段；Terminal scrollback 归全局 Settings；
-#. Logging 走会话树/终端右键。
-#: ui/pages/session_editor.slint:713
-msgctxt "SessionEditor"
-msgid "SFTP"
-msgstr "SFTP"
-
-#: ui/pages/session_editor.slint:716 ui/pages/session_editor.slint:722
-msgctxt "SessionEditor"
-msgid "Not in this version."
-msgstr "Not in this version."
-
-#: ui/pages/session_editor.slint:719
-msgctxt "SessionEditor"
-msgid "Advanced"
-msgstr "Advanced"
 
 #: ui/pages/session_editor.slint:761
 msgctxt "SessionEditor"
@@ -2879,11 +2647,6 @@ msgctxt "SessionEditor"
 msgid "No steps — use Keys / Wait above"
 msgstr "No steps — use Keys / Wait above"
 
-#: ui/pages/session_editor.slint:1201
-msgctxt "SessionEditor"
-msgid "Inherited from the parent. Turn off Inherit to edit the steps for this session."
-msgstr "Inherited from the parent. Turn off Inherit to edit the steps for this session."
-
 #: ui/pages/session_editor.slint:1222
 msgctxt "SessionEditor"
 msgid "Profile"
@@ -2923,11 +2686,6 @@ msgstr "Clear Tunnels"
 msgctxt "SessionEditor"
 msgid "No tunnels — use + above"
 msgstr "No tunnels — use + above"
-
-#: ui/pages/session_editor.slint:1430
-msgctxt "SessionEditor"
-msgid "Using {0} tunnel(s) from the parent. Turn off Inherit to edit them for this session."
-msgstr "Using {0} tunnel(s) from the parent. Turn off Inherit to edit them for this session."
 
 #: ui/pages/session_editor.slint:1451
 msgctxt "SessionEditor"
@@ -3004,16 +2762,6 @@ msgstr "Advanced"
 msgctxt "SettingsDialog"
 msgid "SFTP"
 msgstr "SFTP"
-
-#: ui/pages/settings.slint:410
-msgctxt "SettingsDialog"
-msgid "Shortcuts"
-msgstr "Shortcuts"
-
-#: ui/pages/settings.slint:413
-msgctxt "SettingsDialog"
-msgid "Not available in this version."
-msgstr "Not available in this version."
 
 #: ui/pages/settings.slint:453
 msgctxt "SettingsDialog"
@@ -3480,11 +3228,6 @@ msgctxt "SettingsDialog"
 msgid "Skip the control consent dialog."
 msgstr "Skip the control consent dialog."
 
-#: ui/pages/settings.slint:1117
-msgctxt "SettingsDialog"
-msgid "Add this stdio server in your AI host; do not run it yourself."
-msgstr "Add this stdio server in your AI host; do not run it yourself."
-
 #: ui/pages/settings.slint:1145 ui/pages/settings.slint:1151
 msgctxt "SettingsDialog"
 msgid "Debug logging"
@@ -3774,11 +3517,6 @@ msgstr "Secret store disabled."
 msgctxt "MainWindow"
 msgid "Run Auth Test to validate the current editor fields without saving."
 msgstr "Run Auth Test to validate the current editor fields without saving."
-
-#: ui/text_formats.slint:133 ui/text_formats.slint:1184
-msgctxt "MainWindow"
-msgid "Loaded saved session into the editor. Run Auth Test before saving if you want to validate the current form."
-msgstr "Loaded saved session into the editor. Run Auth Test before saving if you want to validate the current form."
 
 #: ui/text_formats.slint:136 ui/text_formats.slint:1193
 msgctxt "MainWindow"
@@ -4253,11 +3991,6 @@ msgctxt "MainWindow"
 msgid "Quick Connect error: {0}"
 msgstr "Quick Connect error: {0}"
 
-#: ui/text_formats.slint:451
-msgctxt "MainWindow"
-msgid "Saved active runtime session as profile `{0}`. Config now contains {1} saved session(s)."
-msgstr "Saved active runtime session as profile `{0}`. Config now contains {1} saved session(s)."
-
 #: ui/text_formats.slint:454
 msgctxt "MainWindow"
 msgid "Deleted saved session `{0}` and persisted the updated config."
@@ -4272,6 +4005,11 @@ msgstr "Duplicated saved session `{1}` as `{0}`."
 msgctxt "MainWindow"
 msgid "Renamed saved session `{0}`."
 msgstr "Renamed saved session `{0}`."
+
+#: ui/text_formats.slint:466
+msgctxt "MainWindow"
+msgid "Moved saved session `{0}` to `{1}`."
+msgstr "Moved saved session `{0}` to `{1}`."
 
 #: ui/text_formats.slint:465
 msgctxt "MainWindow"
@@ -5260,11 +4998,6 @@ msgctxt "MainWindow"
 msgid "Created a runtime-backed session draft."
 msgstr "Created a runtime-backed session draft."
 
-#: ui/text_formats.slint:1088
-msgctxt "MainWindow"
-msgid "Canceled host key confirmation. No changes were written and the connection was not started."
-msgstr "Canceled host key confirmation. No changes were written and the connection was not started."
-
 #: ui/text_formats.slint:1091
 msgctxt "MainWindow"
 msgid "Canceled the password prompt. The connection was not started."
@@ -5600,11 +5333,6 @@ msgctxt "MainWindow"
 msgid "Connect the session before starting tunnel `{0}`."
 msgstr "Connect the session before starting tunnel `{0}`."
 
-#: ui/text_formats.slint:1319
-msgctxt "MainWindow"
-msgid "Tunnel `{0}` is configured, but SSH port forwarding is not provisioned by the runtime yet."
-msgstr "Tunnel `{0}` is configured, but SSH port forwarding is not provisioned by the runtime yet."
-
 #: ui/text_formats.slint:1322
 msgctxt "MainWindow"
 msgid "Tunnel `{0}` is not running; port forwarding is not provisioned yet."
@@ -5749,11 +5477,6 @@ msgstr "Saved proxy profile changes; all referencing sessions use them."
 msgctxt "MainWindow"
 msgid "Confirm deleting proxy profile `{0}`."
 msgstr "Confirm deleting proxy profile `{0}`."
-
-#: ui/text_formats.slint:1410
-msgctxt "MainWindow"
-msgid "Cannot delete `{0}`: it is used by saved sessions: {1}. Set those sessions to No Proxy first."
-msgstr "Cannot delete `{0}`: it is used by saved sessions: {1}. Set those sessions to No Proxy first."
 
 #: ui/text_formats.slint:1413
 msgctxt "MainWindow"
@@ -6088,11 +5811,6 @@ msgstr "Session logging: `{0}` is not `on` or `off`."
 msgctxt "MainWindow"
 msgid "Format: format must be `raw` or `sanitized`."
 msgstr "Format: format must be `raw` or `sanitized`."
-
-#: ui/text_formats.slint:1621
-msgctxt "MainWindow"
-msgid "Saved folder defaults for `{0}`. New terminals use them; open terminals keep their theme."
-msgstr "Saved folder defaults for `{0}`. New terminals use them; open terminals keep their theme."
 
 #: ui/text_formats.slint:1625
 msgctxt "MainWindow"
@@ -6640,11 +6358,6 @@ msgctxt "MainWindow"
 msgid "Select a managed key to remove."
 msgstr "Select a managed key to remove."
 
-#: ui/text_formats.slint:2044
-msgctxt "MainWindow"
-msgid "Removing `{0}` deletes its private key material and passphrase from the secret store. Used by: {1}."
-msgstr "Removing `{0}` deletes its private key material and passphrase from the secret store. Used by: {1}."
-
 #: ui/text_formats.slint:2047
 msgctxt "MainWindow"
 msgid "none"
@@ -6669,11 +6382,6 @@ msgstr "Delete “{0}”? This removes the user theme file and cannot be undone.
 msgctxt "MainWindow"
 msgid "Remove every saved host key from disk? This cannot be undone."
 msgstr "Remove every saved host key from disk? This cannot be undone."
-
-#: ui/text_formats.slint:2070
-msgctxt "MainWindow"
-msgid "Remove all saved keys for the selected host:port? This deletes the entire group, not just the selected key."
-msgstr "Remove all saved keys for the selected host:port? This deletes the entire group, not just the selected key."
 
 #: ui/text_formats.slint:2073
 msgctxt "MainWindow"
@@ -6701,11 +6409,6 @@ msgstr "Quit the application while sessions are still active?"
 msgctxt "MainWindow"
 msgid "Quit gTerm now? Active runtime sessions will be disconnected."
 msgstr "Quit gTerm now? Active runtime sessions will be disconnected."
-
-#: ui/text_formats.slint:2090
-msgctxt "MainWindow"
-msgid "An AI agent wants control of gTerm terminal sessions: run commands, read the screen, and open or close tabs. It cannot fill passwords or accept host keys — those stay in this app. Allow?"
-msgstr "An AI agent wants control of gTerm terminal sessions: run commands, read the screen, and open or close tabs. It cannot fill passwords or accept host keys — those stay in this app. Allow?"
 
 #: ui/text_formats.slint:2106
 msgctxt "MainWindow"
@@ -6782,20 +6485,10 @@ msgctxt "MainWindow"
 msgid "This directory is empty."
 msgstr "This directory is empty."
 
-#: ui/text_formats.slint:2175
-msgctxt "MainWindow"
-msgid "Append the public key to ~/.ssh/authorized_keys on {0} (idempotent; directory/file permissions are fixed)."
-msgstr "Append the public key to ~/.ssh/authorized_keys on {0} (idempotent; directory/file permissions are fixed)."
-
 #: ui/text_formats.slint:2178
 msgctxt "MainWindow"
 msgid "Open an SSH session to the target host first."
 msgstr "Open an SSH session to the target host first."
-
-#: ui/text_formats.slint:2181
-msgctxt "MainWindow"
-msgid "Open a session to the target host first; the key is appended idempotently with permission fixes."
-msgstr "Open a session to the target host first; the key is appended idempotently with permission fixes."
 
 #: ui/windows/about_window.slint:14 ui/windows/about_window.slint:61
 msgctxt "AboutWindow"
@@ -7031,11 +6724,6 @@ msgstr "Tokens"
 msgctxt "LoginStepKeysWindow"
 msgid "Type special keys as {{…}} (case-insensitive); double the braces for a literal brace."
 msgstr "Type special keys as {{…}} (case-insensitive); double the braces for a literal brace."
-
-#: ui/windows/login_step_keys.slint:142
-msgctxt "LoginStepKeysWindow"
-msgid "{{Enter}} / {{Return}} · {{Tab}} · {{Esc}} · {{Space}} · {{Backspace}} · {{Delete}} · {{Up}} {{Down}} {{Left}} {{Right}} · {{Home}} {{End}} · {{Ctrl+C}} {{Ctrl+D}} {{Ctrl+Z}} · {{Alt+…}} {{Shift+…}} · {{ {{ }} }}"
-msgstr "{{Enter}} / {{Return}} · {{Tab}} · {{Esc}} · {{Space}} · {{Backspace}} · {{Delete}} · {{Up}} {{Down}} {{Left}} {{Right}} · {{Home}} {{End}} · {{Ctrl+C}} {{Ctrl+D}} {{Ctrl+Z}} · {{Alt+…}} {{Shift+…}} · {{ {{ }} }}"
 
 #: ui/windows/login_step_keys.slint:150
 msgctxt "LoginStepKeysWindow"
@@ -7707,11 +7395,6 @@ msgctxt "TunnelEditorWindow"
 msgid "Disabled"
 msgstr "Disabled"
 
-#: ui/windows/tunnel_editor_window.slint:168
-msgctxt "TunnelEditorWindow"
-msgid "Tunnels are saved with the session; forwarding starts when the tunnel engine is available."
-msgstr "Tunnels are saved with the session; forwarding starts when the tunnel engine is available."
-
 #: ui/windows/tunnel_editor_window.slint:180
 msgctxt "TunnelEditorWindow"
 msgid "Cancel"
@@ -7721,3 +7404,614 @@ msgstr "Cancel"
 msgctxt "TunnelEditorWindow"
 msgid "Save"
 msgstr "Save"
+
+msgctxt "MainWindow"
+msgid "Sessions..."
+msgstr "Sessions..."
+
+msgctxt "SessionManagerWindow"
+msgid "Sessions"
+msgstr "Sessions"
+
+msgctxt "SessionManagerWindow"
+msgid "No saved sessions yet."
+msgstr "No saved sessions yet."
+
+msgctxt "SessionManagerWindow"
+msgid "Search sessions"
+msgstr "Search sessions"
+
+msgctxt "SessionManagerWindow"
+msgid "New Session"
+msgstr "New Session"
+
+msgctxt "SessionManagerWindow"
+msgid "New Folder"
+msgstr "New Folder"
+
+msgctxt "SessionManagerWindow"
+msgid "Refresh"
+msgstr "Refresh"
+
+msgctxt "SessionManagerWindow"
+msgid "Edit"
+msgstr "Edit"
+
+msgctxt "SessionManagerWindow"
+msgid "Duplicate"
+msgstr "Duplicate"
+
+msgctxt "SessionManagerWindow"
+msgid "Delete"
+msgstr "Delete"
+
+msgctxt "SessionManagerWindow"
+msgid "Close"
+msgstr "Close"
+
+msgctxt "SessionManagerWindow"
+msgid "SFTP"
+msgstr "SFTP"
+
+msgctxt "SessionManagerWindow"
+msgid "Connect"
+msgstr "Connect"
+
+msgctxt "FindWindow"
+msgid "Find"
+msgstr "Find"
+
+msgctxt "FindWindow"
+msgid "Find what:"
+msgstr "Find what:"
+
+msgctxt "FindWindow"
+msgid "Regex (Rust syntax)"
+msgstr "Regex (Rust syntax)"
+
+msgctxt "FindWindow"
+msgid "Search terminal text"
+msgstr "Search terminal text"
+
+msgctxt "FindWindow"
+msgid "Match case"
+msgstr "Match case"
+
+msgctxt "FindWindow"
+msgid "Match whole word"
+msgstr "Match whole word"
+
+msgctxt "FindWindow"
+msgid "Regular expression"
+msgstr "Regular expression"
+
+msgctxt "FindWindow"
+msgid "Search across all tabs"
+msgstr "Search across all tabs"
+
+msgctxt "FindWindow"
+msgid "Direction"
+msgstr "Direction"
+
+msgctxt "FindWindow"
+msgid "Up"
+msgstr "Up"
+
+msgctxt "FindWindow"
+msgid "Down"
+msgstr "Down"
+
+msgctxt "FindWindow"
+msgid "Close"
+msgstr "Close"
+
+msgctxt "FindWindow"
+msgid "Enter text to search across all open tabs."
+msgstr "Enter text to search across all open tabs."
+
+msgctxt "FindWindow"
+msgid "No matches in any open tab."
+msgstr "No matches in any open tab."
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be renamed."
+msgstr "Built-in root folder cannot be renamed."
+
+msgctxt "MainWindow"
+msgid "Built-in root folder cannot be deleted."
+msgstr "Built-in root folder cannot be deleted."
+
+#: ui/components/panel_frame.slint:270
+msgctxt "PanelFrame"
+msgid "Move to Left Top"
+msgstr "Move to Left Top"
+
+#: ui/components/panel_frame.slint:278
+msgctxt "PanelFrame"
+msgid "Move to Left Bottom"
+msgstr "Move to Left Bottom"
+
+#: ui/components/panel_frame.slint:286
+msgctxt "PanelFrame"
+msgid "Move to Bottom Left"
+msgstr "Move to Bottom Left"
+
+#: ui/components/panel_frame.slint:294
+msgctxt "PanelFrame"
+msgid "Move to Right Top"
+msgstr "Move to Right Top"
+
+#: ui/components/panel_frame.slint:302
+msgctxt "PanelFrame"
+msgid "Move to Right Bottom"
+msgstr "Move to Right Bottom"
+
+#: ui/components/panel_frame.slint:310
+msgctxt "PanelFrame"
+msgid "Move to Bottom Right"
+msgstr "Move to Bottom Right"
+
+#: ui/components/session_tree.slint:103
+msgctxt "SessionTreeRowItem"
+msgid "Saved Sessions"
+msgstr "Saved Sessions"
+
+#: ui/components/sftp_panel.slint:727 ui/components/sftp_panel.slint:787
+msgctxt "SftpPanel"
+msgid "Loading…"
+msgstr "Loading…"
+
+#: ui/main_window.slint:1495
+msgctxt "MainWindow"
+msgid "File Transfer"
+msgstr "File Transfer"
+
+#: ui/main_window.slint:1500
+msgctxt "MainWindow"
+msgid "Connect an SSH terminal before opening File Transfer."
+msgstr "Connect an SSH terminal before opening File Transfer."
+
+#: ui/main_window.slint:1510
+msgctxt "MainWindow"
+msgid "File Transfer (SFTP)"
+msgstr "File Transfer (SFTP)"
+
+#: ui/main_window.slint:1512
+msgctxt "MainWindow"
+msgid "Toggle the SFTP file transfer dock panel."
+msgstr "Toggle the SFTP file transfer dock panel."
+
+#: ui/main_window.slint:1664
+msgctxt "MainWindow"
+msgid "Transfer Files"
+msgstr "Transfer Files"
+
+#: ui/main_window.slint:1670
+msgctxt "MainWindow"
+msgid "Connect an SSH terminal before transferring files."
+msgstr "Connect an SSH terminal before transferring files."
+
+#: ui/pages/private_keys.slint:497 ui/pages/private_keys.slint:498
+msgctxt "PrivateKeysPage"
+msgid "Save passphrase"
+msgstr "Save passphrase"
+
+#: ui/pages/proxies.slint:189 ui/pages/proxies.slint:492
+msgctxt "ProxiesPage"
+msgid "Edit"
+msgstr "Edit"
+
+#: ui/pages/proxies.slint:416
+msgctxt "ProxiesPage"
+msgid "No proxy selected."
+msgstr "No proxy selected."
+
+#: ui/pages/proxies.slint:417
+msgctxt "ProxiesPage"
+msgid "Select a proxy to see details."
+msgstr "Select a proxy to see details."
+
+#: ui/pages/proxies.slint:425
+msgctxt "ProxiesPage"
+msgid "Create a proxy first."
+msgstr "Create a proxy first."
+
+#: ui/pages/proxies.slint:461
+msgctxt "ProxiesPage"
+msgid "Address"
+msgstr "Address"
+
+#: ui/pages/proxies.slint:468 ui/pages/proxies.slint:473 ui/pages/proxies.slint:483
+msgctxt "ProxiesPage"
+msgid "None"
+msgstr "None"
+
+#: ui/pages/proxies.slint:473
+msgctxt "ProxiesPage"
+msgid "Saved"
+msgstr "Saved"
+
+#: ui/pages/proxies.slint:482
+msgctxt "ProxiesPage"
+msgid "Used by"
+msgstr "Used by"
+
+#: ui/pages/proxies.slint:497
+msgctxt "ProxiesPage"
+msgid "Testing…"
+msgstr "Testing…"
+
+#: ui/pages/proxies.slint:549
+msgctxt "ProxiesPage"
+msgid "Close"
+msgstr "Close"
+
+#: ui/pages/session_editor.slint:1053 ui/pages/session_editor.slint:1054
+msgctxt "SessionEditor"
+msgid "Edit"
+msgstr "Edit"
+
+#: ui/pages/session_editor.slint:1061 ui/pages/session_editor.slint:1062
+msgctxt "SessionEditor"
+msgid "Move Up"
+msgstr "Move Up"
+
+#: ui/pages/session_editor.slint:1069 ui/pages/session_editor.slint:1070
+msgctxt "SessionEditor"
+msgid "Move Down"
+msgstr "Move Down"
+
+#: ui/pages/session_editor.slint:1077 ui/pages/session_editor.slint:1078
+msgctxt "SessionEditor"
+msgid "Delete"
+msgstr "Delete"
+
+#: ui/pages/session_editor.slint:1278
+msgctxt "SessionEditor"
+msgid "Inherited from the parent. Editing any step will turn off Inherit for this session."
+msgstr "Inherited from the parent. Editing any step will turn off Inherit for this session."
+
+#: ui/pages/session_editor.slint:1507
+msgctxt "SessionEditor"
+msgid "Using {0} tunnel(s) from the parent. Editing will turn off Inherit for this session."
+msgstr "Using {0} tunnel(s) from the parent. Editing will turn off Inherit for this session."
+
+#: ui/pages/settings.slint:650
+msgctxt "SettingsDialog"
+msgid "Wide lines"
+msgstr "Wide lines"
+
+#: ui/pages/settings.slint:654
+msgctxt "SettingsDialog"
+msgid "Truncate"
+msgstr "Truncate"
+
+#: ui/pages/settings.slint:654
+msgctxt "SettingsDialog"
+msgid "Wrap"
+msgstr "Wrap"
+
+#: ui/pages/settings.slint:664
+msgctxt "SettingsDialog"
+msgid "Choose whether wider historical output truncates or wraps to fit."
+msgstr "Choose whether wider historical output truncates or wraps to fit."
+
+#: ui/pages/settings.slint:1148
+msgctxt "SettingsDialog"
+msgid "Connect your AI host via Streamable HTTP (/mcp) or SSE (/sse)."
+msgstr "Connect your AI host via Streamable HTTP (/mcp) or SSE (/sse)."
+
+#: ui/text_formats.slint:543
+msgctxt "MainWindow"
+msgid "The connection attempt to {0} timed out."
+msgstr "The connection attempt to {0} timed out."
+
+#: ui/text_formats.slint:546
+msgctxt "MainWindow"
+msgid "Connect All finished: {0} active, {1} failed."
+msgstr "Connect All finished: {0} active, {1} failed."
+
+#: ui/text_formats.slint:549
+msgctxt "MainWindow"
+msgid "Quick command not found."
+msgstr "Quick command not found."
+
+#: ui/text_formats.slint:552
+msgctxt "MainWindow"
+msgid "Quick command group not found."
+msgstr "Quick command group not found."
+
+#: ui/text_formats.slint:555
+msgctxt "MainWindow"
+msgid "Could not save quick command groups: {0}"
+msgstr "Could not save quick command groups: {0}"
+
+#: ui/text_formats.slint:558
+msgctxt "MainWindow"
+msgid "Moved group `{0}`."
+msgstr "Moved group `{0}`."
+
+#: ui/text_formats.slint:561
+msgctxt "MainWindow"
+msgid "Deleted group `{0}`. {1} quick command(s) moved to Ungrouped."
+msgstr "Deleted group `{0}`. {1} quick command(s) moved to Ungrouped."
+
+#: ui/text_formats.slint:564
+msgctxt "MainWindow"
+msgid "Quick command `{0}` is already in `{1}`."
+msgstr "Quick command `{0}` is already in `{1}`."
+
+#: ui/text_formats.slint:567
+msgctxt "MainWindow"
+msgid "Could not save quick command `{0}`: {1}"
+msgstr "Could not save quick command `{0}`: {1}"
+
+#: ui/text_formats.slint:570
+msgctxt "MainWindow"
+msgid "Duplicated quick command as `{0}`."
+msgstr "Duplicated quick command as `{0}`."
+
+#: ui/text_formats.slint:573
+msgctxt "MainWindow"
+msgid "Deleted quick command `{0}`."
+msgstr "Deleted quick command `{0}`."
+
+#: ui/text_formats.slint:576
+msgctxt "MainWindow"
+msgid "Moved quick command `{0}`."
+msgstr "Moved quick command `{0}`."
+
+#: ui/text_formats.slint:579
+msgctxt "MainWindow"
+msgid "Open a connected terminal before running quick command `{0}`."
+msgstr "Open a connected terminal before running quick command `{0}`."
+
+#: ui/text_formats.slint:582
+msgctxt "MainWindow"
+msgid "Connect the terminal before running quick command `{0}`."
+msgstr "Connect the terminal before running quick command `{0}`."
+
+#: ui/text_formats.slint:585
+msgctxt "MainWindow"
+msgid "Ran quick command `{0}`."
+msgstr "Ran quick command `{0}`."
+
+#: ui/text_formats.slint:588
+msgctxt "MainWindow"
+msgid "Failed to run quick command `{0}`: {1}"
+msgstr "Failed to run quick command `{0}`: {1}"
+
+#: ui/text_formats.slint:591
+msgctxt "MainWindow"
+msgid "Transfer `{0}` has no retained job details, so it was not retried."
+msgstr "Transfer `{0}` has no retained job details, so it was not retried."
+
+#: ui/text_formats.slint:594
+msgctxt "MainWindow"
+msgid "Could not retry transfer `{0}`: the transfer worker is unavailable."
+msgstr "Could not retry transfer `{0}`: the transfer worker is unavailable."
+
+#: ui/text_formats.slint:1383
+msgctxt "MainWindow"
+msgid "Could not start tunnel `{0}`: {1}"
+msgstr "Could not start tunnel `{0}`: {1}"
+
+#: ui/text_formats.slint:1386
+msgctxt "MainWindow"
+msgid "Could not stop tunnel `{0}`: {1}"
+msgstr "Could not stop tunnel `{0}`: {1}"
+
+#: ui/text_formats.slint:1392
+msgctxt "MainWindow"
+msgid "Tunnel `{0}` is already running."
+msgstr "Tunnel `{0}` is already running."
+
+#: ui/text_formats.slint:1395
+msgctxt "MainWindow"
+msgid "Starting tunnel `{0}`; waiting for the forwarder to listen."
+msgstr "Starting tunnel `{0}`; waiting for the forwarder to listen."
+
+#: ui/text_formats.slint:1398
+msgctxt "MainWindow"
+msgid "Stopping tunnel `{0}` ..."
+msgstr "Stopping tunnel `{0}` ..."
+
+#: ui/windows/login_step_keys.slint:122
+msgctxt "LoginStepKeysWindow"
+msgid "Expand session tokens ({{host}}, {{username}})"
+msgstr "Expand session tokens ({{host}}, {{username}})"
+
+#: ui/windows/login_step_keys.slint:151
+msgctxt "LoginStepKeysWindow"
+msgid "{{Enter}} / {{Return}} · {{Tab}} · {{Esc}} · {{Space}} · {{Backspace}} · {{Delete}}"
+msgstr "{{Enter}} / {{Return}} · {{Tab}} · {{Esc}} · {{Space}} · {{Backspace}} · {{Delete}}"
+
+#: ui/windows/login_step_keys.slint:159
+msgctxt "LoginStepKeysWindow"
+msgid "{{Up}} {{Down}} {{Left}} {{Right}} · {{Home}} {{End}} · {{Ctrl+C}} {{Ctrl+D}} {{Ctrl+Z}} · {{Alt+…}} {{Shift+…}}"
+msgstr "{{Up}} {{Down}} {{Left}} {{Right}} · {{Home}} {{End}} · {{Ctrl+C}} {{Ctrl+D}} {{Ctrl+Z}} · {{Alt+…}} {{Shift+…}}"
+
+#: ui/windows/proxy_editor_window.slint:26 ui/windows/proxy_editor_window.slint:82
+msgctxt "ProxyEditorWindow"
+msgid "Edit Proxy"
+msgstr "Edit Proxy"
+
+#: ui/windows/proxy_editor_window.slint:26 ui/windows/proxy_editor_window.slint:82
+msgctxt "ProxyEditorWindow"
+msgid "New Proxy"
+msgstr "New Proxy"
+
+#: ui/windows/proxy_editor_window.slint:110
+msgctxt "ProxyEditorWindow"
+msgid "Name"
+msgstr "Name"
+
+#: ui/windows/proxy_editor_window.slint:114
+msgctxt "ProxyEditorWindow"
+msgid "e.g. Corp SOCKS"
+msgstr "e.g. Corp SOCKS"
+
+#: ui/windows/proxy_editor_window.slint:121
+msgctxt "ProxyEditorWindow"
+msgid "Protocol"
+msgstr "Protocol"
+
+#: ui/windows/proxy_editor_window.slint:135
+msgctxt "ProxyEditorWindow"
+msgid "Host"
+msgstr "Host"
+
+#: ui/windows/proxy_editor_window.slint:146
+msgctxt "ProxyEditorWindow"
+msgid "Port"
+msgstr "Port"
+
+#: ui/windows/proxy_editor_window.slint:158
+msgctxt "ProxyEditorWindow"
+msgid "Username"
+msgstr "Username"
+
+#: ui/windows/proxy_editor_window.slint:162 ui/windows/proxy_editor_window.slint:176
+msgctxt "ProxyEditorWindow"
+msgid "Optional"
+msgstr "Optional"
+
+#: ui/windows/proxy_editor_window.slint:169
+msgctxt "ProxyEditorWindow"
+msgid "Password"
+msgstr "Password"
+
+#: ui/windows/proxy_editor_window.slint:175
+msgctxt "ProxyEditorWindow"
+msgid "Leave empty to keep saved password"
+msgstr "Leave empty to keep saved password"
+
+#: ui/windows/proxy_editor_window.slint:183 ui/windows/proxy_editor_window.slint:186
+msgctxt "ProxyEditorWindow"
+msgid "DNS via proxy"
+msgstr "DNS via proxy"
+
+#: ui/windows/proxy_editor_window.slint:185
+msgctxt "ProxyEditorWindow"
+msgid "On"
+msgstr "On"
+
+#: ui/windows/proxy_editor_window.slint:185
+msgctxt "ProxyEditorWindow"
+msgid "Off"
+msgstr "Off"
+
+#: ui/windows/proxy_editor_window.slint:223
+msgctxt "ProxyEditorWindow"
+msgid "Cancel"
+msgstr "Cancel"
+
+#: ui/windows/proxy_editor_window.slint:228
+msgctxt "ProxyEditorWindow"
+msgid "Save"
+msgstr "Save"
+
+#: ui/windows/proxy_editor_window.slint:228
+msgctxt "ProxyEditorWindow"
+msgid "Create"
+msgstr "Create"
+
+#: ui/components/auth_prompt_dialog.slint:206
+msgctxt "AuthPromptDialog"
+msgid "Pick a method the server accepts. Switching and retrying keeps what you typed."
+msgstr "Pick a method the server accepts. Switching and retrying keeps what you typed."
+
+#: ui/components/host_key_dialog.slint:112
+msgctxt "HostKeyDialog"
+msgid "Compare the fingerprint with a trusted source before trusting."
+msgstr "Compare the fingerprint with a trusted source before trusting."
+
+#: ui/text_formats.slint:133 ui/text_formats.slint:1242
+msgctxt "MainWindow"
+msgid "Saved session loaded. Run Auth Test to check the current form before saving."
+msgstr "Saved session loaded. Run Auth Test to check the current form before saving."
+
+#: ui/components/host_key_dialog.slint:122
+msgctxt "HostKeyDialog"
+msgid "Key mismatch: possible man-in-the-middle attack. Only Replace and Trust if you verified the new key elsewhere; it overwrites the stored key."
+msgstr "Key mismatch: possible man-in-the-middle attack. Only Replace and Trust if you verified the new key elsewhere; it overwrites the stored key."
+
+#: ui/components/logging_dialog.slint:351
+msgctxt "LoggingDialog"
+msgid "Local input (including passwords) is logged in plain text. Confirm before enabling."
+msgstr "Local input (including passwords) is logged in plain text. Confirm before enabling."
+
+#: ui/components/password_prompt_dialog.slint:62
+msgctxt "PasswordPromptDialog"
+msgid "Used for this connection only; not saved unless you choose to remember it."
+msgstr "Used for this connection only; not saved unless you choose to remember it."
+
+#: ui/components/sftp_panel.slint:1454
+msgctxt "SftpConflictDialog"
+msgid "Overwrite replaces, Rename keeps both, Skip leaves them as-is."
+msgstr "Overwrite replaces, Rename keeps both, Skip leaves them as-is."
+
+#: ui/text_formats.slint:451
+msgctxt "MainWindow"
+msgid "Saved active runtime session as `{0}`. Config now has {1} saved session(s)."
+msgstr "Saved active runtime session as `{0}`. Config now has {1} saved session(s)."
+
+#: ui/text_formats.slint:540
+msgctxt "MainWindow"
+msgid "Connected to {0}, but the shell is not live. Reconnect or check the worker log."
+msgstr "Connected to {0}, but the shell is not live. Reconnect or check the worker log."
+
+#: ui/text_formats.slint:1146
+msgctxt "MainWindow"
+msgid "Canceled host key confirmation. Nothing was saved or connected."
+msgstr "Canceled host key confirmation. Nothing was saved or connected."
+
+#: ui/text_formats.slint:1377
+msgctxt "MainWindow"
+msgid "Tunnel `{0}` is configured, but port forwarding is not available."
+msgstr "Tunnel `{0}` is configured, but port forwarding is not available."
+
+#: ui/text_formats.slint:1389
+msgctxt "MainWindow"
+msgid "No live SessionWorker connection for this session; SSH port forwarding is unavailable."
+msgstr "No live SessionWorker connection for this session; SSH port forwarding is unavailable."
+
+#: ui/text_formats.slint:1486
+msgctxt "MainWindow"
+msgid "Cannot delete `{0}`: used by saved sessions {1}. Set them to No Proxy first."
+msgstr "Cannot delete `{0}`: used by saved sessions {1}. Set them to No Proxy first."
+
+#: ui/text_formats.slint:1697
+msgctxt "MainWindow"
+msgid "Saved folder defaults for `{0}`. New terminals use them; open ones keep their theme."
+msgstr "Saved folder defaults for `{0}`. New terminals use them; open ones keep their theme."
+
+#: ui/text_formats.slint:2120
+msgctxt "MainWindow"
+msgid "Removing `{0}` deletes its key and passphrase from the secret store. Used by: {1}."
+msgstr "Removing `{0}` deletes its key and passphrase from the secret store. Used by: {1}."
+
+#: ui/text_formats.slint:2146
+msgctxt "MainWindow"
+msgid "Delete all saved keys for the selected host:port? This removes the whole group."
+msgstr "Delete all saved keys for the selected host:port? This removes the whole group."
+
+#: ui/text_formats.slint:2166
+msgctxt "MainWindow"
+msgid "Allow an AI agent to control gTerm sessions? It can run commands, read the screen and open or close tabs, but cannot fill passwords or accept host keys."
+msgstr "Allow an AI agent to control gTerm sessions? It can run commands, read the screen and open or close tabs, but cannot fill passwords or accept host keys."
+
+#: ui/text_formats.slint:2251
+msgctxt "MainWindow"
+msgid "Add the public key to ~/.ssh/authorized_keys on {0}. Safe to repeat; fixes permissions."
+msgstr "Add the public key to ~/.ssh/authorized_keys on {0}. Safe to repeat; fixes permissions."
+
+#: ui/text_formats.slint:2257
+msgctxt "MainWindow"
+msgid "Connect to the target host first. The key is added safely; permissions are fixed."
+msgstr "Connect to the target host first. The key is added safely; permissions are fixed."
+
+#: ui/windows/tunnel_editor_window.slint:170
+msgctxt "TunnelEditorWindow"
+msgid "Tunnels are saved with the session and start when it connects."
+msgstr "Tunnels are saved with the session and start when it connects."

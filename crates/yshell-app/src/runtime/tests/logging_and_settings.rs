@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 use yshell_config::{
     ConfigDocument, ConfigStore, LoggingProfile, MiddleClickAction, MultiLinePastePolicy,
-    RightClickAction, TerminalProfile,
+    RightClickAction, TerminalProfile, WideLineMode,
 };
 use yshell_logging::{LogMode, TranscriptFormat};
 use yshell_terminal::{DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS};
@@ -134,9 +134,13 @@ fn reduce_motion_setting_persists_to_the_config_file() {
     let mut runtime =
         AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
     assert!(!runtime.config_document.ui.reduce_motion);
+    assert!(!runtime.projection().settings_reduce_motion);
 
-    let _ = runtime.set_reduce_motion(true).expect("save reduce motion");
+    let reduced = runtime.set_reduce_motion(true).expect("save reduce motion");
     assert!(runtime.config_document.ui.reduce_motion);
+    // The GPUI Shell reads the persisted preference from this projection
+    // field (and mirrors it into `gpui::App::set_reduce_motion`).
+    assert!(reduced.settings_reduce_motion);
     // `[ui] reduce_motion` is the only source (no environment variable).
     let toml = fs::read_to_string(temp.path().join("config.toml")).expect("read config");
     assert!(toml.contains("reduce_motion = true"), "{toml}");
@@ -144,6 +148,52 @@ fn reduce_motion_setting_persists_to_the_config_file() {
     let reloaded =
         AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("reloaded runtime");
     assert!(reloaded.config_document.ui.reduce_motion);
+    assert!(reloaded.projection().settings_reduce_motion);
+
+    let mut runtime = reloaded;
+    let motion = runtime.set_reduce_motion(false).expect("allow motion");
+    assert!(!motion.settings_reduce_motion);
+    let toml = fs::read_to_string(temp.path().join("config.toml")).expect("read config");
+    assert!(toml.contains("reduce_motion = false"), "{toml}");
+}
+
+#[test]
+fn resident_in_tray_setting_persists_without_enabling_mcp() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    assert!(!runtime.config_document.ui.resident_in_tray);
+    assert!(!runtime.resident_in_tray());
+    assert!(!runtime.projection().settings_resident_in_tray);
+
+    let resident = runtime
+        .set_resident_in_tray(true)
+        .expect("save resident in tray");
+    assert!(runtime.config_document.ui.resident_in_tray);
+    assert!(runtime.resident_in_tray());
+    assert!(resident.settings_resident_in_tray);
+    // 常驻不会顺手启用 MCP，也不会改 mcp_enabled。
+    assert!(!resident.settings_mcp_enabled);
+    assert!(!runtime.config_document.ui.mcp_enabled);
+    assert!(!runtime.mcp_enabled());
+    let toml = fs::read_to_string(temp.path().join("config.toml")).expect("read config");
+    assert!(toml.contains("resident_in_tray = true"), "{toml}");
+    assert!(toml.contains("mcp_enabled = false"), "{toml}");
+
+    let reloaded =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("reloaded runtime");
+    assert!(reloaded.config_document.ui.resident_in_tray);
+    assert!(reloaded.projection().settings_resident_in_tray);
+    assert!(!reloaded.mcp_enabled());
+
+    let mut runtime = reloaded;
+    let ordinary = runtime
+        .set_resident_in_tray(false)
+        .expect("stop resident in tray");
+    assert!(!ordinary.settings_resident_in_tray);
+    assert!(!runtime.resident_in_tray());
+    let toml = fs::read_to_string(temp.path().join("config.toml")).expect("read config");
+    assert!(toml.contains("resident_in_tray = false"), "{toml}");
 }
 
 #[test]
@@ -220,7 +270,7 @@ fn settings_terminal_save_applies_to_existing_sessions() {
         );
         for index in 0..200 {
             // D1：应用内诊断不再写终端网格；这里直接以"远端输出"方式喂数据。
-            let line = format!("scrollback sample line {index}\n");
+            let line = format!("scrollback sample line {index}\r\n");
             session
                 .terminal_parser
                 .advance(&mut session.terminal_grid, line.as_bytes());
@@ -329,15 +379,22 @@ fn settings_terminal_interactions_default_project_and_persist() {
         MultiLinePastePolicy::Ask
     );
     assert!(!runtime.settings_terminal_auto_copy);
+    assert_eq!(
+        runtime.settings_terminal_wide_line_mode,
+        WideLineMode::Truncate
+    );
 
     runtime.update_settings_terminal_middle_click(1);
     runtime.update_settings_terminal_right_click(1);
     runtime.update_settings_terminal_multi_line_paste(2);
     runtime.update_settings_terminal_auto_copy(true);
+    let updated = runtime.update_settings_terminal_wide_line_mode(1);
+    assert_eq!(updated.settings_terminal_wide_line_mode_index, 1);
     let saved = runtime
         .save_settings_terminal()
         .expect("save terminal settings");
     assert_eq!(saved.settings_terminal_status_kind_text, "saved");
+    assert_eq!(saved.settings_terminal_wide_line_mode_index, 1);
 
     let persisted = ConfigStore::new(temp.path())
         .load_or_recover()
@@ -353,6 +410,7 @@ fn settings_terminal_interactions_default_project_and_persist() {
         MultiLinePastePolicy::Block
     );
     assert!(persisted.ui.terminal_auto_copy);
+    assert_eq!(persisted.ui.terminal_wide_line_mode, WideLineMode::Wrap);
 
     // 粘贴 / 自动复制读取运行中的 [ui] 配置，保存后立即生效。
     assert_eq!(
@@ -360,6 +418,10 @@ fn settings_terminal_interactions_default_project_and_persist() {
         MultiLinePastePolicy::Block
     );
     assert!(runtime.config_document.ui.terminal_auto_copy);
+    assert_eq!(
+        runtime.config_document.ui.terminal_wide_line_mode,
+        WideLineMode::Wrap
+    );
 }
 
 #[test]
@@ -370,6 +432,7 @@ fn settings_terminal_reset_restores_interaction_defaults() {
     let _ = runtime.update_settings_terminal_right_click(2);
     let _ = runtime.update_settings_terminal_multi_line_paste(1);
     let _ = runtime.update_settings_terminal_auto_copy(true);
+    let _ = runtime.update_settings_terminal_wide_line_mode(1);
 
     let projection = runtime.reset_settings_terminal_defaults();
 
@@ -377,6 +440,7 @@ fn settings_terminal_reset_restores_interaction_defaults() {
         projection.settings_terminal_status_kind_text,
         "defaults-loaded"
     );
+    assert_eq!(projection.settings_terminal_wide_line_mode_index, 0);
     assert_eq!(
         runtime.settings_terminal_middle_click,
         MiddleClickAction::Paste
@@ -390,6 +454,10 @@ fn settings_terminal_reset_restores_interaction_defaults() {
         MultiLinePastePolicy::Ask
     );
     assert!(!runtime.settings_terminal_auto_copy);
+    assert_eq!(
+        runtime.settings_terminal_wide_line_mode,
+        WideLineMode::Truncate
+    );
 }
 
 #[test]

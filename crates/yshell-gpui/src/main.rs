@@ -1,0 +1,2977 @@
+//! `gterm-ui-gpui`: the GPUI desktop shell binary.
+//!
+//! This binary owns only the UI process: one or more real native OS windows
+//! (GPUI `Window`s), each with its own `ShellView` entity, sharing one Host
+//! attachment through a single blocking IPC worker (`host_worker`) talking to
+//! the already-running Host over `host-bridge.json`. It never starts a Host and
+//! never parses terminals itself: terminal frames come from Host snapshots
+//! through the native `yshell-terminal` renderer.
+//!
+//! # Multi-window (Stage B / B2)
+//!
+//! * Every main window is a real top-level OS window with the **native OS
+//!   titlebar** (D47: no custom caption/drag strip). The Host is the only owner
+//!   of window ids (`allocate_window`, `move_tab_to_new_window`,
+//!   `main_window_id`, ...); the worker polls `projection_for_window(id)` +
+//!   active/secondary snapshots per Host window id and the pump routes every
+//!   event to the matching window view.
+//! * File > New Window (`HostCommand::AllocateWindow`) and the tab context
+//!   menu's Move to New Window / Move to Main Window are the real entry points.
+//!   A second `yshell` launch arrives as the Host `OpenWindow` notification and
+//!   allocates a real window too.
+//! * Native close (OS X) and the legacy `ShellAction::CloseWindow` ask the Host
+//!   `request_close_window`; the window is removed only after the Host's
+//!   decision is confirmed (`view/window_manager.rs`: Host-pending per-window
+//!   `confirm_close`, or the Shell-local last-window quit prompt).
+//! * Independent native OS tool windows (`view/tool_window.rs`, D47) — Stage
+//!   D / S1: Settings, Logging, Find, Sessions Manager, Known Hosts, Proxies,
+//!   Terminal Styles, Private Keys, Session Editor, Folder Editor and the Auth
+//!   prompts. One native window per kind. Host-projected dialogs open/close
+//!   from the authoritative projection (`ensure_projected_tool_windows` /
+//!   `sync_tool_windows_lifecycle`); Find / Sessions Manager open from their
+//!   menu/action handler. While a kind is hosted natively the main window
+//!   suppresses that in-shell overlay and stays usable
+//!   (`sync_native_tool_ownership`). Quick Connect, About, window/close
+//!   confirmations, Quick Commands dialogs and the SFTP sub-dialogs remain
+//!   in-shell in the main window.
+//! * Plain Ctrl+Q never quits mid-modal: a per-window `intercept_keystrokes`
+//!   guard swallows it while the focused window's view reports a modal/prompt
+//!   (`ShellView::ctrl_q_blocked`). Quick Connect, the dock keyboard owner and
+//!   the ordinary terminal keep the normal app Quit binding.
+//! * All other keyboard / IME / clipboard / pointer behaviour of a main window
+//!   is the existing single-window implementation, now per window. Before any
+//!   input the binary tells the Host `focus_window([id])` so Host tab/session
+//!   actions always target the interactive window.
+
+// GUI subsystem: never show a console window for the GPUI Shell (it has no
+// stdout CLI; its only arguments are `--config-dir` / attach protocol).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod assets;
+mod host_worker;
+mod terminal_frame;
+mod terminal_input;
+mod terminal_links;
+mod terminal_pointer;
+mod terminal_scrollbar;
+mod view;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    point, prelude::*, px, size, AnyWindowHandle, App, Bounds, ClipboardItem, Entity, ScrollDelta,
+    TitlebarOptions, Window, WindowBounds, WindowId, WindowKind, WindowOptions,
+};
+use gpui_platform::application;
+use serde_json::Value;
+use yshell_gpui_host::WireTerminalSnapshot;
+use yshell_gpui_wire::ShellProjection;
+
+use host_worker::{CloseWindowAction, HostCommand, HostEvent, HostWorker};
+use terminal_frame::{state_from_projection, terminal_input_state, TerminalPainter};
+use terminal_input::{
+    claims_keydown, map_key, paste_ui_call, wheel_step_from_delta, GpuiKey, TerminalInputAction,
+    TerminalInputState,
+};
+use terminal_pointer::TerminalPointerCommand;
+use view::tool_window::{
+    place_window_rect, tool_window_size_needs_correction, PlacementRect, ToolWindowKind,
+    TOOL_WINDOW_MARGIN, TOOL_WINDOW_SIZE_TOLERANCE,
+};
+use view::{HostArg, ShellAction, ShellState, ShellView, TerminalSlot, WorkspaceContent};
+
+/// GPUI event-pump cadence while the worker has no events ready.
+const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// Terminal viewport re-sync cadence (DPI / appearance changes can alter cell
+/// metrics without a Host-dirty tick).
+const VIEWPORT_SYNC_INTERVAL: Duration = Duration::from_millis(192);
+
+/// The current terminal frame ready to hand to the view, at its natural
+/// logical size and with the Host-rendered surface background.
+fn terminal_slot(painter: &TerminalPainter) -> TerminalSlot {
+    let Some(image) = painter.image() else {
+        return TerminalSlot::Empty;
+    };
+    let Some((logical_width, logical_height)) = painter.logical_size() else {
+        return TerminalSlot::Empty;
+    };
+    TerminalSlot::Image {
+        image,
+        logical_width,
+        logical_height,
+        cell_size: painter.cell_size(),
+        background: painter.background(),
+        // Stage F / task-4: Host cursor cell, used by the view's inline IME
+        // preedit overlay and the candidate-window placement hint.
+        cursor: painter.cursor(),
+        links: painter.links(),
+    }
+}
+
+fn config_dir_from_args() -> Option<PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--config-dir" {
+            if let Some(value) = args.next() {
+                return Some(PathBuf::from(value));
+            }
+        } else if let Some(value) = arg.strip_prefix("--config-dir=") {
+            return Some(PathBuf::from(value));
+        }
+    }
+    None
+}
+
+fn default_config_dir() -> PathBuf {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return PathBuf::from(profile).join("Documents").join("gTerm");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".config").join("yshell");
+        }
+    }
+    PathBuf::from("yshell-config")
+}
+
+fn send_ui_call(worker: &HostWorker, method: &str, args: Value) {
+    worker.send(HostCommand::UiCall {
+        method: method.to_owned(),
+        args,
+    });
+}
+
+/// Translate one view action into the Host UI call the worker sends.
+///
+/// Most actions come from the string-argument `ShellAction::suggested_host_call`
+/// table. Special cases handled here:
+///
+/// * `ConfirmCloseTabs { dont_ask }` -> `confirm_close_tabs_with([dont_ask])`
+///   with a **JSON boolean**. The Host decodes `arg_bool`; sending the string
+///   `"true"`/`"false"` (what the generic string bridge would do with the
+///   `suggested_host_call` placeholder) is rejected. Never encode this bool as
+///   text.
+/// * `CancelCloseTabs` -> `cancel_close_tabs([])`.
+/// * `QuickConnectSubmit`: `ShellView::dispatch` rewrites a bare submit (Enter
+///   in the Quick Connect field / the Connect button) into
+///   `QuickConnectSubmitTarget` carrying the input that was current when the
+///   action was dispatched, so this handler never reads the `ShellView` entity
+///   (reading it back while it is being updated panics). The bare variant is
+///   only a defensive fallback for a direct handler call that bypassed
+///   `dispatch`: with no view read available it must not guess an input, so it
+///   sends nothing. Do not reintroduce an entity read here.
+/// * `SetSplitRatio { split_id, ratio_permille }` (B1): the Host decodes
+///   `arg_i32` + `arg_f32`, so the ratio must be a JSON float
+///   (`ratio_permille / 1000.0`), never an integer/string.
+///
+/// Multi-window actions (`NewWindow`, `MoveTabToNewWindow`,
+/// `MoveTabToMainWindow`, window close confirm/cancel) are handled in
+/// `handle_main_action` because they need the dispatching window's Host id.
+fn host_call_for_action(action: &ShellAction) -> Option<(&'static str, Value)> {
+    match action {
+        ShellAction::QuickConnectSubmit => None,
+        ShellAction::QuickConnectSubmitTarget { target } => Some((
+            "handle_quick_connect",
+            Value::Array(vec![Value::String(target.clone())]),
+        )),
+        ShellAction::ConfirmCloseTabs { dont_ask } => Some((
+            "confirm_close_tabs_with",
+            Value::Array(vec![Value::Bool(*dont_ask)]),
+        )),
+        ShellAction::CancelCloseTabs => Some(("cancel_close_tabs", Value::Array(Vec::new()))),
+        ShellAction::SetSplitRatio {
+            split_id,
+            ratio_permille,
+        } => Some((
+            "set_split_ratio",
+            Value::Array(vec![
+                serde_json::json!(*split_id),
+                serde_json::json!(f64::from(*ratio_permille) / 1000.0),
+            ]),
+        )),
+        ShellAction::HostUiCall { method, args } => Some((
+            *method,
+            Value::Array(
+                args.iter()
+                    .map(|arg| match arg {
+                        HostArg::Str(value) => Value::String(value.clone()),
+                        HostArg::Bool(value) => Value::Bool(*value),
+                        HostArg::Int(value) => Value::from(*value),
+                        HostArg::StrList(values) => Value::Array(
+                            values
+                                .iter()
+                                .map(|value| Value::String(value.clone()))
+                                .collect(),
+                        ),
+                    })
+                    .collect(),
+            ),
+        )),
+        other => other.suggested_host_call().map(|call| {
+            (
+                call.method,
+                Value::Array(
+                    call.args
+                        .iter()
+                        .map(|arg| Value::String(arg.clone()))
+                        .collect(),
+                ),
+            )
+        }),
+    }
+}
+
+/// Tell the Host which viewport/grid a window currently has. The Host owns the
+/// PTY size and the terminal snapshot dimensions; we only report the measured
+/// workspace and renderer metrics, exactly like the Slint Shell's
+/// `sync_window_viewport`. The window id is the Host-allocated id for the
+/// window whose workspace was measured (per-window PTY sizing).
+fn sync_window_viewport(
+    worker: &HostWorker,
+    window_id: u64,
+    last_sync: &mut Option<(u16, u16, f32)>,
+    columns: u16,
+    rows: u16,
+    scale: f32,
+) {
+    let key = (columns, rows, scale);
+    if *last_sync == Some(key) {
+        return;
+    }
+    *last_sync = Some(key);
+    send_ui_call(worker, "note_ui_scale_factor", serde_json::json!([scale]));
+    send_ui_call(
+        worker,
+        "note_terminal_viewport_size",
+        serde_json::json!([columns, rows]),
+    );
+    send_ui_call(
+        worker,
+        "sync_window_terminal_size",
+        serde_json::json!([window_id, columns, rows]),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Shared multi-window UI state
+// ---------------------------------------------------------------------------
+
+/// One real main window: its GPUI root view plus the per-window terminal
+/// rendering state owned by the event pump.
+struct MainWindow {
+    handle: AnyWindowHandle,
+    view: Entity<ShellView>,
+    input_state: Rc<Cell<TerminalInputState>>,
+    painter: TerminalPainter,
+    secondary_painter: TerminalPainter,
+    /// Stage F (Q7): one terminal painter per split leaf pane id (all leaves,
+    /// including the focused one; the focused leaf is still painted from
+    /// `painter`). Non-focused leaves render their own entry, never a shared
+    /// secondary frame.
+    leaf_painters: BTreeMap<i32, TerminalPainter>,
+    latest_projection: Option<ShellProjection>,
+    last_viewport_sync: Option<(u16, u16, f32)>,
+    last_secondary_viewport_sync: Option<(u16, u16, f32)>,
+    /// Stage F (Q7): last PTY viewport sync key per split leaf pane id.
+    last_leaf_viewport_sync: BTreeMap<i32, (u16, u16, f32)>,
+    /// Stage F (Q7): session key of each leaf's last installed snapshot; a
+    /// different session forces a fresh PTY size sync for that leaf.
+    leaf_session_keys: BTreeMap<i32, String>,
+    last_session_key: Option<String>,
+    last_repaint_check: Instant,
+    /// Guard for the native-close round trip: `true` from the moment the OS X
+    /// (or `ShellAction::CloseWindow`) asks the Host until the Host-pending
+    /// close prompt is gone / the local quit prompt is cancelled / the window
+    /// closes. Repeated X clicks while `true` are ignored.
+    close_request_pending: Rc<Cell<bool>>,
+    /// Set when the Host answered `confirm_close` (per-window pending flag).
+    /// Once such a projection is observed, a later projection without the flag
+    /// (cancel) releases `close_request_pending`.
+    close_prompt_armed: bool,
+    /// We already asked the Host to classify closing this emptied non-main
+    /// window (one request per window).
+    empty_close_requested: bool,
+}
+
+/// One independent native tool window (D47).
+struct ToolSlot {
+    handle: AnyWindowHandle,
+    view: Entity<ShellView>,
+    /// Task-86: last content-fitted logical size applied to this native window
+    /// (Auth resizes between compact password / taller multi-method prompts).
+    last_size: Option<(f32, f32)>,
+    /// Host window id of the main window that owns this tool surface (the
+    /// projection / prompt / close decision this window presents belongs to
+    /// it). `None` only if the owning main window vanished while the tool
+    /// window was being built. Stage E / E5: Host calls from a tool window
+    /// first re-focus this owner, projections only refresh the owner's tool
+    /// windows, and per-window confirmations target the owner id.
+    owner: Option<u64>,
+}
+
+/// Main-thread shared state between the window builders, the action handlers
+/// and the event pump. All fields are only touched on the GPUI foreground
+/// thread.
+#[derive(Default)]
+struct SharedUi {
+    worker: Option<Rc<HostWorker>>,
+    /// Stage D / S1: the most recently received Host projection (any window).
+    /// Seeds newly built native tool windows so they start from the same
+    /// authoritative state that made their dialog visible, instead of whichever
+    /// window's older cached projection happens to be first.
+    latest_projection: Option<ShellProjection>,
+    /// Live main windows by Host window id (BTreeMap → smallest id = main).
+    main_windows: BTreeMap<u64, MainWindow>,
+    /// GPUI window id → Host window id (for the `on_window_closed` cleanup).
+    gpui_to_host: BTreeMap<WindowId, u64>,
+    /// Independent native tool windows by kind (one instance per kind).
+    tool_windows: BTreeMap<ToolWindowKind, ToolSlot>,
+    /// GPUI window id → tool kind.
+    gpui_to_tool: BTreeMap<WindowId, ToolWindowKind>,
+    /// Latest Host projection per window id. Used to seed a window whose
+    /// projection arrived before its GPUI build closure ran.
+    cached_projections: BTreeMap<u64, ShellProjection>,
+    /// Latest primary / secondary terminal snapshots per window id (same
+    /// late-build seeding).
+    cached_snapshots: BTreeMap<u64, Option<WireTerminalSnapshot>>,
+    cached_secondary_snapshots: BTreeMap<u64, Option<WireTerminalSnapshot>>,
+    /// Stage F (Q7): latest per-split-leaf snapshots per window id, keyed by
+    /// Host pane id (late-build seeding, parallel to `cached_snapshots`).
+    cached_leaf_snapshots: BTreeMap<u64, BTreeMap<i32, Option<WireTerminalSnapshot>>>,
+    /// Host window ids whose GPUI window build is in flight.
+    opening: BTreeSet<u64>,
+    /// Tool kinds whose native window build is in flight.
+    opening_tools: BTreeSet<ToolWindowKind>,
+    /// Host window ids already closed on the GPUI side: events the worker still
+    /// emits for them before it processes `ForgetWindow` are ignored.
+    forgotten: BTreeSet<u64>,
+    /// Host window id most recently reported with `focus_window`.
+    last_focused: Option<u64>,
+}
+
+type Shared = Rc<RefCell<SharedUi>>;
+
+fn worker_of(shared: &Shared) -> Rc<HostWorker> {
+    shared
+        .borrow()
+        .worker
+        .clone()
+        .expect("worker is installed before any window opens")
+}
+
+/// Tell the Host which window the user is interacting with before any Host
+/// action from that window, so Host tab/session methods target its active tab.
+/// Sent at most once per focus change (key/pointer/IME/actions all call this).
+fn focus_host_window(host_id: u64, worker: &HostWorker, shared: &Shared) {
+    let changed = {
+        let mut state = shared.borrow_mut();
+        if state.last_focused == Some(host_id) {
+            false
+        } else {
+            state.last_focused = Some(host_id);
+            true
+        }
+    };
+    if changed {
+        send_ui_call(worker, "focus_window", serde_json::json!([host_id]));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main windows
+// ---------------------------------------------------------------------------
+
+fn open_main_window(app: &mut App, host_id: u64, shared: &Shared) {
+    {
+        let mut state = shared.borrow_mut();
+        if state.main_windows.contains_key(&host_id) || state.forgotten.contains(&host_id) {
+            return;
+        }
+        if !state.opening.insert(host_id) {
+            return;
+        }
+    }
+    let worker = worker_of(shared);
+    let shared_for_build = shared.clone();
+    let bounds = if host_id == host_worker::WINDOW_ID {
+        Bounds::centered(None, size(px(1280.0), px(800.0)), app)
+    } else {
+        // Cascade secondary windows from the primary monitor's centred bounds.
+        let mut bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), app);
+        let offset = 36.0 * f32::from(u8::try_from(host_id.min(8)).unwrap_or(8));
+        bounds.origin.x += px(offset);
+        bounds.origin.y += px(offset);
+        bounds
+    };
+    let task = app.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // D47: native OS titlebar only. No custom chrome / drag strip.
+            titlebar: Some(TitlebarOptions {
+                title: Some("gTerm".into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(720.0), px(480.0))),
+            ..Default::default()
+        },
+        move |window, cx| build_main_window(window, cx, host_id, worker, shared_for_build),
+    );
+    task.detach_and_log_err(app);
+}
+
+fn build_main_window(
+    window: &mut Window,
+    cx: &mut App,
+    host_id: u64,
+    worker: Rc<HostWorker>,
+    shared: Shared,
+) -> Entity<ShellView> {
+    let (cached_projection, cached_snapshot, cached_secondary, cached_leaf_snapshots) = {
+        let state = shared.borrow();
+        (
+            state.cached_projections.get(&host_id).cloned(),
+            state.cached_snapshots.get(&host_id).cloned().flatten(),
+            state
+                .cached_secondary_snapshots
+                .get(&host_id)
+                .cloned()
+                .flatten(),
+            state
+                .cached_leaf_snapshots
+                .get(&host_id)
+                .cloned()
+                .unwrap_or_default(),
+        )
+    };
+    let initial_state = cached_projection
+        .as_ref()
+        .map(|projection| state_from_projection(projection, &ShellState::default()))
+        .unwrap_or_default();
+    let view: Entity<ShellView> = cx.new(|cx| ShellView::with_state(cx, initial_state));
+    // Resolve the chrome theme from Host app-theme fields + live OS light/dark
+    // flag; keep observing so an OS theme switch repaints even when idle.
+    view.update(cx, |this, cx| this.observe_appearance(window, cx));
+    let handle = window.window_handle();
+
+    let mut painter = TerminalPainter::new();
+    let mut secondary_painter = TerminalPainter::new();
+    let mut initial_primary_slot = TerminalSlot::Empty;
+    let mut initial_secondary_slot = TerminalSlot::Empty;
+    // Stage F (Q7): rebuild one painter + slot per split leaf from the cached
+    // per-leaf snapshots (seed only; live frames keep arriving via
+    // `HostEvent::LeafSnapshot`).
+    let mut leaf_painters: BTreeMap<i32, TerminalPainter> = BTreeMap::new();
+    let mut initial_leaf_slots: BTreeMap<i32, TerminalSlot> = BTreeMap::new();
+    for (pane_id, snapshot) in cached_leaf_snapshots {
+        let Some(snapshot) = snapshot else {
+            continue;
+        };
+        let mut leaf_painter = TerminalPainter::new();
+        if leaf_painter.update_snapshot(&snapshot) {
+            initial_leaf_slots.insert(pane_id, terminal_slot(&leaf_painter));
+        }
+        leaf_painters.insert(pane_id, leaf_painter);
+    }
+    let mut last_session_key = None;
+    if let Some(snapshot) = cached_snapshot {
+        last_session_key = Some(snapshot.session_key.clone());
+        if painter.update_snapshot(&snapshot) {
+            initial_primary_slot = terminal_slot(&painter);
+        }
+    }
+    if let Some(snapshot) = cached_secondary {
+        if secondary_painter.update_snapshot(&snapshot) {
+            initial_secondary_slot = terminal_slot(&secondary_painter);
+        }
+    }
+
+    // Latest terminal input context (selection, viewport rows), shared between
+    // the IPC pump (writer) and this window's key handler (reader). Until the
+    // first Host projection says the workspace is a terminal, keys must not be
+    // forwarded to a Host session.
+    let input_state = Rc::new(Cell::new(TerminalInputState {
+        focused: false,
+        ..Default::default()
+    }));
+    let close_request_pending = Rc::new(Cell::new(false));
+
+    // Forward every ShellAction to the Host worker (or the native-window
+    // manager for multi-window actions). Local chrome toggles are applied
+    // inside ShellView. The closure is per window: it knows this window's Host
+    // id and close-request guard.
+    {
+        let worker_for_actions = worker.clone();
+        let shared_for_actions = shared.clone();
+        let close_pending_for_actions = close_request_pending.clone();
+        view.update(cx, |this, _cx| {
+            this.on_action(Rc::new(move |action, _window, app| {
+                handle_main_action(
+                    action,
+                    host_id,
+                    app,
+                    &worker_for_actions,
+                    &shared_for_actions,
+                    &close_pending_for_actions,
+                );
+            }));
+        });
+    }
+
+    // Slint-compatible smooth wheel queue for this window. Shared by the
+    // scroll handler (enqueue / 16 ms drain), the key handler (a terminal key
+    // press cancels pending momentum) and the pointer handler (scrollbar
+    // drag/track jumps cancel it too).
+    let wheel_queue = Rc::new(RefCell::new(terminal_input::WheelScroll::new()));
+    let wheel_timer_running = Rc::new(Cell::new(false));
+
+    // Terminal keyboard input: raw keys -> Host VT encoder (same mapping as the
+    // single-window shell; focus is synced before any Host call).
+    {
+        let worker_for_keys = worker.clone();
+        let input_state_for_keys = input_state.clone();
+        let shared_for_keys = shared.clone();
+        let wheel_for_keys = wheel_queue.clone();
+        view.update(cx, |this, _cx| {
+            this.set_key_handler(Rc::new(move |ev, _window, cx| {
+                let keystroke = &ev.keystroke;
+                let modifiers = keystroke.modifiers;
+                // Ctrl+Q is the application quit binding.
+                if modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.shift
+                    && !modifiers.platform
+                    && keystroke.key == "q"
+                {
+                    return;
+                }
+                let key = GpuiKey {
+                    key: keystroke.key.as_str(),
+                    key_char: keystroke.key_char.as_deref(),
+                    ctrl: modifiers.control,
+                    alt: modifiers.alt,
+                    shift: modifiers.shift,
+                    meta: modifiers.platform,
+                    prefer_character_input: ev.prefer_character_input,
+                };
+                let input = input_state_for_keys.get();
+                // Claim every keydown this path handles (typed text, special
+                // keys, clipboard chords, and swallowed dead-key/AltGr starts)
+                // so Windows does not also run TranslateMessage → WM_CHAR →
+                // `EntityInputHandler::replace_text_in_range`, which would type
+                // the same character a second time now that the IME handler is
+                // installed. `claims_keydown` is false while the terminal does
+                // not own text input (QC / modal / non-terminal).
+                if claims_keydown(&input, &key) {
+                    cx.stop_propagation();
+                }
+                // Any terminal key press drops pending smooth-scroll momentum
+                // (Slint clears `pending-scroll-lines` on keydown).
+                if input.focused {
+                    wheel_for_keys.borrow_mut().cancel();
+                }
+                match map_key(&input, &key) {
+                    TerminalInputAction::None => {}
+                    TerminalInputAction::CopySelection => {
+                        worker_for_keys.send(HostCommand::CopySelection);
+                    }
+                    TerminalInputAction::Paste => {
+                        let text = cx.read_from_clipboard().and_then(|item| item.text());
+                        let (method, args) = paste_ui_call(text.as_deref());
+                        focus_host_window(host_id, &worker_for_keys, &shared_for_keys);
+                        send_ui_call(&worker_for_keys, method, args);
+                    }
+                    other => {
+                        if let Some((method, args)) = other.to_ui_call() {
+                            focus_host_window(host_id, &worker_for_keys, &shared_for_keys);
+                            send_ui_call(&worker_for_keys, method, args);
+                        }
+                    }
+                }
+            }));
+        });
+    }
+
+    // Platform text input (IME commit-only + platform paste): the view's
+    // `EntityInputHandler` only forwards committed text or Host paste calls;
+    // this sink sends them to the worker. Plain keydown typing never goes
+    // through here (it stays on the key handler above and claims its keydown to
+    // avoid WM_CHAR double-typing).
+    {
+        let worker_for_ime = worker.clone();
+        let shared_for_ime = shared.clone();
+        view.update(cx, |this, _cx| {
+            this.set_ime_handler(Rc::new(move |method, args| {
+                focus_host_window(host_id, &worker_for_ime, &shared_for_ime);
+                send_ui_call(&worker_for_ime, method, args);
+            }));
+        });
+    }
+
+    // Wheel scroll: Slint-compatible smooth scrolling. GPUI's y delta is
+    // already notch-scaled; the terminal contract only looks at its sign and
+    // scrolls +3 lines (wheel up / into scrollback) or -3 lines (wheel down)
+    // through `wheel_step_from_delta`. With `[ui] reduce_motion` off, lines are
+    // queued in `WheelScroll` and drained by a 16 ms foreground timer (1/2/4+
+    // line steps, direction reversal replaces momentum, pending clamped to
+    // ±120 — the terminal_view.slint behaviour); with reduce motion on, the
+    // full ±3 lines are sent immediately. Any terminal key press or scrollbar
+    // drag/track jump cancels the pending momentum.
+    {
+        let worker_for_scroll = worker.clone();
+        let shared_for_scroll = shared.clone();
+        let wheel_for_scroll = wheel_queue.clone();
+        let wheel_timer_for_scroll = wheel_timer_running.clone();
+        let view_for_scroll = view.clone();
+        view.update(cx, |this, _cx| {
+            this.set_scroll_handler(Rc::new(move |ev, _window, cx| {
+                let delta_y = match ev.delta {
+                    ScrollDelta::Lines(point) => point.y,
+                    ScrollDelta::Pixels(point) => point.y.as_f32(),
+                };
+                let step = wheel_step_from_delta(delta_y);
+                if step == 0 {
+                    return;
+                }
+                let reduce_motion = view_for_scroll.read(cx).state().settings.reduce_motion;
+                let immediate = wheel_for_scroll.borrow_mut().enqueue(step, reduce_motion);
+                if immediate != 0 {
+                    focus_host_window(host_id, &worker_for_scroll, &shared_for_scroll);
+                    if let Some((method, args)) =
+                        (TerminalInputAction::Scroll { lines: immediate }).to_ui_call()
+                    {
+                        send_ui_call(&worker_for_scroll, method, args);
+                    }
+                    return;
+                }
+                // Start one 16 ms drain task; re-entrant wheel events just
+                // accumulate in the shared queue.
+                if wheel_timer_for_scroll.replace(true) {
+                    return;
+                }
+                let worker = worker_for_scroll.clone();
+                let shared = shared_for_scroll.clone();
+                let queue = wheel_for_scroll.clone();
+                let running = wheel_timer_for_scroll.clone();
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                        let step = queue.borrow_mut().take_step();
+                        if step == 0 {
+                            running.set(false);
+                            // Defensive: an enqueue that raced with the final
+                            // step clears the flag and starts its own timer.
+                            if queue.borrow().pending() != 0 && !running.replace(true) {
+                                continue;
+                            }
+                            break;
+                        }
+                        focus_host_window(host_id, &worker, &shared);
+                        if let Some((method, args)) =
+                            (TerminalInputAction::Scroll { lines: step }).to_ui_call()
+                        {
+                            send_ui_call(&worker, method, args);
+                        }
+                    }
+                })
+                .detach();
+            }));
+        });
+    }
+
+    // Terminal pointer selection: the view maps GPUI mouse events to the Host
+    // viewport grid and emits these intents; the worker owns the Host
+    // conversation (identical mapping to the single-window shell).
+    {
+        let worker_for_pointer = worker.clone();
+        let shared_for_pointer = shared.clone();
+        let wheel_for_pointer = wheel_queue.clone();
+        view.update(cx, |this, _cx| {
+            this.set_pointer_handler(Rc::new(move |command| {
+                focus_host_window(host_id, &worker_for_pointer, &shared_for_pointer);
+                match command {
+                    TerminalPointerCommand::Begin { column, row } => send_ui_call(
+                        &worker_for_pointer,
+                        "begin_active_terminal_selection_at_fast",
+                        serde_json::json!([column, row]),
+                    ),
+                    TerminalPointerCommand::Update { column, row } => send_ui_call(
+                        &worker_for_pointer,
+                        "update_active_terminal_selection_at_fast",
+                        serde_json::json!([column, row]),
+                    ),
+                    TerminalPointerCommand::SelectWord { column, row } => send_ui_call(
+                        &worker_for_pointer,
+                        "select_word_in_active_terminal_at_fast",
+                        serde_json::json!([column, row]),
+                    ),
+                    // Triple-click: select the whole visual line under the
+                    // release cell (Host runtime `select_line_at`).
+                    TerminalPointerCommand::SelectLine { column, row } => send_ui_call(
+                        &worker_for_pointer,
+                        "select_line_in_active_terminal_at_fast",
+                        serde_json::json!([column, row]),
+                    ),
+                    // Scrollbar drag / track click: make `line` the absolute
+                    // viewport top line (0 = oldest scrollback line). Drop any
+                    // pending smooth-scroll momentum first (Slint cancels it on
+                    // scrollbar drag).
+                    TerminalPointerCommand::ScrollToLine { line, pane_id } => {
+                        wheel_for_pointer.borrow_mut().cancel();
+                        match pane_id {
+                            // Split leaf scrollbar: scroll that leaf's own
+                            // session (`scroll_pane_terminal_to_line_fast`);
+                            // the focused pane (and its keyboard target) does
+                            // not change.
+                            Some(pane_id) => send_ui_call(
+                                &worker_for_pointer,
+                                "scroll_pane_terminal_to_line_fast",
+                                serde_json::json!([host_id, pane_id, line]),
+                            ),
+                            // Single-pane / focused-leaf scrollbar: the focused
+                            // terminal is the active one.
+                            None => send_ui_call(
+                                &worker_for_pointer,
+                                "scroll_active_terminal_to_line_fast",
+                                serde_json::json!([line]),
+                            ),
+                        }
+                    }
+                    // Slint `on_terminal_selection_end`: apply the release cell
+                    // (done by the view's `Update` before this), finish the
+                    // selection, then read the auto-copy text with the quiet
+                    // `auto_copy_terminal_selection` call. The worker answers
+                    // `HostEvent::Clipboard(Some(text))` only for non-empty text.
+                    TerminalPointerCommand::Finish => {
+                        send_ui_call(
+                            &worker_for_pointer,
+                            "finish_active_terminal_selection_fast",
+                            Value::Array(Vec::new()),
+                        );
+                        worker_for_pointer.send(HostCommand::AutoCopySelection);
+                    }
+                }
+            }));
+        });
+    }
+
+    // Native OS close button: never close the GPUI window directly. Return
+    // `false` (keep the window alive) and let the Host classify the request:
+    // close_now / confirm_close (Host-pending projection) / confirm_quit
+    // (Shell-local prompt). Repeated X clicks while a request is pending are
+    // ignored. The window is removed only on `CloseWindowDecision(CloseNow)`
+    // or `CloseWindowNow` after the Host acknowledged a confirmation.
+    {
+        let worker_for_close = worker.clone();
+        let pending_for_close = close_request_pending.clone();
+        window.on_window_should_close(cx, move |_window, _cx| {
+            if !pending_for_close.replace(true) {
+                worker_for_close.send(HostCommand::RequestCloseWindow { window_id: host_id });
+            }
+            false
+        });
+    }
+
+    view.update(cx, |this, cx| {
+        if !matches!(initial_primary_slot, TerminalSlot::Empty) {
+            this.set_terminal_slot(initial_primary_slot, cx);
+        }
+        if !matches!(initial_secondary_slot, TerminalSlot::Empty) {
+            this.set_terminal_slot_secondary(initial_secondary_slot, cx);
+        }
+        for (pane_id, slot) in initial_leaf_slots {
+            this.set_terminal_slot_leaf(pane_id, slot, cx);
+        }
+        this.focus_terminal(window, cx);
+    });
+
+    {
+        let mut state = shared.borrow_mut();
+        state.opening.remove(&host_id);
+        state.gpui_to_host.insert(handle.window_id(), host_id);
+        state.main_windows.insert(
+            host_id,
+            MainWindow {
+                handle,
+                view: view.clone(),
+                input_state,
+                painter,
+                secondary_painter,
+                leaf_painters,
+                latest_projection: cached_projection,
+                last_viewport_sync: None,
+                last_secondary_viewport_sync: None,
+                last_leaf_viewport_sync: BTreeMap::new(),
+                leaf_session_keys: BTreeMap::new(),
+                last_session_key,
+                last_repaint_check: Instant::now(),
+                close_request_pending,
+                close_prompt_armed: false,
+                empty_close_requested: false,
+            },
+        );
+    }
+
+    if host_id != host_worker::WINDOW_ID {
+        // A secondary window opened from File > New Window (or a second
+        // launch) comes to the foreground like the Slint `open_window`.
+        window.activate_window();
+    }
+    view
+}
+
+/// Every action emitted by a main window's `ShellView` lands here. The closure
+/// is per window and knows the Host window id.
+fn handle_main_action(
+    action: ShellAction,
+    host_id: u64,
+    app: &mut App,
+    worker: &Rc<HostWorker>,
+    shared: &Shared,
+    close_request_pending: &Rc<Cell<bool>>,
+) {
+    focus_host_window(host_id, worker, shared);
+    match &action {
+        ShellAction::CopyTerminalSelection => {
+            worker.send(HostCommand::CopySelection);
+        }
+        // HostUiCall normally only refreshes, but the line/screen copy items
+        // also populate the Host clipboard mirror; read it back like the legacy
+        // CopySelection path or the OS clipboard would stay stale.
+        ShellAction::HostUiCall {
+            method: "copy_active_terminal_current_line",
+            ..
+        } => {
+            worker.send(HostCommand::CopyCurrentLine);
+        }
+        ShellAction::HostUiCall {
+            method: "copy_active_terminal_visible_text",
+            ..
+        } => {
+            worker.send(HostCommand::CopyVisibleText);
+        }
+        ShellAction::PasteClipboard => {
+            let text = app.read_from_clipboard().and_then(|item| item.text());
+            let (method, args) = paste_ui_call(text.as_deref());
+            send_ui_call(worker, method, args);
+        }
+        ShellAction::PasteBracketed => {
+            if let Some(text) = app.read_from_clipboard().and_then(|item| item.text()) {
+                send_ui_call(
+                    worker,
+                    "paste_text_into_terminal_bracketed",
+                    Value::Array(vec![Value::String(text)]),
+                );
+            }
+        }
+        ShellAction::Quit => {
+            // Explicit quit (File → Quit / menu / Ctrl+Q / unlock dialog's
+            // Quit): also ends a resident Host, its MCP and tray.
+            worker.quit_application();
+            app.quit();
+        }
+        // ---- Task-48 / B2 multi-window ----
+        ShellAction::NewWindow => {
+            // Host-authoritative: `allocate_window` returns the new window id;
+            // the worker emits `WindowOpened` and the pump opens the OS window.
+            worker.send(HostCommand::AllocateWindow);
+        }
+        ShellAction::MoveTabToNewWindow { tab_id } => {
+            worker.send(HostCommand::MoveTabToNewWindow {
+                tab_id: tab_id.clone(),
+            });
+        }
+        ShellAction::MoveTabToMainWindow { tab_id } => {
+            worker.send(HostCommand::MoveTabToMainWindow {
+                tab_id: tab_id.clone(),
+            });
+        }
+        ShellAction::ConfirmCloseWindow { dont_ask } => {
+            worker.send(HostCommand::ConfirmCloseWindow {
+                window_id: host_id,
+                dont_ask: *dont_ask,
+            });
+        }
+        ShellAction::CancelCloseWindow => {
+            // The prompt clears when the Host projection drops
+            // `close_window_confirm_visible`; the request guard is released
+            // when that projection is observed (or when the window closes).
+            worker.send(HostCommand::CancelCloseWindow { window_id: host_id });
+        }
+        ShellAction::ConfirmQuitWindow => {
+            // Last window, `confirm_quit`: close its Host tabs; the worker
+            // answers `CloseWindowNow` only after the Host acknowledged, and the
+            // pump then removes the window and quits the app.
+            worker.send(HostCommand::ConfirmCloseWindow {
+                window_id: host_id,
+                dont_ask: false,
+            });
+        }
+        ShellAction::CancelQuitWindow => {
+            // Shell-local quit prompt: nothing pending on the Host, release the
+            // X guard immediately so another OS close click can prompt again.
+            close_request_pending.set(false);
+        }
+        ShellAction::OpenSettings => {
+            // D47: Settings is an independent native OS tool window.
+            open_tool_window(app, ToolWindowKind::Settings, worker, shared, Some(host_id));
+        }
+        // Stage D / S1: Find and Sessions Manager are Shell-local dialogs with
+        // no Host open/close call; their native windows are opened here instead
+        // of the historical in-shell overlay (the view's dispatch routes both
+        // actions to this handler whenever one is attached).
+        ShellAction::OpenFind => {
+            open_tool_window(app, ToolWindowKind::Find, worker, shared, Some(host_id));
+        }
+        ShellAction::OpenSessionsManager => {
+            open_tool_window(
+                app,
+                ToolWindowKind::SessionsManager,
+                worker,
+                shared,
+                Some(host_id),
+            );
+        }
+        ShellAction::CloseWindow => {
+            // The legacy in-window close intent takes the same Host-decided
+            // path as the native OS X button (never a direct unconfirmed close).
+            if !close_request_pending.replace(true) {
+                worker.send(HostCommand::RequestCloseWindow { window_id: host_id });
+            }
+        }
+        _ => {
+            if let Some((method, args)) = host_call_for_action(&action) {
+                send_ui_call(worker, method, args);
+            }
+        }
+    }
+}
+
+/// Remove the native GPUI window of a closed/confirmed-close Host window and
+/// forget its Host id in the worker. Closing the last main window closes the
+/// independent tool windows, shuts the worker down and quits the application.
+fn close_main_window(app: &mut App, window_id: u64, shared: &Shared) {
+    let removed = {
+        let mut state = shared.borrow_mut();
+        let Some(window) = state.main_windows.remove(&window_id) else {
+            return;
+        };
+        state.gpui_to_host.remove(&window.handle.window_id());
+        state.cached_projections.remove(&window_id);
+        state.cached_snapshots.remove(&window_id);
+        state.cached_secondary_snapshots.remove(&window_id);
+        state.cached_leaf_snapshots.remove(&window_id);
+        state.forgotten.insert(window_id);
+        if state.last_focused == Some(window_id) {
+            state.last_focused = None;
+        }
+        window
+    };
+    // `remove_window` only marks the window; GPUI removes it at the end of the
+    // frame and fires `on_window_closed` then.
+    let _ = removed
+        .handle
+        .update(app, |_, window, _| window.remove_window());
+    let worker = worker_of(shared);
+    worker.send(HostCommand::ForgetWindow { window_id });
+
+    // Stage E / E5: independent tool windows are bound to the main window that
+    // owns them. When that main window is confirmed closed / closes now, drop
+    // its tool windows too — a native prompt/confirmation must never outlive
+    // its owner. Other main windows keep their own tool windows and stay usable.
+    let owned_tool_handles: Vec<AnyWindowHandle> = {
+        let mut state = shared.borrow_mut();
+        let owned: Vec<ToolWindowKind> = state
+            .tool_windows
+            .iter()
+            .filter(|(_, slot)| slot.owner == Some(window_id))
+            .map(|(kind, _)| *kind)
+            .collect();
+        let mut handles = Vec::new();
+        for kind in owned {
+            if let Some(slot) = state.tool_windows.remove(&kind) {
+                state.gpui_to_tool.remove(&slot.handle.window_id());
+                handles.push(slot.handle);
+            }
+        }
+        handles
+    };
+    for handle in owned_tool_handles {
+        let _ = handle.update(app, |_, window, _| window.remove_window());
+    }
+
+    let last_main_window = shared.borrow().main_windows.is_empty();
+    if last_main_window {
+        // Closing the last main window ends the application. Its independent
+        // tool windows are closed too; the worker is released gracefully.
+        let tool_handles: Vec<AnyWindowHandle> = {
+            let mut state = shared.borrow_mut();
+            let handles: Vec<AnyWindowHandle> = state
+                .tool_windows
+                .values()
+                .map(|slot| slot.handle)
+                .collect();
+            for handle in &handles {
+                state.gpui_to_tool.remove(&handle.window_id());
+            }
+            state.tool_windows.clear();
+            state.opening_tools.clear();
+            handles
+        };
+        for handle in tool_handles {
+            let _ = handle.update(app, |_, window, _| window.remove_window());
+        }
+        worker.shutdown();
+        app.quit();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Independent native OS tool windows (D47)
+// ---------------------------------------------------------------------------
+
+/// Bounds (logical px) and actual display of the main window a tool window
+/// should anchor to.
+///
+/// When the tool's owning main window (`owner`) is known it is authoritative:
+/// a modal tool disables its owner (so the owner is not the *active* window
+/// any more) and another main window may be focused meanwhile. Without an
+/// owner, fall back to the active main window, then the last Host-focused one,
+/// then the first live main window. The bounds are read live, so moving /
+/// resizing / maximizing the main window changes the anchor of the next tool
+/// window opened from it. The display id comes from the window's real monitor
+/// (`Window::display`), which is reliable even on mixed-DPI setups where the
+/// per-display logical coordinate spaces overlap geometrically.
+fn active_main_window_anchor(
+    app: &mut App,
+    shared: &Shared,
+    owner: Option<u64>,
+) -> (Option<Bounds<gpui::Pixels>>, Option<gpui::DisplayId>) {
+    let (windows, last_focused, owner_handle): (
+        Vec<(u64, AnyWindowHandle)>,
+        Option<u64>,
+        Option<AnyWindowHandle>,
+    ) = {
+        let state = shared.borrow();
+        (
+            state
+                .main_windows
+                .iter()
+                .map(|(id, window)| (*id, window.handle))
+                .collect(),
+            state.last_focused,
+            owner.and_then(|id| state.main_windows.get(&id).map(|window| window.handle)),
+        )
+    };
+    if let Some(handle) = owner_handle {
+        if let Ok((bounds, display)) = handle.update(app, |_, window, app| {
+            (
+                window.bounds(),
+                window.display(app).map(|display| display.id()),
+            )
+        }) {
+            return (Some(bounds), display);
+        }
+    }
+    let mut fallback = None;
+    for (id, handle) in windows {
+        let Ok((active, bounds, display)) = handle.update(app, |_, window, app| {
+            (
+                window.is_window_active(),
+                window.bounds(),
+                window.display(app).map(|display| display.id()),
+            )
+        }) else {
+            continue;
+        };
+        if active {
+            return (Some(bounds), display);
+        }
+        if last_focused == Some(id) {
+            fallback = Some((bounds, display));
+        } else if fallback.is_none() {
+            fallback = Some((bounds, display));
+        }
+    }
+    match fallback {
+        Some((bounds, display)) => (Some(bounds), display),
+        None => (None, None),
+    }
+}
+
+/// Stage E / E5: DPI-aware, multi-monitor-aware tool-window placement.
+///
+/// GPUI window/display bounds are logical pixels (per-monitor DPI aware), so
+/// clamping the preferred logical size to the *logical* visible work area of
+/// the display the owner main window is on keeps the window fully on-screen at
+/// any scale factor. The window is centred on its owner main window, which
+/// makes it open on the monitor where the user is actually working (secondary
+/// monitors, including mixed-DPI setups) instead of always on the primary
+/// display, and clamps inside the work area so it never overlaps the taskbar
+/// edge or spills off the monitor. Falls back to the primary display /
+/// GPUI-centred placement when no main window bounds are available.
+fn tool_window_bounds(
+    app: &mut App,
+    shared: &Shared,
+    kind: ToolWindowKind,
+    preferred: (f32, f32),
+    owner: Option<u64>,
+) -> Bounds<gpui::Pixels> {
+    let (preferred_w, preferred_h) = preferred;
+    let (anchor_bounds, anchor_display_id) = active_main_window_anchor(app, shared, owner);
+    let displays: Vec<(gpui::DisplayId, Bounds<gpui::Pixels>, Bounds<gpui::Pixels>)> = app
+        .displays()
+        .iter()
+        .map(|display| (display.id(), display.bounds(), display.visible_bounds()))
+        .collect();
+    if displays.is_empty() {
+        return Bounds::centered(None, size(px(preferred_w), px(preferred_h)), app);
+    }
+    // The display the owner main window is on: its real monitor first, then
+    // (fallback) the display containing the anchor centre ...
+    let anchor_display = anchor_display_id
+        .and_then(|id| displays.iter().position(|(did, _, _)| *did == id))
+        .or_else(|| {
+            anchor_bounds.and_then(|anchor| {
+                let center = anchor.center();
+                let (ax, ay) = (center.x.as_f32(), center.y.as_f32());
+                displays
+                    .iter()
+                    .position(|(_, bounds, _)| {
+                        let (dx, dy) = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
+                        ax >= dx
+                            && ax <= dx + bounds.size.width.as_f32()
+                            && ay >= dy
+                            && ay <= dy + bounds.size.height.as_f32()
+                    })
+                    // ... or the display with the largest overlap if the centre is between
+                    // monitors / the main window straddles two displays.
+                    .or_else(|| {
+                        displays
+                            .iter()
+                            .enumerate()
+                            .max_by(|(_, (_, a, _)), (_, (_, b, _))| {
+                                let overlap = |bounds: &Bounds<gpui::Pixels>| {
+                                    let x0 = anchor.origin.x.as_f32().max(bounds.origin.x.as_f32());
+                                    let y0 = anchor.origin.y.as_f32().max(bounds.origin.y.as_f32());
+                                    let x1 = (anchor.origin.x.as_f32()
+                                        + anchor.size.width.as_f32())
+                                    .min(bounds.origin.x.as_f32() + bounds.size.width.as_f32());
+                                    let y1 = (anchor.origin.y.as_f32()
+                                        + anchor.size.height.as_f32())
+                                    .min(bounds.origin.y.as_f32() + bounds.size.height.as_f32());
+                                    (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
+                                };
+                                overlap(a)
+                                    .partial_cmp(&overlap(b))
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .map(|(index, _)| index)
+                    })
+            })
+        });
+    let primary_display = app.primary_display().map(|display| display.id());
+    let chosen = anchor_display
+        .or_else(|| {
+            primary_display.and_then(|id| displays.iter().position(|(did, _, _)| *did == id))
+        })
+        .unwrap_or(0);
+    let (_, _, visible) = displays[chosen];
+    let visible_rect = PlacementRect::new(
+        visible.origin.x.as_f32(),
+        visible.origin.y.as_f32(),
+        visible.size.width.as_f32(),
+        visible.size.height.as_f32(),
+    );
+    let anchor_center = anchor_bounds.map(|anchor| {
+        let center = anchor.center();
+        (center.x.as_f32(), center.y.as_f32())
+    });
+    let rect = place_window_rect(
+        preferred,
+        kind.min_size(),
+        visible_rect,
+        anchor_center,
+        TOOL_WINDOW_MARGIN,
+    );
+    Bounds::new(
+        point(px(rect.x), px(rect.y)),
+        size(px(rect.width), px(rect.height)),
+    )
+}
+
+fn open_tool_window(
+    app: &mut App,
+    kind: ToolWindowKind,
+    worker: &Rc<HostWorker>,
+    shared: &Shared,
+    owner: Option<u64>,
+) {
+    // One native window per tool kind: a second invocation focuses the existing
+    // window instead of opening a duplicate (and an in-flight build is left to
+    // complete).
+    let existing = shared
+        .borrow()
+        .tool_windows
+        .get(&kind)
+        .map(|slot| slot.handle);
+    if let Some(handle) = existing {
+        let _ = handle.update(app, |_, window, _| window.activate_window());
+        return;
+    }
+    {
+        let mut state = shared.borrow_mut();
+        if state.tool_windows.contains_key(&kind) || !state.opening_tools.insert(kind) {
+            return;
+        }
+    }
+    // Settings is Shell-local: ask the Host to reload its Settings drafts (and
+    // mark the dialog visible) before the new window is built (BUG-B4-1: the
+    // first cold-start open needed this). Every Host-projected dialog is
+    // already visible in the projection that triggered this open, so it sends
+    // no extra open call (which would reset the Host draft).
+    if let Some(method) = kind.open_method() {
+        send_ui_call(worker, method, Value::Array(Vec::new()));
+    }
+    let worker_for_build = worker.clone();
+    let shared_for_build = shared.clone();
+    let (min_width, min_height) = kind.min_size();
+    // Task-86: content-fitted size for the surface the latest projection shows
+    // (Auth is compact per prompt kind; Find grows for the across-tabs list;
+    // every other kind uses its static size).
+    let content = shared
+        .borrow()
+        .latest_projection
+        .as_ref()
+        .map(|projection| {
+            kind.content_size(&state_from_projection(projection, &ShellState::default()))
+        })
+        .unwrap_or_else(|| kind.window_size());
+    // The vendored Windows platform expands `WindowKind::Dialog` bounds to
+    // include the native titlebar/frame, so the client area equals this
+    // content size (the GPUI viewport and layout match the visible client).
+    let preferred = content;
+    let bounds = tool_window_bounds(app, shared, kind, preferred, owner);
+    // Stage E / E6 (task-86): dialog/modal tool windows are fixed-size native
+    // dialogs — no resize frame, no minimize button, no maximize button (the
+    // vendored Windows platform only adds WS_THICKFRAME / WS_MAXIMIZEBOX when
+    // `is_resizable` is true and WS_MINIMIZEBOX only when `is_minimizable` is
+    // true; `WindowKind::Dialog` also disables the active owner window while
+    // the dialog lives and re-enables + refocuses it on destroy).
+    //
+    // The modeless compact tools (Find / Sessions Manager / Quick Commands)
+    // keep `WindowKind::Normal` so the owner main window stays usable, but
+    // their content-sized frames are fixed too (`is_fixed_size`): no resize
+    // frame and no minimize / maximize buttons, only the native titlebar close.
+    let modal = kind.is_modal();
+    let fixed = modal || kind.is_fixed_size();
+    let task = app.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // D47: native OS titlebar for the independent tool window too.
+            titlebar: Some(kind.native_titlebar()),
+            window_min_size: Some(size(px(min_width), px(min_height))),
+            kind: if modal {
+                WindowKind::Dialog
+            } else {
+                WindowKind::Normal
+            },
+            is_resizable: !fixed,
+            is_minimizable: !fixed,
+            ..Default::default()
+        },
+        move |window, cx| {
+            build_tool_window(window, cx, kind, owner, worker_for_build, shared_for_build)
+        },
+    );
+    task.detach_and_log_err(app);
+}
+
+fn build_tool_window(
+    window: &mut Window,
+    cx: &mut App,
+    kind: ToolWindowKind,
+    owner: Option<u64>,
+    worker: Rc<HostWorker>,
+    shared: Shared,
+) -> Entity<ShellView> {
+    // Stage E / E5: the owning main view is the source of truth for this tool
+    // window: its projection state (per-window close confirmation, SFTP dock
+    // state, ...) and its Shell-local prompt drafts (About / text prompt /
+    // destructive confirm / last-window quit prompt). Host-projected kinds are
+    // then refreshed only from the owner's projections, so a second main
+    // window cannot clear or replace this window's dialog.
+    let owner_view: Option<Entity<ShellView>> = owner.and_then(|host_id| {
+        shared
+            .borrow()
+            .main_windows
+            .get(&host_id)
+            .map(|window| window.view.clone())
+    });
+    let (base_state, local_seed) = match &owner_view {
+        Some(view) => (
+            view.read_with(cx, |this, _| this.state().clone()),
+            view.read_with(cx, |this, _| this.local_prompt_seed()),
+        ),
+        None => (
+            ShellState::default(),
+            view::shell::LocalPromptSeed::default(),
+        ),
+    };
+    let initial_state = shared
+        .borrow()
+        .latest_projection
+        .as_ref()
+        .map(|projection| state_from_projection(projection, &base_state))
+        .unwrap_or(base_state);
+    let desired_size = kind.content_size(&initial_state);
+    // Host-projected kinds seed their local buffers through the same `set_state`
+    // the in-shell overlay ran on its first projection; `with_tool` already
+    // seeded the Shell-local Settings / Find / Sessions Manager overlays.
+    let seeded_state = kind
+        .projected_visible(&initial_state)
+        .then(|| initial_state.clone());
+    let view: Entity<ShellView> = cx.new(|cx| ShellView::with_tool(cx, kind, initial_state));
+    view.update(cx, |this, cx| this.observe_appearance(window, cx));
+    if let Some(state) = seeded_state {
+        view.update(cx, |this, cx| this.set_state(state, cx));
+    }
+    // Local prompt cards adopt the owner's draft once (after the projection
+    // seed; `set_state` may legitimately clear unrelated local prompts when a
+    // Host modal is visible). Only done when the owner exists.
+    if owner_view.is_some() {
+        view.update(cx, |this, _cx| this.apply_local_prompt_seed(local_seed));
+    }
+    // Defensive size guard: the platform may hand a freshly created tool
+    // window a larger client area than requested (e.g. a cross-DPI first show
+    // that Windows answered with a scaled suggested rect, or a stray zoom).
+    // Pull it back to the content-fitted size immediately. A window that is
+    // merely smaller than desired is left alone: that is the deliberate clamp
+    // to a small / high-DPI work area done by `place_window_rect`.
+    let actual = window.bounds().size;
+    if tool_window_size_needs_correction(
+        (actual.width.as_f32(), actual.height.as_f32()),
+        desired_size,
+        window.is_maximized(),
+        TOOL_WINDOW_SIZE_TOLERANCE,
+    ) {
+        window.resize(size(px(desired_size.0), px(desired_size.1)));
+    }
+    let handle = window.window_handle();
+
+    {
+        let worker_for_actions = worker.clone();
+        let shared_for_actions = shared.clone();
+        let owner_for_actions = owner;
+        view.update(cx, |this, _cx| {
+            this.on_action(Rc::new(move |action, window, app| {
+                // Stage E / E5: every Host call emitted by a tool window targets
+                // the owning main window (it must not depend on whichever main
+                // window happened to be focused last).
+                if let Some(host_id) = owner_for_actions {
+                    focus_host_window(host_id, &worker_for_actions, &shared_for_actions);
+                }
+                handle_tool_action(
+                    action,
+                    kind,
+                    owner_for_actions,
+                    window,
+                    app,
+                    &worker_for_actions,
+                    &shared_for_actions,
+                );
+            }));
+        });
+    }
+
+    // The native X of a tool window needs no tab/session confirmation.
+    //  * Shell-local tools (Find / Sessions Manager): no Host call, the
+    //    platform closes the window now; the `on_window_closed` observer drops
+    //    the registry entry.
+    //  * Settings: sends its immediate `close_settings_appearance` and closes.
+    //  * Host-driven dialogs: send the same close/cancel method as Esc (Auth:
+    //    the active prompt's cancel) and keep the window alive until the
+    //    authoritative projection hides the dialog. Pending guards,
+    //    Save-completes-close and the Session Editor dirty-discard sub-dialog
+    //    therefore behave exactly like the in-shell dialog.
+    {
+        let worker_for_close = worker.clone();
+        let shared_for_close = shared.clone();
+        let owner_view_for_close = owner_view.clone();
+        window.on_window_should_close(cx, move |_window, cx| {
+            // Stage E / E5: the per-window close / quit confirmation treats the
+            // native X as Cancel.
+            //  * Host-pending per-window confirmation: send the owner's
+            //    `cancel_close_window([owner])` and wait for the projection to
+            //    clear the pending flag (then the pump removes this window).
+            //  * Shell-local last-window quit prompt: the platform closes the
+            //    window; `on_window_closed` clears the owner's local prompt and
+            //    releases its X guard.
+            if kind == ToolWindowKind::WindowClose {
+                let host_pending = owner_view_for_close
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).state().flags.close_window_confirm_visible);
+                if host_pending {
+                    if let Some(host_id) = owner {
+                        worker_for_close
+                            .send(HostCommand::CancelCloseWindow { window_id: host_id });
+                    }
+                    return false;
+                }
+                return true;
+            }
+            if kind.closes_immediately() {
+                if let Some(method) = kind.close_method() {
+                    send_ui_call(&worker_for_close, method, Value::Array(Vec::new()));
+                }
+                return true;
+            }
+            // Host-driven dialogs: send the same close/cancel method as Esc for
+            // the active prompt / sub-dialog of the owning window, and stay
+            // alive until the authoritative projection hides the dialog.
+            let state = owner_view_for_close
+                .as_ref()
+                .map(|view| view.read(cx).state().clone())
+                .or_else(|| {
+                    shared_for_close
+                        .borrow()
+                        .latest_projection
+                        .as_ref()
+                        .map(|projection| state_from_projection(projection, &ShellState::default()))
+                })
+                .unwrap_or_default();
+            if let Some(method) = kind.x_close_method(&state) {
+                send_ui_call(&worker_for_close, method, Value::Array(Vec::new()));
+            }
+            false
+        });
+    }
+
+    {
+        let mut state = shared.borrow_mut();
+        state.opening_tools.remove(&kind);
+        state.gpui_to_tool.insert(handle.window_id(), kind);
+        state.tool_windows.insert(
+            kind,
+            ToolSlot {
+                handle,
+                view: view.clone(),
+                owner,
+                last_size: Some(desired_size),
+            },
+        );
+    }
+    view.update(cx, |this, cx| this.focus_terminal(window, cx));
+    window.activate_window();
+    view
+}
+
+/// Actions emitted by an independent native tool window's `ShellView`.
+fn handle_tool_action(
+    action: ShellAction,
+    kind: ToolWindowKind,
+    owner: Option<u64>,
+    window: &mut Window,
+    app: &mut App,
+    worker: &Rc<HostWorker>,
+    shared: &Shared,
+) {
+    match &action {
+        ShellAction::Quit => {
+            // The per-window Ctrl+Q interceptor already swallows Ctrl+Q while
+            // a tool window owns the keyboard; an explicit Quit action still
+            // shuts the worker down cleanly.
+            worker.quit_application();
+            app.quit();
+        }
+        // In-tool Close intent: the same Host close method as Esc / the native
+        // X. Settings / Shell-local tools tear down immediately; Host-driven
+        // dialogs wait for the authoritative projection to drop their visible
+        // flag (pending guards / save outcomes / dirty-discard stay intact).
+        ShellAction::CloseWindow => {
+            if let Some(method) = kind.close_method() {
+                send_ui_call(worker, method, Value::Array(Vec::new()));
+            }
+            if kind.closes_immediately() {
+                dismiss_tool_window(kind, window, shared);
+            }
+        }
+        // Esc / scrim / Close of the tool surface: the view already routed the
+        // Host close/cancel call; forward it and mirror the Close lifecycle.
+        // Settings' close call tears the window down at once; Host-driven
+        // dialogs close when the projection drops their visible flag.
+        ShellAction::HostUiCall { method, .. }
+            if kind.close_method().is_some_and(|close| close == *method) =>
+        {
+            if let Some((method, args)) = host_call_for_action(&action) {
+                send_ui_call(worker, method, args);
+            }
+            if kind.closes_immediately() {
+                dismiss_tool_window(kind, window, shared);
+            }
+        }
+        // Stage E / E5: per-window close / quit confirmation actions target
+        // the owning main window's Host id, never whichever window was focused
+        // last. `ConfirmQuitWindow` sends the fixed `dont_ask=false` payload;
+        // `CancelCloseWindow` is the Host cancel for the pending per-window
+        // prompt; `CancelQuitWindow` only clears the owner's X guard (the
+        // local quit prompt itself is cleared when the tool window finishes).
+        ShellAction::ConfirmCloseWindow { dont_ask } => {
+            if let Some(host_id) = owner {
+                worker.send(HostCommand::ConfirmCloseWindow {
+                    window_id: host_id,
+                    dont_ask: *dont_ask,
+                });
+            }
+        }
+        ShellAction::CancelCloseWindow => {
+            if let Some(host_id) = owner {
+                worker.send(HostCommand::CancelCloseWindow { window_id: host_id });
+            }
+        }
+        ShellAction::ConfirmQuitWindow => {
+            if let Some(host_id) = owner {
+                worker.send(HostCommand::ConfirmCloseWindow {
+                    window_id: host_id,
+                    dont_ask: false,
+                });
+            }
+        }
+        ShellAction::CancelQuitWindow => {
+            if let Some(host_id) = owner {
+                let pending = shared
+                    .borrow()
+                    .main_windows
+                    .get(&host_id)
+                    .map(|window| window.close_request_pending.clone());
+                if let Some(pending) = pending {
+                    pending.set(false);
+                }
+            }
+        }
+        // Opening a tool from inside another tool window: focus the existing
+        // native window or open the missing one (one instance per kind). The
+        // same kind is already focused, so it is a no-op.
+        ShellAction::OpenSettings => {
+            open_other_tool(app, kind, ToolWindowKind::Settings, owner, worker, shared);
+        }
+        ShellAction::OpenFind => {
+            open_other_tool(app, kind, ToolWindowKind::Find, owner, worker, shared);
+        }
+        ShellAction::OpenSessionsManager => {
+            open_other_tool(
+                app,
+                kind,
+                ToolWindowKind::SessionsManager,
+                owner,
+                worker,
+                shared,
+            );
+        }
+        _ => {
+            if let Some((method, args)) = host_call_for_action(&action) {
+                send_ui_call(worker, method, args);
+            }
+        }
+    }
+}
+
+/// Open (or focus) a different native tool window from inside a tool window.
+/// Same-kind invocations are no-ops: that window already has focus and calling
+/// `open_tool_window` would re-enter its own window update.
+fn open_other_tool(
+    app: &mut App,
+    current: ToolWindowKind,
+    target: ToolWindowKind,
+    owner: Option<u64>,
+    worker: &Rc<HostWorker>,
+    shared: &Shared,
+) {
+    if current != target {
+        open_tool_window(app, target, worker, shared, owner);
+    }
+}
+
+/// Close the native window hosting a tool surface and drop its registry entry.
+fn dismiss_tool_window(kind: ToolWindowKind, window: &mut Window, shared: &Shared) {
+    let removed = {
+        let mut state = shared.borrow_mut();
+        let tool = state.tool_windows.remove(&kind);
+        if let Some(slot) = &tool {
+            state.gpui_to_tool.remove(&slot.handle.window_id());
+        }
+        tool.is_some()
+    };
+    if removed {
+        window.remove_window();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event pump
+// ---------------------------------------------------------------------------
+
+/// Ensure a native GPUI window exists for a Host window id the worker just
+/// announced (or whose projection arrived first). `open_main_window`'s
+/// `opening` guard makes this idempotent.
+fn ensure_main_window_opened(window_id: u64, cx: &mut gpui::AsyncApp, shared: &Shared) {
+    let needed = {
+        let state = shared.borrow();
+        !state.main_windows.contains_key(&window_id)
+            && !state.forgotten.contains(&window_id)
+            && !state.opening.contains(&window_id)
+    };
+    if needed {
+        let shared_for_open = shared.clone();
+        cx.update(|app| open_main_window(app, window_id, &shared_for_open));
+    }
+}
+
+/// Remove one native tool window from the registry, close its GPUI window and
+/// hand a Shell-local prompt back to its owning main window: clear the owner's
+/// local prompt (so it never re-opens / never shows a stale overlay) and, for
+/// the per-window close confirmation, release the owner's native-X guard.
+fn finish_tool_window(
+    kind: ToolWindowKind,
+    window_id: WindowId,
+    handle: AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+    shared: &Shared,
+) {
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
+    let removed = {
+        let mut state = shared.borrow_mut();
+        state.gpui_to_tool.remove(&window_id);
+        state.tool_windows.remove(&kind)
+    };
+    let Some(slot) = removed else {
+        return;
+    };
+    if !matches!(
+        kind,
+        ToolWindowKind::About
+            | ToolWindowKind::TextPrompt
+            | ToolWindowKind::ConfirmPrompt
+            | ToolWindowKind::SftpLocalPrompt
+            | ToolWindowKind::WindowClose
+    ) {
+        return;
+    }
+    let Some(owner_id) = slot.owner else {
+        return;
+    };
+    let (owner_view, pending) = {
+        let state = shared.borrow();
+        match state.main_windows.get(&owner_id) {
+            Some(main) => (
+                Some(main.view.clone()),
+                Some(main.close_request_pending.clone()),
+            ),
+            None => (None, None),
+        }
+    };
+    if let Some(view) = owner_view {
+        let _ = view.update(cx, |this, cx| this.clear_local_prompt_for(kind, cx));
+    }
+    if kind == ToolWindowKind::WindowClose {
+        if let Some(pending) = pending {
+            pending.set(false);
+        }
+    }
+}
+
+/// Apply one Host projection to the tool windows owned by the window it came
+/// from, and remove the native window of a tool whose dialog has finished
+/// (e.g. Settings Save succeeded). Stage E / E5: a tool window is bound to its
+/// owning main window; projections of another main window never rewrite it
+/// (per-window close flags / SFTP dock state / prompts stay correct). The
+/// Shell-local prompt cards are seeded once from the owner and are not touched
+/// by projections at all.
+fn sync_tool_windows_from_projection(
+    window_id: u64,
+    projection: &ShellProjection,
+    cx: &mut gpui::AsyncApp,
+    shared: &Shared,
+) {
+    let tools: Vec<(
+        ToolWindowKind,
+        Entity<ShellView>,
+        AnyWindowHandle,
+        Option<u64>,
+    )> = shared
+        .borrow()
+        .tool_windows
+        .iter()
+        .map(|(kind, slot)| (*kind, slot.view.clone(), slot.handle, slot.owner))
+        .collect();
+    for (kind, view, handle, owner) in tools {
+        if matches!(
+            kind,
+            ToolWindowKind::About
+                | ToolWindowKind::TextPrompt
+                | ToolWindowKind::ConfirmPrompt
+                | ToolWindowKind::SftpLocalPrompt
+        ) {
+            continue;
+        }
+        if let Some(owner_id) = owner {
+            if owner_id != window_id {
+                continue;
+            }
+        }
+        if kind == ToolWindowKind::WindowClose {
+            // The per-window close / quit confirmation follows the owning main
+            // window's authoritative state (its own projection).
+            let Some(owner_id) = owner else { continue };
+            let owner_view = shared
+                .borrow()
+                .main_windows
+                .get(&owner_id)
+                .map(|window| window.view.clone());
+            let Some(owner_view) = owner_view else {
+                continue;
+            };
+            let state = owner_view.read_with(&*cx, |this, _| this.state().clone());
+            let _ = view.update(cx, |this, cx| this.set_state(state, cx));
+        } else {
+            let prev = view.read_with(&*cx, |this, _| this.state().clone());
+            let state = state_from_projection(projection, &prev);
+            let _ = view.update(cx, |this, cx| this.set_state(state, cx));
+        }
+        // Task-86: content-fit the Auth window to the active prompt (compact
+        // password / taller host-key / multi-method) and the modeless Find
+        // window to across-tabs mode (compact form / taller result list).
+        // Resize only on a real size change so a steady projection stream
+        // never jitters the window.
+        let desired = view.read_with(&*cx, |this, _| kind.content_size(this.state()));
+        let needs_resize = shared
+            .borrow()
+            .tool_windows
+            .get(&kind)
+            .is_some_and(|slot| slot.last_size != Some(desired));
+        if needs_resize {
+            let _ = handle.update(cx, |_, window, _| {
+                window.resize(size(px(desired.0), px(desired.1)));
+            });
+            if let Some(slot) = shared.borrow_mut().tool_windows.get_mut(&kind) {
+                slot.last_size = Some(desired);
+            }
+        } else {
+            // Steady state: still verify the real client size against the
+            // content-fitted size. A window that became larger than desired
+            // (or got zoomed by the platform, e.g. after a WM_DPICHANGED
+            // suggested-rect round trip) is pulled back; a smaller window is
+            // the legitimate work-area clamp and is left untouched.
+            let oversized = handle
+                .update(cx, |_, window, _| {
+                    let actual = window.bounds().size;
+                    tool_window_size_needs_correction(
+                        (actual.width.as_f32(), actual.height.as_f32()),
+                        desired,
+                        window.is_maximized(),
+                        TOOL_WINDOW_SIZE_TOLERANCE,
+                    )
+                })
+                .unwrap_or(false);
+            if oversized {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.resize(size(px(desired.0), px(desired.1)));
+                });
+            }
+        }
+        let should_close = view.read_with(&*cx, |this, _| this.tool_should_close());
+        if should_close {
+            finish_tool_window(kind, handle.window_id(), handle, cx, shared);
+        }
+    }
+}
+
+/// Stage D / S1: open one native tool window for every Host-projected dialog
+/// the latest projection reports visible (single instance per kind). Settings,
+/// Find and Sessions Manager are Shell-local and never appear here. Runs in the
+/// projection handler so every entry path — menu, shortcut, context menu, a
+/// Sessions Manager action or a connection prompt — opens the native window.
+fn ensure_projected_tool_windows(
+    projection: &ShellProjection,
+    window_id: u64,
+    cx: &mut gpui::AsyncApp,
+    shared: &Shared,
+) {
+    let wanted_state = state_from_projection(projection, &ShellState::default());
+    let missing: Vec<ToolWindowKind> = {
+        let state = shared.borrow();
+        ToolWindowKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| kind.projected_visible(&wanted_state))
+            .filter(|kind| {
+                !state.tool_windows.contains_key(kind) && !state.opening_tools.contains(kind)
+            })
+            .collect()
+    };
+    if missing.is_empty() {
+        return;
+    }
+    let shared_for_open = shared.clone();
+    cx.update(|app| {
+        let worker = worker_of(&shared_for_open);
+        for kind in missing {
+            open_tool_window(app, kind, &worker, &shared_for_open, Some(window_id));
+        }
+    });
+}
+
+/// Stage E / E5: open one native window per Shell-local prompt the main views
+/// currently present: About, the new-folder / rename text prompt, the
+/// delete-folder / delete-session destructive confirmation and the last-window
+/// `confirm_quit` prompt. The prompt state stays owned by the main view (draft,
+/// submit intent, local flags); the native window is seeded from it once and
+/// hands it back when it finishes. The Host-pending per-window close
+/// confirmation is opened from the projection path like every other
+/// Host-projected dialog.
+fn ensure_local_prompt_tool_windows(cx: &mut gpui::AsyncApp, shared: &Shared) {
+    let main_views: Vec<(u64, Entity<ShellView>)> = shared
+        .borrow()
+        .main_windows
+        .iter()
+        .map(|(host_id, window)| (*host_id, window.view.clone()))
+        .collect();
+    let mut wanted: Vec<(u64, ToolWindowKind)> = Vec::new();
+    {
+        let state = shared.borrow();
+        for (host_id, view) in &main_views {
+            for kind in view.read_with(&*cx, |this, _| this.local_prompt_tool_kinds()) {
+                if !state.tool_windows.contains_key(&kind) && !state.opening_tools.contains(&kind) {
+                    wanted.push((*host_id, kind));
+                }
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return;
+    }
+    let shared_for_open = shared.clone();
+    cx.update(|app| {
+        let worker = worker_of(&shared_for_open);
+        for (owner, kind) in wanted {
+            open_tool_window(app, kind, &worker, &shared_for_open, Some(owner));
+        }
+    });
+}
+
+/// Stage D / S1: drop the native window of every tool whose surface has
+/// finished in the view's own state. Host-projected dialogs are updated by
+/// `sync_tool_windows_from_projection`; this also covers the Shell-local Find /
+/// Sessions Manager closes (Esc / Close / native X) that send no Host call and
+/// therefore no projection. Runs every pump tick (cheap: map lookup only).
+fn sync_tool_windows_lifecycle(cx: &mut gpui::AsyncApp, shared: &Shared) {
+    let tools: Vec<(
+        ToolWindowKind,
+        Entity<ShellView>,
+        AnyWindowHandle,
+        Option<u64>,
+    )> = shared
+        .borrow()
+        .tool_windows
+        .iter()
+        .map(|(kind, slot)| (*kind, slot.view.clone(), slot.handle, slot.owner))
+        .collect();
+    let main_views: BTreeMap<u64, Entity<ShellView>> = shared
+        .borrow()
+        .main_windows
+        .iter()
+        .map(|(host_id, window)| (*host_id, window.view.clone()))
+        .collect();
+    let mut finished: Vec<(ToolWindowKind, WindowId, AnyWindowHandle)> = Vec::new();
+    for (kind, view, handle, owner) in tools {
+        // A tool window never outlives its owning main window: if the owner is
+        // gone (close-now / platform destroy) drop the tool on the next tick
+        // even when its own seeded state still looks open.
+        let owner_gone = owner.is_some_and(|owner_id| !main_views.contains_key(&owner_id));
+        let mut should_close =
+            owner_gone || view.read_with(&*cx, |this, _| this.tool_should_close());
+        // Shell-local prompt windows also close when the owner stops wanting
+        // them (e.g. a Host modal took over and cleared the owner's local
+        // prompt in `set_state`), even though this window's own seeded copy
+        // still exists.
+        if !should_close
+            && matches!(
+                kind,
+                ToolWindowKind::About
+                    | ToolWindowKind::TextPrompt
+                    | ToolWindowKind::ConfirmPrompt
+                    | ToolWindowKind::SftpLocalPrompt
+            )
+        {
+            if let Some(owner_id) = owner {
+                should_close = match main_views.get(&owner_id) {
+                    Some(main) => !main.read_with(&*cx, |this, _| {
+                        this.local_prompt_tool_kinds().contains(&kind)
+                    }),
+                    None => true,
+                };
+            }
+        }
+        if should_close {
+            finished.push((kind, handle.window_id(), handle));
+        }
+    }
+    for (kind, window_id, handle) in finished {
+        finish_tool_window(kind, window_id, handle, cx, shared);
+    }
+}
+
+/// Stage D / S1: push the set of native-hosted tool kinds to every main window
+/// so it suppresses those in-shell overlays and key/text-input paths (and
+/// stays usable). `set_native_tool_windows` notifies only on a real change.
+fn sync_native_tool_ownership(cx: &mut gpui::AsyncApp, shared: &Shared) {
+    let kinds: BTreeSet<ToolWindowKind> = {
+        let state = shared.borrow();
+        state
+            .tool_windows
+            .keys()
+            .copied()
+            .chain(state.opening_tools.iter().copied())
+            .collect()
+    };
+    let views: Vec<Entity<ShellView>> = shared
+        .borrow()
+        .main_windows
+        .values()
+        .map(|window| window.view.clone())
+        .collect();
+    for view in views {
+        let kinds = kinds.clone();
+        let _ = view.update(cx, |this, cx| this.set_native_tool_windows(kinds, cx));
+    }
+}
+
+fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared) {
+    match event {
+        HostEvent::Projection {
+            window_id,
+            projection,
+        } => {
+            let projection = *projection;
+            let forgotten = {
+                let mut state = shared.borrow_mut();
+                if state.forgotten.contains(&window_id) {
+                    true
+                } else {
+                    state
+                        .cached_projections
+                        .insert(window_id, projection.clone());
+                    state.latest_projection = Some(projection.clone());
+                    false
+                }
+            };
+            if forgotten {
+                return;
+            }
+            // Stage D / S1: open one native tool window for every Host-projected
+            // dialog that just became visible (single instance per kind),
+            // before the main window's state is refreshed so the same frame
+            // never paints the overlay twice.
+            ensure_projected_tool_windows(&projection, window_id, cx, shared);
+            let existing_view = shared
+                .borrow()
+                .main_windows
+                .get(&window_id)
+                .map(|window| window.view.clone());
+            let Some(view) = existing_view else {
+                ensure_main_window_opened(window_id, cx, shared);
+                sync_tool_windows_from_projection(window_id, &projection, cx, shared);
+                return;
+            };
+            let previous = view.read_with(&*cx, |this, _| this.state().clone());
+            let state = state_from_projection(&projection, &previous);
+            let empty = state.tabs.is_empty() && !state.close_tabs_confirm.visible;
+            let terminal_focused =
+                matches!(state.workspace_content(), WorkspaceContent::Terminal { .. });
+            let _ = view.update(cx, |this, cx| this.set_state(state, cx));
+
+            // Stage F (Q7): panes the Host still reports in its split layout.
+            // Any cached per-leaf frame for another pane is dropped with the
+            // projection (closed leaf / split collapsed) so a stale bitmap can
+            // never resurface under a reused pane id.
+            let live_leaf_panes: BTreeSet<i32> = if projection.workspace_split.active {
+                projection
+                    .workspace_split
+                    .leaves
+                    .iter()
+                    .map(|leaf| leaf.pane_id)
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            let mut stale_leaf_panes: Vec<i32> = Vec::new();
+            let mut request_empty_close = false;
+            {
+                let mut shared_state = shared.borrow_mut();
+                let main_id = shared_state.main_windows.keys().next().copied();
+                if let Some(window) = shared_state.main_windows.get_mut(&window_id) {
+                    window.latest_projection = Some(projection.clone());
+                    let stale: Vec<i32> = window
+                        .leaf_painters
+                        .keys()
+                        .copied()
+                        .filter(|pane_id| !live_leaf_panes.contains(pane_id))
+                        .collect();
+                    for pane_id in stale {
+                        window.leaf_painters.remove(&pane_id);
+                        window.last_leaf_viewport_sync.remove(&pane_id);
+                        window.leaf_session_keys.remove(&pane_id);
+                        stale_leaf_panes.push(pane_id);
+                    }
+                    // Host-driven per-window close confirmation lifecycle:
+                    // `confirm_close` arms `close_prompt_armed` (also set at the
+                    // decision); a later projection without the pending flag
+                    // (cancel) releases the X guard so the window can prompt again.
+                    if projection.close_window_confirm_visible {
+                        window.close_prompt_armed = true;
+                    } else if window.close_prompt_armed {
+                        window.close_prompt_armed = false;
+                        window.close_request_pending.set(false);
+                    }
+                    // An emptied non-main window closes itself (mirrors Slint's
+                    // `close_empty_secondary_window` after moving/closing its last
+                    // tab). The main window keeps its empty "no tabs" state.
+                    if empty
+                        && main_id != Some(window_id)
+                        && !window.empty_close_requested
+                        && !window.close_request_pending.get()
+                    {
+                        window.empty_close_requested = true;
+                        request_empty_close = true;
+                    }
+                    if let Some(latest) = window.latest_projection.as_ref() {
+                        let next = terminal_input_state(latest, &window.painter, terminal_focused);
+                        window.input_state.set(next);
+                    }
+                }
+                if let Some(cached) = shared_state.cached_leaf_snapshots.get_mut(&window_id) {
+                    cached.retain(|pane_id, _| live_leaf_panes.contains(pane_id));
+                }
+            }
+            for pane_id in stale_leaf_panes {
+                let _ = view.update(cx, |this, cx| {
+                    this.set_terminal_slot_leaf(pane_id, TerminalSlot::Empty, cx);
+                });
+            }
+            if request_empty_close {
+                let worker = worker_of(shared);
+                worker.send(HostCommand::RequestCloseWindow { window_id });
+            }
+            sync_tool_windows_from_projection(window_id, &projection, cx, shared);
+        }
+        HostEvent::Snapshot {
+            window_id,
+            snapshot,
+        } => {
+            let existing_view = shared
+                .borrow()
+                .main_windows
+                .get(&window_id)
+                .map(|window| window.view.clone());
+            let Some(view) = existing_view else {
+                // The GPUI window build has not run yet: cache the snapshot so
+                // `build_main_window` can seed its TerminalPainter.
+                let mut state = shared.borrow_mut();
+                if !state.forgotten.contains(&window_id) {
+                    state
+                        .cached_snapshots
+                        .insert(window_id, snapshot.as_deref().cloned());
+                }
+                return;
+            };
+            let terminal_focused = view.read_with(&*cx, |this, _| {
+                matches!(
+                    this.state().workspace_content(),
+                    WorkspaceContent::Terminal { .. }
+                )
+            });
+            let mut changed_slot = None;
+            let mut next_input = None;
+            {
+                let mut state = shared.borrow_mut();
+                if state.forgotten.contains(&window_id) {
+                    return;
+                }
+                state
+                    .cached_snapshots
+                    .insert(window_id, snapshot.as_deref().cloned());
+                if let Some(window) = state.main_windows.get_mut(&window_id) {
+                    match snapshot {
+                        Some(snapshot) => {
+                            if window.last_session_key.as_deref()
+                                != Some(snapshot.session_key.as_str())
+                            {
+                                // A new session/appearance may need a fresh PTY
+                                // size hint.
+                                window.last_viewport_sync = None;
+                                window.last_session_key = Some(snapshot.session_key.clone());
+                            }
+                            if window.painter.update_snapshot(&snapshot) {
+                                changed_slot = Some(terminal_slot(&window.painter));
+                            }
+                        }
+                        None => {
+                            window.last_viewport_sync = None;
+                            window.last_session_key = None;
+                            if window.painter.clear() {
+                                changed_slot = Some(TerminalSlot::Empty);
+                            }
+                        }
+                    }
+                    if let Some(projection) = window.latest_projection.as_ref() {
+                        next_input = Some((
+                            window.input_state.clone(),
+                            terminal_input_state(projection, &window.painter, terminal_focused),
+                        ));
+                    }
+                }
+            }
+            if let Some(slot) = changed_slot {
+                let _ = view.update(cx, |this, cx| this.set_terminal_slot(slot, cx));
+            }
+            if let Some((input_state, next)) = next_input {
+                input_state.set(next);
+            }
+        }
+        HostEvent::SecondarySnapshot {
+            window_id,
+            snapshot,
+        } => {
+            let existing_view = shared
+                .borrow()
+                .main_windows
+                .get(&window_id)
+                .map(|window| window.view.clone());
+            let Some(view) = existing_view else {
+                let mut state = shared.borrow_mut();
+                if !state.forgotten.contains(&window_id) {
+                    state
+                        .cached_secondary_snapshots
+                        .insert(window_id, snapshot.as_deref().cloned());
+                }
+                return;
+            };
+            let mut changed_slot = None;
+            {
+                let mut state = shared.borrow_mut();
+                if state.forgotten.contains(&window_id) {
+                    return;
+                }
+                state
+                    .cached_secondary_snapshots
+                    .insert(window_id, snapshot.as_deref().cloned());
+                if let Some(window) = state.main_windows.get_mut(&window_id) {
+                    match snapshot {
+                        Some(snapshot) => {
+                            if window.secondary_painter.update_snapshot(&snapshot) {
+                                changed_slot = Some(terminal_slot(&window.secondary_painter));
+                            }
+                        }
+                        None => {
+                            if window.secondary_painter.clear() {
+                                changed_slot = Some(TerminalSlot::Empty);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(slot) = changed_slot {
+                let _ = view.update(cx, |this, cx| this.set_terminal_slot_secondary(slot, cx));
+            }
+        }
+        HostEvent::LeafSnapshot {
+            window_id,
+            pane_id,
+            snapshot,
+        } => {
+            // Stage F (Q7): one split leaf's own real terminal frame. Each
+            // pane id gets its own TerminalPainter + TerminalSlot; a `None`
+            // clears that leaf back to the honest "waiting for terminal" state.
+            let existing_view = shared
+                .borrow()
+                .main_windows
+                .get(&window_id)
+                .map(|window| window.view.clone());
+            let Some(view) = existing_view else {
+                let mut state = shared.borrow_mut();
+                if !state.forgotten.contains(&window_id) {
+                    state
+                        .cached_leaf_snapshots
+                        .entry(window_id)
+                        .or_default()
+                        .insert(pane_id, snapshot.as_deref().cloned());
+                }
+                return;
+            };
+            let mut changed_slot: Option<TerminalSlot> = None;
+            {
+                let mut state = shared.borrow_mut();
+                if state.forgotten.contains(&window_id) {
+                    return;
+                }
+                state
+                    .cached_leaf_snapshots
+                    .entry(window_id)
+                    .or_default()
+                    .insert(pane_id, snapshot.as_deref().cloned());
+                if let Some(window) = state.main_windows.get_mut(&window_id) {
+                    match snapshot {
+                        Some(snapshot) => {
+                            // A different session under the same pane id may
+                            // have its own PTY size; resync that leaf's grid.
+                            let session_changed = window
+                                .leaf_session_keys
+                                .get(&pane_id)
+                                .is_none_or(|known| known != &snapshot.session_key);
+                            if session_changed {
+                                window
+                                    .leaf_session_keys
+                                    .insert(pane_id, snapshot.session_key.clone());
+                                window.last_leaf_viewport_sync.remove(&pane_id);
+                            }
+                            let painter = window.leaf_painters.entry(pane_id).or_default();
+                            if painter.update_snapshot(&snapshot) {
+                                changed_slot = Some(terminal_slot(painter));
+                            }
+                        }
+                        None => {
+                            window.leaf_painters.remove(&pane_id);
+                            window.last_leaf_viewport_sync.remove(&pane_id);
+                            window.leaf_session_keys.remove(&pane_id);
+                            changed_slot = Some(TerminalSlot::Empty);
+                        }
+                    }
+                }
+            }
+            if let Some(slot) = changed_slot {
+                let _ = view.update(cx, |this, cx| {
+                    this.set_terminal_slot_leaf(pane_id, slot, cx);
+                });
+            }
+        }
+        HostEvent::WindowOpened { window_id } => {
+            ensure_main_window_opened(window_id, cx, shared);
+        }
+        HostEvent::CloseWindowDecision {
+            window_id,
+            action,
+            active_count,
+            is_last: _,
+        } => match action {
+            CloseWindowAction::CloseNow => {
+                let shared_for_close = shared.clone();
+                cx.update(|app| close_main_window(app, window_id, &shared_for_close));
+            }
+            CloseWindowAction::ConfirmClose => {
+                // The Host set its per-window pending flag: the projection drives
+                // the overlay. Arm the X guard for the pending window.
+                let mut state = shared.borrow_mut();
+                if let Some(window) = state.main_windows.get_mut(&window_id) {
+                    window.close_prompt_armed = true;
+                }
+            }
+            CloseWindowAction::ConfirmQuit => {
+                // Last window with active connections: Shell-local quit prompt
+                // (the Host projects no pending flag for this decision).
+                let view = shared
+                    .borrow()
+                    .main_windows
+                    .get(&window_id)
+                    .map(|window| window.view.clone());
+                if let Some(view) = view {
+                    let _ = view.update(cx, |this, cx| {
+                        this.show_quit_close_prompt(active_count, cx);
+                    });
+                    // Stage E / E5: present the last-window quit confirmation in
+                    // its own native `WindowClose` window (seeded from this
+                    // main view's local prompt) instead of an in-window overlay.
+                    let shared_for_open = shared.clone();
+                    cx.update(|app| {
+                        let worker = worker_of(&shared_for_open);
+                        open_tool_window(
+                            app,
+                            ToolWindowKind::WindowClose,
+                            &worker,
+                            &shared_for_open,
+                            Some(window_id),
+                        );
+                    });
+                }
+            }
+        },
+        HostEvent::CloseWindowNow { window_id } => {
+            let shared_for_close = shared.clone();
+            cx.update(|app| close_main_window(app, window_id, &shared_for_close));
+        }
+        HostEvent::Clipboard(Some(text)) => {
+            cx.update(|cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            });
+        }
+        HostEvent::Clipboard(None) => {}
+        HostEvent::Error(message) => {
+            eprintln!("host error: {message}");
+            let views: Vec<Entity<ShellView>> = {
+                let state = shared.borrow();
+                state
+                    .main_windows
+                    .values()
+                    .map(|window| window.view.clone())
+                    .chain(state.tool_windows.values().map(|slot| slot.view.clone()))
+                    .collect()
+            };
+            for view in views {
+                let message = message.clone();
+                let _ = view.update(cx, |this, cx| {
+                    let mut state = this.state().clone();
+                    state.status.status_text = message;
+                    this.set_state(state, cx);
+                });
+            }
+        }
+        HostEvent::Exited => {
+            cx.update(|cx| cx.quit());
+        }
+    }
+}
+
+/// Poll every frame: sync the Host's interactive window with the OS-active one
+/// (covers window switches before any key/click) and push terminal scale /
+/// viewport metrics for each window's primary + secondary panes.
+fn sync_interactive_window_focus(cx: &mut gpui::AsyncApp, shared: &Shared) {
+    let handles: Vec<(u64, AnyWindowHandle)> = shared
+        .borrow()
+        .main_windows
+        .iter()
+        .map(|(host_id, window)| (*host_id, window.handle))
+        .collect();
+    for (host_id, handle) in handles {
+        let active = handle
+            .update(cx, |_, window, _| window.is_window_active())
+            .unwrap_or(false);
+        if active {
+            let worker = worker_of(shared);
+            focus_host_window(host_id, &worker, shared);
+            break;
+        }
+    }
+}
+
+fn sync_window_terminals(cx: &mut gpui::AsyncApp, shared: &Shared) {
+    let window_ids: Vec<u64> = shared.borrow().main_windows.keys().copied().collect();
+    for window_id in window_ids {
+        let (view, metrics, secondary_metrics, leaf_metrics, has_projection) = {
+            let state = shared.borrow();
+            let Some(window) = state.main_windows.get(&window_id) else {
+                continue;
+            };
+            (
+                window.view.clone(),
+                window
+                    .view
+                    .read_with(&*cx, |this, _| this.terminal_viewport_metrics()),
+                window
+                    .view
+                    .read_with(&*cx, |this, _| this.secondary_terminal_viewport_metrics()),
+                // Stage F (Q7): every split leaf's own content rect (focused +
+                // non-focused, banner height already excluded by the probe).
+                window
+                    .view
+                    .read_with(&*cx, |this, _| this.leaf_viewport_metrics()),
+                window.latest_projection.is_some(),
+            )
+        };
+        let Some((width, height, scale)) = metrics else {
+            continue;
+        };
+
+        // Primary pane: scale (repaint the cached frame when DPI changes),
+        // viewport/PTY size sync (throttled) and the per-window PTY grid.
+        let (primary_slot, secondary_slot, secondary_sync, leaf_slots, leaf_syncs) = {
+            let mut state = shared.borrow_mut();
+            // Never call `worker_of` while `state` is mutably borrowed.
+            let worker = state
+                .worker
+                .clone()
+                .expect("worker is installed before any window opens");
+            let Some(window) = state.main_windows.get_mut(&window_id) else {
+                continue;
+            };
+            let scale_changed = window.painter.set_scale(scale);
+            let mut primary_slot = None;
+            if scale_changed && window.painter.repaint() {
+                primary_slot = Some(terminal_slot(&window.painter));
+            }
+            if has_projection
+                && (window.last_viewport_sync.is_none()
+                    || window.last_repaint_check.elapsed() >= VIEWPORT_SYNC_INTERVAL)
+            {
+                let (columns, rows) = window.painter.terminal_size(width, height);
+                sync_window_viewport(
+                    &worker,
+                    window_id,
+                    &mut window.last_viewport_sync,
+                    columns,
+                    rows,
+                    scale,
+                );
+                window.last_repaint_check = Instant::now();
+            }
+
+            let mut secondary_slot = None;
+            let mut secondary_sync = None;
+            if let Some((sw, sh, sscale)) = secondary_metrics {
+                let changed = window.secondary_painter.set_scale(sscale);
+                if changed && window.secondary_painter.repaint() {
+                    secondary_slot = Some(terminal_slot(&window.secondary_painter));
+                }
+                if has_projection {
+                    let (columns, rows) = window.secondary_painter.terminal_size(sw, sh);
+                    let key = (columns, rows, sscale);
+                    if window.last_secondary_viewport_sync != Some(key) {
+                        window.last_secondary_viewport_sync = Some(key);
+                        secondary_sync = Some((columns, rows));
+                    }
+                }
+            }
+
+            // Stage F (Q7): every split leaf gets its own painter scale/repaint
+            // and its own PTY grid sync (`sync_window_pane_terminal_size`), so
+            // 3+ leaves are not stuck at a default grid or sharing one size.
+            let mut leaf_slots: Vec<(i32, TerminalSlot)> = Vec::new();
+            let mut leaf_syncs: Vec<(i32, u16, u16)> = Vec::new();
+            for (pane_id, (leaf_w, leaf_h, leaf_scale)) in &leaf_metrics {
+                let pane_id = *pane_id;
+                let painter = window.leaf_painters.entry(pane_id).or_default();
+                let changed = painter.set_scale(*leaf_scale);
+                if changed && painter.repaint() {
+                    leaf_slots.push((pane_id, terminal_slot(painter)));
+                }
+                if has_projection {
+                    let (columns, rows) = painter.terminal_size(*leaf_w, *leaf_h);
+                    let key = (columns, rows, *leaf_scale);
+                    if window.last_leaf_viewport_sync.get(&pane_id) != Some(&key) {
+                        window.last_leaf_viewport_sync.insert(pane_id, key);
+                        leaf_syncs.push((pane_id, columns, rows));
+                    }
+                }
+            }
+            (
+                primary_slot,
+                secondary_slot,
+                secondary_sync,
+                leaf_slots,
+                leaf_syncs,
+            )
+        };
+
+        if let Some(slot) = primary_slot {
+            let _ = view.update(cx, |this, cx| this.set_terminal_slot(slot, cx));
+        }
+        if let Some(slot) = secondary_slot {
+            let _ = view.update(cx, |this, cx| this.set_terminal_slot_secondary(slot, cx));
+        }
+        for (pane_id, slot) in leaf_slots {
+            let _ = view.update(cx, |this, cx| {
+                this.set_terminal_slot_leaf(pane_id, slot, cx)
+            });
+        }
+        if let Some((columns, rows)) = secondary_sync {
+            let worker = worker_of(shared);
+            send_ui_call(
+                &worker,
+                "sync_window_secondary_terminal_size",
+                serde_json::json!([window_id, columns, rows]),
+            );
+        }
+        if !leaf_syncs.is_empty() {
+            let worker = worker_of(shared);
+            for (pane_id, columns, rows) in leaf_syncs {
+                send_ui_call(
+                    &worker,
+                    "sync_window_pane_terminal_size",
+                    serde_json::json!([window_id, pane_id, columns, rows]),
+                );
+            }
+        }
+    }
+}
+
+async fn pump_host_events(events: Receiver<HostEvent>, cx: &mut gpui::AsyncApp, shared: Shared) {
+    loop {
+        let mut saw_event = false;
+        loop {
+            match events.try_recv() {
+                Ok(event) => {
+                    saw_event = true;
+                    handle_host_event(event, cx, &shared);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+            }
+        }
+        // Stage D / S1: native tool-window lifecycle + ownership run before
+        // focus/terminal sync and before the next render: finished tool
+        // surfaces (Shell-local Find / Sessions Manager closes, Host-projected
+        // dialog flags dropped) lose their native window, and every main window
+        // learns which kinds are currently hosted natively.
+        ensure_local_prompt_tool_windows(cx, &shared);
+        sync_tool_windows_lifecycle(cx, &shared);
+        sync_native_tool_ownership(cx, &shared);
+        sync_interactive_window_focus(cx, &shared);
+        sync_window_terminals(cx, &shared);
+        if !saw_event {
+            cx.background_executor().timer(EVENT_POLL_INTERVAL).await;
+        }
+    }
+}
+
+/// GPUI `WindowId` closed outside `close_main_window` (platform destroy, app
+/// quit, native X on a tool window): drop the registry entry, tell the worker
+/// to stop polling a vanished main window and quit when no main window remains.
+fn handle_gpui_window_closed(
+    gpui_id: WindowId,
+    cx: &mut App,
+    shared: &Shared,
+    worker: &Rc<HostWorker>,
+) {
+    let mut removed_main = None;
+    let mut removed_tool: Option<(ToolWindowKind, Option<u64>)> = None;
+    {
+        let mut state = shared.borrow_mut();
+        if let Some(host_id) = state.gpui_to_host.remove(&gpui_id) {
+            state.main_windows.remove(&host_id);
+            state.cached_projections.remove(&host_id);
+            state.cached_snapshots.remove(&host_id);
+            state.cached_secondary_snapshots.remove(&host_id);
+            state.cached_leaf_snapshots.remove(&host_id);
+            state.forgotten.insert(host_id);
+            if state.last_focused == Some(host_id) {
+                state.last_focused = None;
+            }
+            removed_main = Some(host_id);
+        }
+        if let Some(kind) = state.gpui_to_tool.remove(&gpui_id) {
+            let owner = state.tool_windows.remove(&kind).and_then(|slot| slot.owner);
+            removed_tool = Some((kind, owner));
+        }
+    }
+    // Stage E / E5: a tool window closed natively (X) hands a Shell-local
+    // prompt back to its owning main window: clear the owner's prompt and, for
+    // the last-window quit confirmation, release its native-X guard so another
+    // close click can prompt again.
+    if let Some((kind, Some(owner_id))) = removed_tool {
+        if matches!(
+            kind,
+            ToolWindowKind::About
+                | ToolWindowKind::TextPrompt
+                | ToolWindowKind::ConfirmPrompt
+                | ToolWindowKind::SftpLocalPrompt
+                | ToolWindowKind::WindowClose
+        ) {
+            let (view, pending) = {
+                let state = shared.borrow();
+                match state.main_windows.get(&owner_id) {
+                    Some(main) => (
+                        Some(main.view.clone()),
+                        Some(main.close_request_pending.clone()),
+                    ),
+                    None => (None, None),
+                }
+            };
+            if let Some(view) = view {
+                let _ = view.update(cx, |this, cx| this.clear_local_prompt_for(kind, cx));
+            }
+            if kind == ToolWindowKind::WindowClose {
+                if let Some(pending) = pending {
+                    pending.set(false);
+                }
+            }
+        }
+    }
+    if let Some(host_id) = removed_main {
+        worker.send(HostCommand::ForgetWindow { window_id: host_id });
+        let no_main_left = shared.borrow().main_windows.is_empty();
+        if no_main_left {
+            worker.shutdown();
+            cx.quit();
+        }
+    }
+}
+
+/// Plain `Ctrl+Q` — control only (no Alt / Shift / Win) on the Q key. This is
+/// the app-level Quit binding the focused-window modal guard may swallow.
+#[must_use]
+fn is_plain_ctrl_q(keystroke: &gpui::Keystroke) -> bool {
+    let modifiers = keystroke.modifiers;
+    modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.platform
+        && keystroke.key.eq_ignore_ascii_case("q")
+}
+
+fn run() {
+    let config_dir = config_dir_from_args().unwrap_or_else(default_config_dir);
+    let (worker, events) = host_worker::spawn(config_dir);
+    let worker = Rc::new(worker);
+    let shared: Shared = Rc::new(RefCell::new(SharedUi {
+        worker: Some(worker.clone()),
+        ..Default::default()
+    }));
+
+    application()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
+            {
+                let worker_for_quit = worker.clone();
+                cx.on_action(move |_: &Quit, cx| {
+                    worker_for_quit.quit_application();
+                    cx.quit();
+                });
+            }
+            {
+                // Cleanup for windows GPUI removed without our explicit close
+                // path (platform destroy / app quit / native X on a tool window).
+                // A main window whose last window is gone releases the Host.
+                let shared_for_closed = shared.clone();
+                let worker_for_closed = worker.clone();
+                cx.on_window_closed(move |cx, gpui_id| {
+                    handle_gpui_window_closed(gpui_id, cx, &shared_for_closed, &worker_for_closed);
+                })
+                .detach();
+            }
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-q", Quit, None)]);
+            {
+                // Stage D / S1: plain Ctrl+Q must never quit the app mid-modal.
+                // GPUI dispatches key bindings BEFORE the root `on_key_down`
+                // listeners (vendor gpui `Window::dispatch_key_event`), so the
+                // modal branches' `cx.stop_propagation()` is too late to stop
+                // the global `Quit` binding. This pre-dispatch interceptor asks
+                // the **focused window's own view** whether a modal/prompt owns
+                // its keyboard (`ShellView::ctrl_q_blocked`) and swallows
+                // Ctrl+Q only then. The ordinary terminal, Quick Connect and
+                // the SFTP/Transfers dock keyboard owner keep Ctrl+Q -> Quit;
+                // the main window is also normal while a dialog sits in its own
+                // native tool window.
+                let shared_for_ctrl_q = shared.clone();
+                cx.intercept_keystrokes(move |ev, window, cx| {
+                    if !is_plain_ctrl_q(&ev.keystroke) {
+                        return;
+                    }
+                    let gpui_id = window.window_handle().window_id();
+                    let view = {
+                        let state = shared_for_ctrl_q.borrow();
+                        state
+                            .gpui_to_host
+                            .get(&gpui_id)
+                            .and_then(|host_id| state.main_windows.get(host_id))
+                            .map(|main| main.view.clone())
+                            .or_else(|| {
+                                state
+                                    .gpui_to_tool
+                                    .get(&gpui_id)
+                                    .and_then(|kind| state.tool_windows.get(kind))
+                                    .map(|slot| slot.view.clone())
+                            })
+                    };
+                    if view.is_some_and(|view| view.read(cx).ctrl_q_blocked()) {
+                        cx.stop_propagation();
+                    }
+                })
+                .detach();
+            }
+
+            open_main_window(cx, host_worker::WINDOW_ID, &shared);
+
+            let shared_for_pump = shared.clone();
+            cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                pump_host_events(events, cx, shared_for_pump).await;
+            })
+            .detach();
+
+            cx.activate(true);
+        });
+}
+
+fn main() {
+    run();
+}
+
+// A minimal Quit action; global shortcuts are added as the view grows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, gpui::Action)]
+#[action(namespace = yshell, no_json)]
+struct Quit;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Regression for the close-tabs confirmation bool argument: the Host's
+    /// `confirm_close_tabs_with` decodes `arg_bool`, so the wire argument must
+    /// be a JSON boolean. The generic string bridge (and the `HostCall`
+    /// placeholder in state.rs) would send `"false"` / `"true"`, which the
+    /// Host rejects. Both bool values and the cancel call are covered.
+    #[test]
+    fn confirm_close_tabs_sends_a_json_bool_never_a_string() {
+        let (method, args) =
+            host_call_for_action(&ShellAction::ConfirmCloseTabs { dont_ask: false })
+                .expect("confirm must map to a Host call");
+        assert_eq!(method, "confirm_close_tabs_with");
+        assert_eq!(args, json!([false]));
+        assert!(matches!(
+            args.as_array().and_then(|items| items.first()),
+            Some(Value::Bool(false))
+        ));
+
+        let (method, args) =
+            host_call_for_action(&ShellAction::ConfirmCloseTabs { dont_ask: true })
+                .expect("confirm must map to a Host call");
+        assert_eq!(method, "confirm_close_tabs_with");
+        assert_eq!(args, json!([true]));
+        assert!(matches!(
+            args.as_array().and_then(|items| items.first()),
+            Some(Value::Bool(true))
+        ));
+        assert!(
+            !args.to_string().contains("\"true\""),
+            "bool argument must not be a JSON string: {args}"
+        );
+
+        let (method, args) = host_call_for_action(&ShellAction::CancelCloseTabs)
+            .expect("cancel must map to a Host call");
+        assert_eq!(method, "cancel_close_tabs");
+        assert_eq!(args, json!([]));
+    }
+
+    /// The view-local checkbox action has no Host call of its own; the bool
+    /// travels in `ConfirmCloseTabs`.
+    #[test]
+    fn close_tabs_checkbox_has_no_host_call_of_its_own() {
+        assert!(
+            host_call_for_action(&ShellAction::SetCloseTabsDontAskAgain { value: true }).is_none()
+        );
+    }
+
+    /// The P0 Quick Connect routing is preserved: the rewritten concrete
+    /// target maps to `handle_quick_connect([target])`, while a bare Submit
+    /// (which would need a forbidden entity read) is dropped defensively.
+    #[test]
+    fn quick_connect_submit_target_maps_to_handle_quick_connect() {
+        let (method, args) = host_call_for_action(&ShellAction::QuickConnectSubmitTarget {
+            target: "alice@edge:22".to_owned(),
+        })
+        .expect("concrete target maps");
+        assert_eq!(method, "handle_quick_connect");
+        assert_eq!(args, json!(["alice@edge:22"]));
+        assert!(host_call_for_action(&ShellAction::QuickConnectSubmit).is_none());
+    }
+
+    /// Ordinary string-argument actions still go through the generic
+    /// `suggested_host_call` bridge with JSON strings.
+    #[test]
+    fn ordinary_actions_keep_the_string_argument_bridge() {
+        let (method, args) = host_call_for_action(&ShellAction::CloseTab {
+            tab_id: "tab-12345678".to_owned(),
+        })
+        .expect("close tab maps");
+        assert_eq!(method, "request_close_tab");
+        assert_eq!(args, json!(["tab-12345678"]));
+
+        let (method, args) = host_call_for_action(&ShellAction::StartTunnel {
+            id: "local-8080".to_owned(),
+        })
+        .expect("start tunnel maps");
+        assert_eq!(method, "start_tunnel");
+        assert_eq!(args, json!(["local-8080"]));
+
+        assert!(host_call_for_action(&ShellAction::ToggleFocusMode).is_none());
+    }
+
+    /// SFTP external drag-in: `drop_on_remote(["external", index, [paths],
+    /// false, false])`. The path list must be a JSON array of strings (never a
+    /// flattened string), and the index / modifier bools must keep their JSON
+    /// types because the Host decodes `arg_i32` / `arg_bool` positionally.
+    #[test]
+    fn host_arg_str_list_maps_to_a_json_string_array() {
+        let action = ShellAction::HostUiCall {
+            method: "drop_on_remote",
+            args: vec![
+                HostArg::Str("external".to_owned()),
+                HostArg::Int(-1),
+                HostArg::StrList(vec![
+                    "C:\\work\\a.txt".to_owned(),
+                    "D:\\data\\b.bin".to_owned(),
+                ]),
+                HostArg::Bool(false),
+                HostArg::Bool(false),
+            ],
+        };
+        let (method, args) = host_call_for_action(&action).expect("drop call maps");
+        assert_eq!(method, "drop_on_remote");
+        assert_eq!(
+            args,
+            json!([
+                "external",
+                -1,
+                ["C:\\work\\a.txt", "D:\\data\\b.bin"],
+                false,
+                false
+            ])
+        );
+        let paths = args[2].as_array().expect("paths are a JSON array");
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(Value::is_string));
+        assert!(args[3].is_boolean());
+        assert!(args[4].is_boolean());
+
+        // An empty list still maps to an empty JSON array, not a missing arg.
+        let empty = ShellAction::HostUiCall {
+            method: "drop_on_remote",
+            args: vec![HostArg::StrList(Vec::new())],
+        };
+        let (_, args) = host_call_for_action(&empty).expect("empty list maps");
+        assert_eq!(args, json!([[]]));
+    }
+
+    /// B1 split ratio: the Host decodes `arg_i32` + `arg_f32`, so the ratio must
+    /// be a JSON float (`permille / 1000.0`), never an integer or string.
+    #[test]
+    fn split_ratio_maps_to_int_id_and_float_ratio() {
+        let (method, args) = host_call_for_action(&ShellAction::SetSplitRatio {
+            split_id: 7,
+            ratio_permille: 375,
+        })
+        .expect("split ratio maps");
+        assert_eq!(method, "set_split_ratio");
+        assert_eq!(args, json!([7, 0.375]));
+        assert!(args[0].is_i64());
+        assert!(args[1].is_f64());
+    }
+
+    /// Multi-window actions that need the dispatching window's Host id never
+    /// fall through to the generic string bridge (which could not supply it).
+    #[test]
+    fn window_actions_are_not_generic_string_calls() {
+        for action in [
+            ShellAction::NewWindow,
+            ShellAction::MoveTabToNewWindow {
+                tab_id: "tab-1".to_owned(),
+            },
+            ShellAction::MoveTabToMainWindow {
+                tab_id: "tab-1".to_owned(),
+            },
+            ShellAction::ConfirmCloseWindow { dont_ask: false },
+            ShellAction::ConfirmCloseWindow { dont_ask: true },
+            ShellAction::CancelCloseWindow,
+            ShellAction::ConfirmQuitWindow,
+            ShellAction::CancelQuitWindow,
+            ShellAction::SetCloseWindowDontAsk { value: true },
+            // Stage D / S1: tool-window entry points are handled per window
+            // (`open_tool_window`) and never by the generic string bridge.
+            ShellAction::OpenSettings,
+            ShellAction::OpenFind,
+            ShellAction::OpenSessionsManager,
+            ShellAction::CloseWindow,
+        ] {
+            assert!(
+                host_call_for_action(&action).is_none(),
+                "{action:?} must be handled per-window in handle_main_action"
+            );
+            assert_eq!(action.suggested_host_call(), None);
+        }
+    }
+
+    fn test_keystroke(
+        key: &str,
+        control: bool,
+        alt: bool,
+        shift: bool,
+        platform: bool,
+    ) -> gpui::Keystroke {
+        gpui::Keystroke {
+            key: key.to_owned(),
+            key_char: None,
+            modifiers: gpui::Modifiers {
+                control,
+                alt,
+                shift,
+                platform,
+                function: false,
+            },
+        }
+    }
+
+    /// Stage D / S1 Ctrl+Q guard: the interceptor swallows only plain Ctrl+Q
+    /// (control, no Alt/Shift/Win, key Q case-insensitive). Every other chord
+    /// leaves the normal key path and the global Quit binding untouched.
+    #[test]
+    fn ctrl_q_guard_matches_only_plain_ctrl_q() {
+        assert!(is_plain_ctrl_q(&test_keystroke(
+            "q", true, false, false, false
+        )));
+        assert!(is_plain_ctrl_q(&test_keystroke(
+            "Q", true, false, false, false
+        )));
+        // Modifier combinations are not the app quit chord.
+        assert!(!is_plain_ctrl_q(&test_keystroke(
+            "q", true, true, false, false
+        )));
+        assert!(!is_plain_ctrl_q(&test_keystroke(
+            "q", true, false, true, false
+        )));
+        assert!(!is_plain_ctrl_q(&test_keystroke(
+            "q", true, false, false, true
+        )));
+        assert!(!is_plain_ctrl_q(&test_keystroke(
+            "q", false, false, false, false
+        )));
+        // A different key is never swallowed by the guard.
+        assert!(!is_plain_ctrl_q(&test_keystroke(
+            "w", true, false, false, false
+        )));
+        assert!(!is_plain_ctrl_q(&test_keystroke(
+            "tab", true, false, false, false
+        )));
+    }
+
+    /// Stage D / S1: the close-window confirmation's `dont_ask` path keeps the
+    /// bool (not a string) and the local checkbox does not fall through to the
+    /// generic bridge.
+    #[test]
+    fn window_close_dont_ask_checkbox_is_local_and_confirm_stays_per_window() {
+        assert!(
+            host_call_for_action(&ShellAction::SetCloseWindowDontAsk { value: true }).is_none()
+        );
+        assert!(
+            host_call_for_action(&ShellAction::SetCloseWindowDontAsk { value: false }).is_none()
+        );
+        assert!(
+            host_call_for_action(&ShellAction::ConfirmCloseWindow { dont_ask: true }).is_none()
+        );
+        assert!(
+            host_call_for_action(&ShellAction::ConfirmCloseWindow { dont_ask: false }).is_none()
+        );
+        assert_eq!(
+            ShellAction::ConfirmCloseWindow { dont_ask: true }.suggested_host_call(),
+            None
+        );
+    }
+}

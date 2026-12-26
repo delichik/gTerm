@@ -166,6 +166,10 @@ component SftpTransferDrawer inherits Rectangle {
             }
 
             transfer_list := ListView {
+                x: 0;
+                y: 0;
+                width: parent.width - (transfer_list.content-height > transfer_list.visible-height ? 12px : 0px);
+                height: parent.height;
                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
@@ -182,7 +186,7 @@ component SftpTransferDrawer inherits Rectangle {
                     Text {
                         x: Theme.spacing-8;
                         y: 0;
-                        width: 90px;
+                        width: root.direction-column-width;
                         height: parent.height;
                         text: row.direction-text;
                         color: Theme.text-secondary;
@@ -194,10 +198,10 @@ component SftpTransferDrawer inherits Rectangle {
 
                     // 文件名盒的右边界 = 进度列左边界 - 间距，两盒不再相交（B1）。
                     Text {
-                        x: 98px;
+                        x: root.direction-column-width + Theme.spacing-8;
                         y: 0;
-                        width: max(0px, parent.width - 98px - root.action-width(row)
-                            - root.progress-column-width - 2 * Theme.spacing-8);
+                        width: max(48px, parent.width - root.direction-column-width - root.action-width(row)
+                            - root.progress-column-width - 3 * Theme.spacing-8);
                         height: parent.height;
                         text: row.file-name-text;
                         color: row.is-failed ? Theme.banner-error-text : Theme.text-primary;
@@ -312,8 +316,9 @@ component SftpTransferDrawer inherits Rectangle {
         }
     }
 
+    private property <length> direction-column-width: root.width < 320px ? 56px : 84px;
     /// P3：进度条 + 状态文案列。
-    private property <length> progress-column-width: 76px;
+    private property <length> progress-column-width: root.width < 320px ? 60px : 76px;
 
     // 行内动作按钮的无障碍名 / Tooltip 文案（§5.7：图标化操作必须带提示）。
     private property <string> pause-text: @tr("Pause transfer");
@@ -484,9 +489,11 @@ export component SftpPanel inherits Rectangle {
 
     /// 宽面板（并排）阈值：两栏各 ≥ 280px；固定双栏模式不参与该判断。
     private property <bool> side-by-side: root.show-local && (root.fixed-two-column || root.width >= 600px);
+    /// 可用内宽（扣掉左右内边距）。
+    private property <length> inner-width: max(0px, root.width - 2 * Theme.spacing-4);
     /// Left column width (local). Fixed two-column keeps it within the pane.
     private property <length> local-column-width: max(120px,
-        min(root.width - 126px, root.width * clamp(root.column-ratio, 0.2, 0.8)));
+        min(max(120px, root.inner-width - 126px), root.inner-width * clamp(root.column-ratio, 0.2, 0.8)));
     /// 传输抽屉的期望高度（摘要行 + 展开列表）。
     private property <length> drawer-desired-height: root.transfer-expanded
         ? Theme.control-height + (root.transfer-rows.length == 0 ? 96px
@@ -496,8 +503,10 @@ export component SftpPanel inherits Rectangle {
     private property <length> content-space: max(0px, root.height - 2 * Theme.spacing-8);
     /// 叠放模式可分配给子块的总高度（再扣两个 4px 间隔）。
     private property <length> stacked-space: max(0px, root.content-space - 2 * Theme.spacing-4);
-    /// 并排模式可分配的总高度（再扣一个 4px 间隔）。
-    private property <length> side-space: max(0px, root.content-space - Theme.spacing-4);
+    /// 并排模式可分配的总高度（仅在显示抽屉时扣一个 4px 间隔）。
+    private property <length> side-space: root.show-transfers
+        ? max(0px, root.content-space - Theme.spacing-4)
+        : root.content-space;
     /// 远端栏压缩下限：面包屑/路径/列头/汇总 + 两行列表。
     private property <length> remote-min-height: 124px + 2 * Theme.row-height-list;
     /// PANEL-2：为远端栏保留的最低高度 = 头部 32 + 间距 4 + 汇总行 16。
@@ -545,10 +554,11 @@ export component SftpPanel inherits Rectangle {
     private property <int> stacked-remote-rows: clamp(
         round(floor((root.stacked-space - root.drawer-reserve-height - root.local-preferred-block - 124px) / Theme.row-height-list)),
         0, 24);
-    /// 叠放时远端栏高度（无内嵌本地栏时吃满剩余空间，并扣掉与抽屉之间的间隔；
-    /// 旧实现漏扣这个 4px，抽屉底边会被 SftpPanel 的 clip 裁掉一条）。
+    /// 叠放时远端栏高度（无内嵌本地栏时吃满剩余空间；仅显示抽屉时扣掉 4px 间隔）。
     private property <length> stacked-remote-height: !root.show-local
-        ? max(0px, root.content-space - root.drawer-reserve-height - Theme.spacing-4)
+        ? (root.show-transfers
+            ? max(0px, root.content-space - root.drawer-reserve-height - Theme.spacing-4)
+            : root.content-space)
         : 124px + Theme.row-height-list * root.stacked-remote-rows;
     /// 本地栏高度 = 剩余高度（紧凑态下限 48px；放不下时归零，见 stacked-remote-fits）。
     /// PANEL-2：不再用 `max(local-min-block, …)` 强行抬高——低高度下让本地栏
@@ -632,6 +642,11 @@ export component SftpPanel inherits Rectangle {
                     toggle-collapsed => { root.local-toggle-collapsed(); }
                     refresh => { root.local-refresh(); }
                     open-path(path) => { root.local-open-path(path); }
+                    open-crumb(index) => {
+                        if (index >= 0 && index < root.local-crumbs.length) {
+                            root.local-open-path(root.local-crumbs[index].path);
+                        }
+                    }
                     sort-by(column) => { root.local-sort-by(column); }
                     toggle-hidden => { root.local-toggle-hidden(); }
                     select-row(index, ctrl, shift) => {
@@ -687,6 +702,7 @@ export component SftpPanel inherits Rectangle {
 
                 FilePane {
                     horizontal-stretch: 1;
+                    min-width: 0px;
                     // 高度由面板显式给出（而非布局反推）：栏内列表按整数行对齐时
                     // 不会形成布局回环（B7/B9）。
                     height: root.column-height;
@@ -708,7 +724,7 @@ export component SftpPanel inherits Rectangle {
                     loading: root.remote-edit-loading;
                     loading-text: root.remote-edit-loading-text != ""
                         ? @tr("Loading {0}…", root.remote-edit-loading-text)
-                        : "";
+                        : @tr("Loading…");
                     spinner-phase: root.spinner-phase;
                     drag-ctrl: root.drag-ctrl;
                     drag-shift: root.drag-shift;
@@ -718,6 +734,7 @@ export component SftpPanel inherits Rectangle {
                     path-text <=> root.path-text;
                     focus-requested => { pane_scope.focus(); }
                     refresh => { root.refresh(); }
+                    retry => { root.refresh(); }
                     open-path(path) => { root.open-path(path); }
                     open-crumb(index) => { root.open-crumb(index); }
                     sort-by(column) => { root.sort-by(column); }
@@ -767,7 +784,7 @@ export component SftpPanel inherits Rectangle {
                 loading: root.remote-edit-loading;
                 loading-text: root.remote-edit-loading-text != ""
                     ? @tr("Loading {0}…", root.remote-edit-loading-text)
-                    : "";
+                    : @tr("Loading…");
                 spinner-phase: root.spinner-phase;
                 drag-ctrl: root.drag-ctrl;
                 drag-shift: root.drag-shift;
@@ -777,6 +794,7 @@ export component SftpPanel inherits Rectangle {
                 path-text <=> root.path-text;
                 focus-requested => { pane_scope.focus(); }
                 refresh => { root.refresh(); }
+                retry => { root.refresh(); }
                 open-path(path) => { root.open-path(path); }
                 open-crumb(index) => { root.open-crumb(index); }
                 sort-by(column) => { root.sort-by(column); }
@@ -852,6 +870,11 @@ export component SftpPanel inherits Rectangle {
                 toggle-collapsed => { root.local-toggle-collapsed(); }
                 refresh => { root.local-refresh(); }
                 open-path(path) => { root.local-open-path(path); }
+                open-crumb(index) => {
+                    if (index >= 0 && index < root.local-crumbs.length) {
+                        root.local-open-path(root.local-crumbs[index].path);
+                    }
+                }
                 sort-by(column) => { root.local-sort-by(column); }
                 toggle-hidden => { root.local-toggle-hidden(); }
                 select-row(index, ctrl, shift) => {
@@ -944,9 +967,7 @@ export component SftpContextMenu inherits Rectangle {
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
         { label: @tr("Parent directory"), shortcut: "", enabled: root.connected, checked: false, separator: false },
         // 行为是 `open_sftp_path("/")`（远端根），不是登录用户家目录，文案如实描述（B12）。
-        { label: @tr("Root directory (/)"), shortcut: "", enabled: root.connected, checked: false, separator: false, tooltip: root.connected ? "" : @tr("Connect to the remote host first.") },
-        { label: "", shortcut: "", enabled: false, checked: false, separator: true },
-        { label: @tr("Switch to Terminal"), shortcut: "", enabled: root.connected, checked: false, separator: false, tooltip: root.connected ? "" : @tr("Connect to the remote host first.") }
+        { label: @tr("Root directory (/)"), shortcut: "", enabled: root.connected, checked: false, separator: false, tooltip: root.connected ? "" : @tr("Connect to the remote host first.") }
     ];
 
     private property <[MenuEntry]> multi-entries: [
@@ -967,9 +988,7 @@ export component SftpContextMenu inherits Rectangle {
         { label: @tr("Delete Selected"), shortcut: "", enabled: root.has-selection, checked: false, separator: false },
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
         { label: @tr("Refresh"), shortcut: "", enabled: true, checked: false, separator: false },
-        { label: @tr("Show Hidden Files"), shortcut: "", enabled: true, checked: root.show-hidden, separator: false },
-        { label: "", shortcut: "", enabled: false, checked: false, separator: true },
-        { label: @tr("Switch to Terminal"), shortcut: "", enabled: root.connected, checked: false, separator: false, tooltip: root.connected ? "" : @tr("Connect to the remote host first.") }
+        { label: @tr("Show Hidden Files"), shortcut: "", enabled: true, checked: root.show-hidden, separator: false }
     ];
 
     /// 本地栏空白处：与"选中文件"菜单分开（此前两者共用一套，导致空白处右键
@@ -980,9 +999,7 @@ export component SftpContextMenu inherits Rectangle {
         { label: @tr("Copy Current Path"), shortcut: "", enabled: true, checked: false, separator: false },
         { label: @tr("Home directory"), shortcut: "", enabled: true, checked: false, separator: false },
         { label: "", shortcut: "", enabled: false, checked: false, separator: true },
-        { label: @tr("Paste"), shortcut: "", enabled: root.clipboard-has-remote, checked: false, separator: false },
-        { label: "", shortcut: "", enabled: false, checked: false, separator: true },
-        { label: @tr("Switch to Terminal"), shortcut: "", enabled: root.connected, checked: false, separator: false, tooltip: root.connected ? "" : @tr("Connect to the remote host first.") }
+        { label: @tr("Paste"), shortcut: "", enabled: root.clipboard-has-remote, checked: false, separator: false }
     ];
 
     private property <[MenuEntry]> entries: root.target-kind == "file" ? root.file-entries
@@ -1434,7 +1451,7 @@ export component SftpConflictDialog inherits Rectangle {
             }
 
             Text {
-                text: @tr("Overwrite replaces them, Rename keeps both by adding a number, Skip leaves them untouched.");
+                text: @tr("Overwrite replaces, Rename keeps both, Skip leaves them as-is.");
                 color: Theme.text-tertiary;
                 font-size: Theme.font-caption;
                 wrap: word-wrap;

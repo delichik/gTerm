@@ -19,7 +19,8 @@ use crate::protocol::{
     IpcRequest, IpcResponse, IpcResult, OutputMode, MCP_BOUNDARIES_TEXT, METHOD_CONNECT_SAVED,
     METHOD_DISCONNECT_SESSION, METHOD_DUPLICATE_SESSION, METHOD_GET_MCP_INFO, METHOD_GET_SESSION,
     METHOD_LIST_SAVED, METHOD_LIST_SESSIONS, METHOD_RELEASE_CONTROL, METHOD_REQUEST_CONTROL,
-    METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_RUN, METHOD_SESSION_SEND_KEY,
+    METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_RUN, METHOD_SESSION_SCREENSHOT,
+    METHOD_SESSION_SCROLL, METHOD_SESSION_SEND_KEY, METHOD_SESSION_STATUS,
 };
 
 const MAX_HEADER_LINES: usize = 128;
@@ -86,12 +87,19 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+fn wants_keep_alive(req: &HttpRequest) -> bool {
+    req.headers
+        .get("connection")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("keep-alive"))
+}
+
 /// Handle one accepted TCP connection speaking HTTP/1.1 for MCP Streamable HTTP / SSE.
 pub fn handle_http_connection(
     stream: TcpStream,
     state: &McpHttpState,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
@@ -99,61 +107,106 @@ pub fn handle_http_connection(
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
 
-    let Some(req) = read_http_request(&mut reader)? else {
-        return Ok(());
-    };
+    while !shutdown.load(Ordering::SeqCst) {
+        let req = match read_http_request(&mut reader) {
+            Ok(Some(req)) => req,
+            Ok(None) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(error) => return Err(error),
+        };
 
-    if req.method == "OPTIONS" {
-        return write_cors_preflight(&mut writer);
-    }
+        let keep_alive = wants_keep_alive(&req);
 
-    if req.method == "GET" && req.path == "/health" {
-        return write_json_response(
-            &mut writer,
-            200,
-            "OK",
-            &[],
-            &json!({ "status": "ok", "transports": ["streamable-http", "sse"] }),
-        );
-    }
+        if req.method == "OPTIONS" {
+            write_cors_preflight(&mut writer, keep_alive)?;
+            if keep_alive {
+                continue;
+            }
+            break;
+        }
 
-    if !is_authorized(&state.api_key, &req.headers, &req.query) {
-        return write_json_response(
-            &mut writer,
-            401,
-            "Unauthorized",
-            &[("WWW-Authenticate", "Bearer")],
-            &json!({ "error": "unauthorized: invalid or missing API key" }),
-        );
-    }
+        if req.method == "GET" && req.path == "/health" {
+            write_json_response(
+                &mut writer,
+                200,
+                "OK",
+                &[],
+                &json!({ "status": "ok", "transports": ["streamable-http", "sse"] }),
+                keep_alive,
+            )?;
+            if keep_alive {
+                continue;
+            }
+            break;
+        }
 
-    match (req.method.as_str(), req.path.as_str()) {
-        // Streamable HTTP (MCP 2025-03-26)
-        ("POST", "/mcp" | "/") => handle_streamable_post(&req, state, &mut writer),
-        ("DELETE", "/mcp" | "/") => handle_streamable_delete(&req, state, &mut writer),
-        ("GET", "/mcp") => handle_streamable_get(&mut writer, shutdown),
-        // Legacy HTTP + SSE (MCP 2024-11-05)
-        ("GET", "/sse") => handle_legacy_sse(state, &mut writer, shutdown),
-        ("POST", "/messages" | "/message") => handle_legacy_message(&req, state, &mut writer),
-        _ => write_json_response(
-            &mut writer,
-            404,
-            "Not Found",
-            &[],
-            &json!({ "error": format!("unknown endpoint: {} {}", req.method, req.path) }),
-        ),
+        if !is_authorized(&state.api_key, &req.headers, &req.query) {
+            write_json_response(
+                &mut writer,
+                401,
+                "Unauthorized",
+                &[("WWW-Authenticate", "Bearer")],
+                &json!({ "error": "unauthorized: invalid or missing API key" }),
+                false,
+            )?;
+            break;
+        }
+
+        let continue_conn = match (req.method.as_str(), req.path.as_str()) {
+            // Streamable HTTP (MCP 2025-03-26)
+            ("POST", "/mcp" | "/") => handle_streamable_post(&req, state, &mut writer, keep_alive)?,
+            ("DELETE", "/mcp" | "/") => {
+                handle_streamable_delete(&req, state, &mut writer, keep_alive)?;
+                keep_alive
+            }
+            ("GET", "/mcp") => {
+                handle_streamable_get(&mut writer, shutdown)?;
+                false
+            }
+            // Legacy HTTP + SSE (MCP 2024-11-05)
+            ("GET", "/sse") => {
+                handle_legacy_sse(state, &mut writer, shutdown)?;
+                false
+            }
+            ("POST", "/messages" | "/message") => {
+                handle_legacy_message(&req, state, &mut writer, keep_alive)?
+            }
+            _ => {
+                write_json_response(
+                    &mut writer,
+                    404,
+                    "Not Found",
+                    &[],
+                    &json!({ "error": format!("unknown endpoint: {} {}", req.method, req.path) }),
+                    false,
+                )?;
+                false
+            }
+        };
+        if !continue_conn {
+            break;
+        }
     }
+    Ok(())
 }
 
 fn handle_streamable_post(
     req: &HttpRequest,
     state: &McpHttpState,
     writer: &mut TcpStream,
-) -> io::Result<()> {
+    keep_alive: bool,
+) -> io::Result<bool> {
     let message: Value = match serde_json::from_slice(&req.body) {
         Ok(value) => value,
         Err(error) => {
-            return write_json_response(
+            write_json_response(
                 writer,
                 400,
                 "Bad Request",
@@ -163,7 +216,9 @@ fn handle_streamable_post(
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("invalid JSON: {error}") }
                 }),
-            );
+                false,
+            )?;
+            return Ok(false);
         }
     };
 
@@ -173,7 +228,8 @@ fn handle_streamable_post(
         .unwrap_or_default();
     let is_notification = message.get("id").is_none() || method.starts_with("notifications/");
     if is_notification {
-        return write_empty_response(writer, 202, "Accepted", &[]);
+        write_empty_response(writer, 202, "Accepted", &[], keep_alive)?;
+        return Ok(keep_alive);
     }
 
     let existing_session = req.headers.get("mcp-session-id").cloned();
@@ -185,20 +241,22 @@ fn handle_streamable_post(
 
     let response = dispatch_jsonrpc(state, &session_id, &message);
     let extra_headers = [("Mcp-Session-Id", session_id.as_str())];
-    write_json_response(writer, 200, "OK", &extra_headers, &response)
+    write_json_response(writer, 200, "OK", &extra_headers, &response, keep_alive)?;
+    Ok(keep_alive)
 }
 
 fn handle_streamable_delete(
     req: &HttpRequest,
     state: &McpHttpState,
     writer: &mut TcpStream,
+    keep_alive: bool,
 ) -> io::Result<()> {
     if let Some(session_id) = req.headers.get("mcp-session-id") {
         if !session_id.is_empty() {
             (state.on_disconnect)(session_id.clone());
         }
     }
-    write_empty_response(writer, 204, "No Content", &[])
+    write_empty_response(writer, 204, "No Content", &[], keep_alive)
 }
 
 fn peer_disconnected(stream: &TcpStream) -> bool {
@@ -291,7 +349,8 @@ fn handle_legacy_message(
     req: &HttpRequest,
     state: &McpHttpState,
     writer: &mut TcpStream,
-) -> io::Result<()> {
+    keep_alive: bool,
+) -> io::Result<bool> {
     let Some(session_id) = req
         .query
         .get("sessionId")
@@ -299,13 +358,15 @@ fn handle_legacy_message(
         .cloned()
         .filter(|s| !s.is_empty())
     else {
-        return write_json_response(
+        write_json_response(
             writer,
             400,
             "Bad Request",
             &[],
             &json!({ "error": "missing sessionId query parameter" }),
-        );
+            false,
+        )?;
+        return Ok(false);
     };
 
     let sender = state
@@ -314,25 +375,29 @@ fn handle_legacy_message(
         .ok()
         .and_then(|guard| guard.get(&session_id).cloned());
     let Some(tx) = sender else {
-        return write_json_response(
+        write_json_response(
             writer,
             404,
             "Not Found",
             &[],
             &json!({ "error": format!("unknown or expired SSE session `{session_id}`") }),
-        );
+            false,
+        )?;
+        return Ok(false);
     };
 
     let message: Value = match serde_json::from_slice(&req.body) {
         Ok(value) => value,
         Err(error) => {
-            return write_json_response(
+            write_json_response(
                 writer,
                 400,
                 "Bad Request",
                 &[],
                 &json!({ "error": format!("invalid JSON: {error}") }),
-            );
+                false,
+            )?;
+            return Ok(false);
         }
     };
 
@@ -353,7 +418,8 @@ fn handle_legacy_message(
             });
     }
 
-    write_text_response(writer, 202, "Accepted", "Accepted")
+    write_text_response(writer, 202, "Accepted", "Accepted", keep_alive)?;
+    Ok(keep_alive)
 }
 
 fn dispatch_jsonrpc(state: &McpHttpState, client_id: &str, message: &Value) -> Value {
@@ -407,11 +473,11 @@ fn dispatch_jsonrpc(state: &McpHttpState, client_id: &str, message: &Value) -> V
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match dispatch_tool(state, client_id, name, &arguments) {
-                Ok(value) => json!({
+                Ok(content) => json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "content": [{ "type": "text", "text": value.to_string() }],
+                        "content": content,
                         "isError": false
                     }
                 }),
@@ -441,7 +507,7 @@ fn dispatch_tool(
     client_id: &str,
     name: &str,
     arguments: &Value,
-) -> Result<Value, String> {
+) -> Result<Vec<Value>, String> {
     let method = match name {
         "get_mcp_info" => METHOD_GET_MCP_INFO,
         "list_saved_sessions" => METHOD_LIST_SAVED,
@@ -451,6 +517,9 @@ fn dispatch_tool(
         "release_control" => METHOD_RELEASE_CONTROL,
         "session_input" => METHOD_SESSION_INPUT,
         "session_output" => METHOD_SESSION_OUTPUT,
+        "session_status" => METHOD_SESSION_STATUS,
+        "session_scroll" => METHOD_SESSION_SCROLL,
+        "session_screenshot" => METHOD_SESSION_SCREENSHOT,
         "session_run" => METHOD_SESSION_RUN,
         "session_send_key" => METHOD_SESSION_SEND_KEY,
         "connect_saved" => METHOD_CONNECT_SAVED,
@@ -468,6 +537,13 @@ fn dispatch_tool(
             return Err(format!("invalid mode `{mode}`"));
         }
     }
+    if name == "session_screenshot" {
+        if let Some(format) = arguments.get("format").and_then(Value::as_str) {
+            if !matches!(format, "ansi" | "png") {
+                return Err(format!("invalid screenshot format `{format}`"));
+            }
+        }
+    }
 
     let request = IpcRequest {
         id: state.next_id.fetch_add(1, Ordering::SeqCst),
@@ -483,7 +559,7 @@ fn dispatch_tool(
     let Some(result) = response.result else {
         return Err("empty MCP result".to_owned());
     };
-    Ok(result_json(&result))
+    Ok(result_content(&result))
 }
 
 fn is_authorized(
@@ -594,9 +670,16 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
         if size == 0 {
-            // Drain trailing CRLF / optional trailers.
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            // Drain optional trailer headers and the terminating blank CRLF line.
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer)? == 0 {
+                    break;
+                }
+                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
             break;
         }
         if out.len().saturating_add(size) > MAX_BODY_BYTES {
@@ -670,7 +753,8 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn write_cors_preflight(writer: &mut impl Write) -> io::Result<()> {
+fn write_cors_preflight(writer: &mut impl Write, keep_alive: bool) -> io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     write!(
         writer,
         "HTTP/1.1 204 No Content\r\n\
@@ -679,7 +763,7 @@ fn write_cors_preflight(writer: &mut impl Write) -> io::Result<()> {
          Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, Mcp-Session-Id, Accept\r\n\
          Access-Control-Expose-Headers: Mcp-Session-Id\r\n\
          Content-Length: 0\r\n\
-         Connection: close\r\n\r\n"
+         Connection: {conn}\r\n\r\n"
     )?;
     writer.flush()
 }
@@ -712,9 +796,11 @@ fn write_json_response(
     reason: &str,
     extra_headers: &[(&str, &str)],
     body: &Value,
+    keep_alive: bool,
 ) -> io::Result<()> {
     let payload = serde_json::to_vec(body)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     write!(
         writer,
         "HTTP/1.1 {status} {reason}\r\n\
@@ -722,7 +808,7 @@ fn write_json_response(
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Expose-Headers: Mcp-Session-Id\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n",
+         Connection: {conn}\r\n",
         payload.len()
     )?;
     for (name, value) in extra_headers {
@@ -738,14 +824,16 @@ fn write_text_response(
     status: u16,
     reason: &str,
     body: &str,
+    keep_alive: bool,
 ) -> io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     write!(
         writer,
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n{}",
+         Connection: {conn}\r\n\r\n{}",
         body.len(),
         body
     )?;
@@ -757,14 +845,16 @@ fn write_empty_response(
     status: u16,
     reason: &str,
     extra_headers: &[(&str, &str)],
+    keep_alive: bool,
 ) -> io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     write!(
         writer,
         "HTTP/1.1 {status} {reason}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Expose-Headers: Mcp-Session-Id\r\n\
          Content-Length: 0\r\n\
-         Connection: close\r\n"
+         Connection: {conn}\r\n"
     )?;
     for (name, value) in extra_headers {
         write!(writer, "{name}: {value}\r\n")?;
@@ -818,7 +908,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "session_run",
-            "Primary primitive: optionally send text (append newline by default), then wait until quiet, regex match, or timeout. Returns JSON text/timed_out/state/blocker. Requires control.",
+            "Primary primitive: optionally send text (append newline by default), then wait until quiet, regex match, or timeout. Set cancel_on_timeout=true to send Ctrl+C if timeout_ms is reached. Returns JSON text/timed_out/state/blocker. Requires control.",
             json!({
                 "type": "object",
                 "properties": {
@@ -827,7 +917,12 @@ pub fn tool_descriptors() -> Vec<Value> {
                     "append_newline": { "type": "boolean", "default": true },
                     "timeout_ms": { "type": "integer", "minimum": 100, "default": 15000 },
                     "until_quiet_ms": { "type": "integer", "minimum": 0, "default": 400 },
-                    "until_regex": { "type": "string" }
+                    "until_regex": { "type": "string" },
+                    "cancel_on_timeout": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Send Ctrl+C to abort the running remote command if timeout_ms is reached."
+                    }
                 },
                 "required": ["tab_id"]
             }),
@@ -847,23 +942,67 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "session_output",
-            "One-shot terminal read (advanced; no wait). Modes: since_input, last_line, last_n, visible. Prefer session_run. Requires control.",
+            "One-shot terminal read (advanced; no wait). Prefer session_run for running commands. Modes: visible = always the live bottom screen (ignores session_scroll offset); viewport = currently displayed scrolled viewport at viewport_offset (matches session_scroll and session_screenshot; equals visible only when viewport_offset is 0); since_input = lines since last input watermark; last_line = last buffer line; last_n = trailing n buffer lines (default 20). Requires control.",
             json!({
                 "type": "object",
                 "properties": {
                     "tab_id": { "type": "string" },
                     "mode": {
                         "type": "string",
-                        "enum": ["since_input", "last_line", "last_n", "visible"]
+                        "enum": ["since_input", "last_line", "last_n", "visible", "viewport"],
+                        "description": "visible: live bottom screen (ignores scrollback offset); viewport: currently scrolled viewport (use after session_scroll to read scrolled history); since_input: lines since last input; last_line: final buffer line; last_n: trailing n buffer lines."
                     },
-                    "n": { "type": "integer", "minimum": 1 }
+                    "n": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Number of trailing lines to read when mode=\"last_n\" (default 20)."
+                    }
                 },
                 "required": ["tab_id", "mode"]
             }),
         ),
         tool(
+            "session_status",
+            "Inspect live terminal dimensions, cursor position/visibility (cursor_visible = terminal DECTCEM cursor display mode; cursor_in_viewport = whether the cursor actually appears in the current viewport, false when scrolled up or hidden), viewport/scrollback metrics, alternate screen, and application cursor mode without mutating state.",
+            json!({
+                "type": "object",
+                "properties": { "tab_id": { "type": "string" } },
+                "required": ["tab_id"]
+            }),
+        ),
+        tool(
+            "session_scroll",
+            "Scroll the local terminal scrollback viewport without sending keys to the remote shell (positive delta scrolls up into scrollback; or pass to_line / to_bottom). Read the scrolled view with session_output(mode=\"viewport\") or session_screenshot (note: session_output(mode=\"visible\") ignores scroll offset).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "delta": { "type": "integer" },
+                    "to_line": { "type": "integer", "minimum": 0 },
+                    "to_bottom": { "type": "boolean" }
+                },
+                "required": ["tab_id"]
+            }),
+        ),
+        tool(
+            "session_screenshot",
+            "Capture the current terminal viewport (respecting session_scroll / viewport_offset, matching session_output(mode=\"viewport\")) as ANSI SGR text (format=\"ansi\", default) or base64-encoded PNG image (format=\"png\"). Metadata reports both cursor_visible (terminal mode) and cursor_in_viewport (whether the cursor is actually drawn in this viewport).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "format": {
+                        "type": "string",
+                        "enum": ["ansi", "png"],
+                        "default": "ansi"
+                    }
+                },
+                "required": ["tab_id"]
+            }),
+        ),
+        tool(
             "session_send_key",
-            "Send a key to a tab: enter, tab, escape, backspace, up/down/left/right, or ctrl+c / ctrl+d / alt+…. Requires control.",
+            "Send a key to a tab: enter, tab, escape, backspace, up/down/left/right, f1-f12, insert, space, or ctrl+c / ctrl+d / alt+…. Requires control.",
             json!({
                 "type": "object",
                 "properties": {
@@ -884,10 +1023,13 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "disconnect_session",
-            "Disconnect the session for a tab. Requires control.",
+            "Disconnect the session for a tab and close the tab by default (set close_tab=false to keep the disconnected tab open). Requires control.",
             json!({
                 "type": "object",
-                "properties": { "tab_id": { "type": "string" } },
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "close_tab": { "type": "boolean", "default": true }
+                },
                 "required": ["tab_id"]
             }),
         ),
@@ -909,6 +1051,54 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema
     })
+}
+
+fn result_content(result: &IpcResult) -> Vec<Value> {
+    match result {
+        IpcResult::SessionScreenshotImage {
+            tab_id,
+            mime_type,
+            data_base64,
+            width,
+            height,
+            columns,
+            rows,
+            cursor_column,
+            cursor_row,
+            cursor_visible,
+            cursor_in_viewport,
+            alternate_screen,
+        } => {
+            let meta = json!({
+                "tab_id": tab_id,
+                "format": "png",
+                "width": width,
+                "height": height,
+                "columns": columns,
+                "rows": rows,
+                "cursor_column": cursor_column,
+                "cursor_row": cursor_row,
+                "cursor_visible": cursor_visible,
+                "cursor_in_viewport": cursor_in_viewport,
+                "alternate_screen": alternate_screen,
+            });
+            vec![
+                json!({
+                    "type": "image",
+                    "data": data_base64,
+                    "mimeType": mime_type,
+                }),
+                json!({
+                    "type": "text",
+                    "text": meta.to_string(),
+                }),
+            ]
+        }
+        other => vec![json!({
+            "type": "text",
+            "text": result_json(other).to_string(),
+        })],
+    }
 }
 
 fn result_json(result: &IpcResult) -> Value {
@@ -956,6 +1146,70 @@ fn result_json(result: &IpcResult) -> Value {
             "state": state,
             "blocker": blocker,
         }),
+        IpcResult::SessionScroll {
+            tab_id,
+            top_line,
+            viewport_offset,
+            scrollback_lines,
+            total_lines,
+            rows,
+        } => json!({
+            "tab_id": tab_id,
+            "top_line": top_line,
+            "viewport_offset": viewport_offset,
+            "scrollback_lines": scrollback_lines,
+            "total_lines": total_lines,
+            "rows": rows,
+        }),
+        IpcResult::SessionScreenshotText {
+            tab_id,
+            format,
+            text,
+            columns,
+            rows,
+            cursor_column,
+            cursor_row,
+            cursor_visible,
+            cursor_in_viewport,
+            alternate_screen,
+        } => json!({
+            "tab_id": tab_id,
+            "format": format,
+            "text": text,
+            "columns": columns,
+            "rows": rows,
+            "cursor_column": cursor_column,
+            "cursor_row": cursor_row,
+            "cursor_visible": cursor_visible,
+            "cursor_in_viewport": cursor_in_viewport,
+            "alternate_screen": alternate_screen,
+        }),
+        IpcResult::SessionScreenshotImage {
+            tab_id,
+            mime_type,
+            width,
+            height,
+            columns,
+            rows,
+            cursor_column,
+            cursor_row,
+            cursor_visible,
+            cursor_in_viewport,
+            alternate_screen,
+            ..
+        } => json!({
+            "tab_id": tab_id,
+            "mime_type": mime_type,
+            "width": width,
+            "height": height,
+            "columns": columns,
+            "rows": rows,
+            "cursor_column": cursor_column,
+            "cursor_row": cursor_row,
+            "cursor_visible": cursor_visible,
+            "cursor_in_viewport": cursor_in_viewport,
+            "alternate_screen": alternate_screen,
+        }),
     }
 }
 
@@ -1001,13 +1255,93 @@ mod tests {
                                 "call request_control first",
                             );
                         }
+                        let mode = req
+                            .params
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .unwrap_or("visible")
+                            .to_owned();
                         IpcResponse::ok(
                             req.id,
                             IpcResult::SessionOutput {
                                 text: "terminal output ok".to_owned(),
-                                mode: "visible".to_owned(),
+                                mode,
                             },
                         )
+                    }
+                    METHOD_SESSION_STATUS => IpcResponse::ok(
+                        req.id,
+                        IpcResult::SessionInfo {
+                            session: crate::protocol::ConnectedSessionInfo {
+                                tab_id: "t1".to_owned(),
+                                session_id: "s1".to_owned(),
+                                title: "demo".to_owned(),
+                                state: "connected".to_owned(),
+                                connected: true,
+                                kind: "ssh".to_owned(),
+                                blocker: "none".to_owned(),
+                                columns: 80,
+                                rows: 24,
+                                cursor_column: 5,
+                                cursor_row: 3,
+                                cursor_visible: true,
+                                cursor_in_viewport: false,
+                                top_line: 10,
+                                viewport_offset: 4,
+                                scrollback_lines: 14,
+                                total_lines: 38,
+                                alternate_screen: false,
+                                application_cursor: true,
+                            },
+                        },
+                    ),
+                    METHOD_SESSION_SCROLL => IpcResponse::ok(
+                        req.id,
+                        IpcResult::SessionScroll {
+                            tab_id: "t1".to_owned(),
+                            top_line: 2,
+                            viewport_offset: 12,
+                            scrollback_lines: 14,
+                            total_lines: 38,
+                            rows: 24,
+                        },
+                    ),
+                    METHOD_SESSION_SCREENSHOT => {
+                        if req.params.get("format").and_then(Value::as_str) == Some("png") {
+                            IpcResponse::ok(
+                                req.id,
+                                IpcResult::SessionScreenshotImage {
+                                    tab_id: "t1".to_owned(),
+                                    mime_type: "image/png".to_owned(),
+                                    data_base64: "iVBORw0KGgo=".to_owned(),
+                                    width: 640,
+                                    height: 384,
+                                    columns: 80,
+                                    rows: 24,
+                                    cursor_column: 5,
+                                    cursor_row: 3,
+                                    cursor_visible: true,
+                                    cursor_in_viewport: false,
+                                    alternate_screen: false,
+                                },
+                            )
+                        } else {
+                            IpcResponse::ok(
+                                req.id,
+                                IpcResult::SessionScreenshotText {
+                                    tab_id: "t1".to_owned(),
+                                    format: "ansi".to_owned(),
+                                    text: "\x1b[31mhi\x1b[0m".to_owned(),
+                                    columns: 80,
+                                    rows: 24,
+                                    cursor_column: 5,
+                                    cursor_row: 3,
+                                    cursor_visible: true,
+                                    cursor_in_viewport: false,
+                                    alternate_screen: false,
+                                },
+                            )
+                        }
                     }
                     other => IpcResponse::err(req.id, "method_not_found", other),
                 }
@@ -1249,6 +1583,315 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(holder.lock().expect("lock").is_none());
+
+        shutdown.store(true, Ordering::SeqCst);
+        server.join().expect("server");
+    }
+
+    fn read_framed_http_response(
+        reader: &mut BufReader<TcpStream>,
+    ) -> (u16, HashMap<String, String>, String) {
+        let mut status_line = String::new();
+        let n = reader.read_line(&mut status_line).expect("status line");
+        assert!(n > 0, "unexpected EOF reading status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("u16 status");
+        let mut headers = HashMap::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("header line");
+            assert!(n > 0, "unexpected EOF in headers");
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let content_length: usize = headers
+            .get("content-length")
+            .expect("Content-Length header")
+            .parse()
+            .expect("usize content-length");
+        let mut buf = vec![0u8; content_length];
+        reader.read_exact(&mut buf).expect("read exact body");
+        (status, headers, String::from_utf8(buf).expect("utf8 body"))
+    }
+
+    #[test]
+    fn session_status_scroll_viewport_and_screenshot_mcp_blocks() {
+        let (port, shutdown, _holder, server) = spawn_test_server("secret-key");
+        let auth = [("Authorization", "Bearer secret-key")];
+
+        let (status, headers, _) = http_exchange(
+            port,
+            "POST",
+            "/mcp",
+            &auth,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}).to_string(),
+        );
+        assert_eq!(status, 200);
+        let session_id = headers.get("mcp-session-id").expect("session id").clone();
+        let session_headers = [
+            ("Authorization", "Bearer secret-key"),
+            ("Mcp-Session-Id", session_id.as_str()),
+        ];
+
+        let (status, _, _) = http_exchange(
+            port,
+            "POST",
+            "/mcp",
+            &session_headers,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"request_control","arguments":{}}}).to_string(),
+        );
+        assert_eq!(status, 200);
+
+        let (status, _, body) = http_exchange(
+            port,
+            "POST",
+            "/mcp",
+            &session_headers,
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_status","arguments":{"tab_id":"t1"}}}).to_string(),
+        );
+        assert_eq!(status, 200);
+        let status_json: Value = serde_json::from_str(&body).expect("status json");
+        assert_eq!(status_json["result"]["isError"], Value::Bool(false));
+        let status_payload: Value = serde_json::from_str(
+            status_json["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("payload");
+        assert_eq!(status_payload["session"]["columns"], 80);
+        assert_eq!(status_payload["session"]["cursor_visible"], true);
+        assert_eq!(status_payload["session"]["cursor_in_viewport"], false);
+        assert_eq!(status_payload["session"]["application_cursor"], true);
+
+        let (status, _, body) = http_exchange(
+            port,
+            "POST",
+            "/mcp",
+            &session_headers,
+            &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session_scroll","arguments":{"tab_id":"t1","delta":5}}}).to_string(),
+        );
+        assert_eq!(status, 200);
+        let scroll_json: Value = serde_json::from_str(&body).expect("scroll json");
+        let scroll_payload: Value = serde_json::from_str(
+            scroll_json["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("payload");
+        assert_eq!(scroll_payload["viewport_offset"], 12);
+
+        let (status, _, body) = http_exchange(
+            port,
+            "POST",
+            "/mcp",
+            &session_headers,
+            &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"session_output","arguments":{"tab_id":"t1","mode":"viewport"}}}).to_string(),
+        );
+        assert_eq!(status, 200);
+        let out_json: Value = serde_json::from_str(&body).expect("out json");
+        let out_payload: Value = serde_json::from_str(
+            out_json["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("payload");
+        assert_eq!(out_payload["mode"], "viewport");
+
+        let (status, _, body) = http_exchange(
+            port,
+            "POST",
+            "/mcp",
+            &session_headers,
+            &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"session_screenshot","arguments":{"tab_id":"t1","format":"ansi"}}}).to_string(),
+        );
+        assert_eq!(status, 200);
+        let ansi_json: Value = serde_json::from_str(&body).expect("ansi json");
+        let ansi_payload: Value = serde_json::from_str(
+            ansi_json["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("payload");
+        assert_eq!(ansi_payload["format"], "ansi");
+        assert_eq!(ansi_payload["text"], "\x1b[31mhi\x1b[0m");
+        assert_eq!(ansi_payload["cursor_visible"], true);
+        assert_eq!(ansi_payload["cursor_in_viewport"], false);
+
+        let (status, _, body) = http_exchange(
+            port,
+            "POST",
+            "/mcp",
+            &session_headers,
+            &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"session_screenshot","arguments":{"tab_id":"t1","format":"png"}}}).to_string(),
+        );
+        assert_eq!(status, 200);
+        let png_json: Value = serde_json::from_str(&body).expect("png json");
+        assert_eq!(png_json["result"]["isError"], Value::Bool(false));
+        assert_eq!(png_json["result"]["content"][0]["type"], "image");
+        assert_eq!(png_json["result"]["content"][0]["mimeType"], "image/png");
+        assert_eq!(png_json["result"]["content"][0]["data"], "iVBORw0KGgo=");
+        assert_eq!(png_json["result"]["content"][1]["type"], "text");
+        let meta: Value = serde_json::from_str(
+            png_json["result"]["content"][1]["text"]
+                .as_str()
+                .expect("meta"),
+        )
+        .expect("meta json");
+        assert_eq!(meta["width"], 640);
+        assert_eq!(meta["height"], 384);
+        assert_eq!(meta["columns"], 80);
+        assert_eq!(meta["rows"], 24);
+        assert_eq!(meta["cursor_visible"], true);
+        assert_eq!(meta["cursor_in_viewport"], false);
+
+        shutdown.store(true, Ordering::SeqCst);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn tool_descriptors_clarify_visible_vs_viewport_and_cursor_visibility() {
+        let tools = tool_descriptors();
+        let find_tool = |name: &str| -> &Value {
+            tools
+                .iter()
+                .find(|entry| entry["name"].as_str() == Some(name))
+                .expect("tool descriptor")
+        };
+
+        let output_tool = find_tool("session_output");
+        let output_desc = output_tool["description"].as_str().expect("description");
+        assert!(output_desc.contains("visible"));
+        assert!(output_desc.contains("viewport"));
+        assert!(output_desc.contains("ignores session_scroll"));
+        let mode_desc = output_tool["inputSchema"]["properties"]["mode"]["description"]
+            .as_str()
+            .expect("mode description");
+        assert!(mode_desc.contains("ignores scrollback offset"));
+        assert!(mode_desc.contains("scrolled viewport"));
+
+        let status_desc = find_tool("session_status")["description"]
+            .as_str()
+            .expect("status desc");
+        assert!(status_desc.contains("cursor_visible"));
+        assert!(status_desc.contains("cursor_in_viewport"));
+
+        let screenshot_desc = find_tool("session_screenshot")["description"]
+            .as_str()
+            .expect("screenshot desc");
+        assert!(screenshot_desc.contains("cursor_visible"));
+        assert!(screenshot_desc.contains("cursor_in_viewport"));
+    }
+
+    #[test]
+    fn http_keep_alive_serves_multiple_requests_on_one_socket() {
+        let (port, shutdown, _holder, server) = spawn_test_server("secret-key");
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut reader = BufReader::new(stream);
+
+        {
+            let w = reader.get_mut();
+            write!(
+                w,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+            )
+            .expect("write health");
+            w.flush().expect("flush");
+        }
+        let (status, headers, body) = read_framed_http_response(&mut reader);
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("connection").map(String::as_str),
+            Some("keep-alive")
+        );
+        assert!(body.contains("\"status\":\"ok\""));
+
+        let init_body = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}).to_string();
+        {
+            let w = reader.get_mut();
+            write!(
+                w,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer secret-key\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{init_body}",
+                init_body.len()
+            )
+            .expect("write init");
+            w.flush().expect("flush");
+        }
+        let (status, headers, body) = read_framed_http_response(&mut reader);
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("connection").map(String::as_str),
+            Some("keep-alive")
+        );
+        let init_json: Value = serde_json::from_str(&body).expect("init json");
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+
+        {
+            let w = reader.get_mut();
+            write!(
+                w,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .expect("write close");
+            w.flush().expect("flush");
+        }
+        let (status, headers, _) = read_framed_http_response(&mut reader);
+        assert_eq!(status, 200);
+        assert_eq!(headers.get("connection").map(String::as_str), Some("close"));
+        let mut eof_check = [0u8; 1];
+        assert_eq!(reader.read(&mut eof_check).expect("eof read"), 0);
+
+        shutdown.store(true, Ordering::SeqCst);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn chunked_request_with_trailers_keeps_keepalive_stream_aligned() {
+        let (port, shutdown, _holder, server) = spawn_test_server("secret-key");
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut reader = BufReader::new(stream);
+
+        let init_body = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}).to_string();
+        {
+            let w = reader.get_mut();
+            write!(
+                w,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer secret-key\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{init_body}\r\n0\r\nX-Trailer-One: a\r\nX-Trailer-Two: b\r\n\r\n",
+                init_body.len()
+            )
+            .expect("write chunked with trailers");
+            w.flush().expect("flush");
+        }
+        let (status, _, body) = read_framed_http_response(&mut reader);
+        assert_eq!(status, 200);
+        let init_json: Value = serde_json::from_str(&body).expect("init json");
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+
+        {
+            let w = reader.get_mut();
+            write!(
+                w,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .expect("write follow-up health");
+            w.flush().expect("flush");
+        }
+        let (status, _, health_body) = read_framed_http_response(&mut reader);
+        assert_eq!(status, 200);
+        assert!(health_body.contains("\"status\":\"ok\""));
 
         shutdown.store(true, Ordering::SeqCst);
         server.join().expect("server");

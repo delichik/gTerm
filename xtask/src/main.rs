@@ -15,6 +15,7 @@ mod cli;
 mod context;
 mod contrast;
 mod dist;
+mod fixture;
 mod installers;
 mod macos_sign;
 mod tasks;
@@ -58,6 +59,7 @@ fn run() -> Result<()> {
         Command::Doctor => tasks::doctor(&ctx),
         Command::Clean(options) => tasks::clean(&ctx, &options),
         Command::Ci => tasks::ci(&ctx),
+        Command::Fixture(options) => fixture::run(&ctx, &options),
         Command::Dist(options) => dist::run(&ctx, &options),
         Command::Checksums(options) => dist::checksums(&ctx, &options),
         Command::Contrast(options) => contrast::run(&ctx, &options),

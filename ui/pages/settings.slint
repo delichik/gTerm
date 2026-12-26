@@ -244,6 +244,7 @@ export component SettingsDialog inherits Rectangle {
     in-out property <int> settings-terminal-right-click-index: 0;
     in-out property <int> settings-terminal-multi-line-paste-index: 0;
     in-out property <bool> settings-terminal-auto-copy: false;
+    in-out property <int> settings-terminal-wide-line-mode-index: 0;
     in property <string> settings-terminal-status-kind-text: "";
     in property <string> settings-terminal-status-field-text: "";
     in property <string> settings-terminal-status-value-text: "";
@@ -323,6 +324,7 @@ export component SettingsDialog inherits Rectangle {
     callback update-settings-terminal-right-click(int);
     callback update-settings-terminal-multi-line-paste(int);
     callback update-settings-terminal-auto-copy(bool);
+    callback update-settings-terminal-wide-line-mode(int);
     callback update-settings-sftp-show-hidden(bool);
     callback update-settings-sftp-conflict-action(int);
     callback update-settings-sftp-external-editor(int);
@@ -406,12 +408,13 @@ export component SettingsDialog inherits Rectangle {
                         selected: root.section == "sftp";
                         clicked => { root.section = "sftp"; }
                     }
-                    SettingsNavItem {
-                        text: @tr("Shortcuts");
-                        icon: "edit";
-                        enabled: false;
-                        hint: @tr("Not available in this version.");
-                    }
+                    // 尚未实现，暂隐藏：Shortcuts 快捷键自定义分区。
+                    // SettingsNavItem {
+                    //     text: @tr("Shortcuts");
+                    //     icon: "edit";
+                    //     enabled: false;
+                    //     hint: @tr("Not available in this version.");
+                    // }
                 }
             }
 
@@ -455,6 +458,7 @@ export component SettingsDialog inherits Rectangle {
                                             max-width: Theme.form-field-width;
                                             horizontal-stretch: 1;
                                             model: [@tr("System default"), @tr("English"), @tr("中文")];
+                                            controlled: true;
                                             current-index: root.language-text == "zh-CN" ? 2
                                                 : root.language-text == "en-US" ? 1 : 0;
                                             selected(index) => {
@@ -504,11 +508,12 @@ export component SettingsDialog inherits Rectangle {
                                         WinSwitch {
                                             text: Theme.reduce-motion ? @tr("On") : @tr("Off");
                                             accessible-name: @tr("Reduce motion");
+                                            controlled: true;
                                             checked: Theme.reduce-motion;
                                             toggled => {
                                                 // 即时应用 + 落盘（`[ui] reduce_motion`）。
-                                                Theme.reduce-motion = self.checked;
-                                                root.set-reduce-motion(self.checked);
+                                                Theme.reduce-motion = !Theme.reduce-motion;
+                                                root.set-reduce-motion(Theme.reduce-motion);
                                             }
                                         }
                                     }
@@ -531,6 +536,7 @@ export component SettingsDialog inherits Rectangle {
                                         label: @tr("Mode");
                                         WinMethodSeg {
                                             labels: [@tr("System"), @tr("Light"), @tr("Dark")];
+                                            controlled: true;
                                             selected-index: root.settings-appearance-mode-index;
                                             selected(index) => { root.update-settings-appearance-mode(index); }
                                         }
@@ -571,6 +577,7 @@ export component SettingsDialog inherits Rectangle {
                                         WinComboBox {
                                             width: Theme.form-field-width - Theme.control-height - Theme.spacing-8;
                                             model: root.settings-appearance-style-options;
+                                            controlled: true;
                                             current-index: root.settings-appearance-style-index;
                                             selected(index) => {
                                                 root.select-settings-appearance-style(index);
@@ -640,6 +647,24 @@ export component SettingsDialog inherits Rectangle {
                                     }
 
                                     FormRow {
+                                        label: @tr("Wide lines");
+                                        WinComboBox {
+                                            max-width: Theme.form-field-width;
+                                            horizontal-stretch: 1;
+                                            model: [@tr("Truncate"), @tr("Wrap")];
+                                            controlled: true;
+                                            current-index: root.settings-terminal-wide-line-mode-index;
+                                            selected(index) => {
+                                                root.settings-terminal-wide-line-mode-index = index;
+                                                root.update-settings-terminal-wide-line-mode(index);
+                                            }
+                                        }
+                                    }
+                                    FormHint {
+                                        text: @tr("Choose whether wider historical output truncates or wraps to fit.");
+                                    }
+
+                                    FormRow {
                                         label: "";
                                         SettingsActionButton {
                                             text: @tr("Reset defaults");
@@ -658,6 +683,7 @@ export component SettingsDialog inherits Rectangle {
                                             max-width: Theme.form-field-width;
                                             horizontal-stretch: 1;
                                             model: [@tr("Paste"), @tr("Do nothing")];
+                                            controlled: true;
                                             current-index: root.settings-terminal-middle-click-index;
                                             selected(index) => {
                                                 root.update-settings-terminal-middle-click(index);
@@ -674,6 +700,7 @@ export component SettingsDialog inherits Rectangle {
                                             max-width: Theme.form-field-width;
                                             horizontal-stretch: 1;
                                             model: [@tr("Context menu"), @tr("Paste"), @tr("Do nothing")];
+                                            controlled: true;
                                             current-index: root.settings-terminal-right-click-index;
                                             selected(index) => {
                                                 root.update-settings-terminal-right-click(index);
@@ -690,6 +717,7 @@ export component SettingsDialog inherits Rectangle {
                                             max-width: Theme.form-field-width;
                                             horizontal-stretch: 1;
                                             model: [@tr("Ask"), @tr("Paste"), @tr("Block")];
+                                            controlled: true;
                                             current-index: root.settings-terminal-multi-line-paste-index;
                                             selected(index) => {
                                                 root.update-settings-terminal-multi-line-paste(index);
@@ -911,6 +939,7 @@ export component SettingsDialog inherits Rectangle {
                                             max-width: Theme.form-field-width;
                                             horizontal-stretch: 1;
                                             model: [@tr("Ask"), @tr("Replace"), @tr("Skip"), @tr("Stop")];
+                                            controlled: true;
                                             current-index: root.settings-sftp-conflict-index;
                                             selected(index) => {
                                                 root.update-settings-sftp-conflict-action(index);
@@ -933,6 +962,7 @@ export component SettingsDialog inherits Rectangle {
                                             label-for(id) => {
                                                 return TextFormats.settings-sftp-editor-label(id);
                                             }
+                                            controlled: true;
                                             current-index: root.settings-sftp-editor-index;
                                             selected(index) => {
                                                 root.update-settings-sftp-external-editor(index);
@@ -1011,6 +1041,7 @@ export component SettingsDialog inherits Rectangle {
                                         WinMethodSeg {
                                             enabled: root.mcp-enabled;
                                             labels: [@tr("Local"), @tr("LAN")];
+                                            controlled: true;
                                             selected-index: root.mcp-listen-lan ? 1 : 0;
                                             selected(index) => { root.set-mcp-listen-lan(index == 1); }
                                         }

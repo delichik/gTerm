@@ -3,7 +3,7 @@
 use crate::session_runtime::SessionRuntime;
 use crate::sftp_view::{format_sftp_size, sftp_kind_text};
 use std::env;
-use yshell_config::{PanelId, PanelSide};
+use yshell_config::PanelId;
 use yshell_core::SessionState;
 use yshell_sftp::FsEntryKind;
 
@@ -86,6 +86,12 @@ impl AppRuntime {
             self.saved_session_selection_parts();
         let (inventory_rows_text, inventory_empty) = self.saved_session_inventory_parts();
         let session_tree_rows = self.session_tree_rows();
+        let saved_session_status_rows = self.saved_session_status_rows();
+        // BUG-D1: the summary is derived from the live rows above on every
+        // projection (not a frozen submission-time snapshot), so async
+        // connect failures / disconnects / needs-auth states reconcile.
+        let connect_all_summary_text =
+            self.connect_all_live_summary_text(&saved_session_status_rows);
         let (recent_rows_text, recent_empty) = self.recent_sessions_parts();
         let (active_kind_text, active_name_text, active_state_text) = self.active_session_parts();
         let connection_overlay = self.connection_overlay_projection();
@@ -164,6 +170,26 @@ impl AppRuntime {
         let terminal_viewport_columns = focus_terminal
             .map(|runtime| i32::from(runtime.terminal_viewport_metrics().columns))
             .unwrap_or(0);
+        // Status-bar selection readout: the focused terminal tab must actually
+        // be showing a connected terminal, and the Host selection is the single
+        // source of truth. Characters and display rows are both 0 (chip hidden)
+        // without an active selection, on a non-terminal tab, or after the
+        // session disconnects.
+        let terminal_selection_summary = if active_tab_mode_text == "terminal" {
+            focus_terminal
+                .filter(|runtime| runtime.state == SessionState::Connected)
+                .and_then(SessionRuntime::terminal_selection_summary)
+        } else {
+            None
+        };
+        let (terminal_selection_characters, terminal_selection_lines) = terminal_selection_summary
+            .map(|(characters, lines)| {
+                (
+                    i32::try_from(characters).unwrap_or(i32::MAX),
+                    i32::try_from(lines).unwrap_or(i32::MAX),
+                )
+            })
+            .unwrap_or((0, 0));
         // N6：终端日志（菜单/状态栏入口、REC 指示、弹窗字段）。
         let (
             terminal_logging_start_enabled,
@@ -435,9 +461,11 @@ impl AppRuntime {
                 .settings_sftp_max_parallel_transfers_text
                 .clone(),
             settings_language_text: self.config_document.ui.language.clone(),
+            settings_reduce_motion: self.config_document.ui.reduce_motion,
             settings_debug_logging_enabled: self.config_document.ui.debug_logging,
             settings_confirm_close_session: self.config_document.ui.confirm_close_session,
             settings_confirm_quit_app: self.config_document.ui.confirm_quit_app,
+            settings_resident_in_tray: self.config_document.ui.resident_in_tray,
             settings_mcp_enabled: self.config_document.ui.mcp_enabled,
             settings_mcp_port_text: self.config_document.ui.mcp_port.to_string(),
             settings_mcp_listen_lan: self.config_document.ui.mcp_listen
@@ -451,7 +479,7 @@ impl AppRuntime {
             settings_mcp_auto_approve_control: self.config_document.ui.mcp_auto_approve_control,
             settings_mcp_status_text: self.mcp_status_kind().to_owned(),
             settings_mcp_boundaries_text: self.mcp_status_detail(),
-            settings_mcp_host_config_text: yshell_mcp::MCP_HOST_CONFIG_SNIPPET.to_owned(),
+            settings_mcp_host_config_text: self.mcp_host_config_text(),
             mcp_controlling: self.mcp.is_controlling(),
             mcp_consent_visible: self.mcp.consent_visible(),
             settings_debug_log_dir_text: self.debug_log_dir().display().to_string(),
@@ -496,6 +524,7 @@ impl AppRuntime {
             theme_editor_selection,
             theme_editor_ansi,
             folder_editor_visible: self.folder_editor.visible,
+            folder_editor_is_new: self.folder_editor.is_new,
             folder_editor_name_text: self.folder_editor.folder_name.clone(),
             folder_editor_path_text: self.folder_editor.folder_path.clone(),
             folder_editor_status_text: self.folder_editor.status_text.clone(),
@@ -505,6 +534,9 @@ impl AppRuntime {
             folder_editor_appearance_fields,
             folder_editor_terminal_fields,
             folder_editor_logging_fields,
+            folder_editor_inherit_appearance: self.folder_editor.inherit_appearance,
+            folder_editor_inherit_terminal: self.folder_editor.inherit_terminal,
+            folder_editor_inherit_logging: self.folder_editor.inherit_logging,
             saved_folder_selected: self.selected_saved_folder_id.is_some(),
             editor_appearance_fields,
             editor_terminal_fields,
@@ -629,6 +661,9 @@ impl AppRuntime {
             saved_session_inventory_query_text: self.session_search_query.trim().to_owned(),
             saved_session_inventory_empty: inventory_empty,
             session_tree_rows,
+            saved_session_status_rows,
+            connect_all_summary_text,
+            connect_all_sequence: self.connect_all_sequence,
             recent_sessions_rows_text: recent_rows_text,
             recent_sessions_empty: recent_empty,
             host_key_prompt_visible: self.pending_host_key_prompt.is_some(),
@@ -727,10 +762,14 @@ impl AppRuntime {
                 .is_some_and(SessionRuntime::terminal_selection_active),
             terminal_has_selection: focus_terminal
                 .is_some_and(SessionRuntime::terminal_selection_active),
+            terminal_selection_characters,
+            terminal_selection_lines,
             terminal_has_scrollback: focus_terminal.is_some_and(SessionRuntime::has_scrollback),
             terminal_has_screen_content: focus_terminal
                 .is_some_and(SessionRuntime::has_screen_content),
             terminal_search_query_text: self.terminal_search_query.clone(),
+            terminal_search_case_sensitive: self.terminal_search_case_sensitive,
+            terminal_search_whole_word: self.terminal_search_whole_word,
             terminal_search_regex: self.terminal_search_regex,
             terminal_search_error_text: self.terminal_search_error.clone(),
             terminal_search_kind_text: terminal_search_kind_text.to_owned(),
@@ -768,6 +807,7 @@ impl AppRuntime {
             sftp_sort_column_text: self.sftp_sort_column.label().to_ascii_lowercase(),
             sftp_sort_ascending: self.sftp_sort_ascending,
             sftp_show_hidden: self.sftp_show_hidden,
+            sftp_show_local_directory: self.config_document.ui.sftp_show_local_directory,
             sftp_item_summary_text: self.sftp_item_summary_text(),
             sftp_item_count: i32::try_from(sftp_item_count).unwrap_or(i32::MAX),
             sftp_dir_count: i32::try_from(sftp_dir_count).unwrap_or(i32::MAX),
@@ -777,7 +817,8 @@ impl AppRuntime {
             sftp_selected_permissions_text: self.sftp_selected_permissions_text(),
             sftp_remote_edit_active: self.remote_edit_session.is_some(),
             // 远端文件下载中（加载指示器）：只投影文件名，句子在 Slint 侧拼（可翻译）。
-            sftp_remote_edit_loading: self.pending_remote_edit.is_some(),
+            sftp_remote_edit_loading: self.pending_remote_edit.is_some()
+                || self.is_sftp_listing_loading(),
             sftp_remote_edit_loading_text: self.pending_remote_edit.as_ref().map_or_else(
                 String::new,
                 |pending| {
@@ -900,6 +941,105 @@ impl AppRuntime {
             quick_connect_summary_param_1_text,
             quick_connect_summary_param_2_text,
             quick_connect_rows,
+            // --- Quick Commands: persisted rows + Host-owned dialog state ----
+            quick_command_rows: self.quick_command_rows(),
+            quick_command_count: i32::try_from(self.config_document.quick_commands.len())
+                .unwrap_or(i32::MAX),
+            quick_command_run_enabled: self.quick_command_run_enabled(),
+            quick_command_editor_visible: self.quick_commands.editor.is_some(),
+            quick_command_editor_id_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.id.clone())
+                .unwrap_or_default(),
+            quick_command_editor_label_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .map(|editor| editor.label.clone())
+                .unwrap_or_default(),
+            quick_command_editor_command_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .map(|editor| editor.command.clone())
+                .unwrap_or_default(),
+            quick_command_editor_error_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .map(|editor| editor.error_text.clone())
+                .unwrap_or_default(),
+            quick_command_delete_visible: self.quick_commands.delete.is_some(),
+            quick_command_delete_id_text: self
+                .quick_commands
+                .delete
+                .as_ref()
+                .map(|pending| pending.id.clone())
+                .unwrap_or_default(),
+            quick_command_delete_label_text: self
+                .quick_commands
+                .delete
+                .as_ref()
+                .map(|pending| pending.label.clone())
+                .unwrap_or_default(),
+            quick_command_groups: self.quick_command_groups(),
+            quick_command_group_count: i32::try_from(
+                self.config_document.quick_command_groups.len(),
+            )
+            .unwrap_or(i32::MAX),
+            quick_command_group_editor_visible: self.quick_commands.group_editor.is_some(),
+            quick_command_group_editor_id_text: self
+                .quick_commands
+                .group_editor
+                .as_ref()
+                .and_then(|editor| editor.id.clone())
+                .unwrap_or_default(),
+            quick_command_group_editor_name_text: self
+                .quick_commands
+                .group_editor
+                .as_ref()
+                .map(|editor| editor.name.clone())
+                .unwrap_or_default(),
+            quick_command_group_editor_error_text: self
+                .quick_commands
+                .group_editor
+                .as_ref()
+                .map(|editor| editor.error_text.clone())
+                .unwrap_or_default(),
+            quick_command_group_delete_visible: self.quick_commands.group_delete.is_some(),
+            quick_command_group_delete_id_text: self
+                .quick_commands
+                .group_delete
+                .as_ref()
+                .map(|pending| pending.id.clone())
+                .unwrap_or_default(),
+            quick_command_group_delete_name_text: self
+                .quick_commands
+                .group_delete
+                .as_ref()
+                .map(|pending| pending.name.clone())
+                .unwrap_or_default(),
+            quick_command_group_delete_command_count: self
+                .quick_commands
+                .group_delete
+                .as_ref()
+                .map(|pending| i32::try_from(pending.command_count).unwrap_or(i32::MAX))
+                .unwrap_or(0),
+            quick_command_move_visible: self.quick_commands.move_picker.is_some(),
+            quick_command_move_id_text: self
+                .quick_commands
+                .move_picker
+                .as_ref()
+                .map(|pending| pending.command_id.clone())
+                .unwrap_or_default(),
+            quick_command_move_label_text: self
+                .quick_commands
+                .move_picker
+                .as_ref()
+                .map(|pending| pending.label.clone())
+                .unwrap_or_default(),
             private_keys_modal_visible: private_keys.visible,
             private_keys_rows: private_keys.rows,
             private_keys_selected_index: private_keys.selected_index,
@@ -925,6 +1065,9 @@ impl AppRuntime {
             private_keys_passphrase_stored: private_keys.passphrase_stored,
             private_keys_passphrase_manage_enabled: private_keys.passphrase_manage_enabled,
             proxies_modal_visible: proxies.visible,
+            proxies_editor_visible: proxies.editor_visible,
+            proxies_editor_error_text: proxies.editor_error_text,
+            proxies_editor_session_seq: proxies.editor_session_seq,
             proxies_rows: proxies.rows,
             proxies_selected_index: proxies.selected_index,
             proxies_summary_text: proxies.summary_text,
@@ -1038,7 +1181,15 @@ impl AppRuntime {
                 self.settings_terminal_multi_line_paste,
             ),
             settings_terminal_auto_copy: self.settings_terminal_auto_copy,
+            settings_terminal_wide_line_mode_index: settings::wide_line_mode_index(
+                self.settings_terminal_wide_line_mode,
+            ),
             settings_sftp_show_hidden: self.settings_sftp_draft.show_hidden,
+            settings_sftp_show_local_directory: self.settings_sftp_draft.show_local_directory,
+            settings_sftp_download_directory_text: self
+                .settings_sftp_draft
+                .download_directory_text
+                .clone(),
             settings_sftp_conflict_index: self.settings_sftp_draft.conflict_index(),
             settings_sftp_editor_options,
             settings_sftp_editor_index: self.settings_sftp_draft.editor_index(),
@@ -1348,12 +1499,33 @@ impl AppRuntime {
                         profile_id.clone(),
                     )
                 }),
-            None => (
-                "none".to_owned(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
+            None => match &self.selected_saved_folder_id {
+                Some(folder_id) => self
+                    .config_document
+                    .find_folder(folder_id)
+                    .map(|folder| {
+                        (
+                            "folder".to_owned(),
+                            folder.name.clone(),
+                            String::new(),
+                            folder.id.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            "none".to_owned(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        )
+                    }),
+                None => (
+                    "none".to_owned(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            },
         }
     }
 
@@ -1580,6 +1752,9 @@ struct PrivateKeysProjectionParts {
 /// NET-1：代理管理器页投影
 struct ProxiesProjectionParts {
     visible: bool,
+    editor_visible: bool,
+    editor_error_text: String,
+    editor_session_seq: i32,
     rows: Vec<ProxyRowData>,
     selected_index: i32,
     summary_text: String,
@@ -1742,7 +1917,7 @@ impl AppRuntime {
             .as_ref()
             .map(|entry| {
                 format!(
-                    "Removing `{}` deletes its private key material and passphrase from the secret store. Used by: {}.",
+                    "Removing `{}` deletes its key and passphrase from the secret store. Used by: {}.",
                     entry.label,
                     entry.used_by_label()
                 )
@@ -1759,9 +1934,9 @@ impl AppRuntime {
             .unwrap_or_default();
         let deploy_summary_text = match self.active_deploy_target() {
             Some(target) => format!(
-                "Append the public key to ~/.ssh/authorized_keys on {target} (idempotent; directory/file permissions are fixed)."
+                "Add the public key to ~/.ssh/authorized_keys on {target}. Safe to repeat; fixes permissions."
             ),
-            None => "Open a session to the target host first; the key is appended idempotently with permission fixes.".to_owned(),
+            None => "Connect to the target host first. The key is added safely; permissions are fixed.".to_owned(),
         };
         PrivateKeysProjectionParts {
             visible: self.private_keys_modal_visible,
@@ -1817,6 +1992,9 @@ impl AppRuntime {
             .and_then(|id| self.config_document.proxy_profiles.get(id));
         ProxiesProjectionParts {
             visible: self.proxies_modal_visible,
+            editor_visible: self.proxies_editor_visible,
+            editor_error_text: self.proxies_editor_error_text.clone(),
+            editor_session_seq: self.proxies_editor_session_seq,
             rows,
             selected_index,
             summary_text,
@@ -1847,18 +2025,16 @@ impl AppRuntime {
     }
 
     fn active_deploy_target(&self) -> Option<String> {
-        let session_key = self.focus_session_key()?;
-        let session = self.sessions.get(session_key)?;
-        // TAB-4：本地终端没有 SSH 目标，密钥部署入口不应显示可用目标。
-        if session.is_local() {
-            return None;
-        }
-        Some(format!(
-            "{}@{}:{}",
-            session.username_label(),
-            session.host_label(),
-            session.ssh_config.port
-        ))
+        // Keep the Deploy summary in lockstep with the real target chips and
+        // the selected `keys_deploy_target_index` (same deduped, host_label
+        // already includes the port). The old focus-session formatting both
+        // duplicated the port and ignored the selected chip.
+        let targets = self.private_key_deploy_targets();
+        let index = usize::try_from(self.keys_deploy_target_index).unwrap_or(0);
+        targets
+            .get(index)
+            .or_else(|| targets.first())
+            .map(|(_, label)| label.clone())
     }
 
     fn host_keys_projection_parts(&self) -> HostKeysProjectionParts {
@@ -2052,12 +2228,20 @@ pub struct AppProjection {
     pub settings_sftp_max_parallel_transfers_text: String,
     /// UI language preference: `system` / `zh-CN` / `en-US`.
     pub settings_language_text: String,
+    /// Persisted `[ui] reduce_motion` preference (Host `set_reduce_motion`).
+    /// The GPUI Shell applies this to `gpui::App::set_reduce_motion` so the
+    /// Settings open transition (and any GPUI built-in animation) becomes a
+    /// single static frame.
+    pub settings_reduce_motion: bool,
     /// Whether process debug logs are written under `{config_dir}/logs`.
     pub settings_debug_logging_enabled: bool,
     /// Whether closing a session with an active connection asks for confirmation.
     pub settings_confirm_close_session: bool,
     /// Whether quitting the application asks for confirmation.
     pub settings_confirm_quit_app: bool,
+    /// Windows：关闭最后一个窗口后 Host（含已启用的 MCP）继续驻留托盘。
+    /// 与 [`Self::settings_mcp_enabled`] 独立：常驻不会启用 MCP。
+    pub settings_resident_in_tray: bool,
     /// Whether the GUI hosts the MCP IPC endpoint.
     pub settings_mcp_enabled: bool,
     /// Settings → MCP → Port (decimal text for the input).
@@ -2082,7 +2266,8 @@ pub struct AppProjection {
     /// `SettingsWindow` wiring lives in `dialog_windows.rs` (owned by a parallel
     /// task); the long product-boundaries copy is no longer shown in Settings.
     pub settings_mcp_boundaries_text: String,
-    /// Stdio MCP host config snippet.
+    /// HTTP MCP client config snippet generated from the configured
+    /// `mcp_listen` host + `mcp_port` (`/mcp` Streamable HTTP endpoint).
     pub settings_mcp_host_config_text: String,
     /// AI currently holds the MCP control lock.
     pub mcp_controlling: bool,
@@ -2135,6 +2320,8 @@ pub struct AppProjection {
     pub theme_editor_ansi: Vec<String>,
     // --- N5：Folder Editor ------------------------------------------------------
     pub folder_editor_visible: bool,
+    /// 新建文件夹模式：编辑器正在创建文件夹（名称为草稿，保存即创建）。
+    pub folder_editor_is_new: bool,
     pub folder_editor_name_text: String,
     pub folder_editor_path_text: String,
     pub folder_editor_status_text: String,
@@ -2145,6 +2332,12 @@ pub struct AppProjection {
     pub folder_editor_appearance_fields: Vec<TriStateFieldData>,
     pub folder_editor_terminal_fields: Vec<TriStateFieldData>,
     pub folder_editor_logging_fields: Vec<TriStateFieldData>,
+    /// Page-level Inherit switches of the Folder Editor (one per section):
+    /// `true` = the whole section follows the parent chain and saves no
+    /// override; `false` = every field of the section is an explicit override.
+    pub folder_editor_inherit_appearance: bool,
+    pub folder_editor_inherit_terminal: bool,
+    pub folder_editor_inherit_logging: bool,
     /// Selected saved-session tree node is a folder (menu entry enabling).
     pub saved_folder_selected: bool,
     // --- N5：Session Editor 外观/终端覆盖 ----------------------------------------
@@ -2244,6 +2437,21 @@ pub struct AppProjection {
     /// Flattened sidebar session-tree rows in display order (the legacy text
     /// projections above are kept for Rust bindings but no longer rendered).
     pub session_tree_rows: Vec<SessionTreeRow>,
+    /// Sessions Manager: live per-saved-session connection status rows in
+    /// saved-profile order (`idle` / `connecting` / `connected` / `failed` /
+    /// `needs-auth` / `disconnected`); derived from the real runtime state of
+    /// tabs that are open, never fabricated.
+    pub saved_session_status_rows: Vec<SavedSessionStatusRow>,
+    /// Sessions Manager: live Connect All summary line derived on every
+    /// projection from the per-session status rows over the last batch's
+    /// targets (`connected` / `connecting` / `failed` / `needs authentication`
+    /// / `disconnected` / `not connected` counts plus failing names/reasons);
+    /// empty before any batch has run.
+    pub connect_all_summary_text: String,
+    /// Sessions Manager: monotonic Connect All batch counter; incremented for
+    /// every batch so the Shell can resolve its pending guard even when a
+    /// repeated batch produces the identical summary / status text.
+    pub connect_all_sequence: i32,
     pub recent_sessions_rows_text: String,
     pub recent_sessions_empty: bool,
     pub host_key_prompt_visible: bool,
@@ -2350,11 +2558,21 @@ pub struct AppProjection {
     /// W5-A3：活动终端是否存在可复制选区（Edit/Copy 菜单项状态，与
     /// `terminal_selection_active` 同源；后者继续供终端视图渲染选区浮层）。
     pub terminal_has_selection: bool,
+    /// 聚焦终端选区的字符数（与 `terminal_selection_text().chars().count()` 同源；
+    /// 换行也计入字符）。无选区 / 非终端标签 / 会话断开时为 0。
+    pub terminal_selection_characters: i32,
+    /// 聚焦终端选区覆盖的显示（网格）行数：归一化选区闭区间，空行与软换行
+    /// 的每一显示行各计 1 行。无选区 / 非终端标签 / 会话断开时为 0。
+    pub terminal_selection_lines: i32,
     /// WP2：scrollback 非空（Clear Scrollback 启用条件）。
     pub terminal_has_scrollback: bool,
     /// WP2：当前屏幕有可见内容（Select/Copy Screen 启用条件）。
     pub terminal_has_screen_content: bool,
     pub terminal_search_query_text: String,
+    #[serde(default)]
+    pub terminal_search_case_sensitive: bool,
+    #[serde(default)]
+    pub terminal_search_whole_word: bool,
     pub terminal_search_regex: bool,
     pub terminal_search_error_text: String,
     pub terminal_search_kind_text: String,
@@ -2387,6 +2605,9 @@ pub struct AppProjection {
     pub sftp_sort_column_text: String,
     pub sftp_sort_ascending: bool,
     pub sftp_show_hidden: bool,
+    /// Whether the SFTP workspace shows the local directory pane
+    /// (`[ui] sftp_show_local_directory`).
+    pub sftp_show_local_directory: bool,
     pub sftp_item_summary_text: String,
     /// SFTP 汇总行计数（Slint 侧用 @tr 复数模板组装句子）。
     pub sftp_item_count: i32,
@@ -2503,6 +2724,57 @@ pub struct AppProjection {
     pub quick_connect_summary_param_2_text: String,
     /// "最近连接"行（历史 + 已保存会话最近使用，已去重排序）。
     pub quick_connect_rows: Vec<QuickConnectRowData>,
+    // --- Quick Commands（Host 持久化的用户命令 + Host 所有的弹窗状态）----------
+    /// Persisted quick-command rows in display order (`[[quick_commands]]`).
+    pub quick_command_rows: Vec<QuickCommandRowData>,
+    /// Number of persisted quick-command rows.
+    pub quick_command_count: i32,
+    /// True when a focused terminal session is connected, so running a quick
+    /// command can write to it; false disables Run with an honest hint.
+    pub quick_command_run_enabled: bool,
+    /// Add/Edit dialog visible (`quick_command_editor_*`).
+    pub quick_command_editor_visible: bool,
+    /// Edited row id; empty when adding a new row.
+    pub quick_command_editor_id_text: String,
+    /// Editor label field (seed on open; updated via `update_quick_command_editor_field`).
+    pub quick_command_editor_label_text: String,
+    /// Editor command field (seed on open; updated via `update_quick_command_editor_field`).
+    pub quick_command_editor_command_text: String,
+    /// Inline editor validation / persistence error; empty when clean.
+    pub quick_command_editor_error_text: String,
+    /// Delete confirmation visible (`quick_command_delete_*`).
+    pub quick_command_delete_visible: bool,
+    /// Row id awaiting delete confirmation.
+    pub quick_command_delete_id_text: String,
+    /// Row label awaiting delete confirmation (shown in the red confirm).
+    pub quick_command_delete_label_text: String,
+    /// Persisted quick-command groups in display order (`[[quick_command_groups]]`).
+    pub quick_command_groups: Vec<QuickCommandGroupData>,
+    /// Number of persisted quick-command groups.
+    pub quick_command_group_count: i32,
+    /// Group add/rename dialog visible (`quick_command_group_editor_*`).
+    pub quick_command_group_editor_visible: bool,
+    /// Edited group id; empty when adding a new group.
+    pub quick_command_group_editor_id_text: String,
+    /// Group editor name field (seed on open; updated via
+    /// `update_quick_command_group_editor_field`).
+    pub quick_command_group_editor_name_text: String,
+    /// Group editor inline validation / persistence error.
+    pub quick_command_group_editor_error_text: String,
+    /// Group delete confirmation visible (`quick_command_group_delete_*`).
+    pub quick_command_group_delete_visible: bool,
+    /// Pending group id awaiting confirmation.
+    pub quick_command_group_delete_id_text: String,
+    /// Pending group name shown in the red confirmation.
+    pub quick_command_group_delete_name_text: String,
+    /// Number of quick commands that will be kept and moved to Ungrouped.
+    pub quick_command_group_delete_command_count: i32,
+    /// Move-command-to-group picker visible (`quick_command_move_*`).
+    pub quick_command_move_visible: bool,
+    /// Command id the picker will move.
+    pub quick_command_move_id_text: String,
+    /// Command label shown in the picker title.
+    pub quick_command_move_label_text: String,
     // --- N4：私钥页 ----------------------------------------------------------
     pub private_keys_modal_visible: bool,
     pub private_keys_rows: Vec<PrivateKeyRowData>,
@@ -2531,6 +2803,9 @@ pub struct AppProjection {
     pub private_keys_passphrase_manage_enabled: bool,
     // --- NET-1：代理管理器页 ---------------------------------------------------
     pub proxies_modal_visible: bool,
+    pub proxies_editor_visible: bool,
+    pub proxies_editor_error_text: String,
+    pub proxies_editor_session_seq: i32,
     pub proxies_rows: Vec<ProxyRowData>,
     pub proxies_selected_index: i32,
     pub proxies_summary_text: String,
@@ -2649,8 +2924,13 @@ pub struct AppProjection {
     pub settings_terminal_right_click_index: i32,
     pub settings_terminal_multi_line_paste_index: i32,
     pub settings_terminal_auto_copy: bool,
+    pub settings_terminal_wide_line_mode_index: i32,
     /// D33 SFTP defaults draft.
     pub settings_sftp_show_hidden: bool,
+    /// SFTP draft: show the local directory pane.
+    pub settings_sftp_show_local_directory: bool,
+    /// SFTP draft: default download directory text (empty = system Downloads).
+    pub settings_sftp_download_directory_text: String,
     pub settings_sftp_conflict_index: i32,
     pub settings_sftp_editor_options: Vec<String>,
     pub settings_sftp_editor_index: i32,
@@ -2779,7 +3059,7 @@ impl PanelFrameData {
 /// N3：分栏手柄投影（Slint 侧 `SplitHandleData` 的同构体）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SplitHandleData {
-    /// "left" / "right"
+    /// "left" / "right" / "bottom"
     pub side: String,
     pub boundary: i32,
     pub x: i32,
@@ -2788,7 +3068,17 @@ pub struct SplitHandleData {
     pub height: i32,
 }
 
-/// N3：面板拖拽插入位置指示线。
+/// D40：左右图标条上的按钮投影。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StripeButtonData {
+    pub panel_id: String,
+    pub slot: String,
+    pub icon: String,
+    pub label: String,
+    pub active: bool,
+}
+
+/// N3：面板拖拽目标槽位高亮指示框。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PanelDragIndicator {
     pub x: i32,
@@ -2797,13 +3087,26 @@ pub struct PanelDragIndicator {
     pub height: i32,
 }
 
-/// N3：内容区布局投影（断点标志 + 面板框 + 分栏手柄 + 拖拽指示）。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// D40：内容区布局投影（图标条 + Left/Right/Bottom 面板框 + 分栏手柄 + 拖拽指示）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LayoutProjection {
+    pub stripe_width_px: i32,
     pub left_width_px: i32,
     pub right_width_px: i32,
+    pub bottom_height_px: i32,
     pub left_effective_width_px: i32,
     pub right_effective_width_px: i32,
+    pub bottom_effective_height_px: i32,
+    /// 同侧配对槽位同开时的内部上下/左右分割比例（0.20..0.80）。
+    /// `left_split_ratio` / `right_split_ratio` 为 Top 占比，`bottom_split_ratio`
+    /// 为 BottomLeft 占比。
+    #[serde(default = "default_split_ratio_half")]
+    pub left_split_ratio: f32,
+    #[serde(default = "default_split_ratio_half")]
+    pub right_split_ratio: f32,
+    #[serde(default = "default_split_ratio_bottom")]
+    pub bottom_split_ratio: f32,
+    pub sftp_docked_bottom: bool,
     pub nav_rail_active: bool,
     pub nav_rail_available: bool,
     pub dock_toggle_visible: bool,
@@ -2815,6 +3118,7 @@ pub struct LayoutProjection {
     pub tunnels_frame: PanelFrameData,
     pub quick_commands_frame: PanelFrameData,
     pub transfers_frame: PanelFrameData,
+    pub stripe_buttons: Vec<StripeButtonData>,
     pub split_handles: Vec<SplitHandleData>,
     pub drag_indicator: Option<PanelDragIndicator>,
 }
@@ -2827,12 +3131,27 @@ fn round_px(value: f32) -> i32 {
     }
 }
 
+fn default_split_ratio_half() -> f32 {
+    0.5
+}
+
+fn default_split_ratio_bottom() -> f32 {
+    0.62
+}
+
 fn layout_projection(view: &PanelLayoutView) -> LayoutProjection {
     LayoutProjection {
+        stripe_width_px: round_px(view.stripe_width),
         left_width_px: round_px(view.left_width),
         right_width_px: round_px(view.right_width),
+        bottom_height_px: round_px(view.bottom_height),
         left_effective_width_px: round_px(view.left_effective_width),
         right_effective_width_px: round_px(view.right_effective_width),
+        bottom_effective_height_px: round_px(view.bottom_effective_height),
+        left_split_ratio: view.left_split_ratio,
+        right_split_ratio: view.right_split_ratio,
+        bottom_split_ratio: view.bottom_split_ratio,
+        sftp_docked_bottom: view.sftp_docked_bottom,
         nav_rail_active: view.rail_active,
         nav_rail_available: view.rail_available,
         dock_toggle_visible: view.dock_toggle_visible,
@@ -2862,14 +3181,25 @@ fn layout_projection(view: &PanelLayoutView) -> LayoutProjection {
             .frame(PanelId::Transfers)
             .map(PanelFrameData::from_view)
             .unwrap_or_else(PanelFrameData::hidden),
+        stripe_buttons: view
+            .stripe_buttons
+            .iter()
+            .map(|button| {
+                let (icon, label) = super::panels::panel_stripe_meta(button.panel);
+                StripeButtonData {
+                    panel_id: button.panel.as_str().to_owned(),
+                    slot: button.slot.as_str().to_owned(),
+                    icon: icon.to_owned(),
+                    label: label.to_owned(),
+                    active: button.active,
+                }
+            })
+            .collect(),
         split_handles: view
             .split_handles
             .iter()
             .map(|handle| SplitHandleData {
-                side: match handle.side {
-                    PanelSide::Left => "left".to_owned(),
-                    PanelSide::Right => "right".to_owned(),
-                },
+                side: handle.side.as_str().to_owned(),
                 boundary: i32::try_from(handle.boundary).unwrap_or(i32::MAX),
                 x: round_px(handle.x),
                 y: round_px(handle.y),

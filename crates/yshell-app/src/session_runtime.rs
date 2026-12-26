@@ -14,8 +14,8 @@ use yshell_ssh::{
     AuthMethod, HostKeyPolicy, PtySize, ShellSession, SshConnectionConfig, SshTransport,
 };
 use yshell_terminal::{
-    GridPoint, SearchMatch, SearchQuery, SelectionRange, TerminalGrid, TerminalParser,
-    TerminalSnapshot, DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS,
+    GridPoint, SearchMatch, SearchQuery, SelectionRange, TerminalCell, TerminalGrid,
+    TerminalParser, TerminalSnapshot, DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS,
 };
 
 use crate::runtime::{config_host_key_policy_to_runtime, TerminalAppearance};
@@ -150,10 +150,12 @@ pub struct SessionRuntime {
     pty_force_resync: bool,
     /// Absolute grid line at the last terminal input (MCP `since_input` start).
     pub(crate) mcp_output_watermark: Option<usize>,
+    /// Mirror `[ui] terminal_wide_line_mode == Wrap` for grid resizes and resets.
+    wrap_wide_lines: bool,
 }
 
 impl SessionRuntime {
-    pub fn from_quick_connect(target: QuickConnectTarget, ordinal: usize) -> Self {
+    pub fn from_quick_connect(target: QuickConnectTarget, _ordinal: usize) -> Self {
         let username = target.username.clone().unwrap_or_else(|| "user".to_owned());
         let display_name = format!(
             "{}@{}:{}",
@@ -167,8 +169,8 @@ impl SessionRuntime {
             AuthMethod::Agent { username },
         );
         let runtime = Self {
-            session_id: SessionId::new(format!("quick-connect-{ordinal}")),
-            tab_id: TabId::new(format!("tab-quick-connect-{ordinal}")),
+            session_id: SessionId::new(yshell_config::generate_opaque_id("session")),
+            tab_id: TabId::new(yshell_config::generate_opaque_id("tab")),
             display_name,
             source: SessionSource::QuickConnect,
             view_mode: SessionViewMode::Terminal,
@@ -196,12 +198,13 @@ impl SessionRuntime {
             connection_in_flight: false,
             pty_force_resync: false,
             mcp_output_watermark: None,
+            wrap_wide_lines: false,
         };
         runtime.log_runtime_event("Quick Connect accepted. Preparing runtime session.");
         runtime
     }
 
-    pub fn from_profile(profile: &SessionProfile, ordinal: usize) -> Self {
+    pub fn from_profile(profile: &SessionProfile, _ordinal: usize) -> Self {
         let username = profile
             .username
             .clone()
@@ -222,8 +225,8 @@ impl SessionRuntime {
             // N0：同一 saved session 允许重复打开（重复连接），因此每个运行时实例
             // 都必须有唯一 session id（日志目录、dispatcher、SFTP 状态都按 id 归属）；
             // profile id 仍保存在 `SessionSource::SavedSession` 里。
-            session_id: SessionId::new(format!("{}-{ordinal}", profile.id)),
-            tab_id: TabId::new(format!("tab-saved-{ordinal}")),
+            session_id: SessionId::new(yshell_config::generate_opaque_id("session")),
+            tab_id: TabId::new(yshell_config::generate_opaque_id("tab")),
             display_name: profile.name.clone(),
             source: SessionSource::SavedSession {
                 profile_id: profile.id.clone(),
@@ -253,6 +256,7 @@ impl SessionRuntime {
             connection_in_flight: false,
             pty_force_resync: false,
             mcp_output_watermark: None,
+            wrap_wide_lines: false,
         };
         runtime.log_runtime_event("Saved session loaded into runtime inventory.");
         runtime
@@ -265,7 +269,7 @@ impl SessionRuntime {
     /// 任何误入 SSH 路径的代码都会在 `SshConnectionConfig::validate` 处失败。
     #[allow(dead_code)]
     pub fn from_local(
-        ordinal: usize,
+        _ordinal: usize,
         display_name: String,
         shell_session: Box<dyn ShellSession>,
     ) -> Self {
@@ -280,8 +284,8 @@ impl SessionRuntime {
         // `open_local_terminal` 在 attach 时用 spawn 配置覆盖。
         ssh_config.pty.size = PtySize::default();
         let mut runtime = Self {
-            session_id: SessionId::new(format!("local-{ordinal}")),
-            tab_id: TabId::new(format!("tab-local-{ordinal}")),
+            session_id: SessionId::new(yshell_config::generate_opaque_id("session")),
+            tab_id: TabId::new(yshell_config::generate_opaque_id("tab")),
             display_name,
             source: SessionSource::Local,
             view_mode: SessionViewMode::Terminal,
@@ -309,6 +313,7 @@ impl SessionRuntime {
             connection_in_flight: false,
             pty_force_resync: false,
             mcp_output_watermark: None,
+            wrap_wide_lines: false,
         };
         // 本地 shell 已由调用方 spawn 并确认连接；`attach_shell_session` 同时置位
         // `pty_force_resync`，让下一次视口同步把真实窗口尺寸推给 PTY。
@@ -322,10 +327,10 @@ impl SessionRuntime {
     /// TAB-4 起 `+` 走 [`SessionRuntime::from_local`]（本地 PTY 终端），草稿标签暂
     /// 无可达 UI 入口；保留实现与测试覆盖，便于后续恢复"临时会话"入口。
     #[allow(dead_code)]
-    pub fn draft(ordinal: usize) -> Self {
+    pub fn draft(_ordinal: usize) -> Self {
         let runtime = Self {
-            session_id: SessionId::new(format!("draft-{ordinal}")),
-            tab_id: TabId::new(format!("tab-draft-{ordinal}")),
+            session_id: SessionId::new(yshell_config::generate_opaque_id("session")),
+            tab_id: TabId::new(yshell_config::generate_opaque_id("tab")),
             display_name: "New Session".to_owned(),
             source: SessionSource::Draft,
             view_mode: SessionViewMode::Terminal,
@@ -359,6 +364,7 @@ impl SessionRuntime {
             connection_in_flight: false,
             pty_force_resync: false,
             mcp_output_watermark: None,
+            wrap_wide_lines: false,
         };
         runtime.log_runtime_event("Draft session created. Waiting for connection details.");
         runtime
@@ -488,6 +494,35 @@ impl SessionRuntime {
         }
     }
 
+    #[must_use]
+    pub fn key_mode(&self) -> yshell_terminal::KeyMode {
+        yshell_terminal::KeyMode {
+            application_cursor: self.terminal_grid.modes().application_cursor,
+        }
+    }
+
+    #[must_use]
+    pub fn viewport_text(&self) -> String {
+        let rows = usize::from(self.terminal_grid.rows);
+        if rows == 0 {
+            return String::new();
+        }
+        let scrollback = self.terminal_grid.scrollback_len();
+        let top = scrollback.saturating_sub(self.viewport_offset);
+        let lines: Vec<String> = (0..rows)
+            .map(|offset| {
+                self.terminal_grid
+                    .line_text_absolute(top + offset)
+                    .unwrap_or_default()
+            })
+            .collect();
+        if lines.iter().all(|line| line.is_empty()) {
+            String::new()
+        } else {
+            lines.join("\n")
+        }
+    }
+
     pub fn visible_lines(&self) -> Vec<String> {
         self.terminal_grid.visible_lines()
     }
@@ -506,8 +541,19 @@ impl SessionRuntime {
         case_sensitive: bool,
         regex: bool,
     ) -> Result<Vec<SearchMatch>, String> {
+        self.find_visible_text_with_options(query, case_sensitive, false, regex)
+    }
+
+    pub fn find_visible_text_with_options(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        whole_word: bool,
+        regex: bool,
+    ) -> Result<Vec<SearchMatch>, String> {
         SearchQuery::new(query)
             .case_sensitive(case_sensitive)
+            .whole_word(whole_word)
             .regex(regex)
             .try_find_in_grid(&self.terminal_grid)
     }
@@ -577,6 +623,7 @@ impl SessionRuntime {
         let (line_limit, cell_limit) = self.terminal_limits;
         self.terminal_parser = TerminalParser::new();
         self.terminal_grid = TerminalGrid::with_limits(columns, rows, line_limit, cell_limit);
+        self.terminal_grid.set_wrap_on_resize(self.wrap_wide_lines);
         self.viewport_offset = 0;
         self.selection = None;
         self.selection_anchor = None;
@@ -663,6 +710,19 @@ impl SessionRuntime {
         true
     }
 
+    pub fn scroll_terminal_to_line(&mut self, line_from_top: usize) -> bool {
+        let current_top = self
+            .terminal_grid
+            .scrollback_len()
+            .saturating_sub(self.viewport_offset);
+        let delta = if line_from_top >= current_top {
+            -i32::try_from(line_from_top - current_top).unwrap_or(i32::MAX)
+        } else {
+            i32::try_from(current_top - line_from_top).unwrap_or(i32::MAX)
+        };
+        self.scroll_terminal(delta)
+    }
+
     /// Replace the whole selection (absolute rows); `None` clears it.
     pub fn set_terminal_selection(&mut self, selection: Option<SelectionRange>) -> bool {
         self.selection = selection;
@@ -719,6 +779,19 @@ impl SessionRuntime {
         self.selection.is_some()
     }
 
+    /// Select the whole visual line under an absolute grid point (triple-click).
+    ///
+    /// The range covers the full absolute row (`0..=columns-1`), so it works
+    /// for both live and scrollback lines; an unaddressable point clears the
+    /// selection like a failed word selection does.
+    pub fn select_line_at(&mut self, point: GridPoint) -> bool {
+        self.selection_anchor = None;
+        self.selection_drag_moved = false;
+        self.selection = SelectionRange::line_at(&self.terminal_grid, point);
+        self.frame_id = self.frame_id.wrapping_add(1);
+        self.selection.is_some()
+    }
+
     pub fn select_all_terminal(&mut self) -> bool {
         self.selection_anchor = None;
         self.selection_drag_moved = false;
@@ -734,6 +807,55 @@ impl SessionRuntime {
             .unwrap_or_default()
     }
 
+    /// Characters and display rows covered by the current terminal selection.
+    ///
+    /// * Characters are the Unicode scalar count of the exact text
+    ///   [`Self::terminal_selection_text`] returns (trailing blanks trimmed per
+    ///   logical line, soft-wrapped rows joined without a newline, hard line
+    ///   breaks counted as `\n` characters).
+    /// * Rows are the display/grid rows of the normalized selection range,
+    ///   inclusive: blank rows and each soft-wrapped row count as one row.
+    /// * `None` when there is no active selection (same truth as
+    ///   [`Self::terminal_selection_active`]). A multi-cell range over blank
+    ///   cells is still a selection and reports `(0, rows)`.
+    #[must_use]
+    pub fn terminal_selection_summary(&self) -> Option<(usize, usize)> {
+        if !self.terminal_selection_active() {
+            return None;
+        }
+        let selection = self.selection?;
+        let characters = selection
+            .copy_text_absolute(&self.terminal_grid)
+            .chars()
+            .count();
+        Some((characters, selection.display_line_count()))
+    }
+
+    /// Viewport coordinates of the cursor when it actually appears in the
+    /// current viewport (`viewport_offset == 0`, terminal DECTCEM cursor
+    /// display enabled, and cursor within non-empty grid bounds).
+    #[must_use]
+    pub fn viewport_cursor(&self) -> Option<(u16, u16)> {
+        if self.viewport_offset == 0
+            && self.terminal_grid.modes().cursor_visible
+            && self.terminal_grid.cursor_column < self.terminal_grid.columns
+            && self.terminal_grid.cursor_row < self.terminal_grid.rows
+        {
+            Some((
+                self.terminal_grid.cursor_column,
+                self.terminal_grid.cursor_row,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the cursor actually appears in the current viewport.
+    #[must_use]
+    pub fn cursor_in_viewport(&self) -> bool {
+        self.viewport_cursor().is_some()
+    }
+
     /// Slice the grid for the renderer: viewport lines plus cursor/selection
     /// in viewport coordinates.
     ///
@@ -741,8 +863,9 @@ impl SessionRuntime {
     /// scrollback are expanded into owned buffers.
     #[must_use]
     pub fn terminal_render_snapshot(&self) -> Option<TerminalSnapshot<'_>> {
+        let columns = usize::from(self.terminal_grid.columns);
         let rows = usize::from(self.terminal_grid.rows);
-        if rows == 0 || self.terminal_grid.columns == 0 {
+        if rows == 0 || columns == 0 {
             return None;
         }
         let scrollback = self.terminal_grid.scrollback_len();
@@ -751,29 +874,28 @@ impl SessionRuntime {
         for row in 0..rows {
             let absolute = top + row;
             if absolute < scrollback {
-                lines.push(Cow::Owned(
-                    self.terminal_grid.line_cells(absolute).unwrap_or_default(),
-                ));
+                let mut cells = self.terminal_grid.line_cells(absolute).unwrap_or_default();
+                yshell_terminal::normalize_line_width(&mut cells, columns);
+                lines.push(Cow::Owned(cells));
             } else {
                 let visible_row = u16::try_from(absolute - scrollback).unwrap_or(u16::MAX);
                 lines.push(match self.terminal_grid.visible_cells(visible_row) {
-                    Some(cells) => Cow::Borrowed(cells),
-                    None => Cow::Owned(Vec::new()),
+                    Some(cells) if cells.len() == columns => Cow::Borrowed(cells),
+                    Some(cells) => {
+                        let mut normalized = cells.to_vec();
+                        yshell_terminal::normalize_line_width(&mut normalized, columns);
+                        Cow::Owned(normalized)
+                    }
+                    None => Cow::Owned(vec![TerminalCell::default(); columns]),
                 });
             }
         }
-        let cursor = if self.viewport_offset == 0 {
-            Some((
-                self.terminal_grid.cursor_column,
-                self.terminal_grid.cursor_row,
-            ))
-        } else {
-            None
-        };
+        let cursor = self.viewport_cursor();
         Some(TerminalSnapshot {
             lines,
             cursor,
             selection: self.viewport_selection(top),
+            default_background: self.terminal_grid.default_background(),
         })
     }
 
@@ -852,10 +974,22 @@ impl SessionRuntime {
 
     pub fn attach_shell_session(&mut self, shell_session: Box<dyn ShellSession>) {
         self.shell_session = Some(shell_session);
+        // A new shell has not reported its working directory yet; never carry
+        // the previous shell's OSC 7 / OSC 9;9 report into it.
+        self.terminal_grid.set_reported_cwd(None);
         // Connect jobs snapshot ssh_config at submit time; viewport sync may
         // update desired size while the handshake runs. Force the next sync to
         // push the live window size onto the newly attached shell.
         self.pty_force_resync = true;
+    }
+
+    /// Working directory last reported by the live shell (OSC 7 / OSC 9;9).
+    ///
+    /// Cleared by a terminal reset, by attaching a new shell, and on
+    /// disconnect. `None` means "unknown", never "the local process cwd".
+    #[must_use]
+    pub fn reported_cwd(&self) -> Option<&str> {
+        self.terminal_grid.reported_cwd()
     }
 
     /// See [`Self::pty_force_resync`].
@@ -886,6 +1020,16 @@ impl SessionRuntime {
         self.terminal_limits = (terminal.scrollback_lines, terminal.scrollback_max_cells);
         self.terminal_grid
             .set_scrollback_limits(terminal.scrollback_lines, terminal.scrollback_max_cells);
+        self.clamp_view_state();
+        self.frame_id = self.frame_id.wrapping_add(1);
+    }
+
+    pub fn set_wide_line_mode(&mut self, wrap: bool) {
+        if self.wrap_wide_lines == wrap {
+            return;
+        }
+        self.wrap_wide_lines = wrap;
+        self.terminal_grid.set_wrap_on_resize(wrap);
         self.clamp_view_state();
         self.frame_id = self.frame_id.wrapping_add(1);
     }
@@ -946,20 +1090,33 @@ impl SessionRuntime {
     }
 
     pub fn poll_shell_output(&mut self) -> Result<Vec<Vec<u8>>, yshell_ssh::SshError> {
-        let Some(shell_session) = self.shell_session.as_mut() else {
-            return Ok(Vec::new());
-        };
         let mut chunks = Vec::new();
-        loop {
-            let bytes = shell_session.poll_output()?;
-            if bytes.is_empty() {
-                break;
+        {
+            let Some(shell_session) = self.shell_session.as_mut() else {
+                return Ok(Vec::new());
+            };
+            loop {
+                let bytes = shell_session.poll_output()?;
+                if bytes.is_empty() {
+                    break;
+                }
+                chunks.push(bytes);
             }
-            chunks.push(bytes);
         }
         for bytes in &chunks {
             self.terminal_parser.advance(&mut self.terminal_grid, bytes);
             self.record_transcript_chunk(TranscriptDirection::Output, bytes);
+        }
+        let responses = self.terminal_parser.take_responses();
+        if !responses.is_empty() {
+            if let Some(shell_session) = self.shell_session.as_mut() {
+                for response in responses {
+                    if let Err(error) = shell_session.write_input(&response) {
+                        tracing::debug!(error = %error, "failed sending VT device response");
+                        break;
+                    }
+                }
+            }
         }
         if !chunks.is_empty() {
             self.frame_id = self.frame_id.wrapping_add(1);
@@ -1040,6 +1197,7 @@ impl SessionRuntime {
         };
         shell_session.disconnect()?;
         self.shell_session = None;
+        self.terminal_grid.set_reported_cwd(None);
         Ok(())
     }
 
@@ -1278,9 +1436,10 @@ mod tests {
             DEFAULT_SCROLLBACK_MAX_CELLS,
         );
         runtime.terminal_parser = TerminalParser::new();
+        let normalized = output.replace("\r\n", "\n").replace('\n', "\r\n");
         runtime
             .terminal_parser
-            .advance(&mut runtime.terminal_grid, output.as_bytes());
+            .advance(&mut runtime.terminal_grid, normalized.as_bytes());
         runtime
     }
 
@@ -1289,7 +1448,7 @@ mod tests {
         let mut runtime = SessionRuntime::draft(1);
         runtime
             .terminal_parser
-            .advance(&mut runtime.terminal_grid, b"hello\nworld");
+            .advance(&mut runtime.terminal_grid, b"hello\r\nworld");
         let before = runtime.frame_id();
 
         runtime.resize_shell_pty(140, 40).expect("resize");
@@ -1321,19 +1480,80 @@ mod tests {
             .contains("test-shell resized to 64x20"));
     }
 
+    /// End-to-end Host data flow for the reported bottom-dock bug: 30 rows
+    /// with 10 lines of output, a prompt/cursor on row 10 and blank rows below
+    /// shrink to 20 rows. The render snapshot handed to the Shell must carry
+    /// exactly 20 rows, with all 10 lines and the prompt still on top and the
+    /// remaining rows blank (no collapse to the cursor line).
+    #[test]
+    fn bottom_dock_shrink_keeps_output_and_snapshots_the_smaller_grid() {
+        let mut runtime = SessionRuntime::draft(1);
+        runtime
+            .resize_shell_pty(20, 30)
+            .expect("seed a 30-row grid");
+        let mut output = String::new();
+        for index in 0..10 {
+            output.push_str(&format!("line {index}\r\n"));
+        }
+        output.push_str("$ ");
+        runtime
+            .terminal_parser
+            .advance(&mut runtime.terminal_grid, output.as_bytes());
+        assert_eq!(runtime.terminal_grid.rows, 30);
+        assert_eq!(runtime.terminal_grid.cursor_row, 10);
+        assert_eq!(runtime.terminal_grid.scrollback_len(), 0);
+
+        // Bottom dock opens: the viewport shrinks 30 -> 20 rows.
+        runtime.resize_shell_pty(20, 20).expect("shrink");
+
+        assert_eq!(runtime.terminal_grid.columns, 20);
+        assert_eq!(runtime.terminal_grid.rows, 20);
+        assert_eq!(runtime.terminal_grid.scrollback_len(), 0);
+        assert_eq!(runtime.terminal_grid.cursor_row, 10);
+        let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
+        assert_eq!(
+            snapshot.lines.len(),
+            20,
+            "the renderer must receive the shrunk row count"
+        );
+        for (index, line) in snapshot.lines.iter().enumerate().take(10) {
+            assert_eq!(cells_text(line), format!("line {index}"));
+        }
+        assert_eq!(cells_text(&snapshot.lines[10]), "$");
+        for (row, line) in snapshot.lines.iter().enumerate().skip(11) {
+            assert_eq!(cells_text(line), "", "row {row} stays blank");
+        }
+        assert_eq!(snapshot.cursor, Some((2, 10)));
+
+        // Closing the dock restores 30 rows with the same content on top.
+        runtime.resize_shell_pty(20, 30).expect("grow");
+        let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
+        assert_eq!(snapshot.lines.len(), 30);
+        for (index, line) in snapshot.lines.iter().enumerate().take(10) {
+            assert_eq!(cells_text(line), format!("line {index}"));
+        }
+        assert_eq!(cells_text(&snapshot.lines[10]), "$");
+        assert_eq!(cells_text(&snapshot.lines[29]), "");
+        assert_eq!(snapshot.cursor, Some((2, 10)));
+    }
+
     #[test]
     fn scrollback_offsets_clamp_and_drive_the_render_snapshot() {
         let mut runtime = runtime_with_output(10, 2, "one\ntwo\nthree\nfour");
 
         assert_eq!(runtime.terminal_grid.scrollback_len(), 2);
+        assert!(runtime.cursor_in_viewport());
         assert!(runtime.scroll_terminal(1));
         assert_eq!(runtime.viewport_offset(), 1);
+        assert!(runtime.terminal_grid.modes().cursor_visible);
+        assert!(!runtime.cursor_in_viewport());
         let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
         assert_eq!(cells_text(&snapshot.lines[0]), "two");
         assert_eq!(cells_text(&snapshot.lines[1]), "three");
         assert_eq!(snapshot.cursor, None);
         assert!(runtime.scroll_terminal(-5), "scrolls back to the bottom");
         assert_eq!(runtime.viewport_offset(), 0);
+        assert!(runtime.cursor_in_viewport());
         assert!(!runtime.scroll_terminal(-1), "already at the bottom");
         assert!(runtime.scroll_terminal(99));
         assert_eq!(runtime.viewport_offset(), 2);
@@ -1341,6 +1561,15 @@ mod tests {
         assert!(runtime.scroll_terminal_to_bottom());
         let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
         assert_eq!(snapshot.cursor, Some((4, 1)));
+        runtime
+            .terminal_parser
+            .advance(&mut runtime.terminal_grid, b"\x1b[?25l");
+        assert!(!runtime.terminal_grid.modes().cursor_visible);
+        assert!(!runtime.cursor_in_viewport());
+        assert_eq!(
+            runtime.terminal_render_snapshot().expect("snapshot").cursor,
+            None
+        );
     }
 
     #[test]
@@ -1362,6 +1591,95 @@ mod tests {
         assert_eq!(selection.start, GridPoint { column: 0, row: 0 });
         assert_eq!(selection.end.row, 1);
         assert_eq!(selection.end.column, 9);
+    }
+
+    #[test]
+    fn terminal_selection_summary_counts_characters_and_display_rows() {
+        let mut runtime = runtime_with_output(10, 2, "one\ntwo\nthree\nfour");
+        // No selection yet: no summary (the status chip stays hidden).
+        assert_eq!(runtime.terminal_selection_summary(), None);
+
+        // Single-line drag: three characters on one display row.
+        runtime.begin_terminal_selection(GridPoint { column: 0, row: 1 });
+        assert_eq!(runtime.terminal_selection_summary(), None);
+        runtime.update_terminal_selection(GridPoint { column: 2, row: 1 });
+        assert_eq!(runtime.terminal_selection_text(), "two");
+        assert_eq!(runtime.terminal_selection_summary(), Some((3, 1)));
+
+        // Multi-line drag across scrollback + viewport: the newline characters
+        // are part of the copied text, so "two\nthree\nfo" is 12 characters on
+        // three inclusive display rows (the end column is inclusive: 0..=1).
+        runtime.begin_terminal_selection(GridPoint { column: 0, row: 1 });
+        runtime.update_terminal_selection(GridPoint { column: 1, row: 3 });
+        assert_eq!(runtime.terminal_selection_text(), "two\nthree\nfo");
+        assert_eq!(
+            runtime.terminal_selection_summary(),
+            Some((runtime.terminal_selection_text().chars().count(), 3))
+        );
+        assert_eq!(runtime.terminal_selection_summary(), Some((12, 3)));
+        // A finished drag keeps the same summary.
+        runtime.finish_terminal_selection();
+        assert_eq!(runtime.terminal_selection_summary(), Some((12, 3)));
+
+        // A plain click clears the selection: the summary disappears again.
+        runtime.begin_terminal_selection(GridPoint { column: 1, row: 1 });
+        assert_eq!(runtime.terminal_selection_summary(), None);
+        runtime.update_terminal_selection(GridPoint { column: 1, row: 1 });
+        runtime.finish_terminal_selection();
+        assert_eq!(runtime.terminal_selection_summary(), None);
+
+        // Word selection: one row, the word's character count.
+        assert!(runtime.select_word_at(GridPoint { column: 2, row: 0 }));
+        assert_eq!(runtime.terminal_selection_summary(), Some((3, 1)));
+    }
+
+    #[test]
+    fn terminal_selection_summary_counts_blank_and_soft_wrapped_rows() {
+        // Row 0 "one", row 1 blank, row 2 "three", row 3 "four".
+        let mut runtime = runtime_with_output(10, 4, "one\n\nthree\nfour");
+
+        // Selecting row 0 through row 2 includes the blank middle row: the
+        // copied text has an empty line, and the row count includes it.
+        runtime.begin_terminal_selection(GridPoint { column: 0, row: 0 });
+        runtime.update_terminal_selection(GridPoint { column: 2, row: 2 });
+        assert_eq!(runtime.terminal_selection_text(), "one\n\nthr");
+        assert_eq!(runtime.terminal_selection_summary(), Some((8, 3)));
+
+        // Selecting only the blank row is still a real multi-cell selection:
+        // zero characters but one display row.
+        runtime.begin_terminal_selection(GridPoint { column: 0, row: 1 });
+        runtime.update_terminal_selection(GridPoint { column: 9, row: 1 });
+        assert!(runtime.terminal_selection_active());
+        assert_eq!(runtime.terminal_selection_text(), "");
+        assert_eq!(runtime.terminal_selection_summary(), Some((0, 1)));
+
+        // A single blank cell is not an active selection (same rule as
+        // `terminal_selection_active`), so there is no summary.
+        runtime.begin_terminal_selection(GridPoint { column: 4, row: 1 });
+        runtime.update_terminal_selection(GridPoint { column: 4, row: 1 });
+        runtime.finish_terminal_selection();
+        assert_eq!(runtime.terminal_selection_summary(), None);
+
+        // Soft-wrapped logical line: triple-click selects all three display
+        // rows; the copied text joins them without newlines (25 characters).
+        let mut wrapped = runtime_with_output(10, 2, "abcdefghijklmnopqrstuvwxy");
+        assert_eq!(wrapped.terminal_grid.scrollback_len(), 1);
+        assert!(wrapped.select_line_at(GridPoint { column: 2, row: 2 }));
+        assert_eq!(
+            wrapped.terminal_selection_text(),
+            "abcdefghijklmnopqrstuvwxy"
+        );
+        assert_eq!(wrapped.terminal_selection_summary(), Some((25, 3)));
+
+        // Select-all includes scrollback + viewport rows.
+        let all = wrapped.select_all_terminal();
+        assert!(all);
+        let rows = wrapped.terminal_grid.total_lines();
+        let characters = wrapped.terminal_selection_text().chars().count();
+        assert_eq!(
+            wrapped.terminal_selection_summary(),
+            Some((characters, rows))
+        );
     }
 
     #[test]
@@ -1390,6 +1708,69 @@ mod tests {
         assert!(runtime.terminal_selection_active());
         assert!(!runtime.select_word_at(GridPoint { column: 3, row: 0 }));
         assert!(!runtime.terminal_selection_active());
+    }
+
+    #[test]
+    fn line_selection_uses_absolute_lines_and_clears_previous_drag_state() {
+        let mut runtime = runtime_with_output(16, 2, "git commit\nsecond line\nthird row");
+        assert_eq!(runtime.terminal_viewport_metrics().top_absolute_row, 1);
+
+        // Triple-click on the live viewport row (absolute row 2).
+        assert!(runtime.select_line_at(GridPoint { column: 4, row: 2 }));
+        assert_eq!(runtime.terminal_selection_text(), "third row");
+        assert!(runtime.terminal_selection_active());
+        // The range covers the full row, including the blank tail.
+        let selection = runtime.selection.expect("selection");
+        assert_eq!(selection.start, GridPoint { column: 0, row: 2 });
+        assert_eq!(selection.end, GridPoint { column: 15, row: 2 });
+
+        // Triple-click on a scrollback row (absolute row 0).
+        assert!(runtime.select_line_at(GridPoint { column: 1, row: 0 }));
+        assert_eq!(runtime.terminal_selection_text(), "git commit");
+
+        // A finished word/line selection is not left armed as a drag anchor.
+        runtime.update_terminal_selection(GridPoint { column: 3, row: 0 });
+        assert_eq!(runtime.terminal_selection_text(), "git commit");
+        // Out-of-range row clears the selection instead of panicking.
+        assert!(!runtime.select_line_at(GridPoint { column: 0, row: 99 }));
+        assert!(!runtime.terminal_selection_active());
+    }
+
+    #[test]
+    fn line_selection_merges_a_wrapped_logical_line_across_scrollback() {
+        // 10 columns, 2 rows: 25 chars wrap over three rows. Writing the 21st
+        // char scrolls the wrapped head ("abcdefghij") into scrollback;
+        // "klmnopqrst" + "uvwxy" stay visible.
+        let mut runtime = runtime_with_output(10, 2, "abcdefghijklmnopqrstuvwxy");
+        assert_eq!(runtime.terminal_grid.scrollback_len(), 1);
+        assert!(runtime.terminal_grid.line_wraps_from_prev(1));
+        assert!(runtime.terminal_grid.line_wraps_from_prev(2));
+
+        // Triple-click on the last visible row (absolute row 2) selects the
+        // whole logical line: absolute rows 0..=2, not just the visual row.
+        assert!(runtime.select_line_at(GridPoint { column: 2, row: 2 }));
+        let selection = runtime.selection.expect("selection");
+        assert_eq!(selection.start, GridPoint { column: 0, row: 0 });
+        assert_eq!(selection.end, GridPoint { column: 9, row: 2 });
+        assert!(runtime.terminal_selection_active());
+        assert_eq!(
+            runtime.terminal_selection_text(),
+            "abcdefghijklmnopqrstuvwxy",
+            "wrapped rows copy back without inserted newlines"
+        );
+        // The viewport selection snapshot is clamped to the visible rows: the
+        // scrollback head is not painted, the visible wrapped rows 0..=1 are.
+        let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
+        let viewport = snapshot.selection.expect("viewport selection");
+        assert_eq!(viewport.start, GridPoint { column: 0, row: 0 });
+        assert_eq!(viewport.end, GridPoint { column: 9, row: 1 });
+
+        // A hard newline keeps the next logical line separate.
+        let mut runtime = runtime_with_output(8, 3, "abcdefghij\r\ntail");
+        assert!(runtime.select_line_at(GridPoint { column: 1, row: 2 }));
+        assert_eq!(runtime.terminal_selection_text(), "tail");
+        assert!(runtime.select_line_at(GridPoint { column: 1, row: 1 }));
+        assert_eq!(runtime.terminal_selection_text(), "abcdefghij");
     }
 
     #[test]
@@ -1440,7 +1821,7 @@ mod tests {
 
         let mut output = String::new();
         for index in 0..40 {
-            output.push_str(&format!("line {index}\n"));
+            output.push_str(&format!("line {index}\r\n"));
         }
         runtime
             .terminal_parser
@@ -1491,5 +1872,63 @@ mod tests {
         let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
         assert_eq!(cells_text(&snapshot.lines[0]), "two");
         assert_eq!(cells_text(&snapshot.lines[1]), "three");
+    }
+
+    #[test]
+    fn render_snapshot_normalizes_mixed_width_scrollback_without_truncating_narrow_rows() {
+        let mut runtime = runtime_with_output(4, 2, "hi\na1\na2");
+        runtime.resize_shell_pty(12, 2).expect("widen grid");
+        runtime.terminal_parser.advance(
+            &mut runtime.terminal_grid,
+            b"\r\n1234567890AB\r\nnext\r\ntail",
+        );
+        runtime.resize_shell_pty(6, 2).expect("narrow grid");
+
+        runtime.scroll_terminal(10);
+        let snapshot = runtime.terminal_render_snapshot().expect("snapshot");
+        assert!(snapshot.lines.iter().all(|line| line.len() == 6));
+        assert_eq!(snapshot.lines[0][0].grapheme, "h");
+        assert_eq!(cells_text(&snapshot.lines[0]), "hi");
+
+        // Scroll down to where the 12-col scrollback row ("1234567890AB") is visible
+        // and confirm every row is normalized to 6 cols with the wide row truncated.
+        let mut saw_truncated_wide = false;
+        for offset in 0..=runtime.terminal_grid.scrollback_len() {
+            runtime.viewport_offset = offset;
+            let snap = runtime.terminal_render_snapshot().expect("snapshot");
+            assert!(snap.lines.iter().all(|line| line.len() == 6));
+            if snap.lines.iter().any(|line| cells_text(line) == "123456") {
+                saw_truncated_wide = true;
+            }
+        }
+        assert!(
+            saw_truncated_wide,
+            "expected 12-col scrollback row truncated to 6 cols"
+        );
+    }
+
+    #[test]
+    fn set_wide_line_mode_wraps_and_unwraps_mixed_width_scrollback() {
+        let mut runtime = runtime_with_output(8, 2, "12345678\nAB\nCD");
+        runtime.resize_shell_pty(4, 2).expect("narrow grid");
+        assert_eq!(runtime.terminal_grid.scrollback_len(), 1);
+
+        runtime.scroll_terminal(5);
+        let truncated = runtime.terminal_render_snapshot().expect("truncated");
+        assert_eq!(cells_text(&truncated.lines[0]), "1234");
+        assert_eq!(truncated.lines[0].len(), 4);
+
+        runtime.set_wide_line_mode(true);
+        assert!(runtime.terminal_grid.scrollback_len() >= 2);
+        runtime.scroll_terminal(5);
+        let wrapped = runtime.terminal_render_snapshot().expect("wrapped");
+        assert_eq!(cells_text(&wrapped.lines[0]), "1234");
+        assert_eq!(cells_text(&wrapped.lines[1]), "5678");
+
+        runtime.set_wide_line_mode(false);
+        assert_eq!(runtime.terminal_grid.scrollback_len(), 1);
+        runtime.scroll_terminal(5);
+        let restored = runtime.terminal_render_snapshot().expect("restored");
+        assert_eq!(cells_text(&restored.lines[0]), "1234");
     }
 }

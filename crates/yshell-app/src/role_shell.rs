@@ -1,10 +1,18 @@
-//! `yshell-shell` entry: the GUI Shell process spawned by the Host (`--attach`).
+//! Legacy Slint Shell entry (`gterm-ui`), kept buildable for development.
 //!
-//! It attaches to the already-running Host; it never starts a Host by itself.
-//! `--shell` is still accepted for compatibility (ensure a Host, then attach).
+//! The current release ships and launches only the GPUI Shell
+//! (`gterm-ui-gpui`); `gterm-ui` is no longer packaged and the Host never
+//! starts it as a fallback. When run manually in a dev build it attaches to
+//! the already-running Host (`--attach`); `--shell` is still accepted for
+//! compatibility (ensure a Host, then attach).
+//!
+//! The old `YSHELL_TEST_INPROCESS_HOST=1` escape hatch — which ran the legacy
+//! in-process Host facade inside this Slint-only binary — has been removed; it
+//! was a debug-only Slint path that bypassed the product architecture and had
+//! no GPUI equivalent.
 
 use crate::cli::{self, CliCommand};
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::host;
 
 pub fn run() -> AppResult<()> {
@@ -17,25 +25,18 @@ pub fn run() -> AppResult<()> {
     match invocation.command {
         CliCommand::AttachShell => {
             let config_dir = cli::resolve_config_dir(invocation.config_dir)?;
-            if host::inprocess_host_requested() {
-                // Debug / test escape hatch: full in-process Host facade + GUI.
-                let app = crate::bootstrap::bootstrap_app(Some(config_dir))?;
-                return app.run();
-            }
             crate::remote_shell::run_remote_shell(config_dir)
         }
         CliCommand::Shell => {
             let config_dir = cli::resolve_config_dir(invocation.config_dir.clone())?;
-            if host::inprocess_host_requested() {
-                let app = crate::bootstrap::bootstrap_app(Some(config_dir))?;
-                return app.run();
-            }
             if host::try_notify_existing_instance(&config_dir)? {
                 return Ok(());
             }
             host::ensure_host_process(&config_dir)?;
             crate::remote_shell::run_remote_shell(config_dir)
         }
-        other => Err(AppError::new(format!("gterm-ui cannot run: {other:?}"))),
+        other => Err(crate::error::AppError::new(format!(
+            "gterm-ui cannot run: {other:?}"
+        ))),
     }
 }

@@ -98,9 +98,14 @@ component SessionTreeRowItem inherits Rectangle {
                 )
             );
 
+    property <string> display-label:
+        (root.node.kind == "folder" && root.node.id == "saved-sessions" && root.node.label == "Saved Sessions")
+            ? @tr("Saved Sessions")
+            : root.node.label;
+
     /// A5：悬停提示 —— 名称被省略时给出完整名称，并附副信息（副信息也可能被省略）。
     property <string> tooltip-text:
-        root.node.detail == "" ? root.node.label : root.node.label + " · " + root.node.detail;
+        root.node.detail == "" ? root.display-label : root.display-label + " · " + root.node.detail;
     if root.tooltip-text != "" : Tooltip {
         text: @markdown("\{root.tooltip-text}");
     }
@@ -211,7 +216,7 @@ component SessionTreeRowItem inherits Rectangle {
 
             label_text := Text {
                 visible: !root.renaming;
-                text: root.node.label;
+                text: root.display-label;
                 color: Theme.text-primary;
                 font-size: Theme.font-body;
                 font-weight: root.selected ? Theme.weight-semibold : 400;
@@ -347,7 +352,7 @@ export component SessionTree inherits Rectangle {
                     // （i-slint-core window.rs 在"光标下 item 变化"时 click_state.reset()），
                     // 双击就会退化成两次单击。
                     selected: entry.id == root.selected-id;
-                    renaming: entry.kind == "session" && entry.id == root.inline-rename-id;
+                    renaming: (entry.kind == "session" || (entry.kind == "folder" && entry.id != "saved-sessions")) && entry.id == root.inline-rename-id;
                     rename-text <=> root.inline-rename-text;
                     select() => {
                         tree_focus.focus();

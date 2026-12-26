@@ -4,12 +4,12 @@
 //! `--session-worker`, accepts one connection, then drives Connect / Input /
 //! Resize / Disconnect while the worker owns the live SSH session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -20,9 +20,10 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use yshell_ssh::{
     with_connection_stage_hook, AuthMethod, AuthMethods, AuthProblemKind, ChannelKind,
-    ForwardingKind, HostKeyFingerprint, HostKeyPolicy, HostKeyProblem, KnownHosts, ProxyConfig,
-    PtyConfig, PtySize, ShellSession, SshConnectionConfig, SshError, SshErrorKind, SshTransport,
-    TunnelConfig,
+    ForwardingKind, HostKeyFingerprint, HostKeyPolicy, HostKeyProblem,
+    KeyboardInteractiveChallenge, KeyboardInteractivePrompter, KeyboardInteractiveResponse,
+    KnownHosts, Prompt, ProxyConfig, PtyConfig, PtySize, ShellSession, SshConnectionConfig,
+    SshError, SshErrorKind, SshTransport, TunnelConfig, TunnelManager, TunnelStatus,
 };
 
 use crate::error::{AppError, AppResult};
@@ -38,6 +39,11 @@ pub enum HostToWorker {
     Connect {
         config: Box<WireSshConfig>,
         open_shell: bool,
+        /// Answer a configured `keyboard-interactive` auth live through
+        /// `WorkerToHost::KeyboardChallenge` / `HostToWorker::KeyboardAnswer`
+        /// instead of the single-secret prompter.
+        #[serde(default)]
+        interactive_keyboard: bool,
     },
     Input {
         data_b64: String,
@@ -49,6 +55,34 @@ pub enum HostToWorker {
         pixel_height: u16,
     },
     Disconnect,
+    /// The user's answers for the pending server challenge round.
+    KeyboardAnswer {
+        challenge_id: u64,
+        answers: Vec<String>,
+        #[serde(default)]
+        cancelled: bool,
+    },
+    /// Start one configured SSH port forward on the live worker's session
+    /// (`local` / `remote` / `dynamic`). The worker binds/listens for real and
+    /// answers with [`WorkerToHost::TunnelStatus`].
+    TunnelStart {
+        tunnel_id: String,
+        /// `local` / `remote` / `dynamic`.
+        kind: String,
+        listen_host: String,
+        listen_port: u16,
+        target_host: String,
+        target_port: u16,
+        /// Dynamic only: RFC 1929 SOCKS5 credentials. Absent = no-auth.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        socks5_username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        socks5_password: Option<String>,
+    },
+    /// Stop one running forward and release its listener / remote bind.
+    TunnelStop {
+        tunnel_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +117,49 @@ pub enum WorkerToHost {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// One real `SSH_MSG_USERAUTH_INFO_REQUEST` round from the SSH server,
+    /// emitted while the worker's authentication call is blocked inside the
+    /// keyboard-interactive prompter. The Host must answer with
+    /// `HostToWorker::KeyboardAnswer { challenge_id, .. }`.
+    KeyboardChallenge {
+        challenge_id: u64,
+        name: String,
+        instruction: String,
+        prompts: Vec<WireKeyboardPrompt>,
+    },
+    /// Lifecycle of one real tunnel started through
+    /// [`HostToWorker::TunnelStart`]. `state` is `starting` / `listening` /
+    /// `active` / `failed` / `stopped`; `bound_address` is the real local bind
+    /// address or the server-assigned remote bind address; `message` carries
+    /// the real error text for `failed`.
+    TunnelStatus {
+        tunnel_id: String,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bound_address: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
+/// One prompt of a live keyboard-interactive round over the worker wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireKeyboardPrompt {
+    pub text: String,
+    pub echo: bool,
+}
+
+impl WireKeyboardPrompt {
+    fn from_prompt(prompt: &Prompt) -> Self {
+        Self {
+            text: prompt.text.clone(),
+            echo: prompt.echo,
+        }
+    }
+
+    fn into_prompt(self) -> Prompt {
+        Prompt::new(self.text, self.echo)
+    }
 }
 
 /// Host-key failure details carried from the worker to the Host.
@@ -285,6 +362,12 @@ pub struct WireTunnel {
     pub listen_port: u16,
     pub target_host: String,
     pub target_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks5_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks5_password: Option<String>,
+    #[serde(default)]
+    pub auto_start: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,6 +418,15 @@ impl From<&SshConnectionConfig> for WireSshConfig {
                     listen_port: tunnel.listen_port,
                     target_host: tunnel.target_host.clone(),
                     target_port: tunnel.target_port,
+                    socks5_username: tunnel
+                        .socks5_auth
+                        .as_ref()
+                        .map(|auth| auth.username.clone()),
+                    socks5_password: tunnel
+                        .socks5_auth
+                        .as_ref()
+                        .map(|auth| auth.password.clone()),
+                    auto_start: tunnel.auto_start,
                 })
                 .collect(),
             connect_timeout_ms: u64::try_from(config.connect_timeout.as_millis())
@@ -460,6 +552,13 @@ impl WireSshConfig {
                 listen_port: tunnel.listen_port,
                 target_host: tunnel.target_host,
                 target_port: tunnel.target_port,
+                socks5_auth: tunnel
+                    .socks5_username
+                    .map(|username| yshell_ssh::Socks5Auth {
+                        username,
+                        password: tunnel.socks5_password.unwrap_or_default(),
+                    }),
+                auto_start: tunnel.auto_start,
             })
             .collect();
         config.connect_timeout = Duration::from_millis(self.connect_timeout_ms);
@@ -541,9 +640,289 @@ enum WorkerExitState {
 pub struct WorkerShellSession {
     connected: Arc<AtomicBool>,
     disconnect_requested: Arc<AtomicBool>,
-    writer: Mutex<TcpStream>,
+    /// Shared with [`WorkerTunnelHandle`]: the shell and tunnel commands write
+    /// whole NDJSON lines on the same worker socket, serialized by this lock.
+    writer: Arc<Mutex<TcpStream>>,
     output_rx: Mutex<Receiver<Vec<u8>>>,
     exit_state: Arc<(Mutex<WorkerExitState>, Condvar)>,
+}
+
+/// Host-side control handle for real SSH forwarding on one live SessionWorker.
+///
+/// Cloneable and `Send`: the Host runtime keeps it per session to send
+/// `TunnelStart` / `TunnelStop` commands over the worker IPC socket, while
+/// status events come back through the connect-job message channel.
+#[derive(Clone)]
+pub struct WorkerTunnelHandle {
+    writer: Arc<Mutex<TcpStream>>,
+    connected: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for WorkerTunnelHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkerTunnelHandle")
+            .field("alive", &self.is_alive())
+            .finish()
+    }
+}
+
+impl WorkerTunnelHandle {
+    /// Whether the worker connection is still up. A dead worker means every
+    /// tunnel it hosted is gone (listeners released by process exit).
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    /// Ask the worker to bind/listen for one configured forward. Returns the
+    /// IPC write result; the real lifecycle arrives later as status events.
+    pub fn start(&self, config: &TunnelConfig) -> Result<(), String> {
+        let kind = match config.kind {
+            ForwardingKind::Local => "local",
+            ForwardingKind::Remote => "remote",
+            ForwardingKind::Dynamic => "dynamic",
+        };
+        self.send(&HostToWorker::TunnelStart {
+            tunnel_id: config.id.clone(),
+            kind: kind.to_owned(),
+            listen_host: config.listen_host.clone(),
+            listen_port: config.listen_port,
+            target_host: config.target_host.clone(),
+            target_port: config.target_port,
+            socks5_username: config
+                .socks5_auth
+                .as_ref()
+                .map(|auth| auth.username.clone()),
+            socks5_password: config
+                .socks5_auth
+                .as_ref()
+                .map(|auth| auth.password.clone()),
+        })
+    }
+
+    /// Ask the worker to stop one tunnel and release its listener.
+    pub fn stop(&self, tunnel_id: &str) -> Result<(), String> {
+        self.send(&HostToWorker::TunnelStop {
+            tunnel_id: tunnel_id.to_owned(),
+        })
+    }
+
+    fn send(&self, message: &HostToWorker) -> Result<(), String> {
+        if !self.is_alive() {
+            return Err("the session worker is no longer connected".to_owned());
+        }
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| "session worker IPC write lock poisoned".to_owned())?;
+        write_msg(&mut *writer, message).map_err(|error| error.to_string())
+    }
+}
+
+/// Host-side control handle for a real **in-process** forwarder.
+///
+/// In-process SSH connections (SFTP-only tabs, and the `YSHELL_INPROCESS_SSH`
+/// debug path) have no SessionWorker process. The Host runs the very same
+/// [`TunnelManager`] on a dedicated `yshell-host-tunnels` thread over its
+/// **own** authenticated SSH connection opened from the session's effective
+/// config (host/port/auth/host-key policy/known hosts). A separate connection
+/// is deliberate: SFTP operations switch the SFTP `SshTransport` to blocking
+/// mode, which cannot be shared with the tunnel engine's non-blocking pump.
+/// Password prompts resolved into `runtime.ssh_config` are reused; an
+/// interactive keyboard-interactive session whose secret was never retained
+/// cannot authenticate this second connection and gets an honest `failed`
+/// status (see the live/KEY boundary in REPORT.md).
+/// Commands go through a channel; real lifecycle events are sent as
+/// [`crate::connect_jobs::ConnectJobMessage::TunnelStatus`] on the existing
+/// connect-job message channel, so the normal Host tick updates tunnel rows
+/// exactly like worker events. Nothing is faked: if the tunnel connection
+/// cannot be opened, queued `Start` commands receive a real `failed` status
+/// carrying the connection error.
+#[derive(Clone)]
+pub(crate) struct InProcessTunnelHandle {
+    commands: Arc<Mutex<Sender<WorkerTunnelCommand>>>,
+    alive: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for InProcessTunnelHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InProcessTunnelHandle")
+            .field("alive", &self.is_alive())
+            .finish()
+    }
+}
+
+impl InProcessTunnelHandle {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn start(&self, config: &TunnelConfig) -> Result<(), String> {
+        self.send(WorkerTunnelCommand::Start {
+            tunnel_id: config.id.clone(),
+            config: config.clone(),
+        })
+    }
+
+    pub(crate) fn stop(&self, tunnel_id: &str) -> Result<(), String> {
+        self.send(WorkerTunnelCommand::Stop {
+            tunnel_id: tunnel_id.to_owned(),
+        })
+    }
+
+    fn send(&self, command: WorkerTunnelCommand) -> Result<(), String> {
+        if !self.is_alive() {
+            return Err("the in-process tunnel forwarder is no longer running".to_owned());
+        }
+        let sender = self
+            .commands
+            .lock()
+            .map_err(|_| "in-process tunnel command lock poisoned".to_owned())?;
+        sender
+            .send(command)
+            .map_err(|_| "the in-process tunnel forwarder is no longer running".to_owned())
+    }
+}
+
+/// Spawns the Host-local real forwarder for an in-process SSH session.
+///
+/// The thread opens its **own** authenticated SSH connection with the same
+/// effective session config (`ssh_config`: host/port/auth/host-key policy/known
+/// hosts). A separate connection is required because SFTP operations switch
+/// their `SshTransport` session to blocking mode, which cannot be shared with
+/// the tunnel engine's non-blocking pump. If that connection cannot be opened,
+/// queued `Start` commands get a real `failed` status with the connection
+/// error; nothing is reported as listening.
+pub(crate) fn spawn_in_process_tunnel_thread(
+    ssh_config: SshConnectionConfig,
+    session_key: String,
+    events: Sender<crate::connect_jobs::ConnectJobMessage>,
+) -> InProcessTunnelHandle {
+    let (command_tx, command_rx) = mpsc::channel::<WorkerTunnelCommand>();
+    let alive = Arc::new(AtomicBool::new(true));
+    let thread_alive = Arc::clone(&alive);
+    let spawned = thread::Builder::new()
+        .name("yshell-host-tunnels".into())
+        .spawn(move || {
+            let transport = match SshTransport::connect(&ssh_config) {
+                Ok(transport) => transport,
+                Err(error) => {
+                    let detail = format!(
+                        "could not open the session's tunnel connection: {error}"
+                    );
+                    tracing::warn!(session = %session_key, %detail, "in-process tunnel connection failed");
+                    while let Ok(command) = command_rx.recv() {
+                        let reply = match command {
+                            WorkerTunnelCommand::Start { tunnel_id, .. } => {
+                                Some((tunnel_id, "failed", Some(detail.clone())))
+                            }
+                            WorkerTunnelCommand::Stop { tunnel_id } => {
+                                Some((tunnel_id, "stopped", None))
+                            }
+                            WorkerTunnelCommand::Shutdown => None,
+                        };
+                        if let Some((tunnel_id, state, message)) = reply {
+                            let _ = events.send(
+                                crate::connect_jobs::ConnectJobMessage::TunnelStatus {
+                                    session_key: session_key.clone(),
+                                    tunnel_id,
+                                    state: state.to_owned(),
+                                    bound_address: None,
+                                    message,
+                                },
+                            );
+                        } else {
+                            break;
+                        }
+                    }
+                    thread_alive.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+            // `TunnelManager` requires a non-blocking session: it pumps bytes
+            // with WouldBlock and keeps a libssh2 forward-listen request in
+            // flight across ticks. `SshTransport::connect` leaves libssh2 in
+            // its default blocking mode (only `open_shell` switches to
+            // non-blocking), so switch this dedicated tunnel connection here
+            // and drop the connect timeout, exactly like the shell path does.
+            let session = transport.session_handle();
+            session.set_blocking(false);
+            session.set_timeout(0);
+            let mut manager = TunnelManager::new(session);
+            let mut running = true;
+            while running {
+                match command_rx.recv_timeout(Duration::from_millis(3)) {
+                    Ok(command) => running = apply_tunnel_command(&mut manager, command),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        manager.shutdown();
+                        running = false;
+                    }
+                }
+                manager.tick();
+                let pending = manager.drain_events();
+                if !pending.is_empty()
+                    && send_in_process_tunnel_events(&session_key, &events, pending).is_err()
+                {
+                    manager.shutdown();
+                    break;
+                }
+            }
+            // Flush the shutdown `Stopped` events before the thread exits.
+            let pending = manager.drain_events();
+            if !pending.is_empty() {
+                let _ = send_in_process_tunnel_events(&session_key, &events, pending);
+            }
+            transport.close();
+            thread_alive.store(false, Ordering::SeqCst);
+        });
+    if let Err(error) = spawned {
+        tracing::error!(%error, "could not spawn the in-process tunnel thread");
+        alive.store(false, Ordering::SeqCst);
+    }
+    InProcessTunnelHandle {
+        commands: Arc::new(Mutex::new(command_tx)),
+        alive,
+    }
+}
+
+/// Applies one forwarder command; returns `false` when the manager should stop.
+fn apply_tunnel_command(manager: &mut TunnelManager, command: WorkerTunnelCommand) -> bool {
+    match command {
+        WorkerTunnelCommand::Start { tunnel_id, config } => {
+            manager.start(&tunnel_id, &config);
+            true
+        }
+        WorkerTunnelCommand::Stop { tunnel_id } => {
+            manager.stop(&tunnel_id);
+            true
+        }
+        WorkerTunnelCommand::Shutdown => {
+            manager.shutdown();
+            false
+        }
+    }
+}
+
+fn send_in_process_tunnel_events(
+    session_key: &str,
+    events: &Sender<crate::connect_jobs::ConnectJobMessage>,
+    pending: Vec<TunnelStatus>,
+) -> AppResult<()> {
+    for event in pending {
+        events
+            .send(crate::connect_jobs::ConnectJobMessage::TunnelStatus {
+                session_key: session_key.to_owned(),
+                tunnel_id: event.tunnel_id,
+                state: event.phase.as_str().to_owned(),
+                bound_address: event.bound_address,
+                message: event.message,
+            })
+            .map_err(|_| AppError::new("connect job message channel closed"))?;
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for WorkerShellSession {
@@ -660,16 +1039,30 @@ impl Drop for WorkerShellSession {
 /// Progress callback used while the worker is connecting.
 pub type ProgressFn = Box<dyn FnMut(String) + Send>;
 
+/// Relays one live keyboard-interactive server challenge to the Host UI thread
+/// and blocks until it returns the user's answers (or cancel). Used by
+/// [`connect_via_session_worker`] while the SessionWorker is blocked inside the
+/// SSH server's `SSH_MSG_USERAUTH_INFO_REQUEST`.
+pub type KeyboardRelayFn<'a> =
+    &'a mut dyn FnMut(u64, &KeyboardInteractiveChallenge) -> KeyboardInteractiveResponse;
+
 /// Spawn a SessionWorker, drive Connect, return a live [`WorkerShellSession`].
+#[allow(clippy::too_many_arguments)]
 pub fn connect_via_session_worker(
     config_dir: &Path,
     session_id: &str,
     generation: u64,
     ssh_config: &SshConnectionConfig,
     open_shell: bool,
+    interactive_keyboard: bool,
     cancel: &AtomicBool,
     mut on_progress: ProgressFn,
-) -> Result<(WorkerShellSession, SessionWorkerChild), SshError> {
+    mut on_keyboard: Option<KeyboardRelayFn<'_>>,
+    // Forward real tunnel status events to the Host's connect-job message
+    // channel (drained by the existing Host tick), so the runtime updates
+    // tunnel rows without any new polling hook.
+    tunnel_events: Option<Sender<crate::connect_jobs::ConnectJobMessage>>,
+) -> Result<(WorkerShellSession, SessionWorkerChild, WorkerTunnelHandle), SshError> {
     if !open_shell {
         return Err(SshError::configuration(
             "session worker requires open_shell (SFTP-only stays in-process)",
@@ -798,6 +1191,7 @@ pub fn connect_via_session_worker(
         &HostToWorker::Connect {
             config: Box::new(WireSshConfig::from(ssh_config)),
             open_shell,
+            interactive_keyboard,
         },
     ) {
         terminate_child_pid(pid);
@@ -813,7 +1207,7 @@ pub fn connect_via_session_worker(
     );
 
     let handshake_started = Instant::now();
-    let handshake_deadline = handshake_started + CONNECT_HANDSHAKE_TIMEOUT;
+    let mut handshake_deadline = handshake_started + CONNECT_HANDSHAKE_TIMEOUT;
     let mut last_stage = String::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -873,6 +1267,57 @@ pub fn connect_via_session_worker(
                 last_stage = stage.clone();
                 on_progress(stage);
             }
+            WorkerToHost::KeyboardChallenge {
+                challenge_id,
+                name,
+                instruction,
+                prompts,
+            } => {
+                // A real server challenge round is waiting for the user. Hand
+                // it to the Host UI thread (blocking this connect job) and
+                // return the submitted answers to the worker, which is blocked
+                // inside libssh2's keyboard-interactive callback.
+                let challenge = KeyboardInteractiveChallenge::new(
+                    name,
+                    instruction,
+                    prompts
+                        .into_iter()
+                        .map(WireKeyboardPrompt::into_prompt)
+                        .collect(),
+                );
+                let response = match on_keyboard.as_deref_mut() {
+                    Some(relay) => relay(challenge_id, &challenge),
+                    None => KeyboardInteractiveResponse::Cancelled,
+                };
+                let (answers, cancelled) = match response {
+                    KeyboardInteractiveResponse::Answers(answers) => (answers, false),
+                    KeyboardInteractiveResponse::Cancelled => (Vec::new(), true),
+                };
+                tracing::debug!(
+                    session_id,
+                    worker_pid = pid,
+                    challenge_id,
+                    prompts = challenge.prompts.len(),
+                    cancelled,
+                    "session worker keyboard-interactive round answered"
+                );
+                if let Err(error) = write_msg(
+                    &mut writer,
+                    &HostToWorker::KeyboardAnswer {
+                        challenge_id,
+                        answers,
+                        cancelled,
+                    },
+                ) {
+                    terminate_child_pid(pid);
+                    return Err(SshError::new(
+                        SshErrorKind::Configuration,
+                        format!("cannot answer session worker keyboard round: {error}"),
+                    ));
+                }
+                // Time spent waiting for the user must not eat the handshake deadline.
+                handshake_deadline = Instant::now() + CONNECT_HANDSHAKE_TIMEOUT;
+            }
             WorkerToHost::Connected => {
                 tracing::info!(
                     session_id,
@@ -925,6 +1370,10 @@ pub fn connect_via_session_worker(
             WorkerToHost::Output { .. } => {
                 // Ignore premature output during handshake.
             }
+            WorkerToHost::TunnelStatus { .. } => {
+                // Tunnels only start after `Connected`; ignore any stray event
+                // during the handshake instead of misreading it as output.
+            }
         }
     }
 
@@ -940,6 +1389,7 @@ pub fn connect_via_session_worker(
         .set_read_timeout(None)
         .map_err(|error| SshError::new(SshErrorKind::Configuration, error.to_string()))?;
 
+    let writer = Arc::new(Mutex::new(writer));
     let (output_tx, output_rx) = mpsc::channel();
     let connected = Arc::new(AtomicBool::new(true));
     let disconnect_requested = Arc::new(AtomicBool::new(false));
@@ -947,15 +1397,18 @@ pub fn connect_via_session_worker(
     let reader_connected = Arc::clone(&connected);
     let reader_disconnect_requested = Arc::clone(&disconnect_requested);
     let reader_exit_state = Arc::clone(&exit_state);
+    let reader_session_key = session_id.to_owned();
     let reader_thread = thread::Builder::new()
         .name(format!("yshell-sw-read-{session_id}"))
         .spawn(move || {
-            reader_loop(
+            reader_loop_routed(
                 reader,
                 output_tx,
                 reader_connected,
                 reader_disconnect_requested,
                 reader_exit_state,
+                tunnel_events,
+                reader_session_key,
             )
         });
     if reader_thread.is_err() {
@@ -967,24 +1420,34 @@ pub fn connect_via_session_worker(
         ));
     }
 
+    let tunnel_handle = WorkerTunnelHandle {
+        writer: Arc::clone(&writer),
+        connected: Arc::clone(&connected),
+    };
     Ok((
         WorkerShellSession {
             connected,
             disconnect_requested,
-            writer: Mutex::new(writer),
+            writer,
             output_rx: Mutex::new(output_rx),
             exit_state,
         },
         worker_child,
+        tunnel_handle,
     ))
 }
 
-fn reader_loop(
+/// Worker reader thread. Besides shell output/exit it forwards real tunnel
+/// lifecycle events (`WorkerToHost::TunnelStatus`) into the Host's existing
+/// connect-job message channel.
+fn reader_loop_routed(
     mut reader: BufReader<TcpStream>,
     output_tx: Sender<Vec<u8>>,
     connected: Arc<AtomicBool>,
     disconnect_requested: Arc<AtomicBool>,
     exit_state: Arc<(Mutex<WorkerExitState>, Condvar)>,
+    tunnel_events: Option<Sender<crate::connect_jobs::ConnectJobMessage>>,
+    session_key: String,
 ) {
     let mut final_exit_state: Option<WorkerExitState> = None;
     let mut line = String::new();
@@ -1030,6 +1493,26 @@ fn reader_loop(
                 break;
             }
             WorkerToHost::Progress { .. } | WorkerToHost::Connected => {}
+            // Post-connect rounds cannot happen: authentication finished before
+            // `Connected` was emitted.
+            WorkerToHost::KeyboardChallenge { .. } => {}
+            WorkerToHost::TunnelStatus {
+                tunnel_id,
+                state,
+                bound_address,
+                message,
+            } => {
+                if let Some(tunnel_events) = &tunnel_events {
+                    let _ =
+                        tunnel_events.send(crate::connect_jobs::ConnectJobMessage::TunnelStatus {
+                            session_key: session_key.clone(),
+                            tunnel_id,
+                            state,
+                            bound_address,
+                            message,
+                        });
+                }
+            }
         }
     }
     if let Ok(mut guard) = exit_state.0.lock() {
@@ -1045,6 +1528,27 @@ fn reader_loop(
     }
     connected.store(false, Ordering::SeqCst);
     exit_state.1.notify_all();
+}
+
+/// Test wrapper preserving the pre-tunnel 5-argument `reader_loop` shape (no
+/// tunnel event routing). Production uses [`reader_loop_routed`].
+#[cfg(test)]
+fn reader_loop(
+    reader: BufReader<TcpStream>,
+    output_tx: Sender<Vec<u8>>,
+    connected: Arc<AtomicBool>,
+    disconnect_requested: Arc<AtomicBool>,
+    exit_state: Arc<(Mutex<WorkerExitState>, Condvar)>,
+) {
+    reader_loop_routed(
+        reader,
+        output_tx,
+        connected,
+        disconnect_requested,
+        exit_state,
+        None,
+        String::new(),
+    );
 }
 
 fn spawn_worker_process(
@@ -1254,6 +1758,97 @@ fn terminate_child_pid(pid: u32) {
 }
 
 /// Session-worker process entry: dial Host IPC and own the SSH session.
+/// Worker-side keyboard-interactive relay: the IPC reader thread delivers the
+/// Host's `KeyboardAnswer` for a challenge id to the blocked prompter.
+#[derive(Default)]
+struct WorkerKeyboardBus {
+    pending: Mutex<HashMap<u64, Sender<KeyboardInteractiveResponse>>>,
+    closed: AtomicBool,
+}
+
+impl WorkerKeyboardBus {
+    fn register(&self, challenge_id: u64) -> Receiver<KeyboardInteractiveResponse> {
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.insert(challenge_id, tx);
+        }
+        rx
+    }
+
+    fn forget(&self, challenge_id: u64) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&challenge_id);
+        }
+    }
+
+    fn deliver(&self, challenge_id: u64, response: KeyboardInteractiveResponse) {
+        let sender = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.remove(&challenge_id));
+        if let Some(sender) = sender {
+            let _ = sender.send(response);
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+}
+
+/// Worker-side prompter: emits each real server round as
+/// `WorkerToHost::KeyboardChallenge` and blocks until the Host answers (or the
+/// IPC closes / the process is torn down).
+struct WorkerKeyboardPrompter {
+    writer: Arc<Mutex<TcpStream>>,
+    bus: Arc<WorkerKeyboardBus>,
+    next_id: AtomicU64,
+}
+
+impl KeyboardInteractivePrompter for WorkerKeyboardPrompter {
+    fn respond(&mut self, challenge: &KeyboardInteractiveChallenge) -> KeyboardInteractiveResponse {
+        let challenge_id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let rx = self.bus.register(challenge_id);
+        let sent = send_worker_msg(
+            &self.writer,
+            &WorkerToHost::KeyboardChallenge {
+                challenge_id,
+                name: challenge.name.clone(),
+                instruction: challenge.instruction.clone(),
+                prompts: challenge
+                    .prompts
+                    .iter()
+                    .map(WireKeyboardPrompt::from_prompt)
+                    .collect(),
+            },
+        )
+        .is_ok();
+        if !sent {
+            self.bus.forget(challenge_id);
+            return KeyboardInteractiveResponse::Cancelled;
+        }
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(response) => return response,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.bus.is_closed() {
+                        self.bus.forget(challenge_id);
+                        return KeyboardInteractiveResponse::Cancelled;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return KeyboardInteractiveResponse::Cancelled;
+                }
+            }
+        }
+    }
+}
+
 pub fn run_session_worker_ipc(
     _config_dir: PathBuf,
     session_id: String,
@@ -1298,8 +1893,12 @@ pub fn run_session_worker_ipc(
         tracing::error!(session_id = %session_id, %error, "session worker received an invalid connect command");
         AppError::new(format!("invalid host connect: {error}"))
     })?;
-    let (config, open_shell) = match connect {
-        HostToWorker::Connect { config, open_shell } => (config.into_ssh(), open_shell),
+    let (config, open_shell, interactive_keyboard) = match connect {
+        HostToWorker::Connect {
+            config,
+            open_shell,
+            interactive_keyboard,
+        } => (config.into_ssh(), open_shell, interactive_keyboard),
         other => {
             tracing::error!(session_id = %session_id, "session worker expected Connect, got an unsupported command");
             return Err(AppError::new(format!(
@@ -1313,8 +1912,57 @@ pub fn run_session_worker_ipc(
         port = config.port,
         username = %config.username(),
         open_shell,
+        interactive_keyboard,
         "session worker starting the SSH connection"
     );
+
+    // IPC command reader thread. It must be running *before* the connect call:
+    // a live keyboard-interactive round blocks the main worker thread inside
+    // libssh2 until the Host's `KeyboardAnswer` arrives, and only this thread
+    // reads the Host socket. Non-keyboard commands are queued for the I/O loop
+    // that takes over after connect.
+    let keyboard_bus = Arc::new(WorkerKeyboardBus::default());
+    let reader_bus = Arc::clone(&keyboard_bus);
+    let (command_tx, command_rx) = mpsc::channel::<HostToWorker>();
+    let reader_thread = thread::Builder::new()
+        .name("yshell-sw-cmd-read".into())
+        .spawn(move || {
+            let mut reader = reader;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let Ok(cmd) = serde_json::from_str::<HostToWorker>(line.trim_end()) else {
+                            continue;
+                        };
+                        match cmd {
+                            HostToWorker::KeyboardAnswer {
+                                challenge_id,
+                                answers,
+                                cancelled,
+                            } => {
+                                let response = if cancelled {
+                                    KeyboardInteractiveResponse::Cancelled
+                                } else {
+                                    KeyboardInteractiveResponse::Answers(answers)
+                                };
+                                reader_bus.deliver(challenge_id, response);
+                            }
+                            other => {
+                                if command_tx.send(other).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            reader_bus.close();
+        })
+        .map_err(AppError::from_error)?;
 
     let (progress_tx, progress_rx) = mpsc::channel::<String>();
     let writer_for_progress = std::sync::Arc::clone(&writer);
@@ -1330,12 +1978,21 @@ pub fn run_session_worker_ipc(
             }
         });
 
+    let mut keyboard_prompter = WorkerKeyboardPrompter {
+        writer: Arc::clone(&writer),
+        bus: Arc::clone(&keyboard_bus),
+        next_id: AtomicU64::new(0),
+    };
     let connect_result = with_connection_stage_hook(
         move |stage| {
             let _ = progress_tx.send(crate::connect_jobs::overlay_stage_id(stage).to_owned());
         },
         || {
-            let transport = SshTransport::connect(&config)?;
+            let transport = if interactive_keyboard {
+                SshTransport::connect_with_interactive_keyboard(&config, &mut keyboard_prompter)?
+            } else {
+                SshTransport::connect(&config)?
+            };
             if !open_shell {
                 return Ok((transport, None));
             }
@@ -1387,6 +2044,14 @@ pub fn run_session_worker_ipc(
                     }),
                 },
             )?;
+            // The Host must read `Failed` before this process goes away. The
+            // IPC command reader thread is still blocked in `read_line` on the
+            // same socket; exiting while that read is pending makes Windows
+            // close the connection abortively (RST) and the Host sees
+            // "session worker read failed" instead of the auth/host-key context
+            // carried by `Failed`. Give the Host a moment to consume the line
+            // (it terminates this worker right after decoding it).
+            thread::sleep(Duration::from_millis(300));
             return Ok(());
         }
     };
@@ -1399,19 +2064,17 @@ pub fn run_session_worker_ipc(
         return Ok(());
     };
 
-    // I/O loop: Host commands on non-blocking reader; shell output polled.
-    reader
-        .get_ref()
-        .set_read_timeout(None)
-        .map_err(AppError::from_error)?;
-    reader
-        .get_ref()
-        .set_nonblocking(true)
-        .map_err(AppError::from_error)?;
+    // Real port forwarding runs on a dedicated non-blocking thread over a
+    // cloned handle to the same SSH session (`ssh2::Session` is internally
+    // synchronized); the shell poll loop below is not blocked by it.
+    let tunnel_cmd_tx = spawn_worker_tunnel_thread(&transport, Arc::clone(&writer));
+
+    // I/O loop: Host commands arrive on `command_rx` from the reader thread;
+    // shell output is polled.
+    let _ = reader_thread;
 
     let mut exit_reason: Option<String> = None;
     let mut first_output_forwarded = false;
-    let mut cmd_line = String::new();
 
     'io: loop {
         // Parent liveness is a cheap secondary check; the Host IPC socket EOF
@@ -1421,24 +2084,19 @@ pub fn run_session_worker_ipc(
             break 'io;
         }
         let mut did_work = false;
-        // Drain host commands (non-blocking).
+        // Drain host commands queued by the IPC reader thread.
         loop {
-            match reader.read_line(&mut cmd_line) {
-                Ok(0) => {
+            match command_rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
                     tracing::info!("session worker Host IPC closed; disconnecting");
                     let _ = shell.disconnect();
                     transport.close();
                     let _ = send_worker_msg(&writer, &WorkerToHost::Exited { reason: None });
                     return Ok(());
                 }
-                Ok(_) => {
+                Ok(cmd) => {
                     did_work = true;
-                    let parsed = serde_json::from_str::<HostToWorker>(cmd_line.trim_end());
-                    cmd_line.clear();
-                    let Ok(cmd) = parsed else {
-                        tracing::debug!("session worker ignored an invalid Host command");
-                        continue;
-                    };
                     match cmd {
                         HostToWorker::Input { data_b64 } => {
                             if let Ok(bytes) = B64.decode(data_b64.as_bytes()) {
@@ -1481,26 +2139,88 @@ pub fn run_session_worker_ipc(
                         }
                         HostToWorker::Disconnect => {
                             tracing::info!("session worker disconnect requested by the Host");
+                            let _ = tunnel_cmd_tx.send(WorkerTunnelCommand::Shutdown);
                             let _ = shell.disconnect();
                             transport.close();
                             let _ =
                                 send_worker_msg(&writer, &WorkerToHost::Exited { reason: None });
                             return Ok(());
                         }
+                        HostToWorker::TunnelStart {
+                            tunnel_id,
+                            kind,
+                            listen_host,
+                            listen_port,
+                            target_host,
+                            target_port,
+                            socks5_username,
+                            socks5_password,
+                        } => {
+                            let forwarding_kind = match kind.as_str() {
+                                "local" => Some(ForwardingKind::Local),
+                                "remote" => Some(ForwardingKind::Remote),
+                                "dynamic" => Some(ForwardingKind::Dynamic),
+                                _ => None,
+                            };
+                            match forwarding_kind {
+                                Some(forwarding_kind) => {
+                                    tracing::info!(
+                                        session_id = %session_id,
+                                        tunnel_id = %tunnel_id,
+                                        kind = %kind,
+                                        listen_host = %listen_host,
+                                        listen_port,
+                                        target_host = %target_host,
+                                        target_port,
+                                        "session worker starting tunnel"
+                                    );
+                                    let _ = tunnel_cmd_tx.send(WorkerTunnelCommand::Start {
+                                        tunnel_id,
+                                        config: TunnelConfig {
+                                            id: String::new(),
+                                            kind: forwarding_kind,
+                                            listen_host,
+                                            listen_port,
+                                            target_host,
+                                            target_port,
+                                            socks5_auth: socks5_username.map(|username| {
+                                                yshell_ssh::Socks5Auth {
+                                                    username,
+                                                    password: socks5_password.unwrap_or_default(),
+                                                }
+                                            }),
+                                            auto_start: false,
+                                        },
+                                    });
+                                }
+                                None => {
+                                    // Unknown kind: report a real failure instead
+                                    // of silently forwarding with a wrong kind.
+                                    let _ = send_worker_msg(
+                                        &writer,
+                                        &WorkerToHost::TunnelStatus {
+                                            tunnel_id,
+                                            state: "failed".to_owned(),
+                                            bound_address: None,
+                                            message: Some(format!(
+                                                "unsupported tunnel kind `{kind}`"
+                                            )),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        HostToWorker::TunnelStop { tunnel_id } => {
+                            tracing::info!(
+                                session_id = %session_id,
+                                tunnel_id = %tunnel_id,
+                                "session worker stopping tunnel"
+                            );
+                            let _ = tunnel_cmd_tx.send(WorkerTunnelCommand::Stop { tunnel_id });
+                        }
                         HostToWorker::Connect { .. } => {}
+                        HostToWorker::KeyboardAnswer { .. } => {}
                     }
-                }
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    break;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "session worker lost the Host IPC");
-                    let _ = shell.disconnect();
-                    transport.close();
-                    return Ok(());
                 }
             }
         }
@@ -1542,7 +2262,7 @@ pub fn run_session_worker_ipc(
             }
         }
         if !did_work {
-            thread::sleep(Duration::from_millis(4));
+            thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -1556,6 +2276,100 @@ pub fn run_session_worker_ipc(
         },
     );
     Ok(())
+}
+
+/// Commands sent from the worker I/O loop to its tunnel thread.
+enum WorkerTunnelCommand {
+    Start {
+        tunnel_id: String,
+        /// `TunnelConfig.id` is filled from `tunnel_id` by the manager.
+        config: TunnelConfig,
+    },
+    Stop {
+        tunnel_id: String,
+    },
+    Shutdown,
+}
+
+/// Spawns the worker's real tunnel thread over a clone of the live SSH session.
+///
+/// The thread owns a [`TunnelManager`], ticks it every few milliseconds
+/// (non-blocking libssh2 calls + non-blocking local sockets) and streams real
+/// lifecycle events to the Host as `WorkerToHost::TunnelStatus`.
+fn spawn_worker_tunnel_thread(
+    transport: &SshTransport,
+    writer: Arc<Mutex<TcpStream>>,
+) -> Sender<WorkerTunnelCommand> {
+    let (command_tx, command_rx) = mpsc::channel::<WorkerTunnelCommand>();
+    let session = transport.session_handle();
+    let spawned = thread::Builder::new()
+        .name("yshell-sw-tunnels".into())
+        .spawn(move || {
+            let mut manager = TunnelManager::new(session);
+            loop {
+                loop {
+                    match command_rx.try_recv() {
+                        Ok(WorkerTunnelCommand::Start { tunnel_id, config }) => {
+                            manager.start(&tunnel_id, &config);
+                        }
+                        Ok(WorkerTunnelCommand::Stop { tunnel_id }) => {
+                            manager.stop(&tunnel_id);
+                        }
+                        Ok(WorkerTunnelCommand::Shutdown) => manager.shutdown(),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            manager.shutdown();
+                            let _ = send_tunnel_events(&writer, manager.drain_events());
+                            return;
+                        }
+                    }
+                }
+                manager.tick();
+                let events = manager.drain_events();
+                if !events.is_empty() && send_tunnel_events(&writer, events).is_err() {
+                    manager.shutdown();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(3));
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::error!(%error, "could not spawn the session worker tunnel thread");
+    }
+    command_tx
+}
+
+fn send_tunnel_events(writer: &Arc<Mutex<TcpStream>>, events: Vec<TunnelStatus>) -> AppResult<()> {
+    for event in events {
+        send_worker_msg(
+            writer,
+            &WorkerToHost::TunnelStatus {
+                tunnel_id: event.tunnel_id,
+                state: event.phase.as_str().to_owned(),
+                bound_address: event.bound_address,
+                message: event.message,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Test helper: a tunnel handle that writes into an in-memory loopback socket.
+/// Returns the handle, the peer stream (to read the `HostToWorker` commands the
+/// runtime sent) and the shared liveness flag (to simulate a worker exit).
+#[cfg(test)]
+pub(crate) fn test_tunnel_handle() -> (WorkerTunnelHandle, TcpStream, Arc<AtomicBool>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind tunnel test ipc");
+    let address = listener.local_addr().expect("tunnel test ipc address");
+    let client = TcpStream::connect(address).expect("connect tunnel test ipc");
+    let (peer, _) = listener.accept().expect("accept tunnel test ipc");
+    let _ = client.set_nodelay(true);
+    let connected = Arc::new(AtomicBool::new(true));
+    let handle = WorkerTunnelHandle {
+        writer: Arc::new(Mutex::new(client)),
+        connected: Arc::clone(&connected),
+    };
+    (handle, peer, connected)
 }
 
 #[cfg(test)]
@@ -1910,7 +2724,7 @@ mod tests {
             let shell = WorkerShellSession {
                 connected,
                 disconnect_requested,
-                writer: Mutex::new(session_writer),
+                writer: Arc::new(Mutex::new(session_writer)),
                 output_rx: Mutex::new(rx),
                 exit_state,
             };
@@ -1997,5 +2811,95 @@ mod tests {
         );
         drop(writer);
         reader.join().expect("reader thread");
+    }
+
+    #[test]
+    fn live_keyboard_round_wire_messages_roundtrip() {
+        let challenge = WorkerToHost::KeyboardChallenge {
+            challenge_id: 7,
+            name: "yshell-e2e".to_owned(),
+            instruction: "Round 1 of 2: enter your password.".to_owned(),
+            prompts: vec![
+                WireKeyboardPrompt {
+                    text: "Password: ".to_owned(),
+                    echo: false,
+                },
+                WireKeyboardPrompt {
+                    text: "Login note (optional): ".to_owned(),
+                    echo: true,
+                },
+            ],
+        };
+        let line = serde_json::to_string(&challenge).expect("serialize challenge");
+        assert!(line.contains(r#""type":"keyboard_challenge""#), "{line}");
+        let decoded: WorkerToHost = serde_json::from_str(&line).expect("decode challenge");
+        match decoded {
+            WorkerToHost::KeyboardChallenge {
+                challenge_id,
+                name,
+                instruction,
+                prompts,
+            } => {
+                assert_eq!(challenge_id, 7);
+                assert_eq!(name, "yshell-e2e");
+                assert_eq!(instruction, "Round 1 of 2: enter your password.");
+                assert_eq!(prompts.len(), 2);
+                assert_eq!(prompts[0].text, "Password: ");
+                assert!(!prompts[0].echo);
+                assert!(prompts[1].echo);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        let answer = HostToWorker::KeyboardAnswer {
+            challenge_id: 7,
+            answers: vec!["hunter2".to_owned(), String::new()],
+            cancelled: false,
+        };
+        let line = serde_json::to_string(&answer).expect("serialize answer");
+        assert!(line.contains(r#""type":"keyboard_answer""#), "{line}");
+        let decoded: HostToWorker = serde_json::from_str(&line).expect("decode answer");
+        match decoded {
+            HostToWorker::KeyboardAnswer {
+                challenge_id,
+                answers,
+                cancelled,
+            } => {
+                assert_eq!(challenge_id, 7);
+                assert_eq!(answers, vec!["hunter2".to_owned(), String::new()]);
+                assert!(!cancelled);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        // Cancel reply: `cancelled: true`; old-style payload without the flag
+        // decodes as a normal answer (serde default).
+        let cancel = HostToWorker::KeyboardAnswer {
+            challenge_id: 8,
+            answers: Vec::new(),
+            cancelled: true,
+        };
+        let decoded: HostToWorker =
+            serde_json::from_str(&serde_json::to_string(&cancel).expect("serialize cancel"))
+                .expect("decode cancel");
+        assert!(matches!(
+            decoded,
+            HostToWorker::KeyboardAnswer {
+                challenge_id: 8,
+                cancelled: true,
+                ..
+            }
+        ));
+        let legacy: HostToWorker =
+            serde_json::from_str(r#"{"type":"keyboard_answer","challenge_id":9,"answers":["x"]}"#)
+                .expect("legacy answer without cancelled flag");
+        assert!(matches!(
+            legacy,
+            HostToWorker::KeyboardAnswer {
+                challenge_id: 9,
+                cancelled: false,
+                ..
+            }
+        ));
     }
 }

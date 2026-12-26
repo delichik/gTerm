@@ -261,7 +261,7 @@ impl AppRuntime {
                     );
                     return self.projection();
                 }
-                let destination = self.local_pane.dir.clone();
+                let destination = self.sftp_download_directory();
                 let ids = match self.submit_download_entries(
                     &entries,
                     &destination,

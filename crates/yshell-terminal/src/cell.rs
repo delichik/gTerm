@@ -1,16 +1,26 @@
 //! Terminal screen cell model.
 
-use crate::color::TerminalColor;
+use std::sync::Arc;
+
+use crate::color::CellColor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalCell {
     pub grapheme: String,
-    pub foreground: TerminalColor,
-    pub background: TerminalColor,
+    pub foreground: CellColor,
+    pub background: CellColor,
     pub bold: bool,
+    pub dim: bool,
     pub italic: bool,
     pub underline: bool,
+    pub reverse: bool,
+    pub hidden: bool,
+    pub strikethrough: bool,
     pub wide_continuation: bool,
+    /// OSC 8 hyperlink URI active when this cell was printed (`None` = plain
+    /// text). The URI is shared between every cell of one hyperlink run so
+    /// cloning / snapshotting cells stays cheap.
+    pub hyperlink: Option<Arc<str>>,
 }
 
 impl TerminalCell {
@@ -21,9 +31,14 @@ impl TerminalCell {
             foreground: style.foreground,
             background: style.background,
             bold: style.bold,
+            dim: style.dim,
             italic: style.italic,
             underline: style.underline,
+            reverse: style.reverse,
+            hidden: style.hidden,
+            strikethrough: style.strikethrough,
             wide_continuation: false,
+            hyperlink: None,
         }
     }
 }
@@ -36,21 +51,29 @@ impl Default for TerminalCell {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellStyle {
-    pub foreground: TerminalColor,
-    pub background: TerminalColor,
+    pub foreground: CellColor,
+    pub background: CellColor,
     pub bold: bool,
+    pub dim: bool,
     pub italic: bool,
     pub underline: bool,
+    pub reverse: bool,
+    pub hidden: bool,
+    pub strikethrough: bool,
 }
 
 impl Default for CellStyle {
     fn default() -> Self {
         Self {
-            foreground: TerminalColor::WHITE,
-            background: TerminalColor::BLACK,
+            foreground: CellColor::Default,
+            background: CellColor::Default,
             bold: false,
+            dim: false,
             italic: false,
             underline: false,
+            reverse: false,
+            hidden: false,
+            strikethrough: false,
         }
     }
 }

@@ -70,10 +70,14 @@ pub struct ChecksumOptions {
 /// Thin role executables shipped next to the user-facing `gterm` entry.
 ///
 /// `gterm` itself is the headless Host entry (it spawns the GUI Shell and the
-/// worker / MCP children), so it is not a "role" binary here. Keep this list in
-/// sync with the `[[bin]]` targets in `crates/yshell-app/Cargo.toml` (and
-/// `crates/yshell-app/src/host/roles.rs`, which resolves them at runtime).
-pub const ROLE_BINARY_NAMES: [&str; 3] = ["gterm-ui", "gterm-session-worker", "gterm-mcp-daemon"];
+/// worker / MCP children), so it is not a "role" binary here. Only the GPUI
+/// Shell ships: the legacy Slint `gterm-ui` source stays on disk but is no
+/// longer part of the build or package. Keep this list in sync with the
+/// `[[bin]]` targets in `crates/yshell-app/Cargo.toml` +
+/// `crates/yshell-gpui/Cargo.toml` (and `crates/yshell-app/src/host/ensure.rs`,
+/// which resolves the GPUI Shell at runtime).
+pub const ROLE_BINARY_NAMES: [&str; 3] =
+    ["gterm-ui-gpui", "gterm-session-worker", "gterm-mcp-daemon"];
 
 /// Operating system of the build target.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,7 +126,7 @@ impl TargetOs {
     }
 
     /// Every executable shipped in the bundle: the Host entry `gterm`
-    /// followed by the thin role binaries (GUI Shell / worker / MCP daemon).
+    /// followed by the thin role binaries (GPUI Shell / worker / MCP daemon).
     pub fn binary_names(&self) -> Vec<String> {
         std::iter::once("gterm")
             .chain(ROLE_BINARY_NAMES)
@@ -219,8 +223,9 @@ pub fn run(ctx: &Context, options: &DistOptions) -> Result<()> {
     }
 
     println!("==> target {target} ({platform}), version {version}");
-    // `cargo build -p yshell-app` builds every bin target; ship them all next
-    // to each other so the Host resolves its role executables as siblings.
+    // Build only the four shipped binaries (Host entry + the three role
+    // binaries) with default features. The legacy Slint `gterm-ui` target has
+    // been removed from the build and its dependencies are no longer linked.
     let binaries: Vec<PathBuf> = target_os
         .binary_names()
         .iter()
@@ -249,19 +254,35 @@ pub fn run(ctx: &Context, options: &DistOptions) -> Result<()> {
             "build",
             "--release",
             "--locked",
-            "--all-features",
             "--target",
             &target,
             "-p",
             "yshell-app",
+            "-p",
+            "yshell-gpui",
+            "--bin",
+            "gterm",
+            "--bin",
+            "gterm-ui-gpui",
+            "--bin",
+            "gterm-session-worker",
+            "--bin",
+            "gterm-mcp-daemon",
         ]);
         context::run(command)?;
     }
 
     if !options.no_smoke {
-        // Smoke every executable: `gterm` is the Host entry, the role binaries
-        // are spawned as children at runtime and must start too.
+        // Smoke every metadata-capable executable: `gterm` is the Host entry,
+        // the worker / MCP role binaries are spawned as children at runtime and
+        // must start too. The GPUI Shell has no metadata CLI (`--version` would
+        // start the GUI / wait for a Host), so it is the one binary excluded
+        // from this smoke.
         for path in &binaries {
+            if !supports_version_smoke(&file_name(path)?) {
+                println!("==> skipping --version smoke for {}", path.display());
+                continue;
+            }
             let mut command = Command::new(path);
             command.arg("--version");
             context::run(command).with_context(|| {
@@ -719,6 +740,17 @@ fn file_name(path: &Path) -> Result<String> {
         .into_owned())
 }
 
+/// Whether a bundled executable can be smoke-tested with `<exe> --version`.
+///
+/// `gterm-ui-gpui` currently ignores argv and starts the GPUI event loop; it
+/// must not be launched without a Host during `cargo xtask dist` (which could
+/// hang or flash a window on a build machine). Its binaries are covered by the
+/// workspace tests instead.
+fn supports_version_smoke(file_name: &str) -> bool {
+    let stem = file_name.strip_suffix(".exe").unwrap_or(file_name);
+    stem != "gterm-ui-gpui"
+}
+
 fn files_joined(files: &[PathBuf]) -> String {
     files
         .iter()
@@ -763,12 +795,22 @@ mod tests {
         let windows_names = windows.binary_names();
         assert_eq!(windows_names.first().map(String::as_str), Some("gterm.exe"));
         assert_eq!(windows_names.len(), 1 + ROLE_BINARY_NAMES.len());
+        assert_eq!(
+            windows_names.len(),
+            4,
+            "gterm + GPUI Shell + session worker + MCP daemon"
+        );
         for role in ROLE_BINARY_NAMES {
             assert!(
                 windows_names.contains(&format!("{role}.exe")),
                 "Windows bundle must ship {role}.exe"
             );
         }
+        assert!(windows_names.contains(&"gterm-ui-gpui.exe".to_owned()));
+        assert!(
+            !windows_names.iter().any(|name| name == "gterm-ui.exe"),
+            "the legacy Slint Shell must not ship"
+        );
         assert!(
             !windows_names.iter().any(|name| name == "gterm-host.exe"),
             "gterm.exe is the Host entry; there is no separate gterm-host binary"
@@ -783,6 +825,11 @@ mod tests {
                 "Linux bundle must ship {role}"
             );
         }
+        assert!(linux_names.iter().any(|name| name == "gterm-ui-gpui"));
+        assert!(
+            !linux_names.iter().any(|name| name == "gterm-ui"),
+            "the legacy Slint Shell must not ship"
+        );
         assert!(!linux_names.iter().any(|name| name == "gterm-host"));
         assert_eq!(linux_names.len(), 1 + ROLE_BINARY_NAMES.len());
     }
@@ -792,19 +839,50 @@ mod tests {
         for executable in [
             "gterm",
             "gterm.exe",
-            "gterm-ui",
+            "gterm-ui-gpui",
+            "gterm-ui-gpui.exe",
+            "gterm-session-worker",
             "gterm-session-worker.exe",
             "gterm-mcp-daemon",
+            "gterm-mcp-daemon.exe",
         ] {
             assert!(is_executable_artifact(executable), "{executable}");
         }
         assert!(is_executable_artifact("gterm-portable.sh"));
+        assert!(
+            !is_executable_artifact("gterm-ui") && !is_executable_artifact("gterm-ui.exe"),
+            "the legacy Slint Shell is no longer a shipped executable"
+        );
         assert!(
             !is_executable_artifact("gterm-host"),
             "gterm-host is no longer shipped"
         );
         assert!(!is_executable_artifact("README.md"));
         assert!(!is_executable_artifact("fonts/DejaVuSansMono.ttf"));
+    }
+
+    #[test]
+    fn release_smoke_skips_only_the_argv_less_gpui_shell() {
+        assert!(!supports_version_smoke("gterm-ui-gpui"));
+        assert!(!supports_version_smoke("gterm-ui-gpui.exe"));
+        for smoke_ok in [
+            "gterm",
+            "gterm.exe",
+            "gterm-session-worker",
+            "gterm-session-worker.exe",
+            "gterm-mcp-daemon",
+            "gterm-mcp-daemon.exe",
+        ] {
+            assert!(supports_version_smoke(smoke_ok), "{smoke_ok}");
+        }
+        assert_eq!(ROLE_BINARY_NAMES.len(), 3);
+        assert!(ROLE_BINARY_NAMES.contains(&"gterm-ui-gpui"));
+        assert!(ROLE_BINARY_NAMES.contains(&"gterm-session-worker"));
+        assert!(ROLE_BINARY_NAMES.contains(&"gterm-mcp-daemon"));
+        assert!(
+            !ROLE_BINARY_NAMES.contains(&"gterm-ui"),
+            "the legacy Slint Shell is not a release role binary"
+        );
     }
 
     #[test]

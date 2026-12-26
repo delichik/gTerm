@@ -259,38 +259,46 @@ impl AppRuntime {
         self.projection()
     }
 
+    fn detach_editor_inherit_auth(&mut self) {
+        if self.editor.inherit_auth {
+            self.editor.inherit_auth = false;
+            self.editor_mirror_parent_auth();
+        }
+    }
+
     pub fn update_editor_username(&mut self, value: &str) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.username = value.to_owned();
         self.projection()
     }
 
     pub fn set_editor_auth_method_agent(&mut self) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.auth_method = EditorAuthMethod::Agent;
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
     pub fn set_editor_auth_method_password(&mut self) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.auth_method = EditorAuthMethod::Password;
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
     pub fn set_editor_auth_method_keyboard_interactive(&mut self) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.auth_method = EditorAuthMethod::KeyboardInteractive;
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
     pub fn set_editor_auth_method_private_key(&mut self) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.auth_method = EditorAuthMethod::PrivateKey;
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
     pub fn update_editor_password(&mut self, value: &str) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.password = value.to_owned();
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
@@ -305,10 +313,10 @@ impl AppRuntime {
         else {
             return self.projection();
         };
+        self.detach_editor_inherit_auth();
         self.editor.key_id = Some(entry.id.clone());
         self.editor.legacy_key_path.clear();
         self.editor.legacy_key_has_passphrase = false;
-        self.editor.inherit_auth = false;
         self.set_status_kind(
             "editor-key-selected",
             format!("Selected managed key `{}` for this session.", entry.label),
@@ -491,31 +499,21 @@ impl AppRuntime {
         // Inherit = 会话不写本级 auth 引用（父级链路负责解析）；Custom = 写成
         // 会话自己的 auth profile；父级已有 profile 时先复制（口令/密钥引用原样
         // 保留，用户不必重填）。
+        let mut inline_auth: Option<yshell_config::AuthProfile> = None;
         let mut auth_profile_id: Option<String> = None;
         if !self.editor.inherit_auth {
             let own_id = self
                 .config_document
                 .find_session(&session_id)
-                .and_then(|profile| profile.auth_profile_id.clone())
-                .unwrap_or_else(|| format!("{session_id}-auth"));
-            if !self.config_document.auth_profiles.contains_key(&own_id) {
-                if let Some(parent_auth) = self.editor_parent_resolved().auth.clone() {
-                    let mut copy = parent_auth;
-                    copy.id = own_id.clone();
-                    copy.name = format!("Auth for {}", self.editor.name.trim());
-                    self.config_document
-                        .auth_profiles
-                        .insert(own_id.clone(), copy);
-                }
-            }
+                .and_then(|profile| self.config_document.resolve_session_own_auth(profile))
+                .map(|auth| auth.id.clone())
+                .unwrap_or_else(|| yshell_config::generate_opaque_id("auth"));
             self.editor.auth_profile_id = Some(own_id.clone());
-            let auth_profile = self.build_auth_profile_for_editor(&own_id)?;
-            self.config_document
-                .auth_profiles
-                .insert(own_id.clone(), auth_profile);
+            let mut auth_profile = self.build_auth_profile_for_editor(&own_id)?;
             // Private Key 口令：填写即保存（无 Remember）；留空 = 需要时再问。
-            self.editor_store_key_passphrase(&own_id)?;
+            self.editor_store_key_passphrase(&mut auth_profile)?;
             auth_profile_id = Some(own_id);
+            inline_auth = Some(auth_profile);
         }
         // NET-1：saving a session only writes `proxy_profile_id`; it never creates
         // or overwrites a proxy profile. Legacy per-session references are kept
@@ -570,7 +568,8 @@ impl AppRuntime {
         // 兼容性：旧配置/导入的会话仍可带 `host_key_policy`（见 `yshell_config`），
         // 但用编辑器再保存会清掉该字段——这是有意的，Accept Any 不再是用户可选项；
         // 测试/自动化需要 accept-any 时走 `host_key_policy_override`。
-        profile.auth_profile_id = auth_profile_id.clone();
+        profile.auth = inline_auth;
+        profile.auth_profile_id = None;
         profile.proxy_profile_id = proxy_profile_id.clone();
         // --- session-editor：General / Login Script / Tunnels / Terminal Style --
         profile.icon = self.editor_icon_config_value();
@@ -636,10 +635,6 @@ impl AppRuntime {
             previous_proxy_id.as_deref(),
             proxy_profile_id.as_deref(),
         );
-        // Auth/proxy profiles remain in config.toml.
-        self.config_store
-            .save(&self.config_document)
-            .map_err(AppError::from_error)?;
         self.selected_saved_session_id = Some(session_id.clone());
         self.editor.target_session_id = Some(session_id.clone());
         self.editor.auth_profile_id = auth_profile_id;
@@ -648,23 +643,35 @@ impl AppRuntime {
     }
 
     /// Private Key 口令：非空时写入 secret store 并挂到该 auth profile。
-    fn editor_store_key_passphrase(&mut self, auth_profile_id: &str) -> AppResult<()> {
+    fn editor_store_key_passphrase(
+        &mut self,
+        auth_profile: &mut yshell_config::AuthProfile,
+    ) -> AppResult<()> {
         // 口令按原样保存（不 trim）：首尾空格可能是口令的一部分。
         if self.editor.passphrase.is_empty()
             || self.editor.auth_method != EditorAuthMethod::PrivateKey
         {
             return Ok(());
         }
-        let secret_key = format!("local://yshell/{auth_profile_id}/key-passphrase");
-        self.store_secret_value(&secret_key, &self.editor.passphrase)?;
-        if let Some(profile) = self.config_document.auth_profiles.get_mut(auth_profile_id) {
-            if let ConfigAuthMethod::PrivateKey {
+        let existing_key = match &auth_profile.method {
+            ConfigAuthMethod::PrivateKey {
                 passphrase_secret_key,
                 ..
-            } = &mut profile.method
-            {
-                *passphrase_secret_key = Some(secret_key);
-            }
+            } => passphrase_secret_key
+                .as_ref()
+                .filter(|key| !key.trim().is_empty())
+                .cloned(),
+            _ => None,
+        };
+        let secret_key =
+            existing_key.unwrap_or_else(|| yshell_config::generate_opaque_id("secret"));
+        self.store_secret_value(&secret_key, &self.editor.passphrase)?;
+        if let ConfigAuthMethod::PrivateKey {
+            passphrase_secret_key,
+            ..
+        } = &mut auth_profile.method
+        {
+            *passphrase_secret_key = Some(secret_key);
         }
         Ok(())
     }
@@ -853,15 +860,24 @@ impl SessionThemeDraft {
         catalog: &ThemeCatalog,
     ) -> Self {
         let current = own.unwrap_or(&parent);
+        // The saved `TerminalProfile` has plain integers for both scrollback
+        // fields (no explicit flags). Treat an own value equal to the resolved
+        // parent as inherited so an untouched field round-trips as Inherit
+        // instead of becoming an explicit override after Save + reopen
+        // (BUG-11-2).
+        let lines_explicit =
+            own.is_some_and(|profile| profile.scrollback_lines != parent.scrollback_lines);
+        let cells_explicit =
+            own.is_some_and(|profile| profile.scrollback_max_cells != parent.scrollback_max_cells);
         Self {
             theme: ThemeDraft::from_resolved(&parent, own, catalog),
             scrollback_lines: ThemeFieldDraft {
                 text: current.scrollback_lines.to_string(),
-                explicit: own.is_some(),
+                explicit: lines_explicit,
             },
             scrollback_max_cells: ThemeFieldDraft {
                 text: current.scrollback_max_cells.to_string(),
-                explicit: own.is_some(),
+                explicit: cells_explicit,
             },
             sources,
             parent,
@@ -872,6 +888,20 @@ impl SessionThemeDraft {
         self.theme.has_explicit_field()
             || self.scrollback_lines.explicit
             || self.scrollback_max_cells.explicit
+    }
+
+    /// Whole-page override switch: `explicit == true` turns every Appearance
+    /// field (theme reference / fonts / scrollback) into a local override
+    /// seeded with the currently displayed effective value; `false` is only
+    /// ever paired with the full parent reset in
+    /// [`AppRuntime::set_editor_inherit_terminal_style`].
+    fn set_all_explicit(&mut self, explicit: bool) {
+        self.theme.color_scheme.explicit = explicit;
+        self.theme.font_family.explicit = explicit;
+        self.theme.font_size.explicit = explicit;
+        self.theme.backup_font.explicit = explicit;
+        self.scrollback_lines.explicit = explicit;
+        self.scrollback_max_cells.explicit = explicit;
     }
 
     fn refresh_sources(
@@ -933,6 +963,12 @@ impl AppRuntime {
     ) -> AppProjection {
         let explicit = matches!(action, ThemeFieldAction::SetExplicit);
         let parent = self.editor.theme.parent.clone();
+        if explicit {
+            // Page-level Inherit is all-or-nothing: turning this page Custom
+            // materialises every field from the effective inherited value.
+            self.editor.inherit_terminal_style = false;
+            self.editor.theme.set_all_explicit(true);
+        }
         if let Some(field) = self.editor.theme.theme.field_mut(key) {
             field.explicit = explicit;
         }
@@ -953,13 +989,22 @@ impl AppRuntime {
             }
             _ => {}
         }
-        self.editor.inherit_terminal_style = false;
+        // Legacy per-field "back to Inherit" actions keep the page Custom
+        // while an override remains; the page inherits again when the last
+        // override is cleared.
+        if !explicit && !self.editor.theme.has_explicit_field() {
+            self.editor.inherit_terminal_style = true;
+        }
         self.projection()
     }
 
     /// Updates the draft text of one editor theme field (typing implies an
     /// explicit override at the session level).
     pub fn update_editor_theme_field(&mut self, key: &str, value: &str) -> AppProjection {
+        if self.editor.inherit_terminal_style {
+            self.editor.inherit_terminal_style = false;
+            self.editor.theme.set_all_explicit(true);
+        }
         if let Some(field) = self.editor.theme.theme.field_mut(key) {
             field.text = value.to_owned();
             field.explicit = true;
@@ -976,17 +1021,19 @@ impl AppRuntime {
                 _ => {}
             }
         }
-        self.editor.inherit_terminal_style = false;
         self.projection()
     }
 
     /// Picks a color scheme for the edited session (built-in + user themes).
     pub fn select_editor_scheme_index(&mut self, index: i32) -> AppProjection {
         if let Some(id) = color_scheme_id_at(&self.theme_catalog, index) {
+            if self.editor.inherit_terminal_style {
+                self.editor.inherit_terminal_style = false;
+                self.editor.theme.set_all_explicit(true);
+            }
             let field = &mut self.editor.theme.theme.color_scheme;
             field.text = id;
             field.explicit = true;
-            self.editor.inherit_terminal_style = false;
         }
         self.projection()
     }
@@ -996,10 +1043,13 @@ impl AppRuntime {
         let labels = appearance_font_preset_labels();
         if let Ok(index) = usize::try_from(index) {
             if let Some(label) = labels.get(index) {
+                if self.editor.inherit_terminal_style {
+                    self.editor.inherit_terminal_style = false;
+                    self.editor.theme.set_all_explicit(true);
+                }
                 let field = &mut self.editor.theme.theme.font_family;
                 field.text = label.clone();
                 field.explicit = true;
-                self.editor.inherit_terminal_style = false;
             }
         }
         self.projection()
@@ -1181,7 +1231,7 @@ impl EditorAuthTestStatus {
                 "Run Auth Test to validate the current editor fields without saving.".to_owned()
             }
             Self::LoadedHint => {
-                "Loaded saved session into the editor. Run Auth Test before saving if you want to validate the current form."
+                "Saved session loaded. Run Auth Test to check the current form before saving."
                     .to_owned()
             }
             Self::Success {
@@ -1191,9 +1241,7 @@ impl EditorAuthTestStatus {
                 if startup_snippet.is_empty() {
                     format!("Auth test succeeded for {host_label}.")
                 } else {
-                    format!(
-                        "Auth test succeeded for {host_label}. Startup: {startup_snippet}"
-                    )
+                    format!("Auth test succeeded for {host_label}. Startup: {startup_snippet}")
                 }
             }
             Self::Failed { error } => format!("Auth test failed: {error}"),
@@ -1568,6 +1616,10 @@ pub(crate) struct EditorTunnelDialog {
     pub(crate) target_port_text: String,
     /// On connect：连接后自动启动该转发。
     pub(crate) enabled: bool,
+    /// Dynamic SOCKS5 用户名（RFC 1929；为空表示无认证）。当前仅配置文件可写。
+    pub(crate) socks5_username: String,
+    /// Dynamic SOCKS5 密码（随 `socks5_username`；仅编辑时保留，不投影）。
+    pub(crate) socks5_password: String,
 }
 
 impl EditorTunnelDialog {
@@ -1581,6 +1633,8 @@ impl EditorTunnelDialog {
             target_host: String::new(),
             target_port_text: String::new(),
             enabled: true,
+            socks5_username: String::new(),
+            socks5_password: String::new(),
         }
     }
 
@@ -1594,6 +1648,8 @@ impl EditorTunnelDialog {
             target_host: forward.target_host.clone(),
             target_port_text: forward.target_port.to_string(),
             enabled: forward.enabled,
+            socks5_username: forward.socks5_username.clone().unwrap_or_default(),
+            socks5_password: forward.socks5_password.clone().unwrap_or_default(),
         }
     }
 }
@@ -1608,6 +1664,7 @@ pub(crate) struct LoginScriptTokens {
 /// Login Script 执行状态：连接成功后按列表顺序推进。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoginScriptRun {
+    pub(crate) session_key: Option<String>,
     pub(crate) profile_id: String,
     pub(crate) steps: Vec<LoginStep>,
     pub(crate) next_index: usize,
@@ -1699,7 +1756,8 @@ impl AppRuntime {
     pub(crate) fn editor_apply_resolved_session(&mut self, resolved: &ResolvedSessionProfile) {
         self.editor.icon = resolved.session.icon.clone().unwrap_or_default();
         self.editor.notes = resolved.session.notes.clone().unwrap_or_default();
-        self.editor.inherit_auth = resolved.session.auth_profile_id.is_none();
+        self.editor.inherit_auth =
+            resolved.session.auth.is_none() && resolved.session.auth_profile_id.is_none();
         self.editor.inherit_proxy = resolved.session.proxy_profile_id.is_none();
         self.editor.inherit_login_script = resolved.session.login_script.is_none();
         self.editor.inherit_tunnels = resolved.session.tunnel.is_none();
@@ -1733,7 +1791,9 @@ impl AppRuntime {
         let chain = self.config_document.folder_chain_to(&folder_id);
         for folder in chain {
             let defines = match scope {
-                EditorInheritScope::Authentication => folder.auth_profile_id.is_some(),
+                EditorInheritScope::Authentication => {
+                    folder.auth.is_some() || folder.auth_profile_id.is_some()
+                }
                 EditorInheritScope::LoginScript => folder.login_script.is_some(),
                 EditorInheritScope::Proxy => folder.proxy_profile_id.is_some(),
                 EditorInheritScope::Tunnels => folder.tunnel.is_some(),
@@ -1926,24 +1986,17 @@ impl AppRuntime {
             // 回到父级：丢掉本级终端覆盖（预览随即回到父级解析值）。
             self.reset_all_editor_theme();
         } else {
-            // Custom：把父级配色拷贝成本级显式值（"已从父级拷贝"）。
-            let parent_scheme = self
-                .editor_parent_resolved()
-                .terminal
-                .color_scheme
-                .clone()
-                .unwrap_or_else(|| "yshell-default".to_owned());
-            let field = &mut self.editor.theme.theme.color_scheme;
-            field.text = parent_scheme;
-            field.explicit = true;
+            // Custom：整页变为显式覆盖，初值取当前展示的继承有效值，
+            // 因此保存时本页每个字段都会写入本级覆盖。
+            self.editor.theme.set_all_explicit(true);
         }
         self.projection()
     }
 
     // --- Authentication：Private Key 口令 ---------------------------------
     pub fn update_editor_passphrase(&mut self, value: &str) -> AppProjection {
+        self.detach_editor_inherit_auth();
         self.editor.passphrase = value.to_owned();
-        self.editor.inherit_auth = false;
         self.projection()
     }
 
@@ -2397,6 +2450,16 @@ fn build_tunnel_forward_from_dialog(dialog: &EditorTunnelDialog) -> AppResult<Tu
         (host.to_owned(), port)
     };
     let name = dialog.name.trim();
+    let socks5_username = dialog.socks5_username.trim();
+    let (socks5_username, socks5_password) =
+        if dialog.kind == TunnelForwardKind::Dynamic && !socks5_username.is_empty() {
+            (
+                Some(socks5_username.to_owned()),
+                Some(dialog.socks5_password.clone()),
+            )
+        } else {
+            (None, None)
+        };
     Ok(TunnelForward {
         name: if name.is_empty() {
             None
@@ -2409,6 +2472,8 @@ fn build_tunnel_forward_from_dialog(dialog: &EditorTunnelDialog) -> AppResult<Tu
         bind_port,
         target_host,
         target_port,
+        socks5_username,
+        socks5_password,
     })
 }
 
@@ -2510,7 +2575,7 @@ fn login_key_token(
         base = rest.trim();
     }
     if !modifiers.is_empty() {
-        return Some(modified_key_bytes(&modifiers, base));
+        return modified_key_bytes(&modifiers, base);
     }
     simple_key_bytes(&lower)
 }
@@ -2537,24 +2602,35 @@ fn simple_key_bytes(key: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn modified_key_bytes(modifiers: &[String], base: &str) -> Vec<u8> {
+fn modified_key_bytes(modifiers: &[String], base: &str) -> Option<Vec<u8>> {
+    if !modifiers
+        .iter()
+        .all(|modifier| matches!(modifier.as_str(), "ctrl" | "alt" | "shift"))
+    {
+        return None;
+    }
     let has = |name: &str| modifiers.iter().any(|modifier| modifier == name);
+    if has("shift") && base == "tab" {
+        return Some(if has("alt") {
+            b"\x1b\x1b[Z".to_vec()
+        } else {
+            b"\x1b[Z".to_vec()
+        });
+    }
     // 命名基键（Enter / Tab / 方向键…）带修饰符时按基键发送。
     if let Some(mut bytes) = simple_key_bytes(base) {
         if has("alt") {
             let mut prefixed = vec![0x1b];
             prefixed.append(&mut bytes);
-            return prefixed;
+            return Some(prefixed);
         }
-        return bytes;
+        return Some(bytes);
     }
     let mut chars = base.chars();
-    let Some(ch) = chars.next() else {
-        return Vec::new();
-    };
+    let ch = chars.next()?;
     if chars.next().is_some() {
-        // 多字符串基键（未知）原样返回。
-        return base.as_bytes().to_vec();
+        // 多字符串基键（未知）保留原 token。
+        return None;
     }
     if has("ctrl") {
         // Ctrl+<char>：ASCII 控制码（a-z、@[\]^_ 与空格）。
@@ -2563,9 +2639,9 @@ fn modified_key_bytes(modifiers: &[String], base: &str) -> Vec<u8> {
         if (0x40..0x80).contains(&code) {
             let control = (code & 0x1f) as u8;
             if has("alt") {
-                return vec![0x1b, control];
+                return Some(vec![0x1b, control]);
             }
-            return vec![control];
+            return Some(vec![control]);
         }
     }
     if has("shift") {
@@ -2575,20 +2651,36 @@ fn modified_key_bytes(modifiers: &[String], base: &str) -> Vec<u8> {
         }
         let upper = ch.to_uppercase().collect::<String>();
         out.extend_from_slice(upper.as_bytes());
-        return out;
+        return Some(out);
     }
-    let mut out: Vec<u8> = Vec::new();
     if has("alt") {
-        out.push(0x1b);
+        let mut out = vec![0x1b];
+        out.extend_from_slice(ch.to_string().as_bytes());
+        return Some(out);
     }
-    out.extend_from_slice(ch.to_string().as_bytes());
-    out
+    None
 }
 
 impl AppRuntime {
     // --- Login Script 执行挂点（连接成功后自动起停；UI tick 推进）------------
     /// 连接成功后启动该会话的 Login Script（空列表 = 不启动）。
     pub fn start_login_script_for_session(&mut self, profile_id: &str) -> AppProjection {
+        self.start_login_script_inner(None, profile_id)
+    }
+
+    pub(crate) fn start_login_script_for_runtime_session(
+        &mut self,
+        session_key: &str,
+        profile_id: &str,
+    ) -> AppProjection {
+        self.start_login_script_inner(Some(session_key.to_owned()), profile_id)
+    }
+
+    fn start_login_script_inner(
+        &mut self,
+        session_key: Option<String>,
+        profile_id: &str,
+    ) -> AppProjection {
         let Some(resolved) = self.config_document.resolve_session(profile_id) else {
             return self.projection();
         };
@@ -2604,11 +2696,13 @@ impl AppRuntime {
                     .collect()
             })
             .unwrap_or_default();
+        self.editor_login_script_runs
+            .retain(|run| !login_script_run_matches(run, session_key.as_deref(), profile_id));
         if steps.is_empty() {
-            self.editor_login_script_run = None;
             return self.projection();
         }
-        self.editor_login_script_run = Some(LoginScriptRun {
+        self.editor_login_script_runs.push(LoginScriptRun {
+            session_key,
             profile_id: profile_id.to_owned(),
             steps,
             next_index: 0,
@@ -2632,36 +2726,30 @@ impl AppRuntime {
     /// 返回 `true` 表示状态有变化（调用方据此重投影 / 重绘）。
     pub(crate) fn tick_login_script(&mut self) -> bool {
         let mut changed = false;
-        while let Some((next_index, wait_until, total)) = self
-            .editor_login_script_run
-            .as_ref()
-            .map(|run| (run.next_index, run.wait_until, run.steps.len()))
-        {
-            if let Some(deadline) = wait_until {
-                if std::time::Instant::now() < deadline {
+        let runs = std::mem::take(&mut self.editor_login_script_runs);
+        let mut remaining = Vec::with_capacity(runs.len());
+        for mut run in runs {
+            let mut keep = true;
+            while run.next_index <= run.steps.len() {
+                if let Some(deadline) = run.wait_until {
+                    if std::time::Instant::now() < deadline {
+                        break;
+                    }
+                }
+                if run.next_index >= run.steps.len() {
+                    self.set_status_kind(
+                        "editor-login-script-finished",
+                        "Login script finished.".to_owned(),
+                        String::new(),
+                        String::new(),
+                    );
+                    changed = true;
+                    keep = false;
                     break;
                 }
-            }
-            if next_index >= total {
-                self.editor_login_script_run = None;
-                self.set_status_kind(
-                    "editor-login-script-finished",
-                    "Login script finished.".to_owned(),
-                    String::new(),
-                    String::new(),
-                );
-                changed = true;
-                break;
-            }
-            let Some(run) = self.editor_login_script_run.as_ref() else {
-                break;
-            };
-            let step = run.steps[next_index].clone();
-            let tokens = run.tokens.clone();
-            let profile_id = run.profile_id.clone();
-            match &step.action {
-                LoginStepAction::Wait { millis } => {
-                    if let Some(run) = self.editor_login_script_run.as_mut() {
+                let step = &run.steps[run.next_index];
+                match &step.action {
+                    LoginStepAction::Wait { millis } => {
                         run.next_index += 1;
                         run.wait_until = if *millis == 0 {
                             None
@@ -2672,34 +2760,42 @@ impl AppRuntime {
                             )
                         };
                     }
-                }
-                LoginStepAction::Keys {
-                    keys,
-                    tokens: expand,
-                } => {
-                    let bytes = login_keys_to_bytes(keys, *expand, &tokens);
-                    let write_result = self.write_login_script_bytes(&profile_id, &bytes);
-                    match write_result {
-                        Ok(()) => {
-                            if let Some(run) = self.editor_login_script_run.as_mut() {
+                    LoginStepAction::Keys {
+                        keys,
+                        tokens: expand,
+                    } => {
+                        let bytes = login_keys_to_bytes(keys, *expand, &run.tokens);
+                        match self.write_login_script_bytes(
+                            run.session_key.as_deref(),
+                            &run.profile_id,
+                            &bytes,
+                        ) {
+                            Ok(()) => {
                                 run.next_index += 1;
                                 run.wait_until = None;
+                                changed = true;
                             }
-                        }
-                        Err(error) => {
-                            self.editor_login_script_run = None;
-                            self.set_status_kind(
-                                "editor-login-script-failed",
-                                format!("Login script stopped: {error}"),
-                                error.to_string(),
-                                String::new(),
-                            );
-                            changed = true;
-                            break;
+                            Err(error) => {
+                                self.set_status_kind(
+                                    "editor-login-script-failed",
+                                    format!("Login script stopped: {error}"),
+                                    error.to_string(),
+                                    String::new(),
+                                );
+                                changed = true;
+                                keep = false;
+                                break;
+                            }
                         }
                     }
                 }
             }
+            if keep {
+                remaining.push(run);
+            }
+        }
+        if !remaining.is_empty() {
+            self.editor_login_script_runs.splice(0..0, remaining);
         }
         changed
     }
@@ -2713,14 +2809,17 @@ impl AppRuntime {
         // 1) 当前已连接且有登录脚本的标签（每个标签每次连接只启动一次）。
         let mut newly_connected: Vec<(String, String)> = Vec::new(); // (tab_id, session_key)
         for tab in &self.tabs {
+            if tab.is_sftp() {
+                continue;
+            }
             let Some(session_key) = tab.session_id() else {
                 continue;
             };
-            if self
-                .sessions
-                .get(session_key)
-                .is_some_and(|runtime| runtime.state == SessionState::Connected)
-            {
+            if self.sessions.get(session_key).is_some_and(|runtime| {
+                runtime.state == SessionState::Connected
+                    && !runtime.is_sftp()
+                    && !runtime.is_local()
+            }) {
                 newly_connected.push((tab.tab_id.clone(), session_key.to_owned()));
             }
         }
@@ -2749,57 +2848,96 @@ impl AppRuntime {
                 .is_some_and(|script| script.steps.iter().any(login_step_has_effect));
             self.editor_login_script_tabs.insert(tab_id);
             if has_script {
-                let _ = self.start_login_script_for_session(&profile_id);
+                let _ = self.start_login_script_for_runtime_session(&session_key, &profile_id);
                 changed = true;
             }
         }
         // 2) 运行中的脚本：会话已断开 → 中止；否则推进。
-        if let Some(profile_id) = self
-            .editor_login_script_run
-            .as_ref()
-            .map(|run| run.profile_id.clone())
-        {
-            let still_connected = self.sessions.values().any(|runtime| {
+        let before_len = self.editor_login_script_runs.len();
+        let sessions = &self.sessions;
+        self.editor_login_script_runs.retain(|run| match run.session_key.as_deref() {
+            Some(key) => sessions.get(key).is_some_and(|runtime| {
+                runtime.state == SessionState::Connected && !runtime.is_sftp() && !runtime.is_local()
+            }),
+            None => sessions.values().any(|runtime| {
                 matches!(
                     &runtime.source,
-                    SessionSource::SavedSession { profile_id: current } if current == &profile_id
+                    SessionSource::SavedSession { profile_id: current } if current == &run.profile_id
                 ) && runtime.state == SessionState::Connected
-            });
-            if still_connected {
-                changed |= self.tick_login_script();
-            } else {
-                self.abort_login_script();
-                changed = true;
-            }
+                    && !runtime.is_sftp()
+                    && !runtime.is_local()
+            }),
+        });
+        if self.editor_login_script_runs.len() != before_len {
+            changed = true;
+        }
+        if !self.editor_login_script_runs.is_empty() {
+            changed |= self.tick_login_script();
         }
         changed
     }
 
     /// 中止正在执行的 Login Script（断开 / 关标签时调用）。
     pub fn abort_login_script(&mut self) {
-        self.editor_login_script_run = None;
+        self.editor_login_script_runs.clear();
     }
 
-    fn write_login_script_bytes(&mut self, profile_id: &str, bytes: &[u8]) -> AppResult<()> {
-        let session_key = self
-            .sessions
+    /// 中止指定会话的 Login Script，并清理其重连触发护栏。
+    pub(crate) fn abort_login_script_for_session(&mut self, session_key: &str) {
+        self.editor_login_script_runs
+            .retain(|run| run.session_key.as_deref() != Some(session_key));
+        let tabs_for_session: Vec<String> = self
+            .tabs
             .iter()
-            .find(|(_, runtime)| {
-                matches!(
-                    &runtime.source,
-                    SessionSource::SavedSession { profile_id: current } if current == profile_id
-                )
-            })
-            .map(|(key, _)| key.clone())
-            .ok_or_else(|| AppError::new("the session is no longer connected"))?;
+            .filter(|tab| tab.session_id() == Some(session_key))
+            .map(|tab| tab.tab_id.clone())
+            .collect();
+        for tab_id in tabs_for_session {
+            self.editor_login_script_tabs.remove(&tab_id);
+        }
+    }
+
+    fn write_login_script_bytes(
+        &mut self,
+        session_key: Option<&str>,
+        profile_id: &str,
+        bytes: &[u8],
+    ) -> AppResult<()> {
+        let resolved_key = match session_key {
+            Some(key) => key.to_owned(),
+            None => self
+                .sessions
+                .iter()
+                .find(|(_, runtime)| {
+                    matches!(
+                        &runtime.source,
+                        SessionSource::SavedSession { profile_id: current } if current == profile_id
+                    ) && runtime.state == SessionState::Connected
+                        && !runtime.is_sftp()
+                        && !runtime.is_local()
+                })
+                .map(|(key, _)| key.clone())
+                .ok_or_else(|| AppError::new("the session is no longer connected"))?,
+        };
         let runtime = self
             .sessions
-            .get_mut(&session_key)
+            .get_mut(&resolved_key)
             .ok_or_else(|| AppError::new("the session is no longer connected"))?;
         runtime
             .write_terminal_input(bytes)
             .map(|_| ())
             .map_err(AppError::from_error)
+    }
+}
+
+fn login_script_run_matches(
+    run: &LoginScriptRun,
+    session_key: Option<&str>,
+    profile_id: &str,
+) -> bool {
+    match session_key {
+        Some(key) => run.session_key.as_deref() == Some(key),
+        None => run.session_key.is_none() && run.profile_id == profile_id,
     }
 }
 
@@ -2818,6 +2956,7 @@ impl AppRuntime {
         self.editor_icon_browse_requested = true;
     }
 
+    #[allow(dead_code)] // Legacy Slint Shell tick consumer (not compiled).
     pub(crate) fn take_editor_icon_browse_request(&mut self) -> bool {
         std::mem::take(&mut self.editor_icon_browse_requested)
     }
@@ -2893,9 +3032,10 @@ mod session_editor_tests {
             login_keys_to_bytes("{Alt+x}", false, &tokens),
             b"\x1bx".to_vec()
         );
+        // `{Shift+Tab}` is the xterm back-tab sequence (CSI Z), not a plain Tab.
         assert_eq!(
             login_keys_to_bytes("{Shift+Tab}", false, &tokens),
-            b"\t".to_vec()
+            b"\x1b[Z".to_vec()
         );
     }
 
@@ -3059,7 +3199,8 @@ mod session_editor_tests {
             .find_session(&session_id)
             .expect("saved session")
             .clone();
-        assert!(session.auth_profile_id.is_some());
+        assert!(session.auth.is_some());
+        assert!(session.auth_profile_id.is_none());
         assert!(session.proxy_profile_id.is_some());
         assert!(session.tunnel.is_some());
         assert!(session.login_script.is_some());
@@ -3087,7 +3228,7 @@ mod session_editor_tests {
             .config_document
             .find_session(&session_id)
             .expect("saved session");
-        assert!(session.auth_profile_id.is_none());
+        assert!(session.auth.is_none() && session.auth_profile_id.is_none());
         assert!(session.proxy_profile_id.is_none());
         assert!(session.tunnel.is_none());
         assert!(session.login_script.is_none());
@@ -3212,7 +3353,7 @@ mod session_editor_tests {
         );
         assert_eq!(runtime.editor_parent_auth_summary(), "Agent");
 
-        // Custom：从父级拷贝（保存时写成自己的 auth profile）。
+        // Custom：从父级拷贝（保存时写成自己的 inline auth profile）。
         runtime.set_editor_inherit_auth(false);
         let own = runtime.editor.auth_profile_id.clone();
         assert_eq!(own.as_deref(), Some("folder-auth"));
@@ -3222,21 +3363,74 @@ mod session_editor_tests {
             .config_document
             .find_session(&session_id)
             .expect("saved session");
-        let own_auth_id = session.auth_profile_id.clone().expect("own auth profile");
-        assert_ne!(own_auth_id, "folder-auth");
-        assert_eq!(
-            runtime
-                .config_document
-                .auth_profiles
-                .get(&own_auth_id)
-                .expect("copied profile")
-                .method,
-            ConfigAuthMethod::Agent
-        );
+        assert!(session.auth_profile_id.is_none());
+        let own_auth = session.auth.as_ref().expect("own inline auth profile");
+        assert_ne!(own_auth.id, "folder-auth");
+        assert_eq!(own_auth.method, ConfigAuthMethod::Agent);
         // 父级 profile 不被覆盖。
         assert!(runtime
             .config_document
             .auth_profiles
             .contains_key("folder-auth"));
+    }
+
+    #[test]
+    fn appearance_inherit_is_one_page_level_switch() {
+        let (_temp, mut runtime) = test_runtime();
+        let session_id = save_new_session(&mut runtime, "appearance-inherit", "edge.example.com");
+        runtime
+            .load_selected_saved_session_into_editor()
+            .expect("load");
+        assert!(runtime.editor.inherit_terminal_style);
+        assert!(runtime
+            .editor_appearance_fields()
+            .iter()
+            .all(|field| field.state == "inherit"));
+        assert!(runtime
+            .editor_terminal_fields()
+            .iter()
+            .all(|field| field.state == "inherit"));
+
+        // Custom: every field on the page becomes an explicit override seeded
+        // from the effective inherited value.
+        runtime.set_editor_inherit_terminal_style(false);
+        assert!(!runtime.editor.inherit_terminal_style);
+        assert!(runtime
+            .editor_appearance_fields()
+            .iter()
+            .all(|field| field.state == "explicit"));
+        assert!(runtime
+            .editor_terminal_fields()
+            .iter()
+            .all(|field| field.state == "explicit"));
+        runtime.save_editor_to_saved_session().expect("save custom");
+        let session = runtime
+            .config_document
+            .find_session(&session_id)
+            .expect("saved session")
+            .clone();
+        let terminal = session.terminal.expect("explicit terminal override");
+        assert!(terminal.color_scheme.is_some());
+        assert!(terminal.font_family.is_some());
+        assert!(terminal.font_size.is_some());
+
+        // Inherit again: nothing is written at the session level.
+        runtime
+            .load_selected_saved_session_into_editor()
+            .expect("reload");
+        runtime.set_editor_inherit_terminal_style(true);
+        assert!(runtime
+            .editor_appearance_fields()
+            .iter()
+            .all(|field| field.state == "inherit"));
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save inherit");
+        assert!(runtime
+            .config_document
+            .find_session(&session_id)
+            .expect("saved session")
+            .terminal
+            .is_none());
     }
 }

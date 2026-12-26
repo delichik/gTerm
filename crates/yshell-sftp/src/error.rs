@@ -17,6 +17,10 @@ pub enum SftpErrorKind {
     PermissionDenied,
     InvalidPath,
     TransferCancelled,
+    /// The user paused the transfer at a safe point; the worker unwinds and
+    /// parks the job (staging parts are kept for a resume from saved offset).
+    TransferPaused,
+    LocalIo,
     Backend,
 }
 

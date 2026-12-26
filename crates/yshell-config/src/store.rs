@@ -1,7 +1,8 @@
 //! TOML configuration persistence with damaged-file backup recovery.
 //!
-//! Global preferences live in `config.toml`. Saved sessions and key metadata
-//! live in sibling directories (`sessions/`, `keys/`) and are merged into the
+//! Global preferences live in `config.toml`. Saved sessions, keys, proxies,
+//! and Quick Connect history live in sibling files/directories (`sessions/`,
+//! `keys/`, `proxies/`, `quick_connect_history.toml`) and are merged into the
 //! in-memory [`ConfigDocument`] on load.
 
 use std::{
@@ -12,13 +13,19 @@ use std::{
 };
 
 use crate::keys::KeyCatalog;
-use crate::schema::{ConfigDocument, ConfigSchemaError, ConfigWarning};
+use crate::proxies::{ProxyCatalog, ProxyCatalogError, PROXIES_DIR_NAME};
+use crate::quick_connect::parse_quick_connect;
+use crate::schema::{
+    AuthProfile, ConfigDocument, ConfigSchemaError, ConfigWarning, FolderProfile, ProxyProfile,
+    QuickConnectEntry,
+};
 use crate::sessions::SessionTreeStore;
 use serde::{Deserialize, Serialize};
 use yshell_ssh::{normalize_host_key_fingerprint, HostKeyFingerprint, KnownHosts};
 
 const CONFIG_FILE_NAME: &str = "config.toml";
 const KNOWN_HOSTS_FILE_NAME: &str = "known_hosts.toml";
+const QUICK_CONNECT_HISTORY_FILE_NAME: &str = "quick_connect_history.toml";
 
 /// File-backed configuration store rooted at the YShell config directory.
 #[derive(Debug, Clone)]
@@ -70,6 +77,18 @@ impl ConfigStore {
         self.root.join(crate::keys::KEYS_DIR_NAME)
     }
 
+    /// Directory that holds managed proxy profile files.
+    #[must_use]
+    pub fn proxies_dir(&self) -> PathBuf {
+        self.root.join(PROXIES_DIR_NAME)
+    }
+
+    /// File holding persisted Quick Connect history.
+    #[must_use]
+    pub fn quick_connect_history_file(&self) -> PathBuf {
+        self.root.join(QUICK_CONNECT_HISTORY_FILE_NAME)
+    }
+
     /// Session-tree helper rooted at this config directory.
     #[must_use]
     pub fn session_tree(&self) -> SessionTreeStore {
@@ -94,7 +113,8 @@ impl ConfigStore {
     ///
     /// Warnings cover invalid Quick Connect targets and invalid theme
     /// values that were dropped or cleared by [`ConfigDocument::sanitize`].
-    /// Session/key tree warnings are recorded as [`ConfigWarning::StorageNotice`].
+    /// Session/key/proxy/history storage notices are recorded as
+    /// [`ConfigWarning::StorageNotice`].
     pub fn load_or_recover_with_warnings(
         &self,
     ) -> Result<(LoadOutcome, Vec<ConfigWarning>), ConfigStoreError> {
@@ -139,8 +159,8 @@ impl ConfigStore {
         }
     }
 
-    /// Saves global preferences atomically. Session folders and keys are not
-    /// written here — use [`SessionTreeStore`] / [`KeyCatalog`].
+    /// Saves global preferences atomically. Session folders, keys, proxies, and
+    /// Quick Connect history are written to their own stores.
     pub fn save(&self, document: &ConfigDocument) -> Result<(), ConfigStoreError> {
         fs::create_dir_all(&self.root)?;
         let path = self.config_file();
@@ -151,20 +171,56 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Saves globals plus the full session tree and key catalog (tests/fixtures).
+    /// Persists the full managed proxy map into `{config_dir}/proxies/*.toml`.
+    pub fn save_proxies(
+        &self,
+        proxies: &BTreeMap<String, ProxyProfile>,
+    ) -> Result<(), ConfigStoreError> {
+        let mut catalog = ProxyCatalog::new(self.proxies_dir());
+        catalog.replace_from_map(proxies.clone());
+        catalog.write_all().map_err(ConfigStoreError::ProxyCatalog)
+    }
+
+    /// Persists Quick Connect history into `{config_dir}/quick_connect_history.toml`.
+    pub fn save_quick_connect_history(
+        &self,
+        history: &[QuickConnectEntry],
+    ) -> Result<(), ConfigStoreError> {
+        fs::create_dir_all(&self.root)?;
+        let path = self.quick_connect_history_file();
+        let tmp_path = path.with_extension("toml.tmp");
+        let doc = QuickConnectHistoryFile {
+            history: history.to_vec(),
+        };
+        let toml = toml::to_string_pretty(&doc)?;
+        fs::write(&tmp_path, toml)?;
+        fs::rename(tmp_path, path)?;
+        Ok(())
+    }
+
+    /// Saves globals plus the session tree, keys, proxies, and Quick Connect history (tests/fixtures).
     pub fn save_all(&self, document: &ConfigDocument) -> Result<(), ConfigStoreError> {
         self.save(document)?;
+        let mut folders = document.folders.clone();
+        if !document.auth_profiles.is_empty() {
+            inline_auth_profiles_into_tree(&mut folders, &document.auth_profiles);
+        }
         self.session_tree()
-            .write_tree(&document.folders)
+            .write_tree(&folders)
             .map_err(ConfigStoreError::SessionTree)?;
         let mut catalog = KeyCatalog::new(self.keys_dir());
         catalog.replace_from_vec(document.keys.clone());
         catalog.write_all().map_err(ConfigStoreError::KeyCatalog)?;
+        self.save_proxies(&document.proxy_profiles)?;
+        if !document.quick_connect.history.is_empty() || self.quick_connect_history_file().exists()
+        {
+            self.save_quick_connect_history(&document.quick_connect.history)?;
+        }
         Ok(())
     }
 
-    /// Merges `sessions/` and `keys/` into `document`, migrating legacy inline
-    /// `folders` / `keys` from `config.toml` when the on-disk trees are empty.
+    /// Merges `sessions/`, `keys/`, `proxies/`, and `quick_connect_history.toml`
+    /// into `document`, migrating legacy inline data from `config.toml`.
     fn attach_external_stores(
         &self,
         document: &mut ConfigDocument,
@@ -203,6 +259,22 @@ impl ConfigStore {
             }
         }
 
+        // Migrate legacy `[auth_profiles.*]` from config.toml into each session/folder TOML.
+        let legacy_auth_profiles = std::mem::take(&mut document.auth_profiles);
+        if !legacy_auth_profiles.is_empty() {
+            let auth_migrated =
+                inline_auth_profiles_into_tree(&mut document.folders, &legacy_auth_profiles);
+            if auth_migrated {
+                session_store
+                    .write_tree(&document.folders)
+                    .map_err(ConfigStoreError::SessionTree)?;
+            }
+            migrated = true;
+            warnings.push(ConfigWarning::StorageNotice {
+                message: "migrated inline auth profiles from config.toml into sessions/".to_owned(),
+            });
+        }
+
         let (mut key_catalog, key_notices) = KeyCatalog::load(&self.root);
         for notice in key_notices {
             warnings.push(ConfigWarning::StorageNotice { message: notice });
@@ -230,11 +302,100 @@ impl ConfigStore {
             }
         }
 
+        let (proxy_catalog, proxy_notices) = ProxyCatalog::load(&self.root);
+        for notice in proxy_notices {
+            warnings.push(ConfigWarning::StorageNotice { message: notice });
+        }
+        let disk_proxies = proxy_catalog.into_map();
+        let legacy_proxies = std::mem::take(&mut document.proxy_profiles);
+        if disk_proxies.is_empty() && !legacy_proxies.is_empty() {
+            self.save_proxies(&legacy_proxies)?;
+            document.proxy_profiles = legacy_proxies;
+            migrated = true;
+            warnings.push(ConfigWarning::StorageNotice {
+                message: "migrated inline proxy profiles from config.toml into proxies/".to_owned(),
+            });
+        } else {
+            document.proxy_profiles = disk_proxies;
+            if !legacy_proxies.is_empty() {
+                migrated = true;
+                warnings.push(ConfigWarning::StorageNotice {
+                    message: "dropped legacy inline proxy profiles from config.toml because proxies/ already exists".to_owned(),
+                });
+            }
+        }
+
+        let (disk_history, history_warnings) = self.load_quick_connect_history();
+        warnings.extend(history_warnings);
+        let legacy_history = std::mem::take(&mut document.quick_connect.history);
+        match disk_history {
+            None if !legacy_history.is_empty() => {
+                self.save_quick_connect_history(&legacy_history)?;
+                document.quick_connect.history = legacy_history;
+                migrated = true;
+                warnings.push(ConfigWarning::StorageNotice {
+                    message: "migrated quick_connect.history from config.toml into quick_connect_history.toml".to_owned(),
+                });
+            }
+            Some(history) => {
+                document.quick_connect.history = history;
+                if !legacy_history.is_empty() {
+                    migrated = true;
+                    warnings.push(ConfigWarning::StorageNotice {
+                        message: "dropped legacy inline quick_connect.history from config.toml because quick_connect_history.toml already exists".to_owned(),
+                    });
+                }
+            }
+            None => {}
+        }
+
         if migrated {
-            // Rewrite config.toml without folders/keys.
+            // Rewrite config.toml without externalized sections.
             self.save(document)?;
         }
         Ok(())
+    }
+
+    fn load_quick_connect_history(&self) -> (Option<Vec<QuickConnectEntry>>, Vec<ConfigWarning>) {
+        let path = self.quick_connect_history_file();
+        if !path.exists() {
+            return (None, Vec::new());
+        }
+        let mut warnings = Vec::new();
+        let input = match fs::read_to_string(&path) {
+            Ok(input) => input,
+            Err(error) => {
+                warnings.push(ConfigWarning::StorageNotice {
+                    message: format!("failed to read {}: {error}", path.display()),
+                });
+                return (Some(Vec::new()), warnings);
+            }
+        };
+        let mut parsed: QuickConnectHistoryFile = match toml::from_str(&input) {
+            Ok(doc) => doc,
+            Err(error) => {
+                warnings.push(ConfigWarning::StorageNotice {
+                    message: format!("failed to parse {}: {error}", path.display()),
+                });
+                return (Some(Vec::new()), warnings);
+            }
+        };
+        parsed
+            .history
+            .retain_mut(|entry| match parse_quick_connect(&entry.target) {
+                Ok(target) => {
+                    entry.target = target.canonical();
+                    true
+                }
+                Err(error) => {
+                    warnings.push(ConfigWarning::InvalidQuickConnectTarget {
+                        target: std::mem::take(&mut entry.target),
+                        error,
+                    });
+                    false
+                }
+            });
+        (Some(parsed.history), warnings)
     }
 
     pub fn load_known_hosts(&self) -> Result<KnownHosts, ConfigStoreError> {
@@ -288,6 +449,45 @@ impl ConfigStore {
     }
 }
 
+fn inline_auth_profiles_into_tree(
+    folders: &mut [FolderProfile],
+    auth_profiles: &BTreeMap<String, AuthProfile>,
+) -> bool {
+    let mut changed = false;
+    for folder in folders {
+        if folder.auth.is_none() {
+            if let Some(auth_id) = folder.auth_profile_id.as_deref() {
+                if let Some(profile) = auth_profiles.get(auth_id) {
+                    folder.auth = Some(profile.clone());
+                    folder.auth_profile_id = None;
+                    changed = true;
+                }
+            }
+        }
+        for session in &mut folder.sessions {
+            if session.auth.is_none() {
+                if let Some(auth_id) = session.auth_profile_id.as_deref() {
+                    if let Some(profile) = auth_profiles.get(auth_id) {
+                        session.auth = Some(profile.clone());
+                        session.auth_profile_id = None;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if inline_auth_profiles_into_tree(&mut folder.folders, auth_profiles) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct QuickConnectHistoryFile {
+    #[serde(default)]
+    history: Vec<QuickConnectEntry>,
+}
+
 /// Persistence errors.
 #[derive(Debug)]
 pub enum ConfigStoreError {
@@ -297,6 +497,7 @@ pub enum ConfigStoreError {
     Serialize(toml::ser::Error),
     SessionTree(crate::sessions::SessionTreeError),
     KeyCatalog(crate::keys::KeyCatalogError),
+    ProxyCatalog(ProxyCatalogError),
 }
 
 impl std::fmt::Display for ConfigStoreError {
@@ -308,6 +509,7 @@ impl std::fmt::Display for ConfigStoreError {
             Self::Serialize(error) => write!(f, "configuration serialization error: {error}"),
             Self::SessionTree(error) => write!(f, "session tree error: {error}"),
             Self::KeyCatalog(error) => write!(f, "key catalog error: {error}"),
+            Self::ProxyCatalog(error) => write!(f, "proxy catalog error: {error}"),
         }
     }
 }
@@ -555,7 +757,132 @@ secret_ref = "local://yshell/keys/key-1/material"
             fingerprint: String::new(),
             public_key: String::new(),
             secret_ref: String::new(),
+            passphrase_secret_ref: None,
             comment: None,
         };
+    }
+
+    #[test]
+    fn migrates_legacy_auth_proxies_history_and_drops_tunnel_from_config() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::new(temp.path());
+        fs::create_dir_all(temp.path()).expect("mkdir");
+        fs::write(
+            store.config_file(),
+            r#"
+schema_version = 2
+
+[quick_connect]
+enabled = true
+limit = 15
+
+[[quick_connect.history]]
+target = "ops@bastion.example.test:2222"
+last_used_at = 1725000000
+use_count = 4
+
+[auth_profiles.auth-folder]
+id = "auth-folder"
+name = "Folder Agent"
+[auth_profiles.auth-folder.method]
+type = "agent"
+
+[auth_profiles.auth-web]
+id = "auth-web"
+name = "Web Password"
+[auth_profiles.auth-web.method]
+type = "password"
+secret_key = "local://yshell/auth-web/password"
+
+[proxy_profiles.proxy-1]
+id = "proxy-1"
+name = "Corp HTTP"
+protocol = "http_connect"
+host = "proxy.example.test"
+port = 8080
+
+[tunnel]
+[[tunnel.forwards]]
+name = "legacy"
+enabled = true
+kind = "local"
+bind_host = "127.0.0.1"
+bind_port = 8080
+target_host = "db.internal"
+target_port = 5432
+
+[[folders]]
+id = "folder-prod"
+name = "Prod"
+auth_profile_id = "auth-folder"
+
+[[folders.sessions]]
+id = "saved-web"
+name = "web"
+host = "web.example.test"
+auth_profile_id = "auth-web"
+"#,
+        )
+        .expect("write legacy config");
+
+        let (outcome, warnings) = store.load_or_recover_with_warnings().expect("load+migrate");
+        assert!(outcome.recovered_from_backup.is_none());
+        assert!(warnings.iter().any(|warning| {
+            matches!(warning, ConfigWarning::StorageNotice { message } if message.contains("migrated"))
+        }));
+
+        let folder = &outcome.document.folders[0];
+        assert!(folder.auth_profile_id.is_none());
+        assert_eq!(
+            folder.auth.as_ref().expect("folder inline auth").name,
+            "Folder Agent"
+        );
+        let session = &folder.sessions[0];
+        assert!(session.auth_profile_id.is_none());
+        assert_eq!(
+            session.auth.as_ref().expect("session inline auth").name,
+            "Web Password"
+        );
+        assert_eq!(outcome.document.proxy_profiles.len(), 1);
+        assert_eq!(
+            outcome
+                .document
+                .proxy_profiles
+                .get("proxy-1")
+                .expect("proxy")
+                .host,
+            "proxy.example.test"
+        );
+        assert_eq!(outcome.document.quick_connect.history.len(), 1);
+        assert_eq!(
+            outcome.document.quick_connect.history[0].target,
+            "ops@bastion.example.test:2222"
+        );
+        assert!(store.quick_connect_history_file().exists());
+        assert!(store.proxies_dir().join("Corp HTTP.toml").exists());
+
+        let rewritten = fs::read_to_string(store.config_file()).expect("rewritten");
+        assert!(!rewritten.contains("auth_profiles"), "{rewritten}");
+        assert!(!rewritten.contains("proxy_profiles"), "{rewritten}");
+        assert!(!rewritten.contains("history"), "{rewritten}");
+        assert!(!rewritten.contains("[tunnel]"), "{rewritten}");
+
+        let reloaded = store.load_or_recover().expect("reload");
+        assert_eq!(
+            reloaded.document.folders[0].sessions[0]
+                .auth
+                .as_ref()
+                .expect("reloaded session auth")
+                .name,
+            "Web Password"
+        );
+        assert_eq!(
+            reloaded.document.proxy_profiles.get("proxy-1"),
+            outcome.document.proxy_profiles.get("proxy-1")
+        );
+        assert_eq!(
+            reloaded.document.quick_connect.history,
+            outcome.document.quick_connect.history
+        );
     }
 }

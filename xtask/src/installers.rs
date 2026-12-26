@@ -125,7 +125,7 @@ pub struct InstallerContext<'a> {
     pub work_dir: &'a Path,
     /// Host entry executable (`gterm`; headless, spawns the GUI Shell child).
     pub binary: &'a Path,
-    /// Thin role executables shipped beside [`Self::binary`] (GUI Shell /
+    /// Thin role executables shipped beside [`Self::binary`] (GPUI Shell /
     /// SessionWorker / MCP daemon).
     pub role_binaries: &'a [PathBuf],
     pub version: &'a str,
@@ -139,7 +139,7 @@ pub struct InstallerContext<'a> {
 impl InstallerContext<'_> {
     /// Resolve the role executables as absolute paths for a packaging template.
     fn role_binary_paths(&self) -> Result<[String; 3]> {
-        let [shell, worker, daemon] = self.role_binaries else {
+        let [gpui_shell, worker, daemon] = self.role_binaries else {
             bail!(
                 "expected {} role binaries next to {}",
                 crate::dist::ROLE_BINARY_NAMES.len(),
@@ -147,7 +147,7 @@ impl InstallerContext<'_> {
             );
         };
         Ok([
-            absolute_path(shell)?,
+            absolute_path(gpui_shell)?,
             absolute_path(worker)?,
             absolute_path(daemon)?,
         ])
@@ -216,8 +216,7 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
     let template = ctx.root.join("packaging/windows/gterm.wxs");
     let version = msi_version(ctx.version);
     let binary_path = absolute_path(ctx.binary)?;
-    let [shell_bin, worker_bin, daemon_bin] = ctx.role_binary_paths()?;
-    let readme = absolute_path(&ctx.root.join("README.md"))?;
+    let [gpui_shell_bin, worker_bin, daemon_bin] = ctx.role_binary_paths()?;
     let license = absolute_path(&ctx.root.join("LICENSE"))?;
     let license_rtf = absolute_path(&license_rtf_path)?;
     let fonts = absolute_path(&fonts_dir)?;
@@ -228,10 +227,9 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         &[
             ("@VERSION@", version.as_str()),
             ("@BINARY@", binary_path.as_str()),
-            ("@SHELL_BIN@", shell_bin.as_str()),
+            ("@GPUI_SHELL_BIN@", gpui_shell_bin.as_str()),
             ("@SESSION_WORKER_BIN@", worker_bin.as_str()),
             ("@MCP_DAEMON_BIN@", daemon_bin.as_str()),
-            ("@README@", readme.as_str()),
             ("@LICENSE@", license.as_str()),
             ("@LICENSE_RTF@", license_rtf.as_str()),
             ("@FONTS_DIR@", fonts.as_str()),
@@ -258,6 +256,8 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         "-nologo",
         "-ext",
         "WixUIExtension",
+        "-ext",
+        "WixUtilExtension",
         "-cultures:en-us",
         "-out",
     ])
@@ -290,7 +290,8 @@ fn dmg(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         fs::create_dir_all(&resources_dir)?;
 
         copy_file(ctx.binary, &macos_dir.join("gterm"), true)?;
-        // The Host entry (`gterm`) spawns these role executables as siblings.
+        // The Host entry (`gterm`) spawns these role executables as siblings
+        // (GPUI Shell, worker and MCP daemon).
         let mut staged_helpers = Vec::with_capacity(ctx.role_binaries.len());
         for role in ctx.role_binaries {
             let name = role
@@ -726,12 +727,16 @@ mod tests {
         let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
             .expect("read packaging/windows/gterm.wxs");
         assert!(
-            wxs.contains("@FONTS_DIR@"),
-            "MSI template must take a staged fonts directory"
+            !wxs.contains("Directory Id=\"FontsFolder\""),
+            "MSI must not use reserved Windows Installer property FontsFolder (redirects to %SystemRoot%\\Fonts)"
         );
         assert!(
-            wxs.contains("Name=\"fonts\""),
-            "MSI must install fonts next to the exe (resolve_fonts_dir)"
+            wxs.contains("Directory Id=\"GTermFontsFolder\" Name=\"fonts\""),
+            "MSI must install fonts into INSTALLFOLDER\\fonts\\ (resolve_fonts_dir)"
+        );
+        assert!(
+            wxs.contains("@FONTS_DIR@"),
+            "MSI template must take a staged fonts directory"
         );
         assert!(
             wxs.contains("ComponentRef Id=\"GTermFonts\""),
@@ -740,6 +745,115 @@ mod tests {
         assert!(
             wxs.contains("DejaVuSansMono.ttf"),
             "MSI must package the primary DejaVu face"
+        );
+        assert!(
+            wxs.contains("NotoSansMonoCJKsc-GB2312-Subset.otf"),
+            "MSI must package the bundled CJK fallback face"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_replaces_same_version_dev_builds() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+        assert!(
+            wxs.contains("AllowSameVersionUpgrades=\"yes\""),
+            "dev MSIs all use ProductVersion 0.0.0; without same-version upgrades Windows Installer keeps the old gterm.exe"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_excludes_repository_readme_and_keeps_license() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+        assert!(
+            !wxs.contains("@README@") && !wxs.contains("README.md") && !wxs.contains("GTermReadme"),
+            "MSI must not install the repository README.md into the application folder"
+        );
+        assert!(
+            wxs.contains("@LICENSE@") && wxs.contains("ComponentRef Id=\"GTermLicense\""),
+            "MSI must still ship the LICENSE file"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_supports_install_dir_and_basic_setup_options() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+        assert!(
+            !wxs.contains("WixUI_Minimal"),
+            "MSI must not use WixUI_Minimal, which hides install directory and option selection"
+        );
+        assert!(
+            wxs.contains("Property Id=\"WIXUI_INSTALLDIR\" Value=\"INSTALLFOLDER\""),
+            "MSI must allow selecting INSTALLFOLDER"
+        );
+        assert!(
+            wxs.contains("Dialog Id=\"GTermOptionsDlg\"")
+                && wxs.contains("DesktopShortcutCheckBox")
+                && wxs.contains("StartMenuShortcutCheckBox")
+                && wxs.contains("AddToPathCheckBox"),
+            "MSI must offer an options page for desktop/start-menu shortcuts and PATH"
+        );
+        for property in [
+            "INSTALLFOLDER",
+            "INSTALLDESKTOPSHORTCUT",
+            "INSTALLSTARTMENUSHORTCUT",
+            "ADDTOPATH",
+        ] {
+            let marker = format!("Property Id=\"{property}\"");
+            let line = wxs
+                .lines()
+                .find(|line| line.contains(&marker))
+                .unwrap_or_else(|| panic!("MSI must declare {property}"));
+            assert!(
+                line.contains("Secure=\"yes\""),
+                "{property} must be Secure=\"yes\" so UAC elevation preserves UI selections"
+            );
+        }
+        for component in ["GTermDesktopShortcut", "GTermShortcut", "GTermAddToPath"] {
+            assert!(
+                wxs.contains(&format!("Component Id=\"{component}\"")),
+                "MSI must define {component}"
+            );
+            assert!(
+                wxs.contains(&format!("ComponentRef Id=\"{component}\"")),
+                "MSI feature must reference {component}"
+            );
+        }
+        assert!(
+            wxs.contains("Directory Id=\"DesktopFolder\"")
+                && wxs.contains("Id=\"DesktopShortcut\""),
+            "MSI must support creating a Desktop shortcut"
+        );
+        assert!(
+            wxs.contains("WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT")
+                && wxs.contains("DllEntry=\"WixShellExec\""),
+            "MSI ExitDialog must offer launching gTerm on finish"
+        );
+
+        let rendered = render_template(
+            &root.join("packaging/windows/gterm.wxs"),
+            &[
+                ("@VERSION@", "0.1.0"),
+                ("@BINARY@", r"C:\build\gterm.exe"),
+                ("@GPUI_SHELL_BIN@", r"C:\build\gterm-ui-gpui.exe"),
+                ("@SESSION_WORKER_BIN@", r"C:\build\gterm-session-worker.exe"),
+                ("@MCP_DAEMON_BIN@", r"C:\build\gterm-mcp-daemon.exe"),
+                ("@LICENSE@", r"C:\build\LICENSE"),
+                ("@LICENSE_RTF@", r"C:\build\license.rtf"),
+                ("@FONTS_DIR@", r"C:\build\fonts"),
+                ("@THEMES_DIR@", r"C:\build\themes"),
+                ("@ICON@", r"C:\build\gterm.ico"),
+            ],
+        )
+        .expect("render gterm.wxs template");
+        assert!(
+            !rendered.contains('@'),
+            "rendered gterm.wxs must not leave unresolved @PLACEHOLDER@ markers"
         );
     }
 
@@ -780,7 +894,7 @@ mod tests {
             "MSI template must configure the gterm.exe icon and shortcut"
         );
         for (placeholder, component) in [
-            ("@SHELL_BIN@", "GTermUiExecutable"),
+            ("@GPUI_SHELL_BIN@", "GTermUiGpuiExecutable"),
             ("@SESSION_WORKER_BIN@", "GTermSessionWorkerExecutable"),
             ("@MCP_DAEMON_BIN@", "GTermMcpDaemonExecutable"),
         ] {
@@ -801,6 +915,13 @@ mod tests {
             !wxs.contains("@HOST_BIN@") && !wxs.contains("GTermHostExecutable"),
             "gterm.exe is the Host entry; there is no separate gterm-host binary"
         );
+        assert!(
+            !wxs.contains("@SHELL_BIN@")
+                && !wxs.contains("GTermUiExecutable")
+                && !wxs.contains("GTermUiExe\"")
+                && !wxs.contains("gterm-ui.exe"),
+            "MSI must not ship the legacy Slint Shell"
+        );
     }
 
     #[test]
@@ -818,6 +939,88 @@ mod tests {
         assert!(
             portable.contains("xattr -dr com.apple.quarantine"),
             "PORTABLE.txt must document recursive quarantine removal for all role binaries"
+        );
+    }
+
+    #[test]
+    fn linux_packages_and_portable_docs_ship_gpui_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let spec = fs::read_to_string(root.join("packaging/linux/gterm.spec.in"))
+            .expect("read packaging/linux/gterm.spec.in");
+        for binary in [
+            "gterm",
+            "gterm-ui-gpui",
+            "gterm-session-worker",
+            "gterm-mcp-daemon",
+        ] {
+            assert!(
+                spec.contains(&format!("%{{buildroot}}/usr/bin/{binary}")),
+                "RPM spec %install must install {binary}"
+            );
+            assert!(
+                spec.lines()
+                    .any(|line| line.trim() == format!("/usr/bin/{binary}")),
+                "RPM spec %files must own /usr/bin/{binary}"
+            );
+        }
+        assert!(
+            !spec.contains("%{buildroot}/usr/bin/gterm-ui %")
+                && !spec.lines().any(|line| line.trim() == "/usr/bin/gterm-ui"),
+            "RPM spec must not install or own the legacy Slint Shell"
+        );
+
+        let manifest = fs::read_to_string(root.join("crates/yshell-app/Cargo.toml"))
+            .expect("read crates/yshell-app/Cargo.toml");
+        assert!(
+            manifest.contains("[\"target/release/gterm-ui-gpui\", \"usr/bin/\", \"755\"]"),
+            "cargo-deb assets must include gterm-ui-gpui"
+        );
+        assert!(
+            !manifest.contains("[\"target/release/gterm-ui\", \"usr/bin/\", \"755\"]"),
+            "cargo-deb assets must not include the legacy Slint Shell"
+        );
+
+        let portable = fs::read_to_string(root.join("packaging/PORTABLE.txt"))
+            .expect("read packaging/PORTABLE.txt");
+        assert!(portable.contains("gterm-ui-gpui*"));
+        assert!(
+            !portable.contains("gterm-ui*"),
+            "PORTABLE.txt must not document the legacy Slint Shell"
+        );
+    }
+
+    #[test]
+    fn gpui_shell_is_a_windows_gui_binary_with_icon_and_version_resources() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let main = fs::read_to_string(root.join("crates/yshell-gpui/src/main.rs"))
+            .expect("read crates/yshell-gpui/src/main.rs");
+        assert!(
+            main.contains("windows_subsystem = \"windows\""),
+            "gterm-ui-gpui must use the Windows GUI subsystem so no console window appears"
+        );
+
+        let build = fs::read_to_string(root.join("crates/yshell-gpui/build.rs"))
+            .expect("read crates/yshell-gpui/build.rs");
+        for needle in [
+            "winresource::WindowsResource::new()",
+            "gterm.ico",
+            "compile_for(\"gterm-ui-gpui\")",
+        ] {
+            assert!(
+                build.contains(needle),
+                "GPUI build.rs must embed the Windows resources ({needle})"
+            );
+        }
+        assert!(
+            root.join("assets/icons/gterm.ico").is_file(),
+            "the icon embedded as resource ID 1 must exist"
+        );
+
+        let manifest = fs::read_to_string(root.join("crates/yshell-gpui/Cargo.toml"))
+            .expect("read crates/yshell-gpui/Cargo.toml");
+        assert!(
+            manifest.contains("winresource"),
+            "yshell-gpui must declare the winresource build-dependency"
         );
     }
 }

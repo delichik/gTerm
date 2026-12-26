@@ -109,7 +109,7 @@ export component HostKeyDialog inherits Rectangle {
                                 }
 
                                 if !root.is-changed : Text {
-                                    text: @tr("Compare the fingerprint with a trusted source, then trust once or save it for next time.");
+                                    text: @tr("Compare the fingerprint with a trusted source before trusting.");
                                     color: Theme.text-tertiary;
                                     font-size: Theme.font-caption;
                                     wrap: word-wrap;
@@ -119,7 +119,7 @@ export component HostKeyDialog inherits Rectangle {
 
                         if root.is-changed : WinInfoBar {
                             severity: "error";
-                            text: @tr("The presented key does not match the stored key. This may indicate a man-in-the-middle attack. Replace and Trust will overwrite the stored key; do so only if you verified the new key elsewhere.");
+                            text: @tr("Key mismatch: possible man-in-the-middle attack. Only Replace and Trust if you verified the new key elsewhere; it overwrites the stored key.");
                         }
 
                         // Facts to verify

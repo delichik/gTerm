@@ -2,14 +2,16 @@
 
 use std::sync::mpsc;
 
+use base64::Engine as _;
 use yshell_config::McpListenMode;
 use yshell_core::{CommandDispatcher, SessionCommand, SessionState};
 use yshell_mcp::{
-    ConnectedSessionInfo, IpcErrorBody, IpcRequest, IpcResponse, IpcResult, OutputMode,
-    SavedSessionInfo, MCP_BOUNDARIES_TEXT, MCP_HOST_CONFIG_SNIPPET, METHOD_CONNECT_SAVED,
+    mcp_host_config_snippet, ConnectedSessionInfo, IpcErrorBody, IpcRequest, IpcResponse,
+    IpcResult, OutputMode, SavedSessionInfo, MCP_BOUNDARIES_TEXT, METHOD_CONNECT_SAVED,
     METHOD_DISCONNECT_SESSION, METHOD_DUPLICATE_SESSION, METHOD_GET_MCP_INFO, METHOD_GET_SESSION,
     METHOD_LIST_CONNECTED, METHOD_LIST_SAVED, METHOD_LIST_SESSIONS, METHOD_RELEASE_CONTROL,
-    METHOD_REQUEST_CONTROL, METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_SEND_KEY,
+    METHOD_REQUEST_CONTROL, METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_SCREENSHOT,
+    METHOD_SESSION_SCROLL, METHOD_SESSION_SEND_KEY, METHOD_SESSION_STATUS,
 };
 
 use crate::error::{AppError, AppResult};
@@ -199,6 +201,19 @@ impl AppRuntime {
             McpListenerStatus::Failed { message } => message.clone(),
             McpListenerStatus::Disabled => String::new(),
         }
+    }
+
+    /// Client-facing MCP Host config snippet for the endpoint configured in
+    /// Settings. Mirrors the configured listen host (`127.0.0.1` Local /
+    /// `0.0.0.0` LAN, exactly like [`Self::mcp_status_detail`]) and
+    /// `mcp_port`; it only renders display/client configuration and never
+    /// binds or changes the listener.
+    #[must_use]
+    pub fn mcp_host_config_text(&self) -> String {
+        mcp_host_config_snippet(
+            self.config_document.ui.mcp_listen.bind_host(),
+            self.config_document.ui.mcp_port,
+        )
     }
 
     #[must_use]
@@ -430,21 +445,30 @@ impl AppRuntime {
                 } else if let Some(sender) = sender {
                     let _ = sender.send(Err("control request was cancelled".to_owned()));
                 }
+                self.ui_dirty = true;
             }
             McpConsentDecision::Reject => {
-                self.mcp.phase = McpControlPhase::Idle;
-                if let Some(sender) = sender {
+                // Reject only resolves the pending consent dialog. A late /
+                // duplicate Reject (e.g. an Esc arriving after the same dialog
+                // was already accepted) must never drop control that is
+                // already held: only AwaitingConsent -> Idle is legal here.
+                if matches!(self.mcp.phase, McpControlPhase::AwaitingConsent { .. }) {
+                    self.mcp.phase = McpControlPhase::Idle;
+                    if let Some(sender) = sender {
+                        let _ = sender.send(Err("user denied AI control".to_owned()));
+                    }
+                    self.set_status_kind(
+                        "mcp-control-denied",
+                        "AI control request was denied.".to_owned(),
+                        String::new(),
+                        String::new(),
+                    );
+                    self.ui_dirty = true;
+                } else if let Some(sender) = sender {
                     let _ = sender.send(Err("user denied AI control".to_owned()));
                 }
-                self.set_status_kind(
-                    "mcp-control-denied",
-                    "AI control request was denied.".to_owned(),
-                    String::new(),
-                    String::new(),
-                );
             }
         }
-        self.ui_dirty = true;
     }
 
     /// Drop control when the MCP bridge for `client_id` disconnects.
@@ -528,7 +552,7 @@ impl AppRuntime {
                     status: self.mcp_status_text(),
                     control: self.mcp_control_state_label().to_owned(),
                     boundaries: MCP_BOUNDARIES_TEXT.to_owned(),
-                    host_config: MCP_HOST_CONFIG_SNIPPET.to_owned(),
+                    host_config: self.mcp_host_config_text(),
                 },
             ),
             METHOD_LIST_SAVED => match self.mcp_list_saved_sessions() {
@@ -557,6 +581,9 @@ impl AppRuntime {
             }
             METHOD_SESSION_INPUT => self.mcp_session_input_ipc(request),
             METHOD_SESSION_OUTPUT => self.mcp_session_output_ipc(request),
+            METHOD_SESSION_STATUS => self.mcp_session_status_ipc(request),
+            METHOD_SESSION_SCROLL => self.mcp_session_scroll_ipc(request),
+            METHOD_SESSION_SCREENSHOT => self.mcp_session_screenshot_ipc(request),
             METHOD_SESSION_SEND_KEY => self.mcp_session_send_key_ipc(request),
             METHOD_CONNECT_SAVED => self.mcp_connect_saved_ipc(request),
             METHOD_DISCONNECT_SESSION => self.mcp_disconnect_ipc(request),
@@ -643,6 +670,8 @@ impl AppRuntime {
             return None;
         }
         let session = self.sessions.get(&session_id)?;
+        let metrics = session.terminal_viewport_metrics();
+        let modes = session.terminal_grid.modes();
         Some(ConnectedSessionInfo {
             tab_id: tab.tab_id.clone(),
             session_id: session_id.clone(),
@@ -651,6 +680,18 @@ impl AppRuntime {
             connected: session.state == SessionState::Connected,
             kind: tab.kind.mode_text().to_owned(),
             blocker: self.mcp_blocker_for_session(&session_id, session.state),
+            columns: metrics.columns,
+            rows: metrics.rows,
+            cursor_column: session.terminal_grid.cursor_column,
+            cursor_row: session.terminal_grid.cursor_row,
+            cursor_visible: modes.cursor_visible,
+            cursor_in_viewport: session.cursor_in_viewport(),
+            top_line: metrics.top_absolute_row,
+            viewport_offset: metrics.viewport_offset,
+            scrollback_lines: session.terminal_grid.scrollback_len(),
+            total_lines: session.terminal_grid.total_lines(),
+            alternate_screen: modes.alternate_screen,
+            application_cursor: modes.application_cursor,
         })
     }
 
@@ -693,7 +734,15 @@ impl AppRuntime {
         })
     }
 
-    fn mcp_get_session_ipc(&self, request: IpcRequest) -> IpcResponse {
+    fn mcp_terminal_session_key(&self, tab_id: &str) -> Option<String> {
+        let tab = self.tabs.iter().find(|t| t.tab_id == tab_id)?;
+        if !matches!(tab.kind, tabs::TabKind::Terminal { .. }) {
+            return None;
+        }
+        tab.session_id().map(str::to_owned)
+    }
+
+    fn mcp_get_session_ipc(&mut self, request: IpcRequest) -> IpcResponse {
         let tab_id = request
             .params
             .get("tab_id")
@@ -706,6 +755,11 @@ impl AppRuntime {
                 "AI view of user-created connections is disabled in Settings → MCP",
             );
         }
+        if let Some(session_key) = self.mcp_terminal_session_key(tab_id) {
+            if let Some(session) = self.sessions.get_mut(&session_key) {
+                let _ = session.poll_shell_output();
+            }
+        }
         match self.mcp_connected_info_for_tab(tab_id) {
             Some(session) => IpcResponse::ok(request.id, IpcResult::SessionInfo { session }),
             None => IpcResponse::err(
@@ -714,6 +768,206 @@ impl AppRuntime {
                 format!("terminal tab `{tab_id}` was not found"),
             ),
         }
+    }
+
+    fn mcp_session_status_ipc(&mut self, request: IpcRequest) -> IpcResponse {
+        self.mcp_get_session_ipc(request)
+    }
+
+    fn mcp_session_scroll_ipc(&mut self, request: IpcRequest) -> IpcResponse {
+        if let Err(error) = self.mcp_require_control(&request.client_id) {
+            return IpcResponse::err(request.id, error.code, error.message);
+        }
+        let tab_id = request
+            .params
+            .get("tab_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        if !self.mcp_allow_view_tab(&tab_id) {
+            return IpcResponse::err(
+                request.id,
+                "user_connection_denied",
+                "AI view of user-created connections is disabled in Settings → MCP",
+            );
+        }
+        let Some(session_key) = self.mcp_terminal_session_key(&tab_id) else {
+            return IpcResponse::err(
+                request.id,
+                "not_found",
+                format!("terminal tab `{tab_id}` was not found"),
+            );
+        };
+        let to_bottom = request
+            .params
+            .get("to_bottom")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let to_line = request.params.get("to_line").and_then(|v| v.as_u64());
+        let delta = request.params.get("delta").and_then(|v| v.as_i64());
+
+        let (changed, top_line, viewport_offset, scrollback_lines, total_lines, rows) = {
+            let Some(session) = self.sessions.get_mut(&session_key) else {
+                return IpcResponse::err(request.id, "not_found", "runtime session is missing");
+            };
+            let _ = session.poll_shell_output();
+            let changed = if to_bottom {
+                session.scroll_terminal_to_bottom()
+            } else if let Some(line) = to_line {
+                session.scroll_terminal_to_line(usize::try_from(line).unwrap_or(usize::MAX))
+            } else if let Some(delta) = delta {
+                let d = delta.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                session.scroll_terminal(d)
+            } else {
+                false
+            };
+            let metrics = session.terminal_viewport_metrics();
+            (
+                changed,
+                metrics.top_absolute_row,
+                metrics.viewport_offset,
+                session.terminal_grid.scrollback_len(),
+                session.terminal_grid.total_lines(),
+                metrics.rows,
+            )
+        };
+        if changed {
+            self.mark_ui_dirty();
+        }
+        IpcResponse::ok(
+            request.id,
+            IpcResult::SessionScroll {
+                tab_id,
+                top_line,
+                viewport_offset,
+                scrollback_lines,
+                total_lines,
+                rows,
+            },
+        )
+    }
+
+    fn mcp_session_screenshot_ipc(&mut self, request: IpcRequest) -> IpcResponse {
+        if let Err(error) = self.mcp_require_control(&request.client_id) {
+            return IpcResponse::err(request.id, error.code, error.message);
+        }
+        let tab_id = request
+            .params
+            .get("tab_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        if !self.mcp_allow_view_tab(&tab_id) {
+            return IpcResponse::err(
+                request.id,
+                "user_connection_denied",
+                "AI view of user-created connections is disabled in Settings → MCP",
+            );
+        }
+        let format = request
+            .params
+            .get("format")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ansi");
+        if !matches!(format, "ansi" | "png") {
+            return IpcResponse::err(
+                request.id,
+                "invalid_format",
+                format!("unsupported screenshot format `{format}`"),
+            );
+        }
+        let Some(session_key) = self.mcp_terminal_session_key(&tab_id) else {
+            return IpcResponse::err(
+                request.id,
+                "not_found",
+                format!("terminal tab `{tab_id}` was not found"),
+            );
+        };
+        if let Some(session) = self.sessions.get_mut(&session_key) {
+            let _ = session.poll_shell_output();
+        }
+
+        let mut renderer = if format == "png" {
+            Some(self.mcp_screenshot_renderer.take().unwrap_or_default())
+        } else {
+            None
+        };
+
+        let response = {
+            let Some(session) = self.sessions.get(&session_key) else {
+                if let Some(r) = renderer {
+                    self.mcp_screenshot_renderer = Some(r);
+                }
+                return IpcResponse::err(request.id, "not_found", "runtime session is missing");
+            };
+            let modes = session.terminal_grid.modes();
+            let columns = session.terminal_grid.columns;
+            let rows = session.terminal_grid.rows;
+            let cursor_column = session.terminal_grid.cursor_column;
+            let cursor_row = session.terminal_grid.cursor_row;
+            let cursor_visible = modes.cursor_visible;
+            let alternate_screen = modes.alternate_screen;
+            let Some(snapshot) = session.terminal_render_snapshot() else {
+                if let Some(r) = renderer {
+                    self.mcp_screenshot_renderer = Some(r);
+                }
+                return IpcResponse::err(
+                    request.id,
+                    "screenshot_failed",
+                    "terminal viewport has zero dimensions",
+                );
+            };
+            let cursor_in_viewport = snapshot.cursor.is_some();
+            if format == "ansi" {
+                let text = yshell_terminal::snapshot_to_ansi(&snapshot);
+                IpcResponse::ok(
+                    request.id,
+                    IpcResult::SessionScreenshotText {
+                        tab_id,
+                        format: "ansi".to_owned(),
+                        text,
+                        columns,
+                        rows,
+                        cursor_column,
+                        cursor_row,
+                        cursor_visible,
+                        cursor_in_viewport,
+                        alternate_screen,
+                    },
+                )
+            } else {
+                let appearance = session.appearance();
+                let r = renderer.as_mut().expect("png renderer initialized");
+                r.set_font_size(appearance.font_size);
+                r.apply_appearance(appearance.palette, appearance.font.clone());
+                let frame = r.render(&snapshot);
+                let png_bytes =
+                    yshell_terminal::png::encode_rgba(frame.width, frame.height, &frame.rgba);
+                let data_base64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+                IpcResponse::ok(
+                    request.id,
+                    IpcResult::SessionScreenshotImage {
+                        tab_id,
+                        mime_type: "image/png".to_owned(),
+                        data_base64,
+                        width: frame.width,
+                        height: frame.height,
+                        columns,
+                        rows,
+                        cursor_column,
+                        cursor_row,
+                        cursor_visible,
+                        cursor_in_viewport,
+                        alternate_screen,
+                    },
+                )
+            }
+        };
+
+        if let Some(r) = renderer {
+            self.mcp_screenshot_renderer = Some(r);
+        }
+        response
     }
 
     fn mcp_session_input_ipc(&mut self, request: IpcRequest) -> IpcResponse {
@@ -822,7 +1076,7 @@ impl AppRuntime {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         let before: Vec<_> = self.tabs.iter().map(|t| t.tab_id.clone()).collect();
-        match self.open_saved_session(profile_id) {
+        match self.open_saved_session_in_new_tab(profile_id) {
             Ok(_) => {
                 let tab_id = self
                     .tabs
@@ -866,11 +1120,23 @@ impl AppRuntime {
             .get("tab_id")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
+        let close_tab = request
+            .params
+            .get("close_tab")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         if let Err(error) = self.mcp_allow_control_tab(tab_id) {
             return IpcResponse::err(request.id, error.code, error.message);
         }
+        let closed_window = self.window_of_tab(tab_id);
         match self.disconnect_tab_session(tab_id) {
-            Ok(_) => IpcResponse::ok(request.id, IpcResult::Ok),
+            Ok(_) => {
+                if close_tab {
+                    self.close_tab_immediate(tab_id);
+                    self.reopen_new_tab_if_window_emptied(closed_window);
+                }
+                IpcResponse::ok(request.id, IpcResult::Ok)
+            }
             Err(error) => IpcResponse::err(request.id, "disconnect_failed", error.to_string()),
         }
     }
@@ -940,7 +1206,15 @@ impl AppRuntime {
         if tab_id.is_empty() {
             return Err(AppError::new("tab_id is required"));
         }
-        let bytes = mcp_encode_key_spec(key)?;
+        let mode = self
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == tab_id)
+            .and_then(|tab| tab.session_id())
+            .and_then(|session_key| self.sessions.get(session_key))
+            .map(SessionRuntime::key_mode)
+            .unwrap_or_default();
+        let bytes = yshell_terminal::encode_named_key(key, mode).map_err(AppError::new)?;
         if bytes.is_empty() {
             return Err(AppError::new(format!("key `{key}` produced no input")));
         }
@@ -1032,33 +1306,46 @@ impl SessionRuntime {
         self.mcp_output_watermark = Some(self.absolute_cursor_line());
     }
 
+    fn active_content_line_end(&self) -> usize {
+        let total = self.terminal_grid.total_lines();
+        (0..total)
+            .rev()
+            .find(|&idx| {
+                self.terminal_grid
+                    .line_text_absolute(idx)
+                    .is_some_and(|line| !line.is_empty())
+            })
+            .map_or(0, |idx| idx + 1)
+    }
+
     #[must_use]
     pub fn mcp_output_text(&self, mode: OutputMode, n: Option<usize>) -> String {
         match mode {
-            OutputMode::Visible => self.visible_text(),
+            OutputMode::Visible => trim_trailing_empty_lines(self.visible_text()),
+            OutputMode::Viewport => trim_trailing_empty_lines(self.viewport_text()),
             OutputMode::LastLine => {
-                let total = self.terminal_grid.total_lines();
-                if total == 0 {
+                let active_end = self.active_content_line_end();
+                if active_end == 0 {
                     String::new()
                 } else {
                     self.terminal_grid
-                        .line_text_absolute(total - 1)
+                        .line_text_absolute(active_end - 1)
                         .unwrap_or_default()
                 }
             }
             OutputMode::LastN => {
                 let count = n.unwrap_or(20).max(1);
-                let total = self.terminal_grid.total_lines();
-                let start = total.saturating_sub(count);
-                (start..total)
+                let active_end = self.active_content_line_end();
+                let start = active_end.saturating_sub(count);
+                (start..active_end)
                     .filter_map(|idx| self.terminal_grid.line_text_absolute(idx))
                     .collect::<Vec<_>>()
                     .join("\n")
             }
             OutputMode::SinceInput => {
-                let total = self.terminal_grid.total_lines();
-                let start = self.mcp_output_watermark.unwrap_or(0).min(total);
-                (start..total)
+                let active_end = self.active_content_line_end();
+                let start = self.mcp_output_watermark.unwrap_or(0).min(active_end);
+                (start..active_end)
                     .filter_map(|idx| self.terminal_grid.line_text_absolute(idx))
                     .collect::<Vec<_>>()
                     .join("\n")
@@ -1067,56 +1354,12 @@ impl SessionRuntime {
     }
 }
 
-fn mcp_encode_key_spec(spec: &str) -> AppResult<Vec<u8>> {
-    let raw = spec.trim();
-    if raw.is_empty() {
-        return Err(AppError::new("key is required"));
+fn trim_trailing_empty_lines(text: String) -> String {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
     }
-    let lower = raw.to_ascii_lowercase();
-    let parts: Vec<&str> = lower
-        .split('+')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
-    if parts.is_empty() {
-        return Err(AppError::new("key is required"));
-    }
-    let mut ctrl = false;
-    let mut alt = false;
-    let mut shift = false;
-    let key = parts[parts.len() - 1];
-    for modifier in &parts[..parts.len() - 1] {
-        match *modifier {
-            "ctrl" | "control" => ctrl = true,
-            "alt" | "option" => alt = true,
-            "shift" => shift = true,
-            other => {
-                return Err(AppError::new(format!("unknown modifier `{other}`")));
-            }
-        }
-    }
-    let text = match key {
-        "enter" | "return" => "\n",
-        "tab" => "\t",
-        "escape" | "esc" => "\u{001b}",
-        "backspace" | "bs" => "\u{0008}",
-        "delete" | "del" => "\u{007f}",
-        "up" => "\u{F700}",
-        "down" => "\u{F701}",
-        "left" => "\u{F702}",
-        "right" => "\u{F703}",
-        "home" => "\u{F729}",
-        "end" => "\u{F72B}",
-        "pageup" | "page_up" => "\u{F72C}",
-        "pagedown" | "page_down" => "\u{F72D}",
-        other if other.chars().count() == 1 => other,
-        other => {
-            return Err(AppError::new(format!(
-                "unsupported key `{other}`; use enter/tab/escape/arrows or ctrl+c"
-            )));
-        }
-    };
-    Ok(yshell_terminal::encode_key(text, ctrl, alt, shift, false))
+    lines.join("\n")
 }
 
 fn session_state_id(state: SessionState) -> &'static str {
@@ -1211,6 +1454,133 @@ mod tests {
     }
 
     #[test]
+    fn request_control_waits_for_consent_and_accept_grants_it() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+        // Without auto-approve the worker must stay blocked until the user
+        // answers: the Host projects the pending dialog and no control lock.
+        assert!(runtime.mcp.consent_visible());
+        assert!(!runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp.controlling_client_id(), Some("client-a"));
+        assert_eq!(runtime.mcp_status_kind(), "awaiting-consent");
+        let projection = runtime.projection();
+        assert!(projection.mcp_consent_visible);
+        assert!(!projection.mcp_controlling);
+
+        runtime.resolve_mcp_consent(McpConsentDecision::Accept {
+            dont_ask_again: false,
+        });
+        rx.try_recv()
+            .expect("request_control reply is sent on consent")
+            .expect("control granted");
+        assert!(!runtime.mcp.consent_visible());
+        assert!(runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp_status_kind(), "controlling");
+        assert_eq!(runtime.mcp_control_state_label(), "controlling");
+        let projection = runtime.projection();
+        assert!(!projection.mcp_consent_visible);
+        assert!(projection.mcp_controlling);
+        // The default "Don't ask again" is unchecked, so the preference is not
+        // silently persisted by granting once.
+        assert!(!runtime.config_document.ui.mcp_auto_approve_control);
+    }
+
+    #[test]
+    fn reject_consent_clears_lock_and_allows_a_new_request() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+        runtime.resolve_mcp_consent(McpConsentDecision::Reject);
+        let error = rx
+            .try_recv()
+            .expect("request_control reply is sent on rejection")
+            .expect_err("rejected");
+        assert!(error.contains("denied"));
+        assert!(!runtime.mcp.consent_visible());
+        assert!(!runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp_control_state_label(), "idle");
+        let projection = runtime.projection();
+        assert!(!projection.mcp_consent_visible);
+        assert!(!projection.mcp_controlling);
+
+        // A second request starts a fresh consent dialog (still safe default).
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-b".into(), tx);
+        assert!(runtime.mcp.consent_visible());
+        runtime.resolve_mcp_consent(McpConsentDecision::Accept {
+            dont_ask_again: true,
+        });
+        rx.try_recv().expect("second reply").expect("granted");
+        assert!(runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp.controlling_client_id(), Some("client-b"));
+        assert!(runtime.config_document.ui.mcp_auto_approve_control);
+    }
+
+    #[test]
+    fn dispatch_resolve_mcp_consent_reaches_host_state_machine() {
+        use crate::host::runtime_dispatch::dispatch;
+
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+
+        // Reject through the exact Host UiCall the GPUI dialog emits.
+        let rejected = dispatch(
+            &mut runtime,
+            "resolve_mcp_consent",
+            serde_json::json!([false, false]),
+        )
+        .expect("reject dispatch");
+        assert_eq!(rejected["mcp_consent_visible"], serde_json::json!(false));
+        assert_eq!(rejected["mcp_controlling"], serde_json::json!(false));
+        rx.try_recv().expect("reply").expect_err("rejected");
+        assert!(!runtime.mcp.consent_visible());
+
+        // Accept through the same call: Host projection flips to controlling.
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-b".into(), tx);
+        let accepted = dispatch(
+            &mut runtime,
+            "resolve_mcp_consent",
+            serde_json::json!([true, false]),
+        )
+        .expect("accept dispatch");
+        assert_eq!(accepted["mcp_consent_visible"], serde_json::json!(false));
+        assert_eq!(accepted["mcp_controlling"], serde_json::json!(true));
+        rx.try_recv().expect("reply").expect("granted");
+        assert!(runtime.mcp.is_controlling());
+    }
+
+    #[test]
+    fn stale_reject_does_not_drop_control_already_granted() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        runtime.set_mcp_auto_approve_control(true).expect("auto");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+        rx.try_recv().expect("reply").expect("granted");
+        assert!(runtime.mcp.is_controlling());
+        // A late/duplicate Reject (dialog already answered) must not release
+        // the active control lock; only AwaitingConsent can be rejected.
+        runtime.resolve_mcp_consent(McpConsentDecision::Reject);
+        assert!(runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp_status_kind(), "controlling");
+        assert_eq!(runtime.mcp.controlling_client_id(), Some("client-a"));
+    }
+
+    #[test]
     fn list_saved_does_not_need_control() {
         let dir = tempdir().expect("tempdir");
         let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
@@ -1253,6 +1623,88 @@ mod tests {
         };
         assert!(boundaries.contains("Cannot"));
         assert!(host_config.contains("/mcp"));
+        // The snippet advertises the endpoint configured in Settings (default
+        // Local port 18765), never a hard-coded stale URL.
+        assert!(host_config.contains("http://127.0.0.1:18765/mcp"));
+        assert!(!host_config.contains("0.0.0.0"));
+    }
+
+    #[test]
+    fn host_config_snippet_tracks_configured_port_and_listen_mode() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+
+        // Pull the host config through the real MCP `get_mcp_info` reply too.
+        let info_host_config = |runtime: &mut AppRuntime| -> String {
+            let response = runtime.handle_mcp_ipc(IpcRequest {
+                id: 9,
+                method: METHOD_GET_MCP_INFO.to_owned(),
+                params: serde_json::json!({}),
+                token: "secret".into(),
+                client_id: "client-a".into(),
+            });
+            assert!(response.error.is_none());
+            match response.result {
+                Some(IpcResult::McpInfo { host_config, .. }) => host_config,
+                other => panic!("expected McpInfo, got {other:?}"),
+            }
+        };
+
+        // Default: Local 127.0.0.1, default port 18765.
+        let default_snippet = runtime.projection().settings_mcp_host_config_text;
+        assert!(default_snippet.contains("http://127.0.0.1:18765/mcp"));
+        assert_eq!(info_host_config(&mut runtime), default_snippet);
+
+        // Changing the port changes both the Settings projection and the MCP
+        // client-facing snippet (and drops the stale 18765 URL).
+        runtime.set_mcp_port(18766).expect("set port");
+        let projection = runtime.projection();
+        assert_eq!(projection.settings_mcp_port_text, "18766");
+        assert!(projection
+            .settings_mcp_host_config_text
+            .contains("http://127.0.0.1:18766/mcp"));
+        assert!(!projection.settings_mcp_host_config_text.contains("18765"));
+        let local_18766 = info_host_config(&mut runtime);
+        assert_eq!(local_18766, projection.settings_mcp_host_config_text);
+
+        // LAN switches the advertised host to the configured listen address
+        // (0.0.0.0, same as the Settings status line), keeping the new port.
+        runtime.generate_mcp_api_key().expect("LAN key");
+        runtime
+            .set_mcp_listen_mode(McpListenMode::Lan)
+            .expect("lan mode");
+        let projection = runtime.projection();
+        assert!(projection.settings_mcp_listen_lan);
+        assert!(projection
+            .settings_mcp_host_config_text
+            .contains("http://0.0.0.0:18766/mcp"));
+        assert!(!projection
+            .settings_mcp_host_config_text
+            .contains("127.0.0.1"));
+        let lan_snippet = info_host_config(&mut runtime);
+        assert_eq!(lan_snippet, projection.settings_mcp_host_config_text);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&lan_snippet).expect("LAN snippet is valid JSON");
+        assert_eq!(
+            parsed["mcpServers"]["gterm"]["url"],
+            "http://0.0.0.0:18766/mcp"
+        );
+
+        // Switching back to Local restores 127.0.0.1 with the same port.
+        runtime
+            .set_mcp_listen_mode(McpListenMode::Local)
+            .expect("local mode");
+        let projection = runtime.projection();
+        assert!(!projection.settings_mcp_listen_lan);
+        assert!(projection
+            .settings_mcp_host_config_text
+            .contains("http://127.0.0.1:18766/mcp"));
+        assert_eq!(
+            info_host_config(&mut runtime),
+            projection.settings_mcp_host_config_text
+        );
     }
 
     #[test]
@@ -1438,7 +1890,9 @@ mod tests {
 
     #[test]
     fn mcp_encode_ctrl_c() {
-        let bytes = mcp_encode_key_spec("ctrl+c").expect("key");
+        let bytes =
+            yshell_terminal::encode_named_key("ctrl+c", yshell_terminal::KeyMode::default())
+                .expect("key");
         assert_eq!(bytes, b"\x03");
     }
 
@@ -1481,5 +1935,383 @@ mod tests {
         let info = runtime.mcp_connected_info_for_tab("tab-run").expect("info");
         assert_eq!(info.blocker, "none");
         assert_eq!(info.state, "connected");
+    }
+
+    #[test]
+    fn session_status_scroll_viewport_screenshot_and_decckm_key_work() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        runtime.set_mcp_auto_approve_control(true).expect("auto");
+        runtime
+            .set_mcp_view_user_connections(true)
+            .expect("view user connections");
+        runtime
+            .set_mcp_control_user_connections(true)
+            .expect("control user connections");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+        rx.recv().expect("reply").expect("granted");
+
+        let key = "sess-tools".to_owned();
+        let mut session = SessionRuntime::from_quick_connect(
+            yshell_config::QuickConnectTarget {
+                username: Some("u".into()),
+                host: "example.test".into(),
+                port: 22,
+            },
+            1,
+        );
+        session.state = SessionState::Connected;
+        session.terminal_grid.resize(20, 2);
+        let shell =
+            yshell_test_support::TestShellSession::open(&session.ssh_config).expect("test shell");
+        session.attach_shell_session(Box::new(shell));
+        let _ = session.poll_shell_output();
+        session.terminal_parser.advance(
+            &mut session.terminal_grid,
+            b"\x1b[2J\x1b[1;1Hline1\r\nline2\r\nline3\r\n\x1b[32mgreen\x1b[0m\x1b[?1h",
+        );
+        runtime
+            .dispatcher
+            .dispatch(SessionCommand::OpenSession {
+                tab_id: yshell_core::TabId::new("tab-tools"),
+                session_id: session.session_id().clone(),
+            })
+            .expect("open session in dispatcher");
+        runtime
+            .dispatcher
+            .dispatch(SessionCommand::SetSessionState {
+                session_id: session.session_id().clone(),
+                state: SessionState::Connected,
+            })
+            .expect("set connected state in dispatcher");
+        runtime.sessions.insert(key.clone(), session);
+        runtime
+            .tabs
+            .push(tabs::TabEntry::terminal("tab-tools".into(), key.clone()));
+
+        let status_resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 1,
+            method: METHOD_SESSION_STATUS.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-tools" }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        match status_resp.result {
+            Some(IpcResult::SessionInfo { session }) => {
+                assert_eq!(session.columns, 20);
+                assert_eq!(session.rows, 2);
+                assert!(session.scrollback_lines >= 2);
+                assert!(session.cursor_visible);
+                assert!(session.cursor_in_viewport);
+                assert!(session.application_cursor);
+            }
+            other => panic!(
+                "unexpected status response: {other:?} (error: {:?})",
+                status_resp.error
+            ),
+        }
+
+        let scroll_resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 2,
+            method: METHOD_SESSION_SCROLL.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-tools", "delta": 2 }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        match scroll_resp.result {
+            Some(IpcResult::SessionScroll {
+                viewport_offset, ..
+            }) => assert_eq!(viewport_offset, 2),
+            other => panic!(
+                "unexpected scroll response: {other:?} (error: {:?})",
+                scroll_resp.error
+            ),
+        }
+
+        let scrolled_status_resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 20,
+            method: METHOD_SESSION_STATUS.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-tools" }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        match scrolled_status_resp.result {
+            Some(IpcResult::SessionInfo { session }) => {
+                assert!(session.cursor_visible);
+                assert!(!session.cursor_in_viewport);
+            }
+            other => panic!(
+                "unexpected scrolled status response: {other:?} (error: {:?})",
+                scrolled_status_resp.error
+            ),
+        }
+
+        let viewport = runtime
+            .mcp_read_terminal_output("tab-tools", OutputMode::Viewport, None)
+            .expect("viewport");
+        assert!(viewport.contains("line1") || viewport.contains("line2"));
+
+        let ansi_resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 3,
+            method: METHOD_SESSION_SCREENSHOT.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-tools", "format": "ansi" }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        match ansi_resp.result {
+            Some(IpcResult::SessionScreenshotText {
+                format,
+                text,
+                cursor_visible,
+                cursor_in_viewport,
+                ..
+            }) => {
+                assert_eq!(format, "ansi");
+                assert!(!text.is_empty());
+                assert!(cursor_visible);
+                assert!(!cursor_in_viewport);
+            }
+            other => panic!(
+                "unexpected ansi screenshot response: {other:?} (error: {:?})",
+                ansi_resp.error
+            ),
+        }
+
+        let png_resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 4,
+            method: METHOD_SESSION_SCREENSHOT.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-tools", "format": "png" }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        match png_resp.result {
+            Some(IpcResult::SessionScreenshotImage {
+                mime_type,
+                data_base64,
+                width,
+                height,
+                cursor_visible,
+                cursor_in_viewport,
+                ..
+            }) => {
+                assert_eq!(mime_type, "image/png");
+                assert!(width > 0 && height > 0);
+                assert!(cursor_visible);
+                assert!(!cursor_in_viewport);
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(data_base64)
+                    .expect("valid base64");
+                assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            }
+            other => panic!(
+                "unexpected png screenshot response: {other:?} (error: {:?})",
+                png_resp.error
+            ),
+        }
+
+        // Scroll back to bottom, then hide DECTCEM cursor (`?25l`): both flags false.
+        let to_bottom_resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 21,
+            method: METHOD_SESSION_SCROLL.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-tools", "to_bottom": true }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        assert!(matches!(
+            to_bottom_resp.result,
+            Some(IpcResult::SessionScroll {
+                viewport_offset: 0,
+                ..
+            })
+        ));
+        {
+            let sess = runtime.sessions.get_mut(&key).expect("session");
+            sess.terminal_parser
+                .advance(&mut sess.terminal_grid, b"\x1b[?25l");
+        }
+        let hidden_status_resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 22,
+            method: METHOD_SESSION_STATUS.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-tools" }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        match hidden_status_resp.result {
+            Some(IpcResult::SessionInfo { session }) => {
+                assert!(!session.cursor_visible);
+                assert!(!session.cursor_in_viewport);
+            }
+            other => panic!(
+                "unexpected hidden cursor status response: {other:?} (error: {:?})",
+                hidden_status_resp.error
+            ),
+        }
+        {
+            let sess = runtime.sessions.get_mut(&key).expect("session");
+            sess.terminal_parser
+                .advance(&mut sess.terminal_grid, b"\x1b[?25h");
+        }
+
+        // Application cursor mode (`?1h`) encodes "up" as SS3 `\x1bOA`.
+        runtime
+            .sessions
+            .get_mut(&key)
+            .expect("session")
+            .terminal_grid
+            .resize(80, 10);
+        runtime
+            .mcp_send_terminal_key("tab-tools", "up")
+            .expect("send up");
+        let after = runtime.sessions.get(&key).expect("session");
+        let text = after.visible_text();
+        assert!(
+            text.contains("test-shell received input: A"),
+            "expected SS3 DECCKM echo in visible text, got: {text:?}"
+        );
+    }
+
+    #[test]
+    fn output_modes_omit_trailing_blank_screen_rows() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        let key = "sess-blank-rows".to_owned();
+        let mut session = SessionRuntime::from_quick_connect(
+            yshell_config::QuickConnectTarget {
+                username: Some("u".into()),
+                host: "example.test".into(),
+                port: 22,
+            },
+            1,
+        );
+        session.terminal_grid.resize(40, 24);
+        for (row, text) in ["one", "two", "three"].into_iter().enumerate() {
+            for (col, ch) in text.chars().enumerate() {
+                if let Some(cell) = session.terminal_grid.cells.get_mut(row * 40 + col) {
+                    cell.grapheme = ch.to_string();
+                }
+            }
+        }
+        session.mcp_output_watermark = Some(1);
+        runtime.sessions.insert(key.clone(), session);
+        runtime
+            .tabs
+            .push(tabs::TabEntry::terminal("tab-blank".into(), key.clone()));
+
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::Visible, None)
+                .expect("visible"),
+            "one\ntwo\nthree"
+        );
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::Viewport, None)
+                .expect("viewport"),
+            "one\ntwo\nthree"
+        );
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::LastLine, None)
+                .expect("last_line"),
+            "three"
+        );
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::LastN, Some(2))
+                .expect("last_n"),
+            "two\nthree"
+        );
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::SinceInput, None)
+                .expect("since_input"),
+            "two\nthree"
+        );
+
+        runtime
+            .sessions
+            .get_mut(&key)
+            .expect("session")
+            .mcp_output_watermark = Some(10);
+        assert_eq!(
+            runtime
+                .mcp_read_terminal_output("tab-blank", OutputMode::SinceInput, None)
+                .expect("since_input after content"),
+            ""
+        );
+    }
+
+    #[test]
+    fn mcp_disconnect_last_tab_reopens_new_tab_instead_of_closing_window() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        runtime.set_mcp_auto_approve_control(true).expect("auto");
+        runtime
+            .set_mcp_view_user_connections(true)
+            .expect("view user connections");
+        runtime
+            .set_mcp_control_user_connections(true)
+            .expect("control user connections");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+        rx.recv().expect("reply").expect("granted");
+
+        runtime.register_window(1);
+        runtime.focused_window = Some(1);
+        let key = "sess-last".to_owned();
+        let mut session = SessionRuntime::from_quick_connect(
+            yshell_config::QuickConnectTarget {
+                username: Some("u".into()),
+                host: "example.test".into(),
+                port: 22,
+            },
+            1,
+        );
+        session.state = SessionState::Connected;
+        // Real disconnect updates the core dispatcher state and releases the
+        // live shell, so register the fixture session/tab like the app does.
+        let shell =
+            yshell_test_support::TestShellSession::open(&session.ssh_config).expect("test shell");
+        session.attach_shell_session(Box::new(shell));
+        runtime
+            .dispatcher
+            .dispatch(SessionCommand::OpenSession {
+                tab_id: yshell_core::TabId::new("tab-only"),
+                session_id: session.session_id().clone(),
+            })
+            .expect("open session in dispatcher");
+        runtime
+            .dispatcher
+            .dispatch(SessionCommand::SetSessionState {
+                session_id: session.session_id().clone(),
+                state: SessionState::Connected,
+            })
+            .expect("set connected state in dispatcher");
+        runtime.sessions.insert(key.clone(), session);
+        runtime
+            .tabs
+            .push(tabs::TabEntry::terminal("tab-only".into(), key));
+        if let Some(window) = runtime.windows.get_mut(&1) {
+            window.tabs.push("tab-only".to_owned());
+            window.active_tab = Some("tab-only".to_owned());
+        }
+        runtime.active_tab_id = Some("tab-only".to_owned());
+
+        let resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 99,
+            method: METHOD_DISCONNECT_SESSION.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-only", "close_tab": true }),
+            token: "secret".to_owned(),
+            client_id: "client-a".to_owned(),
+        });
+        assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+        assert!(runtime.requested_window_close.is_none());
+        assert_eq!(runtime.windows[&1].tabs.len(), 1);
+        assert_ne!(runtime.windows[&1].tabs[0], "tab-only");
     }
 }

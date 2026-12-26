@@ -1,0 +1,245 @@
+// Proxies · New / Edit sub-window (standard 720x520).
+//
+// Matches PrivateKeys / KnownHosts modal sub-dialog pattern:
+//   * Form: Name / Protocol / Host / Port / Username / Password / DNS via proxy
+//   * Footer: Cancel | Create (or Save in edit mode).
+
+import { Theme } from "../theme.slint";
+import { WinButton, WinComboBox, WinScrollIndicator, WinSwitch } from "../components/basic/controls.slint";
+import { FormHint, FormRow } from "../components/basic/forms.slint";
+import { WinTextInput } from "../components/basic/text_input.slint";
+import { ToolWindowChrome } from "../components/tool_window_chrome.slint";
+
+export component ProxyEditorWindow inherits Window {
+    no-frame: true;
+    resize-border-width: 0px;
+    preferred-width: Theme.tool-window-width-standard;
+    min-width: Theme.tool-window-width-standard;
+    max-width: Theme.tool-window-width-standard;
+    preferred-height: Theme.tool-window-height-standard;
+    min-height: Theme.tool-window-height-standard;
+    max-height: Theme.tool-window-height-standard;
+    background: Theme.window-background;
+    default-font-size: Theme.font-body;
+    default-font-family: Theme.font-ui;
+
+    title: root.edit-mode ? @tr("Edit Proxy") : @tr("New Proxy");
+
+    private property <length> body-width:
+        Theme.tool-window-width-standard - 2 * Theme.tool-window-padding;
+    private property <length> body-height:
+        Theme.tool-window-height-standard - Theme.bar-height-menubar - 2 * Theme.tool-window-padding;
+
+    in property <bool> edit-mode: false;
+    in property <int> session-seq: 0;
+    in-out property <string> name-text: "";
+    in-out property <int> protocol-index: 2;
+    in-out property <string> host-text: "";
+    in-out property <string> port-text: "1080";
+    in-out property <string> username-text: "";
+    in-out property <string> password-text: "";
+    in property <bool> password-stored: false;
+    in property <bool> dns-by-proxy: true;
+    in property <bool> save-enabled: false;
+    in property <string> error-text: "";
+
+    in-out property <bool> native_title_drag: false;
+
+    callback dismiss();
+    callback save();
+    callback update-name(string);
+    callback select-protocol(int);
+    callback update-host(string);
+    callback update-port(string);
+    callback update-username(string);
+    callback update-password(string);
+    callback toggle-dns();
+    callback title_drag_requested();
+
+    private property <[string]> protocol-options: [
+        "SOCKS4", "SOCKS4a", "SOCKS5", "HTTP CONNECT"
+    ];
+    private property <bool> can-save:
+        root.save-enabled
+        || (root.name-text != ""
+            && root.host-text != ""
+            && root.port-text != "");
+
+    focus_scope := FocusScope {
+        width: Theme.tool-window-width-standard;
+        height: Theme.tool-window-height-standard;
+        key-pressed(event) => {
+            if (event.text == "\u{001b}") {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+
+        chrome := ToolWindowChrome {
+            width: parent.width;
+            height: parent.height;
+            title-text: root.edit-mode ? @tr("Edit Proxy") : @tr("New Proxy");
+            native-title-drag: root.native_title_drag;
+            close-requested => { root.dismiss(); }
+            title-drag-requested => { root.title_drag_requested(); }
+
+            VerticalLayout {
+                width: root.body-width;
+                height: root.body-height;
+                spacing: Theme.spacing-12;
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    clip: true;
+                    background: transparent;
+
+                    form_scroll := Flickable {
+                        width: parent.width;
+                        height: parent.height;
+                        interactive: true;
+                        content-width: self.width;
+                        content-height: form_body.preferred-height;
+
+                        form_body := VerticalLayout {
+                            width: form_scroll.width;
+                            spacing: Theme.form-row-gap;
+
+                            FormRow {
+                                label: @tr("Name");
+                                WinTextInput {
+                                    width: Theme.form-field-width;
+                                    text <=> root.name-text;
+                                    placeholder-text: @tr("e.g. Corp SOCKS");
+                                    edited => { root.update-name(self.text); }
+                                    accepted => { if (root.can-save) { root.save(); } }
+                                }
+                            }
+
+                            FormRow {
+                                label: @tr("Protocol");
+                                WinComboBox {
+                                    width: Theme.form-field-width;
+                                    model: root.protocol-options;
+                                    controlled: true;
+                                    current-index: root.protocol-index;
+                                    selected(index) => {
+                                        root.protocol-index = index;
+                                        root.select-protocol(index);
+                                    }
+                                }
+                            }
+
+                            FormRow {
+                                label: @tr("Host");
+                                WinTextInput {
+                                    width: Theme.form-field-width;
+                                    text <=> root.host-text;
+                                    placeholder-text: "127.0.0.1";
+                                    edited => { root.update-host(self.text); }
+                                    accepted => { if (root.can-save) { root.save(); } }
+                                }
+                            }
+
+                            FormRow {
+                                label: @tr("Port");
+                                WinTextInput {
+                                    width: Theme.form-port-width;
+                                    input-type: number;
+                                    text <=> root.port-text;
+                                    placeholder-text: "1080";
+                                    edited => { root.update-port(self.text); }
+                                    accepted => { if (root.can-save) { root.save(); } }
+                                }
+                            }
+
+                            FormRow {
+                                label: @tr("Username");
+                                WinTextInput {
+                                    width: Theme.form-field-width;
+                                    text <=> root.username-text;
+                                    placeholder-text: @tr("Optional");
+                                    edited => { root.update-username(self.text); }
+                                    accepted => { if (root.can-save) { root.save(); } }
+                                }
+                            }
+
+                            FormRow {
+                                label: @tr("Password");
+                                WinTextInput {
+                                    width: Theme.form-field-width;
+                                    text <=> root.password-text;
+                                    input-type: password;
+                                    placeholder-text: root.password-stored
+                                        ? @tr("Leave empty to keep saved password")
+                                        : @tr("Optional");
+                                    edited => { root.update-password(self.text); }
+                                    accepted => { if (root.can-save) { root.save(); } }
+                                }
+                            }
+
+                            FormRow {
+                                label: @tr("DNS via proxy");
+                                WinSwitch {
+                                    text: root.dns-by-proxy ? @tr("On") : @tr("Off");
+                                    accessible-name: @tr("DNS via proxy");
+                                    controlled: true;
+                                    checked: root.dns-by-proxy;
+                                    toggled => { root.toggle-dns(); }
+                                }
+                            }
+
+                            if root.error-text != "" : FormHint {
+                                text: root.error-text;
+                                hint-color: Theme.critical;
+                            }
+                        }
+                    }
+
+                    WinScrollIndicator {
+                        x: parent.width - self.width - Theme.spacing-4;
+                        y: Theme.spacing-4;
+                        height: parent.height - 2 * Theme.spacing-4;
+                        viewport-position: form_scroll.content-y;
+                        content-extent: form_scroll.content-height;
+                        viewport-extent: form_scroll.height;
+                        thumb-min-length: 24px;
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.layer-stroke;
+                    vertical-stretch: 0;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    vertical-stretch: 0;
+                    spacing: Theme.spacing-8;
+
+                    WinButton {
+                        text: @tr("Cancel");
+                        subtle: true;
+                        clicked => { root.dismiss(); }
+                    }
+                    WinButton {
+                        text: root.edit-mode ? @tr("Save") : @tr("Create");
+                        accent: true;
+                        enabled: root.can-save;
+                        clicked => { root.save(); }
+                    }
+                }
+            }
+        }
+    }
+
+    public function focus-dialog() {
+        focus_scope.focus();
+    }
+
+    init => {
+        root.focus-dialog();
+    }
+}

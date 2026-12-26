@@ -231,11 +231,19 @@ pub fn doctor(ctx: &Context) -> Result<()> {
     println!("support tools:");
     let tools: &[(&str, &str)] = &[
         ("git", "tags, versions and commit labels"),
+        ("go", "real SSH/SFTP test fixture (cargo xtask fixture)"),
         ("docker", "live SSH/SFTP smoke tests"),
         ("cargo-deny", "license and advisory checks"),
     ];
     for (tool, purpose) in tools {
-        let status = match context::which(tool) {
+        // `go` is resolved exactly like the fixture harness resolves it
+        // (YSHELL_GO, then PATH, then the local SDK fallback).
+        let found = if *tool == "go" {
+            crate::fixture::go_tool().ok()
+        } else {
+            context::which(tool)
+        };
+        let status = match found {
             Some(path) => format!("ok ({})", path.display()),
             None => "missing".to_string(),
         };

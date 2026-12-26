@@ -1,0 +1,67 @@
+[package]
+name = "yshell-gpui"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.92"
+publish = false
+
+[[bin]]
+name = "gterm-ui-gpui"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+image = "=0.25.10"
+serde_json = "1"
+yshell-terminal = { path = "../yshell-terminal" }
+yshell-gpui-host = { path = "../yshell-gpui-host" }
+yshell-gpui-wire = { path = "../yshell-gpui-wire" }
+
+# Native Win32 open-file dialog for the Session Editor's custom-icon Browse
+# button (`GetOpenFileNameW` in comdlg32). Already in this workspace's
+# Cargo.lock via gpui (0.61.2), so the build stays offline.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Controls_Dialogs"] }
+
+[build-dependencies]
+# Embed PE version metadata + the application icon (resource ID 1, loaded by
+# GPUI's Windows platform for window/taskbar icons); see build.rs.
+winresource = "0.1"
+
+[lints.rust]
+# Stage C root-workspace integration: this crate was developed standalone and
+# keeps parity/test-only helpers that its single binary does not reach. Allow
+# only dead_code at crate scope (clearly scoped, not `#![allow(warnings)]`);
+# other rustc and clippy lints, including unsafe_code = deny, still apply.
+unsafe_code = "deny"
+dead_code = "allow"
+
+[lints.clippy]
+# Stage C clippy gate triage: the pre-existing GPUI crate (incl. the lead-owned
+# main.rs, which Stage C must not touch) has style-only clippy 1.100 findings
+# across these specific lints. They do not affect release behavior;
+# allow only those named lints at crate scope until the UI code is cleaned up
+# separately. Do NOT replace this with clippy::all / allow(warnings) — every
+# other clippy lint remains denied by `cargo xtask lint`.
+bool_assert_comparison = "allow"
+bool_comparison = "allow"
+chunks_exact_to_as_chunks = "allow"
+collapsible_if = "allow"
+collapsible_match = "allow"
+derivable_impls = "allow"
+doc_lazy_continuation = "allow"
+doc_overindented_list_items = "allow"
+enum_variant_names = "allow"
+field_reassign_with_default = "allow"
+if_same_then_else = "allow"
+let_unit_value = "allow"
+manual_is_multiple_of = "allow"
+manual_range_contains = "allow"
+needless_lifetimes = "allow"
+needless_borrows_for_generic_args = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+op_ref = "allow"
+too_many_arguments = "allow"
+unnecessary_fallible_conversions = "allow"
+unneeded_wildcard_pattern = "allow"

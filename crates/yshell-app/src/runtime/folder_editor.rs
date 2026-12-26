@@ -17,9 +17,9 @@ use super::panels::{
 use super::theme::{
     appearance_font_preset_labels, color_scheme_id_at, parse_scrollback, resolve_palette,
     scheme_display_name, theme_field_rows, ThemeDraft, ThemeFieldAction, ThemeFieldDraft,
-    ThemeFieldError, ThemeSources, TriStateFieldData, KEY_COLOR_SCHEME, KEY_FONT_FAMILY,
-    KEY_LOGGING_DIRECTORY, KEY_LOGGING_ENABLED, KEY_LOGGING_FORMAT, KEY_SCROLLBACK_LINES,
-    KEY_SCROLLBACK_MAX_CELLS, LOG_FORMAT_RAW,
+    ThemeFieldError, ThemeSources, TriStateFieldData, KEY_BACKUP_FONT, KEY_COLOR_SCHEME,
+    KEY_FONT_FAMILY, KEY_FONT_SIZE, KEY_LOGGING_DIRECTORY, KEY_LOGGING_ENABLED, KEY_LOGGING_FORMAT,
+    KEY_SCROLLBACK_LINES, KEY_SCROLLBACK_MAX_CELLS, LOG_FORMAT_RAW,
 };
 use super::*;
 
@@ -27,6 +27,12 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FolderEditorState {
     pub(crate) visible: bool,
+    /// New-folder mode (`open_new_folder_editor`): `folder_id` is empty and
+    /// `folder_name` is the name draft; Save creates the folder under
+    /// `parent_id` (None = session tree root). Edit mode keeps both `false` /
+    /// `None`.
+    pub(crate) is_new: bool,
+    pub(crate) parent_id: Option<String>,
     pub(crate) folder_id: String,
     pub(crate) folder_name: String,
     pub(crate) folder_path: String,
@@ -42,6 +48,12 @@ pub(crate) struct FolderEditorState {
     pub(crate) logging_enabled: ThemeFieldDraft,
     pub(crate) logging_format: ThemeFieldDraft,
     pub(crate) logging_directory: ThemeFieldDraft,
+    /// Page-level Inherit switches: one per section (Appearance / Terminal /
+    /// Logging). `true` = the whole section follows the parent chain; `false`
+    /// = every field of that section is a local override.
+    pub(crate) inherit_appearance: bool,
+    pub(crate) inherit_terminal: bool,
+    pub(crate) inherit_logging: bool,
     /// I18N-1：内联状态的模板 id 与参数；`status_text` 保留为英文回退。
     pub(crate) status_text: String,
     pub(crate) status_kind: String,
@@ -55,6 +67,8 @@ impl Default for FolderEditorState {
         let parent_logging = LoggingProfile::default();
         Self {
             visible: false,
+            is_new: false,
+            parent_id: None,
             folder_id: String::new(),
             folder_name: String::new(),
             folder_path: String::new(),
@@ -79,6 +93,9 @@ impl Default for FolderEditorState {
                 text: parent_logging.directory.clone().unwrap_or_default(),
                 explicit: false,
             },
+            inherit_appearance: true,
+            inherit_terminal: true,
+            inherit_logging: true,
             sources: ThemeSources::resolve(&[], &parent_terminal, &parent_logging),
             parent_terminal,
             parent_logging,
@@ -172,41 +189,63 @@ impl AppRuntime {
             &self.config_document.terminal,
             &self.config_document.logging,
         );
-        let terminal_explicit = own_terminal.is_some();
-        let logging_explicit = own_logging.is_some();
+        let theme_draft =
+            ThemeDraft::from_resolved(&parent_terminal, own_terminal.as_ref(), &self.theme_catalog);
+        let appearance_explicit = theme_draft.has_explicit_field();
+        // Per-section Inherit is inferred from the stored values exactly like
+        // the per-field tri-state: an own value equal to the parent-resolved
+        // value is inherited, a different value is a local override.
+        let lines_explicit = own_terminal
+            .as_ref()
+            .is_some_and(|own| own.scrollback_lines != parent_terminal.scrollback_lines);
+        let cells_explicit = own_terminal
+            .as_ref()
+            .is_some_and(|own| own.scrollback_max_cells != parent_terminal.scrollback_max_cells);
+        let enabled_explicit = own_logging
+            .as_ref()
+            .is_some_and(|own| own.enabled != parent_logging.enabled);
+        let format_explicit = own_logging
+            .as_ref()
+            .is_some_and(|own| own.format != parent_logging.format);
+        let directory_explicit = own_logging
+            .as_ref()
+            .is_some_and(|own| own.directory != parent_logging.directory);
+        let terminal_explicit = lines_explicit || cells_explicit;
+        let logging_explicit = enabled_explicit || format_explicit || directory_explicit;
         let current_terminal = own_terminal.as_ref().unwrap_or(&parent_terminal);
         let current_logging = own_logging.as_ref().unwrap_or(&parent_logging);
 
         self.folder_editor = FolderEditorState {
             visible: true,
+            is_new: false,
+            parent_id: None,
             folder_id: folder_id.to_owned(),
             folder_name: folder_name.clone(),
             folder_path,
-            theme: ThemeDraft::from_resolved(
-                &parent_terminal,
-                own_terminal.as_ref(),
-                &self.theme_catalog,
-            ),
+            theme: theme_draft,
             scrollback_lines: ThemeFieldDraft {
                 text: current_terminal.scrollback_lines.to_string(),
-                explicit: terminal_explicit,
+                explicit: lines_explicit,
             },
             scrollback_max_cells: ThemeFieldDraft {
                 text: current_terminal.scrollback_max_cells.to_string(),
-                explicit: terminal_explicit,
+                explicit: cells_explicit,
             },
             logging_enabled: ThemeFieldDraft {
                 text: if current_logging.enabled { "on" } else { "off" }.to_owned(),
-                explicit: logging_explicit,
+                explicit: enabled_explicit,
             },
             logging_format: ThemeFieldDraft {
                 text: current_logging.format.clone(),
-                explicit: logging_explicit,
+                explicit: format_explicit,
             },
             logging_directory: ThemeFieldDraft {
                 text: current_logging.directory.clone().unwrap_or_default(),
-                explicit: logging_explicit,
+                explicit: directory_explicit,
             },
+            inherit_appearance: !appearance_explicit,
+            inherit_terminal: !terminal_explicit,
+            inherit_logging: !logging_explicit,
             sources,
             parent_terminal,
             parent_logging,
@@ -232,9 +271,236 @@ impl AppRuntime {
         Ok(self.projection())
     }
 
+    /// Opens the Folder Editor in **new folder** mode under `parent_id`
+    /// (`None` = session tree root). The name draft starts empty; every
+    /// default inherits from the parent chain / global settings, so nothing is
+    /// created until [`Self::save_new_folder_editor`] succeeds.
+    pub fn open_new_folder_editor(&mut self, parent_id: Option<&str>) -> AppResult<AppProjection> {
+        let parent_id = parent_id.map(str::trim).filter(|id| !id.is_empty());
+        if let Some(parent) = parent_id {
+            if self.config_document.find_folder(parent).is_none() {
+                return Err(AppError::new(format!(
+                    "saved-session folder `{parent}` was not found"
+                )));
+            }
+        }
+        let parent_terminal = self.terminal_profile_for_draft(parent_id);
+        let parent_logging = self.resolved_logging_for_draft(parent_id);
+        // Inherit hints come from the new folder's parent chain (the parent
+        // itself and everything above it).
+        let parent_chain: Vec<&FolderProfile> = match parent_id {
+            Some(parent) => self.config_document.folder_chain_to(parent),
+            None => Vec::new(),
+        };
+        let sources = ThemeSources::resolve(
+            &parent_chain,
+            &self.config_document.terminal,
+            &self.config_document.logging,
+        );
+        let parent_path = match parent_id {
+            Some(parent) => self.folder_path_label(parent),
+            None => String::new(),
+        };
+        self.folder_editor = FolderEditorState {
+            visible: true,
+            is_new: true,
+            parent_id: parent_id.map(str::to_owned),
+            folder_id: String::new(),
+            folder_name: String::new(),
+            folder_path: parent_path,
+            theme: ThemeDraft::from_resolved(&parent_terminal, None, &self.theme_catalog),
+            scrollback_lines: ThemeFieldDraft {
+                text: parent_terminal.scrollback_lines.to_string(),
+                explicit: false,
+            },
+            scrollback_max_cells: ThemeFieldDraft {
+                text: parent_terminal.scrollback_max_cells.to_string(),
+                explicit: false,
+            },
+            logging_enabled: ThemeFieldDraft {
+                text: if parent_logging.enabled { "on" } else { "off" }.to_owned(),
+                explicit: false,
+            },
+            logging_format: ThemeFieldDraft {
+                text: parent_logging.format.clone(),
+                explicit: false,
+            },
+            logging_directory: ThemeFieldDraft {
+                text: parent_logging.directory.clone().unwrap_or_default(),
+                explicit: false,
+            },
+            inherit_appearance: true,
+            inherit_terminal: true,
+            inherit_logging: true,
+            sources,
+            parent_terminal,
+            parent_logging,
+            status_text: String::new(),
+            status_kind: String::new(),
+            status_param_1: String::new(),
+            status_param_2: String::new(),
+        };
+        Ok(self.projection())
+    }
+
+    /// Updates the new-folder name draft. Ignored in edit mode (renaming an
+    /// existing folder is a separate Host operation).
+    pub fn update_new_folder_editor_name(&mut self, name: &str) -> AppProjection {
+        if self.folder_editor.is_new {
+            self.folder_editor.folder_name = name.to_owned();
+            self.clear_folder_editor_status();
+        }
+        self.projection()
+    }
+
+    /// Maps a folder-name validation error onto a stable inline status kind
+    /// (`status_param_1` = reason code, `status_text` = English fallback).
+    fn set_new_folder_name_error(&mut self, raw_name: &str, error: &yshell_config::NameError) {
+        use yshell_config::NameError;
+        let (reason, text) = match error {
+            NameError::Empty => ("", "Folder name must not be empty.".to_owned()),
+            NameError::Reserved(_) => (
+                "reserved",
+                format!("`{raw_name}` cannot be used as a folder name."),
+            ),
+            NameError::ForbiddenChar { ch, .. } => {
+                ("forbidden", format!("A folder name cannot contain `{ch}`."))
+            }
+            NameError::ControlChar(_) => (
+                "control",
+                "A folder name cannot contain control characters.".to_owned(),
+            ),
+            NameError::Collision { .. } => (
+                "collision",
+                "A folder with this name already exists here.".to_owned(),
+            ),
+        };
+        let kind = if matches!(error, NameError::Empty) {
+            "folder-defaults-new-name-required"
+        } else {
+            "folder-defaults-new-name-invalid"
+        };
+        self.set_folder_editor_status(kind, text, reason.to_owned(), String::new());
+    }
+
     pub fn close_folder_editor(&mut self) -> AppProjection {
         self.folder_editor.visible = false;
         self.projection()
+    }
+
+    /// Whole-section Inherit switch (`appearance` / `terminal` / `logging`) for
+    /// the Folder Editor. Host-owned; the UI only dispatches this call.
+    pub fn set_folder_editor_inherit(&mut self, section: &str, inherit: bool) -> AppProjection {
+        let parent_terminal = self.folder_editor.parent_terminal.clone();
+        let parent_logging = self.folder_editor.parent_logging.clone();
+        match section {
+            "appearance" => {
+                if inherit == self.folder_editor.inherit_appearance {
+                    return self.projection();
+                }
+                self.folder_editor.inherit_appearance = inherit;
+                if inherit {
+                    self.folder_editor.theme =
+                        ThemeDraft::from_resolved(&parent_terminal, None, &self.theme_catalog);
+                } else {
+                    self.folder_editor.theme.color_scheme.explicit = true;
+                    self.folder_editor.theme.font_family.explicit = true;
+                    self.folder_editor.theme.font_size.explicit = true;
+                    self.folder_editor.theme.backup_font.explicit = true;
+                }
+            }
+            "terminal" => {
+                if inherit == self.folder_editor.inherit_terminal {
+                    return self.projection();
+                }
+                self.folder_editor.inherit_terminal = inherit;
+                if inherit {
+                    self.folder_editor.scrollback_lines.text =
+                        parent_terminal.scrollback_lines.to_string();
+                    self.folder_editor.scrollback_lines.explicit = false;
+                    self.folder_editor.scrollback_max_cells.text =
+                        parent_terminal.scrollback_max_cells.to_string();
+                    self.folder_editor.scrollback_max_cells.explicit = false;
+                } else {
+                    self.folder_editor.scrollback_lines.explicit = true;
+                    self.folder_editor.scrollback_max_cells.explicit = true;
+                }
+            }
+            "logging" => {
+                if inherit == self.folder_editor.inherit_logging {
+                    return self.projection();
+                }
+                self.folder_editor.inherit_logging = inherit;
+                if inherit {
+                    self.folder_editor.logging_enabled.text =
+                        if parent_logging.enabled { "on" } else { "off" }.to_owned();
+                    self.folder_editor.logging_format.text = parent_logging.format.clone();
+                    self.folder_editor.logging_directory.text =
+                        parent_logging.directory.clone().unwrap_or_default();
+                    self.folder_editor.logging_enabled.explicit = false;
+                    self.folder_editor.logging_format.explicit = false;
+                    self.folder_editor.logging_directory.explicit = false;
+                } else {
+                    self.folder_editor.logging_enabled.explicit = true;
+                    self.folder_editor.logging_format.explicit = true;
+                    self.folder_editor.logging_directory.explicit = true;
+                }
+            }
+            _ => {}
+        }
+        self.folder_editor_sync_inherit_flags();
+        self.clear_folder_editor_status();
+        self.projection()
+    }
+
+    /// Keep the three page-level Inherit switches consistent with the
+    /// per-field explicit flags after legacy per-field actions.
+    fn folder_editor_sync_inherit_flags(&mut self) {
+        let appearance_explicit = self.folder_editor.theme.has_explicit_field();
+        let terminal_explicit = self.folder_editor.scrollback_lines.explicit
+            || self.folder_editor.scrollback_max_cells.explicit;
+        let logging_explicit = self.folder_editor.logging_enabled.explicit
+            || self.folder_editor.logging_format.explicit
+            || self.folder_editor.logging_directory.explicit;
+        self.folder_editor.inherit_appearance = !appearance_explicit;
+        self.folder_editor.inherit_terminal = !terminal_explicit;
+        self.folder_editor.inherit_logging = !logging_explicit;
+    }
+
+    /// Switching one field to Custom materialises every sibling of that section
+    /// as an explicit override (page-level Inherit is all-or-nothing).
+    fn folder_editor_make_section_custom(&mut self, section: &'static str) {
+        match section {
+            "appearance" => {
+                self.folder_editor.inherit_appearance = false;
+                self.folder_editor.theme.color_scheme.explicit = true;
+                self.folder_editor.theme.font_family.explicit = true;
+                self.folder_editor.theme.font_size.explicit = true;
+                self.folder_editor.theme.backup_font.explicit = true;
+            }
+            "terminal" => {
+                self.folder_editor.inherit_terminal = false;
+                self.folder_editor.scrollback_lines.explicit = true;
+                self.folder_editor.scrollback_max_cells.explicit = true;
+            }
+            "logging" => {
+                self.folder_editor.inherit_logging = false;
+                self.folder_editor.logging_enabled.explicit = true;
+                self.folder_editor.logging_format.explicit = true;
+                self.folder_editor.logging_directory.explicit = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// The section a field key belongs to (Appearance / Terminal / Logging).
+    pub(crate) fn folder_editor_section_of(key: &str) -> &'static str {
+        match key {
+            KEY_COLOR_SCHEME | KEY_FONT_FAMILY | KEY_FONT_SIZE | KEY_BACKUP_FONT => "appearance",
+            KEY_SCROLLBACK_LINES | KEY_SCROLLBACK_MAX_CELLS => "terminal",
+            KEY_LOGGING_ENABLED | KEY_LOGGING_FORMAT | KEY_LOGGING_DIRECTORY => "logging",
+            _ => "",
+        }
     }
 
     /// Applies a three-state control action to one field.
@@ -249,6 +515,10 @@ impl AppRuntime {
             ThemeFieldAction::SetExplicit => true,
             ThemeFieldAction::SetInherit | ThemeFieldAction::Reset => false,
         };
+        if explicit {
+            let section = Self::folder_editor_section_of(key);
+            self.folder_editor_make_section_custom(section);
+        }
         if let Some(field) = self.folder_editor.theme.field_mut(key) {
             field.explicit = explicit;
         }
@@ -290,6 +560,7 @@ impl AppRuntime {
             }
             _ => {}
         }
+        self.folder_editor_sync_inherit_flags();
         self.clear_folder_editor_status();
         self.projection()
     }
@@ -297,6 +568,10 @@ impl AppRuntime {
     /// Updates the draft text of one field (typing in the editor). Editing a
     /// field implies an explicit override at this level.
     pub fn update_folder_editor_field(&mut self, key: &str, value: &str) -> AppProjection {
+        let section = Self::folder_editor_section_of(key);
+        if !section.is_empty() {
+            self.folder_editor_make_section_custom(section);
+        }
         if let Some(field) = self.folder_editor.theme.field_mut(key) {
             field.text = value.to_owned();
             field.explicit = true;
@@ -349,6 +624,7 @@ impl AppRuntime {
 
     /// Toggles the "session logging" field of the Folder Editor draft.
     pub fn toggle_folder_editor_logging(&mut self) -> AppProjection {
+        self.folder_editor_make_section_custom("logging");
         let field = &mut self.folder_editor.logging_enabled;
         field.text = if field.text == "on" { "off" } else { "on" }.to_owned();
         field.explicit = true;
@@ -359,6 +635,7 @@ impl AppRuntime {
     /// Picks a color scheme from the option list (built-in + user themes).
     pub fn select_folder_editor_scheme_index(&mut self, index: i32) -> AppProjection {
         if let Some(id) = color_scheme_id_at(&self.theme_catalog, index) {
+            self.folder_editor_make_section_custom("appearance");
             let field = &mut self.folder_editor.theme.color_scheme;
             field.text = id;
             field.explicit = true;
@@ -372,6 +649,7 @@ impl AppRuntime {
         let labels = appearance_font_preset_labels();
         if let Ok(index) = usize::try_from(index) {
             if let Some(label) = labels.get(index) {
+                self.folder_editor_make_section_custom("appearance");
                 let field = &mut self.folder_editor.theme.font_family;
                 field.text = label.clone();
                 field.explicit = true;
@@ -383,6 +661,7 @@ impl AppRuntime {
 
     /// Picks the logging format from the option list (`raw` first).
     pub fn select_folder_editor_log_format_index(&mut self, index: i32) -> AppProjection {
+        self.folder_editor_make_section_custom("logging");
         let field = &mut self.folder_editor.logging_format;
         field.text = if index == 0 {
             LOG_FORMAT_RAW
@@ -421,6 +700,9 @@ impl AppRuntime {
             text: parent_logging.directory.clone().unwrap_or_default(),
             explicit: false,
         };
+        self.folder_editor.inherit_appearance = true;
+        self.folder_editor.inherit_terminal = true;
+        self.folder_editor.inherit_logging = true;
         self.set_folder_editor_status(
             "folder-defaults-reset",
             "Cleared every override for this folder; Save persists the reset.".to_owned(),
@@ -430,14 +712,13 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// Validates and persists the folder defaults.
-    pub fn save_folder_editor(&mut self) -> AppResult<AppProjection> {
-        let folder_id = self.folder_editor.folder_id.clone();
-        if self.config_document.find_folder(&folder_id).is_none() {
-            return Err(AppError::new(format!(
-                "saved-session folder `{folder_id}` was not found"
-            )));
-        }
+    /// Validates the draft's tri-state rows against the parent-resolved
+    /// profiles and returns the terminal / logging overrides to store (`None`
+    /// = inherit everything). On a field error the inline status is set and
+    /// `Err(())` is returned so the caller keeps the editor open.
+    fn folder_editor_draft_overrides(
+        &mut self,
+    ) -> Result<(Option<TerminalProfile>, Option<LoggingProfile>), ()> {
         let parent_terminal = self.folder_editor.parent_terminal.clone();
         let parent_logging = self.folder_editor.parent_logging.clone();
 
@@ -448,7 +729,7 @@ impl AppRuntime {
             &self.theme_catalog,
         ) {
             self.set_folder_editor_field_error(error);
-            return Ok(self.projection());
+            return Err(());
         }
         terminal.scrollback_lines = match parse_scrollback(
             &self.folder_editor.scrollback_lines,
@@ -460,7 +741,7 @@ impl AppRuntime {
             Ok(value) => value,
             Err(error) => {
                 self.set_folder_editor_field_error(error);
-                return Ok(self.projection());
+                return Err(());
             }
         };
         terminal.scrollback_max_cells = match parse_scrollback(
@@ -473,7 +754,7 @@ impl AppRuntime {
             Ok(value) => value,
             Err(error) => {
                 self.set_folder_editor_field_error(error);
-                return Ok(self.projection());
+                return Err(());
             }
         };
         let terminal_override = self.folder_editor.theme.has_explicit_field()
@@ -495,7 +776,7 @@ impl AppRuntime {
                         other,
                         String::new(),
                     );
-                    return Ok(self.projection());
+                    return Err(());
                 }
             };
         } else {
@@ -511,7 +792,7 @@ impl AppRuntime {
                     String::new(),
                     String::new(),
                 );
-                return Ok(self.projection());
+                return Err(());
             }
             logging.format = format;
         } else {
@@ -527,12 +808,32 @@ impl AppRuntime {
             || self.folder_editor.logging_format.explicit
             || self.folder_editor.logging_directory.explicit;
 
+        Ok((
+            terminal_override.then_some(terminal),
+            logging_override.then_some(logging),
+        ))
+    }
+
+    /// Validates and persists the folder defaults.
+    pub fn save_folder_editor(&mut self) -> AppResult<AppProjection> {
+        if self.folder_editor.is_new {
+            return self.save_new_folder_editor();
+        }
+        let folder_id = self.folder_editor.folder_id.clone();
+        if self.config_document.find_folder(&folder_id).is_none() {
+            return Err(AppError::new(format!(
+                "saved-session folder `{folder_id}` was not found"
+            )));
+        }
+        let Ok((terminal, logging)) = self.folder_editor_draft_overrides() else {
+            return Ok(self.projection());
+        };
         let folder = self
             .config_document
             .find_folder_mut(&folder_id)
             .expect("folder was checked above");
-        folder.terminal = terminal_override.then_some(terminal);
-        folder.logging = logging_override.then_some(logging);
+        folder.terminal = terminal;
+        folder.logging = logging;
         self.config_store
             .session_tree()
             .save_folder_meta(&self.config_document.folders, &folder_id)
@@ -542,7 +843,7 @@ impl AppRuntime {
         self.set_folder_editor_status(
             "folder-defaults-saved-detail",
             format!(
-                "Saved folder defaults for `{folder_name}`. New terminals use them; open terminals keep their theme."
+                "Saved folder defaults for `{folder_name}`. New terminals use them; open ones keep their theme."
             ),
             folder_name.clone(),
             String::new(),
@@ -555,6 +856,90 @@ impl AppRuntime {
         );
         // Save = save and close (same as session editor).
         self.folder_editor.visible = false;
+        Ok(self.projection())
+    }
+
+    /// Creates the folder drafted by [`Self::open_new_folder_editor`].
+    ///
+    /// Validates the name and the tri-state overrides first (a name or field
+    /// error keeps the editor open with an inline status and creates
+    /// nothing), then writes the folder directory and its `.folder.toml` with
+    /// the chosen Appearance / Terminal / Logging overrides, expands the
+    /// parent, closes the editor and reports the new folder in the status
+    /// bar. Inherited rows stay absent from the stored profile.
+    pub fn save_new_folder_editor(&mut self) -> AppResult<AppProjection> {
+        if !self.folder_editor.is_new {
+            return self.save_folder_editor();
+        }
+        let parent_id = self.folder_editor.parent_id.clone();
+        if let Some(parent) = parent_id.as_deref() {
+            if self.config_document.find_folder(parent).is_none() {
+                return Err(AppError::new(format!(
+                    "saved-session folder `{parent}` was not found"
+                )));
+            }
+        }
+        let raw_name = self.folder_editor.folder_name.clone();
+        let folder_name = match yshell_config::validate_entry_name(&raw_name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.set_new_folder_name_error(&raw_name, &error);
+                return Ok(self.projection());
+            }
+        };
+        let Ok((terminal, logging)) = self.folder_editor_draft_overrides() else {
+            return Ok(self.projection());
+        };
+        let new_folder_id = self.next_folder_id(&folder_name);
+        let mut folder = FolderProfile::new(new_folder_id, folder_name.clone());
+        folder.terminal = terminal;
+        folder.logging = logging;
+        let parent_label = parent_id
+            .as_deref()
+            .and_then(|parent| self.config_document.find_folder(parent))
+            .map(|parent| parent.name.clone())
+            .unwrap_or_default();
+        if let Err(error) = self.config_store.session_tree().create_folder(
+            &mut self.config_document.folders,
+            parent_id.as_deref(),
+            folder,
+        ) {
+            return match error {
+                yshell_config::SessionTreeError::Name(name_error) => {
+                    self.set_new_folder_name_error(&raw_name, &name_error);
+                    Ok(self.projection())
+                }
+                other => Err(AppError::from_error(other)),
+            };
+        }
+        // The parent must be expanded so the new folder is visible in the tree.
+        if let Some(parent) = parent_id.as_deref() {
+            self.collapsed_saved_folders.remove(parent);
+        }
+        // Save = create and close (same as the Session Editor).
+        self.folder_editor.visible = false;
+        self.set_folder_editor_status(
+            "folder-defaults-created",
+            format!("Created folder `{folder_name}`."),
+            folder_name.clone(),
+            String::new(),
+        );
+        match parent_id.as_deref() {
+            Some(_) => self.set_status_kind(
+                "session-folder-created",
+                format!("Created folder `{folder_name}` under `{parent_label}`."),
+                folder_name,
+                parent_label,
+            ),
+            None => self.set_status_kind(
+                "session-folder-created-root",
+                format!(
+                    "Created folder `{folder_name}` in the session tree root and persisted it under sessions/."
+                ),
+                folder_name,
+                String::new(),
+            ),
+        }
         Ok(self.projection())
     }
 

@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 use yshell_config::{
     AccentColor, AppearanceMode, MiddleClickAction, MultiLinePastePolicy, RightClickAction,
-    SftpConflictAction, UiProfile,
+    SftpConflictAction, UiProfile, WideLineMode,
 };
 use yshell_ui::appearance::{self, AccentColors, ThemeMode};
 
@@ -322,6 +322,11 @@ pub(crate) fn detect_external_editors() -> Vec<DetectedEditor> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettingsSftpDraft {
     pub(crate) show_hidden: bool,
+    /// Show the local directory pane in the SFTP workspace.
+    pub(crate) show_local_directory: bool,
+    /// Default download directory while the local pane is hidden (free text
+    /// from the folder picker; empty = system Downloads folder).
+    pub(crate) download_directory_text: String,
     pub(crate) conflict_action: SftpConflictAction,
     pub(crate) editor: EditorChoice,
     /// Custom editor path (only used by [`EditorChoice::Custom`]).
@@ -332,14 +337,20 @@ pub(crate) struct SettingsSftpDraft {
 
 impl Default for SettingsSftpDraft {
     fn default() -> Self {
-        Self::from_profile(&yshell_config::SftpProfile::default(), Vec::new())
+        Self::from_profile(
+            &yshell_config::SftpProfile::default(),
+            &UiProfile::default(),
+            Vec::new(),
+        )
     }
 }
 
 impl SettingsSftpDraft {
-    /// Loads the draft from persisted `[sftp]` defaults.
+    /// Loads the draft from persisted `[sftp]` defaults and `[ui]` SFTP
+    /// visibility / download-directory settings.
     pub(crate) fn from_profile(
         profile: &yshell_config::SftpProfile,
+        ui: &UiProfile,
         detected_editors: Vec<DetectedEditor>,
     ) -> Self {
         let editor =
@@ -350,11 +361,31 @@ impl SettingsSftpDraft {
         };
         Self {
             show_hidden: profile.show_hidden,
+            show_local_directory: ui.sftp_show_local_directory,
+            download_directory_text: ui.sftp_download_directory.clone().unwrap_or_default(),
             conflict_action: profile.conflict_action,
             editor,
             editor_path_text,
             detected_editors,
         }
+    }
+
+    /// Validates the draft and returns the `[ui] sftp_download_directory`
+    /// value: `None` for empty input (system Downloads fallback), otherwise the
+    /// normalized absolute path. An existing regular file or a malformed path
+    /// is rejected.
+    pub(crate) fn download_directory_config_value(&self) -> Result<Option<String>, ()> {
+        let trimmed = self.download_directory_text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let resolved =
+            crate::local_fs::normalize_local_dir(trimmed, &crate::local_fs::default_local_dir())
+                .map_err(|_| ())?;
+        if resolved.exists() && !resolved.is_dir() {
+            return Err(());
+        }
+        Ok(Some(resolved.display().to_string()))
     }
 
     /// Conflict dropdown index (Ask 0 / Replace 1 / Skip 2 / Stop 3).
@@ -482,6 +513,8 @@ pub(crate) enum SettingsSftpStatus {
     Hint,
     /// Custom is selected but no executable path was picked yet.
     CustomEditorPathRequired,
+    /// The default download directory is malformed or points at a file.
+    DownloadDirectoryInvalid,
     Saved,
 }
 
@@ -490,6 +523,7 @@ impl SettingsSftpStatus {
         match self {
             Self::Hint => "hint",
             Self::CustomEditorPathRequired => "custom-editor-path-required",
+            Self::DownloadDirectoryInvalid => "download-directory-invalid",
             Self::Saved => "saved",
         }
     }
@@ -500,6 +534,9 @@ impl SettingsSftpStatus {
             Self::Hint => "Defaults apply to new SFTP tabs.".to_owned(),
             Self::CustomEditorPathRequired => {
                 "Choose the editor executable before saving.".to_owned()
+            }
+            Self::DownloadDirectoryInvalid => {
+                "Choose a valid folder for the default download directory.".to_owned()
             }
             Self::Saved => "Saved the SFTP defaults.".to_owned(),
         }
@@ -536,6 +573,14 @@ pub(crate) fn multi_line_paste_index(policy: MultiLinePastePolicy) -> i32 {
     }
 }
 
+/// Wide-line display mode dropdown index (Truncate 0 / Wrap 1).
+pub(crate) fn wide_line_mode_index(mode: WideLineMode) -> i32 {
+    match mode {
+        WideLineMode::Truncate => 0,
+        WideLineMode::Wrap => 1,
+    }
+}
+
 /// Terminal style (global color-scheme profile) names for the Appearance
 /// dropdown; the row is a `Style` picker, font/color editing stays in the
 /// Terminal Styles manager (D36).
@@ -563,8 +608,11 @@ impl AppRuntime {
     pub(crate) fn reload_settings_theme_drafts(&mut self) {
         self.settings_app_theme = AppThemeDraft::from_ui(&self.config_document.ui);
         self.settings_app_theme_baseline = self.settings_app_theme;
-        self.settings_sftp_draft =
-            SettingsSftpDraft::from_profile(&self.config_document.sftp, detect_external_editors());
+        self.settings_sftp_draft = SettingsSftpDraft::from_profile(
+            &self.config_document.sftp,
+            &self.config_document.ui,
+            detect_external_editors(),
+        );
         self.settings_sftp_status = SettingsSftpStatus::Hint;
     }
 
@@ -587,6 +635,7 @@ impl AppRuntime {
         self.settings_terminal_right_click = self.config_document.ui.terminal_right_click;
         self.settings_terminal_multi_line_paste = self.config_document.ui.terminal_multi_line_paste;
         self.settings_terminal_auto_copy = self.config_document.ui.terminal_auto_copy;
+        self.settings_terminal_wide_line_mode = self.config_document.ui.terminal_wide_line_mode;
     }
 
     /// Reverts the App theme instant preview to the persisted baseline.
@@ -634,6 +683,21 @@ impl AppRuntime {
     /// Settings → SFTP: Show hidden (default for new SFTP tabs).
     pub fn update_settings_sftp_show_hidden(&mut self, show_hidden: bool) -> AppProjection {
         self.settings_sftp_draft.show_hidden = show_hidden;
+        self.settings_sftp_status = SettingsSftpStatus::Hint;
+        self.projection()
+    }
+
+    /// Settings → SFTP: show the local directory pane.
+    pub fn update_settings_sftp_show_local_directory(&mut self, show_local: bool) -> AppProjection {
+        self.settings_sftp_draft.show_local_directory = show_local;
+        self.settings_sftp_status = SettingsSftpStatus::Hint;
+        self.projection()
+    }
+
+    /// Settings → SFTP: default download directory (folder picker result or
+    /// empty text for "system Downloads folder"). Draft only until Save.
+    pub fn update_settings_sftp_download_directory(&mut self, value: &str) -> AppProjection {
+        self.settings_sftp_draft.download_directory_text = value.to_owned();
         self.settings_sftp_status = SettingsSftpStatus::Hint;
         self.projection()
     }
@@ -714,6 +778,15 @@ impl AppRuntime {
                 return Ok(self.projection());
             }
         };
+        // 3b. SFTP: default download directory (empty = system Downloads).
+        let download_directory = match self.settings_sftp_draft.download_directory_config_value() {
+            Ok(value) => value,
+            Err(()) => {
+                self.settings_sftp_status = SettingsSftpStatus::DownloadDirectoryInvalid;
+                self.mark_ui_dirty();
+                return Ok(self.projection());
+            }
+        };
 
         // App theme (D36): persisted, not preview-only. The combined Appearance
         // draft keeps `app_mode` / `app_accent` in sync with the preview draft.
@@ -724,6 +797,9 @@ impl AppRuntime {
         self.config_document.ui.terminal_right_click = self.settings_terminal_right_click;
         self.config_document.ui.terminal_multi_line_paste = self.settings_terminal_multi_line_paste;
         self.config_document.ui.terminal_auto_copy = self.settings_terminal_auto_copy;
+        let wide_line_mode_changed = self.config_document.ui.terminal_wide_line_mode
+            != self.settings_terminal_wide_line_mode;
+        self.config_document.ui.terminal_wide_line_mode = self.settings_terminal_wide_line_mode;
         // Terminal profile: scrollback + global style / font (D36 §14.6).
         {
             let terminal = &mut self.config_document.terminal;
@@ -740,6 +816,9 @@ impl AppRuntime {
         self.config_document.sftp.show_hidden = self.settings_sftp_draft.show_hidden;
         self.config_document.sftp.conflict_action = self.settings_sftp_draft.conflict_action;
         self.config_document.sftp.external_editor = external_editor;
+        self.config_document.ui.sftp_show_local_directory =
+            self.settings_sftp_draft.show_local_directory;
+        self.config_document.ui.sftp_download_directory = download_directory;
 
         self.config_store
             .save(&self.config_document)
@@ -748,8 +827,19 @@ impl AppRuntime {
         // Apply the saved limits to open sessions (new terminals already read
         // the persisted profile).
         let terminal_profile = self.config_document.terminal.clone();
+        let wrap_wide_lines = self.config_document.ui.terminal_wide_line_mode == WideLineMode::Wrap;
+        // Apply the saved global terminal appearance (font family, font size,
+        // colour scheme, backup font) to the terminals that are already open,
+        // not only to terminals opened after saving. Sessions with their own
+        // overrides re-resolve against the new global defaults, exactly like a
+        // newly opened terminal would.
+        self.recapture_open_session_appearances();
         for runtime in self.sessions.values_mut() {
             runtime.configure_terminal_limits(&terminal_profile);
+            runtime.set_wide_line_mode(wrap_wide_lines);
+        }
+        if wide_line_mode_changed {
+            self.refresh_terminal_search_for_active_session();
         }
 
         self.settings_scrollback_lines_text = scrollback_lines.to_string();
@@ -761,6 +851,7 @@ impl AppRuntime {
         self.settings_app_theme_baseline = self.settings_app_theme;
         self.settings_sftp_draft = SettingsSftpDraft::from_profile(
             &self.config_document.sftp,
+            &self.config_document.ui,
             std::mem::take(&mut self.settings_sftp_draft.detected_editors),
         );
         self.settings_sftp_status = SettingsSftpStatus::Saved;
@@ -887,7 +978,7 @@ mod tests {
     fn sftp_editor_selection_maps_to_config_values() {
         let detected = vec![KNOWN_EXTERNAL_EDITORS[0], KNOWN_EXTERNAL_EDITORS[1]];
         let profile = yshell_config::SftpProfile::default();
-        let mut draft = SettingsSftpDraft::from_profile(&profile, detected);
+        let mut draft = SettingsSftpDraft::from_profile(&profile, &UiProfile::default(), detected);
         // Defaults: show hidden on, conflict Ask, system default editor.
         assert!(draft.show_hidden);
         assert_eq!(draft.conflict_index(), 0);
@@ -926,7 +1017,7 @@ mod tests {
             external_editor: Some("C:\\Tools\\editor.exe".to_owned()),
             ..Default::default()
         };
-        let reloaded = SettingsSftpDraft::from_profile(&profile, Vec::new());
+        let reloaded = SettingsSftpDraft::from_profile(&profile, &UiProfile::default(), Vec::new());
         assert_eq!(reloaded.editor, EditorChoice::Custom);
         assert_eq!(reloaded.editor_path_text, "C:\\Tools\\editor.exe");
 
@@ -953,6 +1044,8 @@ mod tests {
         assert_eq!(multi_line_paste_index(MultiLinePastePolicy::Ask), 0);
         assert_eq!(multi_line_paste_index(MultiLinePastePolicy::Paste), 1);
         assert_eq!(multi_line_paste_index(MultiLinePastePolicy::Block), 2);
+        assert_eq!(wide_line_mode_index(WideLineMode::Truncate), 0);
+        assert_eq!(wide_line_mode_index(WideLineMode::Wrap), 1);
     }
 
     #[test]
@@ -966,6 +1059,7 @@ mod tests {
         runtime.update_settings_sftp_show_hidden(false);
         runtime.update_settings_sftp_conflict_action(1);
         runtime.update_settings_terminal_auto_copy(true);
+        runtime.update_settings_terminal_wide_line_mode(1);
         runtime.update_settings_scrollback_lines("25000");
 
         let saved = runtime.save_settings_all().expect("save settings");
@@ -981,6 +1075,7 @@ mod tests {
         assert!(!document.sftp.show_hidden);
         assert_eq!(document.sftp.conflict_action, SftpConflictAction::Replace);
         assert!(document.ui.terminal_auto_copy);
+        assert_eq!(document.ui.terminal_wide_line_mode, WideLineMode::Wrap);
         assert_eq!(document.terminal.scrollback_lines, 25_000);
 
         // Reopening reloads the persisted values into the drafts.
@@ -989,6 +1084,7 @@ mod tests {
         assert_eq!(reopened.settings_appearance_accent_index, 2);
         assert!(!reopened.settings_sftp_show_hidden);
         assert_eq!(reopened.settings_sftp_conflict_index, 1);
+        assert_eq!(reopened.settings_terminal_wide_line_mode_index, 1);
     }
 
     #[test]
@@ -1060,5 +1156,79 @@ mod tests {
             blocked.settings_sftp_status_text,
             "Choose the editor executable before saving."
         );
+    }
+
+    #[test]
+    fn sftp_local_directory_visibility_and_download_directory_persist() {
+        let (temp, mut runtime) = tempdir_runtime();
+        runtime.open_settings_appearance();
+        let configured = temp.path().join("downloads");
+        let configured_text = configured.display().to_string();
+
+        runtime.update_settings_sftp_show_local_directory(false);
+        runtime.update_settings_sftp_download_directory(&configured_text);
+        let draft = runtime.projection();
+        assert!(!draft.settings_sftp_show_local_directory);
+        assert_eq!(draft.settings_sftp_download_directory_text, configured_text);
+        // Draft only: the persisted config is untouched until Save.
+        assert!(runtime.config_document.ui.sftp_show_local_directory);
+        assert_eq!(runtime.config_document.ui.sftp_download_directory, None);
+
+        let saved = runtime.save_settings_all().expect("save settings");
+        assert!(!saved.settings_appearance_visible);
+        assert!(!saved.sftp_show_local_directory);
+        assert!(!saved.settings_sftp_show_local_directory);
+        assert_eq!(saved.settings_sftp_download_directory_text, configured_text);
+        assert_eq!(
+            saved.settings_sftp_status_kind_text,
+            SettingsSftpStatus::Saved.kind_id()
+        );
+
+        let document = ConfigStore::new(temp.path())
+            .load_or_recover()
+            .expect("reload config")
+            .document;
+        assert!(!document.ui.sftp_show_local_directory);
+        assert_eq!(
+            document.ui.sftp_download_directory.as_deref(),
+            Some(configured_text.as_str())
+        );
+
+        // Reopening reloads the persisted values into the draft.
+        let reopened = runtime.open_settings_appearance();
+        assert!(!reopened.settings_sftp_show_local_directory);
+        assert_eq!(
+            reopened.settings_sftp_download_directory_text,
+            configured_text
+        );
+    }
+
+    #[test]
+    fn sftp_download_directory_rejects_a_file_and_empty_clears_the_setting() {
+        let (temp, mut runtime) = tempdir_runtime();
+        runtime.open_settings_appearance();
+        let file = temp.path().join("not-a-folder.txt");
+        std::fs::write(&file, b"x").expect("write file");
+        runtime.update_settings_sftp_download_directory(&file.display().to_string());
+
+        let blocked = runtime.save_settings_all().expect("save attempt");
+        assert!(blocked.settings_appearance_visible);
+        assert_eq!(
+            blocked.settings_sftp_status_kind_text,
+            "download-directory-invalid"
+        );
+        assert_eq!(
+            blocked.settings_sftp_status_text,
+            "Choose a valid folder for the default download directory."
+        );
+        assert_eq!(runtime.config_document.ui.sftp_download_directory, None);
+
+        // An empty value is valid and clears the configured default.
+        runtime.config_document.ui.sftp_download_directory = Some("D:\\old".to_owned());
+        runtime.update_settings_sftp_download_directory("   ");
+        let saved = runtime.save_settings_all().expect("save settings");
+        assert!(!saved.settings_appearance_visible);
+        assert_eq!(runtime.config_document.ui.sftp_download_directory, None);
+        assert_eq!(saved.settings_sftp_download_directory_text, "");
     }
 }

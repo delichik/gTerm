@@ -7,7 +7,7 @@
 
 use crate::sftp_view::format_sftp_size;
 use yshell_sftp::{
-    OverwritePolicy, TransferDirection, TransferQueue, TransferStatus, TransferTask,
+    OverwritePolicy, ProgressUnit, TransferDirection, TransferQueue, TransferStatus, TransferTask,
     TreeTransferReport,
 };
 
@@ -77,6 +77,19 @@ impl AppRuntime {
             .join("\n");
         (rows, false)
     }
+
+    /// Marks a queued transfer's progress counters as top-level item counts
+    /// (move/delete batches) instead of bytes.
+    pub(crate) fn mark_transfer_progress_unit(&mut self, transfer_id: &str, unit: ProgressUnit) {
+        if let Some(task) = self
+            .transfer_queue
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == transfer_id)
+        {
+            task.progress_unit = unit;
+        }
+    }
 }
 
 /// A transfer that stopped on Ask-policy conflicts: the conflict dialog shows
@@ -136,6 +149,11 @@ impl AppRuntime {
             .pause(transfer_id)
             .map_err(AppError::from_error)?;
         if changed {
+            // Park the real worker at its next checkpoint. A queued job that
+            // has not started yet checks the gate before taking a slot.
+            if let Some(handle) = self.sftp_jobs.as_mut() {
+                handle.pause(transfer_id);
+            }
             self.set_status_kind(
                 "transfer-paused",
                 format!("Paused transfer `{transfer_id}`."),
@@ -155,8 +173,27 @@ impl AppRuntime {
 
     /// Pauses every queued or running transfer in the shared queue.
     pub fn pause_all_sftp_transfers(&mut self) -> AppProjection {
+        // Collect the ids before the state flip: both queued and running tasks
+        // change to paused, and each in-flight worker has to be parked.
+        let active_ids: Vec<String> = self
+            .transfer_queue
+            .tasks
+            .iter()
+            .filter(|task| {
+                matches!(
+                    task.status,
+                    TransferStatus::Queued | TransferStatus::Running
+                )
+            })
+            .map(|task| task.id.clone())
+            .collect();
         let changed = self.transfer_queue.pause_all_pausable();
         if changed > 0 {
+            if let Some(handle) = self.sftp_jobs.as_mut() {
+                for id in &active_ids {
+                    handle.pause(id);
+                }
+            }
             self.set_status_kind(
                 "transfers-paused-all",
                 format!("Paused {changed} transfer(s)."),
@@ -176,8 +213,20 @@ impl AppRuntime {
 
     /// Resumes every paused transfer in the shared queue.
     pub fn resume_all_sftp_transfers(&mut self) -> AppProjection {
+        let paused_ids: Vec<String> = self
+            .transfer_queue
+            .tasks
+            .iter()
+            .filter(|task| task.status == TransferStatus::Paused)
+            .map(|task| task.id.clone())
+            .collect();
         let changed = self.transfer_queue.resume_all_paused();
         if changed > 0 {
+            if let Some(handle) = self.sftp_jobs.as_mut() {
+                for id in &paused_ids {
+                    handle.resume(id);
+                }
+            }
             for _ in 0..changed {
                 let _ = self.transfer_queue.start_next();
             }
@@ -205,6 +254,11 @@ impl AppRuntime {
             .resume(transfer_id)
             .map_err(AppError::from_error)?;
         if changed {
+            // Wake the parked worker first: the copy continues from its
+            // current offset while the queue row returns to running.
+            if let Some(handle) = self.sftp_jobs.as_mut() {
+                handle.resume(transfer_id);
+            }
             let _ = self.transfer_queue.start_next();
             self.set_status_kind(
                 "transfer-resumed",
@@ -227,18 +281,67 @@ impl AppRuntime {
     pub fn retry_sftp_transfer(&mut self, transfer_id: &str) -> AppResult<AppProjection> {
         let task = self.sftp_transfer_task(transfer_id)?;
         let (status, retry_count, max_retries) = (task.status, task.retry_count, task.max_retries);
+        // A retry must resubmit the original spec to the transfer worker. The
+        // worker handle keeps specs of failed jobs (see
+        // `apply_sftp_job_message`), so a failed row can genuinely run again
+        // with the same id and retry counter instead of only flipping the
+        // queue state to Running (BUG-12-2).
+        let spec = if status == TransferStatus::Failed && retry_count < max_retries {
+            match self
+                .sftp_jobs
+                .as_ref()
+                .and_then(|handle| handle.spec(transfer_id))
+            {
+                Some(spec) => Some(spec),
+                None => {
+                    self.set_status_kind(
+                        "transfer-retry-unavailable",
+                        format!(
+                            "Transfer `{transfer_id}` has no retained job details, so it was not retried."
+                        ),
+                        transfer_id.to_owned(),
+                        String::new(),
+                    );
+                    return Ok(self.projection());
+                }
+            }
+        } else {
+            None
+        };
         let retried = self
             .transfer_queue
             .retry(transfer_id)
             .map_err(AppError::from_error)?;
         if retried {
-            let _ = self.transfer_queue.start_next();
-            self.set_status_kind(
-                "transfer-requeued",
-                format!("Re-queued transfer `{transfer_id}` for another attempt."),
-                transfer_id.to_owned(),
-                String::new(),
-            );
+            let accepted = spec.is_some_and(|spec| {
+                self.sftp_jobs
+                    .as_mut()
+                    .is_some_and(|handle| handle.submit(transfer_id.to_owned(), spec))
+            });
+            if accepted {
+                // Mark this exact task Running (do not let start_next() pick an
+                // unrelated queued row); the worker's Progress message will
+                // update totals from here.
+                update_sftp_transfer_progress(&mut self.transfer_queue, transfer_id, 0, None);
+                self.set_status_kind(
+                    "transfer-requeued",
+                    format!("Re-queued transfer `{transfer_id}` for another attempt."),
+                    transfer_id.to_owned(),
+                    String::new(),
+                );
+            } else {
+                let _ = self
+                    .transfer_queue
+                    .fail(transfer_id, "transfer worker is unavailable".to_owned());
+                self.set_status_kind(
+                    "transfer-retry-failed",
+                    format!(
+                        "Could not retry transfer `{transfer_id}`: the transfer worker is unavailable."
+                    ),
+                    transfer_id.to_owned(),
+                    String::new(),
+                );
+            }
         } else if status == TransferStatus::Failed {
             self.set_status_kind(
                 "transfer-retries-exhausted",
@@ -299,9 +402,26 @@ impl AppRuntime {
 
     /// Removes a transfer from the queue regardless of status.
     pub fn remove_sftp_transfer(&mut self, transfer_id: &str) -> AppResult<AppProjection> {
+        let was_active = self
+            .sftp_transfer_task(transfer_id)
+            .map(|task| {
+                matches!(
+                    task.status,
+                    TransferStatus::Queued | TransferStatus::Running | TransferStatus::Paused
+                )
+            })
+            .unwrap_or(false);
         self.transfer_queue
             .remove(transfer_id)
             .map_err(AppError::from_error)?;
+        if let Some(handle) = self.sftp_jobs.as_mut() {
+            // Removing a still-active row must also stop its worker; otherwise
+            // the transfer would keep writing with no row to report to.
+            if was_active {
+                handle.cancel(transfer_id);
+            }
+            handle.forget(transfer_id);
+        }
         self.set_status_kind(
             "transfer-removed",
             format!("Removed transfer `{transfer_id}` from the queue."),
@@ -444,6 +564,13 @@ pub(crate) fn queue_task_state_for_report(
             )),
         );
     }
+    // A conflict resolved with "Skip" re-runs the job with an explicit skip
+    // policy and reports `completed = 0, skipped > 0`. Nothing was written, so
+    // this must not become a fake "completed 0 B" row (BUG-12-1). Use the
+    // terminal cancelled state so completed counts/clear-completed ignore it.
+    if report.completed == 0 && report.failed.is_empty() && report.skipped > 0 {
+        return (TransferStatus::Cancelled, None);
+    }
     (TransferStatus::Completed, None)
 }
 
@@ -453,10 +580,29 @@ pub(crate) fn apply_sftp_tree_report(
     transfer_id: &str,
     report: &TreeTransferReport,
 ) {
+    // A single-file Rename conflict writes to a numbered sibling. Reflect the
+    // actual destination in the queue row instead of showing the requested
+    // path that was not written (BUG-12-3).
+    if let Some(actual) = report.actual_destination.as_deref() {
+        if let Some(task) = queue.tasks.iter_mut().find(|task| task.id == transfer_id) {
+            task.destination_path = actual.to_owned();
+        }
+    }
     let (status, error) = queue_task_state_for_report(report);
     match status {
         TransferStatus::Completed => {
-            let _ = queue.complete(transfer_id, report.bytes_transferred);
+            // Item-denominated rows (move/delete) complete at 100 % of their
+            // item counter; `report.bytes_transferred` is zero for them.
+            let item_total = queue
+                .tasks
+                .iter()
+                .find(|task| task.id == transfer_id)
+                .and_then(|task| {
+                    (task.progress_unit == ProgressUnit::Items)
+                        .then_some(task.total_bytes.unwrap_or(task.bytes_done))
+                });
+            let done = item_total.unwrap_or(report.bytes_transferred);
+            let _ = queue.complete(transfer_id, done);
         }
         TransferStatus::Cancelled => {
             let _ = queue.cancel(transfer_id);
@@ -501,9 +647,20 @@ fn transfer_row_data(task: &TransferTask) -> TransferRowData {
         destination_text: task.destination_path.clone(),
         status_id: status_id.to_owned(),
         status_text: status_id.to_owned(),
-        progress_text: match progress_percent {
-            Some(percent) => format!("{percent}%"),
-            None => format_sftp_size(task.bytes_done),
+        progress_text: match task.progress_unit {
+            ProgressUnit::Bytes => match progress_percent {
+                Some(percent) => format!("{percent}%"),
+                None => format_sftp_size(task.bytes_done),
+            },
+            // Move / delete batches: `bytes_done` and `total_bytes` are
+            // top-level item counts. Show `done/total` instead of `-1%` or a
+            // misleading `0 B`.
+            ProgressUnit::Items => match task.total_bytes {
+                Some(total) if total > 0 => {
+                    format!("{}/{}", task.bytes_done.min(total), total)
+                }
+                _ => task.bytes_done.to_string(),
+            },
         },
         progress_percent: progress_percent.map(i32::from).unwrap_or(-1),
         error_text: task.last_error.clone().unwrap_or_default(),
@@ -647,6 +804,28 @@ mod tests {
             "/local/app.log".to_owned(),
             None,
         );
+        // A real failed job retains its spec in the worker handle so Retry can
+        // submit it again with the same id (BUG-12-2).
+        let spec = crate::sftp_jobs::SftpJobSpec::UploadFile {
+            config: yshell_ssh::SshConnectionConfig::new(
+                "127.0.0.1",
+                1,
+                yshell_ssh::AuthMethod::Password {
+                    username: "test".to_owned(),
+                    password: String::new(),
+                },
+            ),
+            local: std::path::PathBuf::from("/local/report.txt"),
+            remote: "/srv/report.txt".to_owned(),
+            options: yshell_sftp::TreeTransferOptions::default(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<crate::sftp_jobs::SftpJob>();
+        let mut handle = crate::sftp_jobs::SftpJobHandle::with_limiter(
+            tx,
+            std::sync::Arc::new(crate::sftp_jobs::TransferLimiter::new(1)),
+        );
+        assert!(handle.submit(first.clone(), spec.clone()));
+        runtime.sftp_jobs = Some(handle);
 
         // Newest first. `enqueue` starts the next queued task, so both tasks
         // are running while the (synchronous) UI thread is not blocked in a
@@ -685,6 +864,12 @@ mod tests {
 
         runtime.retry_sftp_transfer(&first).expect("retry");
         assert_eq!(runtime.sftp_transfer_rows()[1].status_id, "running");
+        // The retry really resubmitted the original spec to the worker; it did
+        // not just flip the queue state to Running.
+        let submitted: Vec<_> = rx.try_iter().collect();
+        assert_eq!(submitted.len(), 2);
+        assert_eq!(submitted[1].id, first);
+        assert_eq!(submitted[1].spec, spec);
 
         runtime
             .remove_sftp_transfer(&second)
@@ -697,6 +882,25 @@ mod tests {
         assert!(runtime.sftp_transfer_rows()[0].can_remove);
         assert!(!runtime.sftp_transfer_rows()[0].can_retry);
         assert!(runtime.remove_sftp_transfer("sftp-transfer-404").is_err());
+    }
+
+    #[test]
+    fn retry_without_a_retained_spec_refuses_and_keeps_the_row_failed() {
+        let (_temp, mut runtime) = runtime();
+        let id = runtime.enqueue_sftp_transfer(
+            TransferDirection::Upload,
+            "/local/report.txt".to_owned(),
+            "/srv/report.txt".to_owned(),
+            Some(100),
+        );
+        runtime.fail_sftp_transfer(&id, "network".to_owned());
+        let projection = runtime.retry_sftp_transfer(&id).expect("retry");
+        assert_eq!(runtime.sftp_transfer_rows()[0].status_id, "failed");
+        assert!(projection
+            .status_kind
+            .contains("transfer-retry-unavailable"));
+        assert!(runtime.status_text.contains("no retained job details"));
+        assert_eq!(runtime.sftp_transfer_counts().failed, 1);
     }
 
     #[test]
@@ -780,6 +984,17 @@ mod tests {
         assert_eq!(status, TransferStatus::Failed);
         assert!(error.expect("reason").contains("2 name conflict"));
 
+        // Conflict resolved with Skip: nothing was written, so a skipped-only
+        // report must not count as a completed 0 B transfer (BUG-12-1).
+        let skipped = TreeTransferReport {
+            skipped: 1,
+            ..TreeTransferReport::default()
+        };
+        assert_eq!(
+            queue_task_state_for_report(&skipped),
+            (TransferStatus::Cancelled, None)
+        );
+
         let cancelled = TreeTransferReport {
             cancelled: true,
             ..TreeTransferReport::default()
@@ -811,6 +1026,19 @@ mod tests {
         assert!(row.is_completed);
         assert_eq!(row.progress_text, "4.0 KB");
 
+        // A single-file Rename conflict reports the actual numbered sibling;
+        // the queue row must show what was really written (BUG-12-3).
+        let renamed = TreeTransferReport {
+            completed: 1,
+            bytes_transferred: 52,
+            actual_destination: Some("/srv/tree (1).txt".to_owned()),
+            ..TreeTransferReport::default()
+        };
+        apply_sftp_tree_report(&mut runtime.transfer_queue, &id, &renamed);
+        let row = runtime.sftp_transfer_rows()[0].clone();
+        assert!(row.is_completed);
+        assert_eq!(row.destination_text, "/srv/tree (1).txt");
+
         let failing = TreeTransferReport {
             failed: vec![("/srv/tree/a".to_owned(), "io".to_owned())],
             bytes_transferred: 10,
@@ -840,6 +1068,7 @@ mod tests {
             bytes_transferred: 2048,
             cancelled: false,
             skipped_items: Vec::new(),
+            actual_destination: None,
         };
         let text = tree_transfer_status_text(&report, TransferDirection::Download, "/local/dir");
         assert!(text.contains("Downloaded tree `/local/dir`"));
@@ -857,5 +1086,392 @@ mod tests {
             &mut queue, "missing", 5, None
         ));
         assert!(queue.tasks.is_empty());
+    }
+
+    #[test]
+    fn move_and_delete_rows_show_item_progress_instead_of_unknown_bytes() {
+        let (_temp, mut runtime) = runtime();
+        let items = runtime.enqueue_sftp_transfer(
+            TransferDirection::Download,
+            "/srv/a".to_owned(),
+            "/srv/dst/a".to_owned(),
+            None,
+        );
+        runtime.mark_transfer_progress_unit(&items, yshell_sftp::ProgressUnit::Items);
+        update_sftp_transfer_progress(&mut runtime.transfer_queue, &items, 2, Some(10));
+        let row = runtime
+            .sftp_transfer_rows()
+            .into_iter()
+            .find(|row| row.id == items)
+            .expect("items row");
+        assert_eq!(row.progress_text, "2/10");
+        assert_eq!(row.progress_percent, 20);
+        assert!(!row.progress_text.contains(" B"));
+
+        // Byte-counted rows keep the existing percent / human-size text.
+        let bytes = runtime.enqueue_sftp_transfer(
+            TransferDirection::Upload,
+            "/local/b.bin".to_owned(),
+            "/srv/b.bin".to_owned(),
+            None,
+        );
+        update_sftp_transfer_progress(&mut runtime.transfer_queue, &bytes, 65536, Some(131072));
+        let row = runtime
+            .sftp_transfer_rows()
+            .into_iter()
+            .find(|row| row.id == bytes)
+            .expect("bytes row");
+        assert_eq!(row.progress_text, "50%");
+        assert_eq!(row.progress_percent, 50);
+
+        // Paused item row keeps its count; completion still reads 100%.
+        runtime.pause_sftp_transfer(&items).expect("pause");
+        let completed = runtime
+            .sftp_transfer_rows()
+            .into_iter()
+            .find(|row| row.id == items)
+            .expect("items row");
+        assert_eq!(completed.progress_text, "2/10");
+        assert!(completed.can_resume);
+
+        // Completing an item-denominated row lands on total/total (100 %),
+        // not on `report.bytes_transferred` (always 0 for move/delete).
+        apply_sftp_tree_report(
+            &mut runtime.transfer_queue,
+            &items,
+            &TreeTransferReport {
+                completed: 1,
+                ..TreeTransferReport::default()
+            },
+        );
+        let completed = runtime
+            .sftp_transfer_rows()
+            .into_iter()
+            .find(|row| row.id == items)
+            .expect("items row");
+        assert_eq!(completed.status_id, "completed");
+        assert_eq!(completed.progress_text, "10/10");
+        assert_eq!(completed.progress_percent, 100);
+    }
+
+    #[test]
+    fn bulk_pause_resume_cancel_and_remove_reach_the_in_flight_job_gates() {
+        let (_temp, mut runtime) = runtime();
+        let first = runtime.enqueue_sftp_transfer(
+            TransferDirection::Upload,
+            "/local/a.bin".to_owned(),
+            "/srv/a.bin".to_owned(),
+            Some(10),
+        );
+        let second = runtime.enqueue_sftp_transfer(
+            TransferDirection::Download,
+            "/srv/b.bin".to_owned(),
+            "/local/b.bin".to_owned(),
+            None,
+        );
+        let spec = crate::sftp_jobs::SftpJobSpec::UploadFile {
+            config: yshell_ssh::SshConnectionConfig::new(
+                "127.0.0.1",
+                1,
+                yshell_ssh::AuthMethod::Agent {
+                    username: "test".to_owned(),
+                },
+            ),
+            local: std::path::PathBuf::from("/local/a.bin"),
+            remote: "/srv/a.bin".to_owned(),
+            options: yshell_sftp::TreeTransferOptions::default(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<crate::sftp_jobs::SftpJob>();
+        let mut handle = crate::sftp_jobs::SftpJobHandle::with_limiter(
+            tx,
+            std::sync::Arc::new(crate::sftp_jobs::TransferLimiter::new(2)),
+        );
+        assert!(handle.submit(first.clone(), spec.clone()));
+        assert!(handle.submit(second.clone(), spec));
+        runtime.sftp_jobs = Some(handle);
+        let jobs: Vec<_> = rx.try_iter().collect();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|job| !job.gate.is_paused()));
+
+        // Bulk pause must park *every* active job, not only flip queue rows.
+        let paused = runtime.pause_all_sftp_transfers();
+        assert!(paused.status_kind.contains("transfers-paused-all"));
+        assert!(jobs.iter().all(|job| job.gate.is_paused()));
+        assert_eq!(runtime.sftp_transfer_counts().paused, 2);
+
+        // Bulk resume wakes the same gates again and returns the rows to
+        // running (start_next promotes both resumed tasks).
+        let resumed = runtime.resume_all_sftp_transfers();
+        assert!(resumed.status_kind.contains("transfers-resumed-all"));
+        assert!(jobs.iter().all(|job| !job.gate.is_paused()));
+        assert_eq!(runtime.sftp_transfer_counts().running, 2);
+
+        // Row cancel flips the worker gate's cancel state (and wakes a pause).
+        runtime.cancel_sftp_transfer(&first).expect("cancel");
+        assert!(jobs[0].gate.is_cancelled());
+        assert!(!jobs[1].gate.is_cancelled());
+
+        // Removing a still-active row must also stop its worker instead of
+        // leaving an orphan transfer running with no row to report to.
+        runtime
+            .remove_sftp_transfer(&second)
+            .expect("remove active");
+        assert!(jobs[1].gate.is_cancelled());
+        assert_eq!(runtime.sftp_transfer_counts().total, 1);
+    }
+
+    fn upload_spec(local: &str, remote: &str) -> crate::sftp_jobs::SftpJobSpec {
+        crate::sftp_jobs::SftpJobSpec::UploadFile {
+            config: yshell_ssh::SshConnectionConfig::new(
+                "127.0.0.1",
+                1,
+                yshell_ssh::AuthMethod::Agent {
+                    username: "test".to_owned(),
+                },
+            ),
+            local: std::path::PathBuf::from(local),
+            remote: remote.to_owned(),
+            options: yshell_sftp::TreeTransferOptions::default(),
+        }
+    }
+
+    /// Attaches a raw worker handle (no worker threads) so tests can inspect
+    /// the jobs the runtime submits and inject worker messages directly.
+    fn attach_raw_handle(
+        runtime: &mut AppRuntime,
+        id: &str,
+        spec: crate::sftp_jobs::SftpJobSpec,
+    ) -> std::sync::mpsc::Receiver<crate::sftp_jobs::SftpJob> {
+        let (tx, rx) = std::sync::mpsc::channel::<crate::sftp_jobs::SftpJob>();
+        let mut handle = crate::sftp_jobs::SftpJobHandle::with_limiter(
+            tx,
+            std::sync::Arc::new(crate::sftp_jobs::TransferLimiter::new(1)),
+        );
+        assert!(handle.submit(id.to_owned(), spec));
+        runtime.sftp_jobs = Some(handle);
+        rx
+    }
+
+    #[test]
+    fn late_failed_or_completed_after_cancel_never_overwrites_terminal_rows() {
+        use crate::sftp_jobs::{SftpJobMessage, SftpJobOutcome};
+        let (_temp, mut runtime) = runtime();
+        let id = runtime.enqueue_sftp_transfer(
+            TransferDirection::Upload,
+            "/local/a.bin".to_owned(),
+            "/srv/a.bin".to_owned(),
+            Some(100),
+        );
+        let rx = attach_raw_handle(&mut runtime, &id, upload_spec("/local/a.bin", "/srv/a.bin"));
+        let job = rx.try_recv().expect("initial submission");
+        runtime.cancel_sftp_transfer(&id).expect("cancel");
+        assert!(job.gate.is_cancelled());
+        assert_eq!(runtime.sftp_transfer_rows()[0].status_id, "cancelled");
+
+        // A genuine I/O error races the cancel: the late Failed must not turn
+        // the cancelled row into failed (or attach an error text).
+        let _ = runtime.apply_sftp_job_message(SftpJobMessage::Finished {
+            id: id.clone(),
+            outcome: SftpJobOutcome::Failed {
+                reason: "connection reset by peer".to_owned(),
+                report: None,
+            },
+        });
+        let row = runtime.sftp_transfer_rows()[0].clone();
+        assert_eq!(
+            row.status_id, "cancelled",
+            "late Failed overwrote cancelled"
+        );
+        assert!(!row.is_failed);
+        assert!(
+            row.error_text.is_empty(),
+            "late error leaked: {}",
+            row.error_text
+        );
+
+        // A late Completed (the copy finished just as the user cancelled) must
+        // not flip the cancelled row to completed either.
+        let _ = runtime.apply_sftp_job_message(SftpJobMessage::Finished {
+            id: id.clone(),
+            outcome: SftpJobOutcome::Completed(TreeTransferReport {
+                completed: 1,
+                bytes_transferred: 100,
+                ..TreeTransferReport::default()
+            }),
+        });
+        assert_eq!(runtime.sftp_transfer_rows()[0].status_id, "cancelled");
+        assert!(runtime.transfer_queue.tasks[0].last_error.is_none());
+
+        // Late progress from the racing worker is ignored for terminal rows.
+        let _ = runtime.apply_sftp_job_message(SftpJobMessage::Progress {
+            id: id.clone(),
+            bytes_done: 88,
+            bytes_total: 100,
+        });
+        assert_eq!(runtime.sftp_transfer_rows()[0].progress_percent, 0);
+
+        // The other direction: a completed row ignores a late Failed too.
+        let done = runtime.enqueue_sftp_transfer(
+            TransferDirection::Download,
+            "/srv/b.bin".to_owned(),
+            "/local/b.bin".to_owned(),
+            Some(10),
+        );
+        runtime.complete_sftp_transfer(&done, 10);
+        let _ = runtime.apply_sftp_job_message(SftpJobMessage::Finished {
+            id: done.clone(),
+            outcome: SftpJobOutcome::Failed {
+                reason: "late failure".to_owned(),
+                report: None,
+            },
+        });
+        let done_row = runtime
+            .sftp_transfer_rows()
+            .into_iter()
+            .find(|row| row.id == done)
+            .expect("completed row");
+        assert!(done_row.is_completed);
+        assert!(!done_row.is_failed);
+        assert!(done_row.error_text.is_empty());
+    }
+
+    #[test]
+    fn parked_message_records_state_and_resume_resubmits_from_the_saved_offset() {
+        use crate::sftp_jobs::{JobResumeState, SftpJobMessage};
+        let (_temp, mut runtime) = runtime();
+        let id = runtime.enqueue_sftp_transfer(
+            TransferDirection::Upload,
+            "/local/a.bin".to_owned(),
+            "/srv/a.bin".to_owned(),
+            Some(100),
+        );
+        let rx = attach_raw_handle(&mut runtime, &id, upload_spec("/local/a.bin", "/srv/a.bin"));
+        let first_job = rx.try_recv().expect("initial submission");
+        runtime.pause_sftp_transfer(&id).expect("pause");
+        assert!(first_job.gate.is_paused());
+        assert_eq!(runtime.sftp_transfer_rows()[0].status_id, "paused");
+
+        // The worker observed the pause at 40 % and released its thread: it
+        // sends a non-terminal Parked carrying the resume state.
+        let state = JobResumeState {
+            resume_offset: 40,
+            part_paths: vec!["/srv/a.bin.yshell-part-sftp-transfer-1".to_owned()],
+            ..JobResumeState::default()
+        };
+        let _ = runtime.apply_sftp_job_message(SftpJobMessage::Parked {
+            id: id.clone(),
+            report: TreeTransferReport {
+                bytes_transferred: 40,
+                ..TreeTransferReport::default()
+            },
+            resume_state: std::sync::Arc::new(state),
+        });
+        let row = runtime.sftp_transfer_rows()[0].clone();
+        assert_eq!(row.status_id, "paused", "Parked must stay non-terminal");
+        assert_eq!(row.progress_percent, 40);
+        assert!(runtime.sftp_jobs.as_ref().is_some_and(|h| h.is_parked(&id)));
+        assert!(
+            rx.try_recv().is_err(),
+            "Parked alone must not submit a new job"
+        );
+
+        // Resuming re-submits the original spec with the saved state, and the
+        // row returns to running.
+        runtime.resume_sftp_transfer(&id).expect("resume");
+        let resumed = rx.try_recv().expect("resumed submission");
+        assert_eq!(resumed.id, id);
+        let resume = resumed.resume.as_ref().expect("resume state attached");
+        assert_eq!(resume.resume_offset, 40);
+        assert_eq!(
+            resume.part_paths,
+            vec!["/srv/a.bin.yshell-part-sftp-transfer-1".to_owned()]
+        );
+        assert!(!runtime.sftp_jobs.as_ref().unwrap().is_parked(&id));
+        assert_eq!(runtime.sftp_transfer_rows()[0].status_id, "running");
+    }
+
+    #[test]
+    fn parked_message_arriving_after_an_early_resume_is_resubmitted_immediately() {
+        use crate::sftp_jobs::{JobResumeState, SftpJobMessage};
+        let (_temp, mut runtime) = runtime();
+        let id = runtime.enqueue_sftp_transfer(
+            TransferDirection::Upload,
+            "/local/a.bin".to_owned(),
+            "/srv/a.bin".to_owned(),
+            Some(100),
+        );
+        let rx = attach_raw_handle(&mut runtime, &id, upload_spec("/local/a.bin", "/srv/a.bin"));
+        let first_job = rx.try_recv().expect("initial submission");
+        runtime.pause_sftp_transfer(&id).expect("pause");
+        assert!(first_job.gate.is_paused());
+
+        // The user clicks Resume before the Parked message reaches the Host:
+        // the pause flag is cleared in place and the row is running again.
+        runtime.resume_sftp_transfer(&id).expect("early resume");
+        assert!(!first_job.gate.is_paused());
+        assert_eq!(runtime.sftp_transfer_rows()[0].status_id, "running");
+
+        // The worker had already unwound and its Parked message now arrives.
+        // The Host must notice the row is no longer paused and submit the
+        // resumed job from the state instead of leaving it stuck in parked.
+        let _ = runtime.apply_sftp_job_message(SftpJobMessage::Parked {
+            id: id.clone(),
+            report: TreeTransferReport {
+                bytes_transferred: 25,
+                ..TreeTransferReport::default()
+            },
+            resume_state: std::sync::Arc::new(JobResumeState {
+                resume_offset: 25,
+                ..JobResumeState::default()
+            }),
+        });
+        let resubmitted = rx
+            .try_recv()
+            .expect("Parked after early resume must resubmit");
+        assert_eq!(resubmitted.id, id);
+        assert_eq!(
+            resubmitted.resume.as_ref().map(|state| state.resume_offset),
+            Some(25)
+        );
+        assert_eq!(runtime.sftp_transfer_rows()[0].status_id, "running");
+        assert!(!runtime.sftp_jobs.as_ref().unwrap().is_parked(&id));
+    }
+
+    #[test]
+    fn parked_message_for_a_cancelled_row_is_discarded_not_resumed() {
+        use crate::sftp_jobs::{JobResumeState, SftpJobMessage};
+        let (_temp, mut runtime) = runtime();
+        let id = runtime.enqueue_sftp_transfer(
+            TransferDirection::Upload,
+            "/local/a.bin".to_owned(),
+            "/srv/a.bin".to_owned(),
+            Some(100),
+        );
+        let rx = attach_raw_handle(&mut runtime, &id, upload_spec("/local/a.bin", "/srv/a.bin"));
+        let _first_job = rx.try_recv().expect("initial submission");
+        runtime.pause_sftp_transfer(&id).expect("pause");
+        runtime.cancel_sftp_transfer(&id).expect("cancel");
+        assert_eq!(runtime.sftp_transfer_rows()[0].status_id, "cancelled");
+
+        // The in-flight Parked message arrives after the cancel: it must not
+        // leave a dormant parked job behind, and nothing is resubmitted.
+        let _ = runtime.apply_sftp_job_message(SftpJobMessage::Parked {
+            id: id.clone(),
+            report: TreeTransferReport {
+                bytes_transferred: 10,
+                ..TreeTransferReport::default()
+            },
+            resume_state: std::sync::Arc::new(JobResumeState {
+                resume_offset: 10,
+                ..JobResumeState::default()
+            }),
+        });
+        assert_eq!(runtime.sftp_transfer_rows()[0].status_id, "cancelled");
+        assert!(!runtime.sftp_jobs.as_ref().unwrap().is_parked(&id));
+        assert!(rx.try_recv().is_err(), "a cancelled row must not resubmit");
+        // Resuming a cancelled row is refused by the queue state.
+        runtime.resume_sftp_transfer(&id).expect("resume refused");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(runtime.sftp_transfer_rows()[0].status_id, "cancelled");
     }
 }

@@ -173,6 +173,8 @@ export global Theme {
     out property <length> terminal-padding-x: 6px;
     /// 终端表面内容区上下内边距（UI-1 / D9：pane 贴边，上下不再留白）。
     out property <length> terminal-padding-y: 0px;
+    /// 终端右侧常驻滚动条槽宽：占用内容宽度（视口列数据此扣除），无可回翻时显示为禁用态。
+    out property <length> terminal-scrollbar-width: 12px;
     /// 终端配色预览表面高度（Settings 外观 / Session Editor Terminal Style 共用，
     /// 两边视觉一致；宽度跟随内容区整行）。
     ///
@@ -311,4 +313,22 @@ export global Theme {
     out property <duration> duration-instant: 0ms;
     /// §6.3 状态栏连接点呼吸（1.5s 无限 alternate）。
     out property <duration> duration-breathe: animations-enabled ? 1500ms : 0ms;
+
+    // AI control rainbow border tokens (moved out of terminal_view.slint so
+    // hardcoded colors stay inside the Theme token source of truth).
+    out property <color> ai-glow-top-start: #4ECDC488;
+    out property <color> ai-glow-top-mid: #56B6F588;
+    out property <color> ai-glow-top-end: #A78BFA88;
+    out property <color> ai-glow-top-wash-start: #56B6F530;
+    out property <color> ai-glow-top-wash-end: #56B6F500;
+    out property <color> ai-glow-right-mid: #E879F988;
+    out property <color> ai-glow-right-end: #F472B688;
+    out property <color> ai-glow-right-wash-start: #C084FC30;
+    out property <color> ai-glow-right-wash-end: #C084FC00;
+    out property <color> ai-glow-bottom-mid: #C084FC88;
+    out property <color> ai-glow-bottom-end: #38BDF888;
+    out property <color> ai-glow-bottom-wash-start: #E879F92E;
+    out property <color> ai-glow-bottom-wash-end: #E879F900;
+    out property <color> ai-glow-left-wash-start: #4ECDC42E;
+    out property <color> ai-glow-left-wash-end: #4ECDC400;
 }
