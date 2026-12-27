@@ -26,6 +26,23 @@ use super::theme::{
 };
 use super::*;
 
+/// The two transcript formats the Folder Editor can store. A stored value
+/// other than `raw` (including the legacy config default `text`) is treated
+/// as `sanitized` at runtime, so reads from the parent chain normalize it to
+/// the same vocabulary the editor's choice row validates.
+fn normalized_logging_format(format: &str) -> &'static str {
+    if format.eq_ignore_ascii_case(LOG_FORMAT_RAW) {
+        LOG_FORMAT_RAW
+    } else {
+        "sanitized"
+    }
+}
+
+fn normalized_logging_profile(mut profile: LoggingProfile) -> LoggingProfile {
+    profile.format = normalized_logging_format(&profile.format).to_owned();
+    profile
+}
+
 /// Editable state of the Folder Editor dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FolderEditorState {
@@ -67,7 +84,7 @@ pub(crate) struct FolderEditorState {
 impl Default for FolderEditorState {
     fn default() -> Self {
         let parent_terminal = TerminalProfile::default();
-        let parent_logging = LoggingProfile::default();
+        let parent_logging = normalized_logging_profile(LoggingProfile::default());
         Self {
             visible: false,
             is_new: false,
@@ -177,7 +194,10 @@ impl AppRuntime {
         let folder_name = folder.name.clone();
         let folder_path = self.folder_path_label(folder_id);
         let own_terminal = folder.terminal.clone();
-        let own_logging = folder.logging.clone();
+        let own_logging = folder
+            .logging
+            .as_ref()
+            .map(|own| normalized_logging_profile(own.clone()));
         let stored_sections = folder.explicit_sections;
         let parent_terminal = self.folder_editor_parent_terminal(folder_id);
         let parent_logging = self.folder_editor_parent_logging(folder_id);
@@ -205,31 +225,27 @@ impl AppRuntime {
         }
         let appearance_explicit = stored_sections.appearance || theme_draft.has_explicit_field();
         // Per-section Inherit: a persisted page-level Custom marker wins; legacy
-        // profiles without the marker keep the value-difference inference
-        // (an own value equal to the parent-resolved value is inherited, a
-        // different value is a local override).
-        let lines_explicit = stored_sections.terminal
-            || own_terminal
-                .as_ref()
-                .is_some_and(|own| own.scrollback_lines != parent_terminal.scrollback_lines);
-        let cells_explicit = stored_sections.terminal
+        // profiles without the marker infer a page from its stored values. The
+        // concrete Terminal / Logging fields are grouped: when any value on the
+        // page differs from the parent-resolved value, the whole page is
+        // explicit (fields equal to the parent stay explicit, like switching
+        // the page off Inherit). Appearance keeps per-field value inference.
+        let terminal_explicit = stored_sections.terminal
             || own_terminal.as_ref().is_some_and(|own| {
-                own.scrollback_max_cells != parent_terminal.scrollback_max_cells
+                own.scrollback_lines != parent_terminal.scrollback_lines
+                    || own.scrollback_max_cells != parent_terminal.scrollback_max_cells
             });
-        let enabled_explicit = stored_sections.logging
-            || own_logging
-                .as_ref()
-                .is_some_and(|own| own.enabled != parent_logging.enabled);
-        let format_explicit = stored_sections.logging
-            || own_logging
-                .as_ref()
-                .is_some_and(|own| own.format != parent_logging.format);
-        let directory_explicit = stored_sections.logging
-            || own_logging
-                .as_ref()
-                .is_some_and(|own| own.directory != parent_logging.directory);
-        let terminal_explicit = lines_explicit || cells_explicit;
-        let logging_explicit = enabled_explicit || format_explicit || directory_explicit;
+        let logging_explicit = stored_sections.logging
+            || own_logging.as_ref().is_some_and(|own| {
+                own.enabled != parent_logging.enabled
+                    || own.format != parent_logging.format
+                    || own.directory != parent_logging.directory
+            });
+        let lines_explicit = terminal_explicit;
+        let cells_explicit = terminal_explicit;
+        let enabled_explicit = logging_explicit;
+        let format_explicit = logging_explicit;
+        let directory_explicit = logging_explicit;
         let current_terminal = own_terminal.as_ref().unwrap_or(&parent_terminal);
         let current_logging = own_logging.as_ref().unwrap_or(&parent_logging);
 
@@ -403,6 +419,7 @@ impl AppRuntime {
 
     pub fn close_folder_editor(&mut self) -> AppProjection {
         self.folder_editor.visible = false;
+        self.folder_editor.is_new = false;
         self.projection()
     }
 
@@ -951,6 +968,7 @@ impl AppRuntime {
         }
         // Save = create and close (same as the Session Editor).
         self.folder_editor.visible = false;
+        self.folder_editor.is_new = false;
         self.set_folder_editor_status(
             "folder-defaults-created",
             format!("Created folder `{folder_name}`."),
@@ -1023,9 +1041,11 @@ impl AppRuntime {
     /// Resolves a logging profile for a folder id via the config resolver.
     pub(crate) fn resolved_logging_for_draft(&self, folder_id: Option<&str>) -> LoggingProfile {
         let draft = SessionProfile::new("folder-editor-draft", "", "");
-        self.config_document
+        let logging = self
+            .config_document
             .resolve_session_draft(&draft, folder_id.unwrap_or_default())
-            .logging
+            .logging;
+        normalized_logging_profile(logging)
     }
 
     /// Appearance rows of the Folder Editor (theme reference + fonts).

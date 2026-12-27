@@ -271,7 +271,7 @@ impl ToolWindowKind {
             ToolWindowKind::About => (380.0, 200.0),
             ToolWindowKind::TextPrompt => (360.0, 160.0),
             ToolWindowKind::ConfirmPrompt => (360.0, 170.0),
-            ToolWindowKind::WindowClose => (420.0, 300.0),
+            ToolWindowKind::WindowClose => (420.0, 220.0),
             ToolWindowKind::CloseTabsConfirm => (400.0, 280.0),
             ToolWindowKind::SftpDialog => (440.0, 240.0),
             ToolWindowKind::SftpLocalPrompt => (420.0, 260.0),

@@ -4636,6 +4636,7 @@ mod tests {
         ));
         assert!(!folder_focus_is_text(&view, &FolderFocus::Save));
         let mut inherited = view.clone();
+        inherited.inherit_appearance = true;
         field_mut(&mut inherited, KEY_FONT_SIZE).state = "inherit".to_owned();
         assert!(!folder_focus_is_text(
             &inherited,
@@ -4650,28 +4651,29 @@ mod tests {
         state.sync(&view);
         assert_eq!(state.focus, FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()));
 
-        // Inherited choice row: arrows cycle, Space toggles state, Enter saves.
-        assert_eq!(
-            intent(&view, &state, "left", None),
-            FolderKeyIntent::CycleOption(-1)
-        );
+        // Appearance scheme row uses the dropdown picker: arrows navigate the
+        // rows, Space / Enter open the picker, Left / Right do nothing.
+        assert_eq!(intent(&view, &state, "left", None), FolderKeyIntent::Ignore);
         assert_eq!(
             intent(&view, &state, "arrowup", None),
-            FolderKeyIntent::CycleOption(-1)
+            FolderKeyIntent::FocusPrev
         );
         assert_eq!(
             intent(&view, &state, "right", None),
-            FolderKeyIntent::CycleOption(1)
+            FolderKeyIntent::Ignore
         );
         assert_eq!(
             intent(&view, &state, "arrowdown", None),
-            FolderKeyIntent::CycleOption(1)
+            FolderKeyIntent::FocusNext
         );
         assert_eq!(
             intent(&view, &state, "space", Some(" ")),
-            FolderKeyIntent::ToggleRow
+            FolderKeyIntent::PickerOpen
         );
-        assert_eq!(intent(&view, &state, "enter", None), FolderKeyIntent::Save);
+        assert_eq!(
+            intent(&view, &state, "enter", None),
+            FolderKeyIntent::PickerOpen
+        );
         assert_eq!(
             intent(&view, &state, "escape", None),
             FolderKeyIntent::CloseRequest
@@ -4728,6 +4730,31 @@ mod tests {
             ),
             FolderKeyIntent::Ignore
         );
+
+        // Short segmented choice rows (logging format) still cycle with the
+        // arrows, toggle state with Space and save with Enter.
+        state.focus = FolderFocus::Row(KEY_LOGGING_FORMAT.to_owned());
+        assert_eq!(
+            intent(&view, &state, "left", None),
+            FolderKeyIntent::CycleOption(-1)
+        );
+        assert_eq!(
+            intent(&view, &state, "arrowup", None),
+            FolderKeyIntent::CycleOption(-1)
+        );
+        assert_eq!(
+            intent(&view, &state, "right", None),
+            FolderKeyIntent::CycleOption(1)
+        );
+        assert_eq!(
+            intent(&view, &state, "arrowdown", None),
+            FolderKeyIntent::CycleOption(1)
+        );
+        assert_eq!(
+            intent(&view, &state, "space", Some(" ")),
+            FolderKeyIntent::ToggleRow
+        );
+        assert_eq!(intent(&view, &state, "enter", None), FolderKeyIntent::Save);
 
         // Explicit number row: typing, space, backspace, arrows and paste.
         state.focus = FolderFocus::Row(KEY_FONT_SIZE.to_owned());
@@ -4816,6 +4843,7 @@ mod tests {
 
         // Inherited text row is read-only: no typing / space / backspace.
         let mut inherited = view.clone();
+        inherited.inherit_appearance = true;
         field_mut(&mut inherited, KEY_BACKUP_FONT).state = "inherit".to_owned();
         state.focus = FolderFocus::Row(KEY_BACKUP_FONT.to_owned());
         assert_eq!(
@@ -5051,6 +5079,7 @@ mod tests {
         // Host flips the row to Inherit (e.g. a reset): the draft is dropped
         // and the Host-resolved value is shown again.
         let mut reset = view.clone();
+        reset.inherit_appearance = true;
         field_mut(&mut reset, KEY_FONT_SIZE).state = "inherit".to_owned();
         field_mut(&mut reset, KEY_FONT_SIZE).value = "12".to_owned();
         state.sync(&reset);
@@ -5653,6 +5682,15 @@ mod text_edit_model_tests {
             state: "explicit".to_owned(),
             value: "gTerm Default".to_owned(),
             options: vec!["gTerm Default".to_owned(), "Solarized".to_owned()],
+            selected: 0,
+            ..FolderTriStateField::default()
+        });
+        choice_view.logging_fields.push(FolderTriStateField {
+            key: KEY_LOGGING_FORMAT.to_owned(),
+            kind: "choice".to_owned(),
+            state: "explicit".to_owned(),
+            value: "raw".to_owned(),
+            options: vec!["raw".to_owned(), "sanitized".to_owned()],
             selected: 0,
             ..FolderTriStateField::default()
         });

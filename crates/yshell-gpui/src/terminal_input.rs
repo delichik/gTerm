@@ -453,6 +453,23 @@ pub fn paste_ui_call(text: Option<&str>) -> (&'static str, Value) {
     }
 }
 
+/// `Ctrl+Alt+]` (the connection banner's "escape to local shell" chord):
+/// control + alt, no Shift/Win, on the `]` key. Only the exact chord matches;
+/// `Ctrl+]`, `Alt+]`, `Ctrl+Shift+]` / `}` and every other key stay on their
+/// existing path. This is the pure chord half; the main shell only acts on it
+/// in its terminal workspace with a disconnectable remote connection and no
+/// modal / Quick Connect / text input / menu / dock / tool-window state.
+#[must_use]
+pub fn is_local_shell_escape_chord(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+) -> bool {
+    ctrl && alt && !shift && !meta && matches!(key, "]" | "bracketright")
+}
+
 /// Map a GPUI key press to a terminal intent.
 ///
 /// Order of precedence (matches the Slint Shell):
@@ -2574,5 +2591,25 @@ mod tests {
         assert_eq!(map_key(&state(), &shift_v), TerminalInputAction::Paste);
         // A plain `v` is still typed through the keydown path.
         assert_eq!(send(&map_key(&state(), &key_char("v", "v"))).0, "v");
+    }
+
+    #[test]
+    fn local_shell_escape_chord_is_only_ctrl_alt_right_bracket() {
+        assert!(is_local_shell_escape_chord("]", true, true, false, false));
+        // Every other modifier combination / key stays untouched.
+        for (key, ctrl, alt, shift, meta) in [
+            ("]", true, false, false, false),
+            ("]", false, true, false, false),
+            ("]", true, true, true, false),
+            ("}", true, true, false, false),
+            ("]", true, true, false, true),
+            ("[", true, true, false, false),
+            ("q", true, true, false, false),
+        ] {
+            assert!(
+                !is_local_shell_escape_chord(key, ctrl, alt, shift, meta),
+                "must not match {key} ctrl={ctrl} alt={alt} shift={shift} meta={meta}"
+            );
+        }
     }
 }

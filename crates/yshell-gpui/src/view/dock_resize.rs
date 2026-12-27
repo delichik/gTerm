@@ -361,7 +361,15 @@ impl SplitResizeDrag {
                 (rel_x - center_x) / total
             }
         };
-        Some(clamp_split_ratio(raw, self.side.default_ratio()))
+        // Pointer math is not a Host projection default: dragging beyond the
+        // top/left edge yields a negative or zero raw ratio and must clamp to
+        // SPLIT_RATIO_MIN (the Host projection helper still treats a missing
+        // `0.0` ratio as its default).
+        Some(if raw.is_finite() {
+            raw.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
+        } else {
+            self.side.default_ratio()
+        })
     }
 
     /// Host `panel_split_preview` pointer coordinate that produces `ratio`

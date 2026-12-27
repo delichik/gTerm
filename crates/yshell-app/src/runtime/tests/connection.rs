@@ -4,6 +4,132 @@ use tempfile::tempdir;
 
 use super::*;
 
+fn notice_count(text: &str, line: &str) -> usize {
+    text.lines().filter(|candidate| *candidate == line).count()
+}
+
+fn assert_single_success_notice(text: &str, target: &str) {
+    let connecting = format!("Connecting to {target}...");
+    let established = "Connection established.";
+    let hint = "To escape to local shell, press 'Ctrl+Alt+]'.";
+    assert_eq!(notice_count(text, &connecting), 1, "{text}");
+    assert_eq!(notice_count(text, established), 1, "{text}");
+    assert_eq!(notice_count(text, hint), 1, "{text}");
+    let connecting_at = text.find(&connecting).expect("connecting line");
+    let established_at = text.find(established).expect("established line");
+    let hint_at = text.find(hint).expect("escape hint line");
+    let remote_at = text.find("Test shell established").expect("remote banner");
+    assert!(connecting_at < established_at, "{text}");
+    assert!(established_at < hint_at, "{text}");
+    assert!(hint_at < remote_at, "{text}");
+    assert!(
+        !text.contains(&format!("Connecting to alice@{target}")),
+        "no username prefix in the notice: {text}"
+    );
+}
+
+#[test]
+fn quick_connect_shows_local_connecting_and_established_notices_once_before_remote_output() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+    runtime
+        .handle_quick_connect("alice@10.0.0.8:2222")
+        .expect("quick connect");
+    let session_key = runtime.active_session_key().expect("active session");
+    let text = runtime.sessions[&session_key].visible_text();
+    assert_single_success_notice(&text, "10.0.0.8:2222");
+}
+
+#[test]
+fn saved_session_connect_shows_local_notices_once_before_remote_output() {
+    use yshell_config::{ConfigDocument, ConfigStore, FolderProfile, QuickConnectTarget};
+
+    let temp = tempdir().expect("tempdir");
+    let store = ConfigStore::new(temp.path());
+    let mut document = ConfigDocument::default();
+    let mut folder = FolderProfile::new("saved-sessions", "Saved Sessions");
+    let profile = QuickConnectTarget {
+        username: Some("ops".to_owned()),
+        host: "10.0.0.12".to_owned(),
+        port: 2200,
+    }
+    .into_session_profile("saved-notice");
+    folder.sessions.push(profile);
+    document.folders.push(folder);
+    store.save_all(&document).expect("save config");
+
+    let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+    let _ = runtime
+        .open_saved_session("saved-notice")
+        .expect("open saved session");
+    let session_key = runtime.active_session_key().expect("active session");
+    let text = runtime.sessions[&session_key].visible_text();
+    assert_single_success_notice(&text, "10.0.0.12:2200");
+}
+
+#[test]
+fn duplicate_and_reconnect_show_notices_once_for_each_new_attempt() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+    runtime
+        .handle_quick_connect("bob@10.0.0.9:22")
+        .expect("quick connect");
+    let first_key = runtime.active_session_key().expect("first session");
+    let first_tab = runtime.active_tab_id.clone().expect("first tab");
+    assert_single_success_notice(&runtime.sessions[&first_key].visible_text(), "10.0.0.9:22");
+
+    // From an online tab: duplicate opens a new tab/new runtime, which shows
+    // its own notices once; the online tab is untouched.
+    let _ = runtime
+        .duplicate_tab(&first_tab)
+        .expect("duplicate online tab");
+    let duplicate_key = runtime.active_session_key().expect("duplicate session");
+    assert_ne!(duplicate_key, first_key);
+    assert_single_success_notice(
+        &runtime.sessions[&duplicate_key].visible_text(),
+        "10.0.0.9:22",
+    );
+    assert_single_success_notice(&runtime.sessions[&first_key].visible_text(), "10.0.0.9:22");
+
+    // Reconnect on a live tab opens a fresh page instead of replacing it.
+    let tabs_before = runtime.tabs.len();
+    let _ = runtime
+        .reconnect_active_session()
+        .expect("reconnect live tab");
+    assert_eq!(runtime.tabs.len(), tabs_before + 1);
+    let online_key = runtime.active_session_key().expect("reconnect new session");
+    assert_ne!(online_key, duplicate_key);
+    assert_single_success_notice(&runtime.sessions[&online_key].visible_text(), "10.0.0.9:22");
+    assert_single_success_notice(
+        &runtime.sessions[&duplicate_key].visible_text(),
+        "10.0.0.9:22",
+    );
+
+    // Disconnect falls back to a local shell carrying the old screen (one set
+    // of notices). Reconnect in the same tab is a new attempt and adds one
+    // more Connecting/established/hint set after the old screen.
+    runtime
+        .disconnect_active_session()
+        .expect("disconnect to fallback local shell");
+    let fallback_key = runtime.active_session_key().expect("fallback session");
+    assert!(runtime.sessions[&fallback_key].is_local());
+    let reconnected = runtime
+        .reconnect_active_session()
+        .expect("reconnect fallback tab");
+    let reconnected_key = runtime.active_session_key().expect("reconnected session");
+    assert!(!runtime.sessions[&reconnected_key].is_local());
+    let text = runtime.sessions[&reconnected_key].visible_text();
+    let connecting = "Connecting to 10.0.0.9:22...";
+    let established = "Connection established.";
+    let hint = "To escape to local shell, press 'Ctrl+Alt+]'.";
+    assert_eq!(notice_count(&text, connecting), 2, "{text}");
+    assert_eq!(notice_count(&text, established), 2, "{text}");
+    assert_eq!(notice_count(&text, hint), 2, "{text}");
+    assert!(reconnected
+        .terminal_body_text
+        .contains("Connection established."));
+}
+
 #[test]
 fn disconnect_and_reconnect_update_runtime_state() {
     let temp = tempdir().expect("tempdir");
@@ -101,6 +227,21 @@ fn real_ssh_marks_failed_when_non_ssh_target_rejects_handshake() {
     assert!(!projection
         .terminal_body_text
         .contains("Shell runtime failed"));
+    // Failure keeps the local Connecting line (visible in the fallback local
+    // shell) but never writes the success notice or escape hint.
+    let fallback_key = runtime.active_session_key().expect("fallback session");
+    let fallback_text = runtime.sessions[&fallback_key].visible_text();
+    assert!(
+        fallback_text
+            .lines()
+            .any(|line| line == format!("Connecting to 127.0.0.1:{port}...")),
+        "{fallback_text}"
+    );
+    assert!(
+        !fallback_text.contains("Connection established."),
+        "{fallback_text}"
+    );
+    assert!(!fallback_text.contains("Ctrl+Alt+]"), "{fallback_text}");
 }
 
 #[test]

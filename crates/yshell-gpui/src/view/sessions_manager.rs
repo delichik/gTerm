@@ -5524,7 +5524,18 @@ mod text_edit_model_tests {
         assert!(menu.contains("deferred(anchored().position("));
         assert!(menu.contains("context_menu_origin("));
         assert!(!menu.contains(".left(px(menu.anchor_x as f32))"));
-        assert!(menu.contains("fn manager_menu_scrim("));
+        let scrim_start = source
+            .find("fn manager_menu_scrim(")
+            .expect("menu scrim fn");
+        let scrim_end = source[scrim_start..]
+            .find("fn manager_menu_item(")
+            .expect("next fn after menu scrim")
+            + scrim_start;
+        let scrim = &source[scrim_start..scrim_end];
+        assert!(scrim.contains("deferred("));
+        assert!(scrim.contains("anchored()"));
+        assert!(scrim.contains(".position(gpui::point(px(0.0), px(0.0)))"));
+        assert!(scrim.contains(".child(scrim)"));
         assert!(source.contains("manager_menu_scrim(menu, cx)"));
     }
 

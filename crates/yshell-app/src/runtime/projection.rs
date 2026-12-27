@@ -891,6 +891,12 @@ impl AppRuntime {
                     i32::try_from(self.active_connections_in_window(window_id)).unwrap_or(i32::MAX)
                 })
                 .unwrap_or(0),
+            // Last tab closed (single close / non-All scope / local shell exit):
+            // the projected window must go through the normal window-close path.
+            // Close All Tabs clears this request and opens a fresh new page.
+            window_close_requested: self
+                .projection_window_id()
+                .is_some_and(|window_id| self.requested_window_close == Some(window_id)),
             // WP4：分屏投影 + 菜单启用态。
             workspace_split,
             tab_menu_split_enabled,
@@ -2775,6 +2781,9 @@ pub struct AppProjection {
     pub close_window_confirm_visible: bool,
     /// 窗口内处于 connected/connecting 的标签数。
     pub close_window_confirm_active_count: i32,
+    /// 该窗口的最后一个标签被关闭，Shell 应走正常窗口关闭流程
+    /// （`request_close_window`）。Close All Tabs 清空后重开新页时会清掉此请求。
+    pub window_close_requested: bool,
     // --- WP4：窗口内分屏 --------------------------------------------------------
     pub workspace_split: WorkspaceSplitProjection,
     /// 标签/View 菜单 Split Right/Down 是否可用。

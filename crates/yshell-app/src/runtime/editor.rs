@@ -4549,7 +4549,14 @@ mod session_editor_tests {
             .clone();
         let terminal = session.terminal.expect("explicit terminal override");
         assert!(terminal.color_scheme.is_some());
-        assert!(terminal.font_family.is_some());
+        // The bundled default font is canonically stored as `None` in a
+        // `TerminalProfile` (`ThemeDraft::write_into` folds the default label),
+        // so a Custom page seeded from the inherited default persists
+        // `font_family = None` while the rest of the page is explicit.
+        assert!(
+            terminal.font_family.is_none(),
+            "the bundled default font family is canonically None"
+        );
         assert!(terminal.font_size.is_some());
 
         // Inherit again: nothing is written at the session level.
@@ -4570,6 +4577,79 @@ mod session_editor_tests {
             .expect("saved session")
             .terminal
             .is_none());
+    }
+
+    #[test]
+    fn appearance_inherit_and_custom_work_for_telnet_and_serial() {
+        let (_temp, mut runtime) = test_runtime();
+        for session_type in [SessionType::Telnet, SessionType::Serial] {
+            runtime.start_new_saved_session_editor();
+            runtime
+                .set_editor_session_type(session_type)
+                .expect("draft protocol");
+            runtime.update_editor_name("appearance-inherit");
+            if session_type == SessionType::Telnet {
+                runtime.update_editor_telnet_host("edge.example.com");
+                runtime.update_editor_telnet_port("2323");
+            } else {
+                runtime.update_editor_serial_port("COM3");
+            }
+            assert!(runtime.editor.inherit_terminal_style);
+            runtime
+                .save_editor_to_saved_session()
+                .expect("save inherited appearance");
+            let id = runtime
+                .selected_saved_session_id
+                .clone()
+                .expect("saved session id");
+            let saved = runtime
+                .config_document
+                .find_session(&id)
+                .expect("saved session")
+                .clone();
+            assert_eq!(saved.session_type, session_type);
+            assert!(
+                saved.terminal.is_none(),
+                "Inherit must not write a terminal override for {session_type}"
+            );
+
+            // Custom writes an explicit terminal for every protocol.
+            runtime
+                .load_selected_saved_session_into_editor()
+                .expect("reload inherited appearance");
+            assert!(runtime.editor.inherit_terminal_style);
+            runtime.set_editor_inherit_terminal_style(false);
+            assert!(!runtime.editor.inherit_terminal_style);
+            runtime
+                .save_editor_to_saved_session()
+                .expect("save custom appearance");
+            let saved = runtime
+                .config_document
+                .find_session(&id)
+                .expect("saved session")
+                .clone();
+            let terminal = saved.terminal.unwrap_or_else(|| {
+                panic!("Custom must write a terminal override for {session_type}")
+            });
+            assert!(terminal.color_scheme.is_some());
+            assert!(terminal.font_family.is_none());
+            assert!(terminal.font_size.is_some());
+
+            // Back to Inherit: the session-level terminal override is cleared.
+            runtime
+                .load_selected_saved_session_into_editor()
+                .expect("reload custom appearance");
+            runtime.set_editor_inherit_terminal_style(true);
+            runtime
+                .save_editor_to_saved_session()
+                .expect("save inherited appearance again");
+            assert!(runtime
+                .config_document
+                .find_session(&id)
+                .expect("saved session")
+                .terminal
+                .is_none());
+        }
     }
 
     #[test]

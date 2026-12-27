@@ -221,6 +221,9 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Preview" => "预览",
         "No preview frame from the host." => "主机尚未提供预览。",
         "Terminal Style" => "终端样式",
+        "SSH connection" => "SSH 连接",
+        "Telnet connection" => "Telnet 连接",
+        "Serial connection" => "串口连接",
         // ---- inheritance -------------------------------------------------
         "Inherit from parent" => "从父级继承",
         "Inherit" => "继承",
@@ -2228,7 +2231,7 @@ pub enum EditorKeyIntent {
 
 /// The focusables of the active context (sub-dialog first, else section).
 pub fn editor_focusables(view: &SessionEditorView) -> Vec<EditorFocus> {
-    if view.login_step_dialog_visible {
+    if view.is_ssh() && view.login_step_dialog_visible {
         let kind = EditorLoginStepKind::from_text(&view.login_step_kind_text);
         return EditorLoginStepField::ALL
             .iter()
@@ -2236,7 +2239,7 @@ pub fn editor_focusables(view: &SessionEditorView) -> Vec<EditorFocus> {
             .map(|field| EditorFocus::Login(*field))
             .collect();
     }
-    if view.tunnel_dialog_visible {
+    if view.is_ssh() && view.tunnel_dialog_visible {
         let kind = EditorTunnelKind::from_text(&view.tunnel_dialog_kind_text);
         return EditorTunnelField::ALL
             .iter()
@@ -2435,14 +2438,14 @@ pub fn focus_is_text(view: &SessionEditorView, focus: &EditorFocus) -> bool {
         EditorFocus::Field(field) => {
             field.is_visible_in(view.section(), view.auth_method())
                 && !(view.is_serial() && matches!(field, EditorField::Port))
-                && !view.login_step_dialog_visible
-                && !view.tunnel_dialog_visible
+                && !(view.is_ssh() && view.login_step_dialog_visible)
+                && !(view.is_ssh() && view.tunnel_dialog_visible)
         }
         EditorFocus::SerialBaud => {
             view.section() == EditorSection::General
                 && view.is_serial()
-                && !view.login_step_dialog_visible
-                && !view.tunnel_dialog_visible
+                && !(view.is_ssh() && view.login_step_dialog_visible)
+                && !(view.is_ssh() && view.tunnel_dialog_visible)
         }
         EditorFocus::Notes => view.section() == EditorSection::General,
         EditorFocus::ThemeText(_) => {
@@ -2455,8 +2458,12 @@ pub fn focus_is_text(view: &SessionEditorView, focus: &EditorFocus) -> bool {
         | EditorFocus::Encoding
         | EditorFocus::SshAlgorithmEnabled { .. }
         | EditorFocus::SshAlgorithmAvailable { .. } => false,
-        EditorFocus::Login(field) => view.login_step_dialog_visible && field.is_text(),
-        EditorFocus::Tunnel(field) => view.tunnel_dialog_visible && field.is_text(),
+        EditorFocus::Login(field) => {
+            view.is_ssh() && view.login_step_dialog_visible && field.is_text()
+        }
+        EditorFocus::Tunnel(field) => {
+            view.is_ssh() && view.tunnel_dialog_visible && field.is_text()
+        }
         EditorFocus::None => false,
     }
 }
@@ -2465,8 +2472,12 @@ pub fn focus_is_text(view: &SessionEditorView, focus: &EditorFocus) -> bool {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn focus_is_toggle(view: &SessionEditorView, focus: &EditorFocus) -> bool {
     match focus {
-        EditorFocus::Login(EditorLoginStepField::Tokens) => view.login_step_dialog_visible,
-        EditorFocus::Tunnel(EditorTunnelField::Enabled) => view.tunnel_dialog_visible,
+        EditorFocus::Login(EditorLoginStepField::Tokens) => {
+            view.is_ssh() && view.login_step_dialog_visible
+        }
+        EditorFocus::Tunnel(EditorTunnelField::Enabled) => {
+            view.is_ssh() && view.tunnel_dialog_visible
+        }
         EditorFocus::ThemeChoice(_) => {
             view.section() == EditorSection::Appearance
                 && !view.inherit_terminal_style
@@ -2483,7 +2494,9 @@ pub fn focus_is_toggle(view: &SessionEditorView, focus: &EditorFocus) -> bool {
 
 /// Whether `focus` is the tunnel type control (arrows cycle the kind).
 pub fn focus_is_tunnel_kind(view: &SessionEditorView, focus: &EditorFocus) -> bool {
-    view.tunnel_dialog_visible && matches!(focus, EditorFocus::Tunnel(EditorTunnelField::Kind))
+    view.is_ssh()
+        && view.tunnel_dialog_visible
+        && matches!(focus, EditorFocus::Tunnel(EditorTunnelField::Kind))
 }
 
 impl SessionEditorState {
@@ -3018,8 +3031,10 @@ pub fn editor_key_intent(
     }
 
     let focus = &state.focus;
-    let login_visible = view.login_step_dialog_visible;
-    let tunnel_visible = view.tunnel_dialog_visible;
+    // SSH-only sub-dialogs never own the keyboard on Telnet / serial drafts,
+    // even if a stale Host projection still reports them visible.
+    let login_visible = view.is_ssh() && view.login_step_dialog_visible;
+    let tunnel_visible = view.is_ssh() && view.tunnel_dialog_visible;
 
     // 5. Modifier chords. Ctrl+V pastes into a text focus; Alt+Up/Down on the
     //    Login Script list reorders the selected step; on a focused enabled
@@ -5032,6 +5047,17 @@ impl SessionEditorState {
             self.host = view.host.clone();
             self.port = view.port.clone();
             self.serial_baud = view.serial_baud_rate_text.clone();
+            // SSH-only buffers / inherit-derived secrets belong to the new
+            // projection too: switching to Telnet / serial drops the old SSH
+            // drafts, switching back seeds them from the Host again.
+            self.username = view.username.clone();
+            self.password = view.password.clone();
+            self.passphrase = view.passphrase.clone();
+            self.login = LoginStepBuffers::from_view(view);
+            self.tunnel = TunnelBuffers::from_view(view);
+            self.rendered_inherit_auth = view.inherit_auth;
+            self.theme_text = None;
+            self.theme_picker = None;
             self.rendered_session_type = view.session_type_text.clone();
             self.pending_action = None;
             self.action_error = None;
@@ -5137,8 +5163,8 @@ impl SessionEditorState {
         let keep = !self.save_pending
             && view.visible
             && view.section() == menu.list.section()
-            && !view.login_step_dialog_visible
-            && !view.tunnel_dialog_visible
+            && !(view.is_ssh() && view.login_step_dialog_visible)
+            && !(view.is_ssh() && view.tunnel_dialog_visible)
             && !view.discard_visible()
             && usize::try_from(menu.index).ok().is_some_and(|index| {
                 editor_row_menu_signature(view, menu.list, index).as_ref()
@@ -5160,8 +5186,8 @@ impl SessionEditorState {
             && view.visible
             && view.section() == EditorSection::Appearance
             && !view.inherit_terminal_style
-            && !view.login_step_dialog_visible
-            && !view.tunnel_dialog_visible
+            && !(view.is_ssh() && view.login_step_dialog_visible)
+            && !(view.is_ssh() && view.tunnel_dialog_visible)
             && !view.discard_visible()
             && view
                 .theme_field(&picker.key)
@@ -5735,10 +5761,11 @@ impl SessionEditorState {
         }
         let fresh_status = status_text.trim() != self.save_status_baseline.trim();
         let failure = if fresh_status {
-            save_error_from_status_for(status_text, self.save_mode.error_prefix()).or_else(|| {
-                editor_action_error_detail(status_text)
-                    .map(|(_, detail)| format!("Could not save the session: {detail}"))
-            })
+            // Only the call that is actually pending may resolve the save.
+            // Unrelated editor calls (`update_editor_*`, algorithm / serial /
+            // encoding actions) can report their own worker errors while a
+            // save is in flight; those must not fail or clear the pending save.
+            save_error_from_status_for(status_text, self.save_mode.error_prefix())
         } else {
             None
         };
@@ -5978,6 +6005,56 @@ fn editor_menu_item(
 /// Hairline divider between row-menu groups.
 fn editor_menu_separator(theme: &Theme) -> Div {
     div().h(px(1.0)).w_full().my_1().bg(theme.border)
+}
+
+/// Colour-only focus border: the unfocused state keeps the same 1px border
+/// slot, just fully transparent, so focus/highlight never changes layout.
+fn editor_focus_border_color(focused: bool, theme: &Theme) -> Rgba {
+    if focused {
+        theme.focus_ring
+    } else {
+        theme.focus_ring.alpha(0.0)
+    }
+}
+
+/// Non-layout focus frame: the 1px `focus_ring` is an absolutely positioned
+/// overlay, so focusing/highlighting a row never changes its border width,
+/// padding or the position of its children.
+fn editor_focus_frame(focused: bool, theme: &Theme, content: impl IntoElement) -> Div {
+    div().relative().w_full().flex_none().child(content).child(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded_md()
+            .border_1()
+            .border_color(editor_focus_border_color(focused, theme)),
+    )
+}
+
+/// Short heading row for a Settings-style group.
+fn editor_section_heading(label: &'static str, theme: &Theme) -> Div {
+    div()
+        .w_full()
+        .flex_none()
+        .px_3()
+        .py_2()
+        .text_size(px(13.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.text_primary)
+        .child(label)
+}
+
+/// Visible protocol name for the General connection-parameter group. The
+/// three protocols get distinct headings so their fields never look shared.
+#[must_use]
+pub fn editor_protocol_connection_title(view: &SessionEditorView) -> &'static str {
+    if view.is_serial() {
+        editor_tr("Serial connection")
+    } else if view.is_telnet() {
+        editor_tr("Telnet connection")
+    } else {
+        editor_tr("SSH connection")
+    }
 }
 
 /// A form row: fixed-width label column (with a critical `*` for required
@@ -6640,11 +6717,15 @@ fn session_editor_icon_grid(
                 .justify_center()
                 .size(px(30.0))
                 .rounded(px(4.0))
-                .when(selected_tile, |el| {
-                    el.bg(theme.accent_soft)
-                        .border_1()
-                        .border_color(theme.accent)
+                // Reserve the 1px border so selecting an icon changes only
+                // its colour and never shifts the glyph.
+                .border_1()
+                .border_color(if selected_tile {
+                    theme.accent
+                } else {
+                    theme.accent.alpha(0.0)
                 })
+                .when(selected_tile, |el| el.bg(theme.accent_soft))
                 .child(icons::icon(asset_name, icons::ICON_LG, tint));
             if enabled {
                 tile = tile
@@ -8281,7 +8362,7 @@ impl ShellView {
         let focus = &self.session_editor.focus;
         let active = |field: EditorField| *focus == EditorFocus::Field(field);
         let pending = self.session_editor.save_pending;
-        let mut group = super::settings_style::group(theme);
+        let mut common = super::settings_style::group(theme);
 
         if let Some(folder) = view.folder_value() {
             let mut value = div()
@@ -8312,7 +8393,7 @@ impl ShellView {
                         .child(editor_tr("Folder not found")),
                 );
             }
-            group = group
+            common = common
                 .child(super::settings_style::input_row(
                     editor_tr("Folder"),
                     "",
@@ -8330,7 +8411,7 @@ impl ShellView {
                 .text_size(px(13.0))
                 .text_color(theme.text_primary)
                 .child(SharedString::from(view.session_type_label()));
-            group = group
+            common = common
                 .child(super::settings_style::input_row(
                     editor_tr("Session type"),
                     editor_tr("Fixed for saved sessions."),
@@ -8352,29 +8433,33 @@ impl ShellView {
                     )
                 })
                 .collect();
-            group = group
-                .child(super::settings_style::choice_row(
-                    "session-editor-type",
-                    editor_tr("Session type"),
-                    editor_tr("Choose the protocol for this session."),
-                    &type_options,
-                    !pending,
+            common = common
+                .child(editor_focus_frame(
                     *focus == EditorFocus::Choice(EditorChoiceControl::SessionType),
                     theme,
-                    cx,
-                    Rc::new(|this, index, window, cx| {
-                        if let Ok(index) = i32::try_from(index) {
-                            this.session_editor_focus_from_click(
-                                EditorFocus::Choice(EditorChoiceControl::SessionType),
-                                cx,
-                            );
-                            this.session_editor_emit(
-                                select_editor_session_type_action(index),
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
+                    super::settings_style::choice_row(
+                        "session-editor-type",
+                        editor_tr("Session type"),
+                        editor_tr("Choose the protocol for this session."),
+                        &type_options,
+                        !pending,
+                        false,
+                        theme,
+                        cx,
+                        Rc::new(|this, index, window, cx| {
+                            if let Ok(index) = i32::try_from(index) {
+                                this.session_editor_focus_from_click(
+                                    EditorFocus::Choice(EditorChoiceControl::SessionType),
+                                    cx,
+                                );
+                                this.session_editor_emit(
+                                    select_editor_session_type_action(index),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ),
                 ))
                 .child(super::settings_style::divider(theme));
         }
@@ -8390,13 +8475,26 @@ impl ShellView {
             theme,
             cx,
         );
-        group = group
-            .child(super::settings_style::input_row(
-                editor_tr("Name"),
-                editor_tr("Shown in the session list."),
-                true,
-                name_field,
-                active(EditorField::Name),
+        let name_row = super::settings_style::input_row(
+            editor_tr("Name"),
+            editor_tr("Shown in the session list."),
+            true,
+            name_field,
+            false,
+            theme,
+        );
+        common = common.child(editor_focus_frame(
+            active(EditorField::Name),
+            theme,
+            name_row,
+        ));
+
+        // The protocol-specific connection parameters live in their own
+        // heading group: SSH (host/port), Telnet (host/port/local echo) and
+        // serial (port + line settings) never share rows with each other.
+        let mut group = super::settings_style::group(theme)
+            .child(editor_section_heading(
+                editor_protocol_connection_title(view),
                 theme,
             ))
             .child(super::settings_style::divider(theme));
@@ -8428,22 +8526,30 @@ impl ShellView {
                 cx,
             );
             group = group
-                .child(super::settings_style::input_row(
-                    editor_tr("Port"),
-                    editor_tr("Serial port name, for example COM3."),
-                    true,
-                    port_field,
+                .child(editor_focus_frame(
                     active(EditorField::Host),
                     theme,
+                    super::settings_style::input_row(
+                        editor_tr("Port"),
+                        editor_tr("Serial port name, for example COM3."),
+                        true,
+                        port_field,
+                        false,
+                        theme,
+                    ),
                 ))
                 .child(super::settings_style::divider(theme))
-                .child(super::settings_style::input_row(
-                    editor_tr("Baud rate"),
-                    editor_tr("Bits per second, for example 115200."),
-                    true,
-                    baud_field,
+                .child(editor_focus_frame(
                     *focus == EditorFocus::SerialBaud,
                     theme,
+                    super::settings_style::input_row(
+                        editor_tr("Baud rate"),
+                        editor_tr("Bits per second, for example 115200."),
+                        true,
+                        baud_field,
+                        false,
+                        theme,
+                    ),
                 ))
                 .child(super::settings_style::divider(theme));
 
@@ -8457,28 +8563,32 @@ impl ShellView {
                 })
                 .collect();
             group = group
-                .child(super::settings_style::choice_row(
-                    "session-editor-serial-data-bits",
-                    editor_tr("Data bits"),
-                    editor_tr("Number of data bits per character."),
-                    &data_bits_options,
-                    !pending,
+                .child(editor_focus_frame(
                     *focus == EditorFocus::Choice(EditorChoiceControl::SerialDataBits),
                     theme,
-                    cx,
-                    Rc::new(|this, index, window, cx| {
-                        if let Some(bits) = ["5", "6", "7", "8"].get(index) {
-                            this.session_editor_focus_from_click(
-                                EditorFocus::Choice(EditorChoiceControl::SerialDataBits),
-                                cx,
-                            );
-                            this.session_editor_emit(
-                                update_editor_serial_data_bits_action(bits),
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
+                    super::settings_style::choice_row(
+                        "session-editor-serial-data-bits",
+                        editor_tr("Data bits"),
+                        editor_tr("Number of data bits per character."),
+                        &data_bits_options,
+                        !pending,
+                        false,
+                        theme,
+                        cx,
+                        Rc::new(|this, index, window, cx| {
+                            if let Some(bits) = ["5", "6", "7", "8"].get(index) {
+                                this.session_editor_focus_from_click(
+                                    EditorFocus::Choice(EditorChoiceControl::SerialDataBits),
+                                    cx,
+                                );
+                                this.session_editor_emit(
+                                    update_editor_serial_data_bits_action(bits),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ),
                 ))
                 .child(super::settings_style::divider(theme));
 
@@ -8496,28 +8606,32 @@ impl ShellView {
                 option.1 = i32::try_from(index).ok() == Some(view.serial_parity_index);
             }
             group = group
-                .child(super::settings_style::choice_row(
-                    "session-editor-serial-parity",
-                    editor_tr("Parity"),
-                    editor_tr("Parity bit used for each character."),
-                    &parity_options,
-                    !pending,
+                .child(editor_focus_frame(
                     *focus == EditorFocus::Choice(EditorChoiceControl::SerialParity),
                     theme,
-                    cx,
-                    Rc::new(|this, index, window, cx| {
-                        if let Ok(index) = i32::try_from(index) {
-                            this.session_editor_focus_from_click(
-                                EditorFocus::Choice(EditorChoiceControl::SerialParity),
-                                cx,
-                            );
-                            this.session_editor_emit(
-                                select_editor_serial_parity_action(index),
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
+                    super::settings_style::choice_row(
+                        "session-editor-serial-parity",
+                        editor_tr("Parity"),
+                        editor_tr("Parity bit used for each character."),
+                        &parity_options,
+                        !pending,
+                        false,
+                        theme,
+                        cx,
+                        Rc::new(|this, index, window, cx| {
+                            if let Ok(index) = i32::try_from(index) {
+                                this.session_editor_focus_from_click(
+                                    EditorFocus::Choice(EditorChoiceControl::SerialParity),
+                                    cx,
+                                );
+                                this.session_editor_emit(
+                                    select_editor_serial_parity_action(index),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ),
                 ))
                 .child(super::settings_style::divider(theme));
 
@@ -8526,28 +8640,32 @@ impl ShellView {
                 option.1 = i32::try_from(index).ok() == Some(view.serial_stop_bits_index);
             }
             group = group
-                .child(super::settings_style::choice_row(
-                    "session-editor-serial-stop-bits",
-                    editor_tr("Stop bits"),
-                    editor_tr("Stop bits at the end of each character."),
-                    &stop_options,
-                    !pending,
+                .child(editor_focus_frame(
                     *focus == EditorFocus::Choice(EditorChoiceControl::SerialStopBits),
                     theme,
-                    cx,
-                    Rc::new(|this, index, window, cx| {
-                        if let Ok(index) = i32::try_from(index) {
-                            this.session_editor_focus_from_click(
-                                EditorFocus::Choice(EditorChoiceControl::SerialStopBits),
-                                cx,
-                            );
-                            this.session_editor_emit(
-                                select_editor_serial_stop_bits_action(index),
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
+                    super::settings_style::choice_row(
+                        "session-editor-serial-stop-bits",
+                        editor_tr("Stop bits"),
+                        editor_tr("Stop bits at the end of each character."),
+                        &stop_options,
+                        !pending,
+                        false,
+                        theme,
+                        cx,
+                        Rc::new(|this, index, window, cx| {
+                            if let Ok(index) = i32::try_from(index) {
+                                this.session_editor_focus_from_click(
+                                    EditorFocus::Choice(EditorChoiceControl::SerialStopBits),
+                                    cx,
+                                );
+                                this.session_editor_emit(
+                                    select_editor_serial_stop_bits_action(index),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ),
                 ))
                 .child(super::settings_style::divider(theme));
 
@@ -8556,28 +8674,32 @@ impl ShellView {
                 option.1 = i32::try_from(index).ok() == Some(view.serial_flow_control_index);
             }
             group = group
-                .child(super::settings_style::choice_row(
-                    "session-editor-serial-flow-control",
-                    editor_tr("Flow control"),
-                    editor_tr("Flow control used by the serial connection."),
-                    &flow_options,
-                    !pending,
+                .child(editor_focus_frame(
                     *focus == EditorFocus::Choice(EditorChoiceControl::SerialFlowControl),
                     theme,
-                    cx,
-                    Rc::new(|this, index, window, cx| {
-                        if let Ok(index) = i32::try_from(index) {
-                            this.session_editor_focus_from_click(
-                                EditorFocus::Choice(EditorChoiceControl::SerialFlowControl),
-                                cx,
-                            );
-                            this.session_editor_emit(
-                                select_editor_serial_flow_control_action(index),
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
+                    super::settings_style::choice_row(
+                        "session-editor-serial-flow-control",
+                        editor_tr("Flow control"),
+                        editor_tr("Flow control used by the serial connection."),
+                        &flow_options,
+                        !pending,
+                        false,
+                        theme,
+                        cx,
+                        Rc::new(|this, index, window, cx| {
+                            if let Ok(index) = i32::try_from(index) {
+                                this.session_editor_focus_from_click(
+                                    EditorFocus::Choice(EditorChoiceControl::SerialFlowControl),
+                                    cx,
+                                );
+                                this.session_editor_emit(
+                                    select_editor_serial_flow_control_action(index),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ),
                 ))
                 .child(super::settings_style::divider(theme));
 
@@ -8586,28 +8708,32 @@ impl ShellView {
                 option.1 = i32::try_from(index).ok() == Some(view.serial_newline_index);
             }
             group = group
-                .child(super::settings_style::choice_row(
-                    "session-editor-serial-newline",
-                    editor_tr("Send newline"),
-                    editor_tr("Line ending sent for Enter."),
-                    &newline_options,
-                    !pending,
+                .child(editor_focus_frame(
                     *focus == EditorFocus::Choice(EditorChoiceControl::SerialNewline),
                     theme,
-                    cx,
-                    Rc::new(|this, index, window, cx| {
-                        if let Ok(index) = i32::try_from(index) {
-                            this.session_editor_focus_from_click(
-                                EditorFocus::Choice(EditorChoiceControl::SerialNewline),
-                                cx,
-                            );
-                            this.session_editor_emit(
-                                select_editor_serial_newline_action(index),
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
+                    super::settings_style::choice_row(
+                        "session-editor-serial-newline",
+                        editor_tr("Send newline"),
+                        editor_tr("Line ending sent for Enter."),
+                        &newline_options,
+                        !pending,
+                        false,
+                        theme,
+                        cx,
+                        Rc::new(|this, index, window, cx| {
+                            if let Ok(index) = i32::try_from(index) {
+                                this.session_editor_focus_from_click(
+                                    EditorFocus::Choice(EditorChoiceControl::SerialNewline),
+                                    cx,
+                                );
+                                this.session_editor_emit(
+                                    select_editor_serial_newline_action(index),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ),
                 ))
                 .child(super::settings_style::divider(theme));
 
@@ -8616,28 +8742,32 @@ impl ShellView {
                 option.1 = i32::try_from(index).ok() == Some(view.serial_hex_send_newline_index);
             }
             group = group
-                .child(super::settings_style::choice_row(
-                    "session-editor-serial-hex-newline",
-                    editor_tr("HEX send newline"),
-                    editor_tr("Line ending appended to HEX sends."),
-                    &hex_newline_options,
-                    !pending,
+                .child(editor_focus_frame(
                     *focus == EditorFocus::Choice(EditorChoiceControl::SerialHexNewline),
                     theme,
-                    cx,
-                    Rc::new(|this, index, window, cx| {
-                        if let Ok(index) = i32::try_from(index) {
-                            this.session_editor_focus_from_click(
-                                EditorFocus::Choice(EditorChoiceControl::SerialHexNewline),
-                                cx,
-                            );
-                            this.session_editor_emit(
-                                select_editor_serial_hex_send_newline_action(index),
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
+                    super::settings_style::choice_row(
+                        "session-editor-serial-hex-newline",
+                        editor_tr("HEX send newline"),
+                        editor_tr("Line ending appended to HEX sends."),
+                        &hex_newline_options,
+                        !pending,
+                        false,
+                        theme,
+                        cx,
+                        Rc::new(|this, index, window, cx| {
+                            if let Ok(index) = i32::try_from(index) {
+                                this.session_editor_focus_from_click(
+                                    EditorFocus::Choice(EditorChoiceControl::SerialHexNewline),
+                                    cx,
+                                );
+                                this.session_editor_emit(
+                                    select_editor_serial_hex_send_newline_action(index),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ),
                 ))
                 .child(super::settings_style::divider(theme));
 
@@ -8690,20 +8820,31 @@ impl ShellView {
             for (id, title, description, method, on, aria, control) in toggles {
                 let focused = *focus == EditorFocus::Toggle(control);
                 group = group
-                    .child(super::settings_style::toggle_row(
-                        SharedString::from(id),
-                        SharedString::from(editor_tr(aria)),
-                        editor_tr(title),
-                        editor_tr(description),
-                        on,
+                    .child(editor_focus_frame(
                         focused,
-                        !pending,
                         theme,
-                        cx,
-                        Rc::new(move |this, window, cx| {
-                            this.session_editor_focus_from_click(EditorFocus::Toggle(control), cx);
-                            this.session_editor_emit(editor_bool_action(method, !on), window, cx);
-                        }),
+                        super::settings_style::toggle_row(
+                            SharedString::from(id),
+                            SharedString::from(editor_tr(aria)),
+                            editor_tr(title),
+                            editor_tr(description),
+                            on,
+                            false,
+                            !pending,
+                            theme,
+                            cx,
+                            Rc::new(move |this, window, cx| {
+                                this.session_editor_focus_from_click(
+                                    EditorFocus::Toggle(control),
+                                    cx,
+                                );
+                                this.session_editor_emit(
+                                    editor_bool_action(method, !on),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ),
                     ))
                     .child(super::settings_style::divider(theme));
             }
@@ -8743,22 +8884,30 @@ impl ShellView {
                 editor_tr("SSH port (1-65535).")
             };
             group = group
-                .child(super::settings_style::input_row(
-                    editor_tr("Host"),
-                    host_description,
-                    true,
-                    host_field,
+                .child(editor_focus_frame(
                     active(EditorField::Host),
                     theme,
+                    super::settings_style::input_row(
+                        editor_tr("Host"),
+                        host_description,
+                        true,
+                        host_field,
+                        false,
+                        theme,
+                    ),
                 ))
                 .child(super::settings_style::divider(theme))
-                .child(super::settings_style::input_row(
-                    editor_tr("Port"),
-                    port_description,
-                    true,
-                    port_field,
+                .child(editor_focus_frame(
                     active(EditorField::Port),
                     theme,
+                    super::settings_style::input_row(
+                        editor_tr("Port"),
+                        port_description,
+                        true,
+                        port_field,
+                        false,
+                        theme,
+                    ),
                 ))
                 .child(super::settings_style::divider(theme));
 
@@ -8775,43 +8924,55 @@ impl ShellView {
                     })
                     .collect();
                 group = group
-                    .child(super::settings_style::choice_row(
-                        "session-editor-telnet-local-echo",
-                        editor_tr("Local echo"),
-                        editor_tr(
-                            "Auto follows the server; Force local always echoes typed characters.",
-                        ),
-                        &echo_options,
-                        !pending,
+                    .child(editor_focus_frame(
                         *focus == EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho),
                         theme,
-                        cx,
-                        Rc::new(|this, index, window, cx| {
-                            if let Ok(index) = i32::try_from(index) {
-                                this.session_editor_focus_from_click(
-                                    EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho),
-                                    cx,
-                                );
-                                this.session_editor_emit(
-                                    select_editor_telnet_local_echo_action(index),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
+                        super::settings_style::choice_row(
+                            "session-editor-telnet-local-echo",
+                            editor_tr("Local echo"),
+                            editor_tr(
+                                "Auto follows the server; Force local always echoes typed characters.",
+                            ),
+                            &echo_options,
+                            !pending,
+                            false,
+                            theme,
+                            cx,
+                            Rc::new(|this, index, window, cx| {
+                                if let Ok(index) = i32::try_from(index) {
+                                    this.session_editor_focus_from_click(
+                                        EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho),
+                                        cx,
+                                    );
+                                    this.session_editor_emit(
+                                        select_editor_telnet_local_echo_action(index),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        ),
                     ))
                     .child(super::settings_style::divider(theme));
             }
         }
 
-        // --- Character encoding: shared by SSH / Telnet / serial ---------------
-        group = group
-            .child(self.session_editor_encoding_block(view, theme, cx))
-            .child(super::settings_style::divider(theme))
+        // Encoding is a connection parameter; the remaining session fields
+        // (icon, notes) stay in their own shared group after it.
+        group = group.child(self.session_editor_encoding_block(view, theme, cx));
+        let extras = super::settings_style::group(theme)
             .child(self.session_editor_icon_block(view, theme, cx))
             .child(super::settings_style::divider(theme))
             .child(self.session_editor_notes_block(view, theme, cx));
-        group
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .flex_none()
+            .child(common)
+            .child(group)
+            .child(extras)
     }
 
     /// Shared character-encoding picker: grouped rows in Host catalog order,
@@ -8845,6 +9006,14 @@ impl ShellView {
             .max_h(px(176.0))
             .overflow_y_scroll()
             .track_scroll(&encoding_scroll)
+            // The list updates its own offset in the bubble phase before this
+            // listener runs (same element, registered later by GPUI's scroll
+            // listener). Consume the wheel here so the outer content column
+            // never scrolls as well, including when the inner list is already
+            // at its top/bottom edge.
+            .on_scroll(cx.listener(|_this, _ev: &ScrollEvent, _window, cx| {
+                cx.stop_propagation();
+            }))
             .p_1()
             .rounded_md()
             .bg(theme.control_bg);
@@ -8891,9 +9060,13 @@ impl ShellView {
                 .when(selected, |el| {
                     el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
                 })
-                .when(encoding_focused && index == highlight, |el| {
-                    el.border_1().border_color(theme.focus_ring)
-                })
+                // Always keep the 1px border slot: focus only changes its
+                // colour, so the row label and check icon never shift.
+                .border_1()
+                .border_color(editor_focus_border_color(
+                    encoding_focused && index == highlight,
+                    theme,
+                ))
                 .when(encoding_focused && index == highlight && !selected, |el| {
                     el.bg(theme.hover_bg)
                 })
@@ -8978,13 +9151,17 @@ impl ShellView {
             cx,
         );
         group = group
-            .child(super::settings_style::input_row(
-                editor_tr("Username"),
-                editor_tr("Login user name."),
-                false,
-                username_field,
+            .child(editor_focus_frame(
                 active(EditorField::Username),
                 theme,
+                super::settings_style::input_row(
+                    editor_tr("Username"),
+                    editor_tr("Login user name."),
+                    false,
+                    username_field,
+                    false,
+                    theme,
+                ),
             ))
             .child(super::settings_style::divider(theme));
 
@@ -9043,13 +9220,17 @@ impl ShellView {
                 theme,
                 cx,
             );
-            group = group.child(super::settings_style::input_row(
-                editor_tr("Password"),
-                description,
-                !has_stored,
-                password_field,
+            group = group.child(editor_focus_frame(
                 active(EditorField::Password),
                 theme,
+                super::settings_style::input_row(
+                    editor_tr("Password"),
+                    description,
+                    !has_stored,
+                    password_field,
+                    false,
+                    theme,
+                ),
             ));
             if keyboard {
                 notices.push(editor_note(
@@ -9190,16 +9371,20 @@ impl ShellView {
             } else {
                 editor_tr("Optional. Leave blank to be asked when the key is needed.")
             };
-            group = group.child(super::settings_style::divider(theme)).child(
-                super::settings_style::input_row(
-                    editor_tr("Passphrase"),
-                    passphrase_hint,
-                    false,
-                    passphrase_field,
+            group = group
+                .child(super::settings_style::divider(theme))
+                .child(editor_focus_frame(
                     active(EditorField::Passphrase),
                     theme,
-                ),
-            );
+                    super::settings_style::input_row(
+                        editor_tr("Passphrase"),
+                        passphrase_hint,
+                        false,
+                        passphrase_field,
+                        false,
+                        theme,
+                    ),
+                ));
         }
 
         if method == EditorAuthMethod::Agent {
@@ -10667,7 +10852,7 @@ impl ShellView {
         field: &EditorTriStateField,
         theme: &Theme,
         cx: &mut Context<ShellView>,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let pending = self.session_editor.save_pending;
         let page_inherit = view.inherit_terminal_style;
         let key = field.key.clone();
@@ -10867,7 +11052,7 @@ impl ShellView {
                 .into_any_element()
         };
 
-        let mut row = div()
+        let row = div()
             .id(SharedString::from(format!(
                 "session-editor-theme-row-{key}"
             )))
@@ -10891,10 +11076,7 @@ impl ShellView {
                     .items_center()
                     .child(value_el),
             );
-        if focused && !page_inherit {
-            row = row.border_1().border_color(theme.focus_ring);
-        }
-        row
+        editor_focus_frame(focused && !page_inherit, theme, row)
     }
 
     /// Icon row (General): live preview, a compact 8 × 2 grid of the 16
@@ -11002,8 +11184,11 @@ impl ShellView {
             } else {
                 theme.control_bg
             })
-            .when(selected_custom, |el| {
-                el.border_1().border_color(theme.accent)
+            .border_1()
+            .border_color(if selected_custom {
+                theme.accent
+            } else {
+                theme.accent.alpha(0.0)
             })
             .text_xs()
             .text_color(if selected_custom {
@@ -11068,16 +11253,18 @@ impl ShellView {
                 theme,
                 cx,
             );
-            block = block.child(div().w_full().flex_none().child(
+            block = block.child(div().w_full().flex_none().child(editor_focus_frame(
+                self.session_editor.focus == EditorFocus::IconCustom,
+                theme,
                 super::settings_style::input_row(
                     editor_tr("Custom image path"),
                     "",
                     false,
                     input,
-                    self.session_editor.focus == EditorFocus::IconCustom,
+                    false,
                     theme,
                 ),
-            ));
+            )));
             block = block.child(
                 div()
                     .flex()
@@ -11155,13 +11342,17 @@ impl ShellView {
             .id("session-editor-notes-block")
             .w_full()
             .flex_none()
-            .child(super::settings_style::input_row(
-                editor_tr("Notes"),
-                editor_tr("Notes are saved with the session."),
-                false,
-                input,
+            .child(editor_focus_frame(
                 active,
                 theme,
+                super::settings_style::input_row(
+                    editor_tr("Notes"),
+                    editor_tr("Notes are saved with the session."),
+                    false,
+                    input,
+                    false,
+                    theme,
+                ),
             ))
     }
 
@@ -11858,7 +12049,8 @@ impl ShellView {
             .track_scroll(&content_scroll);
         // Auth Test feedback stays visible after a run from any section; in
         // Authentication the full banner is already part of the form.
-        if section != EditorSection::Authentication
+        if view.is_ssh()
+            && section != EditorSection::Authentication
             && matches!(
                 view.auth_test_kind(),
                 EditorAuthTestKind::Success | EditorAuthTestKind::Failed
@@ -11940,9 +12132,9 @@ impl ShellView {
         if self.tool_kind.is_some() {
             let nested = if view.discard_visible() {
                 Some(self.session_editor_discard_layer(theme, cx))
-            } else if view.login_step_dialog_visible {
+            } else if view.is_ssh() && view.login_step_dialog_visible {
                 Some(self.session_editor_login_dialog_layer(&view, theme, cx))
-            } else if view.tunnel_dialog_visible {
+            } else if view.is_ssh() && view.tunnel_dialog_visible {
                 Some(self.session_editor_tunnel_dialog_layer(&view, theme, cx))
             } else {
                 None
@@ -11972,10 +12164,10 @@ impl ShellView {
         };
         // Host-projected sub-dialogs. Only one is normally visible; the Login
         // Script step dialog matches the keyboard priority and is painted last.
-        if view.tunnel_dialog_visible {
+        if view.is_ssh() && view.tunnel_dialog_visible {
             layer = layer.child(self.session_editor_tunnel_dialog_layer(&view, theme, cx));
         }
-        if view.login_step_dialog_visible {
+        if view.is_ssh() && view.login_step_dialog_visible {
             layer = layer.child(self.session_editor_login_dialog_layer(&view, theme, cx));
         }
         if view.discard_visible() {
@@ -11993,6 +12185,7 @@ impl ShellView {
             // CLOSE_MS, painted below any newly opened menu and never above a
             // Host sub-dialog / discard layer.
             if !reduce_motion
+                && view.is_ssh()
                 && !view.tunnel_dialog_visible
                 && !view.login_step_dialog_visible
                 && !view.discard_visible()
@@ -12027,8 +12220,8 @@ impl ShellView {
         // above the editor card and below no Host sub-dialog / discard / menu).
         if let Some(picker) = self.session_editor.theme_picker.clone() {
             if !view.discard_visible()
-                && !view.login_step_dialog_visible
-                && !view.tunnel_dialog_visible
+                && !(view.is_ssh() && view.login_step_dialog_visible)
+                && !(view.is_ssh() && view.tunnel_dialog_visible)
                 && self.session_editor.row_menu.is_none()
                 && view.section() == EditorSection::Appearance
             {
@@ -12924,27 +13117,41 @@ mod tests {
         view.auth_method_text = "password".to_owned();
         let mut state = SessionEditorState::default();
         state.sync(&view);
-        assert_eq!(state.focus, EditorFocus::Field(EditorField::Password));
+        assert_eq!(
+            state.focus,
+            EditorFocus::Field(EditorField::Username),
+            "Authentication opens on its first visible field: Username"
+        );
 
+        // Focus Password, then hide it: the hidden field cannot keep focus and
+        // falls back to the first visible Authentication field (Username).
+        state.set_focus(&view, EditorFocus::Field(EditorField::Password));
         view.auth_method_text = "private_key".to_owned();
         state.sync(&view);
         assert_eq!(
             state.focus,
-            EditorFocus::Field(EditorField::Passphrase),
-            "the password field is hidden for private-key auth; passphrase is the only auth focusable"
+            EditorFocus::Field(EditorField::Username),
+            "the password field is hidden for private-key auth; focus falls back to Username"
         );
 
+        // Passphrase is visible for private-key auth and keeps focus on sync.
+        state.set_focus(&view, EditorFocus::Field(EditorField::Passphrase));
+        state.sync(&view);
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Passphrase));
+
+        // Agent has no secret field, but Username stays visible and editable.
         view.auth_method_text = "agent".to_owned();
         state.sync(&view);
         assert_eq!(
             state.focus,
-            EditorFocus::None,
-            "agent auth has no text focusable; hidden fields must not receive typing"
+            EditorFocus::Field(EditorField::Username),
+            "agent auth hides the passphrase; focus falls back to Username"
         );
 
+        // Back to password: Username remains the first visible field.
         view.auth_method_text = "password".to_owned();
         state.sync(&view);
-        assert_eq!(state.focus, EditorFocus::Field(EditorField::Password));
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Username));
 
         // General focus does not depend on the auth method.
         view.section_text = "general".to_owned();
@@ -13578,7 +13785,7 @@ mod tests {
         ProxyProfileOptionData, TriStateFieldData,
     };
 
-    fn tri_state(
+    pub(super) fn tri_state(
         key: &str,
         label: &str,
         kind: &str,
@@ -14251,7 +14458,8 @@ mod tests {
         assert_eq!(focus, EditorFocus::Field(EditorField::Name));
         assert_eq!(
             next_focus(&view, &EditorFocus::Field(EditorField::Name), false),
-            Some(EditorFocus::Field(EditorField::Port))
+            Some(EditorFocus::Notes),
+            "reverse wrap from the first General field lands on the last one (Notes)"
         );
 
         // Unknown / stale focus jumps to the first focusable.
@@ -15763,15 +15971,22 @@ mod tests {
             EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned())
         );
 
+        // Notes / custom icon live on General; switch there before editing.
+        // A raw focus outside General is normalized away on the next sync.
+        let mut general = view.clone();
+        general.section_text = "general".to_owned();
+        state.sync(&general);
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Name));
+
         // Late Host echoes cannot roll notes / icon path typing back.
-        state.set_focus(&view, EditorFocus::Notes);
-        assert!(state.append_to_focus(&view, " + more"));
+        state.set_focus(&general, EditorFocus::Notes);
+        assert!(state.append_to_focus(&general, " + more"));
         assert_eq!(state.notes, "old note + more");
         assert_eq!(
-            state.focus_edit_action(&view),
+            state.focus_edit_action(&general),
             Some(notes_action("old note + more"))
         );
-        let mut echo = view.clone();
+        let mut echo = general.clone();
         echo.notes_text = "old".to_owned();
         state.sync(&echo);
         assert_eq!(state.notes, "old note + more");
@@ -16262,15 +16477,16 @@ mod tests {
         view.auth_method_text = "agent".to_owned();
         let mut state = SessionEditorState::default();
         state.sync(&view);
-        assert_eq!(state.focus, EditorFocus::None);
+        assert_eq!(state.focus, EditorFocus::Field(EditorField::Username));
+        // Username is visible for every authentication method (including
+        // agent), so typing/backspace/paste target it instead of hidden fields.
         assert_eq!(
             intent_for(&view, &state, "a", Some("a")),
-            EditorKeyIntent::Ignore,
-            "agent auth has no text focus: typing must not reach hidden fields"
+            EditorKeyIntent::Append("a".to_owned())
         );
         assert_eq!(
             intent_for(&view, &state, "backspace", None),
-            EditorKeyIntent::Ignore
+            EditorKeyIntent::Backspace
         );
         assert_eq!(
             editor_key_intent(
@@ -16281,7 +16497,32 @@ mod tests {
                 false,
                 key_mods(true, false, false, false)
             ),
-            EditorKeyIntent::Ignore
+            EditorKeyIntent::Paste
+        );
+        // A stale focus on a field hidden by the auth method never receives
+        // typing, backspace or paste.
+        state.set_focus(&view, EditorFocus::Field(EditorField::Password));
+        assert_eq!(
+            intent_for(&view, &state, "a", Some("a")),
+            EditorKeyIntent::Ignore,
+            "hidden password must not receive typing"
+        );
+        assert_eq!(
+            intent_for(&view, &state, "backspace", None),
+            EditorKeyIntent::Ignore,
+            "hidden password must not receive backspace"
+        );
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "v",
+                Some("v"),
+                false,
+                key_mods(true, false, false, false)
+            ),
+            EditorKeyIntent::Ignore,
+            "hidden password must not receive paste"
         );
         // Enter still saves / Esc still closes from any section.
         assert_eq!(
@@ -16292,12 +16533,17 @@ mod tests {
             intent_for(&view, &state, "escape", None),
             EditorKeyIntent::CloseRequest
         );
-        // Tab has nowhere to go.
+        // Tab still asks the shell to cycle focus; a raw hidden focus stays
+        // untouched until the shell moves it.
         assert_eq!(
             intent_for(&view, &state, "tab", None),
             EditorKeyIntent::FocusNext
         );
-        assert_eq!(state.focus, EditorFocus::None);
+        assert_eq!(
+            state.focus,
+            EditorFocus::Field(EditorField::Password),
+            "the intent router never rewrites focus itself"
+        );
 
         // Tunnels list: Up/Down select rows, F2 edits, typing is ignored,
         // Enter stays Save (not edit), Alt+Up/Down does nothing here.
@@ -17228,7 +17474,9 @@ mod tests {
 
 #[cfg(test)]
 mod i18n_audit_tests {
-    use super::tests::{edit_view, intent_for, key_mods, method_and_args, opened_state, plain};
+    use super::tests::{
+        edit_view, intent_for, key_mods, method_and_args, opened_state, plain, tri_state,
+    };
     use super::*;
     use crate::view::i18n::set_active_language;
     use crate::view::language::Language;
@@ -18362,6 +18610,295 @@ mod i18n_audit_tests {
             editor_content_scroll_target(&view, &EditorFocus::Encoding),
             None
         );
+    }
+
+    #[test]
+    fn protocol_connection_group_heading_is_distinct_per_type() {
+        set_active_language(Language::EnUs);
+        assert_eq!(
+            editor_protocol_connection_title(&protocol_view("ssh", false)),
+            "SSH connection"
+        );
+        assert_eq!(
+            editor_protocol_connection_title(&protocol_view("telnet", false)),
+            "Telnet connection"
+        );
+        assert_eq!(
+            editor_protocol_connection_title(&protocol_view("serial", false)),
+            "Serial connection"
+        );
+        set_active_language(Language::ZhCn);
+        assert_eq!(
+            editor_protocol_connection_title(&protocol_view("ssh", true)),
+            "SSH 连接"
+        );
+        assert_eq!(
+            editor_protocol_connection_title(&protocol_view("telnet", true)),
+            "Telnet 连接"
+        );
+        assert_eq!(
+            editor_protocol_connection_title(&protocol_view("serial", true)),
+            "串口连接"
+        );
+    }
+
+    #[test]
+    fn focus_border_reserves_its_slot_and_only_changes_colour() {
+        let theme = Theme::default();
+        let focused = editor_focus_border_color(true, &theme);
+        let unfocused = editor_focus_border_color(false, &theme);
+        assert_eq!(focused, theme.focus_ring);
+        assert_eq!(unfocused.a, 0.0);
+        assert_eq!(
+            (unfocused.r, unfocused.g, unfocused.b),
+            (focused.r, focused.g, focused.b)
+        );
+    }
+
+    #[test]
+    fn non_ssh_drafts_never_focus_or_route_ssh_only_controls() {
+        for session_type in ["telnet", "serial"] {
+            let mut view = protocol_view(session_type, false);
+            view.section_text = "general".to_owned();
+            view.auth_method_text = "password".to_owned();
+            // A stale Host projection may still report SSH dialogs visible;
+            // they must not take focus or own the keyboard on non-SSH drafts.
+            view.login_step_dialog_visible = true;
+            view.login_step_kind_text = "keys".to_owned();
+            view.tunnel_dialog_visible = true;
+            view.tunnel_dialog_kind_text = "local".to_owned();
+            view.ssh_algorithm_rows = vec![EditorSshAlgorithmRow {
+                category: "kex".to_owned(),
+                category_label: "KEX".to_owned(),
+                name: "curve25519-sha256".to_owned(),
+                supported: true,
+                legacy: false,
+                can_move_up: false,
+                can_move_down: false,
+            }];
+            view.ssh_algorithm_options = vec![EditorSshAlgorithmOption {
+                category: "kex".to_owned(),
+                category_label: "KEX".to_owned(),
+                name: "ancient-kex".to_owned(),
+                legacy: true,
+                enabled: false,
+            }];
+            let focus = editor_focusables(&view);
+            assert!(
+                focus.iter().all(|focus| !matches!(
+                    focus,
+                    EditorFocus::Field(EditorField::Username)
+                        | EditorFocus::Field(EditorField::Password)
+                        | EditorFocus::Field(EditorField::Passphrase)
+                        | EditorFocus::SshAlgorithmEnabled { .. }
+                        | EditorFocus::SshAlgorithmAvailable { .. }
+                        | EditorFocus::Login(_)
+                        | EditorFocus::Tunnel(_)
+                )),
+                "{session_type}: SSH-only controls leaked into the focus chain"
+            );
+            assert!(!focus_is_text(
+                &view,
+                &EditorFocus::Field(EditorField::Username)
+            ));
+            assert!(!focus_is_text(
+                &view,
+                &EditorFocus::Login(EditorLoginStepField::Keys)
+            ));
+            assert!(!focus_is_text(
+                &view,
+                &EditorFocus::Tunnel(EditorTunnelField::Name)
+            ));
+            assert!(!focus_is_toggle(
+                &view,
+                &EditorFocus::Login(EditorLoginStepField::Tokens)
+            ));
+            assert!(!focus_is_toggle(
+                &view,
+                &EditorFocus::Tunnel(EditorTunnelField::Enabled)
+            ));
+            assert!(!focus_is_tunnel_kind(
+                &view,
+                &EditorFocus::Tunnel(EditorTunnelField::Kind)
+            ));
+
+            // Baseline intent router: hidden dialogs do not swallow Esc/Enter.
+            let state = opened_state(&view);
+            assert_eq!(state.focus, EditorFocus::Field(EditorField::Name));
+            assert_eq!(
+                intent_for(&view, &state, "escape", None),
+                EditorKeyIntent::CloseRequest
+            );
+            assert_eq!(
+                intent_for(&view, &state, "enter", None),
+                EditorKeyIntent::Save
+            );
+            assert_eq!(
+                intent_for(&view, &state, "a", Some("a")),
+                EditorKeyIntent::Append("a".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn switching_new_type_drops_ssh_drafts_and_hidden_inherit_never_gates_save() {
+        let mut ssh = protocol_view("ssh", false);
+        ssh.section_text = "general".to_owned();
+        ssh.host = "ssh.example.com".to_owned();
+        ssh.port = "22".to_owned();
+        ssh.username = "deploy".to_owned();
+        ssh.inherit_auth = true;
+        ssh.inherit_terminal_style = true;
+        let mut state = SessionEditorState::default();
+        state.sync(&ssh);
+        state.name = "telnet-one".to_owned();
+        state.username = "stale-ssh-user".to_owned();
+        state.password = "stale-ssh-secret".to_owned();
+        state.passphrase = "stale-ssh-passphrase".to_owned();
+
+        let mut telnet = ssh.clone();
+        telnet.session_type_text = "telnet".to_owned();
+        telnet.session_type_index = 1;
+        telnet.host = "telnet.example.com".to_owned();
+        telnet.port = "23".to_owned();
+        telnet.username.clear();
+        telnet.password.clear();
+        telnet.passphrase.clear();
+        telnet.inherit_auth = true;
+        telnet.inherit_login_script = false;
+        telnet.inherit_proxy = false;
+        telnet.inherit_tunnels = false;
+        telnet.proxy_selected_missing = true;
+        telnet.selected_key_missing = true;
+        telnet.auth_method_text = "private_key".to_owned();
+        state.sync(&telnet);
+        assert!(
+            state.username.is_empty(),
+            "SSH username draft must not survive into Telnet"
+        );
+        assert!(state.password.is_empty());
+        assert!(state.passphrase.is_empty());
+        assert_eq!(state.host, "telnet.example.com");
+        assert_eq!(state.port, "23");
+        assert_eq!(
+            state.save_block(&telnet),
+            None,
+            "hidden SSH inherit flags / SSH validation must not gate a Telnet save"
+        );
+        let methods: Vec<&'static str> = state
+            .save_actions(&telnet)
+            .iter()
+            .map(|action| method_and_args(action).0)
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "update_editor_name",
+                "update_editor_host",
+                "update_editor_port",
+                "update_editor_notes",
+                "save_editor_to_saved_session",
+            ]
+        );
+
+        let mut serial = telnet.clone();
+        serial.session_type_text = "serial".to_owned();
+        serial.session_type_index = 2;
+        serial.host = "COM7".to_owned();
+        serial.port.clear();
+        serial.serial_baud_rate_text = "115200".to_owned();
+        state.sync(&serial);
+        assert_eq!(state.host, "COM7");
+        assert!(state.port.is_empty());
+        assert_eq!(state.save_block(&serial), None);
+        let methods: Vec<&'static str> = state
+            .save_actions(&serial)
+            .iter()
+            .map(|action| method_and_args(action).0)
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "update_editor_name",
+                "update_editor_serial_port",
+                "update_editor_serial_baud_rate",
+                "update_editor_notes",
+                "save_editor_to_saved_session",
+            ]
+        );
+
+        // Switching back to SSH re-seeds the SSH drafts from the projection.
+        let mut back = ssh.clone();
+        back.username = "deploy-2".to_owned();
+        state.sync(&back);
+        assert_eq!(state.username, "deploy-2");
+        assert!(state.password.is_empty());
+        assert_eq!(state.host, "ssh.example.com");
+    }
+
+    #[test]
+    fn appearance_inherit_and_locked_type_survive_all_protocols() {
+        for (session_type, locked) in [
+            ("ssh", true),
+            ("telnet", true),
+            ("serial", true),
+            ("ssh", false),
+            ("telnet", false),
+            ("serial", false),
+        ] {
+            let mut view = protocol_view(session_type, locked);
+            view.section_text = "terminal-style".to_owned();
+            view.inherit_terminal_style = true;
+            view.appearance_fields = vec![tri_state(
+                KEY_COLOR_SCHEME,
+                "Color scheme",
+                "choice",
+                "inherit",
+                "",
+                &["Default"],
+                0,
+            )];
+            view.terminal_fields.clear();
+            assert!(view.section_visible(EditorSection::Appearance));
+            assert!(view.section_visible(EditorSection::General));
+            assert!(
+                view.inherit(EditorInheritScope::TerminalStyle),
+                "Appearance Inherit stays available for {session_type}"
+            );
+            assert!(
+                editor_focusables(&view).is_empty(),
+                "inherited Appearance rows are read-only and skipped"
+            );
+            view.inherit_terminal_style = false;
+            assert_eq!(
+                editor_focusables(&view),
+                vec![EditorFocus::ThemeChoice(KEY_COLOR_SCHEME.to_owned())]
+            );
+
+            let mut general = view.clone();
+            general.section_text = "general".to_owned();
+            let focus = editor_focusables(&general);
+            assert_eq!(
+                focus.contains(&EditorFocus::Choice(EditorChoiceControl::SessionType)),
+                !locked,
+                "{session_type}: only a new draft owns the type picker"
+            );
+            assert!(focus.iter().all(|focus| !matches!(
+                focus,
+                EditorFocus::Login(_)
+                    | EditorFocus::Tunnel(_)
+                    | EditorFocus::SshAlgorithmEnabled { .. }
+                    | EditorFocus::SshAlgorithmAvailable { .. }
+            )));
+            if session_type != "ssh" {
+                assert!(focus.iter().all(|focus| !matches!(
+                    focus,
+                    EditorFocus::Field(EditorField::Username)
+                        | EditorFocus::Field(EditorField::Password)
+                        | EditorFocus::Field(EditorField::Passphrase)
+                )));
+            }
+        }
     }
 
     #[test]

@@ -133,9 +133,14 @@ fn reconnecting_keeps_the_terminal_screen_cursor_and_viewport() {
         .lines()
         .position(|line| line.contains("test-shell received input: line 23"))
         .expect("old tail still present");
+    // The first connection's banner is still kept above; the new shell's
+    // banner is the last one and must come after the old tail.
     let new_banner = text_after
         .lines()
-        .position(|line| line.contains("Test shell established"))
+        .enumerate()
+        .filter(|(_, line)| line.contains("Test shell established"))
+        .map(|(index, _)| index)
+        .last()
         .expect("new shell output present");
     assert!(
         old_tail < new_banner,

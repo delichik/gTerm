@@ -641,6 +641,26 @@ fn iso_2022_jp_lists_actual_control_characters_as_unmappable() {
 }
 
 #[test]
+fn iso_2022_jp_roman_and_mode_transitions_round_trip() {
+    let text = "A\u{00A5}B\u{203E}C\\~D日本語\u{00A5}\u{203E}\\~E\u{1B}終";
+    let expected = "A\u{00A5}B\u{203E}C\\~D日本語\u{00A5}\u{203E}\\~E終";
+    let mut encoder = StreamEncoder::new(Encoding::Iso2022Jp);
+    let encoded = encoder.encode(text);
+    assert_eq!(encoded.unmappable, vec!['\u{1B}']);
+    let mut stream = encoded.bytes;
+    stream.extend(encoder.finish());
+
+    let mut decoder = StreamDecoder::new(Encoding::Iso2022Jp);
+    let mut decoded = decoder.decode(stream.as_slice());
+    decoded.push_str(&decoder.finish());
+    assert_eq!(decoded, expected);
+    assert_eq!(
+        decode_all(Encoding::Iso2022Jp, stream.as_slice(), 1),
+        expected
+    );
+}
+
+#[test]
 fn encode_once_uses_a_fresh_complete_stream_without_touching_state() {
     let mut encoder = StreamEncoder::new(Encoding::Iso2022Jp);
     let first = encoder.encode("日本");

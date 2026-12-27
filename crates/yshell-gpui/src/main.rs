@@ -309,6 +309,10 @@ struct MainWindow {
     /// We already asked the Host to classify closing this emptied non-main
     /// window (one request per window).
     empty_close_requested: bool,
+    /// The current Host `window_close_requested` episode (last tab closed) has
+    /// already been acted on. Reset when the flag drops so a later last-tab
+    /// close can request the window close again.
+    window_close_notified: bool,
 }
 
 /// One independent native tool window (D47).
@@ -1111,6 +1115,7 @@ fn build_main_window(
                 close_request_pending,
                 close_prompt_armed: false,
                 empty_close_requested: false,
+                window_close_notified: false,
             },
         );
     }
@@ -1334,6 +1339,43 @@ fn close_main_window(app: &mut App, window_id: u64, shared: &Shared) {
         worker.shutdown();
         app.quit();
     }
+}
+
+/// One step of the Host-driven "last tab closed → close the window" signal.
+///
+/// Returns `(send_request_close_window, notified_after)`. The `true` projection
+/// flag is acted on once per episode; repeated projections are ignored while
+/// the native-X close guard is in flight, and the episode resets when the Host
+/// clears the flag (Close All new page / cancel). `already_notified` keeps the
+/// request one-shot even if a Host decision changes nothing yet.
+#[must_use]
+fn requested_window_close_step(
+    window_close_requested: bool,
+    already_notified: bool,
+    close_request_pending: bool,
+) -> (bool, bool) {
+    if !window_close_requested {
+        return (false, false);
+    }
+    if already_notified {
+        return (false, true);
+    }
+    (!close_request_pending, true)
+}
+
+/// Apply [`requested_window_close_step`] to one live main window and report
+/// whether the binary must send `HostCommand::RequestCloseWindow`.
+fn note_requested_window_close(window: &mut MainWindow, window_close_requested: bool) -> bool {
+    let (send_close, notified) = requested_window_close_step(
+        window_close_requested,
+        window.window_close_notified,
+        window.close_request_pending.get(),
+    );
+    window.window_close_notified = notified;
+    if send_close {
+        window.close_request_pending.set(true);
+    }
+    send_close
 }
 
 // ---------------------------------------------------------------------------
@@ -2394,6 +2436,19 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                 .map(|window| window.view.clone());
             let Some(view) = existing_view else {
                 ensure_main_window_opened(window_id, cx, shared);
+                let send_close = {
+                    let mut state = shared.borrow_mut();
+                    state
+                        .main_windows
+                        .get_mut(&window_id)
+                        .is_some_and(|window| {
+                            note_requested_window_close(window, projection.window_close_requested)
+                        })
+                };
+                if send_close {
+                    let worker = worker_of(shared);
+                    worker.send(HostCommand::RequestCloseWindow { window_id });
+                }
                 sync_tool_windows_from_projection(window_id, &projection, cx, shared);
                 return;
             };
@@ -2420,6 +2475,7 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
             };
             let mut stale_leaf_panes: Vec<i32> = Vec::new();
             let mut request_empty_close = false;
+            let mut request_window_close_from_flag = false;
             {
                 let mut shared_state = shared.borrow_mut();
                 let main_id = shared_state.main_windows.keys().next().copied();
@@ -2447,6 +2503,15 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                         window.close_prompt_armed = false;
                         window.close_request_pending.set(false);
                     }
+                    // Last tab closed in this Host window: take the normal
+                    // window-close path exactly once. The native-X guard makes
+                    // this race-free with an in-flight `request_close_window`;
+                    // repeated projections of the same `true` flag do nothing.
+                    // Close All Tabs clears the request (new page) and the
+                    // initial empty workspace / failed new page never set it.
+                    if note_requested_window_close(window, projection.window_close_requested) {
+                        request_window_close_from_flag = true;
+                    }
                     // An emptied non-main window closes itself (mirrors Slint's
                     // `close_empty_secondary_window` after moving/closing its last
                     // tab). The main window keeps its empty "no tabs" state.
@@ -2473,6 +2538,10 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                 });
             }
             if request_empty_close {
+                let worker = worker_of(shared);
+                worker.send(HostCommand::RequestCloseWindow { window_id });
+            }
+            if request_window_close_from_flag {
                 let worker = worker_of(shared);
                 worker.send(HostCommand::RequestCloseWindow { window_id });
             }
@@ -3487,6 +3556,43 @@ mod tests {
         assert!(!is_plain_ctrl_q(&test_keystroke(
             "tab", true, false, false, false
         )));
+    }
+
+    /// Last-tab close notification from the Host projection: one
+    /// `request_close_window` per `true` episode, no duplicate while the
+    /// native-X guard is in flight, and re-armed after the Host clears the
+    /// flag (Close All new page / cancel).
+    #[test]
+    fn requested_window_close_projection_fires_once_and_rearms() {
+        assert_eq!(
+            requested_window_close_step(false, false, false),
+            (false, false)
+        );
+        assert_eq!(
+            requested_window_close_step(true, false, false),
+            (true, true)
+        );
+        // Repeated projections of the same episode do not re-send.
+        assert_eq!(
+            requested_window_close_step(true, true, false),
+            (false, true)
+        );
+        // A native-X close request already in flight is not duplicated, but
+        // the episode is marked seen so a later projection does not fire.
+        assert_eq!(
+            requested_window_close_step(true, false, true),
+            (false, true)
+        );
+        // Host cleared the flag (Close All opened a new page / close prompt
+        // cancelled): the next last-tab close can request again.
+        assert_eq!(
+            requested_window_close_step(false, true, false),
+            (false, false)
+        );
+        assert_eq!(
+            requested_window_close_step(false, true, true),
+            (false, false)
+        );
     }
 
     /// Stage D / S1: the close-window confirmation's `dont_ask` path keeps the

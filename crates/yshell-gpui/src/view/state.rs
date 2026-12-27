@@ -2840,6 +2840,38 @@ impl ShellState {
     }
 }
 
+/// `Ctrl+Alt+]` ("escape to local shell", shown by the connection notice) in
+/// the main terminal workspace. Maps to the same action as the connection
+/// toolbar's Disconnect button (Host `disconnect_active_session`), and only
+/// when the focused tab is a connected remote terminal
+/// (`connection_toolbar.disconnect_enabled` + `active_tab_can_switch_to_sftp`,
+/// the Host's connected remote-terminal flag; a connected SFTP tab is not a
+/// terminal escape). `context_allowed` is the view's gate for no modal /
+/// Quick Connect / text input / menu / dock / tool window.
+#[must_use]
+pub fn local_shell_escape_action(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    state: &ShellState,
+    context_allowed: bool,
+) -> Option<ShellAction> {
+    if !context_allowed
+        || !crate::terminal_input::is_local_shell_escape_chord(key, ctrl, alt, shift, platform)
+    {
+        return None;
+    }
+    if !matches!(state.workspace_content(), WorkspaceContent::Terminal { .. }) {
+        return None;
+    }
+    if !state.connection_toolbar.disconnect_enabled || !state.flags.active_tab_can_switch_to_sftp {
+        return None;
+    }
+    Some(ShellAction::DisconnectActiveSession)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3238,6 +3270,53 @@ mod tests {
                 tab_id: "t4".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn local_shell_escape_chord_maps_to_disconnect_only_for_a_remote_terminal() {
+        let mut state = sample_state();
+        // Not connected remotely (local shell / disconnected): not claimed.
+        assert_eq!(
+            local_shell_escape_action("]", true, true, false, false, &state, true),
+            None
+        );
+        state.connection_toolbar.disconnect_enabled = true;
+        // Disconnectable but not a terminal (connected SFTP): not claimed.
+        assert_eq!(
+            local_shell_escape_action("]", true, true, false, false, &state, true),
+            None
+        );
+        state.flags.active_tab_can_switch_to_sftp = true;
+        assert_eq!(
+            local_shell_escape_action("]", true, true, false, false, &state, true),
+            Some(ShellAction::DisconnectActiveSession)
+        );
+        // Modal / Quick Connect / menu / text input / tool window gate.
+        assert_eq!(
+            local_shell_escape_action("]", true, true, false, false, &state, false),
+            None
+        );
+        state.quick_connect.visible = true;
+        assert_eq!(
+            local_shell_escape_action("]", true, true, false, false, &state, true),
+            None
+        );
+        state.quick_connect.visible = false;
+        // Not the exact chord: Ctrl+] / Alt+] / Ctrl+Shift+] / plain ] / other keys.
+        for (key, ctrl, alt, shift, platform) in [
+            ("]", true, false, false, false),
+            ("]", false, true, false, false),
+            ("]", true, true, true, false),
+            ("}", true, true, false, false),
+            ("]", true, true, false, true),
+            ("[", true, true, false, false),
+        ] {
+            assert_eq!(
+                local_shell_escape_action(key, ctrl, alt, shift, platform, &state, true),
+                None,
+                "{key} ctrl={ctrl} alt={alt} shift={shift} platform={platform}"
+            );
+        }
     }
 
     #[test]
@@ -4436,7 +4515,9 @@ mod tests {
         );
         assert!(!state.quick_connect.pending_fields.contains_key("username"));
         assert_eq!(state.quick_connect.field("port").unwrap().value, "22");
-        assert!(state.quick_connect.pending_fields.contains_key("port"));
+        // The same Host projection confirms port with its latest local value
+        // "22", so that field's guard clears even though username normalised.
+        assert!(!state.quick_connect.pending_fields.contains_key("port"));
         state.quick_connect.clear_pending_fields();
 
         // Even an ambiguous Host clear (same value as the initial empty field,

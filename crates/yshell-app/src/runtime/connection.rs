@@ -600,6 +600,9 @@ impl AppRuntime {
             runtime.keep_terminal_screen_for_reattach(
                 "Terminal screen kept while reconnecting the runtime shell session.",
             );
+            // No-op for prompt retries of the same attempt; ensures a
+            // Connecting line exists if this runtime had not shown one yet.
+            runtime.begin_connection_notice();
         }
         let connecting_events = self
             .dispatcher
@@ -655,6 +658,8 @@ impl AppRuntime {
         let viewport = self.viewport_pty_size();
         if let Some(runtime) = self.sessions.get_mut(session_key) {
             let _ = runtime.resize_shell_pty(viewport.columns, viewport.rows);
+            // Same attempt on auth/host-key retry: idempotent per runtime.
+            runtime.begin_connection_notice();
         }
         let mut effective = self.effective_ssh_config(&ssh_config);
         // Caller may have cloned ssh_config before the latest viewport sync;
@@ -749,10 +754,15 @@ impl AppRuntime {
                 .ok_or_else(|| AppError::new("active runtime session is missing"))?;
             runtime.clear_connection_overlay();
             runtime.attach_shell_session(shell_session);
+            if shell_connected && !runtime.is_sftp() {
+                runtime.queue_connection_established_notice();
+            }
             // Resize to the window *before* draining MOTD (see viewport_pty_size).
-            let _ = runtime
-                .resize_shell_pty(viewport.columns, viewport.rows)
-                .map_err(AppError::from_error)?;
+            let resize = runtime.resize_shell_pty(viewport.columns, viewport.rows);
+            if resize.is_err() {
+                runtime.discard_pending_connection_established_notice();
+            }
+            resize.map_err(AppError::from_error)?;
             runtime.clear_pty_force_resync();
             if !shell_connected {
                 runtime.log_runtime_event(
@@ -916,11 +926,15 @@ impl AppRuntime {
             }
             if let Some(shell) = shell {
                 runtime.attach_shell_session(shell);
+                if shell_connected && !sftp_mode {
+                    runtime.queue_connection_established_notice();
+                }
                 // Resize to the window *before* draining MOTD (see viewport_pty_size).
                 if let Err(error) = runtime
                     .resize_shell_pty(viewport.columns, viewport.rows)
                     .map_err(AppError::from_error)
                 {
+                    runtime.discard_pending_connection_established_notice();
                     terminate_unadopted_worker(&mut worker);
                     return Err(error);
                 }
@@ -1942,6 +1956,10 @@ impl AppRuntime {
         // 旧屏幕接到新 runtime 上，新 shell 的输出才会自然接在旧画面之后；
         // 等 rebind 再承接会覆盖掉这里已经生成的新 shell 首屏。
         self.adopt_reused_tab_terminal_screen(&mut runtime, reuse_tab_id.as_deref());
+        // Local connecting notice is part of the target tab's terminal screen
+        // (after any carried old screen / local prompt) and is preserved by
+        // later tab rebinding. SFTP pages skip it (no terminal is displayed).
+        runtime.begin_connection_notice();
         runtime.log_runtime_event("Core session entry created. Opening shell runtime boundary.");
 
         let session_key = session_id.as_str().to_owned();
@@ -2021,6 +2039,9 @@ impl AppRuntime {
             Ok(shell_session) => {
                 let shell_connected = shell_session.is_connected();
                 runtime.attach_shell_session(shell_session);
+                if shell_connected && !runtime.is_sftp() {
+                    runtime.queue_connection_established_notice();
+                }
                 let _ = runtime
                     .resize_shell_pty(viewport.columns, viewport.rows)
                     .map_err(AppError::from_error)?;
@@ -3763,5 +3784,91 @@ mod auth_prompt_tests {
         assert!(projection
             .status_text
             .contains("Canceled the authentication prompt"));
+    }
+
+    #[test]
+    fn async_transport_attach_shows_established_once_before_motd() {
+        use yshell_config::QuickConnectTarget;
+        use yshell_core::TabId;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+        runtime.open_new_tab();
+        let tab_id = runtime.active_tab_id.clone().expect("new tab");
+        let target = QuickConnectTarget {
+            username: Some("alice".to_owned()),
+            host: "example.com".to_owned(),
+            port: 2200,
+        };
+        let mut session = SessionRuntime::from_quick_connect(target, 1);
+        session.retarget_tab_id(&tab_id);
+        let session_id = session.session_id().clone();
+        let session_key = session_id.as_str().to_owned();
+        let open_events = runtime
+            .dispatcher
+            .dispatch(SessionCommand::OpenSession {
+                tab_id: TabId::new(tab_id.clone()),
+                session_id: session_id.clone(),
+            })
+            .expect("open session");
+        AppRuntime::apply_session_events(&session_id, &mut session, open_events);
+        let connecting_events = runtime
+            .dispatcher
+            .dispatch(SessionCommand::SetSessionState {
+                session_id: session_id.clone(),
+                state: SessionState::Connecting,
+            })
+            .expect("set connecting");
+        AppRuntime::apply_session_events(&session_id, &mut session, connecting_events);
+        runtime.capture_runtime_appearance(&mut session);
+        runtime.seed_session_pty_from_viewport(&mut session);
+        runtime.configure_runtime_logging(&mut session);
+        runtime.configure_runtime_terminal_limits(&mut session);
+        runtime.adopt_reused_tab_terminal_screen(&mut session, Some(&tab_id));
+        assert!(session.begin_connection_notice());
+        let ssh_config = session.ssh_config.clone();
+        runtime.record_recent_session(&session_key);
+        runtime.sessions.insert(session_key.clone(), session);
+        runtime.attach_or_bind_runtime_tab(Some(&tab_id), &tab_id, &session_key, false);
+
+        // Connect-job success path (same attach path used by the in-process
+        // worker and the out-of-process SessionWorker shell).
+        let shell =
+            yshell_test_support::TestShellSession::open_boxed(&ssh_config).expect("test shell");
+        runtime
+            .finish_transport_attach(
+                &session_key,
+                &session_id,
+                None,
+                Some(shell),
+                None,
+                None,
+                false,
+                false,
+            )
+            .expect("attach transport");
+        let text = runtime.sessions[&session_key].visible_text();
+        let connecting = "Connecting to example.com:2200...";
+        let established = "Connection established.";
+        let hint = "To escape to local shell, press 'Ctrl+Alt+]'.";
+        assert_eq!(
+            text.lines().filter(|line| *line == connecting).count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.lines().filter(|line| *line == established).count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.lines().filter(|line| *line == hint).count(),
+            1,
+            "{text}"
+        );
+        let hint_at = text.find(hint).expect("hint");
+        let banner_at = text.find("Test shell established").expect("MOTD/banner");
+        assert!(hint_at < banner_at, "{text}");
+        assert!(!text.contains("Connecting to alice@example.com:2200"));
     }
 }

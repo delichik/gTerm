@@ -346,6 +346,10 @@ impl AppRuntime {
         // Carry the previous screen (local shell prompt / old session output)
         // before the new transport's first bytes arrive; never clear.
         self.adopt_reused_tab_terminal_screen(&mut runtime, Some(&tab_id));
+        // Local connecting notice belongs to the target tab's terminal screen,
+        // after the carried old screen / local prompt and before transport
+        // output. One line per attempt; failure keeps it without a success mark.
+        runtime.begin_connection_notice();
         runtime.begin_connection_overlay("tcp");
         let host_text = runtime.connection_target_text();
         let logging_notice = runtime.take_logging_notice();
@@ -538,7 +542,13 @@ impl AppRuntime {
             };
             runtime.clear_connection_overlay();
             runtime.attach_shell_session(shell);
+            // The success notice is queued before resize_shell_pty drains the
+            // first remote banner: poll_shell_output flushes it ahead of it.
+            runtime.queue_connection_established_notice();
             let result = runtime.resize_shell_pty(viewport.columns, viewport.rows);
+            if result.is_err() {
+                runtime.discard_pending_connection_established_notice();
+            }
             if result.is_ok() {
                 runtime.clear_pty_force_resync();
                 // Drain the first output (Telnet banner / serial welcome) now
@@ -1336,7 +1346,10 @@ mod tests {
         assert!(parse_hex_bytes("   ").is_err());
         assert!(parse_hex_bytes(" , : ").is_err());
         let odd = parse_hex_bytes("48 4").expect_err("odd digit");
-        assert!(odd.contains("odd"), "message: {odd}");
+        assert!(
+            odd.contains("single digit") && odd.contains("two digits"),
+            "message: {odd}"
+        );
         let empty = parse_hex_bytes("").expect_err("empty input");
         assert!(empty.contains("Enter hex bytes"), "message: {empty}");
     }
@@ -1544,6 +1557,107 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct ProtocolBannerShell {
+        connected: bool,
+        output: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl ShellSession for ProtocolBannerShell {
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+
+        fn poll_output(&mut self) -> SshResult<Vec<u8>> {
+            Ok(self.output.pop_front().unwrap_or_default())
+        }
+
+        fn write_input(&mut self, _bytes: &[u8]) -> SshResult<()> {
+            Ok(())
+        }
+
+        fn resize_pty(&mut self, _size: PtySize) -> SshResult<()> {
+            Ok(())
+        }
+
+        fn disconnect(&mut self) -> SshResult<()> {
+            self.connected = false;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn protocol_connect_notice_is_shown_before_connect_and_established_before_banner() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let mut runtime =
+            AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+        runtime.open_new_tab();
+        let tab_id = runtime.active_tab_id.clone().expect("initial local tab");
+        let (handle, _rx) = crate::connect_jobs::start_connect_job_worker();
+        runtime.connect_jobs = Some(handle);
+        let profile = SerialProfile {
+            port: "COM3".to_owned(),
+            baud_rate: 115_200,
+            data_bits: 8,
+            parity: SerialParity::None,
+            stop_bits: SerialStopBits::One,
+            ..SerialProfile::default()
+        };
+        let session = SessionRuntime::from_serial(
+            1,
+            "COM3".to_owned(),
+            profile,
+            Encoding::Utf8,
+            SessionSource::Manual,
+        );
+        let session_key = session.session_id().as_str().to_owned();
+        let projection = runtime
+            .start_protocol_runtime(session, tab_id, false)
+            .expect("start serial connect");
+        assert_eq!(projection.status_kind, "session-connecting");
+        let text = runtime.sessions[&session_key].visible_text();
+        let connecting = "Connecting to COM3 115200 8N1...";
+        assert_eq!(
+            text.lines().filter(|line| *line == connecting).count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("Connection established."), "{text}");
+
+        let shell = ProtocolBannerShell {
+            connected: true,
+            output: std::collections::VecDeque::from(vec![b"device welcome banner\r\n".to_vec()]),
+        };
+        runtime.apply_protocol_connect_outcome(
+            &session_key,
+            false,
+            ProtocolConnectOutcome::Succeeded {
+                shell: Box::new(shell),
+            },
+        );
+        let text = runtime.sessions[&session_key].visible_text();
+        let established = "Connection established.";
+        let hint = "To escape to local shell, press 'Ctrl+Alt+]'.";
+        assert_eq!(
+            text.lines().filter(|line| *line == connecting).count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.lines().filter(|line| *line == established).count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.lines().filter(|line| *line == hint).count(),
+            1,
+            "{text}"
+        );
+        let hint_at = text.find(hint).expect("escape hint");
+        let banner_at = text.find("device welcome banner").expect("remote banner");
+        assert!(hint_at < banner_at, "{text}");
+    }
+
     #[test]
     fn reconnect_of_saved_serial_session_keeps_runtime_overrides_without_rewriting_profile() {
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -1643,6 +1757,21 @@ mod tests {
         assert_ne!(new_key, key);
         let new_session = runtime.sessions.get(&new_key).expect("new serial session");
         assert_eq!(new_session.transport_kind, TransportKind::Serial);
+        let notice = format!(
+            "Connecting to {}...",
+            new_session.connection_notice_target_text()
+        );
+        assert!(
+            new_session
+                .visible_text()
+                .lines()
+                .any(|line| line == notice),
+            "a new reconnect attempt shows its own Connecting line once: {}",
+            new_session.visible_text()
+        );
+        assert!(!new_session
+            .visible_text()
+            .contains("Connection established."));
         let serial = new_session.serial_config.as_ref().expect("serial config");
         assert!(!serial.dtr);
         assert!(!serial.rts);

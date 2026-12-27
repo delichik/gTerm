@@ -211,11 +211,118 @@ fn finish_decoder(decoder: &mut encoding_rs::Decoder) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Iso2022JpMode {
+    #[default]
+    Ascii,
+    Roman,
+    Jis0208,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Iso2022JpChar {
+    Ascii(u8),
+    Roman(u8),
+    Jis(u8, u8),
+}
+
+fn map_iso2022jp_char(ch: char) -> Option<Iso2022JpChar> {
+    if ch.is_ascii() {
+        let byte = u8::try_from(u32::from(ch)).ok()?;
+        if matches!(byte, 0x0E | 0x0F | 0x1B) {
+            return None;
+        }
+        return Some(Iso2022JpChar::Ascii(byte));
+    }
+    match ch {
+        '\u{00A5}' => return Some(Iso2022JpChar::Roman(0x5C)),
+        '\u{203E}' => return Some(Iso2022JpChar::Roman(0x7E)),
+        _ => {}
+    }
+    let mut src = [0u8; 4];
+    let utf8 = ch.encode_utf8(&mut src);
+    let mut encoder = encoding_rs::ISO_2022_JP.new_encoder();
+    let mut out = [0u8; 16];
+    let (result, read, written) =
+        encoder.encode_from_utf8_without_replacement(utf8, &mut out, false);
+    if !matches!(result, EncoderResult::InputEmpty) || read != utf8.len() {
+        return None;
+    }
+    match &out[..written] {
+        [0x1B, b'$', b'B', lead, trail] => Some(Iso2022JpChar::Jis(*lead, *trail)),
+        [0x1B, b'(', b'J', byte] => Some(Iso2022JpChar::Roman(*byte)),
+        [byte] if *byte <= 0x7F => Some(Iso2022JpChar::Ascii(*byte)),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+struct Iso2022JpEncoder {
+    mode: Iso2022JpMode,
+}
+
+impl Iso2022JpEncoder {
+    /// Encode with state retained across calls. Unmappable characters are
+    /// skipped without changing mode, so no redundant escape pairs appear.
+    fn encode(&mut self, text: &str, finish: bool) -> EncodeOutcome {
+        let mut bytes = Vec::with_capacity(text.len());
+        let mut unmappable = Vec::new();
+        for ch in text.chars() {
+            let Some(encoded) = map_iso2022jp_char(ch) else {
+                unmappable.push(ch);
+                continue;
+            };
+            match encoded {
+                Iso2022JpChar::Ascii(byte) => {
+                    if self.mode == Iso2022JpMode::Roman && byte != b'\\' && byte != b'~' {
+                        bytes.push(byte);
+                    } else {
+                        if self.mode != Iso2022JpMode::Ascii {
+                            bytes.extend_from_slice(b"\x1b(B");
+                            self.mode = Iso2022JpMode::Ascii;
+                        }
+                        bytes.push(byte);
+                    }
+                }
+                Iso2022JpChar::Roman(byte) => {
+                    if self.mode != Iso2022JpMode::Roman {
+                        bytes.extend_from_slice(b"\x1b(J");
+                        self.mode = Iso2022JpMode::Roman;
+                    }
+                    bytes.push(byte);
+                }
+                Iso2022JpChar::Jis(lead, trail) => {
+                    if self.mode != Iso2022JpMode::Jis0208 {
+                        bytes.extend_from_slice(b"\x1b$B");
+                        self.mode = Iso2022JpMode::Jis0208;
+                    }
+                    bytes.push(lead);
+                    bytes.push(trail);
+                }
+            }
+        }
+        if finish {
+            bytes.extend_from_slice(&self.finish());
+        }
+        EncodeOutcome { bytes, unmappable }
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        if self.mode == Iso2022JpMode::Ascii {
+            Vec::new()
+        } else {
+            self.mode = Iso2022JpMode::Ascii;
+            b"\x1b(B".to_vec()
+        }
+    }
+}
+
 enum EncoderInner {
     Utf8,
     Latin1,
     Latin5,
     Oem(OemPage),
+    Iso2022Jp(Iso2022JpEncoder),
     EncodingRs(encoding_rs::Encoder),
 }
 
@@ -240,6 +347,8 @@ impl StreamEncoder {
             EncoderInner::Latin5
         } else if encoding == Encoding::Utf8 {
             EncoderInner::Utf8
+        } else if encoding == Encoding::Iso2022Jp {
+            EncoderInner::Iso2022Jp(Iso2022JpEncoder::default())
         } else {
             let rs = encoding.encoding_rs().expect("encoding_rs-backed encoding");
             EncoderInner::EncodingRs(rs.new_encoder())
@@ -257,6 +366,7 @@ impl StreamEncoder {
             EncoderInner::Latin1 => encode_latin1(text),
             EncoderInner::Latin5 => encode_iso8859_9_text(text),
             EncoderInner::Oem(page) => encode_oem(*page, text),
+            EncoderInner::Iso2022Jp(encoder) => encoder.encode(text, false),
             EncoderInner::EncodingRs(encoder) => encode_with_encoder(encoder, text, false),
         }
     }
@@ -274,6 +384,7 @@ impl StreamEncoder {
             EncoderInner::Latin1 => encode_latin1(text),
             EncoderInner::Latin5 => encode_iso8859_9_text(text),
             EncoderInner::Oem(page) => encode_oem(*page, text),
+            EncoderInner::Iso2022Jp(_) => Iso2022JpEncoder::default().encode(text, true),
             EncoderInner::EncodingRs(encoder) => {
                 let mut fresh = encoder.encoding().new_encoder();
                 encode_with_encoder(&mut fresh, text, true)
@@ -289,6 +400,7 @@ impl StreamEncoder {
     pub fn finish(&mut self) -> Vec<u8> {
         let bytes = match &mut self.inner {
             EncoderInner::EncodingRs(encoder) => flush_encoder(encoder),
+            EncoderInner::Iso2022Jp(encoder) => encoder.finish(),
             EncoderInner::Utf8
             | EncoderInner::Latin1
             | EncoderInner::Latin5

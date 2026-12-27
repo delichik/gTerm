@@ -1,5 +1,13 @@
 //! I18N-1 guard: every literal `set_status_kind("...")` kind used by the
-//! runtime must have a branch in `TextFormats.status-message`.
+//! runtime must be covered by the live GPUI status localization, or (for
+//! legacy kinds) have a branch in the dormant `TextFormats.status-message`.
+//!
+//! D50: Slint is no longer compiled, shipped, or launched; `ui/text_formats.slint`
+//! stays on disk as a legacy reference only. Kinds added after the GPUI-only
+//! switch therefore intentionally have no Slint branch. They are listed
+//! explicitly in [`GPUI_ONLY_STATUS_KINDS`], and the test verifies each entry is
+//! still referenced by GPUI's localization source so the list cannot silently
+//! rot. GPUI's own language/folder-editor tests assert their localized copy.
 //!
 //! Dynamic kind expressions (for example a kind passed through a helper
 //! parameter) are deliberately skipped: this test only inspects the first
@@ -31,6 +39,38 @@ const STATUS_KIND_SETTERS: [&str; 7] = [
     "set_folder_editor_status",
 ];
 
+/// Status kinds that intentionally have no `TextFormats.status-message` branch.
+///
+/// D50: these are GPUI-only statuses, localized by
+/// `crates/yshell-gpui/src/view/language.rs` (`STATUS_TEMPLATES` /
+/// `localize_status_special`) or `crates/yshell-gpui/src/view/folder_editor.rs`
+/// (`folder_status_display`). GPUI language tests cover
+/// `connection_and_serial_status_kinds_localize_and_map_parameters` and
+/// `expanded_status_kinds_localize_zh_and_keep_host_english_verbatim`; the
+/// folder-editor tests cover `status_display_localizes_every_folder_defaults_kind_and_falls_back`
+/// and `new_folder_mode_labels_statuses_and_title_localize`.
+const GPUI_ONLY_STATUS_KINDS: [&str; 19] = [
+    "connection-encoding-changed",
+    "connection-encoding-unavailable",
+    "editor-prefilled",
+    "editor-serial-parity-unsupported",
+    "folder-defaults-created",
+    "quick-connect-serial-ports",
+    "quick-connect-serial-ports-failed",
+    "serial-hex-cleared",
+    "serial-operation-failed",
+    "serial-operation-unavailable",
+    "serial-parity-unsupported",
+    "session-local-disconnect-unavailable",
+    "session-reconnect-target-invalid",
+    "session-reconnect-target-missing",
+    "session-reconnect-unavailable",
+    "session-save-manual-unavailable",
+    "settings-new-page-quick-connect-disabled",
+    "settings-new-page-quick-connect-enabled",
+    "terminal-input-unmappable",
+];
+
 fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -39,6 +79,20 @@ fn read_text_formats() -> String {
     let path = crate_root().join("../../ui/text_formats.slint");
     fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
+}
+
+/// GPUI sources that own the live status localization under D50.
+fn gpui_status_localization_sources() -> Vec<(PathBuf, String)> {
+    let view = crate_root().join("../yshell-gpui/src/view");
+    ["language.rs", "folder_editor.rs"]
+        .into_iter()
+        .map(|name| {
+            let path = view.join(name);
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+            (path, source)
+        })
+        .collect()
 }
 
 /// Kinds compared against by the `status-message*` function family.
@@ -180,11 +234,36 @@ fn every_literal_status_kind_has_a_status_message_template() {
         templates.len()
     );
 
+    // D50: the GPUI-only allowlist is only valid while GPUI actually references
+    // each kind in its live localization sources.
+    let gpui_sources = gpui_status_localization_sources();
+    let mut stale_gpui_allowlist = Vec::new();
+    for kind in GPUI_ONLY_STATUS_KINDS {
+        let needle = format!("\"{kind}\"");
+        if !gpui_sources
+            .iter()
+            .any(|(_, source)| source.contains(&needle))
+        {
+            stale_gpui_allowlist.push(kind);
+        }
+    }
+    assert!(
+        stale_gpui_allowlist.is_empty(),
+        "GPUI_ONLY_STATUS_KINDS entries no longer referenced by GPUI localization \
+         (remove them from the allowlist or update the GPUI source check):\n{}",
+        stale_gpui_allowlist.join("\n")
+    );
+
     let mut missing = Vec::new();
     for path in status_source_files() {
         let source = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
         for kind in literal_status_kinds(&source) {
+            // D50: GPUI-only kinds have no Slint branch by design; their
+            // localization is guarded by the GPUI language/folder-editor tests.
+            if GPUI_ONLY_STATUS_KINDS.contains(&kind.as_str()) {
+                continue;
+            }
             if !templates.iter().any(|template| template == &kind) {
                 missing.push(format!("{}: {kind}", path.display()));
             }
@@ -193,7 +272,8 @@ fn every_literal_status_kind_has_a_status_message_template() {
 
     assert!(
         missing.is_empty(),
-        "status kind producer(s) without a TextFormats.status-message branch:\n{}",
+        "status kind producer(s) without a TextFormats.status-message branch \
+         (legacy Slint) or a GPUI_ONLY_STATUS_KINDS entry (D50 GPUI-only):\n{}",
         missing.join("\n")
     );
 }

@@ -362,6 +362,7 @@ impl AppRuntime {
                 single: true,
                 active_connections: 1,
                 reopen_new_tab_on_empty: false,
+                window_id: self.window_of_tab(tab_id),
             });
             self.set_status_kind(
                 "tab-close-confirm",
@@ -411,12 +412,16 @@ impl AppRuntime {
         let mut close_order = targets;
         close_order.reverse();
         let target_count = close_order.len();
+        let closed_window = close_order
+            .first()
+            .and_then(|tab_id| self.window_of_tab(tab_id));
         if active_connections > 0 && self.confirm_close_session_enabled() {
             self.pending_close_tabs = Some(PendingCloseTabs {
                 tab_ids: close_order,
                 single: false,
                 active_connections,
                 reopen_new_tab_on_empty,
+                window_id: closed_window,
             });
             self.set_status_kind(
                 "tabs-close-confirm",
@@ -428,9 +433,6 @@ impl AppRuntime {
             );
             return Ok(self.projection());
         }
-        let closed_window = close_order
-            .first()
-            .and_then(|tab_id| self.window_of_tab(tab_id));
         let mut stopped_log_path = None;
         for tab_id in &close_order {
             if let Some(path) = self.close_tab_immediate(tab_id) {
@@ -486,10 +488,12 @@ impl AppRuntime {
         } else {
             String::new()
         };
-        let closed_window = pending
-            .tab_ids
-            .first()
-            .and_then(|tab_id| self.window_of_tab(tab_id));
+        let closed_window = pending.window_id.or_else(|| {
+            pending
+                .tab_ids
+                .iter()
+                .find_map(|tab_id| self.window_of_tab(tab_id))
+        });
         let mut closed = 0usize;
         let mut stopped_log_path = None;
         for tab_id in &pending.tab_ids {
@@ -540,7 +544,9 @@ impl AppRuntime {
         if !emptied {
             return;
         }
-        if window_id.is_some() && self.requested_window_close == window_id {
+        if self.requested_window_close.is_some()
+            && (window_id.is_none() || self.requested_window_close == window_id)
+        {
             self.requested_window_close = None;
         }
         if let Some(id) = window_id {
@@ -3080,6 +3086,11 @@ impl AppRuntime {
             }
             window.active_tab = Some(tab_id.to_owned());
         }
+        // Opening/re-populating a window cancels a stale "last tab closed" close
+        // request (cancel then reopen a tab, Close All new page, ...).
+        if self.requested_window_close == Some(window_id) {
+            self.requested_window_close = None;
+        }
         self.active_tab_id = Some(tab_id.to_owned());
         window_id
     }
@@ -3135,6 +3146,9 @@ impl AppRuntime {
             }
             window.active_tab = Some(tab_id.to_owned());
         }
+        if self.requested_window_close == Some(window_id) {
+            self.requested_window_close = None;
+        }
         self.sync_active_from_focused_window();
         // N9：同步发送目标跨窗口后不再属于"当前窗口"，让收敛逻辑移除它们。
         self.reconcile_input_sync();
@@ -3174,6 +3188,11 @@ impl AppRuntime {
             self.pending_close_windows.insert(window_id);
         } else {
             self.pending_close_windows.remove(&window_id);
+            // Cancel/confirm of a window-close prompt ends the "last tab closed"
+            // episode: the projection must not re-trigger the close request.
+            if self.requested_window_close == Some(window_id) {
+                self.requested_window_close = None;
+            }
         }
         // 旧窗口关闭后清理残留标记。
         let live: BTreeSet<u64> = self.windows.keys().copied().collect();
@@ -3408,6 +3427,8 @@ pub(crate) struct PendingCloseTabs {
     pub(crate) active_connections: usize,
     /// 右键「关闭所有标签页」清空窗口后自动创建一个新标签页，而不是关闭窗口。
     pub(crate) reopen_new_tab_on_empty: bool,
+    /// 发起关闭请求时所属的窗口；窗口已清空后仍据此重开新页 / 清理关闭请求。
+    pub(crate) window_id: Option<u64>,
 }
 
 /// N0 轮询：一个会话在本次 tick 的结果（供活动/后台两条路径分别决定是否投影）。

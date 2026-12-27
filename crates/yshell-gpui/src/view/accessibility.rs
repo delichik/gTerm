@@ -1211,12 +1211,13 @@ mod tests {
             mnemonics[index]
         };
         // "New Session..." -> N, "Sessions..." -> S, "Save Active Session"
-        // falls back from S to A, "Settings..." to E, "Quit" to U.
+        // falls back from S to A, "Settings..." to E, "Quit" -> Q (the old
+        // Quick Connect File row that used Q was removed).
         assert_eq!(key_for("New Session..."), Some('N'));
         assert_eq!(key_for("Sessions..."), Some('S'));
         assert_eq!(key_for("Save Active Session"), Some('A'));
         assert_eq!(key_for("Settings..."), Some('E'));
-        assert_eq!(key_for("Quit"), Some('U'));
+        assert_eq!(key_for("Quit"), Some('Q'));
     }
 
     #[test]
@@ -1302,10 +1303,15 @@ mod tests {
         );
         // Plain letters activate rows in the open popup.
         assert_eq!(
-            popup_mnemonic_command(&file, "u", Some("u"), false, false, false, false),
+            popup_mnemonic_command(&file, "q", Some("q"), false, false, false, false),
             Some(MenuMnemonicCommand::ActivateItem(
                 file.iter().position(|item| item.label == "Quit").unwrap()
             ))
+        );
+        // The old `Quit` fallback letter U is no longer bound.
+        assert_eq!(
+            popup_mnemonic_command(&file, "u", Some("u"), false, false, false, false),
+            None
         );
     }
 

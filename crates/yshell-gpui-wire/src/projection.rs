@@ -1375,6 +1375,10 @@ pub struct ShellProjection {
     pub close_window_confirm_visible: bool,
     /// Number of connected/connecting tabs in that window.
     pub close_window_confirm_active_count: i32,
+    /// The projected window's last tab was closed: the Shell must take the
+    /// normal window-close path (`request_close_window`). Cleared for Close All
+    /// Tabs (which reopens a fresh page) and when the close prompt is cancelled.
+    pub window_close_requested: bool,
 
     // Quit confirmation consequences (application-level). The Host projects
     // only the bullets + note, never a `quit_confirm_visible` flag (Slint's
@@ -2992,6 +2996,7 @@ impl Default for ShellProjection {
             active_tab_can_switch_to_sftp: Default::default(),
             close_window_confirm_visible: Default::default(),
             close_window_confirm_active_count: Default::default(),
+            window_close_requested: Default::default(),
             quit_confirm_details: Default::default(),
             quit_confirm_note_text: Default::default(),
             terminal_title_name_text: Default::default(),
@@ -3806,6 +3811,19 @@ mod tests {
         ] {
             assert!(object.contains_key(key), "missing wire key `{key}`");
         }
+    }
+
+    #[test]
+    fn window_close_requested_defaults_false_and_decodes_from_json() {
+        let empty = ShellProjection::from_value(json!({})).expect("empty projection");
+        assert!(!empty.window_close_requested);
+        let decoded = ShellProjection::from_value(json!({
+            "window_close_requested": true
+        }))
+        .expect("projection with close request");
+        assert!(decoded.window_close_requested);
+        let encoded = serde_json::to_value(ShellProjection::default()).expect("serialize");
+        assert_eq!(encoded["window_close_requested"], json!(false));
     }
 
     #[test]

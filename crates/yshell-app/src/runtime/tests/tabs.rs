@@ -346,6 +346,9 @@ fn first_sftp_failure_falls_back_to_a_local_shell_in_the_same_tab() {
         runtime.allocate_runtime_ordinal(),
     );
     session.set_view_mode(crate::session_runtime::SessionViewMode::Sftp);
+    // Match the real activation state: a first SFTP attempt is connecting,
+    // not an Idle inventory placeholder (attach_sftp_tab drops those).
+    session.set_state(SessionState::Connecting);
     let tab_id = runtime.allocate_tab_id();
     session.retarget_tab_id(&tab_id);
     let key = session.session_id().clone();
@@ -840,6 +843,9 @@ fn first_sftp_failure_from_reused_local_shell_keeps_the_old_screen() {
         runtime.allocate_runtime_ordinal(),
     );
     sftp_runtime.set_view_mode(crate::session_runtime::SessionViewMode::Sftp);
+    // Match the real activation state: a first SFTP attempt is connecting,
+    // not an Idle inventory placeholder (attach_sftp_tab drops those).
+    sftp_runtime.set_state(SessionState::Connecting);
     sftp_runtime.retarget_tab_id(&tab_id);
     runtime.adopt_reused_tab_terminal_screen(&mut sftp_runtime, Some(tab_id.as_str()));
     assert!(
@@ -1571,11 +1577,46 @@ fn quick_connect_reusing_a_disconnected_tab_keeps_its_screen() {
     assert!(!runtime.sessions.contains_key(&old_session));
     let after = projection.terminal_visible_lines.join("\n");
     assert!(after.contains(marker), "old screen must be kept: {after}");
+    // The old screen above already contains the previous connection's local
+    // notices; the reused tab's new attempt must append its own Connecting
+    // line once, with established/hint ahead of its new remote output.
+    let connecting = "Connecting to example.com:2222...";
+    let established = "Connection established.";
+    let hint = "To escape to local shell, press 'Ctrl+Alt+]'.";
+    let new_banner = "Connecting to example.com:2222 as bob";
+    assert_eq!(
+        after.lines().filter(|line| *line == connecting).count(),
+        1,
+        "new connection must show its Connecting line once: {after}"
+    );
+    let old_at = after.find(marker).expect("old marker");
+    let connecting_at = after.find(connecting).expect("new Connecting line");
     assert!(
-        after.contains("bob@example.com:2222"),
+        old_at < connecting_at,
+        "new connection notices must follow the kept old screen: {after}"
+    );
+    let new_tail = &after[connecting_at..];
+    assert_eq!(
+        new_tail.lines().filter(|line| *line == established).count(),
+        1,
+        "new connection must show established once: {after}"
+    );
+    assert_eq!(
+        new_tail.lines().filter(|line| *line == hint).count(),
+        1,
+        "new connection must show the escape hint once: {after}"
+    );
+    let established_at = new_tail.find(established).expect("new established line");
+    let hint_at = new_tail.find(hint).expect("new escape hint");
+    let banner_at = new_tail.find(new_banner).expect("new shell output");
+    assert!(
+        established_at < hint_at && hint_at < banner_at,
+        "new established/hint must precede new shell output: {after}"
+    );
+    assert!(
+        after.contains(new_banner),
         "the new Quick Connect shell must write onto the kept screen: {after}"
     );
-    assert!(after.find(marker) < after.find("bob@example.com:2222"));
     assert_tab_invariants(&runtime);
 }
 
@@ -2056,6 +2097,177 @@ fn closing_the_last_tab_requests_window_close() {
     let tab_id = runtime.active_tab_id.clone().expect("tab");
     runtime.close_tab_immediate(&tab_id);
     assert_eq!(runtime.take_requested_window_close(), Some(0));
+}
+
+#[test]
+fn last_tab_close_is_projected_as_window_close_request() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    runtime
+        .set_confirm_close_session(false)
+        .expect("disable close confirmation");
+    let first = open_saved_tab(&mut runtime, "saved-0");
+    let second = open_saved_tab(&mut runtime, "saved-1");
+    runtime.register_window(1);
+
+    // Startup / non-empty workspace: nothing requests a window close.
+    assert!(!runtime.projection_for_window(0).window_close_requested);
+    assert!(!runtime.projection_for_window(1).window_close_requested);
+
+    // Closing a non-last tab does not request closing the window.
+    let after_first = runtime.request_close_tab(&first).expect("close first");
+    assert_eq!(after_first.tab_count, 1);
+    assert!(!after_first.window_close_requested);
+    assert!(!runtime.projection_for_window(0).window_close_requested);
+
+    // The last tab of a window sets the per-window request; other windows are
+    // not affected.
+    let after_last = runtime.request_close_tab(&second).expect("close last");
+    assert_eq!(after_last.tab_count, 0);
+    assert!(after_last.window_close_requested);
+    assert!(runtime.projection_for_window(0).window_close_requested);
+    assert!(!runtime.projection_for_window(1).window_close_requested);
+    assert_eq!(runtime.take_requested_window_close(), Some(0));
+}
+
+#[test]
+fn confirmed_single_close_of_last_tab_projects_window_close_request() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 1);
+    let tab = open_saved_tab(&mut runtime, "saved-0");
+
+    let pending = runtime.request_close_tab(&tab).expect("request close");
+    assert!(pending.close_tabs_confirm_visible);
+    assert!(!pending.window_close_requested, "nothing closed yet");
+
+    let confirmed = runtime
+        .confirm_close_tabs_with(false)
+        .expect("confirm close");
+    assert_eq!(confirmed.tab_count, 0);
+    assert!(confirmed.window_close_requested);
+    assert!(!confirmed.close_tabs_confirm_visible);
+}
+
+#[test]
+fn close_all_tabs_reopens_new_page_without_window_close_request() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let _first = open_saved_tab(&mut runtime, "saved-0");
+    let _second = open_saved_tab(&mut runtime, "saved-1");
+
+    // Confirmed Close All: active connections are confirmed first, then the
+    // window stays open with one fresh New Tab page running a local shell.
+    let pending = runtime
+        .request_close_tabs(CLOSE_SCOPE_ALL)
+        .expect("close all");
+    assert!(pending.close_tabs_confirm_visible);
+    let confirmed = runtime
+        .confirm_close_tabs_with(false)
+        .expect("confirm close all");
+    assert_eq!(confirmed.tab_count, 1);
+    assert!(runtime.tabs[0].is_new_tab());
+    assert!(runtime.tabs[0].session_id().is_some() && confirmed.has_active_session);
+    let local_key = runtime.tabs[0].session_id().expect("local shell key");
+    assert!(runtime.sessions[local_key].is_local());
+    assert!(
+        !confirmed.window_close_requested,
+        "Close All is the one exception: it never requests window close"
+    );
+    assert!(!runtime.projection_for_window(0).window_close_requested);
+    assert_eq!(runtime.take_requested_window_close(), None);
+    assert_tab_invariants(&runtime);
+}
+
+#[test]
+fn close_all_tabs_without_confirmation_also_reopens_and_clears_request() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let _first = open_saved_tab(&mut runtime, "saved-0");
+    let _second = open_saved_tab(&mut runtime, "saved-1");
+    runtime
+        .set_confirm_close_session(false)
+        .expect("disable close confirmation");
+
+    let closed = runtime
+        .request_close_tabs(CLOSE_SCOPE_ALL)
+        .expect("close all");
+    assert_eq!(closed.tab_count, 1);
+    assert!(runtime.tabs[0].is_new_tab());
+    assert!(runtime.tabs[0].session_id().is_some() && closed.has_active_session);
+    assert!(!closed.window_close_requested);
+    assert_eq!(runtime.take_requested_window_close(), None);
+    assert_tab_invariants(&runtime);
+}
+
+#[test]
+fn non_all_batch_scope_emptying_window_requests_close_without_new_page() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let first = open_saved_tab(&mut runtime, "saved-0");
+    let second = open_saved_tab(&mut runtime, "saved-1");
+    for index in 0..2 {
+        let key = runtime.tabs[index]
+            .session_id()
+            .expect("terminal tab")
+            .to_owned();
+        runtime
+            .sessions
+            .get_mut(&key)
+            .unwrap()
+            .set_state(SessionState::Disconnected);
+    }
+    assert!(!runtime.projection_for_window(0).window_close_requested);
+
+    // Disconnected scope closes every disconnected tab. If that empties the
+    // window it follows the last-tab close rule: request window close, no new
+    // page (Close All is the only exception).
+    let closed = runtime
+        .request_close_tabs(CLOSE_SCOPE_DISCONNECTED)
+        .expect("close disconnected");
+    assert_eq!(closed.tab_count, 0);
+    assert!(closed.tabs.is_empty());
+    assert!(closed.window_close_requested);
+    assert!(!closed.quick_connect_visible);
+    let _ = (first, second);
+    assert_tab_invariants(&runtime);
+}
+
+#[test]
+fn initial_empty_workspace_never_requests_window_close() {
+    let temp = tempdir().expect("tempdir");
+    let runtime = tab_runtime(temp.path(), 0);
+    let projection = runtime.projection_for_window(0);
+    assert_eq!(projection.tab_count, 0);
+    assert!(!projection.window_close_requested);
+    assert!(runtime.requested_window_close.is_none());
+}
+
+#[test]
+fn cancelling_window_close_or_opening_a_tab_clears_the_close_request() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 1);
+    let tab = open_saved_tab(&mut runtime, "saved-0");
+    runtime
+        .set_confirm_close_session(false)
+        .expect("disable close confirmation");
+    let closed = runtime.request_close_tab(&tab).expect("close last");
+    assert!(closed.window_close_requested);
+
+    // Cancel of the window-close prompt (Host `cancel_close_window` calls
+    // `set_window_close_pending(false)`) clears the request so a later
+    // projection cannot re-trigger the close path.
+    runtime.set_window_close_pending(0, true);
+    runtime.set_window_close_pending(0, false);
+    assert!(!runtime.projection_for_window(0).window_close_requested);
+
+    // Re-opening a tab in the window clears any stale request.
+    let tab = open_saved_tab(&mut runtime, "saved-0");
+    let closed = runtime.request_close_tab(&tab).expect("close last again");
+    assert!(closed.window_close_requested);
+    let reopened = runtime.open_new_tab();
+    assert!(reopened.tab_count >= 1);
+    assert!(!reopened.window_close_requested);
+    assert_eq!(runtime.take_requested_window_close(), None);
 }
 
 #[test]

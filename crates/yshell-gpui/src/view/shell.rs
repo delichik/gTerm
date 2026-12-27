@@ -330,9 +330,28 @@ fn encoding_display_label(id: &str) -> String {
 
 /// Single-line input flattening: pasted line breaks become spaces.
 fn flatten_quick_connect_text(text: &str) -> String {
-    text.chars()
-        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
-        .collect()
+    let mut flattened = String::with_capacity(text.len());
+    let mut after_cr = false;
+    for ch in text.chars() {
+        match ch {
+            '\r' => {
+                flattened.push(' ');
+                after_cr = true;
+            }
+            '\n' => {
+                // A CRLF pair is one line break and therefore one space.
+                if !after_cr {
+                    flattened.push(' ');
+                }
+                after_cr = false;
+            }
+            other => {
+                flattened.push(other);
+                after_cr = false;
+            }
+        }
+    }
+    flattened
 }
 
 /// Whether the tab strip labels this tab as a local shell: disconnect fallback
@@ -1195,8 +1214,33 @@ impl Render for SessionDragPreview {
 
 /// Height of the in-window menu bar (below the native titlebar).
 const MENU_BAR_H: f32 = 30.0;
-/// Height of the connection toolbar row at the top of the central workspace.
+/// Height of the full-window connection toolbar directly below the menu bar.
 const CONNECTION_TOOLBAR_H: f32 = 36.0;
+
+/// Root-level vertical regions, in paint/flex order. The connection toolbar
+/// spans the whole window between the menu bar and the dock/workspace body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellRootRegion {
+    MenuBar,
+    ConnectionToolbar,
+    Body,
+    StatusBar,
+}
+
+const SHELL_ROOT_REGION_ORDER: [ShellRootRegion; 4] = [
+    ShellRootRegion::MenuBar,
+    ShellRootRegion::ConnectionToolbar,
+    ShellRootRegion::Body,
+    ShellRootRegion::StatusBar,
+];
+
+/// Available toolbar width (whole window minus the bar's 8 px side padding)
+/// and whether the five fixed actions must switch to icon-only labels. Side
+/// docks are below the toolbar now, so they never reduce this width.
+fn connection_toolbar_layout(viewport_width: f32) -> (f32, bool) {
+    let available = (viewport_width - 16.0).max(0.0);
+    (available, available < 540.0)
+}
 
 /// Maximum painted height of a scrollable popup menu (Character Encoding /
 /// Quick Connect long choice list). Bounded so a 56-row catalog scrolls in a
@@ -1886,6 +1930,24 @@ impl ShellView {
             && !self.confirm_prompt_active()
             && !self.about_active()
             && !self.state.mcp_consent_visible
+    }
+
+    /// `Ctrl+Alt+]` escape-to-local-shell may only fire from the main window's
+    /// plain terminal workspace: no modal surface, Quick Connect, text input,
+    /// menu/popup/chrome focus, dock ownership, drag gesture, serial HEX input
+    /// or independent tool window owns the keyboard.
+    fn local_shell_escape_allowed(&self) -> bool {
+        self.menu_mnemonics_allowed()
+            && self.popup.is_none()
+            && self.chrome_focus.is_none()
+            && self.dock_focus.is_none()
+            && self.saved_rename.is_none()
+            && !self.serial_hex_focused
+            && !self.text_menu.is_open()
+            && !self.panel_gesture_active()
+            && self.dock_resize.is_none()
+            && self.split_resize.is_none()
+            && self.split_drag.is_none()
     }
 
     /// Open one top-level menu from the keyboard (Alt+<letter>): the popup is
@@ -5157,6 +5219,25 @@ impl ShellView {
                 return;
             }
         }
+        // Ctrl+Alt+] (connection notice hint): escape a connected remote
+        // terminal to a local shell through the same action as the toolbar
+        // Disconnect button. Handled before the terminal key handler so `]`/ESC
+        // never reaches the session; not claimed when there is nothing to
+        // disconnect or any modal / Quick Connect / text input / menu / dock /
+        // tool-window state owns the keyboard.
+        if let Some(action) = super::state::local_shell_escape_action(
+            ev.keystroke.key.as_str(),
+            modifiers.control,
+            modifiers.alt,
+            modifiers.shift,
+            modifiers.platform,
+            &self.state,
+            self.local_shell_escape_allowed(),
+        ) {
+            self.dispatch(action, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if let Some(handler) = self.key_handler.clone() {
             handler(ev, window, cx);
         }
@@ -6602,8 +6683,9 @@ impl Render for ShellView {
         }
 
         // Native OS titlebar: the in-window content starts with a full-width
-        // menu bar. The tab strip belongs to the workspace column below (each
-        // pane leaf owns its own tab strip), never to the dock rows.
+        // menu bar, then the full-window connection toolbar below it. The tab
+        // strip belongs to the workspace column below (each pane leaf owns its
+        // own tab strip), never to the dock rows.
         root = root.child(Self::menu_bar(
             &theme,
             &state,
@@ -6614,6 +6696,19 @@ impl Render for ShellView {
             self.menu_bar.hints_visible(),
             self.menu_bar.armed_menu(),
             self.chrome_focus.as_ref(),
+            cx,
+        ));
+        // Connection toolbar: one root-level row spanning the whole window,
+        // directly below the menu bar and above the dock/workspace body. The
+        // left/right docks therefore start below the toolbar instead of
+        // flanking it.
+        let (_, compact_toolbar) = connection_toolbar_layout(viewport.width.as_f32());
+        root = root.child(Self::connection_toolbar(
+            &theme,
+            &state,
+            self.chrome_focus.as_ref(),
+            compact_toolbar,
+            self.toolbar_encoding_anchor.clone(),
             cx,
         ));
 
@@ -6736,32 +6831,6 @@ impl Render for ShellView {
             .min_w_0()
             .h_full()
             .overflow_hidden();
-        // Connection toolbar: below the full-width menu bar, at the top of the
-        // central workspace column only (never across the side docks). One bar
-        // per main window; native tool windows return earlier and have none.
-        // Narrow center columns switch the five buttons to icon-only so no
-        // action is ever dropped (labels stay in aria/tooltips).
-        let stripes_w = if state.focus_mode { 0.0 } else { 72.0 };
-        let left_w = if left_panels.is_empty() {
-            0.0
-        } else {
-            state.left_dock_width.max(160.0)
-        };
-        let right_w = if right_panels.is_empty() {
-            0.0
-        } else {
-            state.right_dock_width.max(180.0)
-        };
-        let center_w = (viewport.width.as_f32() - stripes_w - left_w - right_w).max(0.0);
-        let compact_toolbar = center_w < 540.0;
-        center = center.child(Self::connection_toolbar(
-            &theme,
-            &state,
-            self.chrome_focus.as_ref(),
-            compact_toolbar,
-            self.toolbar_encoding_anchor.clone(),
-            cx,
-        ));
         // Serial advanced strip: a separate flex-none block in the center
         // column (never a sixth connection-toolbar action). It is shown only
         // while the Host reports a connected serial terminal for the focused
@@ -6780,8 +6849,8 @@ impl Render for ShellView {
         }
         // Workspace = TabBar + active content, exactly like the historical
         // main-shell IA: the strip spans only the center column so left/right
-        // docks run full height from below the menu bar and are not invaded by
-        // a window-wide tab row.
+        // docks run the body height (from below the full-window connection
+        // toolbar) and are not invaded by a window-wide tab row.
         //
         // Real Host split (WP4): when `workspace_split` reports an active
         // multi-leaf layout, the single strip + workspace are replaced by the
@@ -7223,11 +7292,12 @@ impl Render for ShellView {
 }
 
 impl ShellView {
-    /// Connection toolbar: five fixed actions in the central workspace column,
-    /// directly below the menu bar and above the tab strip/content. New
+    /// Connection toolbar: five fixed actions in a root-level row spanning the
+    /// whole window, directly below the menu bar and above the dock/workspace
+    /// body. New
     /// Connection, Disconnect, Reconnect, Save as Session, Character Encoding.
     /// Every enablement flag comes from the Host projection; disabled buttons
-    /// stay in place with an aria reason + tooltip. Narrow center columns keep
+    /// stay in place with an aria reason + tooltip. Narrow whole-window widths keep
     /// all five buttons as icon-only controls (labels remain in aria/tooltip).
     /// Serial advanced strip (connected serial terminal only).
     ///
@@ -15819,7 +15889,9 @@ mod tests {
         ));
         assert!(text_edit::backspace(&mut draft.text, &mut draft.caret));
         draft.revalidate();
-        assert_eq!(draft.text, "abc");
+        // Moving Left put the caret before the inserted character, so
+        // Backspace deletes the preceding `c` and keeps the Unicode char.
+        assert_eq!(draft.text, "ab你");
         assert!(draft.error.is_none());
 
         // Folder drafts call the folder Host method; sessions the session one.
@@ -16153,5 +16225,41 @@ mod tests {
             &mut alt_held,
             &mut popup,
         ));
+    }
+
+    #[test]
+    fn connection_toolbar_is_a_full_window_root_row_between_menu_and_body() {
+        assert_eq!(
+            SHELL_ROOT_REGION_ORDER,
+            [
+                ShellRootRegion::MenuBar,
+                ShellRootRegion::ConnectionToolbar,
+                ShellRootRegion::Body,
+                ShellRootRegion::StatusBar,
+            ]
+        );
+        // The toolbar width is the whole window (minus its own horizontal
+        // padding), not the center column between the docks. A 1280 px window
+        // keeps labels even with both side docks open; 400 px switches to
+        // compact icon-only controls but still has all five actions.
+        let (available, compact) = connection_toolbar_layout(1280.0);
+        assert_eq!(available, 1264.0);
+        assert!(!compact);
+        let (available, compact) = connection_toolbar_layout(400.0);
+        assert_eq!(available, 384.0);
+        assert!(compact);
+        let (available, compact) = connection_toolbar_layout(556.0);
+        assert_eq!(available, 540.0);
+        assert!(!compact);
+        let (available, compact) = connection_toolbar_layout(555.0);
+        assert_eq!(available, 539.0);
+        assert!(compact);
+        // The body below menu + toolbar has the same remaining height as the
+        // old center column: menu 30 + toolbar 36 + status 24, so the terminal
+        // viewport/pointer probe geometry is unchanged for the center column.
+        let viewport_h = 800.0;
+        let body_h = viewport_h - MENU_BAR_H - CONNECTION_TOOLBAR_H - metrics::STATUS_H;
+        assert_eq!(body_h, 800.0 - 30.0 - 36.0 - 24.0);
+        assert_eq!(body_h, 710.0);
     }
 }

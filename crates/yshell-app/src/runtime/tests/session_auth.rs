@@ -575,6 +575,21 @@ fn submit_password_reports_auth_failure_from_real_ssh() {
         .terminal_body_text
         .contains("Shell runtime failed"));
     assert!(runtime.pending_password_prompt.is_none());
+    // Failed password retry keeps only the local Connecting line; no success
+    // notice or escape hint is written into the fallback screen.
+    let fallback_key = runtime.active_session_key().expect("fallback local shell");
+    let fallback_text = runtime.sessions[&fallback_key].visible_text();
+    assert!(
+        fallback_text
+            .lines()
+            .any(|line| line == format!("Connecting to 127.0.0.1:{port}...")),
+        "{fallback_text}"
+    );
+    assert!(
+        !fallback_text.contains("Connection established."),
+        "{fallback_text}"
+    );
+    assert!(!fallback_text.contains("Ctrl+Alt+]"), "{fallback_text}");
 }
 
 #[test]

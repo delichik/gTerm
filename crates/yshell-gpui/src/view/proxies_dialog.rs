@@ -6820,14 +6820,14 @@ mod tests {
     fn remove_request_pending_resolves_from_confirm_blocked_refusal_worker_error_or_timeout() {
         let t0 = Instant::now();
         let view = manager_view();
-        let plan_remove = |state: &mut ProxiesState, at: Instant| {
-            proxies_row_menu_actions(state, &view, row_menu(0), ProxiesRowMenuAction::Remove, at)
+        let plan_remove = |state: &mut ProxiesState, view: &ProxiesView, at: Instant| {
+            proxies_row_menu_actions(state, view, row_menu(0), ProxiesRowMenuAction::Remove, at)
         };
 
         // Host processed the pair and projected the red confirmation.
         let mut state = ProxiesState::default();
         state.sync_at(&view, t0);
-        assert_eq!(plan_remove(&mut state, t0).len(), 2);
+        assert_eq!(plan_remove(&mut state, &view, t0).len(), 2);
         state.sync_at(&confirm_view(), t0 + Duration::from_secs(1));
         assert_eq!(
             state.pending, None,
@@ -6838,7 +6838,7 @@ mod tests {
         // Host processed the pair and projected the blocked warning instead.
         state.clear();
         state.sync_at(&view, t0);
-        assert_eq!(plan_remove(&mut state, t0).len(), 2);
+        assert_eq!(plan_remove(&mut state, &view, t0).len(), 2);
         state.sync_at(&blocked_view(), t0 + Duration::from_secs(1));
         assert_eq!(state.pending, None, "remove_blocked resolves the request");
         assert_eq!(state.inline_error, None);
@@ -6848,7 +6848,7 @@ mod tests {
         // localized Host status as the inline error.
         state.clear();
         state.sync_at(&view, t0);
-        assert_eq!(plan_remove(&mut state, t0).len(), 2);
+        assert_eq!(plan_remove(&mut state, &view, t0).len(), 2);
         let mut refused = view.clone();
         refused.status_kind_text = "proxies-remove-requires-selection".to_owned();
         refused.status_text = "Select a proxy profile to delete.".to_owned();
@@ -6863,7 +6863,7 @@ mod tests {
         // baseline) must not resolve a fresh retry; the timeout does.
         state.clear();
         state.sync_at(&refused, t0);
-        assert_eq!(plan_remove(&mut state, t0).len(), 2);
+        assert_eq!(plan_remove(&mut state, &refused, t0).len(), 2);
         state.sync_at(&refused, t0 + Duration::from_secs(1));
         assert_eq!(state.pending, Some(ProxiesPending::RemoveRequest));
         state.sync_at(&refused, t0 + PROXIES_TIMEOUT);
@@ -6876,7 +6876,7 @@ mod tests {
         // Worker error status with the primary method prefix.
         state.clear();
         state.sync_at(&view, t0);
-        assert_eq!(plan_remove(&mut state, t0).len(), 2);
+        assert_eq!(plan_remove(&mut state, &view, t0).len(), 2);
         state.observe_status("remove_proxy_from_menu: busy");
         assert_eq!(state.pending, None);
         assert_eq!(
@@ -6887,7 +6887,7 @@ mod tests {
         // Worker error status may also name the first call in the pair.
         state.clear();
         state.sync_at(&view, t0);
-        assert_eq!(plan_remove(&mut state, t0).len(), 2);
+        assert_eq!(plan_remove(&mut state, &view, t0).len(), 2);
         state.observe_status("prepare_proxy_context_menu: denied");
         assert_eq!(state.pending, None);
         assert_eq!(
@@ -6898,7 +6898,7 @@ mod tests {
         // Unrelated worker statuses are ignored; the pending guard stays.
         state.clear();
         state.sync_at(&view, t0);
-        assert_eq!(plan_remove(&mut state, t0).len(), 2);
+        assert_eq!(plan_remove(&mut state, &view, t0).len(), 2);
         state.observe_status("save_proxy_editor: unrelated");
         state.observe_status("duplicate_proxy_from_menu: unrelated");
         assert_eq!(state.pending, Some(ProxiesPending::RemoveRequest));

@@ -1955,7 +1955,10 @@ mod tests {
         assert_eq!(state.active_tab.as_deref(), Some("t1"));
         assert_eq!(state.tabs.len(), 1);
         assert_eq!(state.tabs[0].title, "web-01");
-        assert_eq!(state.tabs[0].icon_name, "session-server");
+        // The projection omitted `icon_name`; the view mirrors that empty value
+        // verbatim (the renderer falls back to its terminal glyph), rather than
+        // inventing a saved-session server icon.
+        assert_eq!(state.tabs[0].icon_name, "");
 
         // No focused terminal: the Host sends 0; do not keep previous 80x24.
         let projection = ShellProjection::from_value(serde_json::json!({

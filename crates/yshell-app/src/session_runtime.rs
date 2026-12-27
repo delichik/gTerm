@@ -338,6 +338,13 @@ impl SessionViewMode {
 /// 的箭头保持点亮这么久，然后由 Host tick 自动衰减回空闲（无动画）。
 pub const TERMINAL_ACTIVITY_HOLD: Duration = Duration::from_millis(500);
 
+/// Local terminal notice line appended when a live shell is ready, before any
+/// remote MOTD/banner output. Never logged as remote output or sent remotely.
+pub(crate) const CONNECTION_ESTABLISHED_NOTICE: &str = "Connection established.\r\n";
+/// Second local notice line shown with the established notice (the shortcut
+/// itself is handled by the Shell/GPUI layer).
+pub(crate) const CONNECTION_ESCAPE_HINT: &str = "To escape to local shell, press 'Ctrl+Alt+]'.\r\n";
+
 /// Upper bound on non-empty output chunks read from one shell in a single
 /// Host `poll_shell_output` call. Continuous output stays queued in the
 /// transport/OS and is picked up by the next tick instead of pinning the UI.
@@ -430,6 +437,16 @@ pub struct SessionRuntime {
     /// [`Self::restore_terminal_screen`]）。SFTP → Terminal 仅在已承接旧屏幕
     /// 时跳过清屏；普通 SFTP 标签切回终端仍按既有语义清空。
     carried_terminal_screen: bool,
+    /// Local connection-process notice state for this connection attempt.
+    /// `Connecting to ...` is appended at most once; auth/host-key retries that
+    /// resume the same runtime do not add another line. A new runtime (reconnect
+    /// or a new tab) starts a new attempt. Notices never enter the transcript,
+    /// serial HEX log, or anything sent to the remote shell.
+    connection_notice_connecting_shown: bool,
+    connection_notice_established_shown: bool,
+    /// The live shell is attached and the first `poll_shell_output` should
+    /// write established/hint before draining any remote MOTD/banner output.
+    connection_notice_established_pending: bool,
     /// N5/D17：创建时冻结的外观（调色板 + 字体 + 字号）。
     appearance: TerminalAppearance,
     /// WP1：连接 overlay 当前阶段（`tcp` / `handshake` / `host-key` / `auth` / `shell`）。
@@ -518,6 +535,9 @@ impl SessionRuntime {
             selection_drag_moved: false,
             frame_id: 0,
             carried_terminal_screen: false,
+            connection_notice_connecting_shown: false,
+            connection_notice_established_shown: false,
+            connection_notice_established_pending: false,
             appearance: TerminalAppearance::default(),
             connection_stage: String::new(),
             connection_error: String::new(),
@@ -600,6 +620,9 @@ impl SessionRuntime {
             selection_drag_moved: false,
             frame_id: 0,
             carried_terminal_screen: false,
+            connection_notice_connecting_shown: false,
+            connection_notice_established_shown: false,
+            connection_notice_established_pending: false,
             appearance: TerminalAppearance::default(),
             connection_stage: String::new(),
             connection_error: String::new(),
@@ -674,6 +697,9 @@ impl SessionRuntime {
             selection_drag_moved: false,
             frame_id: 0,
             carried_terminal_screen: false,
+            connection_notice_connecting_shown: false,
+            connection_notice_established_shown: false,
+            connection_notice_established_pending: false,
             appearance: TerminalAppearance::default(),
             connection_stage: String::new(),
             connection_error: String::new(),
@@ -752,6 +778,9 @@ impl SessionRuntime {
             selection_drag_moved: false,
             frame_id: 0,
             carried_terminal_screen: false,
+            connection_notice_connecting_shown: false,
+            connection_notice_established_shown: false,
+            connection_notice_established_pending: false,
             appearance: TerminalAppearance::default(),
             connection_stage: String::new(),
             connection_error: String::new(),
@@ -823,6 +852,9 @@ impl SessionRuntime {
             selection_drag_moved: false,
             frame_id: 0,
             carried_terminal_screen: false,
+            connection_notice_connecting_shown: false,
+            connection_notice_established_shown: false,
+            connection_notice_established_pending: false,
             appearance: TerminalAppearance::default(),
             connection_stage: String::new(),
             connection_error: String::new(),
@@ -888,6 +920,9 @@ impl SessionRuntime {
             selection_drag_moved: false,
             frame_id: 0,
             carried_terminal_screen: false,
+            connection_notice_connecting_shown: false,
+            connection_notice_established_shown: false,
+            connection_notice_established_pending: false,
             appearance: TerminalAppearance::default(),
             connection_stage: String::new(),
             connection_error: String::new(),
@@ -1012,6 +1047,127 @@ impl SessionRuntime {
             .advance(&mut self.terminal_grid, text.as_bytes());
         self.frame_id = self.frame_id.wrapping_add(1);
         self.clamp_view_state();
+    }
+
+    /// Target summary for the local connection-process notice: `host:port` for
+    /// SSH/Telnet, a readable serial line label such as `COM3 115200 8N1` for
+    /// serial. Never includes the username or any credential text.
+    #[must_use]
+    pub(crate) fn connection_notice_target_text(&self) -> String {
+        match self.transport_kind {
+            TransportKind::Serial => self
+                .serial_config
+                .as_ref()
+                .map(serial_target_label)
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or_else(|| self.remote_target_label.clone()),
+            TransportKind::Ssh | TransportKind::Telnet => {
+                let host = self.ssh_config.host.trim();
+                if !host.is_empty() {
+                    format!("{host}:{}", self.ssh_config.port)
+                } else if !self.remote_target_label.is_empty() {
+                    self.remote_target_label.clone()
+                } else {
+                    self.connection_target_text()
+                }
+            }
+            TransportKind::Local => self.display_name.clone(),
+        }
+    }
+
+    /// Append one local notice line (with a leading newline only when the
+    /// current cursor is mid-line, so a previous prompt is not overwritten).
+    fn append_terminal_notice_line(&mut self, line: &str) {
+        let mut text = String::new();
+        if self.terminal_grid.cursor_column != 0 || !self.current_line_text().trim().is_empty() {
+            text.push_str("\r\n");
+        }
+        text.push_str(line);
+        text.push_str("\r\n");
+        self.append_terminal_notice(&text);
+    }
+
+    /// Shows `Connecting to <target>...` once for this connection attempt.
+    ///
+    /// Called before the remote connect starts. Password/host-key/auth retries
+    /// that reuse this runtime return `false` and leave the single line in
+    /// place. A new runtime (reconnect/new tab) starts a fresh attempt.
+    pub(crate) fn begin_connection_notice(&mut self) -> bool {
+        if self.is_sftp() || !self.is_remote_terminal() || self.connection_notice_connecting_shown {
+            return false;
+        }
+        let line = format!("Connecting to {}...", self.connection_notice_target_text());
+        self.connection_notice_connecting_shown = true;
+        self.connection_notice_established_shown = false;
+        self.connection_notice_established_pending = false;
+        self.append_terminal_notice_line(&line);
+        true
+    }
+
+    /// Whether this attempt already appended its `Connecting to ...` line.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn connection_notice_connecting_shown(&self) -> bool {
+        self.connection_notice_connecting_shown
+    }
+
+    /// Whether this attempt already appended `Connection established.` + hint.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn connection_notice_established_shown(&self) -> bool {
+        self.connection_notice_established_shown
+    }
+
+    /// Queue the success notice for a live shell that has just been attached.
+    ///
+    /// The first [`Self::poll_shell_output`] flushes it before draining any
+    /// remote output, so the notice sits ahead of MOTD/banner/prompt while the
+    /// PTY resize still runs against the final viewport. Requires a prior
+    /// `Connecting to ...` for the same attempt and is idempotent.
+    pub(crate) fn queue_connection_established_notice(&mut self) -> bool {
+        if self.is_sftp()
+            || !self.is_remote_terminal()
+            || !self.connection_notice_connecting_shown
+            || self.connection_notice_established_shown
+            || self.connection_notice_established_pending
+        {
+            return false;
+        }
+        self.connection_notice_established_pending = true;
+        true
+    }
+
+    /// Drop a queued success notice after the shell attach/resize failed.
+    pub(crate) fn discard_pending_connection_established_notice(&mut self) {
+        self.connection_notice_established_pending = false;
+    }
+
+    /// Flush a queued success notice if the attached shell is really live.
+    /// Writes exactly once; skipped when the shell already disconnected.
+    pub(crate) fn flush_pending_connection_established_notice(&mut self) -> bool {
+        if !self.connection_notice_established_pending {
+            return false;
+        }
+        self.connection_notice_established_pending = false;
+        if self.connection_notice_established_shown
+            || !self.connection_notice_connecting_shown
+            || self.is_sftp()
+            || !self
+                .shell_session
+                .as_ref()
+                .is_some_and(|shell| shell.is_connected())
+        {
+            return false;
+        }
+        self.connection_notice_established_shown = true;
+        let mut text = String::new();
+        if self.terminal_grid.cursor_column != 0 || !self.current_line_text().trim().is_empty() {
+            text.push_str("\r\n");
+        }
+        text.push_str(CONNECTION_ESTABLISHED_NOTICE);
+        text.push_str(CONNECTION_ESCAPE_HINT);
+        self.append_terminal_notice(&text);
+        true
     }
 
     /// Appends already-decoded parser bytes (used when flushing the tail of the
@@ -1695,6 +1851,7 @@ impl SessionRuntime {
 
     pub fn attach_shell_session(&mut self, shell_session: Box<dyn ShellSession>) {
         self.shell_session = Some(shell_session);
+        self.connection_notice_established_pending = false;
         // A fresh shell starts with no stale Host-side poll failure.
         self.shell_poll_failure = None;
         // A new shell has not reported its working directory yet; never carry
@@ -1847,8 +2004,11 @@ impl SessionRuntime {
         // A prior poll already recorded a fatal failure: never poll a dead
         // shell again or replay payload; the tab observes the disconnect.
         if self.shell_poll_failure.is_some() {
+            self.connection_notice_established_pending = false;
             return Ok(Vec::new());
         }
+        // Local success notice goes ahead of any remote output drained below.
+        self.flush_pending_connection_established_notice();
 
         let (chunks, local_echo, poll_error) = {
             let shell_session = self
@@ -3476,7 +3636,7 @@ mod tests {
         );
         assert_eq!(
             runtime.shell_disconnect_reason().as_deref(),
-            Some("simulated read failure")
+            Some("Io: simulated read failure")
         );
         assert_eq!(runtime.terminal_dataflow_at(Instant::now()), (false, true));
 
@@ -3710,5 +3870,309 @@ mod tests {
                 .any(|window| window == gbk_text.as_slice()),
             "raw transcript must keep the original GBK bytes: {raw_log:?}"
         );
+    }
+
+    #[derive(Debug)]
+    struct NoticeProbeShell {
+        connected: bool,
+        output: VecDeque<Vec<u8>>,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl NoticeProbeShell {
+        fn new(connected: bool, output: &[&str]) -> (Self, RecordedWrites) {
+            let writes: RecordedWrites = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    connected,
+                    output: output
+                        .iter()
+                        .map(|chunk| chunk.as_bytes().to_vec())
+                        .collect(),
+                    writes: writes.clone(),
+                },
+                writes,
+            )
+        }
+    }
+
+    impl ShellSession for NoticeProbeShell {
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+
+        fn poll_output(&mut self) -> yshell_ssh::SshResult<Vec<u8>> {
+            Ok(self.output.pop_front().unwrap_or_default())
+        }
+
+        fn write_input(&mut self, bytes: &[u8]) -> yshell_ssh::SshResult<()> {
+            self.writes
+                .lock()
+                .expect("notice probe writes lock")
+                .push(bytes.to_vec());
+            Ok(())
+        }
+
+        fn resize_pty(&mut self, _size: PtySize) -> yshell_ssh::SshResult<()> {
+            Ok(())
+        }
+
+        fn disconnect(&mut self) -> yshell_ssh::SshResult<()> {
+            self.connected = false;
+            Ok(())
+        }
+    }
+
+    fn notice_count(text: &str, line: &str) -> usize {
+        text.lines().filter(|candidate| *candidate == line).count()
+    }
+
+    #[test]
+    fn connection_notices_are_local_once_and_precede_remote_output_without_transcript_or_hex() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let log_path = temp.path().join("connection-notices.log");
+        let profile = SerialProfile {
+            port: "COM3".to_owned(),
+            baud_rate: 115_200,
+            data_bits: 8,
+            parity: yshell_config::SerialParity::None,
+            stop_bits: yshell_config::SerialStopBits::One,
+            ..SerialProfile::default()
+        };
+        let mut runtime = serial_runtime_for_test(profile);
+        runtime.resize_shell_pty(100, 30).expect("seed grid");
+        let (shell, writes) = NoticeProbeShell::new(true, &["banner\r\n"]);
+        runtime.attach_shell_session(Box::new(shell));
+        runtime.set_state(SessionState::Connected);
+        runtime
+            .start_logging(
+                SessionLogOptions::new(log_path.clone()).with_format(TranscriptFormat::Sanitized),
+                false,
+            )
+            .expect("start sanitized logging");
+
+        assert!(runtime.begin_connection_notice());
+        assert!(
+            !runtime.begin_connection_notice(),
+            "Connecting must appear once per attempt"
+        );
+        assert!(runtime.queue_connection_established_notice());
+        assert!(!runtime.queue_connection_established_notice());
+        runtime.poll_shell_output().expect("poll banner");
+        runtime.stop_logging().expect("stop logging");
+
+        let connecting = "Connecting to COM3 115200 8N1...";
+        let established = "Connection established.";
+        let hint = "To escape to local shell, press 'Ctrl+Alt+]'.";
+        let text = runtime.visible_text();
+        assert_eq!(notice_count(&text, connecting), 1, "{text}");
+        assert_eq!(notice_count(&text, established), 1, "{text}");
+        assert_eq!(notice_count(&text, hint), 1, "{text}");
+        let connecting_at = text.find(connecting).expect("connecting line");
+        let established_at = text.find(established).expect("established line");
+        let hint_at = text.find(hint).expect("hint line");
+        let banner_at = text.find("banner").expect("remote banner");
+        assert!(connecting_at < established_at, "{text}");
+        assert!(established_at < hint_at, "{text}");
+        assert!(hint_at < banner_at, "{text}");
+        assert!(
+            writes.lock().expect("writes lock").is_empty(),
+            "notices must never be sent to the remote shell"
+        );
+
+        // Repeated ticks / retries of the same runtime stay silent.
+        assert!(!runtime.begin_connection_notice());
+        assert!(!runtime.queue_connection_established_notice());
+        runtime.poll_shell_output().expect("idle poll");
+        let text = runtime.visible_text();
+        assert_eq!(notice_count(&text, connecting), 1, "{text}");
+        assert_eq!(notice_count(&text, established), 1, "{text}");
+        assert_eq!(notice_count(&text, hint), 1, "{text}");
+
+        let log = std::fs::read_to_string(&log_path).expect("read transcript");
+        assert!(!log.contains("Connecting to"), "{log:?}");
+        assert!(!log.contains("Connection established"), "{log:?}");
+        assert!(!log.contains("Ctrl+Alt+]"), "{log:?}");
+        assert!(
+            log.contains("banner"),
+            "remote output is still logged: {log:?}"
+        );
+        assert_eq!(
+            runtime.serial_hex_text(),
+            "RX 62 61 6E 6E 65 72 0D 0A",
+            "notices must not enter the serial RX HEX log"
+        );
+    }
+
+    #[test]
+    fn connection_notice_targets_format_ssh_telnet_and_serial_and_skip_sftp() {
+        let target = QuickConnectTarget {
+            username: Some("alice".to_owned()),
+            host: "10.0.0.8".to_owned(),
+            port: 22,
+        };
+        let mut ssh = SessionRuntime::from_quick_connect(target.clone(), 1);
+        assert!(ssh.begin_connection_notice());
+        let text = ssh.visible_text();
+        assert!(text.contains("Connecting to 10.0.0.8:22..."), "{text}");
+        assert!(!text.contains("alice"), "no username prefix: {text}");
+
+        let mut telnet = SessionRuntime::from_telnet(
+            2,
+            "10.0.0.9:23".to_owned(),
+            "10.0.0.9".to_owned(),
+            23,
+            TelnetLocalEcho::Auto,
+            Encoding::Utf8,
+            SessionSource::Manual,
+        );
+        assert!(telnet.begin_connection_notice());
+        assert!(telnet
+            .visible_text()
+            .contains("Connecting to 10.0.0.9:23..."));
+
+        let profile = SerialProfile {
+            port: "COM3".to_owned(),
+            baud_rate: 115_200,
+            data_bits: 8,
+            parity: yshell_config::SerialParity::None,
+            stop_bits: yshell_config::SerialStopBits::One,
+            ..SerialProfile::default()
+        };
+        let mut serial = SessionRuntime::from_serial(
+            3,
+            "COM3".to_owned(),
+            profile,
+            Encoding::Utf8,
+            SessionSource::Manual,
+        );
+        assert!(serial.begin_connection_notice());
+        assert!(serial
+            .visible_text()
+            .contains("Connecting to COM3 115200 8N1..."));
+
+        let mut sftp = SessionRuntime::from_quick_connect(target, 4);
+        sftp.set_view_mode(SessionViewMode::Sftp);
+        assert!(!sftp.begin_connection_notice());
+        assert!(!sftp.connection_notice_connecting_shown());
+        assert!(sftp.visible_text().is_empty());
+    }
+
+    #[test]
+    fn connection_notices_retry_once_and_a_new_attempt_appends_again_after_carried_screen() {
+        let target = QuickConnectTarget {
+            username: Some("alice".to_owned()),
+            host: "example.com".to_owned(),
+            port: 22,
+        };
+        let mut first = SessionRuntime::from_quick_connect(target.clone(), 1);
+        first.resize_shell_pty(100, 30).expect("seed grid");
+        let (shell, _writes) = NoticeProbeShell::new(true, &["motd-one\r\n"]);
+        first.attach_shell_session(Box::new(shell));
+        assert!(first.begin_connection_notice());
+        assert!(first.queue_connection_established_notice());
+        first.poll_shell_output().expect("first banner");
+        assert!(first.connection_notice_established_shown());
+
+        // Prompt retry on the same runtime (host-key/auth retry): parser is
+        // reset and a new shell attaches, but it is the same attempt.
+        first.keep_terminal_screen_for_reattach("same attempt retry");
+        let (retry_shell, _writes) = NoticeProbeShell::new(true, &["retry-output\r\n"]);
+        first.attach_shell_session(Box::new(retry_shell));
+        assert!(!first.begin_connection_notice());
+        assert!(!first.queue_connection_established_notice());
+        first.poll_shell_output().expect("retry output");
+        let first_text = first.visible_text();
+        assert_eq!(
+            notice_count(&first_text, "Connecting to example.com:22..."),
+            1,
+            "{first_text}"
+        );
+        assert_eq!(
+            notice_count(&first_text, "Connection established."),
+            1,
+            "{first_text}"
+        );
+        assert!(first_text.contains("retry-output"), "{first_text}");
+        assert!(
+            first_text
+                .find("Connection established.")
+                .expect("established")
+                < first_text.find("retry-output").expect("retry output"),
+            "retry output follows the single success notice: {first_text}"
+        );
+
+        // New attempt (reconnect/new tab) carries the old screen and appends
+        // its own Connecting/established notices exactly once, in order.
+        let screen = first.snapshot_terminal_screen_for_rebind();
+        let mut second = SessionRuntime::from_quick_connect(target, 2);
+        second.resize_shell_pty(100, 30).expect("seed grid");
+        second.restore_terminal_screen(screen);
+        let (shell2, _writes) = NoticeProbeShell::new(true, &["motd-two\r\n"]);
+        second.attach_shell_session(Box::new(shell2));
+        assert!(second.begin_connection_notice());
+        assert!(second.queue_connection_established_notice());
+        second.poll_shell_output().expect("second banner");
+        let text = second.visible_text();
+        assert_eq!(
+            notice_count(&text, "Connecting to example.com:22..."),
+            2,
+            "{text}"
+        );
+        assert_eq!(notice_count(&text, "Connection established."), 2, "{text}");
+        assert_eq!(
+            notice_count(&text, "To escape to local shell, press 'Ctrl+Alt+]'."),
+            2,
+            "{text}"
+        );
+        let old_tail = text.find("retry-output").expect("old tail kept");
+        let new_connecting = text
+            .rfind("Connecting to example.com:22...")
+            .expect("new connecting");
+        let new_established = text
+            .rfind("Connection established.")
+            .expect("new established");
+        let new_motd = text.find("motd-two").expect("new banner");
+        assert!(old_tail < new_connecting, "{text}");
+        assert!(new_connecting < new_established, "{text}");
+        assert!(new_established < new_motd, "{text}");
+    }
+
+    #[test]
+    fn failed_or_cancelled_attempt_keeps_only_connecting_on_fallback_screen() {
+        let target = QuickConnectTarget {
+            username: Some("alice".to_owned()),
+            host: "example.com".to_owned(),
+            port: 22,
+        };
+        let mut attempt = SessionRuntime::from_quick_connect(target.clone(), 1);
+        attempt.resize_shell_pty(100, 30).expect("seed grid");
+        assert!(attempt.begin_connection_notice());
+        // No queue/established: auth failed or the user cancelled.
+        assert!(!attempt.connection_notice_established_shown());
+        let screen = attempt.snapshot_terminal_screen_for_rebind();
+        let (local_shell, _writes) = NoticeProbeShell::new(true, &[]);
+        let mut fallback = SessionRuntime::from_local(1, "pwsh".to_owned(), Box::new(local_shell));
+        fallback.resize_shell_pty(100, 30).expect("fallback grid");
+        fallback.restore_terminal_screen(screen);
+        let text = fallback.visible_text();
+        assert!(
+            text.lines()
+                .any(|line| line == "Connecting to example.com:22..."),
+            "failed attempt keeps only Connecting: {text}"
+        );
+        assert!(!text.contains("Connection established."), "{text}");
+        assert!(!text.contains("Ctrl+Alt+]"), "{text}");
+
+        // Even a queued success notice is dropped if the shell is already dead.
+        let mut dead = SessionRuntime::from_quick_connect(target, 2);
+        dead.resize_shell_pty(100, 30).expect("seed dead grid");
+        let (dead_shell, _writes) = NoticeProbeShell::new(false, &[]);
+        dead.attach_shell_session(Box::new(dead_shell));
+        assert!(dead.begin_connection_notice());
+        assert!(dead.queue_connection_established_notice());
+        dead.poll_shell_output().expect("dead shell poll");
+        assert!(!dead.connection_notice_established_shown());
+        assert!(!dead.visible_text().contains("Connection established."));
     }
 }

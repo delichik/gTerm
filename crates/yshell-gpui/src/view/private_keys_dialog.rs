@@ -11245,7 +11245,10 @@ mod tests {
 
         // Remove confirm (red card): explicit 520×250, scrollable body with
         // the warning + error, divider, footer buttons as its last child.
-        let remove = region("fn private_keys_remove_card(", "\n#[cfg(test)]");
+        let remove = region(
+            "fn private_keys_remove_card(",
+            "fn private_keys_row_menu_scrim(",
+        );
         assert!(remove.contains(".w(px(520.0))"));
         assert!(
             remove.contains(".h(px(PRIVATE_KEYS_REMOVE_HEIGHT))"),
@@ -11395,7 +11398,10 @@ mod tests {
         assert!(shell.contains(".when(self.tool_kind.is_some(), |el| el.child(compact_header))"));
         assert!(shell.contains("el.flex_1()"));
         assert!(shell.contains(".min_h_0()"));
-        let remove = region("fn private_keys_remove_card(", "\n#[cfg(test)]");
+        let remove = region(
+            "fn private_keys_remove_card(",
+            "fn private_keys_row_menu_scrim(",
+        );
         assert!(remove.contains("let compact_header"));
         assert!(remove.contains("private_keys_tr(\"Back\")"));
         assert!(remove.contains(".when(self.tool_kind.is_some(), |el| el.child(compact_header))"));
