@@ -39,20 +39,23 @@
 //!   (`mode_index` 0 system / 1 light / 2 dark, `accent_index` 0..6,
 //!   `active_accent_light/dark`, 7-swatch light/dark rows). The projection has
 //!   no OS-dark flag and no app-chrome palette beyond these.
-//! - `session_tree_rows` is complete as 8 fields; its string `id` is the click
-//!   key for both folder rows (`toggle_saved_folder`) and session rows
+//! - `session_tree_rows` is complete as 9 fields (`session_type` was added for
+//!   the SSH / Telnet / Serial session kinds); its string `id` is the click key
+//!   for both folder rows (`toggle_saved_folder`) and session rows
 //!   (`select_saved_session_by_id` / `activate_saved_session_tree_node`).
 
 #![recursion_limit = "1024"]
 
 use serde_json::{json, Value};
 use yshell_gpui_wire::projection::{
-    AppThemeView, DockVisibility, EditorInheritSourceData, EditorLoginStepRowData,
-    EditorTunnelRowData, FileCrumbData, FileRowData, HostKeyEntryData, HostKeyGroupData,
-    LocalRowData, PrivateKeyRowData, ProxyProfileOptionData, ProxyRowData, SessionTreeRow,
-    SftpCrumbData, SftpRowData, ShellProjection, TabProjection, ThemeManagerRowData,
-    ThemePreviewFrame, TransferRowData, TriStateFieldData, TunnelRow, TunnelsView,
-    WorkspaceSplitProjection, APP_WINDOW_TITLE, TERMINAL_TITLE_FALLBACK, TUNNELS_SUMMARY_KIND_NONE,
+    AppThemeView, DockVisibility, EditorEncodingOptionData, EditorInheritSourceData,
+    EditorLoginStepRowData, EditorSessionTypeOptionData, EditorSshAlgorithmOptionData,
+    EditorSshAlgorithmRowData, EditorTunnelRowData, FileCrumbData, FileRowData, HostKeyEntryData,
+    HostKeyGroupData, LocalRowData, PrivateKeyRowData, ProxyProfileOptionData, ProxyRowData,
+    QuickConnectFieldData, QuickConnectOptionData, QuickConnectView, SessionTreeRow, SftpCrumbData,
+    SftpRowData, ShellProjection, TabProjection, ThemeManagerRowData, ThemePreviewFrame,
+    TransferRowData, TriStateFieldData, TunnelRow, TunnelsView, WorkspaceSplitProjection,
+    APP_WINDOW_TITLE, TERMINAL_TITLE_FALLBACK, TUNNELS_SUMMARY_KIND_NONE,
     TUNNELS_SUMMARY_KIND_NO_ACTIVE, TUNNELS_SUMMARY_KIND_ROWS,
 };
 // `TerminalFindAcrossRow` is imported from the crate root on purpose: the
@@ -666,6 +669,7 @@ fn real_shaped_projection_decodes_and_projects_render_fields() {
             unread: 3,
             icon_name: "terminal".to_owned(),
             ai_origin: false,
+            local_shell_fallback: false,
         }]
     );
     assert_eq!(new_tab_leaf.tabs.len(), 1);
@@ -1947,6 +1951,7 @@ fn session_tree_rows_decode_flat_host_rows() {
             expanded: true,
             selected: false,
             icon_name: String::new(),
+            session_type: String::new(),
         },
         SessionTreeRow {
             kind: "session".to_owned(),
@@ -1957,6 +1962,7 @@ fn session_tree_rows_decode_flat_host_rows() {
             expanded: false,
             selected: true,
             icon_name: "globe".to_owned(),
+            session_type: "ssh".to_owned(),
         },
     ];
     let projection = ShellProjection::from_value(json!({
@@ -4772,8 +4778,8 @@ fn logging_fields_decode_real_shapes() {
 #[test]
 fn advanced_projection_groups_default_when_absent() {
     let projection = ShellProjection::from_json("{}").expect("empty projection decodes");
-    // The whole slice defaults (derived `Default`); per-field checks follow so
-    // a future non-default initializer cannot hide behind the equality.
+    // The whole slice defaults (serde defaults); per-field checks follow so a
+    // future non-default initializer cannot hide behind the equality.
     assert_eq!(projection, ShellProjection::default());
 
     // Advanced Session Editor defaults. Note the Host's closed-editor
@@ -9483,37 +9489,31 @@ fn phase_16_input_sync_projection_fields_decode_real_shapes() {
     );
 }
 
-// ---- Sessions Manager / Connect All (Stage A) --------------------------------
+// ---- Sessions Manager (Stage A) ---------------------------------------------
 
 #[test]
-fn sessions_manager_connect_all_and_status_fields_decode_real_shapes() {
+fn sessions_manager_status_fields_decode_real_shapes() {
     use yshell_gpui_wire::projection::SavedSessionStatusRow;
 
     // Absent fields fall back to serde defaults (old Host payloads stay
-    // decodable: no count, no status rows, empty summary).
+    // decodable: no count, no status rows).
     let empty = ShellProjection::from_value(json!({"session_search_text": "prod"}))
         .expect("defaults decode");
     assert_eq!(empty.saved_session_count, 0);
     assert!(empty.saved_session_status_rows.is_empty());
-    assert_eq!(empty.connect_all_summary_text, "");
-    assert_eq!(empty.connect_all_sequence, 0);
 
     // Real Host shape: `saved_session_count`, `saved_session_status_rows[]`
-    // (one per saved profile, in saved-profile order), and the Connect All
-    // outcome summary line.
+    // (one per saved profile, in saved-profile order).
     let rows = json!({
         "saved_session_count": 3,
-        "connect_all_sequence": 1,
         "saved_session_status_rows": [
             {"session_id": "saved-one", "state_text": "idle", "error_text": ""},
             {"session_id": "saved-prod-db", "state_text": "connected", "error_text": ""},
             {"session_id": "saved-prod-cache", "state_text": "failed", "error_text": "requires interactive authentication"}
-        ],
-        "connect_all_summary_text": "Connect All (all saved sessions): 1 connected, 0 connecting, 1 failed, 0 needs authentication, 0 disconnected, 1 not connected of 3 saved session(s). Failed: Cache (requires interactive authentication)."
+        ]
     });
     let projection = ShellProjection::from_value(rows).expect("sessions manager fields decode");
     assert_eq!(projection.saved_session_count, 3);
-    assert_eq!(projection.connect_all_sequence, 1);
     assert_eq!(
         projection.saved_session_status_rows,
         vec![
@@ -9534,9 +9534,6 @@ fn sessions_manager_connect_all_and_status_fields_decode_real_shapes() {
             },
         ]
     );
-    assert!(projection
-        .connect_all_summary_text
-        .contains("1 connected, 0 connecting, 1 failed, 0 needs authentication, 0 disconnected, 1 not connected of 3 saved session(s)"));
 
     // Missing fields inside a status row default tolerantly (serde default),
     // while wrong types are rejected rather than silently coerced.
@@ -9551,10 +9548,6 @@ fn sessions_manager_connect_all_and_status_fields_decode_real_shapes() {
     for wrong in [
         json!({"saved_session_count": "3"}),
         json!({"saved_session_count": 3.5}),
-        json!({"connect_all_summary_text": ["1 connected"]}),
-        json!({"connect_all_summary_text": 1}),
-        json!({"connect_all_sequence": "1"}),
-        json!({"connect_all_sequence": 1.5}),
         json!({"saved_session_status_rows": "3 rows"}),
         json!({"saved_session_status_rows": {"session_id": "saved-one"}}),
         json!({"saved_session_status_rows": [{"session_id": 1}]}),
@@ -9567,8 +9560,8 @@ fn sessions_manager_connect_all_and_status_fields_decode_real_shapes() {
         );
     }
 
-    // Round-trip: the new fields survive serialize -> decode unchanged and
-    // the summary / counter never interfere with the existing tree fields.
+    // Round-trip: the status fields survive serialize -> decode unchanged and
+    // never interfere with the existing tree fields.
     let mut full = projection.clone();
     full.session_tree_rows = vec![SessionTreeRow {
         kind: "session".to_owned(),
@@ -9579,11 +9572,11 @@ fn sessions_manager_connect_all_and_status_fields_decode_real_shapes() {
         expanded: false,
         selected: false,
         icon_name: "terminal".to_owned(),
+        session_type: "ssh".to_owned(),
     }];
     full.session_search_text = "prod".to_owned();
     let encoded = serde_json::to_value(&full).expect("projection serializes");
     assert_eq!(encoded["saved_session_count"], json!(3));
-    assert_eq!(encoded["connect_all_sequence"], json!(1));
     assert_eq!(
         encoded["saved_session_status_rows"][0]["session_id"],
         json!("saved-one")
@@ -10128,4 +10121,491 @@ fn terminal_dataflow_activity_fields_decode_and_roundtrip() {
             "wrong-typed data-flow payload must fail: {bad}"
         );
     }
+}
+
+#[test]
+fn stage_f_default_projection_matches_empty_json_with_legacy_true_flags() {
+    let empty = ShellProjection::from_json("{}").expect("empty projection decodes");
+    let default = ShellProjection::default();
+    assert_eq!(empty, default);
+    assert!(empty.new_page_quick_connect);
+    assert!(empty.sftp_show_local_directory);
+    assert!(default.new_page_quick_connect);
+    assert!(default.sftp_show_local_directory);
+
+    let encoded = serde_json::to_value(&default).expect("default encodes");
+    assert_eq!(encoded["new_page_quick_connect"], json!(true));
+    assert_eq!(encoded["sftp_show_local_directory"], json!(true));
+
+    let off = ShellProjection::from_json(r#"{"new_page_quick_connect": false}"#)
+        .expect("explicit false decodes");
+    assert!(!off.new_page_quick_connect);
+    assert!(off.sftp_show_local_directory);
+    assert_ne!(off, default);
+    let off_encoded = serde_json::to_value(&off).expect("encode");
+    assert_eq!(off_encoded["new_page_quick_connect"], json!(false));
+}
+
+#[test]
+fn stage_f_tab_local_shell_fallback_and_session_type_contract() {
+    let projection = ShellProjection::from_value(json!({
+        "tabs": [{
+            "id": "tab-12345678",
+            "title": "web-01 (local)",
+            "state_text": "idle",
+            "connection_badge": "disconnected",
+            "mode_text": "terminal",
+            "connected": false,
+            "active": true,
+            "logging": false,
+            "sync_role_text": "",
+            "unread": 0,
+            "icon_name": "terminal",
+            "ai_origin": false,
+            "local_shell_fallback": true
+        }],
+        "session_tree_rows": [
+            {
+                "kind": "folder",
+                "depth": 0,
+                "label": "Saved Sessions",
+                "detail": "1",
+                "id": "saved-sessions",
+                "expanded": true,
+                "selected": false,
+                "icon_name": "",
+                "session_type": ""
+            },
+            {
+                "kind": "session",
+                "depth": 1,
+                "label": "Serial console",
+                "detail": "COM7",
+                "id": "saved-session-12345678",
+                "expanded": false,
+                "selected": true,
+                "icon_name": "terminal",
+                "session_type": "serial"
+            }
+        ]
+    }))
+    .expect("fallback tab and tree rows decode");
+    assert!(projection.tabs[0].local_shell_fallback);
+    assert!(!projection.tabs[0].connected);
+    assert_eq!(projection.tabs[0].connection_badge, "disconnected");
+    assert!(projection.session_tree_rows[0].session_type.is_empty());
+    assert_eq!(projection.session_tree_rows[1].session_type, "serial");
+    assert_eq!(projection.session_tree_rows[1].label, "Serial console");
+
+    let encoded = serde_json::to_value(&projection).expect("encode");
+    assert_eq!(encoded["tabs"][0]["local_shell_fallback"], json!(true));
+    assert_eq!(
+        encoded["session_tree_rows"][1]["session_type"],
+        json!("serial")
+    );
+    let decoded = ShellProjection::from_value(encoded).expect("round-trips");
+    assert_eq!(decoded, projection);
+
+    let minimal = ShellProjection::from_value(json!({
+        "tabs": [{"id": "tab-87654321"}],
+        "session_tree_rows": [{"kind": "folder"}]
+    }))
+    .expect("minimal rows decode");
+    assert!(!minimal.tabs[0].local_shell_fallback);
+    assert!(minimal.session_tree_rows[0].session_type.is_empty());
+
+    for wrong in [
+        json!({"tabs": [{"id": "x", "local_shell_fallback": "true"}]}),
+        json!({"session_tree_rows": [{"kind": "session", "session_type": 1}]}),
+    ] {
+        assert!(
+            ShellProjection::from_value(wrong.clone()).is_err(),
+            "wrong type must not be coerced: {wrong}"
+        );
+    }
+}
+
+#[test]
+fn stage_f_quick_connect_protocol_fields_and_view_contract() {
+    let projection = ShellProjection::from_value(json!({
+        "quick_connect_visible": true,
+        "quick_connect_input_text": "serial",
+        "quick_connect_history_enabled": true,
+        "quick_connect_protocol": "serial",
+        "quick_connect_fields": [
+            {
+                "id": "host",
+                "label": "Host",
+                "value": "serial.example",
+                "kind": "text",
+                "placeholder": "host or IP",
+                "options": []
+            },
+            {
+                "id": "baud",
+                "label": "Baud rate",
+                "value": "115200",
+                "kind": "choice",
+                "placeholder": "",
+                "options": [
+                    {"id": "9600", "label": "9600"},
+                    {"id": "115200", "label": "115200"}
+                ]
+            }
+        ]
+    }))
+    .expect("quick connect form fields decode");
+    assert_eq!(projection.quick_connect_protocol, "serial");
+    assert_eq!(
+        projection.quick_connect_fields,
+        vec![
+            QuickConnectFieldData {
+                id: "host".to_owned(),
+                label: "Host".to_owned(),
+                value: "serial.example".to_owned(),
+                kind: "text".to_owned(),
+                placeholder: "host or IP".to_owned(),
+                options: Vec::new(),
+            },
+            QuickConnectFieldData {
+                id: "baud".to_owned(),
+                label: "Baud rate".to_owned(),
+                value: "115200".to_owned(),
+                kind: "choice".to_owned(),
+                placeholder: String::new(),
+                options: vec![
+                    QuickConnectOptionData {
+                        id: "9600".to_owned(),
+                        label: "9600".to_owned(),
+                    },
+                    QuickConnectOptionData {
+                        id: "115200".to_owned(),
+                        label: "115200".to_owned(),
+                    },
+                ],
+            },
+        ]
+    );
+
+    let view = projection.quick_connect();
+    assert!(view.visible);
+    assert_eq!(view.input_text, "serial");
+    assert_eq!(view.protocol, "serial");
+    assert_eq!(view.fields, projection.quick_connect_fields);
+    assert_eq!(view.fields.len(), 2);
+    assert_eq!(view.fields[1].options[1].id, "115200");
+
+    let view_encoded = serde_json::to_value(&view).expect("view encodes");
+    assert_eq!(view_encoded["protocol"], json!("serial"));
+    assert_eq!(view_encoded["fields"][0]["id"], json!("host"));
+    assert_eq!(view_encoded["fields"][1]["options"][0]["id"], json!("9600"));
+    let decoded_view = serde_json::from_value::<QuickConnectView>(view_encoded)
+        .expect("quick connect view decodes");
+    assert_eq!(decoded_view, view);
+
+    let minimal = ShellProjection::from_value(json!({})).expect("minimal projection decodes");
+    assert!(minimal.quick_connect_protocol.is_empty());
+    assert!(minimal.quick_connect_fields.is_empty());
+    let minimal_view = minimal.quick_connect();
+    assert!(minimal_view.protocol.is_empty());
+    assert!(minimal_view.fields.is_empty());
+    assert_eq!(minimal_view, QuickConnectView::default());
+}
+
+#[test]
+fn stage_f_connection_toolbar_and_new_page_flag_contract() {
+    let projection = ShellProjection::from_value(json!({
+        "connection_toolbar_disconnect_enabled": true,
+        "connection_toolbar_reconnect_enabled": true,
+        "connection_toolbar_save_session_enabled": true,
+        "connection_toolbar_encoding_enabled": true,
+        "connection_toolbar_encoding_id": "gbk",
+        "new_page_quick_connect": false
+    }))
+    .expect("connection toolbar fields decode");
+    assert!(projection.connection_toolbar_disconnect_enabled);
+    assert!(projection.connection_toolbar_reconnect_enabled);
+    assert!(projection.connection_toolbar_save_session_enabled);
+    assert!(projection.connection_toolbar_encoding_enabled);
+    assert_eq!(projection.connection_toolbar_encoding_id, "gbk");
+    assert!(!projection.new_page_quick_connect);
+
+    let encoded = serde_json::to_value(&projection).expect("encode");
+    assert_eq!(
+        encoded["connection_toolbar_disconnect_enabled"],
+        json!(true)
+    );
+    assert_eq!(encoded["connection_toolbar_reconnect_enabled"], json!(true));
+    assert_eq!(
+        encoded["connection_toolbar_save_session_enabled"],
+        json!(true)
+    );
+    assert_eq!(encoded["connection_toolbar_encoding_enabled"], json!(true));
+    assert_eq!(encoded["connection_toolbar_encoding_id"], json!("gbk"));
+    assert_eq!(encoded["new_page_quick_connect"], json!(false));
+    let decoded = ShellProjection::from_value(encoded).expect("round-trips");
+    assert_eq!(decoded, projection);
+
+    let defaults = ShellProjection::from_value(json!({})).expect("minimal projection decodes");
+    assert!(!defaults.connection_toolbar_disconnect_enabled);
+    assert!(!defaults.connection_toolbar_reconnect_enabled);
+    assert!(!defaults.connection_toolbar_save_session_enabled);
+    assert!(!defaults.connection_toolbar_encoding_enabled);
+    assert!(defaults.connection_toolbar_encoding_id.is_empty());
+    assert!(defaults.new_page_quick_connect);
+}
+
+#[test]
+fn stage_f_editor_protocol_fields_serialize_and_roundtrip() {
+    let projection = ShellProjection::from_value(json!({
+        "editor_session_type_text": "serial",
+        "editor_session_type_index": 2,
+        "editor_session_type_locked": true,
+        "editor_session_type_options": [
+            {"id": "ssh", "label": "SSH"},
+            {"id": "telnet", "label": "Telnet"},
+            {"id": "serial", "label": "Serial"}
+        ],
+        "editor_encoding_text": "gbk",
+        "editor_encoding_index": 3,
+        "editor_encoding_options": [
+            {"id": "utf-8", "label": "UTF-8", "group": "Unicode"},
+            {"id": "gbk", "label": "GBK", "group": "Chinese"}
+        ],
+        "editor_telnet_local_echo_index": 1,
+        "editor_telnet_local_echo_text": "force_local",
+        "editor_serial_port_text": "COM7",
+        "editor_serial_baud_rate_text": "115200",
+        "editor_serial_data_bits_text": "8",
+        "editor_serial_parity_index": 2,
+        "editor_serial_stop_bits_index": 1,
+        "editor_serial_flow_control_index": 2,
+        "editor_serial_newline_index": 1,
+        "editor_serial_hex_send_newline_index": 2,
+        "editor_serial_local_echo": true,
+        "editor_serial_dtr": true,
+        "editor_serial_rts": false,
+        "editor_serial_hex_display": true,
+        "editor_ssh_algorithm_rows": [
+            {
+                "category": "kex",
+                "category_label": "Key exchange",
+                "name": "curve25519-sha256",
+                "supported": true,
+                "legacy": false,
+                "can_move_up": false,
+                "can_move_down": true
+            },
+            {
+                "category": "cipher",
+                "category_label": "Cipher",
+                "name": "aes128-cbc",
+                "supported": true,
+                "legacy": true,
+                "can_move_up": true,
+                "can_move_down": false
+            }
+        ],
+        "editor_ssh_algorithm_options": [
+            {
+                "category": "kex",
+                "category_label": "Key exchange",
+                "name": "curve25519-sha256",
+                "legacy": false,
+                "enabled": true
+            },
+            {
+                "category": "cipher",
+                "category_label": "Cipher",
+                "name": "aes128-cbc",
+                "legacy": true,
+                "enabled": false
+            }
+        ]
+    }))
+    .expect("editor protocol fields decode");
+    assert_eq!(projection.editor_session_type_text, "serial");
+    assert_eq!(projection.editor_session_type_index, 2);
+    assert!(projection.editor_session_type_locked);
+    assert_eq!(
+        projection.editor_session_type_options,
+        vec![
+            EditorSessionTypeOptionData {
+                id: "ssh".to_owned(),
+                label: "SSH".to_owned(),
+            },
+            EditorSessionTypeOptionData {
+                id: "telnet".to_owned(),
+                label: "Telnet".to_owned(),
+            },
+            EditorSessionTypeOptionData {
+                id: "serial".to_owned(),
+                label: "Serial".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(projection.editor_encoding_text, "gbk");
+    assert_eq!(projection.editor_encoding_index, 3);
+    assert_eq!(
+        projection.editor_encoding_options,
+        vec![
+            EditorEncodingOptionData {
+                id: "utf-8".to_owned(),
+                label: "UTF-8".to_owned(),
+                group: "Unicode".to_owned(),
+            },
+            EditorEncodingOptionData {
+                id: "gbk".to_owned(),
+                label: "GBK".to_owned(),
+                group: "Chinese".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(projection.editor_telnet_local_echo_index, 1);
+    assert_eq!(projection.editor_telnet_local_echo_text, "force_local");
+    assert_eq!(projection.editor_serial_port_text, "COM7");
+    assert_eq!(projection.editor_serial_baud_rate_text, "115200");
+    assert_eq!(projection.editor_serial_data_bits_text, "8");
+    assert_eq!(projection.editor_serial_parity_index, 2);
+    assert_eq!(projection.editor_serial_stop_bits_index, 1);
+    assert_eq!(projection.editor_serial_flow_control_index, 2);
+    assert_eq!(projection.editor_serial_newline_index, 1);
+    assert_eq!(projection.editor_serial_hex_send_newline_index, 2);
+    assert!(projection.editor_serial_local_echo);
+    assert!(projection.editor_serial_dtr);
+    assert!(!projection.editor_serial_rts);
+    assert!(projection.editor_serial_hex_display);
+    assert_eq!(
+        projection.editor_ssh_algorithm_rows,
+        vec![
+            EditorSshAlgorithmRowData {
+                category: "kex".to_owned(),
+                category_label: "Key exchange".to_owned(),
+                name: "curve25519-sha256".to_owned(),
+                supported: true,
+                legacy: false,
+                can_move_up: false,
+                can_move_down: true,
+            },
+            EditorSshAlgorithmRowData {
+                category: "cipher".to_owned(),
+                category_label: "Cipher".to_owned(),
+                name: "aes128-cbc".to_owned(),
+                supported: true,
+                legacy: true,
+                can_move_up: true,
+                can_move_down: false,
+            },
+        ]
+    );
+    assert_eq!(
+        projection.editor_ssh_algorithm_options,
+        vec![
+            EditorSshAlgorithmOptionData {
+                category: "kex".to_owned(),
+                category_label: "Key exchange".to_owned(),
+                name: "curve25519-sha256".to_owned(),
+                legacy: false,
+                enabled: true,
+            },
+            EditorSshAlgorithmOptionData {
+                category: "cipher".to_owned(),
+                category_label: "Cipher".to_owned(),
+                name: "aes128-cbc".to_owned(),
+                legacy: true,
+                enabled: false,
+            },
+        ]
+    );
+
+    let encoded = serde_json::to_value(&projection).expect("encode");
+    assert_eq!(encoded["editor_session_type_text"], json!("serial"));
+    assert_eq!(encoded["editor_session_type_index"], json!(2));
+    assert_eq!(encoded["editor_session_type_locked"], json!(true));
+    assert_eq!(encoded["editor_encoding_text"], json!("gbk"));
+    assert_eq!(encoded["editor_encoding_index"], json!(3));
+    assert_eq!(
+        encoded["editor_telnet_local_echo_text"],
+        json!("force_local")
+    );
+    assert_eq!(encoded["editor_serial_port_text"], json!("COM7"));
+    assert_eq!(encoded["editor_serial_hex_send_newline_index"], json!(2));
+    assert_eq!(encoded["editor_serial_dtr"], json!(true));
+    assert_eq!(encoded["editor_serial_hex_display"], json!(true));
+    assert_eq!(
+        encoded["editor_ssh_algorithm_rows"][1]["legacy"],
+        json!(true)
+    );
+    assert_eq!(
+        encoded["editor_ssh_algorithm_options"][1]["enabled"],
+        json!(false)
+    );
+    let decoded = ShellProjection::from_value(encoded).expect("round-trips");
+    assert_eq!(decoded, projection);
+
+    let minimal = ShellProjection::from_value(json!({})).expect("minimal projection decodes");
+    assert!(minimal.editor_session_type_text.is_empty());
+    assert_eq!(minimal.editor_session_type_index, 0);
+    assert!(!minimal.editor_session_type_locked);
+    assert!(minimal.editor_session_type_options.is_empty());
+    assert!(minimal.editor_encoding_text.is_empty());
+    assert_eq!(minimal.editor_encoding_index, 0);
+    assert!(minimal.editor_encoding_options.is_empty());
+    assert_eq!(minimal.editor_telnet_local_echo_index, 0);
+    assert!(minimal.editor_telnet_local_echo_text.is_empty());
+    assert!(minimal.editor_serial_port_text.is_empty());
+    assert!(minimal.editor_serial_baud_rate_text.is_empty());
+    assert!(minimal.editor_serial_data_bits_text.is_empty());
+    assert_eq!(minimal.editor_serial_parity_index, 0);
+    assert_eq!(minimal.editor_serial_stop_bits_index, 0);
+    assert_eq!(minimal.editor_serial_flow_control_index, 0);
+    assert_eq!(minimal.editor_serial_newline_index, 0);
+    assert_eq!(minimal.editor_serial_hex_send_newline_index, 0);
+    assert!(!minimal.editor_serial_local_echo);
+    assert!(!minimal.editor_serial_dtr);
+    assert!(!minimal.editor_serial_rts);
+    assert!(!minimal.editor_serial_hex_display);
+    assert!(minimal.editor_ssh_algorithm_rows.is_empty());
+    assert!(minimal.editor_ssh_algorithm_options.is_empty());
+}
+
+#[test]
+fn stage_f_serial_advanced_fields_decode_and_roundtrip() {
+    let empty = ShellProjection::from_json("{}").expect("empty projection decodes");
+    assert!(!empty.serial_advanced_visible);
+    assert!(!empty.serial_dtr);
+    assert!(!empty.serial_rts);
+    assert!(!empty.serial_hex_display);
+    assert!(empty.serial_hex_text.is_empty());
+    assert!(empty.serial_hex_send_newline_id.is_empty());
+    assert!(empty.serial_advanced_error_text.is_empty());
+
+    let projection = ShellProjection::from_value(json!({
+        "serial_advanced_visible": true,
+        "serial_dtr": true,
+        "serial_rts": false,
+        "serial_hex_display": true,
+        "serial_hex_text": "TX 00 FF 0D\nRX 48 69",
+        "serial_hex_send_newline_id": "crlf",
+        "serial_advanced_error_text": "bad hex"
+    }))
+    .expect("serial advanced projection decodes");
+    assert!(projection.serial_advanced_visible);
+    assert!(projection.serial_dtr);
+    assert!(!projection.serial_rts);
+    assert!(projection.serial_hex_display);
+    assert_eq!(projection.serial_hex_text, "TX 00 FF 0D\nRX 48 69");
+    assert_eq!(projection.serial_hex_send_newline_id, "crlf");
+    assert_eq!(projection.serial_advanced_error_text, "bad hex");
+
+    let encoded = serde_json::to_value(&projection).expect("encode");
+    assert_eq!(encoded["serial_advanced_visible"], json!(true));
+    assert_eq!(encoded["serial_dtr"], json!(true));
+    assert_eq!(encoded["serial_rts"], json!(false));
+    assert_eq!(encoded["serial_hex_display"], json!(true));
+    assert_eq!(encoded["serial_hex_text"], json!("TX 00 FF 0D\nRX 48 69"));
+    assert_eq!(encoded["serial_hex_send_newline_id"], json!("crlf"));
+    assert_eq!(encoded["serial_advanced_error_text"], json!("bad hex"));
+    let decoded = ShellProjection::from_value(encoded).expect("round-trips");
+    assert_eq!(decoded, projection);
 }

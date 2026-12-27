@@ -314,10 +314,14 @@ fn startup_opens_one_new_tab() {
     );
     assert_eq!(projection.tab_count, 1);
     assert!(projection.quick_connect_visible);
-    assert!(!projection.has_active_session);
+    assert!(
+        projection.has_active_session,
+        "the new page starts its local shell underneath: {}",
+        projection.status_text
+    );
     assert_eq!(projection.tabs[0].title, "New Tab");
     assert_eq!(projection.tabs[0].mode_text, "new");
-    assert!(runtime.sessions.is_empty());
+    assert_eq!(runtime.sessions.len(), 1);
     assert_eq!(runtime.tabs.len(), 1);
 
     // 第二次启动/恢复调用不重复创建标签。
@@ -328,7 +332,7 @@ fn startup_opens_one_new_tab() {
     );
     assert_eq!(second.tab_count, 1);
     assert!(second.quick_connect_visible);
-    assert_eq!(runtime.sessions.len(), 0);
+    assert_eq!(runtime.sessions.len(), 1);
     assert_eq!(runtime.tabs.len(), 1);
 }
 
@@ -342,11 +346,12 @@ fn real_startup_path_creates_one_new_tab() {
     assert!(started.quick_connect_visible);
     assert_eq!(started.tabs[0].title, "New Tab");
     assert_eq!(started.tabs[0].mode_text, "new");
+    assert!(started.has_active_session);
 
     let second = runtime.prepare_desktop_startup_workspace();
     assert_eq!(second.tab_count, 1);
     assert!(second.quick_connect_visible);
-    assert!(runtime.sessions.is_empty());
+    assert_eq!(runtime.sessions.len(), 1);
     assert_eq!(runtime.tabs.len(), 1);
 }
 
@@ -365,10 +370,11 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
         .active_session_id
         .clone()
         .expect("local session key");
-    // 已连接时 Disconnect 可用，Reconnect 不可用。
+    // Local shells have no remote connection: both toolbar/menu actions are
+    // disabled (disconnect only targets live remote connections).
     let connected_menu = runtime.prepare_tab_context_menu(&tab_id);
     assert!(!connected_menu.tab_menu_reconnect_enabled);
-    assert!(connected_menu.tab_menu_disconnect_enabled);
+    assert!(!connected_menu.tab_menu_disconnect_enabled);
 
     // 即使本地 shell 已退出（state=disconnected），Reconnect 也必须保持禁用；
     // 不能因为状态像断线的 SSH 会话就走重连路径。
@@ -388,7 +394,7 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
     runtime
         .reconnect_tab_session(&tab_id)
         .expect("guarded reconnect is a no-op");
-    assert!(runtime.status_text.contains("cannot be reconnected"));
+    assert!(runtime.status_text.contains("no previous connection"));
     assert_eq!(runtime.tabs.len(), 1);
     assert_eq!(
         runtime.sessions[&session_key].state,
@@ -439,7 +445,7 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
 }
 
 #[test]
-fn opening_a_local_terminal_in_a_disconnected_tab_keeps_the_old_screen() {
+fn opening_a_local_terminal_always_opens_a_new_tab_and_keeps_the_disconnected_tab() {
     let temp = tempdir().expect("tempdir");
     let mut runtime = tab_runtime(temp.path(), 1);
     let tab_id = open_saved_tab(&mut runtime, "saved-0");
@@ -457,26 +463,47 @@ fn opening_a_local_terminal_in_a_disconnected_tab_keeps_the_old_screen() {
     runtime
         .disconnect_session_by_key(&old_session)
         .expect("disconnect");
+    let disconnected_tab_key = runtime.tabs[0]
+        .session_id()
+        .expect("fallback local shell")
+        .to_owned();
+    assert!(runtime.sessions[&disconnected_tab_key].is_local());
 
     let dropped = Arc::new(AtomicBool::new(false));
-    // 本地终端复用已断开的 SSH 标签：旧屏幕保留，本地首屏接在旧画面之后。
+    // File → New Local Terminal is an explicit "new local terminal" action:
+    // it opens a new terminal tab and never replaces the existing tab.
     let projection = runtime.open_local_terminal_with_shell(
         "zsh",
         test_size(100, 30),
         injected_shell(Arc::clone(&dropped)),
     );
-    assert_eq!(
-        runtime.tabs.len(),
-        1,
-        "the disconnected tab is reused in place"
-    );
-    assert_eq!(projection.active_tab_id, tab_id);
-    let new_session = runtime.tabs[0]
+    assert_eq!(runtime.tabs.len(), 2, "a new local terminal tab is created");
+    assert_ne!(projection.active_tab_id, tab_id);
+    assert_eq!(projection.tab_count, 2);
+    let new_session = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == projection.active_tab_id)
+        .and_then(|tab| tab.session_id())
+        .expect("new terminal tab")
+        .to_owned();
+    assert_ne!(new_session, old_session);
+    assert_ne!(new_session, disconnected_tab_key);
+    // The previously disconnected tab (and its kept old screen) is untouched.
+    assert!(runtime.tabs.iter().any(|tab| tab.tab_id == tab_id));
+    assert!(runtime
+        .sessions
+        .get(&disconnected_tab_key)
+        .is_some_and(|session| session.is_local()));
+    assert!(runtime.sessions[&disconnected_tab_key]
+        .visible_text()
+        .contains(marker));
+    // The new local tab runs its own shell on a fresh screen.
+    assert_eq!(runtime.tabs[1].tab_id, projection.active_tab_id);
+    let new_session = runtime.tabs[1]
         .session_id()
         .expect("terminal tab")
         .to_owned();
-    assert_ne!(new_session, old_session);
-    assert!(!runtime.sessions.contains_key(&old_session));
     let session = runtime.sessions.get(&new_session).expect("local runtime");
     assert!(session.is_local());
     assert_eq!(session.current_pty_size().columns, 100);
@@ -485,16 +512,12 @@ fn opening_a_local_terminal_in_a_disconnected_tab_keeps_the_old_screen() {
     assert_eq!(session.terminal_grid.rows, 30);
     let text = session.visible_text();
     assert!(
-        text.contains(marker),
-        "old screen must be kept when a local terminal reuses the tab: {text}"
-    );
-    assert!(
         text.contains("local-shell-ready"),
-        "the local shell's first output must render on the kept screen: {text}"
+        "the new local shell's first output must render: {text}"
     );
     assert!(
-        text.find(marker) < text.find("local-shell-ready"),
-        "local first output must be appended after the kept screen: {text}"
+        !text.contains(marker),
+        "a new local terminal tab must not copy the old tab's screen: {text}"
     );
     assert_tab_invariants(&runtime);
 }

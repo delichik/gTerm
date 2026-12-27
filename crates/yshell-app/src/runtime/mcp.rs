@@ -1076,7 +1076,9 @@ impl AppRuntime {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         let before: Vec<_> = self.tabs.iter().map(|t| t.tab_id.clone()).collect();
-        match self.open_saved_session_in_new_tab(profile_id) {
+        // Global routing rule: reuse a reusable focused tab, otherwise open a
+        // fresh page; a live connection is never replaced.
+        match self.open_saved_session(profile_id) {
             Ok(_) => {
                 let tab_id = self
                     .tabs
@@ -1199,12 +1201,88 @@ impl AppRuntime {
         if append_newline && !payload.ends_with('\n') {
             payload.push('\n');
         }
-        self.mcp_write_terminal_bytes(tab_id, payload.as_bytes())
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let bytes = self.encode_mcp_text_input(tab_id, &payload)?;
+        self.mcp_write_terminal_bytes(tab_id, &bytes)
+    }
+
+    /// Encodes MCP terminal *text* with the target runtime's current encoding.
+    ///
+    /// Text containing characters that the encoding cannot represent is
+    /// rejected as a whole (nothing is sent) with an explicit status/error; the
+    /// raw `send_key` path never goes through this text encoding.
+    fn encode_mcp_text_input(&mut self, tab_id: &str, payload: &str) -> AppResult<Vec<u8>> {
+        let session_key = self
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == tab_id)
+            .and_then(|tab| tab.session_id().map(str::to_owned))
+            .ok_or_else(|| AppError::new(format!("tab `{tab_id}` was not found")))?;
+        let (bytes, unmappable, encoding_label) = {
+            let runtime = self
+                .sessions
+                .get_mut(&session_key)
+                .ok_or_else(|| AppError::new("runtime session is missing"))?;
+            if runtime.is_local() || !runtime.supports_encoding() {
+                (payload.as_bytes().to_vec(), Vec::new(), String::new())
+            } else {
+                let unmappable = runtime.unmappable_text_input(payload);
+                if unmappable.is_empty() {
+                    let (bytes, _) = runtime.encode_text_input(payload);
+                    (bytes, unmappable, String::new())
+                } else {
+                    (Vec::new(), unmappable, runtime.encoding.label().to_owned())
+                }
+            }
+        };
+        if !unmappable.is_empty() {
+            let omitted: String = unmappable.iter().collect();
+            let message = format!(
+                "{} character(s) cannot be encoded in {encoding_label} and nothing was sent: {omitted}",
+                unmappable.len()
+            );
+            self.set_status_kind(
+                "terminal-input-unmappable",
+                message.clone(),
+                encoding_label,
+                unmappable.len().to_string(),
+            );
+            self.mark_ui_dirty();
+            return Err(AppError::new(message));
+        }
+        Ok(bytes)
     }
 
     pub fn mcp_send_terminal_key(&mut self, tab_id: &str, key: &str) -> AppResult<()> {
         if tab_id.is_empty() {
             return Err(AppError::new("tab_id is required"));
+        }
+        let bytes = self.mcp_encode_key_input(tab_id, key)?;
+        self.mcp_write_terminal_bytes(tab_id, &bytes)
+    }
+
+    /// Encodes an MCP `send_key` specification for the target tab.
+    ///
+    /// A single-character literal key (optionally with printable Shift/Alt
+    /// modifiers) uses the target runtime's current encoding exactly like
+    /// `mcp_send_terminal_input`, with whole-payload rejection + status for
+    /// unmappable characters. Control/named keys (arrows, function keys,
+    /// Enter/Tab/... and Ctrl chords) keep their raw VT bytes.
+    fn mcp_encode_key_input(&mut self, tab_id: &str, key: &str) -> AppResult<Vec<u8>> {
+        if let Some((text, alt_prefix)) = mcp_key_literal_text(key) {
+            let encoded = self.encode_mcp_text_input(tab_id, &text)?;
+            if encoded.is_empty() {
+                return Err(AppError::new(format!("key `{key}` produced no input")));
+            }
+            if !alt_prefix {
+                return Ok(encoded);
+            }
+            let mut bytes = Vec::with_capacity(encoded.len() + 1);
+            bytes.push(0x1b);
+            bytes.extend_from_slice(&encoded);
+            return Ok(bytes);
         }
         let mode = self
             .tabs
@@ -1218,7 +1296,7 @@ impl AppRuntime {
         if bytes.is_empty() {
             return Err(AppError::new(format!("key `{key}` produced no input")));
         }
-        self.mcp_write_terminal_bytes(tab_id, &bytes)
+        Ok(bytes)
     }
 
     fn mcp_write_terminal_bytes(&mut self, tab_id: &str, bytes: &[u8]) -> AppResult<()> {
@@ -1290,6 +1368,54 @@ impl AppRuntime {
             .ok_or_else(|| AppError::new("runtime session is missing"))?;
         Ok(session.mcp_output_text(mode, n))
     }
+}
+
+/// Parses an MCP `send_key` spec into a single-character literal text (plus
+/// whether Alt should prefix a raw ESC), mirroring
+/// `yshell_terminal::encode_named_key`'s modifier parsing.
+///
+/// Returns `None` for named keys (arrows/function keys/Enter/Tab/...), Ctrl
+/// chords/control characters, private-use key codes and multi-character specs.
+fn mcp_key_literal_text(spec: &str) -> Option<(String, bool)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut rest = trimmed;
+    while let Some((prefix, tail)) = rest.split_once('+') {
+        if tail.is_empty() {
+            break;
+        }
+        match prefix.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" | "meta" => alt = true,
+            "shift" => shift = true,
+            _ => break,
+        }
+        rest = tail;
+    }
+    if ctrl {
+        return None;
+    }
+    let mut chars = rest.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    if ch.is_control() || ('\u{e000}'..='\u{f8ff}').contains(&ch) {
+        return None;
+    }
+    // `encode_named_key` resolves Shift for ASCII letters only (and only when
+    // no Ctrl/Alt is held); non-ASCII characters keep their original glyph.
+    let text = if shift && !alt && ch.is_ascii_lowercase() {
+        ch.to_ascii_uppercase().to_string()
+    } else {
+        ch.to_string()
+    };
+    Some((text, alt))
 }
 
 impl SessionRuntime {
@@ -1894,6 +2020,182 @@ mod tests {
             yshell_terminal::encode_named_key("ctrl+c", yshell_terminal::KeyMode::default())
                 .expect("key");
         assert_eq!(bytes, b"\x03");
+    }
+
+    #[test]
+    fn mcp_text_input_encodes_in_session_charset_and_rejects_unmappable() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        let key = "sess-gbk".to_owned();
+        let mut session = SessionRuntime::from_quick_connect(
+            yshell_config::QuickConnectTarget {
+                username: Some("u".into()),
+                host: "example.test".into(),
+                port: 22,
+            },
+            1,
+        );
+        session.set_encoding(yshell_config::Encoding::Gbk);
+        runtime.sessions.insert(key.clone(), session);
+        runtime
+            .tabs
+            .push(tabs::TabEntry::terminal("tab-gbk".into(), key.clone()));
+
+        // Plain MCP text is encoded in the target session's GBK charset, not UTF-8.
+        let bytes = runtime
+            .encode_mcp_text_input("tab-gbk", "中文\n")
+            .expect("encode GBK text");
+        assert_eq!(bytes, vec![0xD6, 0xD0, 0xCE, 0xC4, b'\n']);
+
+        // Unmappable characters reject the whole payload (nothing is sent) and
+        // leave an explicit status + error.
+        let error = runtime
+            .encode_mcp_text_input("tab-gbk", "ok😀\n")
+            .expect_err("emoji cannot be encoded in GBK");
+        assert!(error.message.contains("GBK"), "{}", error.message);
+        assert!(
+            error.message.contains("not sent") || error.message.contains("nothing"),
+            "{}",
+            error.message
+        );
+        assert_eq!(runtime.status_kind, "terminal-input-unmappable");
+
+        // Shift_JIS ("日本語") uses the newly selected session charset.
+        runtime
+            .sessions
+            .get_mut(&key)
+            .expect("session")
+            .set_encoding(yshell_config::Encoding::ShiftJis);
+        let bytes = runtime
+            .encode_mcp_text_input("tab-gbk", "日本語")
+            .expect("encode Shift_JIS text");
+        assert_eq!(bytes, vec![0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA]);
+
+        let missing = runtime
+            .encode_mcp_text_input("no-such-tab", "x")
+            .expect_err("missing tab");
+        assert!(
+            missing.message.contains("was not found"),
+            "{}",
+            missing.message
+        );
+    }
+
+    #[test]
+    fn mcp_single_char_key_uses_session_encoding_and_named_keys_stay_raw() {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        let key = "sess-key-charset".to_owned();
+        let mut session = SessionRuntime::from_quick_connect(
+            yshell_config::QuickConnectTarget {
+                username: Some("u".into()),
+                host: "example.test".into(),
+                port: 22,
+            },
+            1,
+        );
+        session.set_encoding(yshell_config::Encoding::Gbk);
+        runtime.sessions.insert(key.clone(), session);
+        runtime
+            .tabs
+            .push(tabs::TabEntry::terminal("tab-key".into(), key.clone()));
+
+        // Single non-ASCII literal text is encoded in the session's GBK charset.
+        let bytes = runtime
+            .mcp_encode_key_input("tab-key", "中")
+            .expect("GBK single-char key");
+        assert_eq!(bytes, vec![0xD6, 0xD0]);
+
+        // Printable Shift/Alt/Meta text specs mirror encode_named_key's text
+        // semantics while using the session encoding for the character.
+        assert_eq!(
+            runtime
+                .mcp_encode_key_input("tab-key", "shift+a")
+                .expect("shift+a"),
+            b"A".to_vec()
+        );
+        assert_eq!(
+            runtime
+                .mcp_encode_key_input("tab-key", "alt+中")
+                .expect("alt+中"),
+            vec![0x1b, 0xD6, 0xD0]
+        );
+        assert_eq!(
+            runtime
+                .mcp_encode_key_input("tab-key", "meta+中")
+                .expect("meta+中"),
+            vec![0x1b, 0xD6, 0xD0]
+        );
+
+        // Control/named keys keep their raw VT bytes.
+        assert_eq!(
+            runtime.mcp_encode_key_input("tab-key", "up").expect("up"),
+            b"\x1b[A".to_vec()
+        );
+        assert_eq!(
+            runtime
+                .mcp_encode_key_input("tab-key", "enter")
+                .expect("enter"),
+            b"\r".to_vec()
+        );
+        assert_eq!(
+            runtime
+                .mcp_encode_key_input("tab-key", "ctrl+c")
+                .expect("ctrl+c"),
+            vec![0x03]
+        );
+        assert_eq!(
+            runtime
+                .mcp_encode_key_input("tab-key", "ctrl+alt+c")
+                .expect("ctrl+alt+c"),
+            vec![0x1b, 0x03]
+        );
+
+        // Unmappable single-char text rejects the whole key with a clear error +
+        // status (nothing is sent), including through the public send_key path.
+        let error = runtime
+            .mcp_encode_key_input("tab-key", "😀")
+            .expect_err("emoji cannot be encoded in GBK");
+        assert!(error.message.contains("GBK"), "{}", error.message);
+        assert!(
+            error.message.contains("nothing was sent") || error.message.contains("not sent"),
+            "{}",
+            error.message
+        );
+        assert_eq!(runtime.status_kind, "terminal-input-unmappable");
+        let error = runtime
+            .mcp_send_terminal_key("tab-key", "alt+😀")
+            .expect_err("emoji cannot be encoded in GBK");
+        assert!(error.message.contains("GBK"), "{}", error.message);
+
+        // Shift_JIS single-character text uses Shift_JIS bytes; named keys stay raw.
+        runtime
+            .sessions
+            .get_mut(&key)
+            .expect("session")
+            .set_encoding(yshell_config::Encoding::ShiftJis);
+        assert_eq!(
+            runtime
+                .mcp_encode_key_input("tab-key", "日")
+                .expect("Shift_JIS 日"),
+            vec![0x93, 0xFA]
+        );
+        assert_eq!(
+            runtime
+                .mcp_encode_key_input("tab-key", "語")
+                .expect("Shift_JIS 語"),
+            vec![0x8C, 0xEA]
+        );
+        assert_eq!(
+            runtime
+                .mcp_encode_key_input("tab-key", "shift+日")
+                .expect("shift+日"),
+            vec![0x93, 0xFA]
+        );
+        assert_eq!(
+            runtime.mcp_encode_key_input("tab-key", "up").expect("up"),
+            b"\x1b[A".to_vec()
+        );
     }
 
     #[test]

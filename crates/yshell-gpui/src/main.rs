@@ -173,6 +173,14 @@ fn send_ui_call(worker: &HostWorker, method: &str, args: Value) {
 /// * `SetSplitRatio { split_id, ratio_permille }` (B1): the Host decodes
 ///   `arg_i32` + `arg_f32`, so the ratio must be a JSON float
 ///   (`ratio_permille / 1000.0`), never an integer/string.
+/// * Toolbar and Quick Connect form intents (`DisconnectActiveSession`,
+///   `ReconnectActiveSession`, `SaveActiveConnectionAsSession`,
+///   `SetActiveConnectionEncoding { id }`, `QuickConnectProtocol { protocol }`,
+///   `QuickConnectField { field_id, value }`, `RefreshQuickConnectSerialPorts`,
+///   `QuickConnectFormSubmit`, `QuickConnectSaveSession`) arrive through
+///   `suggested_host_call` and keep JSON string arguments. Settings'
+///   `set_new_page_quick_connect([bool])` arrives as a typed `HostUiCall` with
+///   `HostArg::Bool`, which this function encodes as a JSON boolean.
 ///
 /// Multi-window actions (`NewWindow`, `MoveTabToNewWindow`,
 /// `MoveTabToMainWindow`, window close confirm/cancel) are handled in
@@ -500,6 +508,7 @@ fn session_tree_of_projection(projection: &ShellProjection) -> Vec<SessionTreeRo
             expanded: row.expanded,
             selected: row.selected,
             icon_name: row.icon_name.clone(),
+            session_type: row.session_type.clone(),
         })
         .collect()
 }
@@ -3214,6 +3223,104 @@ mod tests {
         assert!(host_call_for_action(&ShellAction::QuickConnectSubmit).is_none());
     }
 
+    /// Connection toolbar + Quick Connect form/Protocol calls + the settings
+    /// toggle keep their exact Host method names and JSON argument shapes.
+    #[test]
+    fn toolbar_and_quick_connect_form_actions_map_to_host_ui_calls() {
+        let cases: Vec<(ShellAction, &'static str, Value)> = vec![
+            (
+                ShellAction::OpenQuickConnect,
+                "open_quick_connect",
+                json!([]),
+            ),
+            (
+                ShellAction::DisconnectActiveSession,
+                "disconnect_active_session",
+                json!([]),
+            ),
+            (
+                ShellAction::ReconnectActiveSession,
+                "reconnect_active_session",
+                json!([]),
+            ),
+            (
+                ShellAction::SaveActiveConnectionAsSession,
+                "save_active_connection_as_session",
+                json!([]),
+            ),
+            (
+                ShellAction::SetActiveConnectionEncoding {
+                    id: "gbk".to_owned(),
+                },
+                "set_active_connection_encoding",
+                json!(["gbk"]),
+            ),
+            (
+                ShellAction::QuickConnectProtocol {
+                    protocol: "telnet".to_owned(),
+                },
+                "set_quick_connect_protocol",
+                json!(["telnet"]),
+            ),
+            (
+                ShellAction::QuickConnectField {
+                    field_id: "host".to_owned(),
+                    value: "edge-01".to_owned(),
+                },
+                "update_quick_connect_field",
+                json!(["host", "edge-01"]),
+            ),
+            (
+                ShellAction::RefreshQuickConnectSerialPorts,
+                "refresh_quick_connect_serial_ports",
+                json!([]),
+            ),
+            (
+                ShellAction::QuickConnectFormSubmit,
+                "submit_quick_connect_form",
+                json!([]),
+            ),
+            (
+                ShellAction::QuickConnectSaveSession,
+                "save_quick_connect_as_session",
+                json!([]),
+            ),
+            (
+                ShellAction::CloseQuickConnect,
+                "dismiss_quick_connect",
+                json!([]),
+            ),
+        ];
+        for (action, method, args) in cases {
+            let (actual_method, actual_args) =
+                host_call_for_action(&action).expect("action maps to a Host call");
+            assert_eq!(actual_method, method, "{action:?}");
+            assert_eq!(actual_args, args, "{action:?}");
+        }
+        // The view-local focus move never sends anything.
+        assert!(host_call_for_action(&ShellAction::QuickConnectFocus {
+            focus: view::QuickConnectFocus::Submit,
+        })
+        .is_none());
+
+        // Settings → General "Show Quick Connect on new tabs" persists
+        // immediately with a JSON boolean argument.
+        let (method, args) = host_call_for_action(
+            &view::settings_dialog::SettingsEdit::NewPageQuickConnect(true).to_action(),
+        )
+        .expect("settings toggle maps");
+        assert_eq!(method, "set_new_page_quick_connect");
+        assert_eq!(args, json!([true]));
+        assert!(args[0].is_boolean());
+        let (method, args) = host_call_for_action(
+            &view::settings_dialog::SettingsEdit::NewPageQuickConnect(false).to_action(),
+        )
+        .expect("settings toggle maps");
+        assert_eq!(method, "set_new_page_quick_connect");
+        assert_eq!(args, json!([false]));
+        assert!(args[0].is_boolean());
+    }
+
     /// Ordinary string-argument actions still go through the generic
     /// `suggested_host_call` bridge with JSON strings.
     #[test]
@@ -3417,6 +3524,7 @@ mod tests {
             expanded: kind == "folder",
             selected,
             icon_name: String::new(),
+            session_type: String::new(),
         }
     }
 

@@ -47,6 +47,23 @@ pub struct ConnectJobSpec {
     pub interactive_keyboard: bool,
 }
 
+/// Transport parameters for a non-SSH interactive connection (Telnet/serial).
+#[derive(Debug, Clone)]
+pub enum ProtocolConnectSpec {
+    Telnet(yshell_transport::telnet::TelnetConfig),
+    Serial(yshell_transport::serial::SerialConfig),
+}
+
+/// Work item for a background Telnet/serial connect. These run on their own
+/// thread (never on the UI thread and never behind the sequential SSH queue).
+#[derive(Debug, Clone)]
+pub struct ProtocolConnectJobSpec {
+    pub session_key: String,
+    /// When true, success status uses the reconnect wording.
+    pub is_reconnect: bool,
+    pub transport: ProtocolConnectSpec,
+}
+
 /// Messages the worker sends back to the UI thread.
 #[derive(Debug)]
 pub enum ConnectJobMessage {
@@ -80,6 +97,20 @@ pub enum ConnectJobMessage {
         bound_address: Option<String>,
         message: Option<String>,
     },
+    /// A background Telnet/serial connect attempt finished.
+    TransportFinished {
+        session_key: String,
+        is_reconnect: bool,
+        outcome: ProtocolConnectOutcome,
+    },
+}
+
+/// How a Telnet/serial connect job ended.
+#[derive(Debug)]
+pub enum ProtocolConnectOutcome {
+    Succeeded { shell: Box<dyn ShellSession> },
+    Failed { message: String },
+    Cancelled,
 }
 
 /// How a connect job ended.
@@ -150,6 +181,30 @@ impl ConnectJobHandle {
             cancel: cancel.clone(),
         };
         if self.tx.send(job).is_err() {
+            return false;
+        }
+        self.cancels.insert(session_key, cancel);
+        true
+    }
+
+    /// Submits a Telnet/serial connect on a dedicated background thread.
+    /// Returns `false` when the worker thread could not be spawned.
+    pub fn submit_protocol(&mut self, spec: ProtocolConnectJobSpec) -> bool {
+        let session_key = spec.session_key.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let messages = self.messages.clone();
+        let spawned = std::thread::Builder::new()
+            .name("yshell-protocol-connect".to_owned())
+            .spawn(move || {
+                let outcome = run_protocol_connect(&spec, &worker_cancel);
+                let _ = messages.send(ConnectJobMessage::TransportFinished {
+                    session_key: spec.session_key.clone(),
+                    is_reconnect: spec.is_reconnect,
+                    outcome,
+                });
+            });
+        if spawned.is_err() {
             return false;
         }
         self.cancels.insert(session_key, cancel);
@@ -386,6 +441,66 @@ fn run_connect(
             tunnel: None,
         },
         Err(error) => ConnectJobOutcome::Failed { error },
+    }
+}
+
+/// Runs a blocking Telnet/serial connect off the UI thread. Cancellation is
+/// checked before and after the blocking call; a shell that finished after the
+/// user cancelled is disconnected instead of being handed to the Host.
+fn run_protocol_connect(
+    spec: &ProtocolConnectJobSpec,
+    cancel: &Arc<AtomicBool>,
+) -> ProtocolConnectOutcome {
+    if cancel.load(Ordering::SeqCst) {
+        return ProtocolConnectOutcome::Cancelled;
+    }
+    match &spec.transport {
+        ProtocolConnectSpec::Telnet(config) => {
+            match yshell_transport::telnet::TelnetSession::connect(config) {
+                Ok(mut session) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        let _ = session.disconnect();
+                        ProtocolConnectOutcome::Cancelled
+                    } else {
+                        ProtocolConnectOutcome::Succeeded {
+                            shell: Box::new(session),
+                        }
+                    }
+                }
+                Err(error) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        ProtocolConnectOutcome::Cancelled
+                    } else {
+                        ProtocolConnectOutcome::Failed {
+                            message: error.to_string(),
+                        }
+                    }
+                }
+            }
+        }
+        ProtocolConnectSpec::Serial(config) => {
+            match yshell_transport::serial::SerialSession::open(config) {
+                Ok(mut session) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        let _ = session.disconnect();
+                        ProtocolConnectOutcome::Cancelled
+                    } else {
+                        ProtocolConnectOutcome::Succeeded {
+                            shell: Box::new(session),
+                        }
+                    }
+                }
+                Err(error) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        ProtocolConnectOutcome::Cancelled
+                    } else {
+                        ProtocolConnectOutcome::Failed {
+                            message: error.to_string(),
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

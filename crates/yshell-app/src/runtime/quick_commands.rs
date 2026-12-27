@@ -261,8 +261,22 @@ impl AppRuntime {
     /// Whether a Quick Command can run into the focused terminal right now
     /// (a focused terminal session exists and is `connected`).
     pub(crate) fn quick_command_run_enabled(&self) -> bool {
-        self.focus_terminal_runtime()
+        self.quick_command_session()
             .is_some_and(|session| session.state == yshell_core::SessionState::Connected)
+    }
+
+    /// The focused terminal session unless its tab is showing a fallback local
+    /// shell after a dropped remote connection. A fallback shell must never
+    /// receive Quick Command input: it stands for a disconnected remote tab.
+    fn quick_command_session(&self) -> Option<&crate::session_runtime::SessionRuntime> {
+        let session = self.focus_terminal_runtime()?;
+        let session_key = session.session_id().as_str();
+        let fallback = self
+            .tabs
+            .iter()
+            .find(|tab| tab.session_id() == Some(session_key))
+            .is_some_and(|tab| tab.local_shell_fallback);
+        (!fallback).then_some(session)
     }
 
     /// Replaces the projected editor with an inline error and keeps it open.
@@ -1258,7 +1272,8 @@ impl AppRuntime {
             );
             return self.projection();
         };
-        if session.state != yshell_core::SessionState::Connected {
+        let is_local_shell_fallback = self.quick_command_session().is_none();
+        if is_local_shell_fallback || session.state != yshell_core::SessionState::Connected {
             self.set_status_kind(
                 "quick-command-terminal-not-connected",
                 format!(

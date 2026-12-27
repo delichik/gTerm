@@ -23,6 +23,7 @@ mod auth;
 mod clipboard;
 mod connection;
 mod editor;
+mod encoding_support;
 mod folder_editor;
 mod keys;
 mod local_pane;
@@ -33,6 +34,7 @@ mod menus;
 mod mode_switch;
 mod panels;
 mod projection;
+mod protocol_connect;
 mod proxies;
 mod quick_commands;
 mod quick_connect;
@@ -69,6 +71,7 @@ pub(crate) use connection::PendingHostKeyPrompt;
 #[cfg(test)]
 pub(crate) use connection::PendingPasswordAuthMethod;
 pub(crate) use connection::PendingPasswordPrompt;
+pub(crate) use encoding_support::SessionCodec;
 pub(crate) use local_pane::local_crumbs_for;
 pub(crate) use local_pane::LocalPaneState;
 pub(crate) use projection::local_path_separator;
@@ -79,7 +82,6 @@ pub use sessions::SessionTreeRow;
 pub(crate) use sessions::SAVED_SESSIONS_FOLDER_ID;
 pub(crate) use sessions::SAVED_SESSIONS_FOLDER_NAME;
 pub use sessions_manager::SavedSessionStatusRow;
-pub(crate) use sessions_manager::{ConnectAllBatch, ConnectAllFailure};
 pub(crate) use sftp::join_remote_path;
 pub(crate) use sftp::normalize_remote_path;
 #[cfg(test)]
@@ -130,6 +132,10 @@ pub(crate) use editor::EditorSection;
 pub(crate) use editor::SessionEditorDraft;
 // --- session-editor：波 2-B 新增的编辑器数据类型 ---------------------------
 pub(crate) use editor::{
+    EditorEncodingOptionData, EditorSessionTypeOptionData, EditorSshAlgorithmOptionData,
+    EditorSshAlgorithmRowData,
+};
+pub(crate) use editor::{
     EditorInheritSourceData, EditorLoginStepDialog, EditorLoginStepRowData, EditorTunnelDialog,
     EditorTunnelRowData, LoginScriptRun,
 };
@@ -151,6 +157,7 @@ pub(crate) use proxies::ProxyTestMessage;
 pub(crate) use quick_commands::QuickCommandsState;
 pub use quick_commands::{QuickCommandGroupData, QuickCommandRowData};
 pub use quick_connect::QuickConnectRowData;
+pub(crate) use quick_connect::{QuickConnectDraft, QuickConnectFieldData};
 // N5：外观/文件夹默认值（session_runtime、bootstrap、projection 消费）。
 pub(crate) use theme::TerminalAppearance;
 pub(crate) use theme::{SettingsAppearanceDraft, SettingsAppearanceStatus, ThemeEditorDraft};
@@ -273,9 +280,6 @@ impl AppRuntime {
             collapsed_saved_folders: BTreeSet::new(),
             recent_session_ids: Vec::new(),
             session_search_query: String::new(),
-            connect_all_batch: None,
-            connect_all_failures: BTreeMap::new(),
-            connect_all_sequence: 0,
             sftp_visible: true,
             tunnels_visible: true,
             commands_visible: true,
@@ -384,6 +388,7 @@ impl AppRuntime {
             last_logging_directory: None,
             pending_quick_connect_targets: BTreeMap::new(),
             quick_connect_next_refresh_at: None,
+            quick_connect_drafts: BTreeMap::new(),
             quick_commands: QuickCommandsState::default(),
             recent_saved_usage: Vec::new(),
             private_keys_modal_visible: false,
@@ -669,19 +674,6 @@ pub struct AppRuntime {
     pub(crate) collapsed_saved_folders: BTreeSet<String>,
     pub(crate) recent_session_ids: Vec<String>,
     pub(crate) session_search_query: String,
-    /// Sessions Manager: scope label + target profile ids of the most recent
-    /// Connect All batch. `connect_all_summary_text` is derived live from the
-    /// per-session status rows over these targets (never a frozen snapshot).
-    pub(crate) connect_all_batch: Option<ConnectAllBatch>,
-    /// Sessions Manager: submission-time Connect All failures that have no
-    /// settled runtime state yet, keyed by saved-session profile id (state id
-    /// and an honest reason; cleared per target when a batch runs or the session is
-    /// opened manually).
-    pub(crate) connect_all_failures: BTreeMap<String, ConnectAllFailure>,
-    /// Sessions Manager: monotonic Connect All batch counter (incremented for
-    /// every batch). Lets the Shell resolve its Connect All pending guard even
-    /// when a repeated batch produces the identical summary / status text.
-    pub(crate) connect_all_sequence: i32,
     pub(crate) sftp_visible: bool,
     pub(crate) tunnels_visible: bool,
     pub(crate) commands_visible: bool,
@@ -845,6 +837,9 @@ pub struct AppRuntime {
     pub(crate) last_logging_directory: Option<PathBuf>,
     /// N2：QC 直连的挂起目标（session key → canonical），连接成功后落历史。
     pub(crate) pending_quick_connect_targets: BTreeMap<String, String>,
+    /// Per-tab Quick Connect form draft (protocol + field values). Missing
+    /// entries are initialised lazily with protocol defaults.
+    pub(crate) quick_connect_drafts: BTreeMap<String, QuickConnectDraft>,
     /// N2："最近使用"相对时间的下一次刷新时刻（epoch 秒；None = 尚未排期）。
     /// Legacy Slint Shell tick bookkeeping (the Slint Shell is not compiled).
     #[allow(dead_code)]
@@ -1228,6 +1223,11 @@ impl AppRuntime {
             .poll_session_output(session_key)
             .is_ok_and(|outcome| outcome.output_changed || outcome.state_changed);
         let Some(existing) = self.sessions.get(session_key) else {
+            // The poll already returned the tab to a fallback local shell and
+            // released the dead remote runtime; keep the repaint signal.
+            if poll_changed {
+                self.mark_ui_dirty();
+            }
             return;
         };
         let reason = existing
@@ -1243,12 +1243,21 @@ impl AppRuntime {
             if poll_changed {
                 self.mark_ui_dirty();
             }
+            // A clean exit still leaves a remote terminal without a live shell;
+            // return it to a local shell instead of keeping a dead remote tab.
+            let _ = self.fallback_terminal_tab_after_failed_attempt(session_key, None);
             return;
         }
         if existing.state == yshell_core::SessionState::Failed && existing.shell_session.is_none() {
+            let fallback_reason = existing.connection_error.trim().to_owned();
+            let fallback_reason = (!fallback_reason.is_empty()).then_some(fallback_reason);
             if poll_changed {
                 self.mark_ui_dirty();
             }
+            let _ = self.fallback_terminal_tab_after_failed_attempt(
+                session_key,
+                fallback_reason.as_deref(),
+            );
             return;
         }
         let error_text = reason.unwrap_or_else(|| {
@@ -1275,6 +1284,7 @@ impl AppRuntime {
             session_key.to_owned(),
             String::new(),
         );
+        let _ = self.fallback_terminal_tab_after_failed_attempt(session_key, Some(&error_text));
         self.mark_ui_dirty();
     }
 

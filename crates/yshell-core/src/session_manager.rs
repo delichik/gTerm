@@ -66,13 +66,35 @@ impl SessionManager {
         if let Some(handle) = self.sessions.get_mut(&session_id) {
             handle.set_active_tab(Some(tab_id.clone()));
         }
-        self.tabs
-            .entry(tab_id.clone())
-            .or_insert_with(|| ManagedTab {
-                id: tab_id.clone(),
-                session_id: session_id.clone(),
-                layout: WorkspaceLayout::new(),
-            });
+        match self.tabs.get_mut(&tab_id) {
+            Some(tab) => {
+                // A live tab can be rebound to a fresh session when the Host
+                // reuses it for reconnect / failed-attempt fallback. The old
+                // `or_insert` kept the stale session id and the later
+                // `CloseSession` for the released runtime then deleted the
+                // new binding too.
+                if tab.session_id != session_id {
+                    let old_session_id = std::mem::replace(&mut tab.session_id, session_id.clone());
+                    if let Some(old) = self.sessions.get_mut(&old_session_id) {
+                        if old.active_tab() == Some(&tab_id) {
+                            old.set_active_tab(None);
+                            old.set_state(SessionState::Disconnected);
+                        }
+                    }
+                    tab.layout = WorkspaceLayout::new();
+                }
+            }
+            None => {
+                self.tabs.insert(
+                    tab_id.clone(),
+                    ManagedTab {
+                        id: tab_id.clone(),
+                        session_id: session_id.clone(),
+                        layout: WorkspaceLayout::new(),
+                    },
+                );
+            }
+        }
         self.active_tab = Some(tab_id.clone());
         SessionEvent::TabOpened { tab_id, session_id }
     }
@@ -196,6 +218,39 @@ mod tests {
         assert_eq!(
             manager.get(&session_id).map(SessionHandle::state),
             Some(SessionState::Disconnected)
+        );
+    }
+
+    #[test]
+    fn reopening_a_tab_rebinds_it_to_the_new_session() {
+        let mut manager = SessionManager::new();
+        let tab_id = TabId::new("tab-shared");
+        let old_session = SessionId::new("session-old");
+        let new_session = SessionId::new("session-new");
+
+        manager.open_tab(tab_id.clone(), old_session.clone());
+        manager.set_state(&old_session, SessionState::Connected);
+        manager.open_tab(tab_id.clone(), new_session.clone());
+
+        assert_eq!(manager.tab_len(), 1, "the same tab is not duplicated");
+        let tab = manager.tab(&tab_id).expect("tab exists");
+        assert_eq!(tab.session_id(), &new_session);
+        assert_eq!(
+            manager
+                .get(&new_session)
+                .and_then(|handle| handle.active_tab()),
+            Some(&tab_id)
+        );
+        assert_eq!(
+            manager
+                .get(&old_session)
+                .and_then(|handle| handle.active_tab()),
+            None
+        );
+        assert_eq!(
+            manager.get(&old_session).map(SessionHandle::state),
+            Some(SessionState::Disconnected),
+            "the superseded session no longer owns the tab"
         );
     }
 }

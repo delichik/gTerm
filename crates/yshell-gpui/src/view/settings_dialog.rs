@@ -569,13 +569,16 @@ pub enum SaveOutcome {
 /// Host-projected settings values (Phase 4 v1 + Phase 5 MCP/Advanced). Filled
 /// from the real Host fields of `ShellProjection`; nothing here is invented by
 /// the Shell.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SettingsView {
     pub loaded: bool,
 
     // General.
     pub confirm_close_session: bool,
     pub confirm_quit_app: bool,
+    /// Host `new_page_quick_connect` (`[ui] new_page_quick_connect`, default
+    /// true): new pages show Quick Connect over their local shell when on.
+    pub new_page_quick_connect: bool,
     pub debug_logging_enabled: bool,
     /// Absolute debug-log directory projected by the Host
     /// (`settings_debug_log_dir_text`), shown read-only on the Advanced tab.
@@ -653,6 +656,67 @@ pub struct SettingsView {
     pub mcp_host_config_text: String,
 }
 
+impl Default for SettingsView {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            confirm_close_session: false,
+            confirm_quit_app: false,
+            new_page_quick_connect: true,
+            debug_logging_enabled: false,
+            debug_log_dir_text: String::new(),
+            language_text: String::new(),
+            appearance_mode_index: 0,
+            accent_index: 0,
+            accent_light_swatches: Vec::new(),
+            accent_dark_swatches: Vec::new(),
+            font_family_text: String::new(),
+            font_options: Vec::new(),
+            font_index: 0,
+            font_size_text: String::new(),
+            backup_font_text: String::new(),
+            appearance_status_text: String::new(),
+            preview: None,
+            preview_background: [0, 0, 0],
+            reduce_motion: false,
+            middle_click_index: 0,
+            right_click_index: 0,
+            multi_line_paste_index: 0,
+            auto_copy: false,
+            wide_line_mode_index: 0,
+            scrollback_lines_text: String::new(),
+            scrollback_max_cells_text: String::new(),
+            sftp_show_hidden: false,
+            sftp_show_local_directory: false,
+            sftp_download_directory_text: String::new(),
+            sftp_conflict_index: 0,
+            sftp_editor_options: Vec::new(),
+            sftp_editor_index: 0,
+            sftp_editor_custom_visible: false,
+            sftp_editor_path_text: String::new(),
+            sftp_status_kind_text: String::new(),
+            sftp_status_text: String::new(),
+            master_password_set: false,
+            master_password_locked: false,
+            master_password_status_text: String::new(),
+            known_hosts_count: 0,
+            private_keys_count: 0,
+            proxies_count: 0,
+            resident_in_tray: false,
+            mcp_enabled: false,
+            mcp_port_text: String::new(),
+            mcp_listen_lan: false,
+            mcp_api_key_text: String::new(),
+            mcp_view_user_connections: false,
+            mcp_control_user_connections: false,
+            mcp_auto_approve_control: false,
+            mcp_status_text: String::new(),
+            mcp_boundaries_text: String::new(),
+            mcp_host_config_text: String::new(),
+        }
+    }
+}
+
 impl std::fmt::Debug for SettingsView {
     /// Manual `Debug` so the projected MCP API key can never leak into a log
     /// line or a panic message.
@@ -661,6 +725,7 @@ impl std::fmt::Debug for SettingsView {
             .field("loaded", &self.loaded)
             .field("confirm_close_session", &self.confirm_close_session)
             .field("confirm_quit_app", &self.confirm_quit_app)
+            .field("new_page_quick_connect", &self.new_page_quick_connect)
             .field("debug_logging_enabled", &self.debug_logging_enabled)
             .field("debug_log_dir_text", &self.debug_log_dir_text)
             .field("language_text", &self.language_text)
@@ -755,6 +820,7 @@ impl SettingsView {
             loaded: true,
             confirm_close_session: projection.settings_confirm_close_session,
             confirm_quit_app: projection.settings_confirm_quit_app,
+            new_page_quick_connect: projection.new_page_quick_connect,
             debug_logging_enabled: projection.settings_debug_logging_enabled,
             debug_log_dir_text: projection.settings_debug_log_dir_text.clone(),
             language_text: projection.settings_language_text.clone(),
@@ -992,6 +1058,9 @@ pub fn master_password_actions(view: &SettingsView) -> Vec<MasterPasswordAction>
 pub enum SettingsEdit {
     ConfirmCloseSession(bool),
     ConfirmQuitApp(bool),
+    /// `set_new_page_quick_connect([bool])`: immediate Host persist of
+    /// `[ui] new_page_quick_connect`; not part of the Save draft.
+    NewPageQuickConnect(bool),
     DebugLogging(bool),
     /// `set_ui_language([value])`: immediate Host persist of the interface
     /// language preference (`system` / `zh-CN` / `en-US`); not part of Save.
@@ -1081,6 +1150,9 @@ impl SettingsEdit {
                 ("set_confirm_close_session", vec![Bool(*value)])
             }
             SettingsEdit::ConfirmQuitApp(value) => ("set_confirm_quit_app", vec![Bool(*value)]),
+            SettingsEdit::NewPageQuickConnect(value) => {
+                ("set_new_page_quick_connect", vec![Bool(*value)])
+            }
             SettingsEdit::DebugLogging(value) => ("set_debug_logging", vec![Bool(*value)]),
             SettingsEdit::SetLanguage(index) => (
                 "set_ui_language",
@@ -1427,6 +1499,7 @@ pub enum SettingsFocus {
     // General
     ConfirmClose,
     ConfirmQuit,
+    NewPageQuickConnect,
     DebugLogging,
     Language,
     // Appearance
@@ -1492,7 +1565,13 @@ fn settings_focus_stops(dialog: &SettingsDialogState, view: &SettingsView) -> Ve
     let mut stops: Vec<SettingsFocus> = Vec::new();
     match dialog.tab {
         SettingsTab::General => {
-            stops.extend([ConfirmClose, ConfirmQuit, DebugLogging, Language]);
+            stops.extend([
+                ConfirmClose,
+                ConfirmQuit,
+                NewPageQuickConnect,
+                DebugLogging,
+                Language,
+            ]);
         }
         SettingsTab::Appearance => {
             stops.push(AppearanceMode);
@@ -4322,6 +4401,11 @@ impl ShellView {
                 window,
                 cx,
             ),
+            F::NewPageQuickConnect => self.apply_settings_edit(
+                SettingsEdit::NewPageQuickConnect(!view.new_page_quick_connect),
+                window,
+                cx,
+            ),
             F::DebugLogging => self.apply_settings_edit(
                 SettingsEdit::DebugLogging(!view.debug_logging_enabled),
                 window,
@@ -5852,6 +5936,7 @@ impl ShellView {
     ) -> Div {
         let confirm_close = view.confirm_close_session;
         let confirm_quit = view.confirm_quit_app;
+        let new_page_quick_connect = view.new_page_quick_connect;
         let debug_logging = view.debug_logging_enabled;
         let language_selected = language::preference_index(&view.language_text);
 
@@ -5885,6 +5970,24 @@ impl ShellView {
             cx,
             move |this, window, cx| {
                 this.apply_settings_edit(SettingsEdit::ConfirmQuitApp(!confirm_quit), window, cx);
+            },
+        ));
+        group = group.child(settings_divider(theme));
+        group = group.child(Self::settings_toggle_row(
+            "settings-new-page-quick-connect",
+            "Show Quick Connect on new pages",
+            "Show the Quick Connect overlay when a new page opens.",
+            new_page_quick_connect,
+            SettingsFocus::NewPageQuickConnect,
+            focus,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.apply_settings_edit(
+                    SettingsEdit::NewPageQuickConnect(!new_page_quick_connect),
+                    window,
+                    cx,
+                );
             },
         ));
         group = group.child(settings_divider(theme));
@@ -7848,6 +7951,7 @@ mod tests {
         let mut p = ShellProjection::default();
         p.settings_confirm_close_session = true;
         p.settings_confirm_quit_app = false;
+        p.new_page_quick_connect = false;
         p.settings_debug_logging_enabled = true;
         p.settings_debug_log_dir_text =
             "C:\\Users\\tester\\AppData\\Roaming\\yshell\\logs".to_owned();
@@ -7997,6 +8101,7 @@ mod tests {
         // General.
         assert!(view.confirm_close_session);
         assert!(!view.confirm_quit_app);
+        assert!(!view.new_page_quick_connect);
         assert!(view.debug_logging_enabled);
         assert_eq!(
             view.debug_log_dir_text,
@@ -8102,6 +8207,50 @@ mod tests {
                 method: "set_resident_in_tray",
                 args: vec![HostArg::Bool(false)],
             }
+        );
+    }
+
+    #[test]
+    fn new_page_quick_connect_defaults_on_and_dispatches_set_new_page_quick_connect() {
+        // GPUI initial default is on, and the JSON projection default is on.
+        assert!(SettingsView::default().new_page_quick_connect);
+        let default_projection =
+            ShellProjection::from_value(serde_json::json!({})).expect("empty projection");
+        assert!(default_projection.new_page_quick_connect);
+        assert!(SettingsView::from_projection(&default_projection).new_page_quick_connect);
+
+        // A projected false turns only this switch off.
+        let mut projection = ShellProjection::from_value(serde_json::json!({
+            "new_page_quick_connect": false
+        }))
+        .expect("projection");
+        assert!(!projection.new_page_quick_connect);
+        let view = SettingsView::from_projection(&projection);
+        assert!(!view.new_page_quick_connect);
+        assert!(!view.confirm_close_session && !view.mcp_enabled);
+        projection.new_page_quick_connect = true;
+        assert!(SettingsView::from_projection(&projection).new_page_quick_connect);
+
+        // Clicking / Enter on the toggle emits a JSON bool setter immediately
+        // (not part of the Save draft, mirroring resident_in_tray).
+        assert_eq!(
+            SettingsEdit::NewPageQuickConnect(true).to_action(),
+            ShellAction::HostUiCall {
+                method: "set_new_page_quick_connect",
+                args: vec![HostArg::Bool(true)],
+            }
+        );
+        assert_eq!(
+            SettingsEdit::NewPageQuickConnect(false).to_action(),
+            ShellAction::HostUiCall {
+                method: "set_new_page_quick_connect",
+                args: vec![HostArg::Bool(false)],
+            }
+        );
+        // The setter is not the draft Save action.
+        assert_ne!(
+            SettingsEdit::NewPageQuickConnect(true),
+            SettingsEdit::SaveAll
         );
     }
 
@@ -9311,12 +9460,13 @@ mod tests {
         );
         assert_eq!(dialog.tab, SettingsTab::General);
         // Tab enters the first visual stop (Confirm before closing tabs), not
-        // the language control; three more Tabs reach the language control.
+        // the language control; four more Tabs reach the language control.
         assert_eq!(dialog.focus, Some(SettingsFocus::ConfirmClose));
         assert!(!dialog.language_focus);
         assert!(!dialog.appearance_styles_focus);
         for expected in [
             SettingsFocus::ConfirmQuit,
+            SettingsFocus::NewPageQuickConnect,
             SettingsFocus::DebugLogging,
             SettingsFocus::Language,
         ] {
@@ -10234,6 +10384,7 @@ mod tests {
             vec![
                 ConfirmClose,
                 ConfirmQuit,
+                NewPageQuickConnect,
                 DebugLogging,
                 Language,
                 Close,
@@ -10457,7 +10608,7 @@ mod tests {
         assert_eq!(dialog.focus, None);
         // Forward walks General → … → Save → first (ConfirmClose) and wraps.
         let mut seen = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..7 {
             dialog.focus_step(true);
             seen.push(dialog.focus);
         }
@@ -10466,6 +10617,7 @@ mod tests {
             vec![
                 Some(ConfirmClose),
                 Some(ConfirmQuit),
+                Some(NewPageQuickConnect),
                 Some(DebugLogging),
                 Some(Language),
                 Some(Close),
@@ -11035,11 +11187,12 @@ mod appearance_font_reduce_motion_tests {
         assert!(!dialog.language_focus);
 
         // Tab walks the General stops in visual order: Confirm close tabs →
-        // Confirm quit → Debug logging → Language; arrows move only the
-        // language highlight.
+        // Confirm quit → New page Quick Connect → Debug logging → Language;
+        // arrows move only the language highlight.
         for expected in [
             SettingsFocus::ConfirmClose,
             SettingsFocus::ConfirmQuit,
+            SettingsFocus::NewPageQuickConnect,
             SettingsFocus::DebugLogging,
             SettingsFocus::Language,
         ] {

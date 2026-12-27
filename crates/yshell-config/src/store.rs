@@ -692,7 +692,7 @@ target = "not a host"
 
     #[test]
     fn migrates_legacy_inline_folders_and_keys_to_files() {
-        use crate::schema::{FolderProfile, KeyProfile, SessionProfile};
+        use crate::schema::{Encoding, FolderProfile, KeyProfile, SessionProfile, SessionType};
 
         let temp = tempfile::tempdir().expect("tempdir");
         let store = ConfigStore::new(temp.path());
@@ -730,6 +730,12 @@ secret_ref = "local://yshell/keys/key-1/material"
             outcome.document.folders[0].sessions[0].host,
             "web.example.test"
         );
+        let migrated_session = &outcome.document.folders[0].sessions[0];
+        assert_eq!(migrated_session.session_type, SessionType::Ssh);
+        assert_eq!(migrated_session.encoding, Encoding::default());
+        assert!(migrated_session.telnet.is_none());
+        assert!(migrated_session.serial.is_none());
+        assert!(migrated_session.algorithms.is_none());
         assert_eq!(outcome.document.keys.len(), 1);
         assert_eq!(outcome.document.keys[0].label, "Work");
         assert!(temp.path().join("sessions/Prod/web.toml").exists());
@@ -745,6 +751,14 @@ secret_ref = "local://yshell/keys/key-1/material"
         // Second load uses the file trees, not inline TOML.
         let reloaded = store.load_or_recover().expect("reload");
         assert_eq!(reloaded.document.folders[0].sessions[0].id, "saved-web");
+        assert_eq!(
+            reloaded.document.folders[0].sessions[0].session_type,
+            SessionType::Ssh
+        );
+        assert_eq!(
+            reloaded.document.folders[0].sessions[0].encoding,
+            Encoding::default()
+        );
         assert_eq!(reloaded.document.keys[0].id, "key-1");
 
         // Sanity: helpers still construct the expected types.
@@ -884,5 +898,58 @@ auth_profile_id = "auth-web"
             reloaded.document.quick_connect.history,
             outcome.document.quick_connect.history
         );
+    }
+
+    #[test]
+    fn new_session_types_and_ui_flag_persist_through_store() {
+        use crate::schema::{
+            SerialParity, SerialProfile, SessionProfile, SessionType, TelnetLocalEcho,
+            TelnetProfile,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::new(temp.path());
+        let mut folder = FolderProfile::new("folder-proto", "Protocols");
+        let mut telnet =
+            SessionProfile::new_telnet("telnet-1", "Router", "router.example.test", 2323);
+        telnet.telnet = Some(TelnetProfile {
+            local_echo: TelnetLocalEcho::Disabled,
+        });
+        let serial = SessionProfile::new_serial(
+            "serial-1",
+            "Console",
+            SerialProfile {
+                port: "COM7".to_owned(),
+                baud_rate: 57_600,
+                data_bits: 7,
+                parity: SerialParity::Even,
+                ..SerialProfile::default()
+            },
+        );
+        folder.sessions.push(telnet.clone());
+        folder.sessions.push(serial.clone());
+        let mut document = ConfigDocument::default();
+        document.ui.new_page_quick_connect = false;
+        document.folders.push(folder);
+
+        store.save_all(&document).expect("save all");
+        let outcome = store.load_or_recover().expect("load");
+        assert!(outcome.recovered_from_backup.is_none());
+        assert!(!outcome.document.ui.new_page_quick_connect);
+        assert_eq!(outcome.document.folders.len(), 1);
+        let loaded_telnet = outcome.document.folders[0]
+            .sessions
+            .iter()
+            .find(|session| session.id == "telnet-1")
+            .expect("telnet session");
+        let loaded_serial = outcome.document.folders[0]
+            .sessions
+            .iter()
+            .find(|session| session.id == "serial-1")
+            .expect("serial session");
+        assert_eq!(loaded_telnet, &telnet);
+        assert_eq!(loaded_telnet.session_type, SessionType::Telnet);
+        assert_eq!(loaded_serial, &serial);
+        assert_eq!(loaded_serial.session_type, SessionType::Serial);
     }
 }

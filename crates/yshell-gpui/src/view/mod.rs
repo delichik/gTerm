@@ -23,6 +23,7 @@ pub mod panel_drag;
 pub mod private_keys_dialog;
 pub mod proxies_dialog;
 pub mod quick_commands;
+pub mod serial_advanced;
 pub mod session_editor;
 pub mod session_tree;
 pub mod sessions_manager;

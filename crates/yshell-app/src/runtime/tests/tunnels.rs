@@ -205,20 +205,17 @@ fn tunnels_report_an_honest_unavailable_boundary_without_a_session_worker() {
     assert!(!projection.tunnel_rows[0].can_start);
     assert!(!projection.tunnel_rows[0].can_stop);
 
-    // Disconnected session: start refuses with a connect-first hint instead of
-    // claiming provisioning; the row is still Idle with no dead controls.
+    // Disconnected remote terminal: the tab falls back to a local shell in
+    // place, which owns no tunnels. The old remote runtime/controller is
+    // recycled, so starting the old tunnel is honestly refused and no stale
+    // tunnel rows remain.
     runtime
         .disconnect_session_by_key(&session_key)
         .expect("disconnect active session");
+    assert!(!runtime.sessions.contains_key(&session_key));
     let projection = runtime.start_tunnel(&tunnel_id);
-    assert_eq!(projection.status_kind, "tunnel-connect-first");
-    assert!(projection
-        .status_text
-        .contains("Connect the session before starting tunnel"));
-    assert_eq!(projection.tunnel_rows.len(), 1);
-    assert_eq!(projection.tunnel_rows[0].status_id, "idle");
-    assert!(!projection.tunnel_rows[0].can_start);
-    assert!(!projection.tunnel_rows[0].can_stop);
+    assert_eq!(projection.status_kind, "tunnel-unknown");
+    assert!(projection.tunnel_rows.is_empty());
 }
 
 #[test]

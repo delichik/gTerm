@@ -281,6 +281,10 @@ pub struct WireSshConfig {
     pub pty: WirePty,
     pub tunnels: Vec<WireTunnel>,
     pub connect_timeout_ms: u64,
+    /// Ordered per-category SSH algorithm allowlists. Defaults to the modern
+    /// policy when absent, so older Host/worker messages keep decoding.
+    #[serde(default)]
+    pub algorithms: yshell_ssh::SshAlgorithmPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,6 +435,7 @@ impl From<&SshConnectionConfig> for WireSshConfig {
                 .collect(),
             connect_timeout_ms: u64::try_from(config.connect_timeout.as_millis())
                 .unwrap_or(u64::MAX),
+            algorithms: config.algorithms.clone(),
         }
     }
 }
@@ -562,6 +567,7 @@ impl WireSshConfig {
             })
             .collect();
         config.connect_timeout = Duration::from_millis(self.connect_timeout_ms);
+        config.algorithms = self.algorithms;
         config
     }
 }
@@ -2489,6 +2495,167 @@ mod tests {
         assert_eq!(back.port, 22);
         assert_eq!(back.pty.size.columns, 120);
         assert_eq!(back.username(), "u");
+        assert_eq!(back.algorithms, yshell_ssh::SshAlgorithmPolicy::default());
+    }
+
+    /// Non-default allowlists (custom order, explicit legacy choices) must
+    /// survive `WireSshConfig` -> JSON -> `into_ssh`, both on the bare wire
+    /// struct and inside the real `HostToWorker::Connect` message that the
+    /// out-of-process SessionWorker receives.
+    #[test]
+    fn wire_ssh_config_roundtrips_custom_algorithm_policy() {
+        let policy = yshell_ssh::SshAlgorithmPolicy {
+            kex: vec![
+                "diffie-hellman-group14-sha1".to_owned(),
+                "curve25519-sha256".to_owned(),
+            ],
+            host_key: vec!["ssh-rsa".to_owned(), "ssh-ed25519".to_owned()],
+            cipher: vec!["aes256-cbc".to_owned(), "aes128-ctr".to_owned()],
+            mac: vec!["hmac-sha1".to_owned(), "hmac-sha2-256".to_owned()],
+            compression: vec!["zlib@openssh.com".to_owned(), "none".to_owned()],
+        };
+        assert_ne!(policy, yshell_ssh::SshAlgorithmPolicy::default());
+        let mut config = SshConnectionConfig::new(
+            "example.com",
+            22,
+            AuthMethod::Password {
+                username: "u".into(),
+                password: "p".into(),
+            },
+        );
+        config.algorithms = policy.clone();
+
+        // `From<&SshConnectionConfig>` copies the policy.
+        let wire = WireSshConfig::from(&config);
+        assert_eq!(wire.algorithms, policy);
+
+        // Bare wire struct round-trips through JSON with the same order and
+        // explicit legacy names.
+        let encoded_wire = serde_json::to_string(&wire).expect("encode wire config");
+        let decoded_wire: WireSshConfig =
+            serde_json::from_str(&encoded_wire).expect("decode wire config");
+        assert_eq!(decoded_wire.algorithms, policy);
+        assert_eq!(decoded_wire.into_ssh().algorithms, policy);
+
+        // The full Connect message the Host actually writes to the worker.
+        let connect = HostToWorker::Connect {
+            config: Box::new(wire),
+            open_shell: true,
+            interactive_keyboard: false,
+        };
+        let encoded = serde_json::to_string(&connect).expect("encode Connect");
+        let decoded: HostToWorker = serde_json::from_str(&encoded).expect("decode Connect");
+        let HostToWorker::Connect { config, .. } = decoded else {
+            panic!("expected a Connect message");
+        };
+        assert_eq!(config.algorithms, policy);
+        let back = config.into_ssh();
+        assert_eq!(back.algorithms, policy);
+    }
+
+    /// Old Host/worker JSON without `algorithms` must decode to the modern
+    /// default policy, never to an empty or partial allowlist.
+    #[test]
+    fn wire_ssh_config_without_algorithms_uses_modern_defaults() {
+        let mut config = SshConnectionConfig::new(
+            "example.com",
+            22,
+            AuthMethod::Agent {
+                username: "u".into(),
+            },
+        );
+        config.algorithms = yshell_ssh::SshAlgorithmPolicy {
+            kex: vec!["diffie-hellman-group14-sha1".to_owned()],
+            ..yshell_ssh::SshAlgorithmPolicy::default()
+        };
+
+        // Legacy bare WireSshConfig JSON.
+        let mut value = serde_json::to_value(WireSshConfig::from(&config))
+            .expect("encode wire config as value");
+        let removed = value
+            .as_object_mut()
+            .expect("wire config object")
+            .remove("algorithms");
+        assert!(
+            removed.is_some(),
+            "algorithms must be serialized on the wire"
+        );
+        let legacy: WireSshConfig =
+            serde_json::from_value(value).expect("decode legacy wire config");
+        assert_eq!(legacy.algorithms, yshell_ssh::SshAlgorithmPolicy::default());
+        assert_eq!(
+            legacy.into_ssh().algorithms,
+            yshell_ssh::SshAlgorithmPolicy::default()
+        );
+
+        // Legacy Connect message: `config` exists but has no `algorithms`.
+        let connect = HostToWorker::Connect {
+            config: Box::new(WireSshConfig::from(&config)),
+            open_shell: true,
+            interactive_keyboard: false,
+        };
+        let mut value = serde_json::to_value(&connect).expect("encode Connect as value");
+        let config_value = value
+            .get_mut("config")
+            .and_then(|config| config.as_object_mut())
+            .expect("Connect config object");
+        assert!(
+            config_value.remove("algorithms").is_some(),
+            "Connect must carry algorithms"
+        );
+        let legacy_connect: HostToWorker =
+            serde_json::from_value(value).expect("decode legacy Connect");
+        let HostToWorker::Connect { config, .. } = legacy_connect else {
+            panic!("expected a Connect message");
+        };
+        assert_eq!(config.algorithms, yshell_ssh::SshAlgorithmPolicy::default());
+        let back = config.into_ssh();
+        assert_eq!(back.algorithms, yshell_ssh::SshAlgorithmPolicy::default());
+        assert!(back
+            .algorithms
+            .host_key
+            .iter()
+            .any(|name| name == "ssh-ed25519"));
+        assert!(!back
+            .algorithms
+            .host_key
+            .iter()
+            .any(|name| name == "ssh-rsa"));
+    }
+
+    /// An explicit empty allowlist is a real user choice (later rejected by
+    /// connection validation); the wire conversion must not replace it with
+    /// the default just because the field happens to be empty.
+    #[test]
+    fn wire_ssh_config_keeps_explicit_empty_algorithm_lists() {
+        let defaults = yshell_ssh::SshAlgorithmPolicy::default();
+        let mut policy = defaults.clone();
+        policy.kex.clear();
+        policy.compression.clear();
+        let mut config = SshConnectionConfig::new(
+            "example.com",
+            22,
+            AuthMethod::Agent {
+                username: "u".into(),
+            },
+        );
+        config.algorithms = policy.clone();
+
+        let encoded = serde_json::to_string(&WireSshConfig::from(&config))
+            .expect("encode empty-list wire config");
+        let decoded: WireSshConfig =
+            serde_json::from_str(&encoded).expect("decode empty-list wire config");
+        assert_eq!(decoded.algorithms, policy);
+        assert!(decoded.algorithms.kex.is_empty());
+        assert!(decoded.algorithms.compression.is_empty());
+        assert_eq!(
+            decoded.into_ssh().algorithms,
+            yshell_ssh::SshAlgorithmPolicy {
+                kex: Vec::new(),
+                compression: Vec::new(),
+                ..defaults
+            }
+        );
     }
 
     /// 回归：未知主机密钥跨进程传回 Host 时必须还带着指纹，否则 runtime

@@ -1,25 +1,31 @@
 //! Runtime-owned session state for one live or pending shell session.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use yshell_config::{LoggingProfile, QuickConnectTarget, SessionProfile, TerminalProfile};
+use yshell_config::{
+    Encoding, LoggingProfile, QuickConnectTarget, SerialNewline, SerialProfile, SessionProfile,
+    SessionType, TelnetLocalEcho, TelnetProfile, TerminalProfile,
+};
 use yshell_core::{SessionId, SessionState, TabId};
 use yshell_logging::{
-    LogPathContext, PathTemplate, Redactor, RotationPolicy, SessionLogOptions, SessionLogger,
-    TranscriptDirection, TranscriptFormat, TransferLogger,
+    LogPathContext, PathTemplate, Redactor, SessionLogOptions, SessionLogger, TranscriptDirection,
+    TranscriptFormat, TransferLogger,
 };
 use yshell_ssh::{
-    AuthMethod, HostKeyPolicy, PtySize, ShellSession, SshConnectionConfig, SshTransport,
+    AuthMethod, HostKeyPolicy, PtySize, ShellSession, SshConnectionConfig, SshError, SshErrorKind,
+    SshTransport,
 };
 use yshell_terminal::{
     GridPoint, SearchMatch, SearchQuery, SelectionRange, TerminalCell, TerminalGrid,
     TerminalParser, TerminalSnapshot, DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS,
 };
 
-use crate::runtime::{config_host_key_policy_to_runtime, TerminalAppearance};
+use crate::runtime::{config_host_key_policy_to_runtime, SessionCodec, TerminalAppearance};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionSource {
@@ -27,6 +33,9 @@ pub enum SessionSource {
     SavedSession {
         profile_id: String,
     },
+    /// Manually created Telnet/serial connection from Quick Connect. The
+    /// connection parameters stay in memory and can be saved on demand.
+    Manual,
     /// 草稿会话（历史 `+` 行为）。TAB-4 起 `+` 新建本地终端，草稿标签暂无可达 UI
     /// 入口；保留变体以维持既有生命周期代码与测试（后续可整体清理）。
     #[allow(dead_code)]
@@ -37,6 +46,230 @@ pub enum SessionSource {
     /// 任何误入 SSH 路径的连接都会在配置校验阶段失败，而不是连到错误目标。
     #[allow(dead_code)]
     Local,
+}
+
+/// Transport backing a runtime session. Remote terminal transports all share
+/// the Host character-set codec; local shells are Unicode native and SFTP uses
+/// the SSH transport but never a terminal codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransportKind {
+    Local,
+    Ssh,
+    Telnet,
+    Serial,
+}
+
+impl TransportKind {
+    /// Whether this transport is a remote interactive terminal (SSH, Telnet
+    /// or serial). SFTP also rides SSH but is excluded by the caller.
+    #[must_use]
+    pub const fn is_remote_terminal(self) -> bool {
+        matches!(self, Self::Ssh | Self::Telnet | Self::Serial)
+    }
+
+    /// Stable id used by status/overlay/diagnostics.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Ssh => "ssh",
+            Self::Telnet => "telnet",
+            Self::Serial => "serial",
+        }
+    }
+
+    /// Maps a saved session type onto its transport kind.
+    #[must_use]
+    pub const fn from_session_type(session_type: SessionType) -> Self {
+        match session_type {
+            SessionType::Ssh => Self::Ssh,
+            SessionType::Telnet => Self::Telnet,
+            SessionType::Serial => Self::Serial,
+        }
+    }
+}
+
+/// How to rebuild the last remote connection of a tab (reconnect/save/encoding).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetainedRemoteTargetKind {
+    /// Manually typed SSH target (Agent auth quick connect).
+    SshQuick {
+        host: String,
+        port: u16,
+        username: Option<String>,
+    },
+    /// Saved profile: reconnect re-reads the saved configuration.
+    SavedSession { profile_id: String },
+    /// Manually created Telnet target.
+    Telnet {
+        host: String,
+        port: u16,
+        local_echo: TelnetLocalEcho,
+    },
+    /// Manually created serial target.
+    Serial { profile: SerialProfile },
+}
+
+/// Last remote connection attempt remembered by a tab. Title, encoding and
+/// view mode survive disconnect/fallback; nothing is auto-reconnected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedRemoteTarget {
+    pub kind: RetainedRemoteTargetKind,
+    /// Encoding chosen for this connection (toolbar changes update this).
+    pub encoding: Encoding,
+    /// Terminal or SFTP view the connection was opened in.
+    pub view_mode: SessionViewMode,
+}
+
+impl RetainedRemoteTarget {
+    /// Whether this target was created manually (toolbar Save enabled).
+    #[must_use]
+    pub fn is_manual(&self) -> bool {
+        matches!(
+            self.kind,
+            RetainedRemoteTargetKind::SshQuick { .. }
+                | RetainedRemoteTargetKind::Telnet { .. }
+                | RetainedRemoteTargetKind::Serial { .. }
+        )
+    }
+
+    /// Whether the remembered connection belongs to an SFTP view.
+    #[must_use]
+    pub const fn is_sftp(&self) -> bool {
+        matches!(self.view_mode, SessionViewMode::Sftp)
+    }
+
+    /// Human-readable target summary for banners and status text.
+    #[must_use]
+    pub fn target_text(&self) -> String {
+        match &self.kind {
+            RetainedRemoteTargetKind::SshQuick {
+                host,
+                port,
+                username,
+            } => format!(
+                "{}@{}:{}",
+                username.as_deref().unwrap_or("<default>"),
+                host,
+                port
+            ),
+            RetainedRemoteTargetKind::SavedSession { profile_id } => profile_id.clone(),
+            RetainedRemoteTargetKind::Telnet { host, port, .. } => format!("{host}:{port}"),
+            RetainedRemoteTargetKind::Serial { profile } => serial_target_label(profile),
+        }
+    }
+}
+
+/// `COM3 115200 8N1` style summary used for serial titles and banners.
+#[must_use]
+pub fn serial_target_label(profile: &SerialProfile) -> String {
+    let parity = match profile.parity {
+        yshell_config::SerialParity::None => "N",
+        yshell_config::SerialParity::Odd => "O",
+        yshell_config::SerialParity::Even => "E",
+        yshell_config::SerialParity::Mark => "M",
+        yshell_config::SerialParity::Space => "S",
+    };
+    let stop = match profile.stop_bits {
+        yshell_config::SerialStopBits::One => "1",
+        yshell_config::SerialStopBits::Two => "2",
+    };
+    format!(
+        "{} {} {}{}{}",
+        profile.port, profile.baud_rate, profile.data_bits, parity, stop
+    )
+}
+
+/// Upper bound on the raw bytes kept in the serial HEX log (RX + TX).
+pub const SERIAL_HEX_LOG_MAX_BYTES: usize = 8 * 1024;
+/// Upper bound on the rendered HEX log lines (16 bytes per line).
+pub const SERIAL_HEX_LOG_MAX_LINES: usize = 512;
+/// Bytes rendered on one HEX log line before wrapping to a continuation line.
+pub const SERIAL_HEX_BYTES_PER_LINE: usize = 16;
+
+/// Direction of one bounded entry in the serial HEX log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialHexDirection {
+    /// Bytes received from the serial transport (before decoding/parsing).
+    Rx,
+    /// Bytes handed to the serial transport for sending.
+    Tx,
+}
+
+impl SerialHexDirection {
+    /// Short line prefix used by the formatted HEX log (`RX` / `TX`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rx => "RX",
+            Self::Tx => "TX",
+        }
+    }
+}
+
+/// One raw byte run recorded for the serial HEX view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerialHexEntry {
+    pub direction: SerialHexDirection,
+    pub bytes: Vec<u8>,
+}
+
+/// Mirrors the serial transport's CR/LF conversion for the ordinary terminal
+/// input paths so the Host can record the bytes the transport actually emits
+/// in the serial HEX `TX` log. Raw HEX sends bypass this conversion entirely
+/// through `ShellSession::write_raw_input` and must not touch this mirror.
+///
+/// `SerialSession::write_input` rewrites CR, LF and CRLF to the configured
+/// serial newline and can suppress an LF that starts the next write after a
+/// trailing lone CR. This is the same state machine over the same inputs.
+/// Returns the bytes the transport would actually send and the next
+/// suppression flag.
+#[must_use]
+pub(crate) fn convert_serial_newlines(
+    bytes: &[u8],
+    newline: SerialNewline,
+    mut suppress_leading_lf: bool,
+) -> (Vec<u8>, bool) {
+    if bytes.is_empty() {
+        return (Vec::new(), suppress_leading_lf);
+    }
+    let target: &[u8] = match newline {
+        SerialNewline::Cr => b"\r",
+        SerialNewline::Lf => b"\n",
+        SerialNewline::CrLf => b"\r\n",
+    };
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    if suppress_leading_lf && bytes[0] == b'\n' {
+        index = 1;
+    }
+    let mut last_consumed_was_cr = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' => {
+                index += 1;
+                if index < bytes.len() && bytes[index] == b'\n' {
+                    index += 1;
+                    last_consumed_was_cr = false;
+                } else {
+                    last_consumed_was_cr = true;
+                }
+                output.extend_from_slice(target);
+            }
+            b'\n' => {
+                index += 1;
+                last_consumed_was_cr = false;
+                output.extend_from_slice(target);
+            }
+            byte => {
+                index += 1;
+                last_consumed_was_cr = false;
+                output.push(byte);
+            }
+        }
+    }
+    suppress_leading_lf = last_consumed_was_cr;
+    (output, suppress_leading_lf)
 }
 
 /// Everything the app layer needs to map pixels to grid cells.
@@ -105,6 +338,13 @@ impl SessionViewMode {
 /// 的箭头保持点亮这么久，然后由 Host tick 自动衰减回空闲（无动画）。
 pub const TERMINAL_ACTIVITY_HOLD: Duration = Duration::from_millis(500);
 
+/// Upper bound on non-empty output chunks read from one shell in a single
+/// Host `poll_shell_output` call. Continuous output stays queued in the
+/// transport/OS and is picked up by the next tick instead of pinning the UI.
+const MAX_SHELL_POLL_CHUNKS: usize = 256;
+/// Upper bound on raw output bytes read from one shell per Host poll.
+const MAX_SHELL_POLL_BYTES: usize = 256 * 1024;
+
 /// 最近一次活动是否仍在保持窗口内。`now` 由调用方传入，投影/tick/测试共用同一
 /// 时钟；`None`（从未有真实字节）永远是空闲。
 fn terminal_activity_within_hold(last: Option<Instant>, now: Instant) -> bool {
@@ -119,14 +359,55 @@ pub struct SessionRuntime {
     pub source: SessionSource,
     /// Terminal/SFTP page mode for this runtime. New Tab pages have no runtime.
     pub view_mode: SessionViewMode,
+    /// Transport behind this runtime (local shell / SSH / Telnet / serial).
+    pub transport_kind: TransportKind,
+    /// Character encoding for remote terminals (always UTF-8 for local shells).
+    pub encoding: Encoding,
+    /// Streaming decoder/encoder for remote transports; `None` for local shells
+    /// (local input/output stays Unicode native, no conversion).
+    codec: Option<SessionCodec>,
+    /// Telnet options (local echo) for a Telnet runtime; `None` otherwise.
+    pub telnet_config: Option<TelnetProfile>,
+    /// Serial options (line settings + advanced toggles) for a serial runtime.
+    pub serial_config: Option<SerialProfile>,
+    /// Serial advanced view: whether the raw RX/TX HEX log is shown. Initialized
+    /// from `SerialProfile.hex_display`; only meaningful for serial runtimes.
+    serial_hex_display: bool,
+    /// Serial advanced view: newline appended to HEX sends (runtime choice,
+    /// reflected back into the profile / retained target for reconnect/save).
+    serial_hex_send_newline: SerialNewline,
+    /// Bounded raw RX/TX byte log behind the serial HEX view. Never touches the
+    /// terminal parser/grid or the character-set codec.
+    serial_hex_log: VecDeque<SerialHexEntry>,
+    /// Latest serial advanced-operation failure (invalid HEX, a raw write
+    /// failure, or a control-line error); cleared on a successful operation.
+    serial_advanced_error: String,
+    /// Host mirror of the serial transport's trailing-CR suppression flag for
+    /// ordinary terminal input TX logging (see [`convert_serial_newlines`]).
+    /// Raw HEX writes bypass the converter and must neither read nor change it.
+    serial_newline_suppress_lf: bool,
+    /// Whether this remote runtime ever reached a live connected state. Used to
+    /// decide whether a fallback local shell writes the disconnect banner.
+    ever_connected: bool,
+    /// Overrides `connection_target_text` when set (Telnet/serial targets).
+    remote_target_label: String,
     pub ssh_config: SshConnectionConfig,
     /// Authenticated SSH transport shared by terminal and SFTP modes.
     pub transport: Option<SshTransport>,
     pub terminal_parser: TerminalParser,
     pub terminal_grid: TerminalGrid,
     pub shell_session: Option<Box<dyn ShellSession>>,
+    /// Error recorded when a poll failed after collecting output bytes (or
+    /// after the transport marked itself disconnected). While set, the shell
+    /// is reported disconnected so the tab's shell-closed path runs even if a
+    /// custom session still claims to be connected. Cleared on reattach.
+    shell_poll_failure: Option<String>,
     pub state: SessionState,
     session_logger: Option<SessionLogger>,
+    /// Format of the currently open `session_logger` (kept Host-side because the
+    /// logger does not expose its format). Text (`Sanitized`) transcripts get
+    /// decoded Unicode text; `Raw` transcripts keep the original bytes.
+    session_log_format: TranscriptFormat,
     transfer_logger: Option<TransferLogger>,
     logging_notice: Option<String>,
     /// N6：手动日志选项；`Some` = 当前 `session_logger` 由运行时手动开启。
@@ -209,13 +490,22 @@ impl SessionRuntime {
             display_name,
             source: SessionSource::QuickConnect,
             view_mode: SessionViewMode::Terminal,
+            transport_kind: TransportKind::Ssh,
+            encoding: Encoding::Utf8,
+            codec: Some(SessionCodec::new(Encoding::Utf8)),
+            telnet_config: None,
+            serial_config: None,
+            ever_connected: false,
+            remote_target_label: String::new(),
             ssh_config,
             transport: None,
             terminal_parser: TerminalParser::new(),
             terminal_grid: TerminalGrid::new(120, 32),
             shell_session: None,
+            shell_poll_failure: None,
             state: SessionState::Connecting,
             session_logger: None,
+            session_log_format: TranscriptFormat::Sanitized,
             transfer_logger: None,
             logging_notice: None,
             manual_logging: None,
@@ -237,6 +527,11 @@ impl SessionRuntime {
             wrap_wide_lines: false,
             last_input_activity: None,
             last_output_activity: None,
+            serial_hex_display: false,
+            serial_hex_send_newline: SerialNewline::Cr,
+            serial_hex_log: VecDeque::new(),
+            serial_advanced_error: String::new(),
+            serial_newline_suppress_lf: false,
         };
         runtime.log_runtime_event("Quick Connect accepted. Preparing runtime session.");
         runtime
@@ -259,6 +554,9 @@ impl SessionRuntime {
             .host_key_policy
             .map(config_host_key_policy_to_runtime)
             .unwrap_or(HostKeyPolicy::Strict);
+        // SSH algorithm allowlists come from the saved profile; `None` uses the
+        // modern built-in defaults (quick connect always uses the defaults).
+        ssh_config.algorithms = profile.effective_algorithms();
         let runtime = Self {
             // N0：同一 saved session 允许重复打开（重复连接），因此每个运行时实例
             // 都必须有唯一 session id（日志目录、dispatcher、SFTP 状态都按 id 归属）；
@@ -270,13 +568,26 @@ impl SessionRuntime {
                 profile_id: profile.id.clone(),
             },
             view_mode: SessionViewMode::Terminal,
+            transport_kind: TransportKind::from_session_type(profile.session_type),
+            encoding: profile.encoding,
+            codec: Some(SessionCodec::new(profile.encoding)),
+            telnet_config: profile.telnet.clone(),
+            serial_config: profile.serial.clone(),
+            ever_connected: false,
+            remote_target_label: match profile.session_type {
+                SessionType::Ssh => String::new(),
+                SessionType::Telnet => format!("{}:{}", profile.host, profile.port),
+                SessionType::Serial => serial_target_label(&profile.effective_serial()),
+            },
             ssh_config,
             transport: None,
             terminal_parser: TerminalParser::new(),
             terminal_grid: TerminalGrid::new(120, 32),
             shell_session: None,
+            shell_poll_failure: None,
             state: SessionState::Idle,
             session_logger: None,
+            session_log_format: TranscriptFormat::Sanitized,
             transfer_logger: None,
             logging_notice: None,
             manual_logging: None,
@@ -298,6 +609,11 @@ impl SessionRuntime {
             wrap_wide_lines: false,
             last_input_activity: None,
             last_output_activity: None,
+            serial_hex_display: false,
+            serial_hex_send_newline: SerialNewline::Cr,
+            serial_hex_log: VecDeque::new(),
+            serial_advanced_error: String::new(),
+            serial_newline_suppress_lf: false,
         };
         runtime.log_runtime_event("Saved session loaded into runtime inventory.");
         runtime
@@ -330,13 +646,22 @@ impl SessionRuntime {
             display_name,
             source: SessionSource::Local,
             view_mode: SessionViewMode::Terminal,
+            transport_kind: TransportKind::Local,
+            encoding: Encoding::Utf8,
+            codec: None,
+            telnet_config: None,
+            serial_config: None,
+            ever_connected: true,
+            remote_target_label: String::new(),
             ssh_config,
             transport: None,
             terminal_parser: TerminalParser::new(),
             terminal_grid: TerminalGrid::new(120, 32),
             shell_session: None,
+            shell_poll_failure: None,
             state: SessionState::Connected,
             session_logger: None,
+            session_log_format: TranscriptFormat::Sanitized,
             transfer_logger: None,
             logging_notice: None,
             manual_logging: None,
@@ -358,11 +683,162 @@ impl SessionRuntime {
             wrap_wide_lines: false,
             last_input_activity: None,
             last_output_activity: None,
+            serial_hex_display: false,
+            serial_hex_send_newline: SerialNewline::Cr,
+            serial_hex_log: VecDeque::new(),
+            serial_advanced_error: String::new(),
+            serial_newline_suppress_lf: false,
         };
         // 本地 shell 已由调用方 spawn 并确认连接；`attach_shell_session` 同时置位
         // `pty_force_resync`，让下一次视口同步把真实窗口尺寸推给 PTY。
         runtime.attach_shell_session(shell_session);
         runtime.log_runtime_event("Local PTY shell attached to the runtime session.");
+        runtime
+    }
+
+    /// Builds a pending Telnet runtime (manual quick connect or saved profile).
+    ///
+    /// The TCP connection itself is opened by the Host transport job; this
+    /// constructor only carries the parameters and the encoding codec.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_telnet(
+        _ordinal: usize,
+        display_name: String,
+        host: String,
+        port: u16,
+        local_echo: TelnetLocalEcho,
+        encoding: Encoding,
+        source: SessionSource,
+    ) -> Self {
+        let ssh_config = SshConnectionConfig::new(
+            host.clone(),
+            port,
+            AuthMethod::Agent {
+                username: String::new(),
+            },
+        );
+        let telnet_config = TelnetProfile { local_echo };
+        let runtime = Self {
+            session_id: SessionId::new(yshell_config::generate_opaque_id("session")),
+            tab_id: TabId::new(yshell_config::generate_opaque_id("tab")),
+            display_name,
+            source,
+            view_mode: SessionViewMode::Terminal,
+            transport_kind: TransportKind::Telnet,
+            encoding,
+            codec: Some(SessionCodec::new(encoding)),
+            telnet_config: Some(telnet_config),
+            serial_config: None,
+            ever_connected: false,
+            remote_target_label: format!("{host}:{port}"),
+            ssh_config,
+            transport: None,
+            terminal_parser: TerminalParser::new(),
+            terminal_grid: TerminalGrid::new(120, 32),
+            shell_session: None,
+            shell_poll_failure: None,
+            state: SessionState::Idle,
+            session_logger: None,
+            session_log_format: TranscriptFormat::Sanitized,
+            transfer_logger: None,
+            logging_notice: None,
+            manual_logging: None,
+            auto_logging_suppressed: false,
+            last_logging_path: None,
+            terminal_limits: (DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS),
+            viewport_offset: 0,
+            selection: None,
+            selection_anchor: None,
+            selection_drag_moved: false,
+            frame_id: 0,
+            carried_terminal_screen: false,
+            appearance: TerminalAppearance::default(),
+            connection_stage: String::new(),
+            connection_error: String::new(),
+            connection_in_flight: false,
+            pty_force_resync: false,
+            mcp_output_watermark: None,
+            wrap_wide_lines: false,
+            last_input_activity: None,
+            last_output_activity: None,
+            serial_hex_display: false,
+            serial_hex_send_newline: SerialNewline::Cr,
+            serial_hex_log: VecDeque::new(),
+            serial_advanced_error: String::new(),
+            serial_newline_suppress_lf: false,
+        };
+        runtime.log_runtime_event("Telnet runtime created. Waiting for the Host transport job.");
+        runtime
+    }
+
+    /// Builds a pending serial runtime from a [`SerialProfile`].
+    pub fn from_serial(
+        _ordinal: usize,
+        display_name: String,
+        profile: SerialProfile,
+        encoding: Encoding,
+        source: SessionSource,
+    ) -> Self {
+        let target_label = serial_target_label(&profile);
+        let hex_display = profile.hex_display;
+        let hex_send_newline = profile.hex_send_newline;
+        let ssh_config = SshConnectionConfig::new(
+            profile.port.clone(),
+            0,
+            AuthMethod::Agent {
+                username: String::new(),
+            },
+        );
+        let runtime = Self {
+            session_id: SessionId::new(yshell_config::generate_opaque_id("session")),
+            tab_id: TabId::new(yshell_config::generate_opaque_id("tab")),
+            display_name,
+            source,
+            view_mode: SessionViewMode::Terminal,
+            transport_kind: TransportKind::Serial,
+            encoding,
+            codec: Some(SessionCodec::new(encoding)),
+            telnet_config: None,
+            serial_config: Some(profile),
+            ever_connected: false,
+            remote_target_label: target_label,
+            ssh_config,
+            transport: None,
+            terminal_parser: TerminalParser::new(),
+            terminal_grid: TerminalGrid::new(120, 32),
+            shell_session: None,
+            shell_poll_failure: None,
+            state: SessionState::Idle,
+            session_logger: None,
+            session_log_format: TranscriptFormat::Sanitized,
+            transfer_logger: None,
+            logging_notice: None,
+            manual_logging: None,
+            auto_logging_suppressed: false,
+            last_logging_path: None,
+            terminal_limits: (DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS),
+            viewport_offset: 0,
+            selection: None,
+            selection_anchor: None,
+            selection_drag_moved: false,
+            frame_id: 0,
+            carried_terminal_screen: false,
+            appearance: TerminalAppearance::default(),
+            connection_stage: String::new(),
+            connection_error: String::new(),
+            connection_in_flight: false,
+            pty_force_resync: false,
+            mcp_output_watermark: None,
+            wrap_wide_lines: false,
+            last_input_activity: None,
+            last_output_activity: None,
+            serial_hex_display: hex_display,
+            serial_hex_send_newline: hex_send_newline,
+            serial_hex_log: VecDeque::new(),
+            serial_advanced_error: String::new(),
+            serial_newline_suppress_lf: false,
+        };
+        runtime.log_runtime_event("Serial runtime created. Waiting for the Host transport job.");
         runtime
     }
 
@@ -378,6 +854,13 @@ impl SessionRuntime {
             display_name: "New Session".to_owned(),
             source: SessionSource::Draft,
             view_mode: SessionViewMode::Terminal,
+            transport_kind: TransportKind::Ssh,
+            encoding: Encoding::Utf8,
+            codec: Some(SessionCodec::new(Encoding::Utf8)),
+            telnet_config: None,
+            serial_config: None,
+            ever_connected: false,
+            remote_target_label: String::new(),
             ssh_config: SshConnectionConfig::new(
                 "example.com",
                 22,
@@ -389,8 +872,10 @@ impl SessionRuntime {
             terminal_parser: TerminalParser::new(),
             terminal_grid: TerminalGrid::new(120, 32),
             shell_session: None,
+            shell_poll_failure: None,
             state: SessionState::Idle,
             session_logger: None,
+            session_log_format: TranscriptFormat::Sanitized,
             transfer_logger: None,
             logging_notice: None,
             manual_logging: None,
@@ -412,6 +897,11 @@ impl SessionRuntime {
             wrap_wide_lines: false,
             last_input_activity: None,
             last_output_activity: None,
+            serial_hex_display: false,
+            serial_hex_send_newline: SerialNewline::Cr,
+            serial_hex_log: VecDeque::new(),
+            serial_advanced_error: String::new(),
+            serial_newline_suppress_lf: false,
         };
         runtime.log_runtime_event("Draft session created. Waiting for connection details.");
         runtime
@@ -421,6 +911,9 @@ impl SessionRuntime {
     ///
     /// TAB-4：本地终端没有 `user@host`，目标文案就是 shell 名（如 `bash`）。
     pub fn connection_target_text(&self) -> String {
+        if !self.remote_target_label.is_empty() {
+            return self.remote_target_label.clone();
+        }
         if self.is_local() {
             return self.display_name.clone();
         }
@@ -435,7 +928,101 @@ impl SessionRuntime {
     /// TAB-4：是否是应用内本地 PTY 终端（无 SSH 连接）。
     #[must_use]
     pub fn is_local(&self) -> bool {
-        matches!(&self.source, SessionSource::Local)
+        matches!(&self.source, SessionSource::Local) || self.transport_kind == TransportKind::Local
+    }
+
+    /// Whether this runtime is a remote interactive terminal transport (SSH,
+    /// Telnet or serial) rather than a local shell or an SFTP view.
+    #[must_use]
+    pub fn is_remote_terminal(&self) -> bool {
+        !self.is_local() && !self.is_sftp() && self.transport_kind.is_remote_terminal()
+    }
+
+    /// Whether text input/output goes through the character-set codec.
+    #[must_use]
+    pub fn supports_encoding(&self) -> bool {
+        self.codec.is_some() && self.transport_kind.is_remote_terminal()
+    }
+
+    /// Encodes user text (keyboard/IME/paste) with the current encoding.
+    ///
+    /// Local shells are Unicode native: the text is returned as UTF-8 bytes.
+    /// Returns the bytes to send plus the characters that cannot be encoded
+    /// (which are omitted from the bytes, never replaced by `?`).
+    pub(crate) fn encode_text_input(&mut self, text: &str) -> (Vec<u8>, Vec<char>) {
+        match self.codec.as_mut() {
+            Some(codec) => {
+                let outcome = codec.encode(text);
+                (outcome.bytes, outcome.unmappable)
+            }
+            None => (text.as_bytes().to_vec(), Vec::new()),
+        }
+    }
+
+    /// Characters of `text` that the current encoding cannot represent.
+    ///
+    /// Local shells are Unicode native, so nothing is unmappable. The check
+    /// uses a throw-away encoder and never disturbs the streaming encoder.
+    #[must_use]
+    pub(crate) fn unmappable_text_input(&self, text: &str) -> Vec<char> {
+        match self.codec.as_ref() {
+            Some(codec) if self.supports_encoding() => codec.unmappable_chars(text),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Switches the codec to `encoding` for subsequent bytes only. Already
+    /// displayed content is never re-interpreted and no screen reset happens.
+    pub(crate) fn set_encoding(&mut self, encoding: Encoding) {
+        self.encoding = encoding;
+        if let Some(codec) = self.codec.as_mut() {
+            codec.set_encoding(encoding);
+        }
+    }
+
+    /// Flushes a dangling multi-byte sequence from the previous encoding before
+    /// an encoding switch. The caller feeds the returned text to the parser.
+    pub(crate) fn finish_decoder_tail(&mut self) -> String {
+        self.codec
+            .as_mut()
+            .map(SessionCodec::finish_decode)
+            .unwrap_or_default()
+    }
+
+    /// Marks that this remote runtime reached a live connected state at least
+    /// once (drives the disconnect banner on fallback).
+    pub(crate) fn mark_ever_connected(&mut self) {
+        self.ever_connected = true;
+    }
+
+    /// Whether this remote runtime ever reached a live connected state.
+    #[must_use]
+    pub(crate) fn was_ever_connected(&self) -> bool {
+        self.ever_connected
+    }
+
+    /// Appends plain notice text to the terminal grid through the parser
+    /// (ordinary output colour). Used for the disconnect banner written when
+    /// falling back to a local shell. Does not clear existing content.
+    pub(crate) fn append_terminal_notice(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.terminal_parser
+            .advance(&mut self.terminal_grid, text.as_bytes());
+        self.frame_id = self.frame_id.wrapping_add(1);
+        self.clamp_view_state();
+    }
+
+    /// Appends already-decoded parser bytes (used when flushing the tail of the
+    /// previous encoding on a switch). Never clears existing content.
+    pub(crate) fn append_terminal_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.terminal_parser.advance(&mut self.terminal_grid, bytes);
+        self.frame_id = self.frame_id.wrapping_add(1);
+        self.clamp_view_state();
     }
 
     /// Whether this runtime is currently rendering the SFTP page.
@@ -469,6 +1056,12 @@ impl SessionRuntime {
         };
         shell_session.disconnect()?;
         self.shell_session = None;
+        self.shell_poll_failure = None;
+        if self.is_serial() {
+            self.serial_hex_log.clear();
+            self.serial_advanced_error.clear();
+            self.serial_newline_suppress_lf = false;
+        }
         Ok(())
     }
 
@@ -1089,6 +1682,11 @@ impl SessionRuntime {
         let source = match &self.source {
             SessionSource::QuickConnect => "quick-connect",
             SessionSource::SavedSession { .. } => "saved",
+            SessionSource::Manual => match self.transport_kind {
+                TransportKind::Telnet => "telnet",
+                TransportKind::Serial => "serial",
+                _ => "manual",
+            },
             SessionSource::Draft => "draft",
             SessionSource::Local => "local",
         };
@@ -1097,6 +1695,8 @@ impl SessionRuntime {
 
     pub fn attach_shell_session(&mut self, shell_session: Box<dyn ShellSession>) {
         self.shell_session = Some(shell_session);
+        // A fresh shell starts with no stale Host-side poll failure.
+        self.shell_poll_failure = None;
         // A new shell has not reported its working directory yet; never carry
         // the previous shell's OSC 7 / OSC 9;9 report into it.
         self.terminal_grid.set_reported_cwd(None);
@@ -1104,6 +1704,18 @@ impl SessionRuntime {
         // update desired size while the handshake runs. Force the next sync to
         // push the live window size onto the newly attached shell.
         self.pty_force_resync = true;
+        if self.transport_kind == TransportKind::Serial {
+            // New serial connection: a fresh bounded HEX log, no stale error
+            // or newline-conversion carry-over; view preferences come from the
+            // profile used for this connection.
+            self.serial_hex_log.clear();
+            self.serial_advanced_error.clear();
+            self.serial_newline_suppress_lf = false;
+            if let Some(profile) = self.serial_config.as_ref() {
+                self.serial_hex_display = profile.hex_display;
+                self.serial_hex_send_newline = profile.hex_send_newline;
+            }
+        }
     }
 
     /// Working directory last reported by the live shell (OSC 7 / OSC 9;9).
@@ -1166,6 +1778,8 @@ impl SessionRuntime {
         self.session_logger = None;
         self.transfer_logger = None;
         self.logging_notice = None;
+        let transcript_format = transcript_format(logging);
+        self.session_log_format = transcript_format;
 
         if !logging.enabled {
             return;
@@ -1180,13 +1794,12 @@ impl SessionRuntime {
         let transfer_log_path = log_root.join(
             PathTemplate::new("{session_id}/{kind}-{timestamp}.log").render(&transfer_context),
         );
-        let transcript_format = transcript_format(logging);
-
-        match SessionLogger::open(
-            &session_log_path,
-            transcript_format,
-            Redactor::default(),
-            RotationPolicy::disabled(),
+        // Use the stream logger (same as manual logging): `Raw` keeps bytes
+        // untouched and `Sanitized` strips ANSI + redacts the Unicode text we
+        // pass in (the legacy line logger would lossy-decode non-UTF-8 output
+        // and escape raw bytes).
+        match SessionLogger::open_with(
+            SessionLogOptions::new(session_log_path.clone()).with_format(transcript_format),
         ) {
             Ok(logger) => {
                 self.session_logger = Some(logger);
@@ -1212,45 +1825,154 @@ impl SessionRuntime {
         }
     }
 
+    /// Polls currently available output from the shell and feeds it into the
+    /// terminal, serial HEX log and transcript.
+    ///
+    /// Work is bounded per call: at most [`MAX_SHELL_POLL_CHUNKS`] non-empty
+    /// chunks or [`MAX_SHELL_POLL_BYTES`] raw bytes are read, and anything left
+    /// stays queued in the transport/OS for the next tick. Only real received
+    /// data is returned. Locally echoed input (taken separately through
+    /// [`ShellSession::take_local_echo`]) is displayed first through the same
+    /// decoder/parser, but never lights output activity, never enters the
+    /// serial RX HEX log and never becomes transcript Output.
+    ///
+    /// A read error after some output was already collected must not discard
+    /// that output: all chunks are processed and `Ok(chunks)` is returned,
+    /// while the error is recorded so [`Self::shell_is_connected`] reports
+    /// `false` and the tab's shell-closed fallback runs with that reason.
     pub fn poll_shell_output(&mut self) -> Result<Vec<Vec<u8>>, yshell_ssh::SshError> {
-        let mut chunks = Vec::new();
-        {
-            let Some(shell_session) = self.shell_session.as_mut() else {
-                return Ok(Vec::new());
-            };
-            loop {
-                let bytes = shell_session.poll_output()?;
-                if bytes.is_empty() {
-                    break;
+        if self.shell_session.is_none() {
+            return Ok(Vec::new());
+        }
+        // A prior poll already recorded a fatal failure: never poll a dead
+        // shell again or replay payload; the tab observes the disconnect.
+        if self.shell_poll_failure.is_some() {
+            return Ok(Vec::new());
+        }
+
+        let (chunks, local_echo, poll_error) = {
+            let shell_session = self
+                .shell_session
+                .as_mut()
+                .expect("shell session checked above");
+            // Display previously typed local echo before newly received
+            // remote/device data, preserving chronological order.
+            let local_echo = shell_session.take_local_echo();
+            let mut chunks: Vec<Vec<u8>> = Vec::new();
+            let mut poll_error: Option<yshell_ssh::SshError> = None;
+            let mut chunk_count = 0usize;
+            let mut byte_count = 0usize;
+            while chunk_count < MAX_SHELL_POLL_CHUNKS && byte_count < MAX_SHELL_POLL_BYTES {
+                match shell_session.poll_output() {
+                    Ok(bytes) => {
+                        if bytes.is_empty() {
+                            break;
+                        }
+                        chunk_count += 1;
+                        byte_count = byte_count.saturating_add(bytes.len());
+                        chunks.push(bytes);
+                    }
+                    Err(error) => {
+                        poll_error = Some(error);
+                        break;
+                    }
                 }
-                chunks.push(bytes);
+            }
+            (chunks, local_echo, poll_error)
+        };
+        if let Some(error) = poll_error.as_ref() {
+            // Keep the bytes already collected; surface the disconnect through
+            // `shell_is_connected`/`shell_disconnect_reason`.
+            self.shell_poll_failure = Some(error.to_string());
+        }
+
+        // Local echo is display-only: same decoder/parser so edits render on
+        // the grid, but no RX HEX, no transcript Output and no output activity.
+        let echo_present = !local_echo.is_empty();
+        if echo_present {
+            let decoded = self.codec.as_mut().map(|codec| codec.decode(&local_echo));
+            if let Some(decoded) = decoded.as_deref() {
+                if !decoded.is_empty() {
+                    self.terminal_parser
+                        .advance(&mut self.terminal_grid, decoded.as_bytes());
+                }
+            } else {
+                self.terminal_parser
+                    .advance(&mut self.terminal_grid, &local_echo);
             }
         }
+
         if !chunks.is_empty() {
             // 数据流动（下行）：真实收到并解析了输出字节（循环只收集非空块）。
             // 只统计从 shell 收到的字节，不是屏幕变化/日志/输入同步的状态。
             self.last_output_activity = Some(Instant::now());
-        }
-        for bytes in &chunks {
-            self.terminal_parser.advance(&mut self.terminal_grid, bytes);
-            self.record_transcript_chunk(TranscriptDirection::Output, bytes);
+            // Serial HEX log: record the raw bytes before decoding/parsing. This
+            // is a side-channel bounded buffer only; the terminal parser/grid
+            // and the character-set decoder below keep receiving the exact
+            // same bytes.
+            if self.transport_kind == TransportKind::Serial {
+                for bytes in &chunks {
+                    self.record_serial_hex(SerialHexDirection::Rx, bytes);
+                }
+            }
+            for bytes in &chunks {
+                // Remote transports deliver raw bytes in the connection's
+                // encoding: decode to Unicode (UTF-8) before the parser sees
+                // them. Decoder state persists across chunks, so split
+                // multi-byte characters are reassembled. Local shells are
+                // already Unicode (no codec).
+                let decoded = self.codec.as_mut().map(|codec| codec.decode(bytes));
+                if let Some(decoded) = decoded.as_deref() {
+                    if !decoded.is_empty() {
+                        self.terminal_parser
+                            .advance(&mut self.terminal_grid, decoded.as_bytes());
+                    }
+                } else {
+                    self.terminal_parser.advance(&mut self.terminal_grid, bytes);
+                }
+                // Output in text format logs the decoded Unicode; raw format
+                // uses the original transport bytes.
+                self.record_transcript_chunk(
+                    TranscriptDirection::Output,
+                    bytes,
+                    decoded.as_deref(),
+                );
+            }
         }
         let responses = self.terminal_parser.take_responses();
         if !responses.is_empty() {
+            let is_serial = self.transport_kind == TransportKind::Serial;
+            let mut serial_written: Vec<Vec<u8>> = Vec::new();
             if let Some(shell_session) = self.shell_session.as_mut() {
                 for response in responses {
                     if let Err(error) = shell_session.write_input(&response) {
                         tracing::debug!(error = %error, "failed sending VT device response");
                         break;
                     }
+                    if is_serial {
+                        serial_written.push(response);
+                    }
                 }
             }
+            for response in &serial_written {
+                let newline = self.serial_newline_target();
+                let (converted, next_suppress) =
+                    convert_serial_newlines(response, newline, self.serial_newline_suppress_lf);
+                self.serial_newline_suppress_lf = next_suppress;
+                self.record_serial_hex(SerialHexDirection::Tx, &converted);
+            }
         }
-        if !chunks.is_empty() {
+        if echo_present || !chunks.is_empty() {
             self.frame_id = self.frame_id.wrapping_add(1);
             self.clamp_view_state();
         }
-        Ok(chunks)
+        match poll_error {
+            // No payload was at risk; preserve the historical error return for
+            // pure failures. The Host-side failure marker above still makes
+            // `shell_is_connected` report false.
+            Some(error) if chunks.is_empty() => Err(error),
+            _ => Ok(chunks),
+        }
     }
 
     /// 数据流动指示（上行输入 / 下行输出）：在 [`TERMINAL_ACTIVITY_HOLD`] 保持
@@ -1272,15 +1994,20 @@ impl SessionRuntime {
     }
 
     pub fn shell_is_connected(&self) -> Option<bool> {
-        self.shell_session
-            .as_ref()
-            .map(|session| session.is_connected())
+        let session = self.shell_session.as_ref()?;
+        if self.shell_poll_failure.is_some() {
+            // The Host observed a fatal poll error; report closed even if a
+            // custom transport still claims to be connected.
+            return Some(false);
+        }
+        Some(session.is_connected())
     }
 
     pub fn shell_disconnect_reason(&self) -> Option<String> {
-        self.shell_session
-            .as_ref()
-            .and_then(|session| session.disconnect_reason())
+        let session = self.shell_session.as_ref()?;
+        session
+            .disconnect_reason()
+            .or_else(|| self.shell_poll_failure.clone())
     }
 
     pub fn wait_for_shell_exit_drain(&self, timeout: std::time::Duration) {
@@ -1303,6 +2030,16 @@ impl SessionRuntime {
             .as_mut()
             .expect("shell session checked above");
         shell_session.write_input(bytes)?;
+        if self.transport_kind == TransportKind::Serial && !bytes.is_empty() {
+            // Serial HEX log for ordinary terminal input: mirror the transport
+            // newline conversion so TX records what the transport actually
+            // emits. Raw HEX sends bypass this path and this state.
+            let newline = self.serial_newline_target();
+            let (converted, next_suppress) =
+                convert_serial_newlines(bytes, newline, self.serial_newline_suppress_lf);
+            self.serial_newline_suppress_lf = next_suppress;
+            self.record_serial_hex(SerialHexDirection::Tx, &converted);
+        }
         if !bytes.is_empty() {
             // 数据流动（上行）：成功写入 shell 的用户/同步/MCP 输入字节。
             // 0 字节不点亮；`poll_shell_output` 中解析器自动回写的 VT 应答
@@ -1311,8 +2048,206 @@ impl SessionRuntime {
         }
         // N6：勾选"记录本地输入"的手动日志按 Input 方向记录（自动日志不记输入，
         // 沿用 G0 语义）。
-        self.record_transcript_chunk(TranscriptDirection::Input, bytes);
+        // Track the transmitted input through the codec's logging decoder so
+        // text transcripts show the original Unicode (including stateful
+        // encodings) instead of lossy-decoding raw wire bytes.
+        let transcript_input = if self.supports_encoding() {
+            self.codec
+                .as_mut()
+                .map(|codec| codec.decode_transcript_input(bytes))
+        } else {
+            None
+        };
+        self.record_transcript_chunk(
+            TranscriptDirection::Input,
+            bytes,
+            transcript_input.as_deref(),
+        );
         self.poll_shell_output()
+    }
+
+    /// Serial newline sequence the transport uses for ordinary input.
+    fn serial_newline_target(&self) -> SerialNewline {
+        self.serial_config
+            .as_ref()
+            .map_or(SerialNewline::Cr, |profile| profile.newline)
+    }
+
+    /// Whether this runtime is backed by a serial transport.
+    #[must_use]
+    pub fn is_serial(&self) -> bool {
+        self.transport_kind == TransportKind::Serial
+    }
+
+    /// Serial advanced view: current HEX-display toggle.
+    #[must_use]
+    pub fn serial_hex_display(&self) -> bool {
+        self.serial_hex_display
+    }
+
+    /// Serial advanced view: runtime newline choice appended to HEX sends.
+    #[must_use]
+    pub fn serial_hex_send_newline(&self) -> SerialNewline {
+        self.serial_hex_send_newline
+    }
+
+    /// Latest serial advanced-operation failure; empty when clean.
+    #[must_use]
+    pub fn serial_advanced_error(&self) -> &str {
+        &self.serial_advanced_error
+    }
+
+    /// Records an inline serial advanced-operation failure.
+    pub fn set_serial_advanced_error(&mut self, message: impl Into<String>) {
+        self.serial_advanced_error = message.into();
+    }
+
+    /// Clears the inline serial advanced-operation failure.
+    pub fn clear_serial_advanced_error(&mut self) {
+        self.serial_advanced_error.clear();
+    }
+
+    /// Sets the runtime HEX-display toggle and mirrors it into the serial
+    /// profile so reconnect/save keep the chosen preference.
+    pub fn set_serial_hex_display(&mut self, enabled: bool) {
+        self.serial_hex_display = enabled;
+        if let Some(profile) = self.serial_config.as_mut() {
+            profile.hex_display = enabled;
+        }
+    }
+
+    /// Sets the runtime HEX-send newline choice and mirrors it into the serial
+    /// profile so reconnect/save keep the chosen preference.
+    pub fn set_serial_hex_send_newline(&mut self, newline: SerialNewline) {
+        self.serial_hex_send_newline = newline;
+        if let Some(profile) = self.serial_config.as_mut() {
+            profile.hex_send_newline = newline;
+        }
+    }
+
+    /// Clears only the bounded raw HEX log; the terminal grid/scrollback is
+    /// untouched.
+    pub fn clear_serial_hex_log(&mut self) {
+        self.serial_hex_log.clear();
+    }
+
+    /// Number of raw bytes currently held by the bounded HEX log.
+    #[must_use]
+    pub fn serial_hex_log_bytes(&self) -> usize {
+        self.serial_hex_log
+            .iter()
+            .map(|entry| entry.bytes.len())
+            .sum()
+    }
+
+    /// Number of rendered lines the current HEX log would produce.
+    #[must_use]
+    pub fn serial_hex_log_lines(&self) -> usize {
+        self.serial_hex_log
+            .iter()
+            .map(|entry| entry.bytes.len().div_ceil(SERIAL_HEX_BYTES_PER_LINE))
+            .sum()
+    }
+
+    /// Appends one raw RX/TX run to the bounded serial HEX log.
+    ///
+    /// Only serial runtimes record anything; empty runs are ignored. The log
+    /// is bounded by both raw bytes ([`SERIAL_HEX_LOG_MAX_BYTES`]) and rendered
+    /// lines ([`SERIAL_HEX_LOG_MAX_LINES`]): the oldest whole entries are
+    /// dropped until both bounds hold. A single run larger than the byte cap
+    /// keeps its newest bytes.
+    fn record_serial_hex(&mut self, direction: SerialHexDirection, bytes: &[u8]) {
+        if self.transport_kind != TransportKind::Serial || bytes.is_empty() {
+            return;
+        }
+        let bytes = if bytes.len() > SERIAL_HEX_LOG_MAX_BYTES {
+            &bytes[bytes.len() - SERIAL_HEX_LOG_MAX_BYTES..]
+        } else {
+            bytes
+        };
+        self.serial_hex_log.push_back(SerialHexEntry {
+            direction,
+            bytes: bytes.to_vec(),
+        });
+        while self.serial_hex_log_bytes() > SERIAL_HEX_LOG_MAX_BYTES
+            || self.serial_hex_log_lines() > SERIAL_HEX_LOG_MAX_LINES
+        {
+            if self.serial_hex_log.pop_front().is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Formats the bounded RX/TX log for the serial HEX view.
+    ///
+    /// One entry starts a line with `RX ` / `TX `, bytes are uppercase
+    /// two-digit hex separated by spaces, and runs wrap every 16 bytes with a
+    /// three-space continuation prefix so direction columns stay aligned.
+    /// Empty when the log has no data.
+    #[must_use]
+    pub fn serial_hex_text(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for entry in &self.serial_hex_log {
+            let mut first_line = true;
+            for chunk in entry.bytes.chunks(SERIAL_HEX_BYTES_PER_LINE) {
+                let mut line = String::with_capacity(4 + chunk.len() * 3);
+                if first_line {
+                    line.push_str(entry.direction.label());
+                    line.push(' ');
+                    first_line = false;
+                } else {
+                    line.push_str("   ");
+                }
+                for (index, byte) in chunk.iter().enumerate() {
+                    if index > 0 {
+                        line.push(' ');
+                    }
+                    let _ = write!(&mut line, "{byte:02X}");
+                }
+                lines.push(line);
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// Writes one raw serial payload (parsed HEX bytes plus the chosen newline)
+    /// directly through `ShellSession::write_raw_input`, bypassing terminal
+    /// newline conversion, local echo, the terminal parser, the codec and the
+    /// terminal transcript log.
+    ///
+    /// On success the exact bytes are recorded as `TX` in the bounded serial HEX
+    /// log and a non-empty write lights the input dataflow indicator. A
+    /// transport failure is returned unchanged and adds no `TX` entry; the
+    /// transport marks itself disconnected and keeps its disconnect reason.
+    pub(crate) fn write_serial_raw_bytes(&mut self, bytes: &[u8]) -> Result<(), SshError> {
+        if !self.is_serial() {
+            return Err(SshError::new(
+                SshErrorKind::Unsupported,
+                "The active session is not a serial session.",
+            ));
+        }
+        if self.state != SessionState::Connected || self.shell_session.is_none() {
+            return Err(SshError::new(
+                SshErrorKind::Channel,
+                "The serial session is not connected.",
+            ));
+        }
+        self.mark_mcp_input_watermark();
+        let shell_session = self.shell_session.as_mut().ok_or_else(|| {
+            SshError::new(
+                SshErrorKind::Channel,
+                "The serial session is not connected.",
+            )
+        })?;
+        shell_session.write_raw_input(bytes)?;
+        self.record_serial_hex(SerialHexDirection::Tx, bytes);
+        if !bytes.is_empty() {
+            self.last_input_activity = Some(Instant::now());
+        }
+        // Drain any immediately available device output. The HEX payload itself
+        // never enters the terminal parser/codec or the terminal transcript log.
+        let _ = self.poll_shell_output();
+        Ok(())
     }
 
     pub fn resize_shell_pty(
@@ -1349,6 +2284,12 @@ impl SessionRuntime {
         };
         shell_session.disconnect()?;
         self.shell_session = None;
+        self.shell_poll_failure = None;
+        if self.is_serial() {
+            self.serial_hex_log.clear();
+            self.serial_advanced_error.clear();
+            self.serial_newline_suppress_lf = false;
+        }
         self.terminal_grid.set_reported_cwd(None);
         Ok(())
     }
@@ -1379,6 +2320,24 @@ impl SessionRuntime {
     }
 
     pub fn to_session_profile(&self, profile_id: String) -> SessionProfile {
+        if self.transport_kind == TransportKind::Telnet {
+            let mut profile = SessionProfile::new_telnet(
+                profile_id,
+                self.display_name.clone(),
+                self.ssh_config.host.clone(),
+                self.ssh_config.port,
+            );
+            profile.encoding = self.encoding;
+            profile.telnet = self.telnet_config.clone();
+            return profile;
+        }
+        if self.transport_kind == TransportKind::Serial {
+            let serial = self.serial_config.clone().unwrap_or_default();
+            let mut profile =
+                SessionProfile::new_serial(profile_id, self.display_name.clone(), serial);
+            profile.encoding = self.encoding;
+            return profile;
+        }
         let mut profile = SessionProfile::new(
             profile_id,
             self.display_name.clone(),
@@ -1389,16 +2348,35 @@ impl SessionRuntime {
         profile.host_key_policy = Some(crate::runtime::runtime_host_key_policy_to_config(
             &self.ssh_config.host_key_policy,
         ));
+        profile.encoding = self.encoding;
+        profile.algorithms = Some(self.ssh_config.algorithms.clone());
         profile
     }
 
-    fn record_transcript_chunk(&mut self, direction: TranscriptDirection, bytes: &[u8]) {
+    fn record_transcript_chunk(
+        &mut self,
+        direction: TranscriptDirection,
+        bytes: &[u8],
+        decoded_text: Option<&str>,
+    ) {
         // 输出始终写入当前日志；输入只在手动日志勾选"记录本地输入"时写入。
         if direction == TranscriptDirection::Input && !self.manual_logging_includes_input() {
             return;
         }
+        if self.session_logger.is_none() {
+            return;
+        }
+        // Raw keeps the exact transport bytes. Sanitized (text) records decoded
+        // Unicode: output/remote input callers pass the decoded text, local
+        // shells already deliver UTF-8 text.
+        let payload: Cow<'_, [u8]> = match self.session_log_format {
+            TranscriptFormat::Raw => Cow::Borrowed(bytes),
+            TranscriptFormat::Sanitized => {
+                decoded_text.map_or(Cow::Borrowed(bytes), |text| Cow::Borrowed(text.as_bytes()))
+            }
+        };
         let failed = match self.session_logger.as_mut() {
-            Some(logger) => logger.record(direction, bytes).is_err(),
+            Some(logger) => logger.record(direction, &payload).is_err(),
             None => false,
         };
         if failed {
@@ -1455,6 +2433,7 @@ impl SessionRuntime {
         options: SessionLogOptions,
         include_input: bool,
     ) -> io::Result<PathBuf> {
+        let format = options.format;
         let logger = SessionLogger::open_with(options)?;
         let path = logger.path().clone();
         if let Some(previous) = self.session_logger.take() {
@@ -1467,6 +2446,7 @@ impl SessionRuntime {
         self.manual_logging = Some(ManualLoggingOptions { include_input });
         self.auto_logging_suppressed = true;
         self.last_logging_path = Some(path.clone());
+        self.session_log_format = format;
         self.session_logger = Some(logger);
         Ok(path)
     }
@@ -1559,6 +2539,8 @@ fn transcript_format(logging: &LoggingProfile) -> TranscriptFormat {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use yshell_terminal::TerminalCell;
 
     use super::*;
@@ -2127,5 +3109,606 @@ mod tests {
             Some(at),
             at + TERMINAL_ACTIVITY_HOLD
         ));
+    }
+
+    fn serial_runtime_for_test(profile: SerialProfile) -> SessionRuntime {
+        SessionRuntime::from_serial(
+            1,
+            "COM_TEST 115200 8N1".to_owned(),
+            profile,
+            Encoding::Utf8,
+            SessionSource::Manual,
+        )
+    }
+
+    #[test]
+    fn serial_runtime_initializes_advanced_state_from_profile_and_syncs_changes() {
+        let profile = SerialProfile {
+            port: "COM_TEST".to_owned(),
+            hex_display: true,
+            hex_send_newline: SerialNewline::CrLf,
+            ..SerialProfile::default()
+        };
+        let mut runtime = serial_runtime_for_test(profile);
+        assert!(runtime.is_serial());
+        assert!(runtime.serial_hex_display());
+        assert_eq!(runtime.serial_hex_send_newline(), SerialNewline::CrLf);
+        assert!(runtime.serial_advanced_error().is_empty());
+
+        runtime.set_serial_hex_display(false);
+        assert!(!runtime.serial_hex_display());
+        assert!(
+            !runtime
+                .serial_config
+                .as_ref()
+                .expect("serial profile")
+                .hex_display
+        );
+
+        // Runtime choices stay on the profile so reconnect/save keep them.
+        runtime.set_serial_hex_send_newline(SerialNewline::Lf);
+        assert_eq!(runtime.serial_hex_send_newline(), SerialNewline::Lf);
+        assert_eq!(
+            runtime
+                .serial_config
+                .as_ref()
+                .expect("serial profile")
+                .hex_send_newline,
+            SerialNewline::Lf
+        );
+
+        runtime.set_serial_advanced_error("bad hex");
+        assert_eq!(runtime.serial_advanced_error(), "bad hex");
+        runtime.clear_serial_advanced_error();
+        assert!(runtime.serial_advanced_error().is_empty());
+    }
+
+    #[test]
+    fn serial_hex_log_is_bounded_formats_rx_tx_and_never_touches_the_terminal() {
+        let mut runtime = serial_runtime_for_test(SerialProfile::default());
+        runtime
+            .terminal_parser
+            .advance(&mut runtime.terminal_grid, b"hello\r\nworld");
+        let grid_before = runtime.visible_text();
+
+        runtime.record_serial_hex(SerialHexDirection::Rx, b"Hello");
+        runtime.record_serial_hex(SerialHexDirection::Tx, &[0x00, 0xFF]);
+        assert_eq!(runtime.serial_hex_text(), "RX 48 65 6C 6C 6F\nTX 00 FF");
+        // The parser/grid only ever saw the ordinary terminal output.
+        assert_eq!(runtime.visible_text(), grid_before);
+
+        // A single oversized run keeps its newest bytes; the total stays
+        // within both the byte and rendered-line bounds.
+        let large = vec![0xAB_u8; SERIAL_HEX_LOG_MAX_BYTES + 1024];
+        runtime.record_serial_hex(SerialHexDirection::Rx, &large);
+        assert!(runtime.serial_hex_log_bytes() <= SERIAL_HEX_LOG_MAX_BYTES);
+        assert!(runtime.serial_hex_log_lines() <= SERIAL_HEX_LOG_MAX_LINES);
+
+        // Many tiny runs drop the oldest whole entries once the caps are hit.
+        for index in 0..2000u32 {
+            runtime.record_serial_hex(SerialHexDirection::Tx, &[index as u8]);
+        }
+        assert!(runtime.serial_hex_log_bytes() <= SERIAL_HEX_LOG_MAX_BYTES);
+        assert!(runtime.serial_hex_log_lines() <= SERIAL_HEX_LOG_MAX_LINES);
+        assert!(!runtime.serial_hex_text().is_empty());
+
+        // Long runs wrap every 16 bytes with an aligned continuation prefix.
+        runtime.clear_serial_hex_log();
+        runtime.record_serial_hex(SerialHexDirection::Rx, &[0x01; 17]);
+        let text = runtime.serial_hex_text();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("RX 01 01"));
+        assert!(lines[1].starts_with("   "));
+
+        // Clearing the HEX log leaves the terminal grid/scrollback untouched.
+        runtime.clear_serial_hex_log();
+        assert!(runtime.serial_hex_text().is_empty());
+        assert_eq!(runtime.serial_hex_log_bytes(), 0);
+        assert_eq!(runtime.visible_text(), grid_before);
+
+        // Non-serial runtimes never record HEX traffic.
+        let mut draft = SessionRuntime::draft(1);
+        draft.record_serial_hex(SerialHexDirection::Rx, b"ignored");
+        assert!(draft.serial_hex_text().is_empty());
+    }
+
+    #[derive(Debug)]
+    struct RawRecordingShell {
+        raw_writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        input_writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        fail_raw: bool,
+        connected: bool,
+    }
+
+    impl ShellSession for RawRecordingShell {
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+
+        fn poll_output(&mut self) -> yshell_ssh::SshResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn write_input(&mut self, bytes: &[u8]) -> yshell_ssh::SshResult<()> {
+            self.input_writes
+                .lock()
+                .expect("input writes lock")
+                .push(bytes.to_vec());
+            Ok(())
+        }
+
+        fn write_raw_input(&mut self, bytes: &[u8]) -> yshell_ssh::SshResult<()> {
+            if self.fail_raw {
+                self.connected = false;
+                return Err(yshell_ssh::SshError::new(
+                    yshell_ssh::SshErrorKind::Io,
+                    "simulated serial write failed",
+                ));
+            }
+            self.raw_writes
+                .lock()
+                .expect("raw writes lock")
+                .push(bytes.to_vec());
+            Ok(())
+        }
+
+        fn resize_pty(&mut self, _size: yshell_ssh::PtySize) -> yshell_ssh::SshResult<()> {
+            Ok(())
+        }
+
+        fn disconnect(&mut self) -> yshell_ssh::SshResult<()> {
+            self.connected = false;
+            Ok(())
+        }
+    }
+
+    /// Recorded write payloads shared between a test shell and its assertions.
+    type RecordedWrites = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    fn raw_recording_runtime(fail_raw: bool) -> (SessionRuntime, RecordedWrites, RecordedWrites) {
+        let profile = SerialProfile {
+            port: "COM_TEST".to_owned(),
+            newline: SerialNewline::Cr,
+            local_echo: true,
+            ..SerialProfile::default()
+        };
+        let mut runtime = serial_runtime_for_test(profile);
+        let raw_writes: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let input_writes: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let shell = RawRecordingShell {
+            raw_writes: raw_writes.clone(),
+            input_writes: input_writes.clone(),
+            fail_raw,
+            connected: true,
+        };
+        runtime.attach_shell_session(Box::new(shell));
+        runtime.set_state(SessionState::Connected);
+        (runtime, raw_writes, input_writes)
+    }
+
+    #[test]
+    fn serial_raw_write_sends_exact_bytes_and_records_tx_once() {
+        let (mut runtime, raw_writes, input_writes) = raw_recording_runtime(false);
+        // Ordinary-input converter carry-over must stay untouched so the Host
+        // mirror remains in sync with the transport.
+        runtime.serial_newline_suppress_lf = true;
+        let grid_before = runtime.visible_text();
+        let payload = b"\r\nA\r";
+        runtime
+            .write_serial_raw_bytes(payload)
+            .expect("raw serial write");
+        assert_eq!(
+            raw_writes.lock().expect("raw writes lock").as_slice(),
+            &[payload.to_vec()]
+        );
+        assert!(
+            input_writes.lock().expect("input writes lock").is_empty(),
+            "raw bytes must not fall back to terminal write_input"
+        );
+        assert_eq!(runtime.serial_hex_text(), "TX 0D 0A 41 0D");
+        assert_eq!(runtime.visible_text(), grid_before);
+        assert!(
+            runtime.serial_newline_suppress_lf,
+            "raw writes must not change ordinary newline state"
+        );
+        assert!(runtime.terminal_dataflow_at(Instant::now()).0);
+    }
+
+    #[test]
+    fn serial_raw_write_returns_transport_failure_without_tx_or_activity() {
+        let (mut runtime, raw_writes, input_writes) = raw_recording_runtime(true);
+        runtime.serial_newline_suppress_lf = true;
+        let error = runtime
+            .write_serial_raw_bytes(b"\r\nA")
+            .expect_err("raw write failures must reach the Host");
+        assert_eq!(error.kind, yshell_ssh::SshErrorKind::Io);
+        assert!(error.message.contains("simulated serial write failed"));
+        assert!(raw_writes.lock().expect("raw writes lock").is_empty());
+        assert!(input_writes.lock().expect("input writes lock").is_empty());
+        assert!(runtime.serial_hex_text().is_empty());
+        assert_eq!(runtime.terminal_dataflow_at(Instant::now()), (false, false));
+        assert!(runtime.serial_newline_suppress_lf);
+        assert_eq!(runtime.shell_is_connected(), Some(false));
+    }
+
+    #[test]
+    fn serial_raw_write_requires_a_connected_serial_runtime() {
+        let mut pending = serial_runtime_for_test(SerialProfile::default());
+        let error = pending
+            .write_serial_raw_bytes(b"x")
+            .expect_err("a pending serial runtime cannot write");
+        assert_eq!(error.kind, yshell_ssh::SshErrorKind::Channel);
+        assert!(error.message.contains("not connected"));
+
+        let (mut idle, _raw_writes, _input_writes) = raw_recording_runtime(false);
+        idle.set_state(SessionState::Idle);
+        let error = idle
+            .write_serial_raw_bytes(b"x")
+            .expect_err("an attached shell still needs a Connected runtime state");
+        assert_eq!(error.kind, yshell_ssh::SshErrorKind::Channel);
+        assert!(error.message.contains("not connected"));
+
+        let mut draft = SessionRuntime::draft(1);
+        let error = draft
+            .write_serial_raw_bytes(b"x")
+            .expect_err("a non-serial runtime cannot use serial raw writes");
+        assert_eq!(error.kind, yshell_ssh::SshErrorKind::Unsupported);
+        assert!(error.message.contains("not a serial session"));
+    }
+
+    #[derive(Debug)]
+    enum PollStep {
+        Output(Vec<u8>),
+        Error,
+    }
+
+    /// Scripted shell: returns queued chunks/errors and exposes an optional
+    /// one-shot local echo queue, without ever changing its `connected` flag on
+    /// a poll error (proves the Host itself tracks the disconnect).
+    #[derive(Debug)]
+    struct ScriptedPollShell {
+        steps: VecDeque<PollStep>,
+        local_echo: Vec<u8>,
+        connected: bool,
+        poll_calls: Arc<Mutex<usize>>,
+    }
+
+    impl ShellSession for ScriptedPollShell {
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+
+        fn poll_output(&mut self) -> yshell_ssh::SshResult<Vec<u8>> {
+            *self.poll_calls.lock().expect("poll call counter") += 1;
+            match self.steps.pop_front() {
+                Some(PollStep::Output(bytes)) => Ok(bytes),
+                Some(PollStep::Error) => {
+                    Err(SshError::new(SshErrorKind::Io, "simulated read failure"))
+                }
+                None => Ok(Vec::new()),
+            }
+        }
+
+        fn take_local_echo(&mut self) -> Vec<u8> {
+            std::mem::take(&mut self.local_echo)
+        }
+
+        fn write_input(&mut self, _bytes: &[u8]) -> yshell_ssh::SshResult<()> {
+            Ok(())
+        }
+
+        fn resize_pty(&mut self, _size: PtySize) -> yshell_ssh::SshResult<()> {
+            Ok(())
+        }
+
+        fn disconnect(&mut self) -> yshell_ssh::SshResult<()> {
+            self.connected = false;
+            Ok(())
+        }
+    }
+
+    /// Always returns one non-empty chunk: continuous output that must be
+    /// bounded by the Host poll budget and resumed on the next tick.
+    #[derive(Debug)]
+    struct ContinuousPollShell {
+        chunk: Vec<u8>,
+        poll_calls: Arc<Mutex<usize>>,
+    }
+
+    impl ShellSession for ContinuousPollShell {
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        fn poll_output(&mut self) -> yshell_ssh::SshResult<Vec<u8>> {
+            *self.poll_calls.lock().expect("poll call counter") += 1;
+            Ok(self.chunk.clone())
+        }
+
+        fn write_input(&mut self, _bytes: &[u8]) -> yshell_ssh::SshResult<()> {
+            Ok(())
+        }
+
+        fn resize_pty(&mut self, _size: PtySize) -> yshell_ssh::SshResult<()> {
+            Ok(())
+        }
+
+        fn disconnect(&mut self) -> yshell_ssh::SshResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn poll_error_after_output_keeps_payload_and_reports_disconnect_once() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let log_path = temp.path().join("poll-after-error.log");
+        let mut runtime = serial_runtime_for_test(SerialProfile::default());
+        runtime.set_state(SessionState::Connected);
+        runtime
+            .start_logging(
+                SessionLogOptions::new(log_path.clone()).with_format(TranscriptFormat::Sanitized),
+                false,
+            )
+            .expect("start sanitized logging");
+        let calls = Arc::new(Mutex::new(0usize));
+        runtime.attach_shell_session(Box::new(ScriptedPollShell {
+            steps: VecDeque::from(vec![PollStep::Output(b"abc".to_vec()), PollStep::Error]),
+            local_echo: Vec::new(),
+            connected: true,
+            poll_calls: calls.clone(),
+        }));
+
+        let chunks = runtime
+            .poll_shell_output()
+            .expect("payload collected before the read error must be kept");
+        assert_eq!(chunks, vec![b"abc".to_vec()]);
+        assert_eq!(
+            runtime.visible_text().trim(),
+            "abc",
+            "the collected payload reaches the grid before the disconnect is handled"
+        );
+        assert_eq!(runtime.serial_hex_text(), "RX 61 62 63");
+        assert_eq!(
+            runtime.shell_is_connected(),
+            Some(false),
+            "a poll error after payload still marks the shell closed for the tab fallback"
+        );
+        assert_eq!(
+            runtime.shell_disconnect_reason().as_deref(),
+            Some("simulated read failure")
+        );
+        assert_eq!(runtime.terminal_dataflow_at(Instant::now()), (false, true));
+
+        runtime.stop_logging().expect("stop logging");
+        let log = std::fs::read_to_string(&log_path).expect("read transcript");
+        assert_eq!(
+            log.matches("output\tabc").count(),
+            1,
+            "payload must be logged exactly once: {log:?}"
+        );
+
+        // The failure is recorded, so later ticks are harmless no-ops: no
+        // re-poll, no duplicate RX HEX, no duplicate transcript/render.
+        let next = runtime
+            .poll_shell_output()
+            .expect("next tick after recorded failure");
+        assert!(next.is_empty());
+        assert_eq!(
+            *calls.lock().expect("poll call counter"),
+            2,
+            "the loop stops at the error and never polls the dead shell again"
+        );
+        assert_eq!(runtime.serial_hex_log_bytes(), 3);
+        assert_eq!(runtime.serial_hex_text(), "RX 61 62 63");
+        assert_eq!(runtime.visible_text().trim(), "abc");
+    }
+
+    #[test]
+    fn local_echo_is_displayed_without_rx_hex_transcript_or_output_activity() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let log_path = temp.path().join("local-echo.log");
+        let mut runtime = serial_runtime_for_test(SerialProfile {
+            port: "COM_TEST".to_owned(),
+            local_echo: true,
+            ..SerialProfile::default()
+        });
+        runtime.set_state(SessionState::Connected);
+        runtime
+            .start_logging(
+                SessionLogOptions::new(log_path.clone()).with_format(TranscriptFormat::Sanitized),
+                false,
+            )
+            .expect("start sanitized logging");
+        let calls = Arc::new(Mutex::new(0usize));
+        runtime.attach_shell_session(Box::new(ScriptedPollShell {
+            steps: VecDeque::from(vec![PollStep::Output(b"real".to_vec())]),
+            local_echo: b"local".to_vec(),
+            connected: true,
+            poll_calls: calls.clone(),
+        }));
+        runtime.reset_terminal_activity_for_testing();
+
+        let chunks = runtime.poll_shell_output().expect("poll output");
+        assert_eq!(
+            chunks,
+            vec![b"real".to_vec()],
+            "only real received output is returned; local echo is display-only"
+        );
+        assert_eq!(
+            runtime.visible_text().trim(),
+            "localreal",
+            "local echo renders first, before newly received output"
+        );
+        assert_eq!(
+            runtime.serial_hex_text(),
+            "RX 72 65 61 6C",
+            "local echo must not enter the RX HEX log"
+        );
+        let (input, output) = runtime.terminal_dataflow_at(Instant::now());
+        assert!(!input, "local echo is not input activity");
+        assert!(output, "the real received chunk lights output activity");
+
+        runtime.stop_logging().expect("stop logging");
+        let log = std::fs::read_to_string(&log_path).expect("read transcript");
+        assert!(log.contains("output\treal"), "{log:?}");
+        assert!(
+            !log.contains("local"),
+            "local echo must not become transcript Output: {log:?}"
+        );
+    }
+
+    #[test]
+    fn local_echo_only_poll_updates_the_grid_without_activity_or_rx() {
+        let mut runtime = serial_runtime_for_test(SerialProfile::default());
+        runtime.set_state(SessionState::Connected);
+        let calls = Arc::new(Mutex::new(0usize));
+        runtime.attach_shell_session(Box::new(ScriptedPollShell {
+            steps: VecDeque::new(),
+            local_echo: b"typed".to_vec(),
+            connected: true,
+            poll_calls: calls.clone(),
+        }));
+        runtime.reset_terminal_activity_for_testing();
+        let frame_before = runtime.frame_id();
+
+        let chunks = runtime.poll_shell_output().expect("echo-only poll");
+        assert!(chunks.is_empty(), "no real output was received");
+        assert!(runtime.frame_id() > frame_before, "the echo must repaint");
+        assert_eq!(runtime.visible_text().trim(), "typed");
+        assert!(runtime.serial_hex_text().is_empty());
+        assert_eq!(
+            runtime.terminal_dataflow_at(Instant::now()),
+            (false, false),
+            "display-only local echo lights neither dataflow direction"
+        );
+
+        // The echo tail was consumed; the next idle poll does not duplicate it.
+        let next = runtime.poll_shell_output().expect("idle poll");
+        assert!(next.is_empty());
+        assert_eq!(runtime.visible_text().trim(), "typed");
+    }
+
+    #[test]
+    fn poll_shell_output_bounds_continuous_output_by_chunks_and_bytes() {
+        // Chunk budget: one-byte chunks stop at MAX_SHELL_POLL_CHUNKS.
+        let mut runtime = serial_runtime_for_test(SerialProfile::default());
+        runtime.set_state(SessionState::Connected);
+        let calls = Arc::new(Mutex::new(0usize));
+        runtime.attach_shell_session(Box::new(ContinuousPollShell {
+            chunk: vec![b'x'],
+            poll_calls: calls.clone(),
+        }));
+        let first = runtime.poll_shell_output().expect("bounded poll");
+        assert_eq!(first.len(), MAX_SHELL_POLL_CHUNKS);
+        assert_eq!(
+            *calls.lock().expect("poll call counter"),
+            MAX_SHELL_POLL_CHUNKS
+        );
+        let second = runtime
+            .poll_shell_output()
+            .expect("the next tick resumes remaining output");
+        assert_eq!(second.len(), MAX_SHELL_POLL_CHUNKS);
+        assert_eq!(
+            *calls.lock().expect("poll call counter"),
+            MAX_SHELL_POLL_CHUNKS * 2,
+            "remaining output stays queued for subsequent ticks"
+        );
+
+        // Byte budget: large chunks stop once MAX_SHELL_POLL_BYTES is reached.
+        let mut wide = serial_runtime_for_test(SerialProfile::default());
+        wide.set_state(SessionState::Connected);
+        let calls = Arc::new(Mutex::new(0usize));
+        let chunk_bytes = 64 * 1024;
+        wide.attach_shell_session(Box::new(ContinuousPollShell {
+            chunk: vec![b'y'; chunk_bytes],
+            poll_calls: calls.clone(),
+        }));
+        let first = wide.poll_shell_output().expect("bounded by bytes");
+        assert_eq!(first.len(), MAX_SHELL_POLL_BYTES / chunk_bytes);
+        assert!(first.iter().map(Vec::len).sum::<usize>() <= MAX_SHELL_POLL_BYTES);
+        assert_eq!(*calls.lock().expect("poll call counter"), first.len());
+    }
+
+    #[test]
+    fn sanitized_transcript_logs_decoded_gbk_output_without_lossy_bytes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let log_path = temp.path().join("gbk-output.log");
+        let mut runtime = SessionRuntime::draft(1);
+        runtime.set_encoding(Encoding::Gbk);
+        let mut shell =
+            yshell_test_support::TestShellSession::open(&runtime.ssh_config).expect("test shell");
+        shell.clear_pending_output();
+        // GBK bytes for "中文\r\n".
+        shell.push_pending_output(vec![0xD6_u8, 0xD0, 0xCE, 0xC4, b'\r', b'\n']);
+        runtime.attach_shell_session(Box::new(shell));
+        runtime.set_state(SessionState::Connected);
+        runtime
+            .start_logging(
+                SessionLogOptions::new(log_path.clone()).with_format(TranscriptFormat::Sanitized),
+                false,
+            )
+            .expect("start sanitized logging");
+        runtime.poll_shell_output().expect("poll output");
+        runtime.stop_logging().expect("stop logging");
+
+        let log = std::fs::read_to_string(&log_path).expect("sanitized log is UTF-8 text");
+        assert!(log.contains("output\t中文"), "{log:?}");
+        assert!(
+            !log.contains('\u{fffd}'),
+            "lossy decode leaked into transcript: {log:?}"
+        );
+    }
+
+    #[test]
+    fn transcript_input_uses_decoded_unicode_for_sanitized_and_raw_bytes_for_raw() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sanitized_path = temp.path().join("gbk-input-sanitized.log");
+        // GBK bytes for "中文\n".
+        let gbk_text = [0xD6_u8, 0xD0, 0xCE, 0xC4, b'\n'];
+        let (mut runtime, _raw_writes, input_writes) = raw_recording_runtime(false);
+        runtime.set_encoding(Encoding::Gbk);
+        runtime
+            .start_logging(
+                SessionLogOptions::new(sanitized_path.clone())
+                    .with_format(TranscriptFormat::Sanitized),
+                true,
+            )
+            .expect("start sanitized logging");
+        runtime
+            .write_terminal_input(&gbk_text)
+            .expect("write GBK input");
+        runtime.stop_logging().expect("stop sanitized logging");
+
+        let log = std::fs::read_to_string(&sanitized_path).expect("sanitized log is UTF-8 text");
+        assert!(log.contains("input\t中文"), "{log:?}");
+        assert!(
+            !log.contains('\u{fffd}'),
+            "lossy decode leaked into transcript: {log:?}"
+        );
+        assert_eq!(
+            input_writes.lock().expect("input writes lock").as_slice(),
+            &[gbk_text.to_vec()],
+            "the transport must receive the already-encoded GBK bytes"
+        );
+
+        let raw_path = temp.path().join("gbk-input-raw.log");
+        let raw_request =
+            SessionLogOptions::new(raw_path.clone()).with_format(TranscriptFormat::Raw);
+        runtime
+            .start_logging(raw_request, true)
+            .expect("start raw logging");
+        runtime
+            .write_terminal_input(&gbk_text)
+            .expect("write raw-logged input");
+        runtime.stop_logging().expect("stop raw logging");
+
+        let raw_log = std::fs::read(&raw_path).expect("read raw log");
+        assert!(
+            raw_log
+                .windows(gbk_text.len())
+                .any(|window| window == gbk_text.as_slice()),
+            "raw transcript must keep the original GBK bytes: {raw_log:?}"
+        );
     }
 }

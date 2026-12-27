@@ -829,7 +829,11 @@ fn remove_folder(folders: &mut Vec<FolderProfile>, id: &str) -> Option<FolderPro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{AuthMethod, LoginStep, LoginStepAction, TunnelForward, TunnelForwardKind};
+    use crate::schema::{
+        AuthMethod, Encoding, LoginStep, LoginStepAction, SerialFlowControl, SerialNewline,
+        SerialParity, SerialProfile, SerialStopBits, SessionType, TelnetLocalEcho, TelnetProfile,
+        TunnelForward, TunnelForwardKind,
+    };
     use tempfile::TempDir;
 
     fn sample_tree() -> Vec<FolderProfile> {
@@ -987,5 +991,124 @@ mod tests {
         store.update_session(&mut folders, updated).expect("rename");
         assert!(!temp.path().join("sessions/Prod/web.toml").exists());
         assert!(temp.path().join("sessions/Prod/portal.toml").exists());
+    }
+
+    #[test]
+    fn legacy_ssh_session_file_loads_with_new_field_defaults() {
+        let temp = TempDir::new().expect("tempdir");
+        let store = SessionTreeStore::new(temp.path());
+        let folder_dir = temp.path().join("sessions/Prod");
+        fs::create_dir_all(&folder_dir).expect("mkdir");
+        fs::write(folder_dir.join(".folder.toml"), "id = \"folder-prod\"\n").expect("meta");
+        fs::write(
+            folder_dir.join("Web.toml"),
+            r#"
+id = "legacy-web"
+name = "Web"
+host = "web.example.test"
+port = 2222
+username = "deploy"
+tags = ["prod"]
+"#,
+        )
+        .expect("legacy session");
+
+        let (folders, warnings) = store.load();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let session = &folders[0].sessions[0];
+        assert_eq!(
+            session.name, "Web",
+            "the file stem remains the display name"
+        );
+        assert_eq!(session.session_type, SessionType::Ssh);
+        assert_eq!(session.encoding, Encoding::default());
+        assert!(session.telnet.is_none());
+        assert!(session.serial.is_none());
+        assert!(session.algorithms.is_none());
+        assert_eq!(session.host, "web.example.test");
+        assert_eq!(session.port, 2222);
+        assert_eq!(session.username.as_deref(), Some("deploy"));
+        assert_eq!(session.tags, ["prod"]);
+
+        // Rewriting the legacy file adds the explicit type/encoding and loads
+        // back to the same SSH session.
+        store.write_tree(&folders).expect("rewrite");
+        let rewritten = fs::read_to_string(folder_dir.join("Web.toml")).expect("rewritten file");
+        assert!(rewritten.contains("type = \"ssh\""), "{rewritten}");
+        assert!(rewritten.contains("encoding = "), "{rewritten}");
+        let (reloaded, warnings) = store.load();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(reloaded, folders);
+    }
+
+    #[test]
+    fn telnet_and_serial_sessions_round_trip_through_session_tree() {
+        let temp = TempDir::new().expect("tempdir");
+        let store = SessionTreeStore::new(temp.path());
+        let mut folder = FolderProfile::new("folder-proto", "Protocols");
+        let mut telnet =
+            SessionProfile::new_telnet("telnet-1", "Router", "router.example.test", 2323);
+        telnet.telnet = Some(TelnetProfile {
+            local_echo: TelnetLocalEcho::Disabled,
+        });
+        let serial = SessionProfile::new_serial(
+            "serial-1",
+            "Console",
+            SerialProfile {
+                port: "COM7".to_owned(),
+                baud_rate: 115_200,
+                data_bits: 8,
+                parity: SerialParity::Even,
+                stop_bits: SerialStopBits::Two,
+                flow_control: SerialFlowControl::Hardware,
+                local_echo: true,
+                newline: SerialNewline::CrLf,
+                dtr: false,
+                rts: false,
+                hex_display: true,
+                hex_send_newline: SerialNewline::Lf,
+            },
+        );
+        folder.sessions.push(telnet.clone());
+        folder.sessions.push(serial.clone());
+        store.write_tree(&[folder]).expect("write");
+
+        let (loaded, warnings) = store.load();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(loaded.len(), 1);
+        let loaded_telnet = loaded[0]
+            .sessions
+            .iter()
+            .find(|session| session.id == "telnet-1")
+            .expect("telnet session");
+        assert_eq!(loaded_telnet, &telnet);
+        assert_eq!(loaded_telnet.session_type, SessionType::Telnet);
+        assert_eq!(
+            loaded_telnet
+                .telnet
+                .as_ref()
+                .expect("telnet profile")
+                .local_echo,
+            TelnetLocalEcho::Disabled
+        );
+
+        let loaded_serial = loaded[0]
+            .sessions
+            .iter()
+            .find(|session| session.id == "serial-1")
+            .expect("serial session");
+        assert_eq!(loaded_serial, &serial);
+        assert_eq!(loaded_serial.session_type, SessionType::Serial);
+        assert_eq!(loaded_serial.host, "COM7");
+        assert_eq!(loaded_serial.port, 0);
+        assert_eq!(loaded_serial.effective_serial().port, "COM7");
+        assert_eq!(
+            loaded_serial
+                .serial
+                .as_ref()
+                .expect("serial profile")
+                .newline,
+            SerialNewline::CrLf
+        );
     }
 }

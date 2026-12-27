@@ -235,7 +235,6 @@ static TABLE: &[(&str, &str)] = &[
     ("Conflict", "冲突处理"),
     ("Conflicting paths", "冲突路径"),
     ("Connect", "连接"),
-    ("Connect All", "全部连接"),
     ("Connect a runtime session before refreshing the SFTP panel.", "刷新 SFTP 面板前请先连接运行时会话。"),
     ("Connect a session and refresh SFTP to browse remote files.", "连接会话并刷新 SFTP 以浏览远程文件。"),
     ("Connect an SSH terminal session first.", "请先连接一个 SSH 终端会话。"),
@@ -367,7 +366,7 @@ static TABLE: &[(&str, &str)] = &[
     ("Discard unsaved changes to this session?", "放弃对此会话未保存的更改？"),
     ("Discard unsaved session editor changes?", "放弃未保存的会话编辑器更改？"),
     ("Discarded proxy editor changes.", "已放弃代理编辑器中的更改。"),
-    ("Disconnect", "断开连接"),
+    ("Disconnect", "断开"),
     ("Disconnect {0} active SSH session(s) on the closing tab(s).", "断开正在关闭的标签页上的 {0} 个活动 SSH 会话。"),
     ("Disconnect {0} active SSH session(s).", "断开 {0} 个活动 SSH 会话。"),
     ("Disconnected", "已断开"),
@@ -868,7 +867,7 @@ static TABLE: &[(&str, &str)] = &[
     ("Ready to deploy to {0}.", "已准备部署到 {0}。"),
     ("Recent Connections", "最近连接"),
     ("Recommended for LAN", "局域网推荐"),
-    ("Reconnect", "重新连接"),
+    ("Reconnect", "重连"),
     ("Reconnected to {0}.", "已重新连接到 {0}。"),
     ("Record input", "记录输入"),
     ("Recording terminal output to this file:", "正在把终端输出记录到此文件："),
@@ -1405,7 +1404,6 @@ static TABLE: &[(&str, &str)] = &[
     ("`.` and `..` are not valid file names.", "`.` 和 `..` 不是有效的文件名。"),
     ("The file name cannot contain {0}.", "文件名不能包含 {0}。"),
     ("The session is no longer available. Close the dialog and try again.", "会话已不可用，请关闭对话框后重试。"),
-    ("Connect All finished: {0} active, {1} failed.", "“全部连接”已完成：{0} 个活动，{1} 个失败。"),
     ("Kept {0} conflicting path skipped.", "已保留 {0} 个冲突路径为跳过状态。"),
     ("Re-running the transfer with `{0}` for {1} conflicting path.", "正在以 `{0}` 重新执行传输，涉及 {1} 个冲突路径。"),
     ("Copied {0} path.", "已复制 {0} 个路径。"),
@@ -1659,17 +1657,9 @@ static EXTRA: &[(&str, &str)] = &[
         "The session manager window is not migrated to GPUI yet.",
         "会话管理器窗口尚未迁移到 GPUI。",
     ),
-    // Stage A (task-39): Sessions Manager modal + Connect All menu entries.
+    // Stage A (task-39): Sessions Manager modal.
     ("Sessions Manager...", "会话管理器…"),
     ("Open the Sessions Manager.", "打开会话管理器。"),
-    (
-        "Connect every saved session in the current search scope.",
-        "连接当前搜索范围内的所有已保存会话。",
-    ),
-    (
-        "No saved sessions are available to connect.",
-        "没有可连接的已保存会话。",
-    ),
     (
         "The SFTP dock panel is not migrated to GPUI yet.",
         "SFTP 面板尚未迁移到 GPUI。",
@@ -2189,6 +2179,204 @@ static EXTRA: &[(&str, &str)] = &[
         "The Host has not sent a terminal snapshot for this pane yet.",
         "Host 尚未为此窗格发送终端快照。",
     ),
+    // Connection toolbar (main window, above the central workspace).
+    ("Connection toolbar", "连接工具栏"),
+    ("New Connection", "新建连接"),
+    ("Save as Session", "保存为会话"),
+    ("Character Encoding", "字符编码"),
+    (
+        "No active remote connection to disconnect.",
+        "当前没有可断开的远端连接",
+    ),
+    (
+        "The current connection cannot be reconnected.",
+        "当前连接不能重连",
+    ),
+    (
+        "Only manual connections can be saved.",
+        "只有手动连接可保存",
+    ),
+    (
+        "Local terminals do not use character encoding.",
+        "本地终端不使用字符编码",
+    ),
+    (
+        "Character encoding is unavailable for the current connection.",
+        "当前连接不能切换编码",
+    ),
+    // Serial advanced strip (main window, only a connected serial terminal).
+    ("Serial tools", "串口工具"),
+    ("Toggle DTR", "切换 DTR"),
+    ("Toggle RTS", "切换 RTS"),
+    ("Send Break", "发送 BREAK"),
+    ("HEX display", "HEX 显示"),
+    ("HEX log", "HEX 日志"),
+    ("Clear HEX", "清空 HEX"),
+    ("HEX to send", "待发送 HEX"),
+    ("Send", "发送"),
+    ("HEX send newline", "HEX 发送换行"),
+    ("No HEX traffic yet.", "暂无 HEX 流量"),
+    // Settings → General: new page Quick Connect switch.
+    (
+        "Show Quick Connect on new pages",
+        "新页面显示快速连接",
+    ),
+    (
+        "Show the Quick Connect overlay when a new page opens.",
+        "打开新页面时显示快速连接层。",
+    ),
+    // Quick Connect protocol tabs / form fields.
+    ("SSH", "SSH"),
+    ("Telnet", "Telnet"),
+    ("Serial", "串口"),
+    ("Encoding", "编码"),
+    ("Local echo", "本地回显"),
+    ("Baud", "波特率"),
+    ("Baud rate", "波特率"),
+    ("Data bits", "数据位"),
+    ("Parity", "校验位"),
+    ("Stop bits", "停止位"),
+    ("Flow control", "流控"),
+    ("Newline", "换行符"),
+    ("Refresh Ports", "刷新端口"),
+    ("No serial port selected", "未选择串口"),
+    (
+        "Tab to move · Enter to connect · Esc to close",
+        "Tab 切换 · Enter 连接 · Esc 收起",
+    ),
+    ("Local shell", "本地 shell"),
+    ("Unicode", "Unicode"),
+    ("Chinese", "中文"),
+    ("Japanese", "日文"),
+    ("Korean", "韩文"),
+    ("ISO-8859", "ISO-8859"),
+    ("Windows", "Windows"),
+    ("OEM", "OEM"),
+    (
+        "Change the character encoding of the active connection.",
+        "切换当前连接的字符编码。",
+    ),
+    ("Select an option.", "选择一个选项。"),
+    (
+        "Open a new tab or use New Connection in the toolbar.",
+        "新建标签页，或使用工具栏的“新建连接”。",
+    ),
+    // Quick Connect choice option labels (Host projects stable ids + English
+    // fallback labels; the Shell localizes the known ids).
+    ("Auto", "自动"),
+    ("Always", "总是"),
+    ("Never", "从不"),
+    ("None", "无"),
+    ("Odd", "奇校验"),
+    ("Even", "偶校验"),
+    ("Mark", "标记"),
+    ("Space", "空格"),
+    // Connection / session status sentences (Host `status_kind` templates).
+    (
+        "Character encoding can only be changed on a connected SSH, Telnet, or serial terminal.",
+        "字符编码只能在已连接的 SSH、Telnet 或串口终端上切换。",
+    ),
+    ("Character encoding set to {0}.", "字符编码已设为 {0}。"),
+    (
+        "Local shell tabs have no remote connection to disconnect.",
+        "本地 shell 标签没有可断开的远端连接。",
+    ),
+    (
+        "There is no previous connection to reconnect.",
+        "没有可重连的上一次连接。",
+    ),
+    (
+        "The saved session `{0}` no longer exists; cannot reconnect.",
+        "已保存会话 `{0}` 已不存在，无法重连。",
+    ),
+    (
+        "Review the connection details before saving.",
+        "保存前请检查连接信息。",
+    ),
+    (
+        "Review the connection details for `{0}` before saving.",
+        "保存前请检查 `{0}` 的连接信息。",
+    ),
+    ("sync target `{0}`: ", "同步目标 `{0}`："),
+    (
+        "{0} character(s) cannot be encoded in {1} and were not sent: {2}",
+        "{0} 个字符无法使用 {1} 编码，未发送：{2}",
+    ),
+    (
+        "{0} character(s) cannot be encoded and were not sent: {1}",
+        "{0} 个字符无法编码，未发送：{1}",
+    ),
+    (
+        "{0} character(s) cannot be encoded in {1} and nothing was sent: {2}",
+        "{0} 个字符无法使用 {1} 编码，未发送任何内容：{2}",
+    ),
+    (
+        "{0} character(s) cannot be encoded and nothing was sent: {1}",
+        "{0} 个字符无法编码，未发送任何内容：{1}",
+    ),
+    (
+        "invalid SSH algorithm allowlist for saved session `{0}`: {1}",
+        "已保存会话 `{0}` 的 SSH 算法允许列表无效：{1}",
+    ),
+    (
+        "Invalid serial settings for saved session `{0}`: {1}",
+        "已保存会话 `{0}` 的串口设置无效：{1}",
+    ),
+    (
+        "Serial parity {0} is not supported; choose None, Odd, or Even.",
+        "不支持串口校验位 {0}；请选择 None、Odd 或 Even。",
+    ),
+    (
+        "Serial parity `{0}` is not supported; choose none, odd, or even.",
+        "不支持串口校验位 `{0}`；请选择 none、odd 或 even。",
+    ),
+    (
+        "Serial parity {0} is not supported for saved session `{1}`; choose None, Odd, or Even.",
+        "已保存会话 `{1}` 不支持串口校验位 {0}；请选择 None、Odd 或 Even。",
+    ),
+    ("Found {0} serial port(s).", "已找到 {0} 个串口。"),
+    ("Could not list serial ports: {0}", "无法列出串口：{0}"),
+    (
+        "Only manually created connections can be saved here.",
+        "这里只能保存手动创建的连接。",
+    ),
+    (
+        "Saved sessions are edited in the Sessions editor.",
+        "已保存会话请在“会话”编辑器中修改。",
+    ),
+    ("New pages will show Quick Connect.", "新页面将显示快速连接。"),
+    (
+        "New pages will open directly in the local shell.",
+        "新页面将直接打开本地 shell。",
+    ),
+    ("Closed the Quick Connect layer.", "已关闭快速连接层。"),
+    // Serial advanced strip status sentences.
+    ("HEX display enabled.", "已开启 HEX 显示。"),
+    ("HEX display disabled.", "已关闭 HEX 显示。"),
+    ("Cleared the serial HEX log.", "已清空串口 HEX 日志。"),
+    (
+        "Unknown HEX send newline `{0}` (expected cr, lf or crlf).",
+        "未知 HEX 发送换行符“{0}”（应为 cr、lf 或 crlf）。",
+    ),
+    ("HEX send newline set to {0}.", "HEX 发送换行符已设为 {0}。"),
+    ("Sent {0} hex byte(s).", "已发送 {0} 个 HEX 字节。"),
+    ("DTR enabled.", "已启用 DTR。"),
+    ("DTR disabled.", "已禁用 DTR。"),
+    ("RTS enabled.", "已启用 RTS。"),
+    ("RTS disabled.", "已禁用 RTS。"),
+    (
+        "Sent BREAK to the serial device.",
+        "已向串口设备发送 BREAK。",
+    ),
+    (
+        "{0} requires a connected serial session.",
+        "{0} 需要已连接的串口会话。",
+    ),
+    ("DTR control", "DTR 控制"),
+    ("RTS control", "RTS 控制"),
+    ("Sending BREAK", "发送 BREAK"),
+    ("HEX clear", "清空 HEX"),
+    ("HEX send", "HEX 发送"),
 ];
 
 /// Translate an English UI string to the active GPUI language.
@@ -2394,6 +2582,214 @@ mod tests {
             assert_eq!(t(english), chinese, "zh-CN audit key `{english}`");
             set_active_language(Language::EnUs);
             assert_eq!(t(english), english, "en-US audit key `{english}`");
+        }
+        set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn toolbar_and_quick_connect_form_keys_translate_in_both_languages() {
+        let keys = [
+            ("Connection toolbar", "连接工具栏"),
+            ("New Connection", "新建连接"),
+            ("Disconnect", "断开"),
+            ("Reconnect", "重连"),
+            ("Save as Session", "保存为会话"),
+            ("Character Encoding", "字符编码"),
+            (
+                "No active remote connection to disconnect.",
+                "当前没有可断开的远端连接",
+            ),
+            (
+                "The current connection cannot be reconnected.",
+                "当前连接不能重连",
+            ),
+            (
+                "Only manual connections can be saved.",
+                "只有手动连接可保存",
+            ),
+            (
+                "Local terminals do not use character encoding.",
+                "本地终端不使用字符编码",
+            ),
+            (
+                "Character encoding is unavailable for the current connection.",
+                "当前连接不能切换编码",
+            ),
+            ("Show Quick Connect on new pages", "新页面显示快速连接"),
+            (
+                "Show the Quick Connect overlay when a new page opens.",
+                "打开新页面时显示快速连接层。",
+            ),
+            ("Serial", "串口"),
+            ("Encoding", "编码"),
+            ("Local echo", "本地回显"),
+            ("Baud", "波特率"),
+            ("Data bits", "数据位"),
+            ("Parity", "校验位"),
+            ("Stop bits", "停止位"),
+            ("Flow control", "流控"),
+            ("Newline", "换行符"),
+            ("Refresh Ports", "刷新端口"),
+            (
+                "Tab to move · Enter to connect · Esc to close",
+                "Tab 切换 · Enter 连接 · Esc 收起",
+            ),
+            ("Local shell", "本地 shell"),
+            ("Auto", "自动"),
+            ("Always", "总是"),
+            ("Never", "从不"),
+            ("None", "无"),
+            ("Odd", "奇校验"),
+            ("Even", "偶校验"),
+            ("Mark", "标记"),
+            ("Space", "空格"),
+            (
+                "Open a new tab or use New Connection in the toolbar.",
+                "新建标签页，或使用工具栏的“新建连接”。",
+            ),
+        ];
+        for (english, chinese) in keys {
+            set_active_language(Language::ZhCn);
+            assert_eq!(t(english), chinese, "zh-CN key `{english}`");
+            set_active_language(Language::EnUs);
+            assert_eq!(t(english), english, "en-US key `{english}`");
+        }
+        set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn serial_advanced_strip_keys_translate_in_both_languages() {
+        let keys = [
+            ("Serial tools", "串口工具"),
+            ("Toggle DTR", "切换 DTR"),
+            ("Toggle RTS", "切换 RTS"),
+            ("Send Break", "发送 BREAK"),
+            ("HEX display", "HEX 显示"),
+            ("HEX log", "HEX 日志"),
+            ("Clear HEX", "清空 HEX"),
+            ("HEX to send", "待发送 HEX"),
+            ("Send", "发送"),
+            ("HEX send newline", "HEX 发送换行"),
+            ("No HEX traffic yet.", "暂无 HEX 流量"),
+        ];
+        for (english, chinese) in keys {
+            set_active_language(Language::ZhCn);
+            assert_eq!(t(english), chinese, "zh-CN serial key `{english}`");
+            set_active_language(Language::EnUs);
+            assert_eq!(t(english), english, "en-US serial key `{english}`");
+        }
+        set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn connection_and_serial_status_keys_translate_in_both_languages() {
+        let keys = [
+            (
+                "Character encoding can only be changed on a connected SSH, Telnet, or serial terminal.",
+                "字符编码只能在已连接的 SSH、Telnet 或串口终端上切换。",
+            ),
+            ("Character encoding set to {0}.", "字符编码已设为 {0}。"),
+            (
+                "Local shell tabs have no remote connection to disconnect.",
+                "本地 shell 标签没有可断开的远端连接。",
+            ),
+            (
+                "There is no previous connection to reconnect.",
+                "没有可重连的上一次连接。",
+            ),
+            (
+                "The saved session `{0}` no longer exists; cannot reconnect.",
+                "已保存会话 `{0}` 已不存在，无法重连。",
+            ),
+            (
+                "Review the connection details before saving.",
+                "保存前请检查连接信息。",
+            ),
+            (
+                "Review the connection details for `{0}` before saving.",
+                "保存前请检查 `{0}` 的连接信息。",
+            ),
+            ("sync target `{0}`: ", "同步目标 `{0}`："),
+            (
+                "{0} character(s) cannot be encoded in {1} and were not sent: {2}",
+                "{0} 个字符无法使用 {1} 编码，未发送：{2}",
+            ),
+            (
+                "{0} character(s) cannot be encoded and were not sent: {1}",
+                "{0} 个字符无法编码，未发送：{1}",
+            ),
+            (
+                "{0} character(s) cannot be encoded in {1} and nothing was sent: {2}",
+                "{0} 个字符无法使用 {1} 编码，未发送任何内容：{2}",
+            ),
+            (
+                "{0} character(s) cannot be encoded and nothing was sent: {1}",
+                "{0} 个字符无法编码，未发送任何内容：{1}",
+            ),
+            (
+                "invalid SSH algorithm allowlist for saved session `{0}`: {1}",
+                "已保存会话 `{0}` 的 SSH 算法允许列表无效：{1}",
+            ),
+            (
+                "Invalid serial settings for saved session `{0}`: {1}",
+                "已保存会话 `{0}` 的串口设置无效：{1}",
+            ),
+            (
+                "Serial parity {0} is not supported; choose None, Odd, or Even.",
+                "不支持串口校验位 {0}；请选择 None、Odd 或 Even。",
+            ),
+            (
+                "Serial parity `{0}` is not supported; choose none, odd, or even.",
+                "不支持串口校验位 `{0}`；请选择 none、odd 或 even。",
+            ),
+            (
+                "Serial parity {0} is not supported for saved session `{1}`; choose None, Odd, or Even.",
+                "已保存会话 `{1}` 不支持串口校验位 {0}；请选择 None、Odd 或 Even。",
+            ),
+            ("Found {0} serial port(s).", "已找到 {0} 个串口。"),
+            ("Could not list serial ports: {0}", "无法列出串口：{0}"),
+            (
+                "Only manually created connections can be saved here.",
+                "这里只能保存手动创建的连接。",
+            ),
+            (
+                "Saved sessions are edited in the Sessions editor.",
+                "已保存会话请在“会话”编辑器中修改。",
+            ),
+            ("New pages will show Quick Connect.", "新页面将显示快速连接。"),
+            (
+                "New pages will open directly in the local shell.",
+                "新页面将直接打开本地 shell。",
+            ),
+            ("Closed the Quick Connect layer.", "已关闭快速连接层。"),
+            ("HEX display enabled.", "已开启 HEX 显示。"),
+            ("HEX display disabled.", "已关闭 HEX 显示。"),
+            ("Cleared the serial HEX log.", "已清空串口 HEX 日志。"),
+            (
+                "Unknown HEX send newline `{0}` (expected cr, lf or crlf).",
+                "未知 HEX 发送换行符“{0}”（应为 cr、lf 或 crlf）。",
+            ),
+            ("HEX send newline set to {0}.", "HEX 发送换行符已设为 {0}。"),
+            ("Sent {0} hex byte(s).", "已发送 {0} 个 HEX 字节。"),
+            ("DTR enabled.", "已启用 DTR。"),
+            ("DTR disabled.", "已禁用 DTR。"),
+            ("RTS enabled.", "已启用 RTS。"),
+            ("RTS disabled.", "已禁用 RTS。"),
+            (
+                "Sent BREAK to the serial device.",
+                "已向串口设备发送 BREAK。",
+            ),
+            (
+                "{0} requires a connected serial session.",
+                "{0} 需要已连接的串口会话。",
+            ),
+            ("No serial port selected", "未选择串口"),
+        ];
+        for (english, chinese) in keys {
+            set_active_language(Language::ZhCn);
+            assert_eq!(t(english), chinese, "zh-CN status key `{english}`");
+            set_active_language(Language::EnUs);
+            assert_eq!(t(english), english, "en-US status key `{english}`");
         }
         set_active_language(Language::ZhCn);
     }

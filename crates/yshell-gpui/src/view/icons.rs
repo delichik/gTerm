@@ -102,6 +102,36 @@ pub fn known_icon_name(name: &str, fallback: &'static str) -> &'static str {
         .unwrap_or(fallback)
 }
 
+/// Icon asset for a saved-session type: SSH keeps the terminal glyph, Telnet
+/// uses the network globe and serial uses the connector (`connect`) glyph.
+pub fn session_type_icon_name(session_type: &str) -> &'static str {
+    match session_type.trim().to_ascii_lowercase().as_str() {
+        "telnet" => "globe",
+        "serial" => "connect",
+        _ => "terminal",
+    }
+}
+
+/// Icon asset for one saved-session row.
+///
+/// A user-chosen built-in preset or custom image (any known icon other than
+/// the generic `terminal` fallback) keeps its existing priority. Sessions with
+/// no dedicated icon (empty or `terminal`) show their type icon so SSH /
+/// Telnet / serial rows stay distinguishable in the tree and Sessions Manager.
+pub fn session_row_icon_name(icon_name: &str, session_type: &str) -> &'static str {
+    let type_icon = session_type_icon_name(session_type);
+    let trimmed = icon_name.trim();
+    if trimmed.is_empty() {
+        return type_icon;
+    }
+    let known = known_icon_name(trimmed, "terminal");
+    if known == "terminal" {
+        type_icon
+    } else {
+        known
+    }
+}
+
 /// Square icon-only button with a hover surface, pointer cursor and click
 /// handler — the compact GPUI/Zed idiom for close buttons, "more" menus and
 /// toolbar toggles.
@@ -159,5 +189,30 @@ mod tests {
         assert_eq!(ICON_LG, 18.0);
         assert_eq!(ICON_SM + 8.0, 22.0);
         assert_eq!(ICON_MD + 8.0, 24.0);
+    }
+
+    #[test]
+    fn session_type_icons_distinguish_protocols_and_keep_user_icons() {
+        assert_eq!(session_type_icon_name("ssh"), "terminal");
+        assert_eq!(session_type_icon_name("telnet"), "globe");
+        assert_eq!(session_type_icon_name("serial"), "connect");
+        // No custom icon (empty / generic terminal): the type icon wins.
+        assert_eq!(session_row_icon_name("", "ssh"), "terminal");
+        assert_eq!(session_row_icon_name("terminal", "telnet"), "globe");
+        assert_eq!(session_row_icon_name("", "serial"), "connect");
+        // A user-chosen built-in preset or custom image keeps its priority
+        // (the Host projection already normalises these names).
+        assert_eq!(
+            session_row_icon_name("session-server", "telnet"),
+            "session-server"
+        );
+        assert_eq!(
+            session_row_icon_name("session-database", "serial"),
+            "session-database"
+        );
+        assert_eq!(session_row_icon_name("link", "ssh"), "link");
+        // Unknown / older projections fall back to the SSH terminal glyph.
+        assert_eq!(session_row_icon_name("", ""), "terminal");
+        assert_eq!(session_row_icon_name("", "future-protocol"), "terminal");
     }
 }

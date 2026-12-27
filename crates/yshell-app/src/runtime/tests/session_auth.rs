@@ -367,24 +367,26 @@ fn saved_session_password_auth_profile_prompts_without_keychain() {
         "root@password.example.test:2200"
     );
     assert!(projection.status_text.contains("Password required"));
-    assert!(runtime.active_session_id.is_none());
+    // The prompt is bound to a fresh new page whose local shell is already
+    // running underneath; no remote runtime exists yet.
+    let underlying = runtime.active_session_id.clone().expect("local shell page");
+    assert!(runtime.sessions[&underlying].is_local());
+    assert_eq!(runtime.tabs.len(), 1);
 
     // 合成认证错误驱动弹窗，副标题只应出现一次端口。
     let pending = runtime
         .pending_password_prompt
         .as_ref()
         .expect("pending password prompt");
+    assert_eq!(pending.profile_id, "saved-password");
+    assert_eq!(pending.host, "password.example.test");
+    assert_eq!(pending.port, 2200);
+    assert_eq!(pending.username, "root");
+    assert_eq!(pending.auth_method, PendingPasswordAuthMethod::Password);
+    assert_eq!(pending.reuse_tab_id, runtime.active_tab_id.clone());
     assert_eq!(
-        pending,
-        &PendingPasswordPrompt {
-            profile_id: "saved-password".to_owned(),
-            host: "password.example.test".to_owned(),
-            port: 2200,
-            username: "root".to_owned(),
-            auth_method: PendingPasswordAuthMethod::Password,
-            reuse_tab_id: None,
-            view_mode: crate::session_runtime::SessionViewMode::Terminal,
-        }
+        pending.view_mode,
+        crate::session_runtime::SessionViewMode::Terminal
     );
 }
 
@@ -505,7 +507,10 @@ fn submit_password_reports_failure_and_closes_prompt_when_target_is_gone() {
         .submit_password("hunter2")
         .expect("failure is reported through the projection");
     assert!(!projection.password_prompt_visible);
-    assert!(!projection.has_active_session);
+    // The new page's local shell stays underneath; no remote runtime exists.
+    assert!(projection.has_active_session);
+    let active_key = runtime.active_session_key().expect("local shell page");
+    assert!(runtime.sessions[&active_key].is_local());
     assert!(projection.status_text.contains("Could not connect"));
     assert!(runtime.pending_password_prompt.is_none());
 }
@@ -554,7 +559,16 @@ fn submit_password_reports_auth_failure_from_real_ssh() {
     accept_handle.join().expect("accept thread");
 
     assert!(!projection.password_prompt_visible);
-    assert_eq!(projection.tab_state_text, "failed");
+    // A failed password retry falls back to a local shell in the new page
+    // instead of leaving a dead failed tab.
+    assert_eq!(projection.tab_state_text, "connected");
+    let active_row = projection
+        .tabs
+        .iter()
+        .find(|row| row.active)
+        .expect("active tab");
+    assert!(active_row.local_shell_fallback);
+    assert_eq!(active_row.connection_badge, "disconnected");
     assert!(projection.status_text.contains("Could not connect"));
     // D1：内部失败诊断不再写进终端网格。
     assert!(!projection
@@ -922,7 +936,15 @@ fn saved_session_password_with_empty_secret_prompts_instead_of_connecting() {
         .open_saved_session("saved-empty-password")
         .expect("empty secret should suspend, not connect with an empty password");
     assert!(projection.password_prompt_visible);
-    assert!(runtime.active_session_id.is_none());
+    let underlying = runtime.active_session_id.clone().expect("local shell page");
+    assert!(runtime.sessions[&underlying].is_local());
+    assert_eq!(
+        runtime
+            .pending_password_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.reuse_tab_id.clone()),
+        runtime.active_tab_id.clone()
+    );
 }
 
 /// 服务器拒绝"会话里保存的密码"时，认证弹窗必须说清楚是已存密码被拒，
@@ -1017,12 +1039,148 @@ fn stalled_connect_jobs_are_failed_by_the_watchdog() {
         std::time::Instant::now() - Duration::from_secs(60 * 60),
     );
     assert!(runtime.expire_stalled_connect_jobs());
-    let session = runtime.sessions.get(&session_key).expect("runtime session");
-    assert_eq!(session.state_label(), "failed");
-    assert!(session.connection_error.contains("did not finish within"));
-    assert!(!session.connection_in_flight);
-    assert_eq!(session.connection_stage, "failed");
+    // A stalled attempt ends in a fallback local shell in the same tab instead
+    // of leaving a dead failed runtime behind.
+    assert!(!runtime.sessions.contains_key(&session_key));
+    let fallback_key = runtime.active_session_key().expect("fallback local shell");
+    let session = runtime
+        .sessions
+        .get(&fallback_key)
+        .expect("fallback session");
+    assert!(session.is_local());
+    assert_eq!(session.state_label(), "connected");
+    assert_eq!(session.connection_stage, "");
+    assert_eq!(
+        runtime
+            .projection()
+            .tabs
+            .iter()
+            .find(|row| row.active)
+            .expect("active tab")
+            .connection_badge,
+        "disconnected"
+    );
     assert!(runtime.connect_job_started.is_empty());
     // 已经处理过：再次 tick 是空转。
     assert!(!runtime.expire_stalled_connect_jobs());
+}
+
+#[test]
+fn cancel_and_password_failure_on_a_reused_disconnected_sftp_tab_keep_sftp_honest() {
+    let temp = tempdir().expect("tempdir");
+    let store = ConfigStore::new(temp.path());
+    let mut document = ConfigDocument::default();
+    document.auth_profiles.insert(
+        "auth-password".to_owned(),
+        AuthProfile {
+            id: "auth-password".to_owned(),
+            name: "Password".to_owned(),
+            method: ConfigAuthMethod::Password {
+                secret_key: "fake://yshell/missing".to_owned(),
+            },
+        },
+    );
+    let mut password_profile = QuickConnectTarget {
+        username: Some("root".to_owned()),
+        host: "password.example.test".to_owned(),
+        port: 2200,
+    }
+    .into_session_profile("saved-password");
+    password_profile.auth_profile_id = Some("auth-password".to_owned());
+    let mut folder = FolderProfile::new("saved-sessions", "Saved Sessions");
+    folder.sessions.push(yshell_config::SessionProfile::new(
+        "saved-sftp",
+        "SFTP Edge",
+        "sftp.example.test",
+    ));
+    folder.sessions.push(password_profile);
+    document.folders.push(folder);
+    store.save_all(&document).expect("save config");
+
+    let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+        .expect("runtime without keychain");
+    let sftp_tab = runtime
+        .open_saved_session_sftp("saved-sftp")
+        .expect("open sftp")
+        .active_tab_id;
+    let sftp_key = runtime.active_session_key().expect("sftp session");
+    runtime
+        .disconnect_session_by_key(&sftp_key)
+        .expect("disconnect sftp");
+    assert_eq!(
+        runtime.sessions[&sftp_key].state,
+        yshell_core::SessionState::Disconnected
+    );
+    let tab_is_sftp = |runtime: &AppRuntime| {
+        runtime
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == sftp_tab)
+            .expect("sftp tab")
+            .is_sftp()
+    };
+    assert!(tab_is_sftp(&runtime));
+
+    // A password-prompted saved session reuses the disconnected SFTP tab as
+    // its landing page. Cancelling must not replace the honest SFTP view.
+    let prompted = runtime
+        .open_saved_session("saved-password")
+        .expect("password prompt");
+    assert!(prompted.password_prompt_visible);
+    assert_eq!(
+        runtime
+            .pending_password_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.reuse_tab_id.clone()),
+        Some(sftp_tab.clone())
+    );
+    assert!(
+        !runtime.tab_reusable_for_new_session(&sftp_tab),
+        "a reused disconnected SFTP tab waiting for a password must not be reused again"
+    );
+    assert_eq!(runtime.reusable_active_tab_id(), None);
+    let cancelled = runtime.cancel_password_prompt();
+    assert!(!cancelled.password_prompt_visible);
+    assert_eq!(cancelled.status_kind, "session-password-canceled");
+    assert_eq!(
+        runtime.active_session_id.as_deref(),
+        Some(sftp_key.as_str())
+    );
+    assert!(runtime.sessions.contains_key(&sftp_key));
+    assert!(runtime.sessions[&sftp_key].is_sftp());
+    assert_eq!(
+        runtime.sessions[&sftp_key].state,
+        yshell_core::SessionState::Disconnected
+    );
+    assert!(!runtime.tabs[0].local_shell_fallback);
+    assert!(tab_is_sftp(&runtime));
+
+    // Prompt again, then make the saved target disappear: submitting the
+    // password fails before connecting and must also keep the honest SFTP view.
+    let prompted = runtime
+        .open_saved_session("saved-password")
+        .expect("password prompt again");
+    assert!(prompted.password_prompt_visible);
+    for folder in &mut runtime.config_document.folders {
+        folder
+            .sessions
+            .retain(|profile| profile.id != "saved-password");
+    }
+    let failed = runtime
+        .submit_password("hunter2")
+        .expect("failure is reported through the projection");
+    assert!(!failed.password_prompt_visible);
+    assert!(runtime.pending_password_prompt.is_none());
+    assert_eq!(
+        runtime.active_session_id.as_deref(),
+        Some(sftp_key.as_str())
+    );
+    assert!(runtime.sessions.contains_key(&sftp_key));
+    assert!(runtime.sessions[&sftp_key].is_sftp());
+    assert_eq!(
+        runtime.sessions[&sftp_key].state,
+        yshell_core::SessionState::Disconnected
+    );
+    assert!(!runtime.tabs[0].local_shell_fallback);
+    assert!(tab_is_sftp(&runtime));
 }

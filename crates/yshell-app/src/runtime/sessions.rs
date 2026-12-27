@@ -264,12 +264,20 @@ impl AppRuntime {
             .find_session(profile_id)
             .cloned()
             .ok_or_else(|| AppError::new(format!("saved session `{profile_id}` was not found")))?;
-        let runtime = SessionRuntime::from_profile(&profile, self.allocate_runtime_ordinal());
-        // 活动标签已经断开/未连接时直接占用它（不新开标签）。
-        let reuse_tab_id = self.reusable_active_tab_id();
-        // A manual open supersedes any earlier Connect All start failure.
-        self.connect_all_failures.remove(profile_id);
-        self.activate_runtime_session_bound(runtime, reuse_tab_id)
+        // Global routing rule: reuse the focused tab only when it is reusable
+        // (local shell / new page / disconnected terminal or SFTP); otherwise
+        // open a fresh new page (local shell first) and leave the live tab
+        // untouched. The saved session type decides the transport path.
+        let Some(tab_id) = self.connection_target_tab_for_new_connection() else {
+            self.set_status_kind(
+                "local-terminal-start-failed",
+                "Could not start a local shell for the new tab.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            return Ok(self.projection());
+        };
+        self.activate_saved_profile(profile, Some(tab_id))
     }
 
     /// Opens a saved session directly as a two-column SFTP tab.
@@ -282,11 +290,21 @@ impl AppRuntime {
             .find_session(profile_id)
             .cloned()
             .ok_or_else(|| AppError::new(format!("saved session `{profile_id}` was not found")))?;
+        if profile.session_type != yshell_config::SessionType::Ssh {
+            return Err(AppError::new("SFTP is only available for SSH sessions"));
+        }
         let mut runtime = SessionRuntime::from_profile(&profile, self.allocate_runtime_ordinal());
         runtime.set_view_mode(crate::session_runtime::SessionViewMode::Sftp);
-        // 活动标签已经断开/未连接时直接占用它（不新开标签）。
-        let reuse_tab_id = self.reusable_active_tab_id();
-        self.activate_runtime_session_bound(runtime, reuse_tab_id)
+        let Some(tab_id) = self.connection_target_tab_for_new_connection() else {
+            self.set_status_kind(
+                "local-terminal-start-failed",
+                "Could not start a local shell for the new tab.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            return Ok(self.projection());
+        };
+        self.activate_runtime_session_bound(runtime, Some(tab_id))
     }
 
     /// Saved-session context menu: Open SFTP for the selected profile.
@@ -328,9 +346,23 @@ impl AppRuntime {
             .find_session(profile_id)
             .cloned()
             .ok_or_else(|| AppError::new(format!("saved session `{profile_id}` was not found")))?;
-        let runtime = SessionRuntime::from_profile(&profile, self.allocate_runtime_ordinal());
-        self.connect_all_failures.remove(profile_id);
-        self.activate_runtime_session_bound(runtime, None)
+        // Forced new tab: open a fresh new page (local shell first) and bind
+        // the saved session there. The previously focused tab is untouched.
+        let before = self.tabs.len();
+        let _ = self.open_new_page_with_local_shell();
+        if self.tabs.len() <= before {
+            self.set_status_kind(
+                "local-terminal-start-failed",
+                "Could not start a local shell for the new tab.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            return Ok(self.projection());
+        }
+        let Some(tab_id) = self.active_tab_id.clone() else {
+            return Ok(self.projection());
+        };
+        self.activate_saved_profile(profile, Some(tab_id))
     }
 
     /// Session tree context menu: clone the selected profile with a new id and sibling-unique name.
@@ -1147,6 +1179,9 @@ pub struct SessionTreeRow {
     pub selected: bool,
     /// Slint `Icon` name for session rows; empty for folders.
     pub icon_name: String,
+    /// Session transport type (`ssh` / `telnet` / `serial`); empty for folders.
+    #[serde(default)]
+    pub session_type: String,
 }
 
 pub(crate) const SAVED_SESSIONS_FOLDER_ID: &str = "saved-sessions";
@@ -1264,6 +1299,7 @@ pub(crate) fn collect_session_tree_rows(
                 expanded: false,
                 selected: projection.selected_session_id == Some(session.id.as_str()),
                 icon_name: session_tree_icon_name(session.icon.as_deref()).to_owned(),
+                session_type: session.session_type.as_str().to_owned(),
             });
         }
 
@@ -1290,6 +1326,7 @@ pub(crate) fn collect_session_tree_rows(
             expanded,
             selected: projection.selected_folder_id == Some(folder.id.as_str()),
             icon_name: String::new(),
+            session_type: String::new(),
         });
         if expanded {
             out.append(&mut session_rows);

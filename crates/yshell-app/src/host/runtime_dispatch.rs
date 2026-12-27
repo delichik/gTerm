@@ -246,6 +246,8 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             .map(|p| projection_json(&p))
             .map_err(|e| e.to_string()),
         "dismiss_quick_connect" => Ok(projection_json(&runtime.dismiss_quick_connect())),
+        "close_quick_connect" => Ok(projection_json(&runtime.close_quick_connect())),
+        "open_new_tab" => Ok(projection_json(&runtime.open_new_tab())),
         "duplicate_selected_saved_session" => runtime
             .duplicate_selected_saved_session()
             .map(|p| projection_json(&p))
@@ -332,6 +334,64 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             .quick_connect_history_clear()
             .map(|p| projection_json(&p))
             .map_err(|e| e.to_string()),
+        // --- Quick Connect protocol form + connection toolbar -----------------
+        "set_quick_connect_protocol" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.set_quick_connect_protocol(&a0)))
+        }
+        "update_quick_connect_field" => {
+            let a0 = arg_str(&args, 0)?;
+            let a1 = arg_str(&args, 1)?;
+            Ok(projection_json(
+                &runtime.update_quick_connect_field(&a0, &a1),
+            ))
+        }
+        "refresh_quick_connect_serial_ports" => Ok(projection_json(
+            &runtime.refresh_quick_connect_serial_ports(),
+        )),
+        "submit_quick_connect_form" => runtime
+            .submit_quick_connect_form()
+            .map(|p| projection_json(&p))
+            .map_err(|e| e.to_string()),
+        "save_quick_connect_as_session" => {
+            Ok(projection_json(&runtime.save_quick_connect_as_session()))
+        }
+        "save_active_connection_as_session" => Ok(projection_json(
+            &runtime.save_active_connection_as_session(),
+        )),
+        "set_active_connection_encoding" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_active_connection_encoding(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "set_new_page_quick_connect" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_new_page_quick_connect(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "serial_set_dtr" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.serial_set_dtr(a0)))
+        }
+        "serial_set_rts" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.serial_set_rts(a0)))
+        }
+        "serial_send_break" => Ok(projection_json(&runtime.serial_send_break())),
+        "serial_hex_toggle" => Ok(projection_json(&runtime.serial_hex_toggle())),
+        "serial_hex_clear" => Ok(projection_json(&runtime.serial_hex_clear())),
+        "serial_hex_send" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.serial_hex_send(&a0)))
+        }
+        "serial_set_hex_send_newline" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.serial_set_hex_send_newline(&a0)))
+        }
         // --- Quick Commands (Host-persisted rows + dialog state) -------------
         "open_quick_command_editor" => Ok(projection_json(&runtime.open_quick_command_editor())),
         "edit_quick_command" => {
@@ -853,6 +913,175 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             let a0 = arg_str(&args, 0)?;
             Ok(projection_json(&runtime.update_editor_port(&a0)))
         }
+        // --- Session editor protocol model (SSH / Telnet / serial) ------------
+        "set_editor_session_type_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_session_type_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_session_type_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            runtime
+                .select_editor_session_type_index(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "set_editor_encoding_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_encoding_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_encoding_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(&runtime.select_editor_encoding_index(a0)))
+        }
+        "update_editor_telnet_host" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.update_editor_telnet_host(&a0)))
+        }
+        "update_editor_telnet_port" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.update_editor_telnet_port(&a0)))
+        }
+        "set_editor_telnet_local_echo_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_telnet_local_echo_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_telnet_local_echo_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_telnet_local_echo_index(a0),
+            ))
+        }
+        "update_editor_serial_port" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.update_editor_serial_port(&a0)))
+        }
+        "update_editor_serial_baud_rate" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .update_editor_serial_baud_rate(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "update_editor_serial_data_bits" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .update_editor_serial_data_bits(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "set_editor_serial_parity_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_serial_parity_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_serial_parity_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_serial_parity_index(a0),
+            ))
+        }
+        "set_editor_serial_stop_bits_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_serial_stop_bits_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_serial_stop_bits_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_serial_stop_bits_index(a0),
+            ))
+        }
+        "set_editor_serial_flow_control_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_serial_flow_control_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_serial_flow_control_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_serial_flow_control_index(a0),
+            ))
+        }
+        "set_editor_serial_newline_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_serial_newline_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_serial_newline_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_serial_newline_index(a0),
+            ))
+        }
+        "set_editor_serial_hex_send_newline_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_serial_hex_send_newline_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_serial_hex_send_newline_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_serial_hex_send_newline_index(a0),
+            ))
+        }
+        "set_editor_serial_local_echo" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.set_editor_serial_local_echo(a0)))
+        }
+        "set_editor_serial_dtr" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.set_editor_serial_dtr(a0)))
+        }
+        "set_editor_serial_rts" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.set_editor_serial_rts(a0)))
+        }
+        "set_editor_serial_hex_display" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.set_editor_serial_hex_display(a0)))
+        }
+        "set_editor_ssh_algorithm_enabled" => {
+            let category = arg_str(&args, 0)?;
+            let name = arg_str(&args, 1)?;
+            let enabled = arg_bool(&args, 2)?;
+            runtime
+                .set_editor_ssh_algorithm_enabled(&category, &name, enabled)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "move_editor_ssh_algorithm_up" => {
+            let category = arg_str(&args, 0)?;
+            let name = arg_str(&args, 1)?;
+            Ok(projection_json(
+                &runtime.move_editor_ssh_algorithm_up(&category, &name),
+            ))
+        }
+        "move_editor_ssh_algorithm_down" => {
+            let category = arg_str(&args, 0)?;
+            let name = arg_str(&args, 1)?;
+            Ok(projection_json(
+                &runtime.move_editor_ssh_algorithm_down(&category, &name),
+            ))
+        }
         "update_quick_connect_input" => {
             let a0 = arg_str(&args, 0)?;
             Ok(projection_json(&runtime.update_quick_connect_input(&a0)))
@@ -1212,22 +1441,6 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             let a0 = arg_str(&args, 0)?;
             Ok(projection_json(&runtime.update_session_search(&a0)))
         }
-        // Sessions Manager: Host-authoritative Connect All (all saved sessions
-        // in the active search scope, or one folder subtree). Individual
-        // failures are reported in the projection, never thrown back as a
-        // batch failure.
-        "connect_all_saved_sessions" => runtime
-            .connect_all_saved_sessions()
-            .map(|p| projection_json(&p))
-            .map_err(|e| e.to_string()),
-        "connect_saved_folder_sessions" => {
-            let a0 = arg_str(&args, 0)?;
-            runtime
-                .connect_saved_folder_sessions(&a0)
-                .map(|p| projection_json(&p))
-                .map_err(|e| e.to_string())
-        }
-
         // --- D38 Remote Shell wiring: additive dispatch surface ---------------
         //
         // The out-of-process Shell (`remote_shell.rs`) needs Host methods for
@@ -2137,93 +2350,6 @@ mod tests {
             .expect("join test thread");
     }
 
-    /// Sessions Manager: `connect_all_saved_sessions` /
-    /// `connect_saved_folder_sessions` dispatch arms are Host-authoritative
-    /// and scoped exactly like the saved-session tree.
-    #[test]
-    fn sessions_manager_connect_all_dispatch_is_host_authoritative() {
-        use yshell_config::{ConfigDocument, ConfigStore, FolderProfile, SessionProfile};
-        std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
-                let temp = TempDir::new().expect("tempdir");
-                let store = ConfigStore::new(temp.path());
-                let mut document = ConfigDocument::default();
-                let mut root = FolderProfile::new("saved-sessions", "Saved Sessions");
-                root.sessions
-                    .push(SessionProfile::new("saved-one", "One", "one.example.test"));
-                let mut prod = FolderProfile::new("folder-prod", "Prod");
-                prod.sessions
-                    .push(SessionProfile::new("saved-db", "DB", "db.example.test"));
-                root.folders.push(prod);
-                document.folders.push(root);
-                store.save_all(&document).expect("save config");
-
-                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
-                    .expect("runtime");
-                let filtered =
-                    dispatch(&mut runtime, "update_session_search", json!(["db.example"]))
-                        .expect("search dispatch");
-                assert_eq!(filtered["session_search_text"], "db.example");
-                assert_eq!(filtered["connect_all_summary_text"], "");
-                assert_eq!(
-                    filtered["saved_session_status_rows"]
-                        .as_array()
-                        .expect("status rows")
-                        .len(),
-                    2
-                );
-
-                let filtered_batch =
-                    dispatch(&mut runtime, "connect_all_saved_sessions", json!([]))
-                        .expect("filtered connect all dispatch");
-                assert_eq!(
-                    filtered_batch["connect_all_summary_text"],
-                    "Connect All (saved sessions matching `db.example`): 1 connected, 0 connecting, 0 failed, 0 needs authentication, 0 disconnected, 0 not connected of 1 saved session(s)."
-                );
-                assert_eq!(filtered_batch["connect_all_sequence"], 1);
-                let rows = filtered_batch["saved_session_status_rows"]
-                    .as_array()
-                    .expect("status rows");
-                assert!(rows.iter().any(|row| {
-                    row["session_id"] == "saved-db" && row["state_text"] == "connected"
-                }));
-                assert!(rows.iter().any(|row| {
-                    row["session_id"] == "saved-one" && row["state_text"] == "idle"
-                }));
-
-                let _ = dispatch(&mut runtime, "update_session_search", json!([""]))
-                    .expect("search clear");
-                let all = dispatch(&mut runtime, "connect_all_saved_sessions", json!([]))
-                    .expect("connect all dispatch");
-                assert_eq!(
-                    all["connect_all_summary_text"],
-                    "Connect All (all saved sessions): 2 connected, 0 connecting, 0 failed, 0 needs authentication, 0 disconnected, 0 not connected of 2 saved session(s)."
-                );
-
-                let folder = dispatch(
-                    &mut runtime,
-                    "connect_saved_folder_sessions",
-                    json!(["folder-prod"]),
-                )
-                .expect("folder connect all dispatch");
-                assert_eq!(
-                    folder["connect_all_summary_text"],
-                    "Connect All (saved sessions in folder `Prod`): 1 connected, 0 connecting, 0 failed, 0 needs authentication, 0 disconnected, 0 not connected of 1 saved session(s)."
-                );
-
-                let missing = dispatch(
-                    &mut runtime,
-                    "connect_saved_folder_sessions",
-                    json!(["folder-missing"]),
-                );
-                assert!(missing.is_err(), "missing folder must be an honest error");
-            })
-            .expect("spawn test thread")
-            .join()
-            .expect("join test thread");
-    }
-
     /// Saved Sessions drag/drop: `move_saved_session_to_folder([session_id,
     /// folder_id?])` is Host-authoritative, persists the move and returns the
     /// updated projection; invalid targets fail without faking success.
@@ -2643,6 +2769,49 @@ mod tests {
                 let reopened_projection = reopened.projection();
                 assert_eq!(reopened_projection.tab_count, 0);
                 assert!(reopened.sessions.is_empty());
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    /// Serial advanced UiCall arms exist and behave honestly without a live
+    /// serial session: the newline selector validates its argument, nothing is
+    /// sent, and the serial advanced projection stays hidden.
+    #[test]
+    fn serial_advanced_arms_validate_arguments_and_stay_hidden_without_serial() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+                let projection =
+                    dispatch(&mut runtime, "serial_set_hex_send_newline", json!(["lf"]))
+                        .expect("newline dispatch without serial");
+                assert_eq!(projection["serial_advanced_visible"], json!(false));
+                assert_eq!(projection["serial_hex_send_newline_id"], json!("cr"));
+                assert!(dispatch(&mut runtime, "serial_set_hex_send_newline", json!([])).is_err());
+                assert!(dispatch(&mut runtime, "serial_set_hex_send_newline", json!([1])).is_err());
+
+                for (method, args) in [
+                    ("serial_hex_toggle", json!([])),
+                    ("serial_hex_clear", json!([])),
+                    ("serial_hex_send", json!(["48 65"])),
+                    ("serial_hex_send", json!(["zz"])),
+                    ("serial_set_dtr", json!([false])),
+                    ("serial_set_rts", json!([true])),
+                    ("serial_send_break", json!([])),
+                ] {
+                    let projection = dispatch(&mut runtime, method, args)
+                        .expect("serial advanced arm without serial");
+                    assert_eq!(projection["serial_advanced_visible"], json!(false));
+                    assert_eq!(projection["serial_hex_text"], json!(""));
+                    assert_eq!(projection["serial_advanced_error_text"], json!(""));
+                }
+                // Bool arms still require a JSON bool, not a string placeholder.
+                assert!(dispatch(&mut runtime, "serial_set_dtr", json!(["true"])).is_err());
+                assert!(dispatch(&mut runtime, "serial_hex_send", json!([])).is_err());
             })
             .expect("spawn test thread")
             .join()

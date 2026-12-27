@@ -107,6 +107,10 @@ pub struct TabProjection {
     pub unread: u32,
     pub icon_name: String,
     pub ai_origin: bool,
+    /// Host `TabData.local_shell_fallback`: the tab shows a local shell that
+    /// replaced a remote terminal after disconnect/failure. `connected` is
+    /// false and `connection_badge` is `"disconnected"` in that state.
+    pub local_shell_fallback: bool,
 }
 
 impl TabProjection {
@@ -125,6 +129,31 @@ pub struct QuickConnectRow {
     pub title: String,
     pub target: String,
     pub last_used_text: String,
+}
+
+/// One selectable option in the Host Quick Connect protocol form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct QuickConnectOptionData {
+    /// Stable option id (encoding id, local-echo id, numeric value, port name).
+    pub id: String,
+    /// Plain fallback label; the Shell localizes by `id`.
+    pub label: String,
+}
+
+/// One field of the Host Quick Connect protocol form (`quick_connect_fields`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct QuickConnectFieldData {
+    /// Stable field id (`host`, `port`, `username`, `encoding`, `local_echo`,
+    /// `baud`, `data_bits`, `parity`, `stop_bits`, `flow_control`, `newline`).
+    pub id: String,
+    pub label: String,
+    pub value: String,
+    /// `text` or `choice`.
+    pub kind: String,
+    pub placeholder: String,
+    pub options: Vec<QuickConnectOptionData>,
 }
 
 /// One persisted Quick Command row, mirrored from Host
@@ -164,6 +193,10 @@ pub struct QuickConnectView {
     pub summary_param_1_text: String,
     pub summary_param_2_text: String,
     pub rows: Vec<QuickConnectRow>,
+    /// Host `quick_connect_protocol` (`ssh` | `telnet` | `serial`).
+    pub protocol: String,
+    /// Host `quick_connect_fields` for the current protocol.
+    pub fields: Vec<QuickConnectFieldData>,
 }
 
 /// `tunnels_summary_kind_text` value when there is no active session.
@@ -722,13 +755,16 @@ pub struct SessionTreeRow {
     pub selected: bool,
     /// Slint `Icon` name for session rows; empty for folders.
     pub icon_name: String,
+    /// Session transport type: `ssh` / `telnet` / `serial`; empty for folders
+    /// (and for legacy payloads without the field).
+    pub session_type: String,
 }
 
 /// One saved session's live connection status row for the Sessions Manager.
 ///
 /// Mirrors Host `SavedSessionStatusRow` (`runtime/sessions_manager.rs`),
 /// projected 1:1 from the real runtime state of tabs that are currently open
-/// for that saved profile (or from an honest Connect All start failure).
+/// for that saved profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SavedSessionStatusRow {
@@ -884,6 +920,51 @@ pub struct EditorTunnelRowData {
     pub name: String,
     /// `bind -> target` summary (dynamic rows carry `bind` only).
     pub route: String,
+}
+
+/// One session type choice of the Session Editor (`ssh` / `telnet` / `serial`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EditorSessionTypeOptionData {
+    pub id: String,
+    pub label: String,
+}
+
+/// One character-encoding choice of the Session Editor (`Encoding::ALL` order).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EditorEncodingOptionData {
+    pub id: String,
+    pub label: String,
+    pub group: String,
+}
+
+/// One enabled SSH algorithm of the Session Editor allowlist (user order).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EditorSshAlgorithmRowData {
+    /// `kex` | `host_key` | `cipher` | `mac` | `compression`.
+    pub category: String,
+    pub category_label: String,
+    pub name: String,
+    /// Present in this build's catalog; `false` = old config name preserved
+    /// verbatim (saving fails until removed).
+    pub supported: bool,
+    /// Compatibility-only algorithm in this build's catalog.
+    pub legacy: bool,
+    pub can_move_up: bool,
+    pub can_move_down: bool,
+}
+
+/// One SSH algorithm catalog entry with its current enabled flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EditorSshAlgorithmOptionData {
+    pub category: String,
+    pub category_label: String,
+    pub name: String,
+    pub legacy: bool,
+    pub enabled: bool,
 }
 
 /// One SFTP / local file-list row, mirrored from Host `FileRowData`
@@ -1217,7 +1298,7 @@ fn default_true() -> bool {
 ///
 /// This is intentionally not the entire `AppProjection`: it only carries what
 /// the first GPUI main shell renders. Extra JSON fields are ignored on decode.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellProjection {
     // Tabs (TabData).
@@ -1420,18 +1501,6 @@ pub struct ShellProjection {
     /// (Sessions Manager row status); one entry per saved profile, in saved
     /// profile order. Never fabricated.
     pub saved_session_status_rows: Vec<SavedSessionStatusRow>,
-    /// `connect_all_summary_text`: live outcome of the last Connect All batch,
-    /// derived by the Host on every projection from the per-session status
-    /// rows (connected / connecting / failed / needs-authentication /
-    /// disconnected / not-connected counts plus failing names and reasons);
-    /// empty before any batch has run.
-    pub connect_all_summary_text: String,
-    /// `connect_all_sequence`: monotonic Host Connect All batch counter
-    /// (incremented once per batch; `0` before any batch). Lets the Shell
-    /// resolve its pending guard when a repeated batch yields the same
-    /// summary / status text.
-    pub connect_all_sequence: i32,
-
     // Auth prompts: pending password / host-key confirmation dialogs (flat
     // Host fields; see `crates/yshell-app/src/runtime/projection.rs`).
     /// `password_prompt_visible`: a connection is waiting for a password /
@@ -1646,6 +1715,53 @@ pub struct ShellProjection {
     pub editor_tunnel_summary_rows_text: String,
     /// `editor_tunnel_summary_count`: number of tunnels in the editor draft.
     pub editor_tunnel_summary_count: i32,
+    /// `editor_session_type_text`: selected session type id (`ssh` / `telnet` /
+    /// `serial`).
+    pub editor_session_type_text: String,
+    /// `editor_session_type_index`: 0 SSH / 1 Telnet / 2 Serial.
+    pub editor_session_type_index: i32,
+    /// `editor_session_type_locked`: type is fixed once the session exists.
+    pub editor_session_type_locked: bool,
+    /// `editor_session_type_options`: session type picker choices.
+    pub editor_session_type_options: Vec<EditorSessionTypeOptionData>,
+    /// `editor_encoding_text`: selected encoding id.
+    pub editor_encoding_text: String,
+    /// `editor_encoding_index`: index in `Encoding::ALL`.
+    pub editor_encoding_index: i32,
+    /// `editor_encoding_options`: full encoding catalog.
+    pub editor_encoding_options: Vec<EditorEncodingOptionData>,
+    /// `editor_telnet_local_echo_index`: Telnet local echo choice index.
+    pub editor_telnet_local_echo_index: i32,
+    /// `editor_telnet_local_echo_text`: `auto` / `force_local` / `disabled`.
+    pub editor_telnet_local_echo_text: String,
+    /// `editor_serial_port_text`: serial port name.
+    pub editor_serial_port_text: String,
+    /// `editor_serial_baud_rate_text`: serial baud rate text.
+    pub editor_serial_baud_rate_text: String,
+    /// `editor_serial_data_bits_text`: serial data bits text.
+    pub editor_serial_data_bits_text: String,
+    /// `editor_serial_parity_index`: parity choice index.
+    pub editor_serial_parity_index: i32,
+    /// `editor_serial_stop_bits_index`: stop bits choice index.
+    pub editor_serial_stop_bits_index: i32,
+    /// `editor_serial_flow_control_index`: flow control choice index.
+    pub editor_serial_flow_control_index: i32,
+    /// `editor_serial_newline_index`: newline choice index.
+    pub editor_serial_newline_index: i32,
+    /// `editor_serial_hex_send_newline_index`: hex send newline choice index.
+    pub editor_serial_hex_send_newline_index: i32,
+    /// `editor_serial_local_echo`: serial local echo toggle.
+    pub editor_serial_local_echo: bool,
+    /// `editor_serial_dtr`: serial DTR toggle.
+    pub editor_serial_dtr: bool,
+    /// `editor_serial_rts`: serial RTS toggle.
+    pub editor_serial_rts: bool,
+    /// `editor_serial_hex_display`: serial HEX display toggle.
+    pub editor_serial_hex_display: bool,
+    /// `editor_ssh_algorithm_rows`: enabled SSH algorithms in user order.
+    pub editor_ssh_algorithm_rows: Vec<EditorSshAlgorithmRowData>,
+    /// `editor_ssh_algorithm_options`: full catalog with enabled flags.
+    pub editor_ssh_algorithm_options: Vec<EditorSshAlgorithmOptionData>,
     /// `editor_appearance_fields`: tri-state Appearance override rows
     /// (`TriStateFieldData`; color scheme / font / font size / backup font).
     pub editor_appearance_fields: Vec<TriStateFieldData>,
@@ -2201,6 +2317,42 @@ pub struct ShellProjection {
     pub quick_connect_summary_param_1_text: String,
     pub quick_connect_summary_param_2_text: String,
     pub quick_connect_rows: Vec<QuickConnectRow>,
+    /// Host `quick_connect_protocol`: active Quick Connect form protocol id.
+    pub quick_connect_protocol: String,
+    /// Host `quick_connect_fields`: form fields for the active protocol.
+    pub quick_connect_fields: Vec<QuickConnectFieldData>,
+    /// Host `connection_toolbar_disconnect_enabled`.
+    pub connection_toolbar_disconnect_enabled: bool,
+    /// Host `connection_toolbar_reconnect_enabled`.
+    pub connection_toolbar_reconnect_enabled: bool,
+    /// Host `connection_toolbar_save_session_enabled`.
+    pub connection_toolbar_save_session_enabled: bool,
+    /// Host `connection_toolbar_encoding_enabled`.
+    pub connection_toolbar_encoding_enabled: bool,
+    /// Host `connection_toolbar_encoding_id` (always a valid encoding id,
+    /// `"utf-8"` when no remote terminal is focused).
+    pub connection_toolbar_encoding_id: String,
+    /// Host `serial_advanced_visible`: only the focused tab's connected serial
+    /// terminal shows the advanced strip; local shell fallback, SSH/Telnet and
+    /// SFTP report `false`.
+    pub serial_advanced_visible: bool,
+    /// Host `serial_dtr`: last successfully applied DTR line state.
+    pub serial_dtr: bool,
+    /// Host `serial_rts`: last successfully applied RTS line state.
+    pub serial_rts: bool,
+    /// Host `serial_hex_display`: whether the raw HEX log block is shown.
+    pub serial_hex_display: bool,
+    /// Host `serial_hex_text`: bounded formatted `RX`/`TX` raw-byte log.
+    pub serial_hex_text: String,
+    /// Host `serial_hex_send_newline_id`: `cr` / `lf` / `crlf`.
+    pub serial_hex_send_newline_id: String,
+    /// Host `serial_advanced_error_text`: latest advanced-operation error;
+    /// empty when clean.
+    pub serial_advanced_error_text: String,
+    /// Host `new_page_quick_connect` (`[ui] new_page_quick_connect`). Missing
+    /// legacy payloads default to `true`.
+    #[serde(default = "default_true")]
+    pub new_page_quick_connect: bool,
 
     // --- Quick Commands (Host-persisted user commands + dialog state) ------
     // Flat `quick_command_*` fields copied 1:1 from Host `AppProjection`.
@@ -2796,6 +2948,613 @@ pub struct ShellProjection {
     pub keys_deploy_error_text: String,
 }
 
+impl Default for ShellProjection {
+    /// Matches an empty JSON object decoded through serde defaults. Hand
+    /// written (instead of derived) so the historical `true` defaults of
+    /// `sftp_show_local_directory` and `new_page_quick_connect` are also what
+    /// `ShellProjection::default()` returns; serde's container `default`
+    /// reuses this value for missing fields.
+    fn default() -> Self {
+        Self {
+            tabs: Default::default(),
+            active_tab_id: Default::default(),
+            active_tab_mode_text: Default::default(),
+            tab_name_text: Default::default(),
+            tab_state_text: Default::default(),
+            tab_has_session: Default::default(),
+            tab_count: Default::default(),
+            has_active_session: Default::default(),
+            active_session_connected: Default::default(),
+            has_saved_selection: Default::default(),
+            close_tabs_confirm_visible: Default::default(),
+            close_tabs_confirm_single: Default::default(),
+            close_tabs_confirm_name_text: Default::default(),
+            close_tabs_confirm_count: Default::default(),
+            close_tabs_confirm_active_count: Default::default(),
+            close_tabs_confirm_details: Default::default(),
+            close_tabs_confirm_note_text: Default::default(),
+            tab_menu_close_others_enabled: Default::default(),
+            tab_menu_close_left_enabled: Default::default(),
+            tab_menu_close_right_enabled: Default::default(),
+            tab_menu_close_all_enabled: Default::default(),
+            tab_menu_close_disconnected_enabled: Default::default(),
+            tab_menu_reconnect_enabled: Default::default(),
+            tab_menu_disconnect_enabled: Default::default(),
+            tab_menu_move_to_new_window_enabled: Default::default(),
+            tab_menu_move_to_main_window_enabled: Default::default(),
+            tab_menu_mode_text: Default::default(),
+            tab_menu_switch_mode_enabled: Default::default(),
+            tab_menu_split_enabled: Default::default(),
+            tab_menu_close_pane_enabled: Default::default(),
+            tab_menu_receive_key_input_enabled: Default::default(),
+            tab_menu_receives_key_input_checked: Default::default(),
+            tab_menu_receive_key_input_reason_text: Default::default(),
+            active_tab_can_switch_to_sftp: Default::default(),
+            close_window_confirm_visible: Default::default(),
+            close_window_confirm_active_count: Default::default(),
+            quit_confirm_details: Default::default(),
+            quit_confirm_note_text: Default::default(),
+            terminal_title_name_text: Default::default(),
+            terminal_title_has_session: Default::default(),
+            terminal_body_text: Default::default(),
+            terminal_body_kind_text: Default::default(),
+            terminal_frame_id: Default::default(),
+            terminal_viewport_columns: Default::default(),
+            terminal_viewport_rows: Default::default(),
+            terminal_scroll_offset: Default::default(),
+            terminal_scrollback_lines: Default::default(),
+            terminal_selection_active: Default::default(),
+            terminal_has_selection: Default::default(),
+            terminal_selection_characters: Default::default(),
+            terminal_selection_lines: Default::default(),
+            terminal_input_activity: Default::default(),
+            terminal_output_activity: Default::default(),
+            terminal_has_scrollback: Default::default(),
+            terminal_has_screen_content: Default::default(),
+            terminal_search_query_text: Default::default(),
+            terminal_search_case_sensitive: Default::default(),
+            terminal_search_whole_word: Default::default(),
+            terminal_search_regex: Default::default(),
+            terminal_search_error_text: Default::default(),
+            terminal_search_kind_text: Default::default(),
+            terminal_search_match_count: Default::default(),
+            terminal_search_current_index: Default::default(),
+            terminal_search_across: Default::default(),
+            terminal_find_across_rows: Default::default(),
+            terminal_find_across_selected_index: Default::default(),
+            session_tree_rows: Default::default(),
+            session_search_text: Default::default(),
+            saved_session_selection_id_text: Default::default(),
+            saved_session_count: Default::default(),
+            saved_session_status_rows: Default::default(),
+            password_prompt_visible: Default::default(),
+            password_prompt_host_text: Default::default(),
+            host_key_prompt_visible: Default::default(),
+            host_key_prompt_text: Default::default(),
+            host_key_prompt_target_text: Default::default(),
+            host_key_prompt_known_hosts_path_text: Default::default(),
+            host_key_prompt_algorithm_text: Default::default(),
+            host_key_prompt_fingerprint_text: Default::default(),
+            host_key_prompt_expected_algorithm_text: Default::default(),
+            host_key_prompt_expected_fingerprint_text: Default::default(),
+            host_key_prompt_mode_text: Default::default(),
+            auth_prompt_visible: Default::default(),
+            auth_prompt_host_text: Default::default(),
+            auth_prompt_problem_text: Default::default(),
+            auth_prompt_has_usable_method: Default::default(),
+            auth_prompt_selected_method: Default::default(),
+            auth_prompt_password_visible: Default::default(),
+            auth_prompt_publickey_visible: Default::default(),
+            auth_prompt_keyboard_visible: Default::default(),
+            auth_prompt_submit_enabled: Default::default(),
+            auth_prompt_password_text: Default::default(),
+            auth_prompt_remember_password: Default::default(),
+            auth_prompt_key_options: Default::default(),
+            auth_prompt_selected_key_index: Default::default(),
+            auth_prompt_selected_key_label: Default::default(),
+            auth_prompt_passphrase_text: Default::default(),
+            auth_prompt_use_agent: Default::default(),
+            auth_prompt_publickey_submit_enabled: Default::default(),
+            auth_prompt_challenge_name: Default::default(),
+            auth_prompt_challenge_instruction: Default::default(),
+            auth_prompt_challenge_prompts: Default::default(),
+            auth_prompt_challenge_round: Default::default(),
+            auth_prompt_challenge_round_total: Default::default(),
+            auth_prompt_keyboard_final_round: Default::default(),
+            auth_prompt_keyboard_submit_enabled: Default::default(),
+            editor_modal_visible: Default::default(),
+            editor_discard_dialog_visible: Default::default(),
+            editor_is_dirty: Default::default(),
+            editor_target_editing: Default::default(),
+            editor_target_session_id_text: Default::default(),
+            editor_name_text: Default::default(),
+            editor_host_text: Default::default(),
+            editor_port_text: Default::default(),
+            editor_username_text: Default::default(),
+            editor_auth_method_text: Default::default(),
+            editor_password_text: Default::default(),
+            editor_passphrase_text: Default::default(),
+            editor_has_stored_password: Default::default(),
+            editor_selected_key_index: Default::default(),
+            editor_key_options: Default::default(),
+            editor_section_text: Default::default(),
+            editor_selected_key_missing: Default::default(),
+            editor_legacy_key_path_text: Default::default(),
+            editor_legacy_key_has_passphrase: Default::default(),
+            editor_folder_label_text: Default::default(),
+            editor_folder_id_text: Default::default(),
+            editor_folder_known: Default::default(),
+            editor_auth_test_kind_text: Default::default(),
+            editor_auth_test_host_text: Default::default(),
+            editor_auth_test_backend_text: Default::default(),
+            editor_auth_test_startup_text: Default::default(),
+            editor_auth_test_error_text: Default::default(),
+            editor_proxy_mode_text: Default::default(),
+            editor_proxy_options: Default::default(),
+            editor_selected_proxy_index: Default::default(),
+            editor_proxy_selected_detail_text: Default::default(),
+            editor_proxy_legacy_text: Default::default(),
+            editor_proxy_selected_missing: Default::default(),
+            editor_tunnel_summary_kind_text: Default::default(),
+            editor_tunnel_summary_rows_text: Default::default(),
+            editor_tunnel_summary_count: Default::default(),
+            editor_session_type_text: Default::default(),
+            editor_session_type_index: Default::default(),
+            editor_session_type_locked: Default::default(),
+            editor_session_type_options: Default::default(),
+            editor_encoding_text: Default::default(),
+            editor_encoding_index: Default::default(),
+            editor_encoding_options: Default::default(),
+            editor_telnet_local_echo_index: Default::default(),
+            editor_telnet_local_echo_text: Default::default(),
+            editor_serial_port_text: Default::default(),
+            editor_serial_baud_rate_text: Default::default(),
+            editor_serial_data_bits_text: Default::default(),
+            editor_serial_parity_index: Default::default(),
+            editor_serial_stop_bits_index: Default::default(),
+            editor_serial_flow_control_index: Default::default(),
+            editor_serial_newline_index: Default::default(),
+            editor_serial_hex_send_newline_index: Default::default(),
+            editor_serial_local_echo: Default::default(),
+            editor_serial_dtr: Default::default(),
+            editor_serial_rts: Default::default(),
+            editor_serial_hex_display: Default::default(),
+            editor_ssh_algorithm_rows: Default::default(),
+            editor_ssh_algorithm_options: Default::default(),
+            editor_appearance_fields: Default::default(),
+            editor_terminal_fields: Default::default(),
+            session_editor_preview: Default::default(),
+            session_editor_preview_background: Default::default(),
+            editor_tunnel_kind_text: Default::default(),
+            editor_tunnel_bind_host_text: Default::default(),
+            editor_tunnel_bind_port_text: Default::default(),
+            editor_tunnel_target_host_text: Default::default(),
+            editor_tunnel_target_port_text: Default::default(),
+            editor_icon_index: Default::default(),
+            editor_icon_custom_text: Default::default(),
+            editor_notes_text: Default::default(),
+            editor_inherit_auth: Default::default(),
+            editor_inherit_login_script: Default::default(),
+            editor_inherit_proxy: Default::default(),
+            editor_inherit_tunnels: Default::default(),
+            editor_inherit_terminal_style: Default::default(),
+            editor_inherit_sources: Default::default(),
+            editor_parent_auth_summary_text: Default::default(),
+            editor_parent_proxy_summary_text: Default::default(),
+            editor_parent_terminal_style_text: Default::default(),
+            editor_parent_login_step_count: Default::default(),
+            editor_parent_tunnel_count: Default::default(),
+            editor_login_steps: Default::default(),
+            editor_selected_login_step: Default::default(),
+            editor_login_step_dialog_visible: Default::default(),
+            editor_login_step_is_edit: Default::default(),
+            editor_login_step_kind_text: Default::default(),
+            editor_login_step_name_text: Default::default(),
+            editor_login_step_keys_text: Default::default(),
+            editor_login_step_tokens: Default::default(),
+            editor_login_step_millis_text: Default::default(),
+            editor_tunnels: Default::default(),
+            editor_selected_tunnel: Default::default(),
+            editor_tunnel_dialog_visible: Default::default(),
+            editor_tunnel_is_edit: Default::default(),
+            editor_tunnel_name_text: Default::default(),
+            editor_tunnel_dialog_kind_text: Default::default(),
+            editor_tunnel_dialog_bind_host_text: Default::default(),
+            editor_tunnel_dialog_bind_port_text: Default::default(),
+            editor_tunnel_dialog_target_host_text: Default::default(),
+            editor_tunnel_dialog_target_port_text: Default::default(),
+            editor_tunnel_enabled: Default::default(),
+            editor_scheme_options: Default::default(),
+            editor_scheme_index: Default::default(),
+            editor_proxy_option_labels: Default::default(),
+            editor_proxy_option_index: Default::default(),
+            folder_editor_visible: Default::default(),
+            folder_editor_is_new: Default::default(),
+            folder_editor_name_text: Default::default(),
+            folder_editor_path_text: Default::default(),
+            folder_editor_status_text: Default::default(),
+            folder_editor_status_kind_text: Default::default(),
+            folder_editor_status_param_1_text: Default::default(),
+            folder_editor_status_param_2_text: Default::default(),
+            folder_editor_appearance_fields: Default::default(),
+            folder_editor_terminal_fields: Default::default(),
+            folder_editor_logging_fields: Default::default(),
+            folder_editor_inherit_appearance: Default::default(),
+            folder_editor_inherit_terminal: Default::default(),
+            folder_editor_inherit_logging: Default::default(),
+            tunnels_summary_kind_text: Default::default(),
+            tunnels_summary_rows_text: Default::default(),
+            tunnel_rows: Default::default(),
+            status_text: Default::default(),
+            status_kind: Default::default(),
+            status_param_1: Default::default(),
+            status_param_2: Default::default(),
+            status_connection_state_text: Default::default(),
+            status_connection_target_text: Default::default(),
+            status_connection_busy: Default::default(),
+            terminal_sync_all_enabled: Default::default(),
+            terminal_sync_visible_enabled: Default::default(),
+            terminal_sync_stop_enabled: Default::default(),
+            input_sync_active: Default::default(),
+            input_sync_mode_text: Default::default(),
+            input_sync_target_count: Default::default(),
+            input_sync_source_name_text: Default::default(),
+            input_sync_notice_kind_text: Default::default(),
+            input_sync_notice_param_text: Default::default(),
+            logging_active: Default::default(),
+            logging_file_name_text: Default::default(),
+            logging_mode_text: Default::default(),
+            logging_path_text: Default::default(),
+            terminal_logging_start_enabled: Default::default(),
+            terminal_logging_stop_enabled: Default::default(),
+            terminal_logging_open_file_enabled: Default::default(),
+            terminal_logging_open_folder_enabled: Default::default(),
+            logging_dialog_visible: Default::default(),
+            logging_dialog_session_text: Default::default(),
+            logging_dialog_directory_text: Default::default(),
+            logging_dialog_file_name_text: Default::default(),
+            logging_dialog_file_name_error_text: Default::default(),
+            logging_dialog_path_error_text: Default::default(),
+            logging_dialog_file_exists: Default::default(),
+            logging_dialog_raw_format: Default::default(),
+            logging_dialog_timestamps: Default::default(),
+            logging_dialog_include_input: Default::default(),
+            logging_dialog_input_confirmed: Default::default(),
+            logging_dialog_overwrite_confirmed: Default::default(),
+            sftp_visible: Default::default(),
+            tunnels_visible: Default::default(),
+            commands_visible: Default::default(),
+            sessions_visible: Default::default(),
+            local_visible: Default::default(),
+            transfers_visible: Default::default(),
+            sftp_available: Default::default(),
+            sftp_path_text: Default::default(),
+            sftp_column_ratio: Default::default(),
+            sftp_listing_kind_text: Default::default(),
+            sftp_listing_rows_text: Default::default(),
+            sftp_listing_session_key_text: Default::default(),
+            sftp_listing_path_text: Default::default(),
+            sftp_listing_error_text: Default::default(),
+            sftp_local_path_text: Default::default(),
+            sftp_remote_target_text: Default::default(),
+            sftp_secondary_target_text: Default::default(),
+            sftp_permissions_text: Default::default(),
+            sftp_session_status_kind_text: Default::default(),
+            sftp_session_status_reason_text: Default::default(),
+            sftp_session_status_detail_text: Default::default(),
+            sftp_session_status_session_key_text: Default::default(),
+            sftp_remote_edit_remote_path_text: Default::default(),
+            sftp_remote_edit_local_path_text: Default::default(),
+            sftp_rows: Default::default(),
+            sftp_crumbs: Default::default(),
+            sftp_selected_index: Default::default(),
+            sftp_sort_column_text: Default::default(),
+            sftp_sort_ascending: Default::default(),
+            sftp_show_hidden: Default::default(),
+            sftp_show_local_directory: true,
+            sftp_item_summary_text: Default::default(),
+            sftp_item_count: Default::default(),
+            sftp_dir_count: Default::default(),
+            sftp_empty_text: Default::default(),
+            sftp_selected_name_text: Default::default(),
+            sftp_selected_path_text: Default::default(),
+            sftp_selected_permissions_text: Default::default(),
+            sftp_remote_edit_active: Default::default(),
+            sftp_remote_edit_loading: Default::default(),
+            sftp_remote_edit_loading_text: Default::default(),
+            sftp_spinner_phase: Default::default(),
+            sftp_selection_key_text: Default::default(),
+            sftp_selected_count: Default::default(),
+            sftp_menu_target_kind_text: Default::default(),
+            sftp_selection_single_file: Default::default(),
+            local_path_text: Default::default(),
+            local_rows: Default::default(),
+            local_crumbs: Default::default(),
+            local_path_separator: Default::default(),
+            local_sort_column_text: Default::default(),
+            local_sort_ascending: Default::default(),
+            local_show_hidden: Default::default(),
+            local_item_count: Default::default(),
+            local_dir_count: Default::default(),
+            local_empty_text: Default::default(),
+            local_error_text: Default::default(),
+            local_error_kind_text: Default::default(),
+            local_error_retryable: Default::default(),
+            local_selected_count: Default::default(),
+            local_collapsed: Default::default(),
+            local_selected_name_text: Default::default(),
+            local_selection_key_text: Default::default(),
+            transfer_rows: Default::default(),
+            transfer_drawer_expanded: Default::default(),
+            transfer_total_count: Default::default(),
+            transfer_active_count: Default::default(),
+            transfer_paused_count: Default::default(),
+            transfer_failed_count: Default::default(),
+            transfer_completed_count: Default::default(),
+            transfer_retryable_count: Default::default(),
+            transfer_queue_empty: Default::default(),
+            transfer_queue_rows_text: Default::default(),
+            sftp_conflict_visible: Default::default(),
+            sftp_conflict_source_text: Default::default(),
+            sftp_conflict_destination_text: Default::default(),
+            sftp_conflict_count: Default::default(),
+            sftp_conflict_paths_text: Default::default(),
+            sftp_properties_visible: Default::default(),
+            sftp_properties_name_text: Default::default(),
+            sftp_properties_path_text: Default::default(),
+            sftp_properties_kind_text: Default::default(),
+            sftp_properties_size_text: Default::default(),
+            sftp_properties_modified_text: Default::default(),
+            sftp_properties_permissions_text: Default::default(),
+            sftp_chmod_visible: Default::default(),
+            sftp_chmod_path_text: Default::default(),
+            sftp_chmod_mode_text: Default::default(),
+            sftp_chmod_error_text: Default::default(),
+            clipboard_side_text: Default::default(),
+            clipboard_count: Default::default(),
+            clipboard_cut: Default::default(),
+            layout: Default::default(),
+            workspace_split: Default::default(),
+            quick_connect_visible: Default::default(),
+            quick_connect_input_text: Default::default(),
+            quick_connect_error_text: Default::default(),
+            quick_connect_history_enabled: Default::default(),
+            quick_connect_summary_text: Default::default(),
+            quick_connect_summary_kind_text: Default::default(),
+            quick_connect_summary_param_1_text: Default::default(),
+            quick_connect_summary_param_2_text: Default::default(),
+            quick_connect_rows: Default::default(),
+            quick_connect_protocol: Default::default(),
+            quick_connect_fields: Default::default(),
+            connection_toolbar_disconnect_enabled: Default::default(),
+            connection_toolbar_reconnect_enabled: Default::default(),
+            connection_toolbar_save_session_enabled: Default::default(),
+            connection_toolbar_encoding_enabled: Default::default(),
+            connection_toolbar_encoding_id: Default::default(),
+            serial_advanced_visible: Default::default(),
+            serial_dtr: Default::default(),
+            serial_rts: Default::default(),
+            serial_hex_display: Default::default(),
+            serial_hex_text: Default::default(),
+            serial_hex_send_newline_id: Default::default(),
+            serial_advanced_error_text: Default::default(),
+            new_page_quick_connect: true,
+            quick_command_rows: Default::default(),
+            quick_command_count: Default::default(),
+            quick_command_groups: Default::default(),
+            quick_command_group_count: Default::default(),
+            quick_command_run_enabled: Default::default(),
+            quick_command_editor_visible: Default::default(),
+            quick_command_editor_id_text: Default::default(),
+            quick_command_editor_label_text: Default::default(),
+            quick_command_editor_command_text: Default::default(),
+            quick_command_editor_error_text: Default::default(),
+            quick_command_delete_visible: Default::default(),
+            quick_command_delete_id_text: Default::default(),
+            quick_command_delete_label_text: Default::default(),
+            quick_command_group_editor_visible: Default::default(),
+            quick_command_group_editor_id_text: Default::default(),
+            quick_command_group_editor_name_text: Default::default(),
+            quick_command_group_editor_error_text: Default::default(),
+            quick_command_group_delete_visible: Default::default(),
+            quick_command_group_delete_id_text: Default::default(),
+            quick_command_group_delete_name_text: Default::default(),
+            quick_command_group_delete_command_count: Default::default(),
+            quick_command_move_visible: Default::default(),
+            quick_command_move_id_text: Default::default(),
+            quick_command_move_label_text: Default::default(),
+            app_version_text: Default::default(),
+            settings_appearance_mode_index: Default::default(),
+            settings_appearance_accent_index: Default::default(),
+            settings_appearance_active_accent_light: Default::default(),
+            settings_appearance_active_accent_dark: Default::default(),
+            settings_appearance_accent_light_swatches: Default::default(),
+            settings_appearance_accent_dark_swatches: Default::default(),
+            settings_confirm_close_session: Default::default(),
+            settings_confirm_quit_app: Default::default(),
+            settings_debug_logging_enabled: Default::default(),
+            settings_debug_log_dir_text: Default::default(),
+            settings_language_text: Default::default(),
+            settings_appearance_visible: Default::default(),
+            settings_appearance_font_family_text: Default::default(),
+            settings_appearance_font_options: Default::default(),
+            settings_appearance_font_index: Default::default(),
+            settings_appearance_font_size_text: Default::default(),
+            settings_appearance_backup_font_text: Default::default(),
+            settings_appearance_status_text: Default::default(),
+            settings_appearance_preview: Default::default(),
+            settings_appearance_preview_background: Default::default(),
+            settings_reduce_motion: Default::default(),
+            settings_terminal_middle_click_index: Default::default(),
+            settings_terminal_right_click_index: Default::default(),
+            settings_terminal_multi_line_paste_index: Default::default(),
+            settings_terminal_auto_copy: Default::default(),
+            settings_terminal_wide_line_mode_index: Default::default(),
+            settings_scrollback_lines_text: Default::default(),
+            settings_scrollback_max_cells_text: Default::default(),
+            settings_sftp_show_hidden: Default::default(),
+            settings_sftp_show_local_directory: Default::default(),
+            settings_sftp_download_directory_text: Default::default(),
+            settings_sftp_conflict_index: Default::default(),
+            settings_sftp_editor_options: Default::default(),
+            settings_sftp_editor_index: Default::default(),
+            settings_sftp_editor_custom_visible: Default::default(),
+            settings_sftp_editor_path_text: Default::default(),
+            settings_sftp_status_kind_text: Default::default(),
+            settings_sftp_status_text: Default::default(),
+            settings_master_password_set: Default::default(),
+            settings_master_password_locked: Default::default(),
+            settings_master_password_status_text: Default::default(),
+            settings_master_password_unlock_visible: Default::default(),
+            settings_master_password_unlock_error_text: Default::default(),
+            settings_master_password_dialog_visible: Default::default(),
+            settings_master_password_dialog_kind_text: Default::default(),
+            settings_master_password_dialog_error_text: Default::default(),
+            settings_master_password_dialog_current_visible: Default::default(),
+            settings_master_password_dialog_new_visible: Default::default(),
+            settings_security_known_hosts_count: Default::default(),
+            settings_security_private_keys_count: Default::default(),
+            settings_security_proxies_count: Default::default(),
+            settings_resident_in_tray: Default::default(),
+            settings_mcp_enabled: Default::default(),
+            settings_mcp_port_text: Default::default(),
+            settings_mcp_listen_lan: Default::default(),
+            settings_mcp_api_key_text: Default::default(),
+            settings_mcp_view_user_connections: Default::default(),
+            settings_mcp_control_user_connections: Default::default(),
+            settings_mcp_auto_approve_control: Default::default(),
+            settings_mcp_status_text: Default::default(),
+            settings_mcp_boundaries_text: Default::default(),
+            settings_mcp_host_config_text: Default::default(),
+            mcp_controlling: Default::default(),
+            mcp_consent_visible: Default::default(),
+            host_keys_modal_visible: Default::default(),
+            host_keys_groups: Default::default(),
+            host_keys_selected_group: Default::default(),
+            host_keys_selected_entry: Default::default(),
+            host_keys_key_count: Default::default(),
+            host_keys_details_text: Default::default(),
+            host_keys_detail_host_text: Default::default(),
+            host_keys_detail_port_text: Default::default(),
+            host_keys_detail_algorithm_text: Default::default(),
+            host_keys_detail_fingerprint_text: Default::default(),
+            host_keys_detail_path_text: Default::default(),
+            host_keys_path_text: Default::default(),
+            host_keys_status_text: Default::default(),
+            host_keys_status_kind_text: Default::default(),
+            host_keys_status_param_1_text: Default::default(),
+            host_keys_status_param_2_text: Default::default(),
+            host_keys_import_visible: Default::default(),
+            host_keys_import_text: Default::default(),
+            hosts_add_visible: Default::default(),
+            hosts_add_text: Default::default(),
+            hosts_add_error_text: Default::default(),
+            hosts_add_edit_mode: Default::default(),
+            hosts_import_path_text: Default::default(),
+            hosts_import_error_text: Default::default(),
+            hosts_export_visible: Default::default(),
+            hosts_export_path_text: Default::default(),
+            hosts_export_error_text: Default::default(),
+            proxies_modal_visible: Default::default(),
+            proxies_editor_visible: Default::default(),
+            proxies_editor_error_text: Default::default(),
+            proxies_editor_session_seq: Default::default(),
+            proxies_rows: Default::default(),
+            proxies_selected_index: Default::default(),
+            proxies_summary_text: Default::default(),
+            proxies_status_text: Default::default(),
+            proxies_status_kind_text: Default::default(),
+            proxies_status_param_1_text: Default::default(),
+            proxies_status_param_2_text: Default::default(),
+            proxies_test_result_text: Default::default(),
+            proxies_remove_confirm_visible: Default::default(),
+            proxies_remove_blocked: Default::default(),
+            proxies_referencing_text: Default::default(),
+            proxies_editor_is_new: Default::default(),
+            proxies_editor_id_text: Default::default(),
+            proxies_editor_name_text: Default::default(),
+            proxies_editor_protocol_index: Default::default(),
+            proxies_editor_host_text: Default::default(),
+            proxies_editor_port_text: Default::default(),
+            proxies_editor_username_text: Default::default(),
+            proxies_editor_password_text: Default::default(),
+            proxies_editor_dns_by_proxy: Default::default(),
+            proxies_editor_password_stored: Default::default(),
+            proxies_editor_save_enabled: Default::default(),
+            proxies_test_in_flight: Default::default(),
+            theme_manager_visible: Default::default(),
+            theme_manager_rows: Default::default(),
+            theme_manager_selected_index: Default::default(),
+            theme_manager_default_name_text: Default::default(),
+            theme_manager_selected_is_default: Default::default(),
+            theme_manager_builtin_count: Default::default(),
+            theme_manager_user_count: Default::default(),
+            theme_manager_preview: Default::default(),
+            theme_manager_preview_background: Default::default(),
+            theme_manager_remove_confirm_visible: Default::default(),
+            theme_manager_remove_name_text: Default::default(),
+            theme_manager_remove_reference_count: Default::default(),
+            theme_editor_open: Default::default(),
+            theme_editor_builtin: Default::default(),
+            theme_editor_id: Default::default(),
+            theme_editor_name: Default::default(),
+            theme_editor_foreground: Default::default(),
+            theme_editor_background: Default::default(),
+            theme_editor_cursor: Default::default(),
+            theme_editor_selection: Default::default(),
+            theme_editor_ansi: Default::default(),
+            private_keys_modal_visible: Default::default(),
+            private_keys_rows: Default::default(),
+            private_keys_selected_index: Default::default(),
+            private_keys_summary_text: Default::default(),
+            private_keys_details_text: Default::default(),
+            private_keys_public_key_text: Default::default(),
+            private_keys_test_result_text: Default::default(),
+            private_keys_status_text: Default::default(),
+            private_keys_status_kind_text: Default::default(),
+            private_keys_status_param_1_text: Default::default(),
+            private_keys_status_param_2_text: Default::default(),
+            private_keys_remove_confirm_visible: Default::default(),
+            private_keys_deploy_confirm_visible: Default::default(),
+            private_keys_deploy_command_text: Default::default(),
+            private_keys_deploy_summary_text: Default::default(),
+            private_keys_remove_warning_text: Default::default(),
+            private_keys_import_label_text: Default::default(),
+            private_keys_import_path_text: Default::default(),
+            private_keys_import_passphrase_text: Default::default(),
+            private_keys_remember_import_passphrase: Default::default(),
+            private_keys_import_enabled: Default::default(),
+            private_keys_passphrase_text: Default::default(),
+            private_keys_passphrase_stored: Default::default(),
+            private_keys_passphrase_manage_enabled: Default::default(),
+            keys_generate_visible: Default::default(),
+            keys_generate_result_visible: Default::default(),
+            keys_generate_algorithm_index: Default::default(),
+            keys_generate_algorithm_options: Default::default(),
+            keys_generate_label_text: Default::default(),
+            keys_generate_comment_text: Default::default(),
+            keys_generate_passphrase_text: Default::default(),
+            keys_generate_confirm_text: Default::default(),
+            keys_generate_error_text: Default::default(),
+            keys_generate_public_key_text: Default::default(),
+            keys_generate_fingerprint_text: Default::default(),
+            keys_generate_result_label_text: Default::default(),
+            keys_import_visible: Default::default(),
+            keys_import_tab: Default::default(),
+            keys_import_paste_text: Default::default(),
+            keys_import_error_text: Default::default(),
+            keys_export_visible: Default::default(),
+            keys_export_path_text: Default::default(),
+            keys_export_public_key_text: Default::default(),
+            keys_export_error_text: Default::default(),
+            keys_deploy_target_options: Default::default(),
+            keys_deploy_target_index: Default::default(),
+            keys_deploy_key_label_text: Default::default(),
+            keys_deploy_error_text: Default::default(),
+        }
+    }
+}
+
 impl ShellProjection {
     /// Decode a projection slice from JSON text. Unknown fields are ignored and
     /// omitted fields take their defaults.
@@ -2853,6 +3612,8 @@ impl ShellProjection {
             summary_param_1_text: self.quick_connect_summary_param_1_text.clone(),
             summary_param_2_text: self.quick_connect_summary_param_2_text.clone(),
             rows: self.quick_connect_rows.clone(),
+            protocol: self.quick_connect_protocol.clone(),
+            fields: self.quick_connect_fields.clone(),
         }
     }
 
@@ -2993,4 +3754,78 @@ pub struct ShellReadModel {
     pub status: StatusView,
     pub layout: LayoutProjection,
     pub app_version_text: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn serial_advanced_fields_default_and_decode_from_minimal_json() {
+        let empty = ShellProjection::from_value(json!({})).expect("empty projection");
+        assert!(!empty.serial_advanced_visible);
+        assert!(!empty.serial_dtr);
+        assert!(!empty.serial_rts);
+        assert!(!empty.serial_hex_display);
+        assert!(empty.serial_hex_text.is_empty());
+        assert!(empty.serial_hex_send_newline_id.is_empty());
+        assert!(empty.serial_advanced_error_text.is_empty());
+
+        let decoded = ShellProjection::from_value(json!({
+            "serial_advanced_visible": true,
+            "serial_dtr": true,
+            "serial_rts": false,
+            "serial_hex_display": true,
+            "serial_hex_text": "TX 00 FF 0D\nRX 48 69",
+            "serial_hex_send_newline_id": "crlf",
+            "serial_advanced_error_text": "bad hex"
+        }))
+        .expect("serial projection");
+        assert!(decoded.serial_advanced_visible);
+        assert!(decoded.serial_dtr);
+        assert!(!decoded.serial_rts);
+        assert!(decoded.serial_hex_display);
+        assert_eq!(decoded.serial_hex_text, "TX 00 FF 0D\nRX 48 69");
+        assert_eq!(decoded.serial_hex_send_newline_id, "crlf");
+        assert_eq!(decoded.serial_advanced_error_text, "bad hex");
+    }
+
+    #[test]
+    fn serial_advanced_fields_use_the_exact_host_names() {
+        let value = serde_json::to_value(ShellProjection::default()).expect("serialize");
+        let object = value.as_object().expect("object");
+        for key in [
+            "serial_advanced_visible",
+            "serial_dtr",
+            "serial_rts",
+            "serial_hex_display",
+            "serial_hex_text",
+            "serial_hex_send_newline_id",
+            "serial_advanced_error_text",
+        ] {
+            assert!(object.contains_key(key), "missing wire key `{key}`");
+        }
+    }
+
+    #[test]
+    fn default_matches_empty_json_and_legacy_true_defaults() {
+        let empty = ShellProjection::from_json("{}").expect("empty projection decodes");
+        assert_eq!(empty, ShellProjection::default());
+        assert!(ShellProjection::default().new_page_quick_connect);
+        assert!(ShellProjection::default().sftp_show_local_directory);
+        assert!(!ShellProjection::default().settings_sftp_show_local_directory);
+
+        let encoded = serde_json::to_value(ShellProjection::default()).expect("serialize");
+        assert_eq!(encoded["new_page_quick_connect"], json!(true));
+        assert_eq!(encoded["sftp_show_local_directory"], json!(true));
+
+        let explicit_off = ShellProjection::from_json(
+            r#"{"new_page_quick_connect": false, "sftp_show_local_directory": false}"#,
+        )
+        .expect("explicit false flags decode");
+        assert!(!explicit_off.new_page_quick_connect);
+        assert!(!explicit_off.sftp_show_local_directory);
+        assert_ne!(explicit_off, ShellProjection::default());
+    }
 }

@@ -15,7 +15,18 @@ fn disconnect_and_reconnect_update_runtime_state() {
     let disconnected = runtime
         .disconnect_active_session()
         .expect("disconnect active session");
-    assert_eq!(disconnected.tab_state_text, "disconnected");
+    // Disconnect falls back to a fresh local shell in the same tab: the active
+    // runtime is connected to that shell, while the tab honestly reports a
+    // dropped remote connection.
+    assert_eq!(disconnected.tab_state_text, "connected");
+    let active_row = disconnected
+        .tabs
+        .iter()
+        .find(|row| row.active)
+        .expect("active tab");
+    assert!(active_row.local_shell_fallback);
+    assert_eq!(active_row.connection_badge, "disconnected");
+    assert!(!active_row.connected);
 
     let reconnected = runtime
         .reconnect_active_session()
@@ -76,7 +87,16 @@ fn real_ssh_marks_failed_when_non_ssh_target_rejects_handshake() {
         .expect("quick connect");
     accept_handle.join().expect("accept thread");
 
-    assert_eq!(projection.tab_state_text, "failed");
+    // First-connect failure leaves a fallback local shell in the new tab
+    // instead of a dead failed tab; the tab honestly reports disconnected.
+    assert_eq!(projection.tab_state_text, "connected");
+    let active_row = projection
+        .tabs
+        .iter()
+        .find(|row| row.active)
+        .expect("active tab");
+    assert!(active_row.local_shell_fallback);
+    assert_eq!(active_row.connection_badge, "disconnected");
     assert!(projection.status_text.contains("Could not connect"));
     assert!(!projection
         .terminal_body_text
@@ -232,12 +252,25 @@ fn mark_session_worker_exited_surfaces_reason_and_marks_ui_dirty() {
         runtime.take_ui_dirty(),
         "unexpected worker exit must mark UI dirty so the Host tick repaints"
     );
-    let session = runtime.sessions.get(&session_key).expect("session");
-    assert_eq!(session.state, yshell_core::SessionState::Failed);
-    assert_eq!(session.connection_error, reason);
+    // The dead remote runtime is replaced by a fallback local shell in the
+    // same tab; the disconnect reason is written once into the terminal.
+    assert!(!runtime.sessions.contains_key(&session_key));
+    let fallback_key = runtime.active_session_key().expect("fallback local shell");
+    assert!(runtime.sessions[&fallback_key].is_local());
     let projection = runtime.projection();
-    assert!(projection.connection_overlay_failed);
-    assert_eq!(projection.connection_overlay_error_text, reason);
+    assert!(!projection.connection_overlay_failed);
+    assert!(
+        projection
+            .tabs
+            .iter()
+            .find(|row| row.active)
+            .expect("active tab")
+            .local_shell_fallback
+    );
+    assert!(projection
+        .terminal_body_text
+        .contains("DISCONNECTED FROM alice@example.com:2200"));
+    assert!(projection.terminal_body_text.contains(reason));
 
     // Clean EOF already marked Disconnected without an error reason must not be
     // overwritten into Failed when the worker process reaps afterwards.
@@ -256,10 +289,17 @@ fn mark_session_worker_exited_surfaces_reason_and_marks_ui_dirty() {
         .expect("clean session")
         .attach_shell_session(Box::new(StubShellSession::new(false, None)));
     runtime.mark_session_worker_exited(&clean_key);
-    assert_eq!(
-        runtime.sessions.get(&clean_key).expect("clean").state,
-        yshell_core::SessionState::Disconnected
-    );
+    // A clean exit of a remote terminal also returns the tab to a local shell;
+    // the dead remote runtime key no longer exists.
+    assert!(!runtime.sessions.contains_key(&clean_key));
+    let fallback_key = runtime.active_session_key().expect("clean fallback");
+    assert!(runtime.sessions[&fallback_key].is_local());
+    let fallback_tab = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.session_id() == Some(fallback_key.as_str()))
+        .expect("fallback tab");
+    assert!(fallback_tab.local_shell_fallback);
 }
 
 #[test]
@@ -287,10 +327,28 @@ fn mark_session_worker_exited_preserves_clean_exit_and_final_output_before_poll(
         runtime.take_ui_dirty(),
         "clean worker exit before tick poll must mark UI dirty"
     );
-    let session = runtime.sessions.get(&session_key).expect("session");
-    assert_eq!(session.state, yshell_core::SessionState::Disconnected);
-    assert!(session.connection_error.is_empty());
-    assert!(session.visible_text().contains("logout"));
+    // The remote runtime is replaced by a fallback local shell in the same tab;
+    // the final output before the exit is preserved on the kept screen and the
+    // old remote key is gone.
+    assert!(!runtime.sessions.contains_key(&session_key));
+    let fallback_key = runtime.active_session_key().expect("fallback local shell");
+    let fallback = runtime
+        .sessions
+        .get(&fallback_key)
+        .expect("fallback session");
+    assert!(fallback.is_local());
+    assert_eq!(fallback.state, yshell_core::SessionState::Connected);
+    assert!(fallback.visible_text().contains("logout"));
+    assert_eq!(
+        fallback.connection_error, "",
+        "the fallback shell has no failed remote error"
+    );
+    let fallback_tab = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.session_id() == Some(fallback_key.as_str()))
+        .expect("fallback tab");
+    assert!(fallback_tab.local_shell_fallback);
 }
 
 #[test]
@@ -313,9 +371,23 @@ fn poll_session_output_distinguishes_worker_failure_from_clean_eof() {
     runtime
         .poll_session_output(&failed_key)
         .expect("poll failed session");
-    let failed_session = runtime.sessions.get(&failed_key).expect("failed session");
-    assert_eq!(failed_session.state, yshell_core::SessionState::Failed);
-    assert_eq!(failed_session.connection_error, "Io: transport read");
+    // Remote terminal dropped with an error: the old runtime is replaced by a
+    // fallback local shell in the same tab (no dead tab remains).
+    assert!(!runtime.sessions.contains_key(&failed_key));
+    let fallback_key = runtime.active_session_key().expect("fallback local shell");
+    let fallback = runtime
+        .sessions
+        .get(&fallback_key)
+        .expect("fallback session");
+    assert!(fallback.is_local());
+    assert_eq!(fallback.state, yshell_core::SessionState::Connected);
+    let fallback_tab = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.session_id() == Some(fallback_key.as_str()))
+        .expect("fallback tab");
+    assert!(fallback_tab.local_shell_fallback);
+    assert_eq!(runtime.projection().tab_state_text, "connected");
 
     runtime
         .handle_quick_connect("bob@example.com:2200")
@@ -329,15 +401,23 @@ fn poll_session_output_distinguishes_worker_failure_from_clean_eof() {
     runtime
         .poll_session_output(&clean_key)
         .expect("poll clean session");
-    let clean_session = runtime.sessions.get(&clean_key).expect("clean session");
-    assert_eq!(clean_session.state, yshell_core::SessionState::Disconnected);
-    assert!(clean_session.connection_error.is_empty());
-    assert!(
-        clean_session.shell_session.is_none(),
-        "clean EOF must release the dead shell handle"
-    );
+    // Clean EOF of a remote terminal also falls back to a local shell; the
+    // dead shell handle belongs to the removed runtime.
+    assert!(!runtime.sessions.contains_key(&clean_key));
+    let fallback_key = runtime.active_session_key().expect("clean fallback");
+    let fallback = runtime
+        .sessions
+        .get(&fallback_key)
+        .expect("fallback session");
+    assert!(fallback.is_local());
     let reconnected = runtime
         .reconnect_active_session()
         .expect("reconnect after clean EOF");
     assert_eq!(reconnected.tab_state_text, "connected");
+    let active_row = reconnected
+        .tabs
+        .iter()
+        .find(|row| row.active)
+        .expect("active tab");
+    assert!(!active_row.local_shell_fallback);
 }

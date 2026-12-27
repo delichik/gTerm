@@ -4,10 +4,17 @@
 use crate::{
     error::AppError,
     error::AppResult,
-    session_runtime::{SessionRuntime, SessionSource},
+    session_runtime::{
+        RetainedRemoteTarget, RetainedRemoteTargetKind, SessionRuntime, SessionSource,
+        SessionViewMode, TransportKind,
+    },
 };
 use yshell_core::{CommandDispatcher, SessionCommand, SessionState};
+use yshell_local::{LocalPty, LocalPtyConfig};
 
+use super::keys::{
+    encode_literal_key_text, key_event_is_literal_text, SyncedTextOmission, TerminalInputPayload,
+};
 use super::session_icon::session_tree_icon_name;
 use super::*;
 
@@ -187,6 +194,58 @@ impl AppRuntime {
             return Ok(SessionPollOutcome::default());
         }
         if shell_closed {
+            if self
+                .sessions
+                .get(session_key)
+                .is_some_and(SessionRuntime::is_local)
+            {
+                // Local shell exited: close its tab through the normal close
+                // flow (including the last tab: `close_tab_immediate` sets
+                // `requested_window_close`, the window close flow decides what
+                // happens next). No error text is written into the terminal.
+                tracing::info!(
+                    target: "yshell::app",
+                    session = %session_key,
+                    "local shell exited; closing its tab"
+                );
+                let tab_id = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.session_id() == Some(session_key))
+                    .map(|tab| tab.tab_id.clone());
+                if let Some(tab_id) = tab_id {
+                    let _ = self.close_tab_immediate(&tab_id);
+                }
+                return Ok(SessionPollOutcome {
+                    output_changed,
+                    state_changed: true,
+                });
+            }
+            let is_sftp = self
+                .sessions
+                .get(session_key)
+                .is_some_and(SessionRuntime::is_sftp);
+            if !is_sftp {
+                // A remote terminal (SSH/Telnet/serial) dropped — remote EOF,
+                // device unplug or transport error. Keep the old output, append
+                // the disconnect banner once and fall back to a local shell in
+                // the same tab. No status-bar notice for this fallback.
+                let reason = failure_reason
+                    .clone()
+                    .or_else(|| {
+                        self.sessions
+                            .get(session_key)
+                            .and_then(SessionRuntime::shell_disconnect_reason)
+                    })
+                    .filter(|reason| !reason.trim().is_empty())
+                    .unwrap_or_else(|| "connection closed".to_owned());
+                if self.fallback_terminal_tab_after_failed_attempt(session_key, Some(&reason)) {
+                    return Ok(SessionPollOutcome {
+                        output_changed,
+                        state_changed: true,
+                    });
+                }
+            }
             if failure_reason.is_some() {
                 let _ = self.mark_session_failed_after_connect(session_key);
             } else {
@@ -487,8 +546,11 @@ impl AppRuntime {
         if let Some(id) = window_id {
             self.focused_window = Some(id);
         }
-        let tab_id = self.allocate_tab_id();
-        self.attach_new_tab(&tab_id);
+        // Close All keeps the window open by opening a real new page: the
+        // platform-default local shell starts first and the Quick Connect
+        // layer follows the user setting. A spawn failure only logs (the
+        // empty workspace stays usable); never create a terminal-less tab.
+        let _ = self.open_new_page_with_local_shell();
     }
 
     pub fn cancel_close_tabs(&mut self) -> AppProjection {
@@ -511,37 +573,24 @@ impl AppRuntime {
     /// 返回 `(reconnect_enabled, disconnect_enabled)`；没有会话时都为 `false`。
     /// WS-A 的标签菜单用这两个旗标启用 Reconnect/Disconnect。
     pub(crate) fn tab_menu_connection_flags(&self) -> (bool, bool) {
-        let session_key = self
-            .tab_menu_tab_id
-            .as_deref()
-            .and_then(|tab_id| self.tab_index(tab_id))
-            .and_then(|index| self.tabs[index].session_id());
-        match session_key.and_then(|key| self.sessions.get(key)) {
-            Some(runtime) => (
-                Self::session_reconnectable(runtime),
-                matches!(
-                    runtime.state,
-                    SessionState::Connected | SessionState::Connecting
-                ),
-            ),
-            None => (false, false),
-        }
+        let Some(tab_id) = self.tab_menu_tab_id.as_deref() else {
+            return (false, false);
+        };
+        let Some(index) = self.tab_index(tab_id) else {
+            return (false, false);
+        };
+        // Reconnect needs a remembered remote target; disconnect targets a
+        // currently live remote terminal or online SFTP of this tab.
+        (
+            self.tabs[index].retained_remote_target.is_some(),
+            self.tab_has_live_remote_connection(tab_id),
+        )
     }
 
-    /// 会话是否处于"可重连"状态（没连上、已断开或失败）。
-    ///
-    /// TAB-4：本地终端没有可重连的 SSH 连接，永远不算可重连。
-    fn session_reconnectable(runtime: &SessionRuntime) -> bool {
-        !runtime.is_local()
-            && matches!(
-                runtime.state,
-                SessionState::Idle | SessionState::Disconnected | SessionState::Failed
-            )
-    }
-
-    /// 标签是否可以直接重连（与右键菜单的 Reconnect 同一套判定）。
-    #[allow(dead_code)] // Menu enablement historically inlined; kept for callers/tests.
-    pub(crate) fn tab_reconnectable(&self, tab_id: &str) -> bool {
+    /// Whether this tab currently holds a live remote connection (connected
+    /// SSH/Telnet/serial terminal or an online SFTP view). Local shells and
+    /// connecting/auth-pending sessions are not live remote connections.
+    pub(crate) fn tab_has_live_remote_connection(&self, tab_id: &str) -> bool {
         let Some(index) = self.tab_index(tab_id) else {
             return false;
         };
@@ -550,13 +599,13 @@ impl AppRuntime {
         };
         self.sessions
             .get(session_id)
-            .is_some_and(Self::session_reconnectable)
+            .is_some_and(|runtime| runtime.state == SessionState::Connected && !runtime.is_local())
     }
 
-    /// D18：重连被右键的标签（复用会话级 reconnect）。
+    /// D18：重连指定标签：有 retained remote target 才可用；可复用标签原地
+    /// 替换本地 shell，正在使用/连接中/认证中的标签按全局规则新开标签重连。
     pub fn reconnect_tab_session(&mut self, tab_id: &str) -> AppResult<AppProjection> {
-        let session_key = self.tab_session_key(tab_id)?;
-        self.reconnect_session_by_key(&session_key)
+        self.reconnect_tab(tab_id)
     }
 
     /// D18：断开被右键的标签（复用会话级 disconnect）。
@@ -591,6 +640,9 @@ impl AppRuntime {
         if self.tabs[index].is_new_tab() {
             return "New Tab".to_owned();
         }
+        if let Some(retained) = self.tabs[index].retained_title.as_ref() {
+            return retained.clone();
+        }
         self.tabs[index]
             .session_id()
             .and_then(|session_id| self.sessions.get(session_id))
@@ -601,7 +653,6 @@ impl AppRuntime {
     /// Input text / inline error of a specific New Tab page.
     pub(crate) fn new_tab_parts_for(&self, tab_id: &str) -> (String, String) {
         self.tab_index(tab_id)
-            .filter(|index| self.tabs[*index].is_new_tab())
             .map(|index| {
                 (
                     self.tabs[index].quick_connect_input.clone(),
@@ -1201,7 +1252,9 @@ impl AppRuntime {
                 },
                 // TAB-4：本地终端的复制/分屏暂不派生同源 SSH 会话（避免误触网络），
                 // 与旧 Draft 一样走 Unsupported；`+` 可再开一个本地标签。
-                SessionSource::Draft | SessionSource::Local => SiblingSplitSource::Unsupported,
+                SessionSource::Draft | SessionSource::Local | SessionSource::Manual => {
+                    SiblingSplitSource::Unsupported
+                }
             })
             .ok_or_else(|| AppError::new("active session runtime is missing"))?;
         match source {
@@ -1225,7 +1278,7 @@ impl AppRuntime {
                 let mut runtime =
                     SessionRuntime::from_quick_connect(target, self.allocate_runtime_ordinal());
                 if sftp {
-                    runtime.set_view_mode(crate::session_runtime::SessionViewMode::Sftp);
+                    runtime.set_view_mode(SessionViewMode::Sftp);
                 }
                 self.activate_runtime_session(runtime)?;
             }
@@ -1505,7 +1558,7 @@ impl AppRuntime {
                     h: leaf.rect.h,
                     empty: leaf.pane.active_tab.is_none(),
                     focused,
-                    quick_connect: false,
+                    quick_connect: focused && tab.is_some_and(|tab| tab.quick_connect_overlay),
                     tab_id: tab_id.clone(),
                     title_text: if tab_id.is_empty() {
                         String::new()
@@ -1621,26 +1674,8 @@ impl AppRuntime {
                 // N9：同步发送按键的源/目标角标（源不在 targets 内，两者互斥）。
                 let sync_role_text = self.tab_sync_role_text(&tab.tab_id);
                 let mode_text = tab.kind.mode_text().to_owned();
-                let (default_title, _state_text, connected) = match tab
-                    .session_id()
-                    .and_then(|session_id| self.sessions.get(session_id))
-                {
-                    Some(runtime) => (
-                        runtime.display_name.clone(),
-                        runtime.state_label().to_owned(),
-                        runtime.state == SessionState::Connected,
-                    ),
-                    None if tab.is_new_tab() => ("New Tab".to_owned(), String::new(), false),
-                    None => (tab.tab_id.clone(), "failed".to_owned(), false),
-                };
-                let (connection_badge, state_text) = match tab
-                    .session_id()
-                    .and_then(|session_id| self.sessions.get(session_id))
-                {
-                    Some(runtime) => tab_connection_state(runtime.state),
-                    None if tab.is_new_tab() => (String::new(), String::new()),
-                    None => ("failed".to_owned(), String::new()),
-                };
+                let (default_title, state_text, connection_badge, connected) =
+                    self.tab_projection_state(tab);
                 let title = tab.custom_title.clone().unwrap_or(default_title);
                 let icon_name = self.tab_icon_name(tab);
                 TabData {
@@ -1659,6 +1694,7 @@ impl AppRuntime {
                     unread: tab.unread,
                     icon_name,
                     ai_origin: tab.ai_origin,
+                    local_shell_fallback: tab.local_shell_fallback,
                 }
             })
             .collect()
@@ -1698,31 +1734,14 @@ impl AppRuntime {
                 unread: 0,
                 icon_name: "terminal".to_owned(),
                 ai_origin: false,
+                local_shell_fallback: false,
             };
         };
         let tab = &self.tabs[index];
         let sync_role_text = self.tab_sync_role_text(&tab.tab_id);
         let mode_text = tab.kind.mode_text().to_owned();
-        let (default_title, _state_text, connected) = match tab
-            .session_id()
-            .and_then(|session_id| self.sessions.get(session_id))
-        {
-            Some(runtime) => (
-                runtime.display_name.clone(),
-                runtime.state_label().to_owned(),
-                runtime.state == SessionState::Connected,
-            ),
-            None if tab.is_new_tab() => ("New Tab".to_owned(), String::new(), false),
-            None => (tab.tab_id.clone(), "failed".to_owned(), false),
-        };
-        let (connection_badge, state_text) = match tab
-            .session_id()
-            .and_then(|session_id| self.sessions.get(session_id))
-        {
-            Some(runtime) => tab_connection_state(runtime.state),
-            None if tab.is_new_tab() => (String::new(), String::new()),
-            None => ("failed".to_owned(), String::new()),
-        };
+        let (default_title, state_text, connection_badge, connected) =
+            self.tab_projection_state(tab);
         let title = tab.custom_title.clone().unwrap_or(default_title);
         TabData {
             id: tab.tab_id.clone(),
@@ -1739,6 +1758,54 @@ impl AppRuntime {
             unread: tab.unread,
             icon_name: self.tab_icon_name(tab),
             ai_origin: tab.ai_origin,
+            local_shell_fallback: tab.local_shell_fallback,
+        }
+    }
+
+    /// Title/state/badge of a tab before the user's custom title override.
+    ///
+    /// * New pages keep the "New Tab" title while their local shell runs below
+    ///   the Quick Connect layer.
+    /// * A fallback local shell shows the retained connection title, the
+    ///   disconnected badge and `connected = false` (its runtime state is
+    ///   `Connected` but the tab honestly reports the dropped remote session).
+    fn tab_projection_state(&self, tab: &TabEntry) -> (String, String, String, bool) {
+        if tab.is_new_tab() {
+            return ("New Tab".to_owned(), String::new(), String::new(), false);
+        }
+        match tab
+            .session_id()
+            .and_then(|session_id| self.sessions.get(session_id))
+        {
+            Some(runtime) => {
+                if tab.local_shell_fallback {
+                    let title = tab
+                        .retained_title
+                        .clone()
+                        .unwrap_or_else(|| runtime.display_name.clone());
+                    return (
+                        title,
+                        "disconnected".to_owned(),
+                        "disconnected".to_owned(),
+                        false,
+                    );
+                }
+                let (badge, state_text) = tab_connection_state(runtime.state);
+                (
+                    runtime.display_name.clone(),
+                    state_text,
+                    badge,
+                    runtime.state == SessionState::Connected,
+                )
+            }
+            None => (
+                tab.retained_title
+                    .clone()
+                    .unwrap_or_else(|| tab.tab_id.clone()),
+                String::new(),
+                "failed".to_owned(),
+                false,
+            ),
         }
     }
 
@@ -1777,10 +1844,13 @@ impl AppRuntime {
 
     pub(crate) fn session_has_active_connection(&self, session_id: &str) -> bool {
         self.sessions.get(session_id).is_some_and(|runtime| {
-            matches!(
-                runtime.state,
-                SessionState::Connected | SessionState::Connecting
-            )
+            // Local shells (including fallback local shells) hold no remote
+            // connection: closing their tab never asks for a disconnect confirm.
+            !runtime.is_local()
+                && matches!(
+                    runtime.state,
+                    SessionState::Connected | SessionState::Connecting
+                )
         })
     }
 
@@ -1886,6 +1956,7 @@ impl AppRuntime {
         let session_id = self.tabs[index].session_id().map(str::to_owned);
         let was_sftp = self.tabs[index].is_sftp();
         self.drop_sftp_tab_state(tab_id);
+        self.quick_connect_drafts.remove(tab_id);
         // N6：标签关闭/会话断开前先停止日志并 flush（设计 §3：关闭后不自动恢复）。
         let stopped_log_path = session_id
             .as_deref()
@@ -1993,15 +2064,19 @@ impl AppRuntime {
             return stopped_log_path;
         };
         self.abort_login_script_for_session(&session_id);
+        self.cancel_connect_job_for_session(&session_id);
         if let Some(core_tab_id) = self
             .sessions
             .get(&session_id)
             .map(|runtime| runtime.tab_id().clone())
         {
-            // core 侧的标签登记同步回收（best effort；会话未登记时忽略）。
-            let _ = self.dispatcher.dispatch(SessionCommand::CloseSession {
-                tab_id: core_tab_id,
-            });
+            // core 侧的标签登记同步回收：这个标签确实被关闭了，因此只要
+            // core 里仍有该 tab 登记就关闭它（会话未登记时忽略）。
+            if self.dispatcher.manager().tab(&core_tab_id).is_some() {
+                let _ = self.dispatcher.dispatch(SessionCommand::CloseSession {
+                    tab_id: core_tab_id,
+                });
+            }
         }
         // 显式断开 shell（ssh2 session 随 runtime drop 关闭；这里保留现有清理语义）。
         self.detach_tunnel_session(&session_id);
@@ -2051,8 +2126,25 @@ impl AppRuntime {
     /// opening a second terminal tab.
     pub(crate) fn bind_runtime_tab(&mut self, tab_id: &str, session_id: &str, sftp: bool) {
         if let Some(index) = self.tab_index(tab_id) {
+            let retained = self.retained_target_for_runtime(session_id);
+            let retained_serial = self.retained_serial_profile_for_runtime(session_id);
+            let placeholder_profile_id =
+                self.sessions
+                    .get(session_id)
+                    .and_then(|runtime| match &runtime.source {
+                        SessionSource::SavedSession { profile_id } => Some(profile_id.clone()),
+                        _ => None,
+                    });
+            if let Some(profile_id) = placeholder_profile_id {
+                self.drop_inventory_placeholder(&profile_id);
+            }
             if self.tabs[index].is_new_tab() {
-                self.tabs[index].kind = if sftp {
+                // A new page runs a local shell underneath. Binding a remote
+                // session replaces that shell: its screen was already carried
+                // into the new runtime, so release the old local shell now.
+                let old_page_session_id = self.tabs[index].session_id().map(str::to_owned);
+                let entry = &mut self.tabs[index];
+                entry.kind = if sftp {
                     TabKind::Sftp {
                         session_id: session_id.to_owned(),
                     }
@@ -2061,9 +2153,22 @@ impl AppRuntime {
                         session_id: session_id.to_owned(),
                     }
                 };
-                self.tabs[index].quick_connect_input.clear();
-                self.tabs[index].quick_connect_error.clear();
-                self.tabs[index].unread = 0;
+                entry.quick_connect_input.clear();
+                entry.quick_connect_error.clear();
+                entry.quick_connect_overlay = false;
+                entry.new_page_session_id = None;
+                entry.unread = 0;
+                entry.retained_title = None;
+                entry.local_shell_fallback = false;
+                entry.retained_remote_target = retained;
+                entry.retained_serial_profile = retained_serial;
+                // Release the old page local shell before any new SFTP tab
+                // state is created (release also drops stale tab state).
+                if let Some(old_session_id) = old_page_session_id {
+                    if old_session_id != session_id {
+                        self.release_tab_session(tab_id, &old_session_id);
+                    }
+                }
                 if sftp {
                     self.ensure_sftp_tab_state(tab_id);
                     self.restore_sftp_tab(tab_id);
@@ -2100,6 +2205,18 @@ impl AppRuntime {
         let Some(index) = self.tab_index(tab_id) else {
             return;
         };
+        let retained = self.retained_target_for_runtime(session_id);
+        let retained_serial = self.retained_serial_profile_for_runtime(session_id);
+        let placeholder_profile_id =
+            self.sessions
+                .get(session_id)
+                .and_then(|runtime| match &runtime.source {
+                    SessionSource::SavedSession { profile_id } => Some(profile_id.clone()),
+                    _ => None,
+                });
+        if let Some(profile_id) = placeholder_profile_id {
+            self.drop_inventory_placeholder(&profile_id);
+        }
         let old_session_id = self.tabs[index].session_id().map(str::to_owned);
         if let Some(old_session_id) = old_session_id.as_deref() {
             if old_session_id == session_id {
@@ -2122,7 +2239,12 @@ impl AppRuntime {
             }
         };
         entry.unread = 0;
-        entry.custom_title = None;
+        entry.new_page_session_id = None;
+        entry.quick_connect_overlay = false;
+        entry.retained_title = None;
+        entry.local_shell_fallback = false;
+        entry.retained_remote_target = retained;
+        entry.retained_serial_profile = retained_serial;
         entry.quick_connect_input.clear();
         entry.quick_connect_error.clear();
         self.register_tab_in_focused_window(tab_id);
@@ -2156,7 +2278,10 @@ impl AppRuntime {
         let Some(index) = self.tab_index(tab_id) else {
             return;
         };
-        if !matches!(self.tabs[index].kind, TabKind::Terminal { .. }) {
+        if !matches!(
+            self.tabs[index].kind,
+            TabKind::Terminal { .. } | TabKind::NewTab
+        ) {
             return;
         }
         let Some(old_session_id) = self.tabs[index].session_id().map(str::to_owned) else {
@@ -2180,15 +2305,17 @@ impl AppRuntime {
         self.drop_sftp_tab_state(tab_id);
         // N6：标签换绑前先停止日志并 flush（设计 §3：关闭后不自动恢复）。
         let _ = self.stop_session_logging_for_close(session_id);
-        if let Some(core_tab_id) = self
+        // The new runtime has already registered the same tab id in core
+        // (`OpenSession`), so the old session must not send `CloseSession`:
+        // that would delete the live replacement binding. Only close when the
+        // core tab still belongs to the session being released.
+        let core_tab_id = self
             .sessions
             .get(session_id)
             .map(|runtime| runtime.tab_id().clone())
-        {
-            let _ = self.dispatcher.dispatch(SessionCommand::CloseSession {
-                tab_id: core_tab_id,
-            });
-        }
+            .unwrap_or_else(|| yshell_core::TabId::new(tab_id.to_owned()));
+        self.close_core_tab_if_owned(&core_tab_id, session_id);
+        self.cancel_connect_job_for_session(session_id);
         if let Some(mut runtime) = self.sessions.remove(session_id) {
             let _ = runtime.disconnect_shell();
         }
@@ -2205,6 +2332,33 @@ impl AppRuntime {
         self.reconcile_input_sync();
     }
 
+    /// Cancels and forgets any background connect job bound to `session_key`
+    /// and clears its watchdog entry. The worker checks the cancel flag and
+    /// disposes of a late shell/transport instead of handing it back.
+    pub(crate) fn cancel_connect_job_for_session(&mut self, session_key: &str) {
+        self.connect_job_started.remove(session_key);
+        if let Some(handle) = self.connect_jobs.as_mut() {
+            handle.cancel(session_key);
+            handle.forget(session_key);
+        }
+    }
+
+    /// Dispatches `CloseSession` only when the core tab entry still points at
+    /// `session_id`. A reused tab has already been rebound by `OpenSession`, so
+    /// releasing the old runtime must leave the new core binding untouched.
+    fn close_core_tab_if_owned(&mut self, core_tab_id: &yshell_core::TabId, session_id: &str) {
+        let owned = self
+            .dispatcher
+            .manager()
+            .tab(core_tab_id)
+            .is_some_and(|tab| tab.session_id().as_str() == session_id);
+        if owned {
+            let _ = self.dispatcher.dispatch(SessionCommand::CloseSession {
+                tab_id: core_tab_id.clone(),
+            });
+        }
+    }
+
     /// 标签是否可以就地承载新会话（不新开标签）。
     ///
     /// 新标签（New Tab / 快速连接页）以及已断开/未连接/失败的终端或 SFTP 标签
@@ -2213,20 +2367,66 @@ impl AppRuntime {
         let Some(index) = self.tab_index(tab_id) else {
             return false;
         };
-        if self.tabs[index].is_new_tab() {
+        let tab = &self.tabs[index];
+        // A password/host-key/auth prompt is bound to this tab: it is an
+        // in-progress authentication, never a reusable landing page — even
+        // when the tab is a New Tab running its local shell underneath.
+        if self.tab_is_waiting_for_confirmation(tab_id, tab.session_id().unwrap_or("")) {
+            return false;
+        }
+        if tab.is_new_tab() {
             return true;
         }
-        let Some(session_id) = self.tabs[index].session_id() else {
+        let Some(session_id) = tab.session_id() else {
             return false;
         };
         let Some(runtime) = self.sessions.get(session_id) else {
             // 会话已经不在了（只剩一个空壳标签）：也可以复用。
             return true;
         };
+        // A local shell is a reusable landing page (no remote connection yet).
+        // A disconnected remote, or a failed attempt that ended in a local
+        // shell, is reusable for the same reason.
+        if runtime.is_local() {
+            return true;
+        }
+        if runtime.connection_in_flight || matches!(runtime.state, SessionState::Connecting) {
+            return false;
+        }
         matches!(
             runtime.state,
             SessionState::Idle | SessionState::Disconnected | SessionState::Failed
         )
+    }
+
+    /// Whether a host-key / auth / password confirmation is pending for this
+    /// tab's session (authentication in progress → not reusable).
+    fn tab_is_waiting_for_confirmation(&self, tab_id: &str, session_id: &str) -> bool {
+        if self
+            .pending_auth_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.session_key == session_id)
+        {
+            return true;
+        }
+        if self
+            .pending_host_key_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.session_key == session_id)
+        {
+            return true;
+        }
+        if self
+            .pending_host_key_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.resume_password.as_ref())
+            .is_some_and(|resume| resume.reuse_tab_id.as_deref() == Some(tab_id))
+        {
+            return true;
+        }
+        self.pending_password_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.reuse_tab_id.as_deref() == Some(tab_id))
     }
 
     /// 当前活动标签是否可以就地承载新会话（返回标签 id）。
@@ -2235,6 +2435,32 @@ impl AppRuntime {
     pub(crate) fn reusable_active_tab_id(&self) -> Option<String> {
         let tab_id = self.active_tab_id.clone()?;
         self.tab_reusable_for_new_session(&tab_id).then_some(tab_id)
+    }
+
+    /// Global routing rule for every new-connection action (Quick Connect,
+    /// saved-session tree/editor, reconnect, MCP, SFTP open):
+    ///
+    /// * the focused tab is reusable (local shell, new page, disconnected
+    ///   terminal/SFTP, fallback local shell) → bind the connection to it;
+    /// * otherwise (live SSH/Telnet/serial terminal, online SFTP, connecting,
+    ///   authenticating) or no focused tab → create a fresh new page (which
+    ///   starts its local shell first) and focus it, then bind there. The
+    ///   currently live tab is never touched.
+    ///
+    /// Returns `None` when a new page was needed but the local shell could not
+    /// start; callers must then leave every live tab untouched and report the
+    /// failure.
+    pub(crate) fn connection_target_tab_for_new_connection(&mut self) -> Option<String> {
+        if let Some(tab_id) = self.reusable_active_tab_id() {
+            return Some(tab_id);
+        }
+        let before = self.tabs.len();
+        let _ = self.open_new_page_with_local_shell();
+        if self.tabs.len() > before {
+            self.active_tab_id.clone()
+        } else {
+            None
+        }
     }
 
     /// Binds a freshly created runtime to either its new tab or an existing
@@ -2275,10 +2501,12 @@ impl AppRuntime {
     }
 
     /// Adds a New Tab (Quick Connect) tab. New Tabs have no runtime session.
+    #[allow(dead_code)]
     pub(crate) fn attach_new_tab(&mut self, tab_id: &str) {
         self.attach_tab_entry(TabEntry::new_tab(tab_id.to_owned()), None);
     }
 
+    #[cfg(test)]
     pub(crate) fn allocate_tab_id(&self) -> String {
         loop {
             let candidate = yshell_config::generate_opaque_id("tab");
@@ -2290,18 +2518,21 @@ impl AppRuntime {
 
     /// `+` / Ctrl+O / startup: open a fresh New Tab page.
     pub fn open_new_tab(&mut self) -> AppProjection {
-        let tab_id = self.allocate_tab_id();
-        self.attach_new_tab(&tab_id);
-        self.set_status_kind(
-            "tab-new",
-            "Opened a new tab.".to_owned(),
-            String::new(),
-            String::new(),
-        );
-        self.projection()
+        self.open_new_page_with_local_shell()
     }
 
-    fn attach_tab_entry(&mut self, entry: TabEntry, session_id: Option<&str>) {
+    pub(crate) fn attach_tab_entry(&mut self, mut entry: TabEntry, session_id: Option<&str>) {
+        if entry.retained_remote_target.is_none() {
+            if let Some(session_id) = session_id {
+                entry.retained_remote_target = self.retained_target_for_runtime(session_id);
+            }
+        }
+        if entry.retained_serial_profile.is_none() {
+            if let Some(session_id) = session_id {
+                entry.retained_serial_profile =
+                    self.retained_serial_profile_for_runtime(session_id);
+            }
+        }
         self.park_active_sftp_tab();
         let tab_id = entry.tab_id.clone();
         self.tabs.push(entry);
@@ -2313,6 +2544,300 @@ impl AppRuntime {
         // 分屏时新标签归入当前聚焦 pane 的标签条。
         self.assign_tab_to_focused_pane(&tab_id);
         self.refresh_active_view_mirrors();
+    }
+
+    /// Builds the retained remote target matching the runtime behind a tab.
+    ///
+    /// Saved sessions keep their profile id (reconnect re-reads the saved
+    /// configuration); manual targets keep the exact parameters plus the
+    /// chosen encoding. Local shells/SFTP-less drafts have no remote target.
+    fn retained_target_for_runtime(&self, session_id: &str) -> Option<RetainedRemoteTarget> {
+        let runtime = self.sessions.get(session_id)?;
+        if runtime.is_local() {
+            return None;
+        }
+        let kind = match &runtime.source {
+            SessionSource::SavedSession { profile_id } => RetainedRemoteTargetKind::SavedSession {
+                profile_id: profile_id.clone(),
+            },
+            SessionSource::QuickConnect => {
+                let username = runtime.ssh_config.username().to_owned();
+                RetainedRemoteTargetKind::SshQuick {
+                    host: runtime.ssh_config.host.clone(),
+                    port: runtime.ssh_config.port,
+                    username: (!username.is_empty()).then_some(username),
+                }
+            }
+            SessionSource::Manual => match runtime.transport_kind {
+                TransportKind::Telnet => {
+                    let telnet = runtime.telnet_config.as_ref()?;
+                    RetainedRemoteTargetKind::Telnet {
+                        host: runtime.ssh_config.host.clone(),
+                        port: runtime.ssh_config.port,
+                        local_echo: telnet.local_echo,
+                    }
+                }
+                TransportKind::Serial => {
+                    let serial = runtime.serial_config.as_ref()?;
+                    RetainedRemoteTargetKind::Serial {
+                        profile: serial.clone(),
+                    }
+                }
+                _ => return None,
+            },
+            SessionSource::Draft | SessionSource::Local => return None,
+        };
+        Some(RetainedRemoteTarget {
+            kind,
+            encoding: runtime.encoding,
+            view_mode: runtime.view_mode,
+        })
+    }
+
+    /// The runtime's current serial parameters (including DTR/RTS/HEX runtime
+    /// overrides) to remember for reconnect. Non-serial runtimes yield `None`.
+    fn retained_serial_profile_for_runtime(
+        &self,
+        session_id: &str,
+    ) -> Option<yshell_config::SerialProfile> {
+        self.sessions
+            .get(session_id)
+            .filter(|runtime| {
+                runtime.transport_kind == TransportKind::Serial && !runtime.is_local()
+            })
+            .and_then(|runtime| runtime.serial_config.clone())
+    }
+
+    /// Re-derives a tab's retained remote target from its live runtime (toolbar
+    /// encoding changes / serial control-line toggles). Fallback local shells
+    /// keep the previous remote target untouched.
+    pub(crate) fn refresh_retained_target_for_tab(&mut self, tab_id: &str) {
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+        let Some(session_id) = self.tabs[index].session_id().map(str::to_owned) else {
+            return;
+        };
+        if let Some(target) = self.retained_target_for_runtime(&session_id) {
+            let serial = self.retained_serial_profile_for_runtime(&session_id);
+            if let Some(index) = self.tab_index(tab_id) {
+                self.tabs[index].retained_remote_target = Some(target);
+                self.tabs[index].retained_serial_profile = serial;
+            }
+        }
+    }
+
+    /// Marks a remote runtime as successfully connected: remembers that it
+    /// reached a live state and clears any fallback title/marker on its tab.
+    pub(crate) fn note_remote_connected(&mut self, session_key: &str) {
+        if let Some(runtime) = self.sessions.get_mut(session_key) {
+            if !runtime.is_local() {
+                runtime.mark_ever_connected();
+            }
+        }
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.session_id() == Some(session_key))
+        {
+            self.tabs[index].retained_title = None;
+            self.tabs[index].local_shell_fallback = false;
+        }
+    }
+
+    /// Replaces a remote terminal runtime with a fresh platform-default local
+    /// shell in the same tab (same position, same grid/scrollback).
+    ///
+    /// * The old terminal screen is carried over before the new shell's first
+    ///   output; nothing is cleared or reset.
+    /// * When the remote runtime had reached a live connected state, a
+    ///   `DISCONNECTED FROM <title> (<target>)` line plus the English reason is
+    ///   appended once in ordinary output colour.
+    /// * The tab keeps its connection title (`retained_title`) unless the user
+    ///   renamed it (`custom_title`), shows the disconnected badge plus the
+    ///   local-shell marker, and retains the remote target for reconnect.
+    /// * SFTP tabs that already reached a live connection keep their honest
+    ///   disconnected SFTP view; a first SFTP attempt that never connected
+    ///   falls back like any other remote terminal. Local runtimes are no-op.
+    ///
+    /// Returns `true` when the fallback local shell was attached. On failure to
+    /// spawn the local shell only a warning is logged and the old runtime is
+    /// left untouched (no failure text is written into the terminal).
+    pub(crate) fn fall_back_tab_to_local_shell(
+        &mut self,
+        tab_id: &str,
+        reason: Option<&str>,
+    ) -> bool {
+        let Some(index) = self.tab_index(tab_id) else {
+            return false;
+        };
+        let Some(old_session_id) = self.tabs[index].session_id().map(str::to_owned) else {
+            return false;
+        };
+        let Some(old_runtime) = self.sessions.get(&old_session_id) else {
+            return false;
+        };
+        if old_runtime.is_local() {
+            return false;
+        }
+        // SFTP that already reached a live connection keeps its honest
+        // disconnected SFTP view. A first SFTP attempt that never connected
+        // (failure/cancel/timeout) returns to a local shell like any other
+        // failed remote connection.
+        if old_runtime.is_sftp() && old_runtime.was_ever_connected() {
+            return false;
+        }
+        let display_name = old_runtime.display_name.clone();
+        let target_text = old_runtime.connection_target_text();
+        let had_connection = old_runtime.was_ever_connected();
+        let columns = old_runtime.terminal_grid.columns.max(1);
+        let rows = old_runtime.terminal_grid.rows.max(1);
+        // Preserve the grid for every fallback. A first SFTP attempt carries
+        // the old local-shell/terminal screen into its hidden grid via
+        // `adopt_reused_tab_terminal_screen`; excluding SFTP here would drop
+        // that screen and violate "don't actively clear old output".
+        let screen = old_runtime.snapshot_terminal_screen_for_rebind();
+
+        let config = LocalPtyConfig::for_default_shell().with_size(columns, rows);
+        let size = config.size;
+        let shell_name = config.shell_name();
+        let shell_session = match LocalPty::spawn_boxed(config) {
+            Ok(shell_session) => shell_session,
+            Err(error) => {
+                tracing::warn!(
+                    target: "yshell::runtime",
+                    shell = %shell_name,
+                    %error,
+                    "failed to start the fallback local shell"
+                );
+                return false;
+            }
+        };
+
+        let mut runtime =
+            SessionRuntime::from_local(self.allocate_runtime_ordinal(), shell_name, shell_session);
+        runtime.retarget_tab_id(tab_id);
+        runtime.ssh_config.pty.size = size;
+        runtime.terminal_grid.resize(size.columns, size.rows);
+        self.configure_runtime_terminal_limits(&mut runtime);
+        runtime.restore_terminal_screen(screen);
+        if had_connection {
+            let reason_text = reason
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("connection closed");
+            let banner = format!(
+                "\r\nDISCONNECTED FROM {display_name} ({target_text})\r\n{reason_text}\r\n"
+            );
+            runtime.append_terminal_notice(&banner);
+        }
+        self.capture_runtime_appearance(&mut runtime);
+        self.configure_runtime_logging(&mut runtime);
+        let logging_notice = runtime.take_logging_notice();
+
+        let new_session_id = runtime.session_id().clone();
+        let new_tab_id = runtime.tab_id().clone();
+        let new_key = new_session_id.as_str().to_owned();
+        let open_events = match self.dispatcher.dispatch(SessionCommand::OpenSession {
+            tab_id: new_tab_id,
+            session_id: new_session_id.clone(),
+        }) {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::warn!(
+                    target: "yshell::runtime",
+                    %error,
+                    "failed to register the fallback local shell session"
+                );
+                return false;
+            }
+        };
+        Self::apply_session_events(&new_session_id, &mut runtime, open_events);
+        let state_events = self
+            .dispatcher
+            .dispatch(SessionCommand::SetSessionState {
+                session_id: new_session_id.clone(),
+                state: SessionState::Connected,
+            })
+            .unwrap_or_default();
+        Self::apply_session_events(&new_session_id, &mut runtime, state_events);
+        let _ = runtime.resize_shell_pty(size.columns, size.rows);
+        // Consume the first prompt/banner; the disconnect line was written
+        // before this poll so the shell prompt naturally follows it.
+        let _ = runtime.poll_shell_output();
+
+        // Recycle the old remote runtime, then bind the local shell in place.
+        self.release_tab_session(tab_id, &old_session_id);
+        self.sessions.insert(new_key.clone(), runtime);
+        let was_active = self.active_tab_id.as_deref() == Some(tab_id);
+        if let Some(index) = self.tab_index(tab_id) {
+            let entry = &mut self.tabs[index];
+            entry.kind = TabKind::Terminal {
+                session_id: new_key.clone(),
+            };
+            entry.new_page_session_id = None;
+            entry.quick_connect_overlay = false;
+            entry.quick_connect_input.clear();
+            entry.quick_connect_error.clear();
+            entry.unread = 0;
+            entry.retained_title = Some(display_name);
+            entry.local_shell_fallback = true;
+        }
+        if was_active {
+            self.active_session_id = Some(new_key.clone());
+            self.refresh_active_view_mirrors();
+        }
+        let _ = self.sync_sftp_lifecycle_for_session(&new_key, false);
+        if let Some(notice) = logging_notice {
+            self.fold_logging_notice_into_status(notice);
+        }
+        self.refresh_terminal_search_for_active_session();
+        self.mark_ui_dirty();
+        true
+    }
+
+    /// Falls back to a local shell for the tab currently hosting `session_key`
+    /// when a remote terminal (SSH/Telnet/serial) attempt failed or its live
+    /// connection dropped. No-op for local shells, SFTP tabs that had already
+    /// connected once, and sessions still waiting for host-key/auth/password
+    /// confirmation. A first SFTP attempt that never connected falls back too.
+    pub(crate) fn fallback_terminal_tab_after_failed_attempt(
+        &mut self,
+        session_key: &str,
+        reason: Option<&str>,
+    ) -> bool {
+        let Some(runtime) = self.sessions.get(session_key) else {
+            return false;
+        };
+        if runtime.is_local() {
+            return false;
+        }
+        if runtime.is_sftp() && runtime.was_ever_connected() {
+            return false;
+        }
+        if self
+            .pending_auth_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.session_key == session_key)
+        {
+            return false;
+        }
+        if self
+            .pending_host_key_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.session_key == session_key)
+        {
+            return false;
+        }
+        let Some(tab_id) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.session_id() == Some(session_key))
+            .map(|tab| tab.tab_id.clone())
+        else {
+            return false;
+        };
+        self.fall_back_tab_to_local_shell(&tab_id, reason)
     }
 
     pub(crate) fn drop_inventory_placeholder(&mut self, profile_id: &str) {
@@ -2333,6 +2858,11 @@ impl AppRuntime {
     }
 
     pub(crate) fn tab_parts(&self) -> (bool, String, String) {
+        if let Some(session_key) = self.active_session_id.as_deref() {
+            if let Some((title, _, state)) = self.fallback_session_display(session_key) {
+                return (true, title, state);
+            }
+        }
         match self
             .active_session_id
             .as_ref()
@@ -2345,6 +2875,65 @@ impl AppRuntime {
             ),
             None => (false, String::new(), "idle".to_owned()),
         }
+    }
+
+    /// Display name / remote target / state for a tab currently showing a
+    /// fallback local shell. The local shell's own name must never be presented
+    /// as the remote target; the retained connection title and target win.
+    pub(crate) fn fallback_session_display(
+        &self,
+        session_key: &str,
+    ) -> Option<(String, String, String)> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|tab| tab.session_id() == Some(session_key) && tab.local_shell_fallback)?;
+        let runtime = tab
+            .session_id()
+            .and_then(|session_id| self.sessions.get(session_id));
+        let state = runtime
+            .map(|runtime| runtime.state_label().to_owned())
+            .unwrap_or_else(|| "idle".to_owned());
+        let local_name = runtime
+            .map(|runtime| runtime.display_name.clone())
+            .unwrap_or_default();
+        let title = tab
+            .custom_title
+            .clone()
+            .or_else(|| tab.retained_title.clone())
+            .or_else(|| {
+                tab.retained_remote_target
+                    .as_ref()
+                    .map(|target| target.target_text())
+            })
+            .unwrap_or(local_name);
+        let target = tab
+            .retained_remote_target
+            .as_ref()
+            .map(|retained| match &retained.kind {
+                RetainedRemoteTargetKind::SavedSession { profile_id } => self
+                    .config_document
+                    .find_session(profile_id)
+                    .map(|profile| match profile.session_type {
+                        yshell_config::SessionType::Ssh => format!(
+                            "{}@{}:{}",
+                            profile.username.as_deref().unwrap_or("user"),
+                            profile.host,
+                            profile.port
+                        ),
+                        yshell_config::SessionType::Telnet => {
+                            format!("{}:{}", profile.host, profile.port)
+                        }
+                        yshell_config::SessionType::Serial => {
+                            crate::session_runtime::serial_target_label(&profile.effective_serial())
+                        }
+                    })
+                    .unwrap_or_else(|| retained.target_text()),
+                _ => retained.target_text(),
+            })
+            .or_else(|| tab.retained_title.clone())
+            .unwrap_or_else(|| title.clone());
+        Some((title, target, state))
     }
 }
 
@@ -2653,6 +3242,26 @@ impl TabKind {
 pub(crate) struct TabEntry {
     pub(crate) tab_id: String,
     pub(crate) kind: TabKind,
+    /// New pages keep their local shell as the active terminal while the
+    /// Quick Connect layer is shown above it. The session id is stored apart
+    /// from the tab kind so a new page is always backed by a live terminal.
+    pub(crate) new_page_session_id: Option<String>,
+    /// Whether the Quick Connect layer is currently shown above this tab.
+    pub(crate) quick_connect_overlay: bool,
+    /// Title of the last connection while the tab is showing a fallback local
+    /// shell (or a local shell title retained across an attempt). The user's
+    /// `custom_title` always wins and is never cleared by a rebind.
+    pub(crate) retained_title: Option<String>,
+    /// True while the active runtime is a local shell that replaced a remote
+    /// terminal after disconnect/failure (shows disconnected badge + local
+    /// shell marker on the tab).
+    pub(crate) local_shell_fallback: bool,
+    /// Last remote connection target of this tab (reconnect/save/encoding).
+    pub(crate) retained_remote_target: Option<crate::session_runtime::RetainedRemoteTarget>,
+    /// Serial parameter snapshot of the last serial connection (including
+    /// runtime-only DTR/RTS/HEX overrides that are not written to the saved
+    /// profile). Reconnect prefers this over re-reading the saved profile.
+    pub(crate) retained_serial_profile: Option<yshell_config::SerialProfile>,
     /// WP4：后台标签有新输出时递增；激活（或分屏可见）时清零。
     pub(crate) unread: u32,
     /// WP4：标签显示名覆盖（仅内存，会话生命周期内有效；不落盘）。
@@ -2671,6 +3280,12 @@ impl TabEntry {
         Self {
             tab_id,
             kind: TabKind::NewTab,
+            new_page_session_id: None,
+            quick_connect_overlay: true,
+            retained_title: None,
+            local_shell_fallback: false,
+            retained_remote_target: None,
+            retained_serial_profile: None,
             unread: 0,
             custom_title: None,
             ai_origin: false,
@@ -2683,6 +3298,12 @@ impl TabEntry {
         Self {
             tab_id,
             kind: TabKind::Terminal { session_id },
+            new_page_session_id: None,
+            quick_connect_overlay: false,
+            retained_title: None,
+            local_shell_fallback: false,
+            retained_remote_target: None,
+            retained_serial_profile: None,
             unread: 0,
             custom_title: None,
             ai_origin: false,
@@ -2695,6 +3316,12 @@ impl TabEntry {
         Self {
             tab_id,
             kind: TabKind::Sftp { session_id },
+            new_page_session_id: None,
+            quick_connect_overlay: false,
+            retained_title: None,
+            local_shell_fallback: false,
+            retained_remote_target: None,
+            retained_serial_profile: None,
             unread: 0,
             custom_title: None,
             ai_origin: false,
@@ -2703,10 +3330,11 @@ impl TabEntry {
         }
     }
 
-    /// 标签对应的运行时会话 key（New Tab 没有会话）。
+    /// 标签对应的运行时会话 key。新页面已有本地 shell；只有旧的空壳
+    /// New Tab（例如单元测试直接构造的标签）没有会话。
     pub(crate) fn session_id(&self) -> Option<&str> {
         match &self.kind {
-            TabKind::NewTab => None,
+            TabKind::NewTab => self.new_page_session_id.as_deref(),
             TabKind::Terminal { session_id } | TabKind::Sftp { session_id } => Some(session_id),
         }
     }
@@ -2763,6 +3391,10 @@ pub struct TabData {
     pub icon_name: String,
     /// MCP/AI 创建的标签（名称旁实心 AI 标志）。
     pub ai_origin: bool,
+    /// 远端终端断开/失败后回退到本地 shell（标签显示断线角标 + 本地 shell
+    /// 标记；旧输出保留）。旧 payload 缺省为 false。
+    #[serde(default)]
+    pub local_shell_fallback: bool,
 }
 
 /// N0：等待用户确认的关闭请求（单个或批量），确认后按 `tab_ids` 顺序逐个关闭。
@@ -3095,21 +3727,37 @@ impl AppRuntime {
         Ok(self.projection())
     }
 
-    /// N9：把焦点会话的输入广播给其它组成员（在 `send_active_terminal_bytes`
-    /// 成功写焦点会话之后调用）。
+    /// N9：把焦点会话的输入广播给其它组成员（在活动终端的输入写成功后
+    /// 调用）。
     ///
     /// 注入路径与用户按键路径分离：这里只 `write_terminal_input`，不再触发广播，
     /// 因此不会回环。Pause 期间直接跳过；单个目标失败只移出该成员并写提示。
-    pub(crate) fn broadcast_synced_input(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || !self.input_sync.is_active() || self.input_sync.paused {
-            return;
+    ///
+    /// `payload` 决定目标收到什么：
+    /// * `Raw` — 源已编码的 VT bytes（控制键/转义序列/粘贴标记）原样广播；
+    /// * `Text` / `AltText` / `BracketedText` — 用目标 runtime 当前编码重新编码
+    ///   原始 Unicode 文本（`AltText` 每个字符前保留 raw ESC；bracketed paste 的
+    ///   `ESC[200~`/`ESC[201~` 保持 raw）。
+    ///
+    /// 无法映射的字符按目标跳过并返回报告（由调用方合并成状态提示）；目标
+    /// 完全无法编码整段文本时不写入空字节（也不发送空粘贴包裹），成员仍保留。
+    pub(crate) fn broadcast_synced_input(
+        &mut self,
+        bytes: &[u8],
+        payload: TerminalInputPayload<'_>,
+    ) -> (Vec<SyncedTextOmission>, Vec<String>) {
+        if !self.input_sync.is_active() || self.input_sync.paused {
+            return (Vec::new(), Vec::new());
+        }
+        if bytes.is_empty() && !payload.has_text() {
+            return (Vec::new(), Vec::new());
         }
         // 只有组成员里的活动标签才广播：焦点不在组成员上 = 输入只写给该标签。
         let Some(focused) = self.active_tab_id.clone() else {
-            return;
+            return (Vec::new(), Vec::new());
         };
         if !self.input_sync.is_member(&focused) {
-            return;
+            return (Vec::new(), Vec::new());
         }
         let targets: Vec<String> = self
             .input_sync
@@ -3118,6 +3766,8 @@ impl AppRuntime {
             .filter(|tab_id| tab_id.as_str() != focused)
             .cloned()
             .collect();
+        let mut omissions = Vec::new();
+        let mut logging_notices = Vec::new();
         for tab_id in targets {
             let Some(session_key) = self
                 .tab_index(&tab_id)
@@ -3130,27 +3780,86 @@ impl AppRuntime {
                 self.drop_input_sync_member(&tab_id, "member-removed");
                 continue;
             }
-            let session_id = self
+            let Some(session_id) = self
                 .sessions
                 .get(&session_key)
-                .map(|session| session.session_id().clone());
-            let dispatched = session_id.is_some_and(|session_id| {
-                self.dispatcher
-                    .dispatch(SessionCommand::SendTerminalInput {
-                        session_id,
-                        bytes: bytes.to_vec(),
-                    })
-                    .is_ok()
-            });
+                .map(|session| session.session_id().clone())
+            else {
+                self.drop_input_sync_member(&tab_id, "member-removed");
+                continue;
+            };
+            let target_title = {
+                let title = self.tab_display_title(&tab_id);
+                if title.is_empty() {
+                    tab_id.clone()
+                } else {
+                    title
+                }
+            };
+            let target_bytes = match payload {
+                TerminalInputPayload::Raw => bytes.to_vec(),
+                TerminalInputPayload::Text(text)
+                | TerminalInputPayload::AltText(text)
+                | TerminalInputPayload::BracketedText(text) => {
+                    let alt = matches!(payload, TerminalInputPayload::AltText(_));
+                    let Some((encoded, unmappable, encoding_label)) = self
+                        .sessions
+                        .get_mut(&session_key)
+                        .map(|runtime| encode_literal_key_text(runtime, text, alt))
+                    else {
+                        continue;
+                    };
+                    if !unmappable.is_empty() {
+                        omissions.push(SyncedTextOmission {
+                            target_title: Some(target_title),
+                            encoding_label,
+                            unmappable,
+                        });
+                    }
+                    if encoded.is_empty() {
+                        // 目标编码无法表示整段内层文本：不写入任何字节（不发送
+                        // 空粘贴包裹），目标仍在同步组内；上面的报告已记录跳过。
+                        continue;
+                    }
+                    if matches!(payload, TerminalInputPayload::BracketedText(_)) {
+                        let mut wrapped = Vec::with_capacity(encoded.len() + 12);
+                        wrapped.extend_from_slice(b"\x1b[200~");
+                        wrapped.extend_from_slice(&encoded);
+                        wrapped.extend_from_slice(b"\x1b[201~");
+                        wrapped
+                    } else {
+                        encoded
+                    }
+                }
+            };
+            if target_bytes.is_empty() {
+                continue;
+            }
+            let dispatched = self
+                .dispatcher
+                .dispatch(SessionCommand::SendTerminalInput {
+                    session_id,
+                    bytes: target_bytes.clone(),
+                })
+                .is_ok();
             let written = dispatched
                 && self
                     .sessions
                     .get_mut(&session_key)
-                    .is_some_and(|runtime| runtime.write_terminal_input(bytes).is_ok());
+                    .is_some_and(|runtime| runtime.write_terminal_input(&target_bytes).is_ok());
             if !written {
                 self.drop_input_sync_member(&tab_id, "member-removed");
+            } else if let Some(notice) = self
+                .sessions
+                .get_mut(&session_key)
+                .and_then(SessionRuntime::take_logging_notice)
+            {
+                // 与普通输入一致：目标写入后折叠目标自己的日志提示（由调用
+                // 方在不可映射提示之后折叠，避免顺序与源输入相反）。
+                logging_notices.push(notice);
             }
         }
+        (omissions, logging_notices)
     }
 
     /// N9：AI/MCP 输入前自动退出同步（AI 输入不得被广播），返回是否发生了变更。
@@ -3175,6 +3884,10 @@ impl AppRuntime {
 
     /// N9：控制键（Ctrl/Alt/Meta 组合或控制字符）广播时的一次性非阻塞提示。
     ///
+    /// 判定基于按键事件本身（`text` + 修饰键 + literal text 语义），不看编码
+    /// 后的字节长度/白名单：单字节编码（Latin-1/Windows-125x/OEM）下的非 ASCII
+    /// 文本仍是普通文字，不会触发 control-broadcast。
+    ///
     /// 返回 `true` 表示提示有更新（调用方据此重投影刷新状态栏 chip）。
     pub(crate) fn note_input_sync_control_broadcast(
         &mut self,
@@ -3183,9 +3896,8 @@ impl AppRuntime {
         alt: bool,
         shift: bool,
         meta: bool,
-        bytes: &[u8],
     ) -> bool {
-        if !self.input_sync.is_active() || self.input_sync.paused || bytes.is_empty() {
+        if !self.input_sync.is_active() || self.input_sync.paused || text.is_empty() {
             return false;
         }
         if !self
@@ -3195,10 +3907,10 @@ impl AppRuntime {
         {
             return false;
         }
-        if !input_sync_is_control_key(text, ctrl, alt, shift, meta, bytes) {
+        if !input_sync_is_control_key(text, ctrl, alt, shift, meta) {
             return false;
         }
-        let label = input_sync_control_label(text, ctrl, alt, meta, bytes);
+        let label = input_sync_control_label(text, ctrl, alt, meta);
         self.input_sync.set_notice("control-broadcast", label);
         true
     }
@@ -3298,33 +4010,34 @@ impl AppRuntime {
     }
 }
 
-/// N9：按键是否是"控制键广播"（Ctrl/Alt/Meta 组合或单字节控制字符）。
+/// N9：按键是否是"控制键广播"（Ctrl/Alt/Meta 组合或控制字符）。
 ///
-/// Enter/Tab/Backspace/Esc 属于常规编辑键，不触发提示；Ctrl+C 这类中断广播才行。
-fn input_sync_is_control_key(
-    text: &str,
-    ctrl: bool,
-    alt: bool,
-    shift: bool,
-    meta: bool,
-    bytes: &[u8],
-) -> bool {
+/// 判定只用按键事件（`text`、修饰键、literal text 语义），不看编码后的
+/// 字节：单字节编码（Latin-1/Windows-125x/OEM）下的非 ASCII 文本是普通文字，
+/// 不是控制键。Enter/Tab/Backspace/Esc/Delete 属于常规编辑键，不触发提示；
+/// Ctrl+C 这类中断广播才行。
+fn input_sync_is_control_key(text: &str, ctrl: bool, alt: bool, shift: bool, meta: bool) -> bool {
+    if text.is_empty() || key_event_is_literal_text(text, ctrl, alt, meta) {
+        return false;
+    }
     let _ = shift;
     if ctrl || alt || meta {
         return true;
     }
-    if bytes.len() != 1 {
-        // 组合键（IME 提交/粘贴）走各自的输入路径，这里只提示单字节控制字符。
-        return !text.is_empty() && text.chars().all(|ch| ch.is_ascii_control());
-    }
-    !matches!(bytes[0], b'\t' | b'\n' | b'\r' | 0x1b | 0x7f)
+    text.chars().all(|ch| ch.is_ascii_control())
+        && !text.chars().any(|ch| {
+            matches!(
+                ch,
+                '\t' | '\n' | '\r' | '\u{0008}' | '\u{001b}' | '\u{007f}'
+            )
+        })
 }
 
 /// N9：控制键的可读标签（"Ctrl+C" 等；作为 i18n 模板的 `{0}` 参数）。
-fn input_sync_control_label(text: &str, ctrl: bool, alt: bool, meta: bool, bytes: &[u8]) -> String {
+fn input_sync_control_label(text: &str, ctrl: bool, alt: bool, meta: bool) -> String {
     let printable = text
         .chars()
-        .find(|ch| !ch.is_ascii_control())
+        .find(|ch| !ch.is_ascii_control() && !('\u{e000}'..='\u{f8ff}').contains(ch))
         .map(|ch| ch.to_ascii_uppercase().to_string());
     let prefix = if ctrl {
         "Ctrl"
@@ -3338,19 +4051,32 @@ fn input_sync_control_label(text: &str, ctrl: bool, alt: bool, meta: bool, bytes
     if let Some(key) = printable {
         return format!("{prefix}+{key}");
     }
-    if bytes.len() == 1 {
-        let byte = bytes[0];
-        if (0x01..=0x1a).contains(&byte) {
-            return format!("Ctrl+{}", (b'A' + byte - 1) as char);
-        }
-        if let Some(key) = match byte {
-            0x1c => Some('\\'),
-            0x1d => Some(']'),
-            0x1e => Some('^'),
-            0x1f => Some('_'),
-            _ => None,
-        } {
-            return format!("Ctrl+{key}");
+    let named = match text.chars().next() {
+        Some('\n') | Some('\r') => Some("Enter"),
+        Some('\t') => Some("Tab"),
+        Some('\u{0008}') => Some("Backspace"),
+        Some('\u{001b}') => Some("Esc"),
+        Some('\u{007f}') => Some("Delete"),
+        _ => None,
+    };
+    if let Some(key) = named {
+        return format!("{prefix}+{key}");
+    }
+    if !alt && !meta {
+        if let Some(ch) = text.chars().next() {
+            let code = u32::from(ch);
+            if (0x01..=0x1a).contains(&code) {
+                if let Ok(offset) = u8::try_from(code - 1) {
+                    return format!("Ctrl+{}", char::from(b'A' + offset));
+                }
+            }
+            match code {
+                0x1c => return "Ctrl+\\".to_owned(),
+                0x1d => return "Ctrl+]".to_owned(),
+                0x1e => return "Ctrl+^".to_owned(),
+                0x1f => return "Ctrl+_".to_owned(),
+                _ => {}
+            }
         }
     }
     "Control key".to_owned()
@@ -3507,11 +4233,18 @@ mod window_ownership_tests {
         assert_eq!(main.tab_count, 2);
         assert!(!main.quick_connect_visible);
 
-        // 显式打开覆盖层：零标签窗口也会投影 QC（工作区级状态）。
+        // Focusing the empty window and opening Quick Connect creates a fresh
+        // new page (local shell first) in that window; dismissing the layer
+        // keeps the tab and only hides the overlay.
+        runtime.focus_window(1);
         runtime.open_quick_connect();
-        assert!(runtime.projection_for_window(1).quick_connect_visible);
+        let page = runtime.projection_for_window(1);
+        assert!(page.quick_connect_visible);
+        assert_eq!(page.tab_count, 1);
         runtime.dismiss_quick_connect();
-        assert!(!runtime.projection_for_window(1).quick_connect_visible);
+        let after_dismiss = runtime.projection_for_window(1);
+        assert!(!after_dismiss.quick_connect_visible);
+        assert_eq!(after_dismiss.tab_count, 1);
     }
 
     /// N7：窗口关闭确认标记按窗口隔离，并在窗口移除后清理。

@@ -147,6 +147,10 @@ impl AppRuntime {
                 self.build_ssh_config_from_resolved_session(&resolved)
             }
             SessionSource::QuickConnect | SessionSource::Draft => Ok(runtime.ssh_config.clone()),
+            // Manually created Telnet/serial targets never enter the SSH path.
+            SessionSource::Manual => Err(AppError::new(
+                "manual Telnet/serial sessions do not have an SSH configuration",
+            )),
             // TAB-4：本地终端没有 SSH 配置；误入连接路径时直接失败，绝不发网络请求。
             SessionSource::Local => Err(AppError::new(
                 "local terminal sessions do not have an SSH configuration",
@@ -174,6 +178,12 @@ impl AppRuntime {
         resolved: &ResolvedSessionProfile,
         password_override: Option<&str>,
     ) -> AppResult<SshConnectionConfig> {
+        if resolved.session.session_type != yshell_config::SessionType::Ssh {
+            return Err(AppError::new(format!(
+                "saved session `{}` is not an SSH session",
+                resolved.session.id
+            )));
+        }
         let username = resolved
             .session
             .username
@@ -210,6 +220,18 @@ impl AppRuntime {
             .host_key_policy
             .map(config_host_key_policy_to_runtime)
             .unwrap_or(HostKeyPolicy::Strict);
+        // SSH algorithm allowlists come from the saved session; None keeps the
+        // modern defaults (the SSH worker validates them before connecting).
+        config.algorithms = resolved.session.effective_algorithms();
+        // Validate the allowlists before any connection is attempted: an
+        // unknown/empty allowlist must surface a concrete error instead of
+        // silently falling back to other algorithms.
+        config.algorithms.validate_runtime().map_err(|error| {
+            AppError::new(format!(
+                "invalid SSH algorithm allowlist for saved session `{}`: {error}",
+                resolved.session.id
+            ))
+        })?;
         config.proxy = self.build_proxy_config_from_resolved_session(resolved)?;
         config.tunnels = resolved
             .tunnel

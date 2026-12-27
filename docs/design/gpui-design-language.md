@@ -10,16 +10,17 @@
 > **2026-12-27 实测修复（仅编译，未运行测试/未实机/未截图）**：Folder Editor 页级 Custom 标记、Sessions Manager 新建文件夹返回并定位、PANE 整槽拖放命中、Settings Appearance 内嵌 126px 预览、SFTP 未就绪 footer 单句、断线未关闭标签保留终端屏幕；DPI 96/100% 实测（基准紧凑，用户暂不动尺寸）。规则见 §17 与 main-shell §22、status §2.13。
 > **2026-12-27 会话树层级（按用户要求未编译、未测试、未实机/未截图）**：Sessions dock 与 Sessions Manager 统一每级 8px 缩进、每级祖先 1px 连续引导线、Manager 折叠箭头改 SVG；规则见 §18 与 main-shell §23、status §2.14。
 > **2026-12-27 内置会话图标（按用户要求未编译、未测试、未实机/未截图）**：新增 15 个 `session-*` 线性图标（与默认 `terminal` 共 16 个内置选项）、Session Editor 8×2 图标网格 + 独立 Custom image 入口，并让 Sessions dock / Sessions Manager / 主标签条 / 分屏叶标签显示 Host `icon_name`；规则见 §19 与 main-shell §24、status §2.16。
+> **2026-12-27 新连接能力工作面（代码已落地；编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），未实机/未验收）**：连接工具栏、快速连接层、编码下拉、断开/本地 shell 标记等视觉与交互约束见 §20 与 [`main-shell.md`](main-shell.md) §25、status §2.17。不新增重样式，沿用现有 tokens/控件密度/按钮/下拉组件。
 
 ---
 
-> **阅读提示**：本文件 Phase/Stage 历史章节中“未接线/未实现/待做/字体族 chips/目标同尺寸 28×28 蓝框/逐字段继承”等句子是当时阶段快照，不代表当前；最新以 §19、§18、§17、§15、§16（2026-12-26/27）、§12–§14 与 [`yshell-current-status.md`](../product/yshell-current-status.md) §2.11–§2.16 为准。
+> **阅读提示**：本文件 Phase/Stage 历史章节中“未接线/未实现/待做/字体族 chips/目标同尺寸 28×28 蓝框/逐字段继承”等句子是当时阶段快照，不代表当前；最新以 §20（2026-12-27 新连接能力工作面）、§19、§18、§17、§15、§16（2026-12-26/27）、§12–§14 与 [`yshell-current-status.md`](../product/yshell-current-status.md) §2.11–§2.17 为准。§5.3/§6 等处的旧 Quick Connect 卡片句以 §20/main-shell §25 为准。
 
 ## 0. 原生窗口 chrome（2026-12-20 用户决定，强制）
 
 - **所有窗口和 title 使用原生，不自绘**：主窗口及未来的独立 OS 工具窗一律使用 OS 原生标题栏/边框/拖拽区与系统最小化/最大化/关闭按钮；**不绘制自定义标题栏，不做无边框 caption，不接管窗口拖拽**。
 - 当前主窗已符合：GPUI 使用 Windows 原生标题栏，窗内菜单栏/工具条是客户区内容，不属于标题栏。
-- 当前所有工具窗（Settings/Auth/Editor/Find/Logging/管理器/提示等）均为独立原生 OS 窗（D47/D49；native titlebar only、内容 full-bleed）。仅 Quick Connect 与 in-shell fallback 卡片仍按页内覆盖层处理，不是 OS 窗口；其内部 header 只是页内标题，不冒充窗口 title。
+- 当前所有工具窗（Settings/Auth/Editor/Find/Logging/管理器/提示等）均为独立原生 OS 窗（D47/D49；native titlebar only、内容 full-bleed）。仅连接层（覆盖在本地默认 shell 上的 per-tab 连接层，D61/§20）与 in-shell fallback 卡片仍按页内覆盖层处理，不是 OS 窗口；其内部 header 只是页内标题，不冒充窗口 title。
 - 与 D41/D43 不冲突：整体视觉仍为 GPUI v2 中性风；此条只约束窗口装饰/标题栏归属。
 
 ## 1. 方向与原则
@@ -27,7 +28,7 @@
 GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；官方示例用裸 `div()`、少量颜色、1px 细边框、单一 accent 与 `.hover()` 表面变化来搭界面。v2 在此惯用法上做**官方 GPUI / Zed 风格的中性、紧凑、层次清晰**的适配：
 
 1. **中性 Zinc / 石墨色层级**：去掉 v1 的紫色调暗色与冷灰浅色；除单一蓝 accent 与状态色（success/caution/critical）外不引入装饰色。
-2. **原生标题栏 + 窗口内菜单栏**：沿用 GPUI 默认系统原生标题栏（`gTerm`，系统窗口按钮）；不自绘 caption / 拖拽条 / Mica。窗口内从全宽菜单栏开始；其下 body 为左右 Dock + 中间 workspace 列；**标签条属于中间 workspace 列**（不横跨 Dock/PANE），左右 Dock 从菜单栏下方通高。
+2. **原生标题栏 + 窗口内菜单栏**：沿用 GPUI 默认系统原生标题栏（`gTerm`，系统窗口按钮）；不自绘 caption / 拖拽条 / Mica。窗口内从全宽菜单栏开始；其下 body 为左右 Dock + 中间 workspace 列；**连接工具栏位于中间 workspace 列顶部（菜单栏正下方、标签条之上，仅中间列、不横跨 Dock，D61/§20）**；**标签条属于中间 workspace 列**（不横跨 Dock/PANE），左右 Dock 从菜单栏下方通高。
 3. **紧凑但有呼吸**：4px 基准网格、1px 发丝线、24–34px 的 chrome 行高、4–8px 圆角、密集但不挤。
 4. **真实数据、诚实状态**：不画假行、假连接、假状态、假尺寸；Host 没给就显示真实空态/等待态；未迁移动作禁用并说明原因（见 §7）。
 5. **层级靠 surface + 细边框 + 阴影**：浮层永远是「surface + 1px border + shadow」，不是只换底色；hover 与 selected 可区分。
@@ -45,7 +46,7 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 |---|---|---|
 | L0 窗口底/沟槽 | `window_bg` | 菜单栏、窗口最底、dock 与 workspace 之间的 gutter |
 | L1 平铺 chrome | `surface_bg` | 标签条、dock 面板、状态栏、平铺内容区 |
-| L2 浮层 | `menu_bg` / `overlay_bg` | 下拉/右键菜单、modal 卡片、Quick Connect 卡片；暗色比 chrome 高一阶，浅色靠 `menu_border` + 阴影与白底区分 |
+| L2 浮层 | `menu_bg` / `overlay_bg` | 下拉/右键菜单、modal 卡片、连接层卡片（D61 起替代旧 Quick Connect 卡片）；暗色比 chrome 高一阶，浅色靠 `menu_border` + 阴影与白底区分 |
 
 交互 wash：`hover_bg`（透明控件/行/标签的 hover，约 6% 墨色）、`menu_hover_bg`（菜单/列表单行 hover，中性）、`selection_bg`（菜单/列表中更强选中 wash）、`accent_soft` / `tab_active_bg`（活动标签、soft 选中、AI/kind chip）。  
 `menu_bg`、`menu_border`、`menu_hover_bg`、`tooltip_bg/text`、`text_disabled`、`selection_bg`、`focus_ring` 为 v2 追加 token。主壳 v2 第一批已接入：弹出菜单用 `menu_bg` + `menu_border` + `shadow_lg`，行 hover `menu_hover_bg`，顶层菜单打开态 `selection_bg`；实际取用见 `shell.rs` 与 `theme.rs` 注释。
@@ -64,7 +65,7 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 | `control_bg` | `#f0f0f2` | `#2c2c33` | 次按钮/中性 chip 底 |
 | `control_hover_bg` | `#e4e4e7` | `#383840` | 次按钮 hover |
 | `input_bg` / `input_border` | `#ffffff` / `#d4d4d8` | `#18181b` / `#3f3f49` | 文本输入 |
-| `overlay_bg` | `#ffffff` | `#28282f` | Quick Connect 卡片、modal、About |
+| `overlay_bg` | `#ffffff` | `#28282f` | 连接层卡片（D61）、modal、About |
 | `scrim` | `#09090b` @ 40% | `#000000` @ 60% | modal 遮罩 |
 | `menu_bg` | `#ffffff` | `#28282f` | 弹出菜单底 |
 | `menu_border` | `#dcdce2` | `#3d3d47` | 菜单发丝线（比 `border` 略强） |
@@ -116,12 +117,12 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 ```
 [OS 原生标题栏：gTerm · 系统最小化/最大化/关闭]     ← 不自绘
 [菜单栏 30px：File Edit Session View Tools Help · …… · gTerm <version>（无品牌图标）]
-[标签条 34px：活动标签/连接点/关闭/+ ····· Sessions Docks Focus]
-[body：左 Dock | workspace（+ 底部 Dock） | 右 Dock]   ← 细 1px 边框分隔
-[状态栏 24px：● 连接态 目标 ······ 选区/SYNC/REC/尺寸/编码/后端]
-[浮层：About / 弹出菜单 / 关闭确认 modal（按优先级覆盖）]
+[body：左 Dock | 中间 workspace 列（连接工具栏 → 标签条 34px → workspace（终端 / 连接层）→ 底部 Dock） | 右 Dock]
+[状态栏 24px：● 连接态 目标 ······ 选区/SYNC/REC/MCP/数据流/尺寸/编码/后端]
+[浮层：弹出菜单 / 连接层 / 关闭确认 modal（按优先级覆盖）]
 ```
 
+- 中间 workspace 列自上而下：连接工具栏（D61/§20；固定五项，只占中间列）→ 标签条 → workspace（终端位图，或覆盖在本地默认 shell 上的连接层）→ 底部 Dock。连接工具栏不横跨左右 Dock；不要描述为“在 workspace 标签条下方”。
 - 左右 Dock 通高；Bottom Dock 只占中间 workspace 下方（`state.layout()`）；Dock 标题 30px + 面板体；隐藏/显示由 Host 投影 `layout` 驱动（`TogglePanel` 走 Host `toggle_panel_visible`）。
 - `Focus Mode` 隐藏 tool docks，保留 workspace + 状态栏；`Full Screen` 调 `Window::toggle_fullscreen`；二者为本地窗口/视图状态。
 - 窗口默认 1280×800，最小 720×480；不拉伸终端位图，余量用 Host 渲染器返回的表面底色。
@@ -179,14 +180,14 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 - **打开/关闭**：点击菜单栏标题或右键目标打开；点击外部（透明 scrim）或**菜单栏空白处**关闭；Esc 关闭；选中任意可用项后先关菜单再 dispatch；**Top 菜单已打开时 hover 另一个标题即时切换（无动画）**；右键菜单定位到指针位置；顶层菜单锚定在标题下方（`MENU_BAR_H + 2`；**2026-12-26**：点击标题、hover 切换、键盘打开统一用 `keyboard_menu_anchor_x(menu)` 的固定近似锚点，不再用鼠标 click x）。
 - **动效（2026-12-24 晚）**：菜单/右键菜单**纯透明度淡入**（`POPUP_MS=140ms`）/淡出（`CLOSE_MS=110ms`），无位移/缩放；`EnterKind::Popup` 位移 0；popup 位置保持原锚点。关闭逻辑立即生效，淡出只画不可交互快照（`cx.spawn + timer(close_duration())` + serial 守卫）；`reduce_motion=true` 立即静态。**覆盖**：Shell 主 popup/文本右键菜单与全部行菜单（Known Hosts/Proxies/Private Keys/Theme Manager/Sessions Manager/Quick Commands/Session Editor/SFTP）均有淡入 + 淡出；切层、Host 对话框/子页接管或目标消失时 ghost 可能不绘制或立即消失。
 - **键盘**：↑/↓ 循环选择（跳过禁用/分隔）、Enter 激活、Esc 关闭，其余键吞掉（`stop_propagation`）；鼠标 hover 更新选择；底部 hint footer 显示当前选中/悬停项 hint；Alt/F10 助记符与菜单标题 tooltip 已接（Stage B/D）；`shortcut` 只对真正接线的快捷键显示。
-- **优先级**：弹出菜单期间键盘归菜单（除 Esc 关闭外吞掉，不落到终端/QC）；点击菜单项 dispatch 后关闭；模态出现时菜单应先关闭/被覆盖（见 §6）。
+- **优先级**：弹出菜单期间键盘归菜单（除 Esc 关闭外吞掉，不落到终端/连接层）；点击菜单项 dispatch 后关闭；模态出现时菜单应先关闭/被覆盖（见 §6）。
 
 ### 5.3 Modal / Overlay
 
 - **关闭确认（Host 驱动）**：原生 `gTerm - Close Tabs` 工具窗（500×360，full-bleed，native titlebar only；in-shell fallback 仍为 scrim + 居中卡片）；正文含红色强调（危险后果）与普通说明；Host `details` 逐条项目符号；`note_text` 补充；`Don't ask again` 复选；footer 右对齐 `Cancel`（次按钮）+ `Close`（`critical` 破坏性按钮）。细节见 `main-shell.md` §11。
 - **About（本地）**：原生 About 工具窗（440×300，full-bleed，native titlebar only；无内层标题/×/scrim/卡片）；正文 `Native terminal and SFTP client.`、版本（Host `app_version_text`，缺失显示 `Version not reported by the Host.`）；底部主按钮 `Close`。
-- **Quick Connect**：覆盖 workspace 的居中卡片（宽 560，`overlay_bg` + border + `shadow_lg`，圆角 8，padding 16；见 `main-shell.md` §12）；输入区 36 高、`input_bg`、accent 边框表示拥有键盘；行 hover 用 `hover_bg`；错误用 `critical`。
-- **遮罩/关闭规则**：弹出菜单支持 Esc/外部点击关闭；About 为原生 full-bleed 窗（Esc/Close/OS 关闭）；**Quick Connect 的遮罩只拦截点击、不关闭**（× 或 Esc 才关闭）。破坏性确认**Enter 不确认**、默认焦点不落在危险按钮；关闭确认由 Host 投影决定显隐，不乐观隐藏；About 为本地状态。模态期间键盘与鼠标不泄漏到底层（`stop_propagation` / `.occlude()`）；`Ctrl+Q` 全局 Quit 例外见 status §4。
+- **连接层（D61 起，替代旧 Quick Connect 卡片）**：覆盖在标签本地默认 shell 上的唯一层（per-tab overlay），**当前 GPUI 是本地 shell 之上的覆盖层/覆盖卡片（约 620px 宽、圆角、遮罩，居中于 workspace；不是整页/全屏无卡片）**；顶部直接选择 SSH / Telnet / 串口并显示对应协议字段/操作；沿用现有 overlay 表面/边框/阴影/圆角/控件密度；不做“切换快速连接/切换协议”概念；旧单输入卡片仅在 Host `quick_connect_fields` 为空时兼容。布局与交互见 [`main-shell.md`](main-shell.md) §25.2/§25.3，视觉约束见 §20。旧 560px 单输入 Quick Connect 卡片（历史）不再作为设计依据。
+- **遮罩/关闭规则**：弹出菜单支持 Esc/外部点击关闭；About 为原生 full-bleed 窗（Esc/Close/OS 关闭）；遮罩拦截点击、不关闭层；关闭（×/Close/Esc）只隐藏层，不清屏/不重启/不关标签（main-shell §25.2、§25.11；当前 GPUI 遮罩点击仅 stop_propagation，关闭为显式动作）。破坏性确认**Enter 不确认**、默认焦点不落在危险按钮；关闭确认由 Host 投影决定显隐，不乐观隐藏；About 为本地状态。模态期间键盘与鼠标不泄漏到底层（`stop_propagation` / `.occlude()`）；`Ctrl+Q` 全局 Quit 例外见 status §4。
 
 ### 5.4 按钮、输入、Tooltip、Chips
 
@@ -196,7 +197,7 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 - **禁用按钮/菜单项**：`text_disabled`，无 hover、无指针、无 action；不禁用整块布局；`hint` 已在模型中说明缺哪个能力，原生 tooltip 悬停展示禁用原因。不要用低对比到看不见的颜色。
 - **文本输入**：高 26–28；`input_bg`/`input_border`；focus 边框 `focus_ring`（键盘焦点指示不可移除）；placeholder `text_muted`。
 - **Tooltip（已接，2026-12-24 晚补齐）**：原生 GPUI tooltip 管线（约 400ms 延迟，`accessibility::with_tooltip`），反相中性底（`tooltip_bg/text`）+ `shadow_md`；12px；`4 8`；max 280；用于图标按钮、禁用原因、状态栏/错误/详情截断处的完整文本；不要用 accent。
-- **状态 chips**：状态栏右侧紧凑 chip；中性底/无底，仅圆点/图标染色；`SYNC` chip 用 `accent_soft` 底 + `accent` 文字 + 目标计数；`REC` 用 `accent_soft` 底 + `critical` 文字 + `● REC`；状态点 6px（success/caution/critical/neutral）。选区统计为右侧独立只读纯文本 chip（`已选择 N 个字符 · M 行` / `Selected N characters · M lines`），无选区/非终端/断开隐藏。Chip 仅在 Host flag 为真时显示，不本地伪造。**2026-12-27 数据流动指示器**：状态栏右侧、MCP chip 与尺寸之间始终显示两个 12px 箭头（`upload` ↑ 发送输入 / `download` ↓ 接收输出）；方向有真实字节流动时点 `accent`，空闲 `text_muted` 45% 透明，可同时点亮；Host 500ms 保持后自动变暗（GPUI 无定时器、无动画，`reduce_motion` 静态一致）；只读 `Role::Status` + aria/tooltip（无数据流动 / 正在发送输入 / 正在接收输出 / 正在发送输入并接收输出；en 原 msgid），不新增焦点停靠点 / ChromeStop；只取 Host `terminal_input_activity` / `terminal_output_activity`（非终端活动 tab 恒 false）。
+- **状态 chips**：状态栏右侧紧凑 chip；中性底/无底，仅圆点/图标染色；`SYNC` chip 用 `accent_soft` 底 + `accent` 文字 + 目标计数；`REC` 用 `accent_soft` 底 + `critical` 文字 + `● REC`；状态点 6px（success/caution/critical/neutral）。选区统计为右侧独立只读纯文本 chip（`已选择 N 个字符 · M 行` / `Selected N characters · M lines`），无选区/非终端/断开隐藏。Chip 仅在 Host flag 为真时显示，不本地伪造。**2026-12-27 数据流动指示器**：状态栏右侧、MCP chip 与尺寸之间始终显示两个 12px 箭头（`upload` ↑ 发送输入 / `download` ↓ 接收输出）；方向有真实字节流动时点 `accent`，空闲 `text_muted` 45% 透明，可同时点亮；Host 500ms 保持后自动变暗（GPUI 无定时器、无动画，`reduce_motion` 静态一致）；只读 `Role::Status` + aria/tooltip（无数据流动 / 正在发送输入 / 正在接收输出 / 正在发送输入并接收输出；en 原 msgid），不新增焦点停靠点 / ChromeStop；只取 Host `terminal_input_activity` / `terminal_output_activity`（非终端活动 tab 恒 false；D60/D61 起 New Tab 是本地默认 shell，当前投影在连接层隐藏时按终端计算其数据流（连接层可见时不亮），待测试/实机验证）。
 - **选择控件（2026-12-26）**：单选/choice 行统一“左 13px label + 12px muted desc，右 segmented pill”：track `control_bg` / `rounded_md` / 2px padding / 2px gap（`gap_0p5`）；选项 24px 高、`px 2.5`、4px 圆角、`text_xs`；选中 `accent_soft` + `text_primary` + `SEMIBOLD`，未选中 `text_secondary`、hover 提亮文字；键盘焦点为整行 1px `focus_ring`；**不用 radio dots**。覆盖 Theme mode / Language / 终端 mouse / paste / wide lines / SFTP conflict / external editor / MCP Listen；toggle 与 stepper 保留不同类型但同行布局/focus token 一致；Accent 仍是颜色 swatch。详见 §15。
 - **下拉选择器（2026-12-26）**：Settings 字体族触发框（宽 320px、高 30px，当前字体 + chevron，`Role::ComboBox`）；Session/Folder Editor 的 scheme/font 触发框（高 30px，占 300px 右控件列，当前值 + chevron，`Role::Button`）。两处都用 `anchored + deferred` 窗口坐标浮层（宽 320px）+ 独立 scrim，经 `context_menu_origin` 夹取（Settings 按触发框 prepaint 坐标下方/上方翻转）；Settings 字体行 32px、最多 8 行滚动、带忽略大小写搜索；Editor picker 行 30px、最多 8 行滚动、字体带搜索；当前项 `accent_soft` + `SEMIBOLD` + 勾选。选择只发 Host 调用，不乐观。详见 §15 / main-shell §20.7、§20.10。
 
@@ -212,9 +213,9 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 
 ## 6. 层级、焦点与交互规则
 
-- **绘制/模态优先级**：主窗内叠加层（高 → 低）：弹出菜单/右键菜单 > Quick Connect overlay > 主壳（终端/标签/Dock）；出现模态时先关闭弹出菜单。原生工具窗各自独立成窗：模态窗禁用 owner 主窗输入（关闭恢复），无模式 Find/SessionsManager/QuickCommands 不抢主窗（固定尺寸）；窗内子层（删除确认/编辑器/子页）按各工具窗契约覆盖。
-- **键盘归属**：弹出菜单可见 → ↑/↓ 选择、Enter 激活、Esc 关闭，其余吞掉（`stop_propagation`）；Quick Connect 可见 → QC 输入/提交/Esc/Ctrl+V，Ctrl+Q 透传；否则交给终端 key handler（`claims_keydown` 防双打）或平台 IME。原生工具窗由自己的键路由持有（关闭确认 Enter 不确认、Esc 取消等，见 main-shell §11/§17）。
-- **鼠标**：模态/浮层卡片 `.occlude()` + `stop_propagation`；遮罩点击关闭；底层 hover 可能仍命中的已知边界见 status §4。终端选择仅在真实终端位图显示时启用；QC/New/空态不启动选区、不滚终端。
+- **绘制/模态优先级**：主窗内叠加层（高 → 低）：弹出菜单/右键菜单 > 连接层 overlay（D61 起替代旧 Quick Connect）> 主壳（终端/标签/Dock）；出现模态时先关闭弹出菜单。原生工具窗各自独立成窗：模态窗禁用 owner 主窗输入（关闭恢复），无模式 Find/SessionsManager/QuickCommands 不抢主窗（固定尺寸）；窗内子层（删除确认/编辑器/子页）按各工具窗契约覆盖。
+- **键盘归属**：弹出菜单可见 → ↑/↓ 选择、Enter 激活、Esc 关闭，其余吞掉（`stop_propagation`）；连接层可见 → 键盘归连接层（协议选择/字段/按钮），其余键不落到下方终端，Ctrl+Q 透传；否则交给终端 key handler（`claims_keydown` 防双打）或平台 IME。原生工具窗由自己的键路由持有（关闭确认 Enter 不确认、Esc 取消等，见 main-shell §11/§17、§25.11）。
+- **鼠标**：模态/浮层卡片 `.occlude()` + `stop_propagation`；遮罩点击关闭；底层 hover 可能仍命中的边界见 status §4。终端选择仅在真实终端位图显示时启用；连接层/空态不启动选区、不滚终端。
 - **焦点**：`focus_ring` 用于键盘焦点；GPUI `track_focus` 在根视图；菜单项/tab 的完整键盘可达性尚未实现（见 status §3）。不要移除 focus 指示。
 - **动效**：克制、可关是产品方向；**Stage E 已补 motion 层**（dialog 160ms + 8px、panel 160ms + 6px、popup 140ms 纯透明度、ease-out-quint、受 Reduce motion 立即切换）。**2026-12-24 晚**：popup/context menu 淡出 `CLOSE_MS=110ms` 纯透明度（逻辑关闭立即生效，仅不可交互快照）；其它表面仍 state-driven unmount；hover/press 无过渡为 GPUI 边界；不要为动效牺牲输入延迟。
 
@@ -240,7 +241,7 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 | 截图 | 内容 | 说明 |
 |---|---|---|
 | [`shell-v2-main.png`](../../crates/yshell-gpui/docs/shell-v2-main.png) | 主壳 v2 + D40 工具条总览：原生标题栏 + 菜单栏（File/Edit/Session/View/Tools/Help + gTerm 版本）、标签条（terminal/close/plus 图标，已移除重复 Sessions/Docks/Focus 开关）、左右 36px Tool Stripe（Sessions/SFTP；Tunnels/Quick Commands/Transfers）、Sessions 工具栏、Tunnels 真实行、终端 66×37、状态栏 | 12:13:39 build；SFTP 未打开 |
-| [`shell-v2-file-menu.png`](../../crates/yshell-gpui/docs/shell-v2-file-menu.png) | File 下拉菜单：Quick Connect（Ctrl+O 高亮）/ Save Active Session（Ctrl+S）/ Settings...（Ctrl+,）/ Quit；New Session.../Sessions... 禁用；底部 hint footer “Open the Quick Connect overlay.” | 12:13:39 build；已接线的 shortcut 才显示 |
+| [`shell-v2-file-menu.png`](../../crates/yshell-gpui/docs/shell-v2-file-menu.png) | File 下拉菜单：Quick Connect（Ctrl+O 高亮）/ Save Active Session（Ctrl+S）/ Settings...（Ctrl+,）/ Quit；New Session.../Sessions... 禁用；底部 hint footer “Open the Quick Connect overlay.” | 12:13:39 build；**历史截图，D61 起 File→Quick Connect 已删除/作废，不作现行证据**；已接线的 shortcut 才显示 |
 | [`shell-v2-tab-menu.png`](../../crates/yshell-gpui/docs/shell-v2-tab-menu.png) | 标签右键菜单：Close / Close Others / Close Tabs to the Left/Right / Close All / Close Disconnected Tabs / Reconnect / Disconnect / Duplicate Tab；Rename/Split/Move 禁用 | 当前 v2 证据；按当前标签位置/连接态计算启用 |
 | [`shell-v2-terminal-menu.png`](../../crates/yshell-gpui/docs/shell-v2-terminal-menu.png) | 中文终端右键菜单（D40 版）：复制（无选区禁用）/ 粘贴 / 复制当前行 / 复制屏幕内容 / 括号粘贴 / 全选 / 选择屏幕 / 清空终端 / 清除回滚缓冲 / 查找… / 开始记录 / 停止记录日志（禁用）/ 传输文件（禁用）；hint 中文 | 当前 v2/Phase 9 证据（19:20:32 更新，覆盖旧英文截图）；仅真实终端位图右键打开 |
 | [`shell-v2-view-menu.png`](../../crates/yshell-gpui/docs/shell-v2-view-menu.png) | View 菜单：Sessions/Tunnels 勾选、SFTP/Transfers/Split 禁用、Full Screen、Focus Mode；终端 Select All 蓝色选区 | 当前 v2 证据；勾选状态来自 Host/本地布局 |
@@ -257,7 +258,7 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 | 截图 | 内容 | 说明 |
 |---|---|---|
 | [`shell-terminal.png`](../../crates/yshell-gpui/docs/shell-terminal.png) | 1280×831：真实 SSH 终端 102×39、Sessions 树、状态栏 `connected` | **v1 基线**（无窗内菜单栏/右键菜单/工具栏/About）；已裁黑边，保留作前后对照 |
-| [`shell-quick-connect.png`](../../crates/yshell-gpui/docs/shell-quick-connect.png) | Quick Connect overlay | **v1 基线**；QC 行为仍在，v2 截图未单独重拍 |
+| [`shell-quick-connect.png`](../../crates/yshell-gpui/docs/shell-quick-connect.png) | Quick Connect overlay | **历史 v1 基线；当前连接层（D61）见 §20，不作现行证据** |
 | [`shell-tunnels.png`](../../crates/yshell-gpui/docs/shell-tunnels.png) | 深色主题 + Tunnels 真实行（Local/Dynamic，Idle）+ Add tunnel | **v1 基线**；已裁黑边 |
 | [`shell-theme-accent.png`](../../crates/yshell-gpui/docs/shell-theme-accent.png) | Host app theme = Light + 橙色 Accent；终端配色不变 | **v1 基线**；已裁黑边 |
 
@@ -456,5 +457,57 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 - **图标族**：新增 15 个 `session-*.svg`（server / database / cloud / container / network / firewall / storage / backup / monitor / proxy / bastion / workstation / web / mail / vpn），默认项继续用 `terminal`，共 **16 个内置选项**；全部 20×20 viewBox、1.5px 圆头圆角描边、单色白墨 alpha mask、无 `<text>`。嵌入图标共 49 个。资产名与持久化 id 的对应表见 main-shell §24.1。
 - **选择器**：Session Editor General 的图标控件从 4 项 segmented track 改为左侧实图标预览 + 右侧 **8×2 网格**：30px 方形瓦片（18px 图标、4px gap、`control_bg` 轨道）；选中 `accent_soft` + 1px `accent` 描边 + accent 图标，未选中 `text_secondary`，hover `control_hover_bg`；每格带 aria/tooltip（本地化名称）。**Custom image** 是网格下方独立按钮，选中态同样用 accent_soft/描边，展开既有路径输入 + 原生 Browse；Reset to default 保留。保存中全部禁用；选中仍只发 `update_editor_icon_index` 并等 Host 投影，不乐观切换。网格不新增 Tab 停靠点（与原 segmented track 一致）。
 - **索引与持久化**：`SessionProfile.icon` 仍存稳定 id，不新增配置字段；`0` 默认、`3` 自定义图片、`1`/`2`/`4..=16` 内置预设（4 cloud … 16 vpn）。Host `runtime/session_icon.rs` 是索引/id/资产名唯一来源；`editor_icon_index` 按 id 回填、未知非空回 3；`update_editor_icon_index` 写 id / 清空默认 / 保留自定义路径；`editor_icon_custom_text` 仅 3 显示。旧 `globe/home/code/folder/link` 映射保留。
-- **实际显示**：Sessions dock、Sessions Manager 会话行与拖拽 pill 使用 `row.icon_name`（空/未知回退 `terminal`，选中/焦点着色不变）；主标签条、分屏叶标签使用 `TabItem`/`SplitTab` 的 `icon_name`（从既有 Host 投影透传，空/未知回退 `terminal`，New Tab 仍为 `plus`）。`view/icons.rs::known_icon_name` 统一收敛到已嵌入资产名。Session Editor 预览徽章使用当前选中图标（自定义项用 `link`）。
+- **实际显示**：Sessions dock、Sessions Manager 会话行与拖拽 pill 使用 `view/icons.rs::session_row_icon_name`：预设/自定义图标优先，仅空或 generic `terminal` 才按保存会话类型取图标（SSH=`terminal` / Telnet=`globe` / 串口=`connect`；D66 口径，选中/焦点着色不变）；主标签条、分屏叶标签使用 `TabItem`/`SplitTab` 的 `icon_name`（从既有 Host 投影透传，空/未知回退 `terminal`，New Tab 仍为 `plus`）。`view/icons.rs::known_icon_name` 统一收敛到已嵌入资产名。Session Editor 预览徽章使用当前选中图标（自定义项用 `link`）。
 - **边界 / 状态**：本轮未编译、未运行 fmt/check/clippy 或任何测试（含更新过的索引 4/16、选项标签与资产数量断言）、未实机/未截图、未 commit。后续需编译、测试与实机确认图标辨识度、浅深/accent 对比和选择器布局。
+
+---
+
+## 20. 2026-12-27 新连接能力工作面：工具栏 / 连接层 / 连接状态（代码已落地；编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），未实机/未验收）
+
+> 状态：对应用户最新决定 D60–D67；本轮代码已落地（`yshell-encoding`、`yshell-transport`、Host 路由/回退、GPUI 工具栏/连接层/串口高级区/算法区、SSH 算法策略、保存会话类型等），**编译与静态门禁已通过（2026-12-27）；测试暂未运行（按用户要求），未实机/未截图，未验收**；不写已实现/已验证通过/已验收；不描述未核实像素/截图。完整交互与验收见 [`main-shell.md`](main-shell.md) §25、[`yshell-current-status.md`](../product/yshell-current-status.md) §2.17、[`gpui-migration-plan.md`](../migration/gpui-migration-plan.md) §8。
+
+### 20.1 连接工具栏
+
+- **位置**：主窗口菜单栏正下方、中央 workspace 列顶部（标签条之上），**只占中间 workspace 列，不横跨左右 Dock**；每个主窗口一条，作用于当前聚焦叶标签。不得写成“在 workspace 标签条下方”或横跨 Dock。
+- **五项固定顺序**：新建连接、断开、重连、保存为会话、字符编码。按钮固定占位、不隐藏；禁用仍保留可读占位；不加 SFTP/分屏/查找等额外入口。
+- **视觉**：沿用现有紧凑工具条密度/高度/圆角/边框与按钮/图标按钮样式、`theme.rs` 现有 tokens（surface、`text_secondary`、hover、disabled、focus_ring、accent）；**不新建重样式、不引入新 token/颜色/大圆角卡片**。图标用既有 SVG；文案短、说人话（新建连接/断开/重连/保存为会话/字符编码）。
+- **状态**：启用/禁用/当前编码等只取 Host 投影，不乐观改；禁用仍可读（既有 `text_disabled` 与 §7 禁用规则）、无 hover/pointer/action；tooltip/aria 给出具体短原因（如本地 shell 不适用、连接中）。
+- **窄窗**：五项仍可达、不隐藏语义/按钮；压缩间距/短文案等具体布局编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图确认；不写未核实断点/像素。
+- **键盘/aria**：每项可聚焦（`focus_ring`）、Enter/Space 激活为设计要求；tooltip/aria_label 与可见文案一致；快捷键新增/移除按 main-shell §25.11（`Ctrl+O` 已移除）待验证；不写成已实现。
+
+### 20.2 快速连接层
+
+- **形态**：覆盖在标签本地默认 shell 上的**唯一层**（per-tab overlay），**当前 GPUI 是本地 shell 之上的覆盖层/覆盖卡片（约 620px 宽、圆角、`overlay_bg`/边框/阴影 + 全窗遮罩，居中于 workspace；不是整页/全屏无卡片）**；legacy 单输入只在 Host `quick_connect_fields` 为空时兼容；不是标签类型；Host 投影层显隐与协议表单，GPUI 渲染；底层本地 shell 已在运行。
+- **顶部协议**：直接选择 **SSH / Telnet / 串口**，下方显示对应协议字段/操作（SSH 当前字段为 Host/Port/Username/Encoding，无认证字段；Telnet/串口按协议显示）；不存在额外“切换快速连接/切换协议”控件或其它独立连接面板。
+- **视觉**：沿用现有 overlay/浮层组件规则（`overlay_bg`/1px border/`shadow_lg`/既有圆角与 padding、输入/选择控件密度与 `focus_ring`、选择控件/下拉保持 §5.4 样式）；**不新建独立设计系统或重样式**；错误用既有 `critical` 语义，成功/等待不伪造。
+- **关闭层**：只隐藏，不清屏、不重启、不关闭标签；遮罩拦截点击、不关闭层；具体关闭控件（×/Close）/Esc 已按当前工作树记录，编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证，但不得改变只隐藏行为。
+- **键盘/焦点**：协议表单归连接层，不落到下方终端为设计要求；具体字段顺序/焦点细节与 main-shell §25.11 一并编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证。
+- 不写未核实宽高/间距像素/截图。
+
+### 20.3 连接状态标记（断开 / 本地 shell）
+
+- 断开回退到本地 shell 后：标签标题**保持原标题/用户改名**，**不用标题文字变色**表达断开；使用**断开角标 + 本地 shell 标记**（图标/短标签，沿用现有角标/徽标/chip 的紧凑样式与现有 tokens）。
+- 断开**不使用红色/`critical`** 作为语义表达；用既有中性/静默断开态（如 `text_secondary`/`text_muted` 与中性 surface），并满足“状态不靠颜色单独表达”（图标/文字 + 角标/本地 shell 标记）。
+- 终端里的断开文字使用**普通输出文字颜色**，不用红色；**不弹状态栏提示**、不新增状态栏断开提醒。
+- 断开角标/本地 shell 标记需有 aria/tooltip（短句，如断开状态/当前为本地 shell），可键盘/读屏识别（设计要求）；具体图形与文案已按当前工作树记录，编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证。
+- 不写未核实像素/截图。
+
+### 20.4 字符编码下拉
+
+- 位置/状态由 main-shell §25.3 定义：仅活动且已连接远端终端（SSH/Telnet/串口）可用；本地 shell/SFTP/回退本地/连接中/认证中禁用但保留占位。**SFTP 页**：在线 SFTP “断开”可用（保持 SFTP 诚实断开态，不回退本地 shell）；“重连”只要有 retained target 就可用，在线 SFTP 按全局规则新开标签重连，SFTP 重连成功后视图为新连接终端（不再是 SFTP 视图）；“字符编码”在 SFTP 不可用。
+- 触发框显示**当前编码**（当前项 + chevron），沿用既有下拉/选择器样式（§5.4；具体高度/宽度以既有组件常量与实现为准，不新增重样式；编码控件宽度编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图确认）。
+- 展开列表沿用既有浮层/菜单/选择器风格：列出运行库实际编码目录；当前项 `accent_soft` + `SEMIBOLD` + 勾选（或与既有下拉当前项语义一致）；键盘 ↑/↓/Enter/Esc；选择只发 Host 调用、不乐观切换；空/禁用不伪造成可选。
+- 切换编码不清屏、不重解释已有输出；不重连；仅后续字节生效（main-shell §25.7）。
+- 不写未核实编码数量/列表像素。
+
+### 20.5 文案 / 窄窗 / a11y
+
+- **文案**：简体中文、短、说人话；不写营销语/长解释/多余括号；禁用原因短句；新词条入 i18n 表，英文保留原 msgid 或对应词条；协议/算法/技术名原文保留，不硬编码未入库文本。
+- **窄窗**：工具栏五项与连接层协议表单仍可达、可操作，不遮挡/溢出到不可用；具体压缩/换行/滚动方案编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图确认。
+- **a11y**：新按钮/下拉/协议字段/角标/本地 shell 标记/断开状态应具备 Role/aria_label/键盘可达/tooltip（设计要求，当前待测试/实机验证）；沿用既有 focus_ring 与 reduce_motion 规则；不新增未经核实的 UIA 能力承诺。
+- **待测试/实机验证（不写成已实现/已验证）**：MCP 授权/接管键盘可达、同步输入与统一编码协同、Session Editor 控件键盘可达性、串口编辑器端口枚举/刷新（当前在快速连接层提供，编辑器为手动输入）、i18n 新词条实际覆盖；New Tab 本地 shell 数据流已按代码接入（连接层隐藏时按终端计算），待测试/实机验证。
+- 不新增额外工具栏入口；与现有菜单/弹层/焦点优先级冲突处以 main-shell §25.11 为准。
+
+### 20.6 待验证
+
+- 本工作面视觉/交互规则已完成编译与静态门禁（2026-12-27），测试暂未运行（按用户要求）；待单元/合同与基本功能测试、实机/截图复核，当前不写“已实现/已验证通过/已验收”，未验证项见 migration §8、status §2.17。

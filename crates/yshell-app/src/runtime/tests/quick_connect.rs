@@ -82,7 +82,9 @@ fn failed_submit_does_not_record_history() {
         .expect("failing submit is reported through the projection");
     accept_handle.join().expect("accept thread");
 
-    assert_eq!(projection.tab_state_text, "failed");
+    // A failed first connection falls back to a fresh local shell in the new
+    // tab (never a dead tab); the active runtime is connected to that shell.
+    assert_eq!(projection.tab_state_text, "connected");
     assert!(runtime.config_document.quick_connect.history.len() == 1);
 }
 
@@ -276,15 +278,17 @@ fn submit_invalid_input_keeps_the_new_tab_and_success_converts_it() {
 }
 
 #[test]
-fn open_and_close_new_tab_changes_tab_count_by_one() {
+fn open_and_dismiss_quick_connect_keeps_underlying_local_shell() {
     let temp = tempdir().expect("tempdir");
     let mut runtime = tab_runtime(temp.path(), 1);
 
-    // 打开 New Tab。
+    // 打开 New Tab（页面底层已有本地 shell）。
     let opened = runtime.open_quick_connect();
     assert!(opened.quick_connect_visible);
     assert_eq!(opened.tab_count, 1);
     assert_eq!(runtime.tabs[0].kind.mode_text(), "new");
+    assert!(opened.has_active_session);
+    let new_page_tab = opened.active_tab_id.clone();
 
     // 重复打开只聚焦已有 New Tab，不新增。
     let reopened = runtime.open_quick_connect();
@@ -301,50 +305,54 @@ fn open_and_close_new_tab_changes_tab_count_by_one() {
     assert_ne!(opened.active_tab_id, tab);
     let dismissed = runtime.dismiss_quick_connect();
     assert!(!dismissed.quick_connect_visible);
-    assert_eq!(dismissed.tab_count, i32::try_from(before).unwrap());
-    assert_tab_invariants(&runtime);
-
-    // toggle（Ctrl+O）同样打开/关闭 New Tab。
+    // Closing the layer only hides it: the tab and its local shell stay.
+    assert_eq!(dismissed.tab_count, i32::try_from(before + 1).unwrap());
+    assert!(dismissed.has_active_session);
+    assert!(dismissed.tabs.iter().any(|row| row.id == new_page_tab));
+    // toggle on the local-shell tab shows the layer in place (no new tab).
     assert!(runtime.toggle_quick_connect().quick_connect_visible);
     let toggled_off = runtime.toggle_quick_connect();
     assert!(!toggled_off.quick_connect_visible);
-    assert_eq!(runtime.tabs.len(), before);
+    assert_eq!(runtime.tabs.len(), before + 1);
+    assert_tab_invariants(&runtime);
 }
 
 #[test]
-fn closing_the_last_new_tab_leaves_an_empty_workspace_until_reopened() {
+fn dismissing_the_only_new_page_keeps_its_local_shell() {
     let temp = tempdir().expect("tempdir");
     let mut runtime = tab_runtime(temp.path(), 1);
 
     let opened = runtime.open_quick_connect();
     assert!(opened.quick_connect_visible);
+    let tab_id = opened.active_tab_id.clone();
     let closed = runtime.dismiss_quick_connect();
     assert!(!closed.quick_connect_visible);
-    assert_eq!(closed.tab_count, 0);
-    assert!(closed.tabs.is_empty());
-    assert_eq!(closed.active_tab_id, "");
-    assert!(!closed.has_active_session);
-    // Esc / Ctrl+O dismiss must not quit the window (unlike tab × on last tab).
+    assert_eq!(closed.tab_count, 1);
+    assert_eq!(closed.active_tab_id, tab_id);
+    assert!(closed.has_active_session, "the local shell stays alive");
+    // Dismiss must not quit the window (unlike tab × on the last tab).
     assert_eq!(runtime.take_requested_window_close(), None);
 
-    // Ctrl+O 仍可重新打开新标签页。
+    // Reopening the layer reuses the local-shell tab in place.
     let reopened = runtime.open_quick_connect();
     assert!(reopened.quick_connect_visible);
     assert_eq!(reopened.tab_count, 1);
 }
 
 #[test]
-fn toggle_quick_connect_on_sole_new_tab_does_not_request_window_close() {
+fn toggle_quick_connect_on_sole_new_page_only_hides_the_layer() {
     let temp = tempdir().expect("tempdir");
     let mut runtime = tab_runtime(temp.path(), 1);
 
     assert!(runtime.toggle_quick_connect().quick_connect_visible);
     let toggled_off = runtime.toggle_quick_connect();
     assert!(!toggled_off.quick_connect_visible);
-    assert!(toggled_off.tabs.is_empty());
+    assert_eq!(toggled_off.tabs.len(), 1);
+    assert!(toggled_off.has_active_session);
     assert_eq!(runtime.take_requested_window_close(), None);
 
     assert!(runtime.toggle_quick_connect().quick_connect_visible);
+    assert_eq!(runtime.tabs.len(), 1);
 }
 
 #[test]
@@ -392,17 +400,17 @@ fn new_tab_lives_in_the_focused_split_pane() {
     let dismissed = runtime.dismiss_quick_connect();
     assert!(!dismissed.quick_connect_visible);
     assert!(dismissed.workspace_split.active);
-    assert_eq!(dismissed.tab_count, 2);
+    assert_eq!(dismissed.tab_count, 3);
     assert!(dismissed
         .workspace_split
         .leaves
         .iter()
-        .all(|leaf| leaf.mode_text != "new"));
-    assert_eq!(runtime.sessions.len(), 2);
+        .any(|leaf| leaf.pane_id == right && leaf.mode_text == "new"));
+    assert_eq!(runtime.sessions.len(), 3);
 }
 
 #[test]
-fn underlying_terminal_stays_alive_while_the_overlay_is_open() {
+fn live_terminal_is_untouched_when_quick_connect_opens_a_new_page() {
     let temp = tempdir().expect("tempdir");
     let mut runtime = tab_runtime(temp.path(), 1);
     let tab = open_saved_tab(&mut runtime, "saved-0");
@@ -417,15 +425,23 @@ fn underlying_terminal_stays_alive_while_the_overlay_is_open() {
     runtime.open_quick_connect();
     let overlayed = runtime.projection();
     assert!(overlayed.quick_connect_visible);
-    runtime.dismiss_quick_connect();
-
-    // 会话没被重建/清空：输出仍在，活动标签/会话不变。
+    assert_eq!(overlayed.tab_count, 2);
+    assert_ne!(overlayed.active_tab_id, tab);
+    // The live tab/session is untouched: same session, output still there.
     assert!(runtime.sessions.contains_key(&session));
     assert!(runtime.sessions[&session]
         .visible_text()
         .contains("keep-alive"));
-    assert_eq!(runtime.active_tab_id.as_deref(), Some(tab.as_str()));
-    assert_eq!(runtime.active_session_id.as_deref(), Some(session.as_str()));
+    assert!(runtime
+        .tabs
+        .iter()
+        .any(|row| row.tab_id == tab && row.session_id() == Some(session.as_str())));
+    // Dismiss only hides the layer on the new page; its local shell stays.
+    let new_tab = overlayed.active_tab_id.clone();
+    let dismissed = runtime.dismiss_quick_connect();
+    assert!(!dismissed.quick_connect_visible);
+    assert_eq!(dismissed.active_tab_id, new_tab);
+    assert!(dismissed.has_active_session);
     assert_tab_invariants(&runtime);
 }
 
@@ -552,7 +568,12 @@ fn saved_quick_connect_row_prompts_for_password_and_connects_with_saved_profile(
         prompted.quick_connect_visible,
         "still on the New Tab while prompting"
     );
-    assert!(runtime.active_session_id.is_none());
+    // The new page's local shell stays underneath while the prompt is open.
+    let underlying = runtime
+        .active_session_id
+        .clone()
+        .expect("new page local shell");
+    assert!(runtime.sessions[&underlying].is_local());
     let pending = runtime
         .pending_password_prompt
         .as_ref()
@@ -680,7 +701,12 @@ fn saved_quick_connect_row_password_cancel_is_honest_and_keeps_new_tab() {
     assert_eq!(cancelled.status_kind, "session-password-canceled");
     assert!(cancelled.status_text.contains("Canceled"));
     assert!(runtime.pending_password_prompt.is_none());
-    assert!(!cancelled.has_active_session, "no connection was started");
+    assert!(
+        cancelled.has_active_session,
+        "the local shell underneath stays"
+    );
+    let underlying = runtime.active_session_id.clone().expect("local shell");
+    assert!(runtime.sessions[&underlying].is_local());
     assert_eq!(cancelled.tab_count, 1);
     assert_eq!(cancelled.active_tab_id, tab_id);
     assert!(runtime.tabs[0].is_new_tab(), "the New Tab stays a New Tab");
@@ -689,8 +715,8 @@ fn saved_quick_connect_row_password_cancel_is_honest_and_keeps_new_tab() {
         runtime
             .sessions
             .values()
-            .all(|session| session.shell_session.is_none()),
-        "cancel must not leave a failed/connected shell behind"
+            .all(|session| session.is_local() || session.shell_session.is_none()),
+        "cancel must not leave a failed/connected remote shell behind"
     );
 
     // 再次激活仍走同一真实流程，能重新挂起密码弹窗。
@@ -757,4 +783,125 @@ fn quick_connect_target_matching_a_saved_row_uses_profile_while_unknown_stays_qu
         session.ssh_config.auth,
         SshAuthMethod::Agent { .. }
     ));
+}
+
+#[test]
+fn serial_form_allows_manual_port_and_rejects_unsupported_parity() {
+    use crate::runtime::quick_connect::QuickConnectDraft;
+
+    let mut draft = QuickConnectDraft::default();
+    assert!(draft.set_protocol("serial"));
+    assert!(draft.set_field("port", "COM7"));
+    draft.serial_ports = vec!["COM1".to_owned(), "COM2".to_owned()];
+    let fields = draft.fields();
+    let port = fields
+        .iter()
+        .find(|field| field.id == "port")
+        .expect("port field");
+    assert_eq!(port.kind, "text", "the port must stay manually editable");
+    assert_eq!(port.value, "COM7");
+    assert_eq!(
+        port.options
+            .iter()
+            .map(|option| option.id.as_str())
+            .collect::<Vec<_>>(),
+        ["COM7", "COM1", "COM2"],
+        "the typed port stays selected at the front of the enumerated suggestions"
+    );
+    let parity = fields
+        .iter()
+        .find(|field| field.id == "parity")
+        .expect("parity field");
+    assert_eq!(
+        parity
+            .options
+            .iter()
+            .map(|option| option.id.as_str())
+            .collect::<Vec<_>>(),
+        ["none", "odd", "even"],
+        "Mark/Space parity is not offered because the transport rejects it"
+    );
+
+    let (profile, _) = draft.serial_fields().expect("a typed port is accepted");
+    assert_eq!(profile.port, "COM7");
+    draft.set_field("parity", "mark");
+    let error = draft
+        .serial_fields()
+        .expect_err("Mark parity must be rejected explicitly");
+    assert!(error.contains("not supported"), "error: {error}");
+    draft.set_field("parity", "even");
+    assert!(draft.serial_fields().is_ok());
+}
+
+#[test]
+fn legacy_quick_connect_never_matches_saved_telnet_or_serial_profiles() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 0);
+    let folder = runtime
+        .config_document
+        .folders
+        .iter_mut()
+        .find(|folder| folder.id == SAVED_SESSIONS_FOLDER_ID)
+        .expect("saved sessions root");
+    folder
+        .sessions
+        .push(yshell_config::SessionProfile::new_telnet(
+            "saved-telnet",
+            "Telnet Edge",
+            "telnet.example.test",
+            23,
+        ));
+    let serial_profile = yshell_config::SerialProfile {
+        port: "COM3".to_owned(),
+        ..yshell_config::SerialProfile::default()
+    };
+    folder
+        .sessions
+        .push(yshell_config::SessionProfile::new_serial(
+            "saved-serial",
+            "Serial Console",
+            serial_profile,
+        ));
+    let now = now_epoch_seconds();
+    runtime.recent_saved_usage = vec![
+        ("saved-telnet".to_owned(), now),
+        ("saved-serial".to_owned(), now - 1),
+    ];
+    let telnet_target = QuickConnectTarget {
+        username: None,
+        host: "telnet.example.test".to_owned(),
+        port: 23,
+    }
+    .canonical();
+    let serial_target = QuickConnectTarget {
+        username: None,
+        host: "COM3".to_owned(),
+        port: 0,
+    }
+    .canonical();
+    assert_eq!(
+        runtime.saved_profile_id_for_quick_connect_target(&telnet_target),
+        None,
+        "the legacy SSH input must not open a saved Telnet profile"
+    );
+    assert_eq!(
+        runtime.saved_profile_id_for_quick_connect_target(&serial_target),
+        None,
+        "the legacy SSH input must not open a saved serial profile"
+    );
+
+    // The legacy input path falls through to a bare SSH Quick Connect instead
+    // of opening the saved Telnet profile with the same host:port text.
+    runtime.open_new_tab();
+    let projection = runtime
+        .handle_quick_connect("telnet.example.test:23")
+        .expect("legacy quick connect");
+    assert!(projection.active_session_connected);
+    let key = runtime.active_session_key().expect("active session");
+    let session = runtime.sessions.get(&key).expect("runtime session");
+    assert!(matches!(session.source, SessionSource::QuickConnect));
+    assert_eq!(
+        session.transport_kind,
+        crate::session_runtime::TransportKind::Ssh
+    );
 }

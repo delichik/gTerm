@@ -53,7 +53,9 @@ impl AppRuntime {
             return (false, false);
         };
         let tab = &self.tabs[index];
-        if tab.kind.mode_text() != "terminal" {
+        let shows_terminal =
+            tab.kind.mode_text() == "terminal" || (tab.is_new_tab() && !tab.quick_connect_overlay);
+        if !shows_terminal {
             return (false, false);
         }
         let Some(session_id) = tab.session_id() else {
@@ -115,7 +117,7 @@ impl AppRuntime {
             return false;
         }
         self.tab_index(&tab_id)
-            .is_some_and(|index| self.tabs[index].is_new_tab())
+            .is_some_and(|index| self.tabs[index].quick_connect_overlay)
     }
 
     pub fn projection(&self) -> AppProjection {
@@ -159,11 +161,6 @@ impl AppRuntime {
         let (inventory_rows_text, inventory_empty) = self.saved_session_inventory_parts();
         let session_tree_rows = self.session_tree_rows();
         let saved_session_status_rows = self.saved_session_status_rows();
-        // BUG-D1: the summary is derived from the live rows above on every
-        // projection (not a frozen submission-time snapshot), so async
-        // connect failures / disconnects / needs-auth states reconcile.
-        let connect_all_summary_text =
-            self.connect_all_live_summary_text(&saved_session_status_rows);
         let (recent_rows_text, recent_empty) = self.recent_sessions_parts();
         let (active_kind_text, active_name_text, active_state_text) = self.active_session_parts();
         let connection_overlay = self.connection_overlay_projection();
@@ -181,6 +178,22 @@ impl AppRuntime {
             .unwrap_or_default();
         let tab_has_disconnected = self.has_disconnected_tabs();
         let projection_window_active_tab = self.projection_active_tab_id();
+        // A fallback local shell is connected as a local PTY but the tab is
+        // honestly reporting a dropped remote connection.
+        let active_tab_is_local_shell_fallback = self
+            .tab_index(&projection_window_active_tab)
+            .is_some_and(|index| self.tabs[index].local_shell_fallback);
+        // A New Tab page always runs a local shell underneath its Quick Connect
+        // layer. With the layer hidden it behaves as a terminal for selection
+        // and dataflow projections (only the terminal data itself is exposed).
+        let active_tab_is_new_page_shell = self
+            .tab_index(&projection_window_active_tab)
+            .is_some_and(|index| {
+                let tab = &self.tabs[index];
+                tab.is_new_tab() && !tab.quick_connect_overlay && tab.session_id().is_some()
+            });
+        let active_tab_shows_terminal =
+            active_tab_mode_text == "terminal" || active_tab_is_new_page_shell;
         let projection_window = self.projection_window_id();
         let workspace_split = self.workspace_split_projection();
         let tab_menu_split_enabled = !projection_window_active_tab.is_empty()
@@ -247,13 +260,14 @@ impl AppRuntime {
         // source of truth. Characters and display rows are both 0 (chip hidden)
         // without an active selection, on a non-terminal tab, or after the
         // session disconnects.
-        let terminal_selection_summary = if active_tab_mode_text == "terminal" {
-            focus_terminal
-                .filter(|runtime| runtime.state == SessionState::Connected)
-                .and_then(SessionRuntime::terminal_selection_summary)
-        } else {
-            None
-        };
+        let terminal_selection_summary =
+            if active_tab_shows_terminal && !active_tab_is_local_shell_fallback {
+                focus_terminal
+                    .filter(|runtime| runtime.state == SessionState::Connected)
+                    .and_then(SessionRuntime::terminal_selection_summary)
+            } else {
+                None
+            };
         let (terminal_selection_characters, terminal_selection_lines) = terminal_selection_summary
             .map(|(characters, lines)| {
                 (
@@ -266,14 +280,13 @@ impl AppRuntime {
         // 会话，且只反映最近的单次字节流动窗口（Host tick 负责到期置脏）。
         // 非终端标签（新标签 / Quick Connect / SFTP）永远两个都 idle，不沿用
         // 其他 tab 或其他会话的活动。
-        let (terminal_input_activity, terminal_output_activity) =
-            if active_tab_mode_text == "terminal" {
-                focus_terminal
-                    .map(|runtime| runtime.terminal_dataflow_at(std::time::Instant::now()))
-                    .unwrap_or((false, false))
-            } else {
-                (false, false)
-            };
+        let (terminal_input_activity, terminal_output_activity) = if active_tab_shows_terminal {
+            focus_terminal
+                .map(|runtime| runtime.terminal_dataflow_at(std::time::Instant::now()))
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
         // N6：终端日志（菜单/状态栏入口、REC 指示、弹窗字段）。
         let (
             terminal_logging_start_enabled,
@@ -320,6 +333,28 @@ impl AppRuntime {
         );
         let (quick_connect_input_text, quick_connect_error_text) =
             self.new_tab_parts_for(&self.projection_active_tab_id());
+        let quick_connect_protocol = self.quick_connect_protocol_for_projection();
+        let quick_connect_fields = self.quick_connect_fields_for_projection();
+        // Toolbar state for the focused leaf tab of the projected window.
+        let (
+            connection_toolbar_disconnect_enabled,
+            connection_toolbar_reconnect_enabled,
+            connection_toolbar_save_session_enabled,
+            connection_toolbar_encoding_enabled,
+            connection_toolbar_encoding_id,
+        ) = self.connection_toolbar_state(&self.projection_active_tab_id());
+        // Serial advanced strip for the focused tab: only a connected serial
+        // terminal reports visible=true; everything else gets empty defaults.
+        let (
+            serial_advanced_visible,
+            serial_dtr,
+            serial_rts,
+            serial_hex_display,
+            serial_hex_text,
+            serial_hex_send_newline_id,
+            serial_advanced_error_text,
+        ) = self.serial_advanced_state(&self.projection_active_tab_id());
+        let new_page_quick_connect = self.config_document.ui.new_page_quick_connect;
         // D37：QC 摘要的 kind/参数（页面走 `TextFormats.status-message`；文本留作回退）。
         let (
             quick_connect_summary_kind_text,
@@ -481,6 +516,37 @@ impl AppRuntime {
         } else {
             0
         };
+        // --- Session editor protocol model (SSH / Telnet / serial) -----------
+        let editor_session_type_text = self.editor_session_type_id().to_owned();
+        let editor_session_type_index = self.editor_session_type_index();
+        let editor_session_type_locked = self.editor_session_type_locked();
+        let editor_session_type_options = self.editor_session_type_options();
+        let editor_encoding_text = self.editor_encoding_id().to_owned();
+        let editor_encoding_index = self.editor_encoding_index();
+        let editor_encoding_options = self.editor_encoding_options();
+        let editor_host_text = self.editor_active_host().to_owned();
+        let editor_port_text = self.editor_active_port_text().to_owned();
+        let editor_telnet_local_echo_index = self.editor_telnet_local_echo_index();
+        let editor_telnet_local_echo_text = match self.editor.telnet.local_echo {
+            yshell_config::TelnetLocalEcho::Auto => "auto",
+            yshell_config::TelnetLocalEcho::ForceLocal => "force_local",
+            yshell_config::TelnetLocalEcho::Disabled => "disabled",
+        }
+        .to_owned();
+        let editor_serial_port_text = self.editor.serial.port.clone();
+        let editor_serial_baud_rate_text = self.editor.serial.baud_rate.to_string();
+        let editor_serial_data_bits_text = self.editor.serial.data_bits.to_string();
+        let editor_serial_parity_index = self.editor_serial_parity_index();
+        let editor_serial_stop_bits_index = self.editor_serial_stop_bits_index();
+        let editor_serial_flow_control_index = self.editor_serial_flow_control_index();
+        let editor_serial_newline_index = self.editor_serial_newline_index();
+        let editor_serial_hex_send_newline_index = self.editor_serial_hex_send_newline_index();
+        let editor_serial_local_echo = self.editor.serial.local_echo;
+        let editor_serial_dtr = self.editor.serial.dtr;
+        let editor_serial_rts = self.editor.serial.rts;
+        let editor_serial_hex_display = self.editor.serial.hex_display;
+        let editor_ssh_algorithm_rows = self.editor_ssh_algorithm_enabled_rows();
+        let editor_ssh_algorithm_options = self.editor_ssh_algorithm_options();
 
         AppProjection {
             config_dir_text: self.config_dir.display().to_string(),
@@ -495,8 +561,8 @@ impl AppRuntime {
             editor_folder_known,
             new_folder_name_text: self.new_folder_name.clone(),
             editor_name_text: self.editor.name.clone(),
-            editor_host_text: self.editor.host.clone(),
-            editor_port_text: self.editor.port_text.clone(),
+            editor_host_text,
+            editor_port_text,
             editor_username_text: self.editor.username.clone(),
             editor_auth_method_text: self.editor.auth_method.label().to_owned(),
             editor_password_text: String::new(),
@@ -535,6 +601,29 @@ impl AppRuntime {
             editor_tunnel_summary_rows_text: self.editor_tunnel_summary_rows_text(),
             editor_tunnel_summary_count: i32::try_from(self.editor.tunnels.len())
                 .unwrap_or(i32::MAX),
+            editor_session_type_text,
+            editor_session_type_index,
+            editor_session_type_locked,
+            editor_session_type_options,
+            editor_encoding_text,
+            editor_encoding_index,
+            editor_encoding_options,
+            editor_telnet_local_echo_index,
+            editor_telnet_local_echo_text,
+            editor_serial_port_text,
+            editor_serial_baud_rate_text,
+            editor_serial_data_bits_text,
+            editor_serial_parity_index,
+            editor_serial_stop_bits_index,
+            editor_serial_flow_control_index,
+            editor_serial_newline_index,
+            editor_serial_hex_send_newline_index,
+            editor_serial_local_echo,
+            editor_serial_dtr,
+            editor_serial_rts,
+            editor_serial_hex_display,
+            editor_ssh_algorithm_rows,
+            editor_ssh_algorithm_options,
             logging_enabled_text: self.logging_enabled_text(),
             logging_format_text: self.logging_format_text(),
             logging_directory_text: self.logging_directory_text(),
@@ -718,9 +807,10 @@ impl AppRuntime {
             active_session_name_text: active_name_text,
             active_session_state_text: active_state_text,
             has_active_session: self.focus_terminal_runtime().is_some(),
-            active_session_connected: self
-                .focus_terminal_runtime()
-                .is_some_and(|session| session.state == SessionState::Connected),
+            active_session_connected: !active_tab_is_local_shell_fallback
+                && self
+                    .focus_terminal_runtime()
+                    .is_some_and(|session| session.state == SessionState::Connected),
             connection_overlay_visible: connection_overlay.visible,
             connection_overlay_target_text: connection_overlay.target,
             connection_overlay_stage_text: connection_overlay.stage,
@@ -746,8 +836,6 @@ impl AppRuntime {
             saved_session_inventory_empty: inventory_empty,
             session_tree_rows,
             saved_session_status_rows,
-            connect_all_summary_text,
-            connect_all_sequence: self.connect_all_sequence,
             recent_sessions_rows_text: recent_rows_text,
             recent_sessions_empty: recent_empty,
             host_key_prompt_visible: self.pending_host_key_prompt.is_some(),
@@ -1021,12 +1109,27 @@ impl AppRuntime {
             quick_connect_visible: self.projection_quick_connect_visible(),
             quick_connect_input_text,
             quick_connect_error_text,
+            quick_connect_protocol,
+            quick_connect_fields,
             quick_connect_history_enabled: self.config_document.quick_connect.enabled,
             quick_connect_summary_text,
             quick_connect_summary_kind_text,
             quick_connect_summary_param_1_text,
             quick_connect_summary_param_2_text,
             quick_connect_rows,
+            connection_toolbar_disconnect_enabled,
+            connection_toolbar_reconnect_enabled,
+            connection_toolbar_save_session_enabled,
+            connection_toolbar_encoding_enabled,
+            connection_toolbar_encoding_id,
+            serial_advanced_visible,
+            serial_dtr,
+            serial_rts,
+            serial_hex_display,
+            serial_hex_text,
+            serial_hex_send_newline_id,
+            serial_advanced_error_text,
+            new_page_quick_connect,
             // --- Quick Commands: persisted rows + Host-owned dialog state ----
             quick_command_rows: self.quick_command_rows(),
             quick_command_count: i32::try_from(self.config_document.quick_commands.len())
@@ -1456,6 +1559,11 @@ impl AppRuntime {
     }
 
     pub(crate) fn active_session_parts(&self) -> (&'static str, String, String) {
+        if let Some(session_key) = self.focus_session_key() {
+            if let Some((title, _, state)) = self.fallback_session_display(session_key) {
+                return ("session", title, state);
+            }
+        }
         match self
             .focus_session_key()
             .and_then(|id| self.sessions.get(id))
@@ -1521,6 +1629,15 @@ impl AppRuntime {
             };
         };
         let session_key = session.session_id().as_str();
+        if let Some((_, target, _)) = self.fallback_session_display(session_key) {
+            // A fallback local shell keeps the old remote target on display but
+            // is honestly reported as disconnected (never as a connected remote).
+            return StatusConnectionProjection {
+                state: "disconnected".to_owned(),
+                target,
+                busy: false,
+            };
+        }
         let pending = self
             .pending_host_key_prompt
             .as_ref()
@@ -1658,6 +1775,11 @@ impl AppRuntime {
     }
 
     pub(crate) fn terminal_title_parts(&self) -> (bool, String) {
+        if let Some(session_key) = self.focus_session_key() {
+            if let Some((title, _, _)) = self.fallback_session_display(session_key) {
+                return (true, title);
+            }
+        }
         match self
             .focus_session_key()
             .and_then(|id| self.sessions.get(id))
@@ -2260,6 +2382,11 @@ pub struct TerminalFindAcrossRow {
 /// `ui/main_window.slint` (`@tr`), so every field here is either a raw value
 /// (host/path/count/enum id) or machine data assembled from values.
 // WP4：含 `workspace_split.ratio: f32`，故去掉 `Eq`（仍保留 `PartialEq`）。
+/// Missing legacy payloads default the new-page Quick Connect setting to on.
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppProjection {
     pub config_dir_text: String,
@@ -2304,6 +2431,68 @@ pub struct AppProjection {
     pub editor_tunnel_summary_kind_text: String,
     pub editor_tunnel_summary_rows_text: String,
     pub editor_tunnel_summary_count: i32,
+    /// Session editor: selected session type (`ssh` / `telnet` / `serial`).
+    #[serde(default)]
+    pub editor_session_type_text: String,
+    /// Session editor: session type index (0 SSH / 1 Telnet / 2 Serial).
+    #[serde(default)]
+    pub editor_session_type_index: i32,
+    /// Session editor: type is fixed once the session exists (editing a saved
+    /// session).
+    #[serde(default)]
+    pub editor_session_type_locked: bool,
+    /// Session editor: session type picker options.
+    #[serde(default)]
+    pub editor_session_type_options: Vec<EditorSessionTypeOptionData>,
+    /// Session editor: selected character encoding id.
+    #[serde(default)]
+    pub editor_encoding_text: String,
+    /// Session editor: index in `Encoding::ALL`.
+    #[serde(default)]
+    pub editor_encoding_index: i32,
+    /// Session editor: full encoding catalog.
+    #[serde(default)]
+    pub editor_encoding_options: Vec<EditorEncodingOptionData>,
+    /// Session editor: Telnet local echo choice index.
+    #[serde(default)]
+    pub editor_telnet_local_echo_index: i32,
+    /// Session editor: Telnet local echo id (`auto` / `force_local` /
+    /// `disabled`).
+    #[serde(default)]
+    pub editor_telnet_local_echo_text: String,
+    /// Session editor: serial port name.
+    #[serde(default)]
+    pub editor_serial_port_text: String,
+    /// Session editor: serial baud rate text.
+    #[serde(default)]
+    pub editor_serial_baud_rate_text: String,
+    /// Session editor: serial data bits text.
+    #[serde(default)]
+    pub editor_serial_data_bits_text: String,
+    #[serde(default)]
+    pub editor_serial_parity_index: i32,
+    #[serde(default)]
+    pub editor_serial_stop_bits_index: i32,
+    #[serde(default)]
+    pub editor_serial_flow_control_index: i32,
+    #[serde(default)]
+    pub editor_serial_newline_index: i32,
+    #[serde(default)]
+    pub editor_serial_hex_send_newline_index: i32,
+    #[serde(default)]
+    pub editor_serial_local_echo: bool,
+    #[serde(default)]
+    pub editor_serial_dtr: bool,
+    #[serde(default)]
+    pub editor_serial_rts: bool,
+    #[serde(default)]
+    pub editor_serial_hex_display: bool,
+    /// Session editor: enabled SSH algorithm allowlist rows in user order.
+    #[serde(default)]
+    pub editor_ssh_algorithm_rows: Vec<EditorSshAlgorithmRowData>,
+    /// Session editor: full SSH algorithm catalog with enabled flags.
+    #[serde(default)]
+    pub editor_ssh_algorithm_options: Vec<EditorSshAlgorithmOptionData>,
     pub logging_enabled_text: String,
     pub logging_format_text: String,
     pub logging_directory_text: String,
@@ -2528,16 +2717,6 @@ pub struct AppProjection {
     /// `needs-auth` / `disconnected`); derived from the real runtime state of
     /// tabs that are open, never fabricated.
     pub saved_session_status_rows: Vec<SavedSessionStatusRow>,
-    /// Sessions Manager: live Connect All summary line derived on every
-    /// projection from the per-session status rows over the last batch's
-    /// targets (`connected` / `connecting` / `failed` / `needs authentication`
-    /// / `disconnected` / `not connected` counts plus failing names/reasons);
-    /// empty before any batch has run.
-    pub connect_all_summary_text: String,
-    /// Sessions Manager: monotonic Connect All batch counter; incremented for
-    /// every batch so the Shell can resolve its pending guard even when a
-    /// repeated batch produces the identical summary / status text.
-    pub connect_all_sequence: i32,
     pub recent_sessions_rows_text: String,
     pub recent_sessions_empty: bool,
     pub host_key_prompt_visible: bool,
@@ -2818,6 +2997,58 @@ pub struct AppProjection {
     pub quick_connect_summary_param_2_text: String,
     /// "最近连接"行（历史 + 已保存会话最近使用，已去重排序）。
     pub quick_connect_rows: Vec<QuickConnectRowData>,
+    /// Protocol currently shown by the Quick Connect form (`ssh` / `telnet` /
+    /// `serial`).
+    #[serde(default)]
+    pub quick_connect_protocol: String,
+    /// Fields of the focused tab's Quick Connect form draft.
+    #[serde(default)]
+    pub quick_connect_fields: Vec<QuickConnectFieldData>,
+    /// Connection toolbar: disconnect is available for a connected remote
+    /// terminal / online SFTP of the focused tab (not local shells).
+    #[serde(default)]
+    pub connection_toolbar_disconnect_enabled: bool,
+    /// Connection toolbar: the focused tab remembers a remote target to reconnect.
+    #[serde(default)]
+    pub connection_toolbar_reconnect_enabled: bool,
+    /// Connection toolbar: the focused tab's target was created manually
+    /// (manual SSH quick connect / manual Telnet / manual serial).
+    #[serde(default)]
+    pub connection_toolbar_save_session_enabled: bool,
+    /// Connection toolbar: encoding can be switched on the focused connected
+    /// SSH/Telnet/serial terminal.
+    #[serde(default)]
+    pub connection_toolbar_encoding_enabled: bool,
+    /// Connection toolbar: encoding id of the focused terminal (`utf-8` when
+    /// no remote terminal is focused).
+    #[serde(default)]
+    pub connection_toolbar_encoding_id: String,
+    /// Serial advanced strip: only the focused tab's connected serial terminal
+    /// shows it; a local fallback, SSH/Telnet or SFTP reports false.
+    #[serde(default)]
+    pub serial_advanced_visible: bool,
+    /// Serial advanced strip: last successfully applied DTR state.
+    #[serde(default)]
+    pub serial_dtr: bool,
+    /// Serial advanced strip: last successfully applied RTS state.
+    #[serde(default)]
+    pub serial_rts: bool,
+    /// Serial advanced strip: whether the raw HEX log block is shown.
+    #[serde(default)]
+    pub serial_hex_display: bool,
+    /// Serial advanced strip: bounded, formatted `RX`/`TX` hex-byte log.
+    #[serde(default)]
+    pub serial_hex_text: String,
+    /// Serial advanced strip: HEX-send newline choice (`cr` / `lf` / `crlf`).
+    #[serde(default)]
+    pub serial_hex_send_newline_id: String,
+    /// Serial advanced strip: latest advanced-operation error; empty when clean.
+    #[serde(default)]
+    pub serial_advanced_error_text: String,
+    /// `[ui] new_page_quick_connect`: whether future new pages show the Quick
+    /// Connect layer above their local shell (default true).
+    #[serde(default = "default_true_bool")]
+    pub new_page_quick_connect: bool,
     // --- Quick Commands（Host 持久化的用户命令 + Host 所有的弹窗状态）----------
     /// Persisted quick-command rows in display order (`[[quick_commands]]`).
     pub quick_command_rows: Vec<QuickCommandRowData>,

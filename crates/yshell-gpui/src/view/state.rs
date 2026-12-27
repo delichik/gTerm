@@ -20,6 +20,8 @@
 //! field is either reported by the Host projection or explicitly empty. The
 //! test-only fixture at the bottom of this file never reaches the binary.
 
+use std::collections::BTreeMap;
+
 use super::auth_dialogs::AuthView;
 use super::find_dialog::FindView;
 use super::folder_editor::FolderEditorView;
@@ -34,6 +36,7 @@ use super::settings_dialog::SettingsView;
 use super::sftp_panel::SftpView;
 use super::split_workspace::SplitWorkspaceState;
 use super::sync_input::SyncInputView;
+use super::text_edit::Caret;
 use super::theme_manager_dialog::ThemeManagerView;
 use super::transfers_panel::TransfersView;
 
@@ -493,6 +496,12 @@ pub struct TabItem {
     /// session icon, `upload` for SFTP, `connect` for new-tab payloads. Empty
     /// or unknown names fall back to `terminal` when rendered.
     pub icon_name: String,
+    /// Host-projected connection badge (`connected` / `disconnected` / `failed`
+    /// / empty). Disconnected local-shell fallback tabs show `disconnected`.
+    pub connection_badge: String,
+    /// Host: the remote connection dropped and this tab fell back to a local
+    /// shell. The tab strip shows a disconnected badge plus a local-shell tag.
+    pub local_shell_fallback: bool,
 }
 
 impl TabItem {
@@ -505,6 +514,8 @@ impl TabItem {
             connected: false,
             sync_role_text: String::new(),
             icon_name: "terminal".to_owned(),
+            connection_badge: String::new(),
+            local_shell_fallback: false,
         }
     }
 }
@@ -519,8 +530,77 @@ pub struct QuickConnectRow {
     pub last_used: String,
 }
 
-/// Quick Connect overlay state (wire: flat `quick_connect_*` fields).
+/// One option of a quick-connect `choice` field (wire: `QuickConnectOptionData`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuickConnectOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// One Host-projected quick-connect form field (wire: `QuickConnectFieldData`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuickConnectField {
+    pub id: String,
+    pub label: String,
+    pub value: String,
+    /// `"text"` (single-line input) or `"choice"` (`options` present).
+    pub kind: String,
+    pub placeholder: String,
+    pub options: Vec<QuickConnectOption>,
+}
+
+impl QuickConnectField {
+    /// Single-line editable text field.
+    pub fn is_text(&self) -> bool {
+        self.kind == "text"
+    }
+
+    /// Enumerated choice field (`options` contains the selectable entries).
+    pub fn is_choice(&self) -> bool {
+        self.kind == "choice"
+    }
+}
+
+/// Keyboard focus stop of the Quick Connect layer (view-local).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickConnectFocus {
+    /// One protocol tab (`"ssh"` / `"telnet"` / `"serial"`).
+    Protocol(String),
+    /// One Host-projected form field by id.
+    Field(String),
+    /// Serial-only refresh-ports button.
+    RefreshSerialPorts,
+    /// Primary "Connect" button (`submit_quick_connect_form`).
+    Submit,
+    /// Secondary "Save as Session" button (`save_quick_connect_as_session`).
+    SaveAsSession,
+    /// Close/collapse the overlay (`dismiss_quick_connect`).
+    Dismiss,
+}
+
+/// Pending optimistic echo guard for one Quick Connect `text` field.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuickConnectPendingField {
+    /// Latest locally sent text for this field. A matching Host echo confirms
+    /// and clears the pending entry.
+    pub value: String,
+    /// Earlier values sent for the same field that are still in flight. A Host
+    /// projection repeating one of them is an older echo: the local optimistic
+    /// text is kept until the latest value / a Host-authored value arrives.
+    pub stale: Vec<String>,
+    /// Consecutive Host projections that still repeat a stale value. A bounded
+    /// count makes an ambiguous Host clear/convergence win even when the old
+    /// value was itself in the sent history (e.g. clearing a field that started
+    /// empty). New local edits reset the count.
+    pub unconfirmed_echoes: u8,
+}
+
+/// How many consecutive identical stale echoes a pending text field tolerates
+/// before the Host value is treated as authoritative.
+const QUICK_CONNECT_STALE_ECHO_LIMIT: u8 = 4;
+
+/// Quick Connect overlay state (wire: flat `quick_connect_*` fields).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickConnectState {
     pub visible: bool,
     pub input: String,
@@ -535,6 +615,377 @@ pub struct QuickConnectState {
     /// roll the field back. `None` means the Host value is authoritative
     /// (including Host-initiated clears/shorter values). Not a wire field.
     pub pending_input: Option<String>,
+    /// Host-projected protocol id: `"ssh"` / `"telnet"` / `"serial"`.
+    pub protocol: String,
+    /// Host-projected form fields for the current protocol.
+    pub fields: Vec<QuickConnectField>,
+    /// View-local optimistic echo guards, one per `text` field id. Each entry
+    /// remembers the latest local value plus every earlier in-flight value, so
+    /// fast multi-field typing preserves local text across stale Host echoes.
+    /// A Host value outside that history (normalisation, clear, replacement)
+    /// is authoritative and clears the entry; protocol switches, submit,
+    /// refresh and Host errors clear all entries. Choice fields never use it.
+    pub pending_fields: BTreeMap<String, QuickConnectPendingField>,
+    /// View-local keyboard focus in the form. `None` while hidden / before the
+    /// first projection; normalized to the first text field when the overlay
+    /// opens or the projected fields change.
+    pub focus: Option<QuickConnectFocus>,
+    /// Caret + selection for the focused `text` field (shared `text_edit` model).
+    pub caret: Caret,
+}
+
+impl Default for QuickConnectState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            input: String::new(),
+            error: None,
+            history_enabled: false,
+            rows: Vec::new(),
+            pending_input: None,
+            protocol: "ssh".to_owned(),
+            fields: Vec::new(),
+            pending_fields: BTreeMap::new(),
+            focus: None,
+            caret: Caret::default(),
+        }
+    }
+}
+
+impl QuickConnectState {
+    /// Drop every pending text-field echo guard. Host errors, protocol
+    /// switches, submit/save/refresh and closing the layer call this.
+    pub fn clear_pending_fields(&mut self) {
+        self.pending_fields.clear();
+    }
+
+    /// Whether any text-field edit is waiting for its Host confirmation.
+    pub fn has_pending_fields(&self) -> bool {
+        !self.pending_fields.is_empty()
+    }
+
+    /// Canonical protocol id; unknown/empty values fall back to SSH.
+    pub fn protocol_id(&self) -> &str {
+        match self.protocol.as_str() {
+            "telnet" | "serial" | "ssh" => self.protocol.as_str(),
+            _ => "ssh",
+        }
+    }
+
+    /// Field by id.
+    pub fn field(&self, id: &str) -> Option<&QuickConnectField> {
+        self.fields.iter().find(|field| field.id == id)
+    }
+
+    /// Field by id (mutable).
+    pub fn field_mut(&mut self, id: &str) -> Option<&mut QuickConnectField> {
+        self.fields.iter_mut().find(|field| field.id == id)
+    }
+
+    /// Focused form field, if the focus stop is a field.
+    pub fn focused_field(&self) -> Option<&QuickConnectField> {
+        match self.focus.as_ref()? {
+            QuickConnectFocus::Field(id) => self.field(id),
+            _ => None,
+        }
+    }
+
+    /// Focused `text` field (the only surface that owns text editing / IME).
+    pub fn focused_text_field(&self) -> Option<&QuickConnectField> {
+        self.focused_field().filter(|field| field.is_text())
+    }
+
+    /// Ordered keyboard stops for the current projection: protocol tabs,
+    /// fields, serial refresh, Connect, Save as Session, Close.
+    pub fn focus_stops(&self) -> Vec<QuickConnectFocus> {
+        let mut stops = vec![
+            QuickConnectFocus::Protocol("ssh".to_owned()),
+            QuickConnectFocus::Protocol("telnet".to_owned()),
+            QuickConnectFocus::Protocol("serial".to_owned()),
+        ];
+        stops.extend(
+            self.fields
+                .iter()
+                .map(|field| QuickConnectFocus::Field(field.id.clone())),
+        );
+        if self.protocol_id() == "serial" {
+            stops.push(QuickConnectFocus::RefreshSerialPorts);
+        }
+        stops.extend([
+            QuickConnectFocus::Submit,
+            QuickConnectFocus::SaveAsSession,
+            QuickConnectFocus::Dismiss,
+        ]);
+        stops
+    }
+
+    /// Clamp the shared caret to the focused text field (or reset it when the
+    /// focus is not a text field).
+    pub fn clamp_caret(&mut self) {
+        match self.focused_text_field() {
+            Some(field) => {
+                let value = field.value.clone();
+                self.caret.clamp(&value);
+            }
+            None => self.caret = Caret::default(),
+        }
+    }
+
+    /// Put the caret at the end of the focused text field; reset otherwise.
+    pub fn reset_caret_for_focus(&mut self) {
+        self.caret = self
+            .focused_text_field()
+            .map(|field| Caret::end_of(&field.value))
+            .unwrap_or_default();
+    }
+
+    /// Normalize view-local focus after the Host projection/render change:
+    /// keep an existing valid stop, else focus the first text field, else the
+    /// first field, else the current protocol tab.
+    pub fn normalize_focus(&mut self) {
+        let stops = self.focus_stops();
+        let valid = self
+            .focus
+            .as_ref()
+            .is_some_and(|focus| stops.contains(focus));
+        if !valid {
+            self.focus = self
+                .fields
+                .iter()
+                .find(|field| field.is_text())
+                .or_else(|| self.fields.first())
+                .map(|field| QuickConnectFocus::Field(field.id.clone()))
+                .or_else(|| Some(QuickConnectFocus::Protocol(self.protocol_id().to_owned())));
+        }
+        self.clamp_caret();
+    }
+
+    /// Move focus by one stop (Tab / Shift+Tab), wrapping.
+    pub fn focus_step(&mut self, forward: bool) {
+        let stops = self.focus_stops();
+        if stops.is_empty() {
+            return;
+        }
+        let current = self
+            .focus
+            .as_ref()
+            .and_then(|focus| stops.iter().position(|stop| stop == focus));
+        let len = stops.len() as isize;
+        let next = match current {
+            Some(position) => {
+                (position as isize + if forward { 1 } else { -1 }).rem_euclid(len) as usize
+            }
+            None if forward => 0,
+            None => stops.len() - 1,
+        };
+        self.focus = Some(stops[next].clone());
+        self.reset_caret_for_focus();
+    }
+
+    /// Focus one stop directly (mouse click or programmatic focus).
+    pub fn focus_stop(&mut self, focus: QuickConnectFocus) {
+        self.focus = Some(focus);
+        self.reset_caret_for_focus();
+    }
+
+    /// Replace the form with Host data while preserving per-field optimistic
+    /// text across stale echoes.
+    ///
+    /// `force_host` is set when the Host value is authoritative (overlay just
+    /// opened/closed, active tab changed, protocol changed, Host error or no
+    /// local edit is pending). Otherwise, for each pending text field:
+    /// * Host value == latest local value: confirmed, use it and drop the
+    ///   pending entry;
+    /// * Host value is an earlier in-flight value: stale echo, keep the local
+    ///   optimistic text;
+    /// * any other Host value (normalisation, clear, replacement): Host wins
+    ///   and drops the pending entry.
+    pub fn merge_host_fields(
+        &mut self,
+        protocol: String,
+        host_fields: Vec<QuickConnectField>,
+        force_host: bool,
+    ) {
+        let mut pending = std::mem::take(&mut self.pending_fields);
+        let previous_fields = std::mem::take(&mut self.fields);
+        let mut merged = Vec::with_capacity(host_fields.len());
+        for mut field in host_fields {
+            if field.is_text() {
+                let entry = pending.get(&field.id).cloned();
+                if let Some(entry) = entry {
+                    if force_host || entry.value == field.value {
+                        // Authoritative Host value or a confirmed echo.
+                        pending.remove(&field.id);
+                    } else if entry.stale.iter().any(|stale| stale == &field.value)
+                        && entry.unconfirmed_echoes < QUICK_CONNECT_STALE_ECHO_LIMIT
+                    {
+                        // Stale echo for an earlier in-flight value: keep the
+                        // local optimistic text; the latest echo confirms.
+                        if let Some(live) = pending.get_mut(&field.id) {
+                            live.unconfirmed_echoes = live.unconfirmed_echoes.saturating_add(1);
+                        }
+                        if let Some(previous) =
+                            previous_fields.iter().find(|old| old.id == field.id)
+                        {
+                            field.value = previous.value.clone();
+                        } else {
+                            field.value = entry.value.clone();
+                        }
+                    } else {
+                        // Host-authored normalisation / clear / replacement.
+                        pending.remove(&field.id);
+                    }
+                }
+            }
+            merged.push(field);
+        }
+        self.protocol = protocol;
+        self.fields = merged;
+        // Entries for fields removed from the Host projection are dropped too
+        // (protocol switch / field list change).
+        pending.retain(|id, _| {
+            self.fields
+                .iter()
+                .any(|field| field.id == *id && field.is_text())
+        });
+        self.pending_fields = if force_host { BTreeMap::new() } else { pending };
+        if self.visible {
+            self.normalize_focus();
+        } else {
+            self.focus = None;
+            self.caret = Caret::default();
+        }
+    }
+}
+
+/// Host-projected enablement and current selection of the connection toolbar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionToolbarState {
+    pub disconnect_enabled: bool,
+    pub reconnect_enabled: bool,
+    pub save_session_enabled: bool,
+    pub encoding_enabled: bool,
+    /// Selected character encoding id; the Host always reports a valid id and
+    /// falls back to `"utf-8"` when there is no active remote terminal.
+    pub encoding_id: String,
+}
+
+impl Default for ConnectionToolbarState {
+    fn default() -> Self {
+        Self {
+            disconnect_enabled: false,
+            reconnect_enabled: false,
+            save_session_enabled: false,
+            encoding_enabled: false,
+            encoding_id: "utf-8".to_owned(),
+        }
+    }
+}
+
+/// Host-projected serial advanced strip (only the focused tab's *connected*
+/// serial terminal; a local shell fallback, SSH/Telnet or SFTP projects
+/// `visible == false` with empty defaults). Every field mirrors a Host
+/// `serial_*` projection field; the view never toggles them optimistically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerialAdvancedState {
+    pub visible: bool,
+    pub dtr: bool,
+    pub rts: bool,
+    pub hex_display: bool,
+    /// Host-formatted bounded raw RX/TX log (`RX 48 65` / `TX 0D 0A` lines).
+    pub hex_text: String,
+    /// Stable newline id: `cr` / `lf` / `crlf` (Host defaults to `cr`).
+    pub hex_send_newline_id: String,
+    /// Inline Host error from the latest advanced operation; empty when clean.
+    pub error_text: String,
+}
+
+impl Default for SerialAdvancedState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            dtr: false,
+            rts: false,
+            hex_display: false,
+            hex_text: String::new(),
+            hex_send_newline_id: "cr".to_owned(),
+            error_text: String::new(),
+        }
+    }
+}
+
+/// The five fixed connection-toolbar actions, in visual order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnectionToolbarAction {
+    NewConnection,
+    Disconnect,
+    Reconnect,
+    SaveSession,
+    Encoding,
+}
+
+impl ConnectionToolbarAction {
+    pub const ALL: [Self; 5] = [
+        Self::NewConnection,
+        Self::Disconnect,
+        Self::Reconnect,
+        Self::SaveSession,
+        Self::Encoding,
+    ];
+
+    /// Stable English msgid / accessible label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NewConnection => "New Connection",
+            Self::Disconnect => "Disconnect",
+            Self::Reconnect => "Reconnect",
+            Self::SaveSession => "Save as Session",
+            Self::Encoding => "Character Encoding",
+        }
+    }
+
+    /// Embedded SVG asset name (`ui/icons/svg`).
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::NewConnection => "plus",
+            Self::Disconnect => "clear",
+            Self::Reconnect => "refresh",
+            Self::SaveSession => "session-backup",
+            Self::Encoding => "globe",
+        }
+    }
+
+    /// Host-projected enablement. New Connection is always available; the other
+    /// four mirror `connection_toolbar_*_enabled` without local guesses.
+    pub fn enabled(self, state: &ShellState) -> bool {
+        match self {
+            Self::NewConnection => true,
+            Self::Disconnect => state.connection_toolbar.disconnect_enabled,
+            Self::Reconnect => state.connection_toolbar.reconnect_enabled,
+            Self::SaveSession => state.connection_toolbar.save_session_enabled,
+            Self::Encoding => state.connection_toolbar.encoding_enabled,
+        }
+    }
+
+    /// Short reason shown in the tooltip / accessible description when disabled.
+    pub fn disabled_reason(self, state: &ShellState) -> &'static str {
+        match self {
+            Self::NewConnection => "",
+            Self::Disconnect => "No active remote connection to disconnect.",
+            Self::Reconnect => "The current connection cannot be reconnected.",
+            Self::SaveSession => "Only manual connections can be saved.",
+            Self::Encoding => {
+                let local_shell = state
+                    .active_tab()
+                    .is_some_and(|tab| tab.mode == TabMode::New || tab.local_shell_fallback);
+                if local_shell {
+                    "Local terminals do not use character encoding."
+                } else {
+                    "Character encoding is unavailable for the current connection."
+                }
+            }
+        }
+    }
 }
 
 /// Host-driven "close tab(s)?" confirmation (wire: `close_tabs_confirm_*`).
@@ -624,7 +1075,8 @@ impl CloseTabsConfirmState {
 /// generated ids alike) and must never be parsed as a number.
 ///
 /// `kind` is `"folder"` or `"session"`; folder rows carry the visible-session
-/// count in `detail`, session rows carry `user@host` and `icon_name`.
+/// count in `detail`, session rows carry `user@host`, `icon_name` and their
+/// saved `session_type` (`ssh` / `telnet` / `serial`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionTreeRow {
     pub kind: String,
@@ -643,6 +1095,9 @@ pub struct SessionTreeRow {
     /// Slint `Icon` name for session rows; empty for folders. Kept so the
     /// mapping is lossless even though this shell has no icon set yet.
     pub icon_name: String,
+    /// Host `SessionTreeRow.session_type`: `ssh` / `telnet` / `serial` for
+    /// session rows; empty for folders (and for older projections).
+    pub session_type: String,
 }
 
 impl SessionTreeRow {
@@ -956,9 +1411,8 @@ pub enum WorkspaceContent {
     NoTabs,
     /// Quick Connect overlay is visible.
     QuickConnect,
-    /// Active tab is a `new` tab without the overlay.
-    NewTab,
-    /// Active tab is a terminal tab with the given id.
+    /// Active tab shows a terminal (including a `new` tab whose local shell
+    /// runs under the hidden Quick Connect overlay).
     Terminal { tab_id: String },
 }
 
@@ -1010,6 +1464,30 @@ pub enum ShellAction {
     OpenQuickConnect,
     CloseQuickConnect,
     ClearQuickConnect,
+    /// Switch the Quick Connect protocol tab. Host: `set_quick_connect_protocol`.
+    /// No optimistic protocol/field mutation: the Host projection is
+    /// authoritative.
+    QuickConnectProtocol {
+        protocol: String,
+    },
+    /// Edit one text field (view-local optimistic echo guarded by the Host
+    /// projection) or pick a choice option (Host authoritative). Host:
+    /// `update_quick_connect_field`.
+    QuickConnectField {
+        field_id: String,
+        value: String,
+    },
+    /// Serial-only "Refresh ports". Host: `refresh_quick_connect_serial_ports`.
+    RefreshQuickConnectSerialPorts,
+    /// Primary "Connect" button. Host: `submit_quick_connect_form`.
+    QuickConnectFormSubmit,
+    /// "Save as Session" button (before connecting). Host:
+    /// `save_quick_connect_as_session`.
+    QuickConnectSaveSession,
+    /// Local-only form focus move (keyboard / pointer); no Host call.
+    QuickConnectFocus {
+        focus: QuickConnectFocus,
+    },
     /// The Quick Connect target text changed (view-local typing). Host:
     /// `update_quick_connect_input`.
     QuickConnectInput {
@@ -1068,6 +1546,14 @@ pub enum ShellAction {
     // ---- Main shell menus / context menus (Host-backed or local) ----
     /// File > Save Active Session. Host: `save_active_session`.
     SaveActiveSession,
+    /// Connection toolbar > Save as Session. Host:
+    /// `save_active_connection_as_session`.
+    SaveActiveConnectionAsSession,
+    /// Connection toolbar > Character Encoding selection. Host:
+    /// `set_active_connection_encoding([id])`.
+    SetActiveConnectionEncoding {
+        id: String,
+    },
     /// Edit > Copy / terminal menu > Copy. The binary maps this to the
     /// existing `HostCommand::CopySelection` (copy + read clipboard text).
     CopyTerminalSelection,
@@ -1363,6 +1849,21 @@ impl ShellAction {
             ShellAction::QuickConnectSubmitTarget { target } => {
                 Some(call("handle_quick_connect", vec![target.clone()]))
             }
+            ShellAction::QuickConnectProtocol { protocol } => {
+                Some(call("set_quick_connect_protocol", vec![protocol.clone()]))
+            }
+            ShellAction::QuickConnectField { field_id, value } => Some(call(
+                "update_quick_connect_field",
+                vec![field_id.clone(), value.clone()],
+            )),
+            ShellAction::RefreshQuickConnectSerialPorts => {
+                Some(call("refresh_quick_connect_serial_ports", vec![]))
+            }
+            ShellAction::QuickConnectFormSubmit => Some(call("submit_quick_connect_form", vec![])),
+            ShellAction::QuickConnectSaveSession => {
+                Some(call("save_quick_connect_as_session", vec![]))
+            }
+            ShellAction::QuickConnectFocus { .. } => None,
             // Bool argument: `HostCall` only carries strings, so this is the
             // method + a string placeholder. The binary (`main.rs::
             // host_call_for_action`) MUST special-case `ConfirmCloseTabs` and
@@ -1385,6 +1886,12 @@ impl ShellAction {
             ShellAction::StartTunnel { id } => Some(call("start_tunnel", vec![id.clone()])),
             ShellAction::StopTunnel { id } => Some(call("stop_tunnel", vec![id.clone()])),
             ShellAction::SaveActiveSession => Some(call("save_active_session", vec![])),
+            ShellAction::SaveActiveConnectionAsSession => {
+                Some(call("save_active_connection_as_session", vec![]))
+            }
+            ShellAction::SetActiveConnectionEncoding { id } => {
+                Some(call("set_active_connection_encoding", vec![id.clone()]))
+            }
             ShellAction::SelectAllTerminal => Some(call("select_all_active_terminal", vec![])),
             ShellAction::ClearTerminal => Some(call("clear_active_terminal", vec![])),
             ShellAction::ClearScrollback => Some(call("clear_active_terminal_scrollback", vec![])),
@@ -1589,6 +2096,11 @@ pub struct ShellState {
     /// visibility flags are preserved and restored when focus mode ends.
     pub focus_mode: bool,
     pub quick_connect: QuickConnectState,
+    /// Host-projected connection-toolbar enablement + selected encoding.
+    pub connection_toolbar: ConnectionToolbarState,
+    /// Host-projected serial advanced strip (DTR / RTS / BREAK / HEX log and
+    /// HEX send). Hidden unless the focused tab is a connected serial terminal.
+    pub serial_advanced: SerialAdvancedState,
     /// Host-driven close-tab(s) confirmation modal (`close_tabs_confirm_*`).
     /// `visible == false` means no dialog; the Host projection is authoritative.
     pub close_tabs_confirm: CloseTabsConfirmState,
@@ -1650,9 +2162,8 @@ pub struct ShellState {
     /// Host-projected transfer queue for the Transfers dock
     /// (`transfer_rows` + `transfer_*` counts).
     pub transfers: TransfersView,
-    /// Host-projected Sessions Manager data: saved-session count, live
-    /// per-saved-session status rows (`saved_session_status_rows`) and the
-    /// last Connect All outcome summary (`connect_all_summary_text`).
+    /// Host-projected Sessions Manager data: saved-session count and live
+    /// per-saved-session status rows (`saved_session_status_rows`).
     pub sessions_manager: SessionsManagerView,
     /// Host-projected N9 Sync Input state: active / mode (`group` / `paused`)
     /// / target count / compatibility source / one-shot notice / menu gates
@@ -1729,6 +2240,8 @@ impl Default for ShellState {
             right_dock_visible: true,
             focus_mode: false,
             quick_connect: QuickConnectState::default(),
+            connection_toolbar: ConnectionToolbarState::default(),
+            serial_advanced: SerialAdvancedState::default(),
             close_tabs_confirm: CloseTabsConfirmState::default(),
             session_tree: Vec::new(),
             tunnels: TunnelsState::default(),
@@ -1875,11 +2388,10 @@ impl ShellState {
         }
         match self.active_tab() {
             None => WorkspaceContent::NoTabs,
-            Some(tab) => match tab.mode {
-                TabMode::New => WorkspaceContent::NewTab,
-                TabMode::Terminal => WorkspaceContent::Terminal {
-                    tab_id: tab.id.clone(),
-                },
+            // New-page tabs run a local shell under the Quick Connect layer:
+            // with the layer hidden the workspace always shows that terminal.
+            Some(tab) => WorkspaceContent::Terminal {
+                tab_id: tab.id.clone(),
             },
         }
     }
@@ -2035,19 +2547,96 @@ impl ShellState {
                 self.quick_connect.visible = true;
                 self.quick_connect.error = None;
                 let had_pending = self.quick_connect.pending_input.take().is_some();
-                changed || had_pending
+                let had_pending_field = self.quick_connect.has_pending_fields();
+                self.quick_connect.clear_pending_fields();
+                if !self.quick_connect.fields.is_empty() {
+                    self.quick_connect.normalize_focus();
+                }
+                changed || had_pending || had_pending_field
             }
             ShellAction::CloseQuickConnect => {
                 if !self.quick_connect.visible
                     && self.quick_connect.error.is_none()
                     && self.quick_connect.pending_input.is_none()
+                    && !self.quick_connect.has_pending_fields()
+                    && self.quick_connect.focus.is_none()
                 {
                     return false;
                 }
                 self.quick_connect.visible = false;
                 self.quick_connect.error = None;
                 self.quick_connect.pending_input = None;
+                self.quick_connect.clear_pending_fields();
+                self.quick_connect.focus = None;
+                self.quick_connect.caret = Caret::default();
                 true
+            }
+            ShellAction::QuickConnectProtocol { .. } => {
+                // Protocol switching is Host-owned; the field list, focus and
+                // pending echo are reconciled when the projection arrives.
+                self.quick_connect.clear_pending_fields();
+                false
+            }
+            ShellAction::QuickConnectField { field_id, value } => {
+                let Some(field) = self.quick_connect.field(field_id) else {
+                    return false;
+                };
+                if !field.is_text() {
+                    // Choice options wait for the Host projection; no
+                    // optimistic selection.
+                    return false;
+                }
+                let previous_value = field.value.clone();
+                let already_pending = self
+                    .quick_connect
+                    .pending_fields
+                    .get(field_id)
+                    .is_some_and(|pending| pending.value == *value);
+                if field.value == *value && already_pending {
+                    return false;
+                }
+                if let Some(field) = self.quick_connect.field_mut(field_id) {
+                    field.value = value.clone();
+                }
+                let entry = self
+                    .quick_connect
+                    .pending_fields
+                    .entry(field_id.clone())
+                    .or_insert_with(|| QuickConnectPendingField {
+                        value: value.clone(),
+                        stale: vec![previous_value.clone()],
+                        unconfirmed_echoes: 0,
+                    });
+                if entry.value != *value {
+                    if !entry.stale.contains(&entry.value) {
+                        entry.stale.push(entry.value.clone());
+                    }
+                    // Bound the history so a long fast-typing burst cannot grow
+                    // it without limit; the latest in-flight values are kept.
+                    if entry.stale.len() > 64 {
+                        entry.stale.remove(0);
+                    }
+                    entry.value = value.clone();
+                    entry.unconfirmed_echoes = 0;
+                }
+                self.quick_connect.clamp_caret();
+                true
+            }
+            ShellAction::QuickConnectFocus { focus } => {
+                let stops = self.quick_connect.focus_stops();
+                if !stops.contains(focus) || self.quick_connect.focus.as_ref() == Some(focus) {
+                    return false;
+                }
+                self.quick_connect.focus_stop(focus.clone());
+                true
+            }
+            ShellAction::QuickConnectFormSubmit
+            | ShellAction::QuickConnectSaveSession
+            | ShellAction::RefreshQuickConnectSerialPorts => {
+                // Host owns the outcome; drop the local echo guard so the
+                // response is accepted verbatim (same as legacy submit).
+                self.quick_connect.clear_pending_fields();
+                false
             }
             ShellAction::ClearQuickConnect => {
                 if self.quick_connect.input.is_empty() && self.quick_connect.error.is_none() {
@@ -2078,6 +2667,7 @@ impl ShellState {
                 // Drop the optimistic pending guard so that response is
                 // accepted verbatim; the input itself stays intact until then.
                 self.quick_connect.pending_input = None;
+                self.quick_connect.clear_pending_fields();
                 false
             }
             ShellAction::QuickConnectSubmitTarget { target } => {
@@ -2182,6 +2772,8 @@ impl ShellState {
             | ShellAction::StartTunnel { .. }
             | ShellAction::StopTunnel { .. }
             | ShellAction::SaveActiveSession
+            | ShellAction::SaveActiveConnectionAsSession
+            | ShellAction::SetActiveConnectionEncoding { .. }
             | ShellAction::CopyTerminalSelection
             | ShellAction::PasteClipboard
             | ShellAction::PasteBracketed
@@ -2265,6 +2857,7 @@ mod tests {
                 expanded,
                 selected: false,
                 icon_name: String::new(),
+                session_type: String::new(),
             }
         };
         let session_tree = vec![
@@ -2617,7 +3210,12 @@ mod tests {
         assert!(state.apply_local(&ShellAction::SelectTab {
             tab_id: "t4".to_owned()
         }));
-        assert_eq!(state.workspace_content(), WorkspaceContent::NewTab);
+        assert_eq!(
+            state.workspace_content(),
+            WorkspaceContent::Terminal {
+                tab_id: "t4".to_owned()
+            }
+        );
 
         assert!(state.apply_local(&ShellAction::OpenQuickConnect));
         assert_eq!(state.workspace_content(), WorkspaceContent::QuickConnect);
@@ -2634,7 +3232,12 @@ mod tests {
 
         assert!(state.apply_local(&ShellAction::CloseQuickConnect));
         assert!(!state.quick_connect.visible);
-        assert_eq!(state.workspace_content(), WorkspaceContent::NewTab);
+        assert_eq!(
+            state.workspace_content(),
+            WorkspaceContent::Terminal {
+                tab_id: "t4".to_owned()
+            }
+        );
     }
 
     #[test]
@@ -3499,5 +4102,495 @@ mod tests {
             ),
             crate::view::sftp_panel::SftpLayoutMode::Stacked
         );
+    }
+
+    #[test]
+    fn connection_toolbar_follows_host_flags_and_static_order() {
+        use ConnectionToolbarAction as A;
+        assert_eq!(
+            A::ALL,
+            [
+                A::NewConnection,
+                A::Disconnect,
+                A::Reconnect,
+                A::SaveSession,
+                A::Encoding,
+            ]
+        );
+        let state = ShellState::default();
+        assert_eq!(state.connection_toolbar.encoding_id, "utf-8");
+        assert!(A::NewConnection.enabled(&state));
+        assert!(!A::Disconnect.enabled(&state));
+        assert!(!A::Reconnect.enabled(&state));
+        assert!(!A::SaveSession.enabled(&state));
+        assert!(!A::Encoding.enabled(&state));
+        assert_eq!(
+            A::Disconnect.disabled_reason(&state),
+            "No active remote connection to disconnect."
+        );
+        assert_eq!(
+            A::Reconnect.disabled_reason(&state),
+            "The current connection cannot be reconnected."
+        );
+        assert_eq!(
+            A::SaveSession.disabled_reason(&state),
+            "Only manual connections can be saved."
+        );
+        assert_eq!(
+            A::Encoding.disabled_reason(&state),
+            "Character encoding is unavailable for the current connection."
+        );
+
+        // Every enabled flag is mirrored verbatim from the Host; no local
+        // guess turns one button on because another is on.
+        let mut host = state.clone();
+        host.connection_toolbar = ConnectionToolbarState {
+            disconnect_enabled: true,
+            reconnect_enabled: false,
+            save_session_enabled: true,
+            encoding_enabled: false,
+            encoding_id: "gbk".to_owned(),
+        };
+        assert!(A::Disconnect.enabled(&host));
+        assert!(!A::Reconnect.enabled(&host));
+        assert!(A::SaveSession.enabled(&host));
+        assert!(!A::Encoding.enabled(&host));
+        assert_eq!(host.connection_toolbar.encoding_id, "gbk");
+
+        // Local-shell surfaces get the local encoding reason.
+        let mut local = ShellState::default();
+        local.tabs = vec![TabItem::new("t-new", "New Tab", TabMode::New)];
+        local.active_tab = Some("t-new".to_owned());
+        assert_eq!(
+            A::Encoding.disabled_reason(&local),
+            "Local terminals do not use character encoding."
+        );
+        let mut fallback = ShellState::default();
+        let mut tab = TabItem::new("t-fb", "edge-01", TabMode::Terminal);
+        tab.local_shell_fallback = true;
+        tab.connected = false;
+        tab.connection_badge = "disconnected".to_owned();
+        fallback.tabs = vec![tab];
+        fallback.active_tab = Some("t-fb".to_owned());
+        assert_eq!(
+            A::Encoding.disabled_reason(&fallback),
+            "Local terminals do not use character encoding."
+        );
+    }
+
+    #[test]
+    fn quick_connect_form_actions_map_to_host_calls() {
+        let call = |action: ShellAction| action.suggested_host_call().unwrap();
+        let c = call(ShellAction::QuickConnectProtocol {
+            protocol: "telnet".to_owned(),
+        });
+        assert_eq!(
+            (c.method, c.args),
+            ("set_quick_connect_protocol", vec!["telnet".to_owned()])
+        );
+        let c = call(ShellAction::QuickConnectField {
+            field_id: "host".to_owned(),
+            value: "edge-01".to_owned(),
+        });
+        assert_eq!(
+            (c.method, c.args),
+            (
+                "update_quick_connect_field",
+                vec!["host".to_owned(), "edge-01".to_owned()]
+            )
+        );
+        assert_eq!(
+            call(ShellAction::RefreshQuickConnectSerialPorts).method,
+            "refresh_quick_connect_serial_ports"
+        );
+        assert_eq!(
+            call(ShellAction::QuickConnectFormSubmit).method,
+            "submit_quick_connect_form"
+        );
+        assert_eq!(
+            call(ShellAction::QuickConnectSaveSession).method,
+            "save_quick_connect_as_session"
+        );
+        assert_eq!(
+            call(ShellAction::SaveActiveConnectionAsSession).method,
+            "save_active_connection_as_session"
+        );
+        let c = call(ShellAction::SetActiveConnectionEncoding {
+            id: "gbk".to_owned(),
+        });
+        assert_eq!(
+            (c.method, c.args),
+            ("set_active_connection_encoding", vec!["gbk".to_owned()])
+        );
+        assert!(ShellAction::QuickConnectFocus {
+            focus: QuickConnectFocus::Submit
+        }
+        .suggested_host_call()
+        .is_none());
+    }
+
+    #[test]
+    fn quick_connect_text_fields_are_optimistic_and_choices_are_host_owned() {
+        let mut state = ShellState::default();
+        state.quick_connect.visible = true;
+        state.quick_connect.protocol = "ssh".to_owned();
+        state.quick_connect.fields = vec![
+            QuickConnectField {
+                id: "host".to_owned(),
+                label: "Host".to_owned(),
+                value: String::new(),
+                kind: "text".to_owned(),
+                placeholder: "example.com".to_owned(),
+                options: Vec::new(),
+            },
+            QuickConnectField {
+                id: "local_echo".to_owned(),
+                label: "Local echo".to_owned(),
+                value: "yes".to_owned(),
+                kind: "choice".to_owned(),
+                placeholder: String::new(),
+                options: vec![
+                    QuickConnectOption {
+                        id: "yes".to_owned(),
+                        label: "Yes".to_owned(),
+                    },
+                    QuickConnectOption {
+                        id: "no".to_owned(),
+                        label: "No".to_owned(),
+                    },
+                ],
+            },
+        ];
+        state.quick_connect.normalize_focus();
+        assert_eq!(
+            state.quick_connect.focus,
+            Some(QuickConnectFocus::Field("host".to_owned()))
+        );
+
+        // Protocol switch is not applied locally.
+        assert!(!state.apply_local(&ShellAction::QuickConnectProtocol {
+            protocol: "telnet".to_owned(),
+        }));
+        assert_eq!(state.quick_connect.protocol, "ssh");
+
+        // Choice selection waits for the Host projection.
+        assert!(!state.apply_local(&ShellAction::QuickConnectField {
+            field_id: "local_echo".to_owned(),
+            value: "no".to_owned(),
+        }));
+        assert_eq!(
+            state.quick_connect.field("local_echo").unwrap().value,
+            "yes"
+        );
+        assert!(!state.quick_connect.has_pending_fields());
+
+        // Text edit updates the local value immediately, guarded by a pending
+        // echo for that field only.
+        assert!(state.apply_local(&ShellAction::QuickConnectField {
+            field_id: "host".to_owned(),
+            value: "e".to_owned(),
+        }));
+        assert!(state.apply_local(&ShellAction::QuickConnectField {
+            field_id: "host".to_owned(),
+            value: "ed".to_owned(),
+        }));
+        assert_eq!(state.quick_connect.field("host").unwrap().value, "ed");
+        let pending = state.quick_connect.pending_fields.get("host").unwrap();
+        assert_eq!(pending.value, "ed");
+        assert!(pending.stale.contains(&"e".to_owned()));
+
+        // Stale echo ("e") must not roll the field back; matching echo confirms.
+        let stale = vec![
+            QuickConnectField {
+                id: "host".to_owned(),
+                label: "Host".to_owned(),
+                value: "e".to_owned(),
+                kind: "text".to_owned(),
+                placeholder: String::new(),
+                options: Vec::new(),
+            },
+            state.quick_connect.fields[1].clone(),
+        ];
+        let mut next = state.clone();
+        next.quick_connect
+            .merge_host_fields("ssh".to_owned(), stale, false);
+        assert_eq!(next.quick_connect.field("host").unwrap().value, "ed");
+        assert_eq!(
+            next.quick_connect
+                .pending_fields
+                .get("host")
+                .map(|pending| pending.value.as_str()),
+            Some("ed")
+        );
+        let confirmed = vec![
+            QuickConnectField {
+                id: "host".to_owned(),
+                value: "ed".to_owned(),
+                ..next.quick_connect.fields[0].clone()
+            },
+            next.quick_connect.fields[1].clone(),
+        ];
+        next.quick_connect
+            .merge_host_fields("ssh".to_owned(), confirmed, false);
+        assert_eq!(next.quick_connect.field("host").unwrap().value, "ed");
+        assert!(!next.quick_connect.has_pending_fields());
+
+        // Submit drops the echo guard so the Host outcome is accepted verbatim.
+        state.apply_local(&ShellAction::QuickConnectField {
+            field_id: "host".to_owned(),
+            value: "edge".to_owned(),
+        });
+        assert!(!state.apply_local(&ShellAction::QuickConnectFormSubmit));
+        assert!(!state.quick_connect.has_pending_fields());
+        assert!(!state.apply_local(&ShellAction::QuickConnectSaveSession));
+        assert!(!state.apply_local(&ShellAction::RefreshQuickConnectSerialPorts));
+    }
+
+    #[test]
+    fn quick_connect_pending_echo_guard_is_per_field_and_host_values_converge() {
+        fn field(id: &str, value: &str, kind: &str) -> QuickConnectField {
+            QuickConnectField {
+                id: id.to_owned(),
+                label: id.to_owned(),
+                value: value.to_owned(),
+                kind: kind.to_owned(),
+                placeholder: String::new(),
+                options: Vec::new(),
+            }
+        }
+        let mut state = ShellState::default();
+        state.quick_connect.visible = true;
+        state.quick_connect.protocol = "ssh".to_owned();
+        state.quick_connect.fields = vec![
+            field("host", "old.example", "text"),
+            field("port", "", "text"),
+            field("username", "", "text"),
+        ];
+        // Fast typing in two fields keeps one independent guard per field.
+        for (id, value) in [
+            ("host", "old.example2"),
+            ("port", "2"),
+            ("host", "old.example22"),
+            ("port", "22"),
+        ] {
+            assert!(state.apply_local(&ShellAction::QuickConnectField {
+                field_id: id.to_owned(),
+                value: value.to_owned(),
+            }));
+        }
+        assert_eq!(state.quick_connect.pending_fields.len(), 2);
+        assert_eq!(
+            state.quick_connect.field("host").unwrap().value,
+            "old.example22"
+        );
+        assert_eq!(state.quick_connect.field("port").unwrap().value, "22");
+
+        // Stale echoes for earlier in-flight values preserve the local text.
+        state.quick_connect.merge_host_fields(
+            "ssh".to_owned(),
+            vec![
+                field("host", "old.example2", "text"),
+                field("port", "2", "text"),
+                field("username", "", "text"),
+            ],
+            false,
+        );
+        assert_eq!(
+            state.quick_connect.field("host").unwrap().value,
+            "old.example22"
+        );
+        assert_eq!(state.quick_connect.field("port").unwrap().value, "22");
+
+        // A Host-authored clear (a value not in that field's sent history)
+        // wins immediately and drops only that field's guard.
+        state.quick_connect.merge_host_fields(
+            "ssh".to_owned(),
+            vec![
+                field("host", "", "text"),
+                field("port", "2", "text"),
+                field("username", "", "text"),
+            ],
+            false,
+        );
+        assert_eq!(state.quick_connect.field("host").unwrap().value, "");
+        assert!(!state.quick_connect.pending_fields.contains_key("host"));
+        assert_eq!(state.quick_connect.field("port").unwrap().value, "22");
+
+        // Host normalisation (not an earlier value) is also authoritative.
+        assert!(state.apply_local(&ShellAction::QuickConnectField {
+            field_id: "username".to_owned(),
+            value: "alice ".to_owned(),
+        }));
+        state.quick_connect.merge_host_fields(
+            "ssh".to_owned(),
+            vec![
+                field("host", "", "text"),
+                field("port", "22", "text"),
+                field("username", "alice", "text"),
+            ],
+            false,
+        );
+        assert_eq!(
+            state.quick_connect.field("username").unwrap().value,
+            "alice"
+        );
+        assert!(!state.quick_connect.pending_fields.contains_key("username"));
+        assert_eq!(state.quick_connect.field("port").unwrap().value, "22");
+        assert!(state.quick_connect.pending_fields.contains_key("port"));
+        state.quick_connect.clear_pending_fields();
+
+        // Even an ambiguous Host clear (same value as the initial empty field,
+        // i.e. present in the stale history) converges after the bounded
+        // tolerance instead of permanently overriding the Host.
+        let mut converging = ShellState::default();
+        converging.quick_connect.visible = true;
+        converging.quick_connect.fields = vec![field("host", "", "text")];
+        assert!(converging.apply_local(&ShellAction::QuickConnectField {
+            field_id: "host".to_owned(),
+            value: "typed".to_owned(),
+        }));
+        for _ in 0..QUICK_CONNECT_STALE_ECHO_LIMIT {
+            converging.quick_connect.merge_host_fields(
+                "ssh".to_owned(),
+                vec![field("host", "", "text")],
+                false,
+            );
+            assert_eq!(
+                converging.quick_connect.field("host").unwrap().value,
+                "typed"
+            );
+        }
+        converging.quick_connect.merge_host_fields(
+            "ssh".to_owned(),
+            vec![field("host", "", "text")],
+            false,
+        );
+        assert_eq!(converging.quick_connect.field("host").unwrap().value, "");
+        assert!(!converging.quick_connect.has_pending_fields());
+
+        // Submit / save / refresh and protocol switches drop every guard.
+        for action in [
+            ShellAction::QuickConnectFormSubmit,
+            ShellAction::QuickConnectSaveSession,
+            ShellAction::RefreshQuickConnectSerialPorts,
+            ShellAction::QuickConnectProtocol {
+                protocol: "telnet".to_owned(),
+            },
+        ] {
+            assert!(state.apply_local(&ShellAction::QuickConnectField {
+                field_id: "username".to_owned(),
+                value: "alice".to_owned(),
+            }));
+            assert!(state.quick_connect.has_pending_fields());
+            state.apply_local(&action);
+            assert!(!state.quick_connect.has_pending_fields());
+        }
+        // Forced Host values (overlay/tab/protocol change or Host error)
+        // replace the optimistic text and clear the guard.
+        assert!(state.apply_local(&ShellAction::QuickConnectField {
+            field_id: "username".to_owned(),
+            value: "bob".to_owned(),
+        }));
+        state.quick_connect.merge_host_fields(
+            "ssh".to_owned(),
+            vec![
+                field("host", "", "text"),
+                field("port", "22", "text"),
+                field("username", "host-value", "text"),
+            ],
+            true,
+        );
+        assert_eq!(
+            state.quick_connect.field("username").unwrap().value,
+            "host-value"
+        );
+        assert!(!state.quick_connect.has_pending_fields());
+    }
+
+    #[test]
+    fn quick_connect_focus_order_wraps_and_serial_adds_refresh() {
+        let mut state = ShellState::default();
+        state.quick_connect.visible = true;
+        state.quick_connect.protocol = "telnet".to_owned();
+        state.quick_connect.fields = vec![
+            QuickConnectField {
+                id: "host".to_owned(),
+                value: "h".to_owned(),
+                kind: "text".to_owned(),
+                ..QuickConnectField::default()
+            },
+            QuickConnectField {
+                id: "local_echo".to_owned(),
+                value: "yes".to_owned(),
+                kind: "choice".to_owned(),
+                options: vec![QuickConnectOption {
+                    id: "yes".to_owned(),
+                    label: "Yes".to_owned(),
+                }],
+                ..QuickConnectField::default()
+            },
+        ];
+        state.quick_connect.normalize_focus();
+        assert_eq!(
+            state.quick_connect.focus,
+            Some(QuickConnectFocus::Field("host".to_owned()))
+        );
+        let expected = vec![
+            QuickConnectFocus::Protocol("ssh".to_owned()),
+            QuickConnectFocus::Protocol("telnet".to_owned()),
+            QuickConnectFocus::Protocol("serial".to_owned()),
+            QuickConnectFocus::Field("host".to_owned()),
+            QuickConnectFocus::Field("local_echo".to_owned()),
+            QuickConnectFocus::Submit,
+            QuickConnectFocus::SaveAsSession,
+            QuickConnectFocus::Dismiss,
+        ];
+        assert_eq!(state.quick_connect.focus_stops(), expected);
+        // Tab steps forward from the default text field through the form and
+        // wraps back to SSH.
+        let mut focus = state.quick_connect.focus.clone();
+        let mut visited = vec![focus.clone().unwrap()];
+        for _ in 1..expected.len() {
+            state.quick_connect.focus_step(true);
+            focus = state.quick_connect.focus.clone();
+            visited.push(focus.clone().unwrap());
+        }
+        let mut ordered = expected.clone();
+        ordered.rotate_left(3); // starts at Field("host")
+        assert_eq!(visited, ordered);
+        state.quick_connect.focus_step(true);
+        assert_eq!(
+            state.quick_connect.focus,
+            Some(QuickConnectFocus::Field("host".to_owned()))
+        );
+        // Serial adds the refresh-ports stop before the action buttons.
+        state.quick_connect.protocol = "serial".to_owned();
+        state.quick_connect.fields.clear();
+        let serial = state.quick_connect.focus_stops();
+        let refresh = serial
+            .iter()
+            .position(|stop| *stop == QuickConnectFocus::RefreshSerialPorts)
+            .expect("serial refresh stop");
+        assert_eq!(serial[refresh + 1], QuickConnectFocus::Submit);
+        // Invalid stop cannot be focused through the local action.
+        assert!(!state.apply_local(&ShellAction::QuickConnectFocus {
+            focus: QuickConnectFocus::Field("missing".to_owned()),
+        }));
+    }
+
+    #[test]
+    fn tab_local_shell_fallback_maps_disconnected_badge() {
+        let tab = TabItem::new("t-fb", "edge-01", TabMode::Terminal);
+        assert!(!tab.local_shell_fallback);
+        assert_eq!(tab.connection_badge, "");
+        let mut tab = tab;
+        tab.local_shell_fallback = true;
+        tab.connection_badge = "disconnected".to_owned();
+        tab.connected = false;
+        assert!(tab.local_shell_fallback);
+        assert_eq!(tab.connection_badge, "disconnected");
+        // The Host title/custom title is kept verbatim; fallback state does not
+        // rewrite it.
+        assert_eq!(tab.title, "edge-01");
     }
 }

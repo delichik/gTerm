@@ -82,8 +82,26 @@ fn reconnecting_keeps_the_terminal_screen_cursor_and_viewport() {
     assert!(text_before.contains("test-shell received input: line 0"));
     assert!(text_before.contains("test-shell received input: line 23"));
 
+    // New rule: reconnecting a live tab never replaces it; it opens a new tab.
+    // Disconnect first so the tab falls back to a local shell in place (old
+    // screen, viewport and selection kept), then reconnect replaces that local
+    // shell with the new remote shell and still keeps the old screen.
+    runtime
+        .disconnect_active_session()
+        .expect("disconnect into fallback local shell");
+    let fallback_key = runtime.active_session_key().expect("fallback session");
+    assert!(
+        runtime.sessions[&fallback_key].is_local(),
+        "disconnect falls back to a local shell in the same tab"
+    );
+    assert_eq!(runtime.tabs.len(), 1, "fallback stays in the same tab");
     runtime.reconnect_active_session().expect("reconnect");
-
+    let session_key = runtime.active_session_key().expect("reconnected session");
+    assert!(
+        !runtime.sessions[&session_key].is_local(),
+        "reconnect replaces the fallback local shell with the remote shell"
+    );
+    assert_eq!(runtime.tabs.len(), 1, "reconnect reuses the fallback tab");
     let session = runtime.sessions.get(&session_key).expect("session");
     assert_eq!(session.terminal_grid.columns, columns_before);
     assert_eq!(session.terminal_grid.rows, rows_before);

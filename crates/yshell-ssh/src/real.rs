@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use ssh2::{Channel, KeyboardInteractivePrompt, MethodType, Session};
 
 use crate::{
+    algorithms::{apply_algorithm_preferences, SshAlgorithmCategory, SshAlgorithmPolicy},
     auth::{
         AuthAttempt, AuthAttemptKind, AuthMethods, AuthProblemKind, KeyboardInteractiveChallenge,
         KeyboardInteractivePrompter, KeyboardInteractiveResponse, Prompt, ScriptedPrompter,
@@ -64,56 +65,34 @@ fn notify_connection_stage(stage: RealConnectionStage) {
     });
 }
 
-/// Prefer modern KEX algorithms so libssh2 does not lead with DH-GEX and fail
-/// with `Session(-5) Unable to exchange encryption keys` against hosts that
-/// reject or mishandle that path (notably OpenSSH >= 10 defaults).
+/// Compatibility wrapper that applies the modern default [`SshAlgorithmPolicy`]
+/// (all five categories, including KEX) to `session` before the handshake.
 ///
-/// On Windows this only helps when libssh2 is built with OpenSSL
-/// (`ssh2` features `vendored-openssl` + `openssl-on-win32`); the WinCNG
-/// backend cannot offer curve25519/ECDH at all.
-///
-/// Unsupported names are ignored by libssh2; if a whole preference string is
-/// unsupported we try a shorter list. Keep `ext-info-c` /
-/// `kex-strict-c-v00@openssh.com` out of these strings — libssh2 1.11.1+
+/// It uses the same strict [`apply_algorithm_preferences`] path as real
+/// connections: no shorter preference list is ever tried and no libssh2 default
+/// is substituted by this function. Keep `ext-info-c` /
+/// `kex-strict-c-v00@openssh.com` out of the allowlist — libssh2 1.11.1+
 /// re-appends them inside `method_pref`.
-/// Applies the preferred KEX method list to a session before the handshake.
 ///
-/// The native terminal path does this to avoid DH-GEX-first handshake failures
-/// (libssh2 "Session(-5)"). The SFTP backend opens its own connection for
-/// transfer jobs, so it needs the same treatment — otherwise every upload /
-/// download / delete job fails on servers that require modern KEX, while
-/// browsing (which reuses the terminal's transport) keeps working.
+/// The original `-> ()` signature is kept for existing callers. On failure the
+/// error is logged and the caller should abort before `handshake`; new code
+/// should call [`apply_algorithm_preferences`] with
+/// `SshConnectionConfig::algorithms` directly and propagate the error.
 pub fn apply_preferred_kex_methods(session: &Session) {
-    const PREFS: &[&str] = &[
-        "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group14-sha256,diffie-hellman-group-exchange-sha256",
-        "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,diffie-hellman-group14-sha256",
-        "curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group14-sha256",
-        "curve25519-sha256,curve25519-sha256@libssh.org",
-    ];
-    for prefs in PREFS {
-        match session.method_pref(MethodType::Kex, prefs) {
-            Ok(()) => {
-                tracing::debug!(
-                    target: "yshell::ssh",
-                    prefs,
-                    "applied preferred SSH KEX method list before handshake"
-                );
-                return;
-            }
-            Err(error) => {
-                tracing::debug!(
-                    target: "yshell::ssh",
-                    prefs,
-                    %error,
-                    "preferred KEX list rejected by libssh2; trying a shorter list"
-                );
-            }
-        }
+    let policy = SshAlgorithmPolicy::default();
+    match apply_algorithm_preferences(session, &policy) {
+        Ok(()) => tracing::debug!(
+            target: "yshell::ssh",
+            "applied the default ordered SSH algorithm allowlists before handshake"
+        ),
+        Err(error) => tracing::error!(
+            target: "yshell::ssh",
+            kind = ?error.kind,
+            error = %error.message,
+            "failed to apply the default SSH algorithm allowlists before handshake; \
+             no shorter fallback list will be applied"
+        ),
     }
-    tracing::warn!(
-        target: "yshell::ssh",
-        "could not set preferred KEX methods; handshake will use libssh2 defaults"
-    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +119,8 @@ pub struct RealConnectionPlan {
     pub tunnels: Vec<TunnelConfig>,
     pub pty: PtyConfig,
     pub connect_timeout: Duration,
+    /// Ordered algorithm allowlists captured from the connection config.
+    pub algorithms: SshAlgorithmPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +266,7 @@ impl RealSshAdapter {
             tunnels: config.tunnels.clone(),
             pty: config.pty.clone(),
             connect_timeout: config.connect_timeout,
+            algorithms: config.algorithms.clone(),
         })
     }
 
@@ -2225,6 +2207,32 @@ fn log_native_negotiation(
     );
 }
 
+/// Formats the configured allowlists for handshake diagnostics.
+fn describe_configured_algorithm_allowlists(policy: &SshAlgorithmPolicy) -> String {
+    SshAlgorithmCategory::ALL
+        .iter()
+        .map(|category| {
+            format!(
+                "{}={}",
+                category.label(),
+                policy.preference_string(*category)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Whether a libssh2 handshake error is an algorithm negotiation/exchange
+/// failure: -5 `LIBSSH2_ERROR_KEX_FAILURE`, -8
+/// `LIBSSH2_ERROR_KEY_EXCHANGE_FAILURE`, -33 `LIBSSH2_ERROR_METHOD_NOT_SUPPORTED`.
+///
+/// libssh2 does not expose the server's KEXINIT offer lists on failure, so this
+/// only classifies the client-side error code; it never claims to know which
+/// algorithms the server offered.
+fn is_algorithm_negotiation_error(error: &ssh2::Error) -> bool {
+    matches!(error.code(), ssh2::ErrorCode::Session(-5 | -8 | -33))
+}
+
 /// TCP connect + SSH handshake + host key verification + auth-method discovery.
 fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Session> {
     // Compatibility context first: which server, which auth method, which host
@@ -2315,8 +2323,27 @@ fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Se
     })?;
     session.set_tcp_stream(stream);
     session.set_timeout(session_timeout_ms(attempt.plan.connect_timeout));
-    // Prefer modern KEX before handshake to avoid DH-GEX-first Session(-5) failures.
-    apply_preferred_kex_methods(&session);
+    // Apply the per-connection allowlists strictly before any handshake bytes
+    // are exchanged. Failure must abort the connection; never retry a shorter
+    // list or fall back to libssh2's own defaults.
+    if let Err(error) = apply_algorithm_preferences(&session, &attempt.plan.algorithms) {
+        tracing::warn!(
+            target: "yshell::ssh",
+            server = %format!("{}:{}", attempt.plan.host, attempt.plan.port),
+            kind = ?error.kind,
+            error = %error.message,
+            "refusing to start SSH handshake because the configured algorithm allowlist could not be applied"
+        );
+        return Err(native_stage_error(
+            attempt,
+            RealConnectionStage::SshHandshake,
+            error.kind,
+            format!(
+                "failed to apply the configured SSH algorithm allowlist before handshake: {}",
+                error.message
+            ),
+        ));
+    }
     if let Err(error) = session.handshake() {
         let auth_banner = session.banner().unwrap_or("");
         // Record what the server said and what we support: an algorithm
@@ -2330,12 +2357,29 @@ fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Se
             error = %error,
             client_kex = ?session.supported_algs(MethodType::Kex).ok(),
             client_host_key = ?session.supported_algs(MethodType::HostKey).ok(),
+            configured_kex = %attempt.plan.algorithms.preference_string(SshAlgorithmCategory::Kex),
+            configured_host_key = %attempt.plan.algorithms.preference_string(SshAlgorithmCategory::HostKey),
+            configured_cipher = %attempt.plan.algorithms.preference_string(SshAlgorithmCategory::Cipher),
+            configured_mac = %attempt.plan.algorithms.preference_string(SshAlgorithmCategory::Mac),
+            configured_compression = %attempt.plan.algorithms.preference_string(SshAlgorithmCategory::Compression),
             elapsed_ms = attempt.started_at.elapsed().as_millis(),
             "ssh handshake failed"
         );
         let message = match server_version.as_deref() {
             Some(version) => format!("SSH handshake failed: {error} (server: {version})"),
             None => format!("SSH handshake failed: {error}"),
+        };
+        let configured_allowlists =
+            describe_configured_algorithm_allowlists(&attempt.plan.algorithms);
+        // We can classify the client-side libssh2 error code, but libssh2 does
+        // not expose the server's offer lists on failure: never pretend we
+        // know which side lacked a match. No fallback algorithms are tried.
+        let message = if is_algorithm_negotiation_error(&error) {
+            format!(
+                "{message}. SSH algorithm negotiation failed with the configured allowlist ({configured_allowlists}); no fallback algorithms were attempted"
+            )
+        } else {
+            format!("{message}. Configured SSH algorithm allowlist: {configured_allowlists}")
         };
         return Err(native_stage_error(
             attempt,
@@ -2806,11 +2850,44 @@ mod tests {
 
     use super::{
         classify_native_auth_problem, describe_challenges, describe_channel_read_failure,
-        drain_read_stream_raw, native_host_key_problem, native_stage_error, session_timeout_ms,
-        should_send_keepalive, ssh2_error_code, strategy_from_attempt, RealAuthStrategy,
-        RealConnectionAttempt, RealConnectionStage, RealSshAdapter, RealTransportActionOutcome,
-        MAX_DRAIN_BYTES_PER_POLL, NATIVE_SSH_DISCONNECT_TIMEOUT,
+        describe_configured_algorithm_allowlists, drain_read_stream_raw,
+        is_algorithm_negotiation_error, native_host_key_problem, native_stage_error,
+        session_timeout_ms, should_send_keepalive, ssh2_error_code, strategy_from_attempt,
+        RealAuthStrategy, RealConnectionAttempt, RealConnectionStage, RealSshAdapter,
+        RealTransportActionOutcome, MAX_DRAIN_BYTES_PER_POLL, NATIVE_SSH_DISCONNECT_TIMEOUT,
     };
+
+    #[test]
+    fn handshake_diagnostics_name_the_configured_allowlists() {
+        let policy = crate::algorithms::SshAlgorithmPolicy::default();
+        let described = describe_configured_algorithm_allowlists(&policy);
+        for category in crate::algorithms::SshAlgorithmCategory::ALL {
+            assert!(described.contains(&format!(
+                "{}={}",
+                category.label(),
+                policy.preference_string(category)
+            )));
+        }
+        assert!(described.contains("KEX=curve25519-sha256"));
+        assert!(described.contains("Compression=none"));
+
+        assert!(is_algorithm_negotiation_error(&ssh2::Error::new(
+            ssh2::ErrorCode::Session(-5),
+            "kex failure"
+        )));
+        assert!(is_algorithm_negotiation_error(&ssh2::Error::new(
+            ssh2::ErrorCode::Session(-8),
+            "key exchange failure"
+        )));
+        assert!(is_algorithm_negotiation_error(&ssh2::Error::new(
+            ssh2::ErrorCode::Session(-33),
+            "method not supported"
+        )));
+        assert!(!is_algorithm_negotiation_error(&ssh2::Error::new(
+            ssh2::ErrorCode::Session(-9),
+            "timeout"
+        )));
+    }
 
     #[test]
     fn real_backend_open_shell_reports_handshake_failure_for_non_ssh_listener() {

@@ -38,7 +38,7 @@ use gpui::{
 
 use super::i18n;
 use super::menu::{MenuItem, TopMenu};
-use super::state::{DockPanel, DockSlot, ShellState};
+use super::state::{ConnectionToolbarAction, DockPanel, DockSlot, ShellState};
 use super::sync_input;
 use super::theme::Theme;
 
@@ -480,18 +480,21 @@ pub fn menu_row_a11y(
 
 /// One stop of the shell-chrome roving-focus ring.
 ///
-/// Order is the visual order: six top-level menu titles; every open tab and
-/// the `+` new-tab button — or, while a real split replaces the single strip,
-/// every leaf's own tabs and its per-leaf `+`; the five tool-stripe buttons
-/// (left stripe top→bottom→corner, then right stripe); and finally the
-/// status-bar Sync Input chip when it is rendered. The ring deliberately
-/// excludes the terminal, the dock panels (they keep their own focus owner),
-/// dialogs (they own Tab/Shift+Tab locally) and Quick Connect / popups (they
-/// are modal).
+/// Order is the visual order: six top-level menu titles; every enabled
+/// connection-toolbar button (New Connection, Disconnect, Reconnect, Save as
+/// Session, Character Encoding); every open tab and the `+` new-tab button —
+/// or, while a real split replaces the single strip, every leaf's own tabs and
+/// its per-leaf `+`; the five tool-stripe buttons (left stripe
+/// top→bottom→corner, then right stripe); and finally the status-bar chips
+/// when rendered. The ring deliberately excludes the terminal, the dock panels
+/// (they keep their own focus owner), dialogs (they own Tab/Shift+Tab locally)
+/// and Quick Connect / popups (they are modal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChromeStop {
     /// Top-level menu title (`File`..`Help`).
     TopMenu(TopMenu),
+    /// One enabled connection-toolbar button (fixed order).
+    Toolbar(ConnectionToolbarAction),
     /// One open tab, addressed by its stable Host tab id.
     Tab { id: String },
     /// The `+` new-tab button at the end of the tab strip.
@@ -520,14 +523,16 @@ pub enum ChromeStop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromeRegion {
     MenuBar,
+    Toolbar,
     TabStrip,
     ToolStripe,
     StatusBar,
 }
 
 /// Regions in F6 order (before the optional dock and the terminal).
-pub const CHROME_REGIONS: [ChromeRegion; 4] = [
+pub const CHROME_REGIONS: [ChromeRegion; 5] = [
     ChromeRegion::MenuBar,
+    ChromeRegion::Toolbar,
     ChromeRegion::TabStrip,
     ChromeRegion::ToolStripe,
     ChromeRegion::StatusBar,
@@ -537,6 +542,7 @@ impl ChromeStop {
     pub fn region(&self) -> ChromeRegion {
         match self {
             ChromeStop::TopMenu(_) => ChromeRegion::MenuBar,
+            ChromeStop::Toolbar(_) => ChromeRegion::Toolbar,
             ChromeStop::Tab { .. }
             | ChromeStop::NewTab
             | ChromeStop::SplitTab { .. }
@@ -568,6 +574,14 @@ fn stripe_order(slot: DockSlot) -> u8 {
 /// the ring (Ctrl+Tab / Ctrl+Shift+Tab still cycle tabs there).
 pub fn chrome_stops(state: &ShellState) -> Vec<ChromeStop> {
     let mut stops: Vec<ChromeStop> = TopMenu::ALL.into_iter().map(ChromeStop::TopMenu).collect();
+    // Connection toolbar: all five buttons stay in the focus ring in their
+    // fixed visual order. A disabled button is still rendered with its reason
+    // tooltip/description and its focus ring; Enter/Space is a no-op there.
+    stops.extend(
+        ConnectionToolbarAction::ALL
+            .into_iter()
+            .map(ChromeStop::Toolbar),
+    );
     if state.split.is_split() {
         // A real split replaces the single strip with one strip per leaf.
         for leaf in &state.split.leaves {
@@ -1098,13 +1112,13 @@ mod tests {
     fn item_tooltips_use_the_same_hint_as_the_footer_and_append_wired_shortcuts() {
         let state = ShellState::default();
         let file = super::super::menu::build_top_menu(TopMenu::File, &state);
-        let quick = file
+        let save = file
             .iter()
-            .find(|item| item.label == "Quick Connect")
+            .find(|item| item.label == "Save Active Session")
             .unwrap();
-        let tip = item_tooltip(quick).unwrap();
-        assert!(tip.contains(&i18n::t(quick.hint)));
-        assert!(tip.ends_with("(Ctrl+O)"));
+        let tip = item_tooltip(save).unwrap();
+        assert!(tip.contains(&i18n::t(save.hint)));
+        assert!(tip.ends_with("(Ctrl+S)"));
 
         let disabled = super::super::menu::build_top_menu(TopMenu::Edit, &state)
             .into_iter()
@@ -1117,7 +1131,7 @@ mod tests {
         let separator = file.iter().find(|item| item.separator).unwrap();
         assert!(item_tooltip(separator).is_none());
 
-        let mut hintless = quick.clone();
+        let mut hintless = save.clone();
         hintless.hint = "";
         assert!(item_tooltip(&hintless).is_none());
     }
@@ -1196,12 +1210,10 @@ mod tests {
             let index = items.iter().position(|item| item.label == label).unwrap();
             mnemonics[index]
         };
-        // "New Session..." -> N, "Sessions..." -> S, "Quick Connect" -> Q,
-        // "Save Active Session" falls back from S to A, "Settings..." to E,
-        // "Quit" to U.
+        // "New Session..." -> N, "Sessions..." -> S, "Save Active Session"
+        // falls back from S to A, "Settings..." to E, "Quit" to U.
         assert_eq!(key_for("New Session..."), Some('N'));
         assert_eq!(key_for("Sessions..."), Some('S'));
-        assert_eq!(key_for("Quick Connect"), Some('Q'));
         assert_eq!(key_for("Save Active Session"), Some('A'));
         assert_eq!(key_for("Settings..."), Some('E'));
         assert_eq!(key_for("Quit"), Some('U'));
@@ -1290,11 +1302,9 @@ mod tests {
         );
         // Plain letters activate rows in the open popup.
         assert_eq!(
-            popup_mnemonic_command(&file, "q", Some("q"), false, false, false, false),
+            popup_mnemonic_command(&file, "u", Some("u"), false, false, false, false),
             Some(MenuMnemonicCommand::ActivateItem(
-                file.iter()
-                    .position(|item| item.label == "Quick Connect")
-                    .unwrap()
+                file.iter().position(|item| item.label == "Quit").unwrap()
             ))
         );
     }
@@ -1370,22 +1380,22 @@ mod tests {
     fn menu_row_a11y_exposes_roles_labels_hints_and_check_state() {
         let state = ShellState::default();
         let file = super::super::menu::build_top_menu(TopMenu::File, &state);
-        let quick = file
+        let new_local = file
             .iter()
-            .position(|item| item.label == "Quick Connect")
+            .position(|item| item.label == "New Local Terminal")
             .unwrap();
-        let row = menu_row_a11y(&file[quick], quick, quick, &file).unwrap();
+        let row = menu_row_a11y(&file[new_local], new_local, new_local, &file).unwrap();
         assert_eq!(row.role, Role::MenuItem);
-        assert_eq!(row.label.as_ref(), i18n::t("Quick Connect"));
-        assert_eq!(row.key_shortcut.as_deref(), Some("Ctrl+O"));
-        assert!(row.description.as_ref().unwrap().contains("Ctrl+O"));
+        assert_eq!(row.label.as_ref(), i18n::t("New Local Terminal"));
+        assert_eq!(row.key_shortcut.as_deref(), Some("Ctrl+Shift+T"));
+        assert!(row.description.as_ref().unwrap().contains("Ctrl+Shift+T"));
         assert!(row.selected);
         assert_eq!(row.toggled, None);
 
         // Every non-separator row is exposed with a role + label; separators
         // stay out of the accessibility tree.
         for (index, item) in file.iter().enumerate() {
-            let row = menu_row_a11y(item, index, quick, &file);
+            let row = menu_row_a11y(item, index, new_local, &file);
             match row {
                 Some(row) => assert_eq!(row.label.as_ref(), item.localized_label()),
                 None => assert!(item.separator),
@@ -1548,8 +1558,9 @@ mod tests {
 
     #[test]
     fn chrome_stops_follow_the_rendered_visual_order() {
-        // Default (no tabs, stripes visible): six menu titles, the new-tab
-        // button, then the five stripe buttons in left→right visual order.
+        // Default (no tabs, stripes visible): six menu titles, all five
+        // connection-toolbar buttons (disabled ones remain focusable), the
+        // new-tab button, then the five stripe buttons in left→right order.
         let state = ShellState::default();
         let stops = chrome_stops(&state);
         assert_eq!(
@@ -1557,9 +1568,13 @@ mod tests {
             &TopMenu::ALL.map(ChromeStop::TopMenu),
             "menu titles come first in menu-bar order"
         );
-        assert_eq!(stops[6], ChromeStop::NewTab);
-        assert_eq!(stops.len(), 12);
-        let stripe_stops: Vec<ChromeStop> = stops[7..].to_vec();
+        assert_eq!(
+            &stops[6..11],
+            &ConnectionToolbarAction::ALL.map(ChromeStop::Toolbar)
+        );
+        assert_eq!(stops[11], ChromeStop::NewTab);
+        assert_eq!(stops.len(), 17);
+        let stripe_stops: Vec<ChromeStop> = stops[12..].to_vec();
         // Left stripe: Sessions (LeftTop) then the SFTP corner (BottomLeft);
         // right stripe: Tunnels (RightTop), Quick Commands (RightBottom), then
         // the Transfers corner (BottomRight).
@@ -1573,13 +1588,21 @@ mod tests {
                 ChromeStop::Stripe(DockPanel::Transfers),
             ]
         );
-        // Every tab sits between the menu titles and the new-tab button, in
+        // Every tab sits between the toolbar and the new-tab button, in
         // tab-strip order.
         let with_tabs = chrome_stops(&state_with_tabs());
-        assert_eq!(with_tabs[6], ChromeStop::Tab { id: "tab-a".into() });
-        assert_eq!(with_tabs[7], ChromeStop::Tab { id: "tab-b".into() });
-        assert_eq!(with_tabs[8], ChromeStop::NewTab);
-        assert_eq!(with_tabs.len(), 14);
+        assert_eq!(
+            with_tabs[6],
+            ChromeStop::Toolbar(ConnectionToolbarAction::NewConnection)
+        );
+        assert_eq!(
+            &with_tabs[6..11],
+            &ConnectionToolbarAction::ALL.map(ChromeStop::Toolbar)
+        );
+        assert_eq!(with_tabs[11], ChromeStop::Tab { id: "tab-a".into() });
+        assert_eq!(with_tabs[12], ChromeStop::Tab { id: "tab-b".into() });
+        assert_eq!(with_tabs[13], ChromeStop::NewTab);
+        assert_eq!(with_tabs.len(), 19);
     }
 
     #[test]
@@ -1592,7 +1615,7 @@ mod tests {
         assert!(stops
             .iter()
             .all(|stop| !matches!(stop, ChromeStop::Stripe(_))));
-        assert_eq!(stops.len(), 6 + 2 + 1);
+        assert_eq!(stops.len(), 6 + 5 + 2 + 1);
 
         // A real split replaces the single tab strip with per-leaf strips:
         // no single-strip tab/`+` stops survive; instead every leaf's own tabs
@@ -1601,7 +1624,7 @@ mod tests {
         split_state.split.active = true;
         split_state.split.leaves = vec![Default::default(), Default::default()];
         let stops = chrome_stops(&split_state);
-        assert_eq!(stops.len(), 6 + 2 + 5);
+        assert_eq!(stops.len(), 6 + 5 + 2 + 5);
         assert!(stops
             .iter()
             .all(|stop| !matches!(stop, ChromeStop::Tab { .. } | ChromeStop::NewTab)));
@@ -1609,6 +1632,47 @@ mod tests {
             .iter()
             .all(|stop| matches!(stop, ChromeStop::SplitNewTab { .. })
                 || stop.region() != ChromeRegion::TabStrip));
+    }
+
+    #[test]
+    fn connection_toolbar_stops_keep_all_five_in_fixed_order() {
+        // Every rendered toolbar button stays in the ring, including disabled
+        // ones (they expose their reason via aria/tooltip and Enter is a no-op).
+        let mut state = ShellState::default();
+        let toolbar = |state: &ShellState| -> Vec<ChromeStop> {
+            chrome_stops(state)
+                .into_iter()
+                .filter(|stop| matches!(stop, ChromeStop::Toolbar(_)))
+                .collect()
+        };
+        let all_stops = ConnectionToolbarAction::ALL
+            .map(ChromeStop::Toolbar)
+            .to_vec();
+        assert_eq!(toolbar(&state), all_stops);
+        state.connection_toolbar.disconnect_enabled = true;
+        state.connection_toolbar.reconnect_enabled = true;
+        state.connection_toolbar.save_session_enabled = true;
+        state.connection_toolbar.encoding_enabled = true;
+        assert_eq!(toolbar(&state), all_stops);
+        assert_eq!(
+            ChromeStop::Toolbar(ConnectionToolbarAction::Encoding).region(),
+            ChromeRegion::Toolbar
+        );
+        // F6 order: menu bar → toolbar → tab strip; from the last toolbar stop
+        // forward continues into the tab strip (NewTab when there are no tabs).
+        let stops = chrome_stops(&state);
+        assert_eq!(
+            chrome_region_step(&stops, Some(ChromeRegion::MenuBar), 1),
+            Some(ChromeStop::Toolbar(ConnectionToolbarAction::NewConnection))
+        );
+        assert_eq!(
+            chrome_region_step(&stops, Some(ChromeRegion::Toolbar), 1),
+            Some(ChromeStop::NewTab)
+        );
+        assert_eq!(
+            chrome_region_step(&stops, Some(ChromeRegion::TabStrip), -1),
+            Some(ChromeStop::Toolbar(ConnectionToolbarAction::NewConnection))
+        );
     }
 
     fn split_state_with_leaf_tabs() -> ShellState {
@@ -1649,10 +1713,11 @@ mod tests {
     #[test]
     fn chrome_stops_cover_every_split_leaf_tab_strip_and_its_new_tab_button() {
         let stops = chrome_stops(&split_state_with_leaf_tabs());
-        // Six titles, then leaf 11: tab-a, tab-b, +; leaf 22: tab-c, +; then
-        // the five stripe buttons in visual order.
+        // Six titles, five connection-toolbar buttons, then leaf 11: tab-a,
+        // tab-b, +; leaf 22: tab-c, +; then the five stripe buttons in visual
+        // order.
         assert_eq!(
-            &stops[6..13],
+            &stops[11..18],
             &[
                 ChromeStop::SplitTab {
                     pane_id: 11,
@@ -1672,7 +1737,7 @@ mod tests {
                 ChromeStop::Stripe(DockPanel::Sftp),
             ]
         );
-        assert_eq!(stops.len(), 6 + 5 + 5);
+        assert_eq!(stops.len(), 6 + 5 + 5 + 5);
         // All split tab stops share the TabStrip region: arrows/Tab rove
         // across every leaf's strip in visual order and Home/End hit the ends.
         let first = ChromeStop::SplitTab {
@@ -1692,12 +1757,16 @@ mod tests {
             chrome_step_in_region(&stops, &first, -1),
             Some(ChromeStop::SplitNewTab { pane_id: 22 })
         );
-        // F6 from the menu bar enters the first split tab; from the tab strip
-        // it still reaches the tool stripe next.
+        // F6 goes menu bar → connection toolbar → first split tab; from the
+        // tab strip it still reaches the tool stripe next.
         let stops_no_chip = stops;
         assert_eq!(
             chrome_region_step(&stops_no_chip, Some(ChromeRegion::MenuBar), 1),
-            Some(first)
+            Some(ChromeStop::Toolbar(ConnectionToolbarAction::NewConnection))
+        );
+        assert_eq!(
+            chrome_region_step(&stops_no_chip, Some(ChromeRegion::Toolbar), 1),
+            Some(first.clone())
         );
         assert_eq!(
             chrome_region_step(&stops_no_chip, Some(ChromeRegion::TabStrip), 1),
@@ -1872,6 +1941,10 @@ mod tests {
         );
         assert_eq!(
             chrome_region_step(&stops, Some(ChromeRegion::MenuBar), 1),
+            Some(ChromeStop::Toolbar(ConnectionToolbarAction::NewConnection))
+        );
+        assert_eq!(
+            chrome_region_step(&stops, Some(ChromeRegion::Toolbar), 1),
             Some(ChromeStop::Tab { id: "tab-a".into() })
         );
         assert_eq!(
@@ -1893,6 +1966,10 @@ mod tests {
         let no_tabs = chrome_stops(&ShellState::default());
         assert_eq!(
             chrome_region_step(&no_tabs, Some(ChromeRegion::MenuBar), 1),
+            Some(ChromeStop::Toolbar(ConnectionToolbarAction::NewConnection))
+        );
+        assert_eq!(
+            chrome_region_step(&no_tabs, Some(ChromeRegion::Toolbar), 1),
             Some(ChromeStop::NewTab)
         );
         assert_eq!(
@@ -1909,6 +1986,10 @@ mod tests {
         let focus_stops = chrome_stops(&focus);
         assert_eq!(
             chrome_region_step(&focus_stops, Some(ChromeRegion::MenuBar), 1),
+            Some(ChromeStop::Toolbar(ConnectionToolbarAction::NewConnection))
+        );
+        assert_eq!(
+            chrome_region_step(&focus_stops, Some(ChromeRegion::Toolbar), 1),
             Some(ChromeStop::Tab { id: "tab-a".into() })
         );
         assert_eq!(
@@ -2057,15 +2138,15 @@ mod tests {
         // Enabled rows are never flagged disabled; radius of the rule: a row
         // with `enabled == true` but no wired action is also disabled.
         let file = super::super::menu::build_top_menu(TopMenu::File, &state);
-        let quick = file
+        let new_local = file
             .iter()
-            .position(|item| item.label == "Quick Connect")
+            .position(|item| item.label == "New Local Terminal")
             .unwrap();
-        let row = menu_row_a11y(&file[quick], quick, quick, &file).unwrap();
+        let row = menu_row_a11y(&file[new_local], new_local, new_local, &file).unwrap();
         assert!(!row.disabled);
-        let mut unwired = file[quick].clone();
+        let mut unwired = file[new_local].clone();
         unwired.action = None;
-        let row = menu_row_a11y(&unwired, quick, quick, &file).unwrap();
+        let row = menu_row_a11y(&unwired, new_local, new_local, &file).unwrap();
         assert!(row.disabled, "a row without an action must be disabled");
         assert!(!row.selected);
     }

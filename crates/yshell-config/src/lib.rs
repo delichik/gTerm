@@ -23,17 +23,19 @@ pub use quick_connect::{parse_quick_connect, QuickConnectError, QuickConnectTarg
 pub use schema::{
     clamp_sftp_max_parallel_transfers, default_mcp_port, migrate_value,
     migrate_value_with_warnings, AccentColor, AppearanceMode, AppearanceProfile, AuthMethod,
-    AuthProfile, ConfigDocument, ConfigSchemaError, ConfigWarning, DockSlot,
+    AuthProfile, ConfigDocument, ConfigSchemaError, ConfigWarning, DockSlot, Encoding,
     FolderExplicitSections, FolderProfile, HostKeyPolicy, KeyProfile, LayoutProfile,
     LoggingProfile, LoginScriptProfile, LoginStep, LoginStepAction, McpListenMode,
     MiddleClickAction, MultiLinePastePolicy, NewTabMode, PanelId, PanelSide, PanelSlot,
     PrivateKeySource, ProxyProfile, ProxyProtocol, QuickCommandGroupProfile, QuickCommandProfile,
     QuickConnectEntry, QuickConnectProfile, ResolvedSessionProfile, RightClickAction,
-    SessionBasicEdit, SessionProfile, SftpConflictAction, SftpProfile, TerminalProfile,
-    TunnelForward, TunnelForwardKind, TunnelProfile, UiProfile, WideLineMode,
-    LOGIN_STEP_MAX_WAIT_MILLIS, QUICK_COMMAND_COMMAND_MAX_CHARS, QUICK_COMMAND_GROUPS_MAX,
-    QUICK_COMMAND_GROUP_NAME_MAX_CHARS, QUICK_COMMAND_LABEL_MAX_CHARS, SCHEMA_VERSION,
-    SFTP_MAX_PARALLEL_TRANSFERS_MAX, SFTP_MAX_PARALLEL_TRANSFERS_MIN,
+    SerialFlowControl, SerialNewline, SerialParity, SerialProfile, SerialProfileError,
+    SerialStopBits, SessionBasicEdit, SessionProfile, SessionType, SftpConflictAction, SftpProfile,
+    TelnetLocalEcho, TelnetProfile, TerminalProfile, TunnelForward, TunnelForwardKind,
+    TunnelProfile, UiProfile, WideLineMode, LOGIN_STEP_MAX_WAIT_MILLIS,
+    QUICK_COMMAND_COMMAND_MAX_CHARS, QUICK_COMMAND_GROUPS_MAX, QUICK_COMMAND_GROUP_NAME_MAX_CHARS,
+    QUICK_COMMAND_LABEL_MAX_CHARS, SCHEMA_VERSION, SFTP_MAX_PARALLEL_TRANSFERS_MAX,
+    SFTP_MAX_PARALLEL_TRANSFERS_MIN,
 };
 pub use sessions::{SessionTreeError, SessionTreeStore, FOLDER_META_FILE_NAME, SESSIONS_DIR_NAME};
 pub use store::{ConfigStore, ConfigStoreError, LoadOutcome};

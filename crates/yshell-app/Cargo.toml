@@ -33,6 +33,7 @@ path = "src/bin/gterm-mcp-daemon.rs"
 ssh-key.workspace = true
 yshell-config = { path = "../yshell-config" }
 yshell-core = { path = "../yshell-core" }
+yshell-encoding = { path = "../yshell-encoding" }
 yshell-logging = { path = "../yshell-logging" }
 yshell-local = { path = "../yshell-local" }
 yshell-mcp = { path = "../yshell-mcp" }
@@ -40,6 +41,7 @@ yshell-secret = { path = "../yshell-secret" }
 yshell-sftp = { path = "../yshell-sftp" }
 yshell-ssh = { path = "../yshell-ssh" }
 yshell-terminal = { path = "../yshell-terminal" }
+yshell-transport = { path = "../yshell-transport" }
 yshell-ui = { path = "../yshell-ui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

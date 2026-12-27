@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::algorithms::SshAlgorithmPolicy;
 use crate::auth::{AuthAttempt, AuthMethod, AuthMethods, KeyboardInteractivePrompter};
 use crate::channel::ShellSession;
 use crate::error::{SshError, SshResult};
@@ -22,6 +23,9 @@ pub struct SshConnectionConfig {
     pub pty: PtyConfig,
     pub tunnels: Vec<TunnelConfig>,
     pub connect_timeout: Duration,
+    /// Ordered per-connection SSH algorithm allowlists applied before every
+    /// real handshake (including SFTP transports created from this config).
+    pub algorithms: SshAlgorithmPolicy,
 }
 
 impl SshConnectionConfig {
@@ -36,6 +40,7 @@ impl SshConnectionConfig {
             pty: PtyConfig::default(),
             tunnels: Vec::new(),
             connect_timeout: Duration::from_secs(30),
+            algorithms: SshAlgorithmPolicy::default(),
         }
     }
 
@@ -55,6 +60,9 @@ impl SshConnectionConfig {
         if self.username().trim().is_empty() {
             return Err(SshError::configuration("ssh username must not be empty"));
         }
+        self.algorithms.validate_runtime().map_err(|error| {
+            SshError::configuration(format!("invalid SSH algorithm allowlist: {error}"))
+        })?;
         Ok(())
     }
 }
@@ -205,6 +213,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algorithms::{SshAlgorithmCategory, SshAlgorithmError};
     use crate::error::SshErrorKind;
 
     #[test]
@@ -220,5 +229,49 @@ mod tests {
             config.validate().unwrap_err().kind,
             SshErrorKind::Configuration
         );
+    }
+
+    #[test]
+    fn new_config_starts_with_the_modern_default_algorithms() {
+        let config = SshConnectionConfig::new(
+            "example.invalid",
+            22,
+            AuthMethod::Agent {
+                username: "alice".to_owned(),
+            },
+        );
+        assert_eq!(config.algorithms, SshAlgorithmPolicy::default());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_algorithm_allowlists_before_connecting() {
+        let mut config = SshConnectionConfig::new(
+            "example.invalid",
+            22,
+            AuthMethod::Agent {
+                username: "alice".to_owned(),
+            },
+        );
+        config.algorithms.kex.clear();
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.kind, SshErrorKind::Configuration);
+        assert!(error.message.contains("invalid SSH algorithm allowlist"));
+        assert!(error.message.contains("KEX"));
+        assert_eq!(
+            config.algorithms.validate_runtime().unwrap_err(),
+            SshAlgorithmError::EmptyList {
+                category: SshAlgorithmCategory::Kex,
+            }
+        );
+
+        config.algorithms = SshAlgorithmPolicy {
+            mac: vec!["not-a-real-mac".to_owned()],
+            ..SshAlgorithmPolicy::default()
+        };
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.kind, SshErrorKind::Configuration);
+        assert!(error.message.contains("MAC"));
+        assert!(error.message.contains("not-a-real-mac"));
     }
 }

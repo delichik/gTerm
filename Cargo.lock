@@ -863,6 +863,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
 name = "core_maths"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1276,6 +1282,20 @@ dependencies = [
  "toml 1.1.6+spec-1.1.0",
  "vswhom",
  "winreg 0.56.0",
+]
+
+[[package]]
+name = "encoding_rs"
+version = "0.8.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
+dependencies = [
+ "cfg-if",
+ "core_detect",
+ "multiversion_no_op",
+ "rustversion",
+ "scopeguard",
+ "simdutf8",
 ]
 
 [[package]]
@@ -3152,6 +3172,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "multiversion_no_op"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+
+[[package]]
 name = "naga"
 version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3694,6 +3720,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oem_cp"
+version = "2.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c7959d3349f484aec36462f98226983578bf7d33f9b034c32967489c7000e1f"
+dependencies = [
+ "phf",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3922,6 +3957,24 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "phf"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
+dependencies = [
+ "phf_shared",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
+dependencies = [
+ "siphasher",
+]
 
 [[package]]
 name = "pico-args"
@@ -4918,6 +4971,12 @@ name = "simd_helpers"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f48ea32978b7ad365bd1ecce83827746d5d50dc006a8c85112b7acc3c716e3e7"
+
+[[package]]
+name = "simdutf8"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simplecss"
@@ -6960,6 +7019,7 @@ dependencies = [
  "winresource",
  "yshell-config",
  "yshell-core",
+ "yshell-encoding",
  "yshell-local",
  "yshell-logging",
  "yshell-mcp",
@@ -6968,6 +7028,7 @@ dependencies = [
  "yshell-ssh",
  "yshell-terminal",
  "yshell-test-support",
+ "yshell-transport",
  "yshell-ui",
 ]
 
@@ -6978,12 +7039,22 @@ dependencies = [
  "serde",
  "tempfile",
  "toml 0.8.23",
+ "yshell-encoding",
  "yshell-ssh",
 ]
 
 [[package]]
 name = "yshell-core"
 version = "0.1.0"
+
+[[package]]
+name = "yshell-encoding"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "oem_cp",
+ "serde",
+]
 
 [[package]]
 name = "yshell-gpui"
@@ -6995,6 +7066,7 @@ dependencies = [
  "serde_json",
  "windows-sys 0.61.2",
  "winresource",
+ "yshell-encoding",
  "yshell-gpui-host",
  "yshell-gpui-wire",
  "yshell-terminal",
@@ -7074,6 +7146,8 @@ name = "yshell-ssh"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "ssh2",
  "tracing",
@@ -7096,6 +7170,15 @@ name = "yshell-test-support"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+ "yshell-ssh",
+]
+
+[[package]]
+name = "yshell-transport"
+version = "0.1.0"
+dependencies = [
+ "serial2",
+ "tracing",
  "yshell-ssh",
 ]
 

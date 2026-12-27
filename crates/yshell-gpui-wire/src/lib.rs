@@ -18,9 +18,11 @@ pub mod projection;
 pub mod terminal;
 
 pub use projection::{
-    AppThemeView, AuthKeyOption, AuthPromptQuestion, DockVisibility, EditorInheritSourceData,
-    EditorLoginStepRowData, EditorTunnelRowData, FileCrumbData, FileRowData, LayoutProjection,
-    LocalRowData, PanelFrame, ProxyProfileOptionData, QuickConnectRow, QuickConnectView,
+    AppThemeView, AuthKeyOption, AuthPromptQuestion, DockVisibility, EditorEncodingOptionData,
+    EditorInheritSourceData, EditorLoginStepRowData, EditorSessionTypeOptionData,
+    EditorSshAlgorithmOptionData, EditorSshAlgorithmRowData, EditorTunnelRowData, FileCrumbData,
+    FileRowData, LayoutProjection, LocalRowData, PanelFrame, ProxyProfileOptionData,
+    QuickConnectFieldData, QuickConnectOptionData, QuickConnectRow, QuickConnectView,
     SavedSessionStatusRow, SessionTreeRow, SftpCrumbData, SftpRowData, ShellProjection,
     ShellReadModel, SplitView, StatusView, StripeButton, TabProjection, TerminalFindAcrossRow,
     TransferRowData, TriStateFieldData, TunnelRow, TunnelsView, WorkspacePaneLeaf,

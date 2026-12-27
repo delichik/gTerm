@@ -65,9 +65,10 @@ use super::icons;
 use super::logging_dialog::LoggingDialogState;
 use super::mcp_control;
 use super::menu::{
-    build_panel_context_menu, build_sessions_context_menu, build_tab_context_menu,
-    build_terminal_context_menu_with_link, build_top_menu, shortcut_action, MenuItem,
-    SessionMenuTarget, TopMenu,
+    build_encoding_menu, build_panel_context_menu, build_quick_connect_choice_menu,
+    build_sessions_context_menu, build_tab_context_menu, build_terminal_context_menu_with_link,
+    build_top_menu, quick_connect_option_label, shortcut_action, MenuItem, SessionMenuTarget,
+    TopMenu,
 };
 use super::motion;
 use super::private_keys_dialog::PrivateKeysState;
@@ -79,8 +80,9 @@ use super::settings_dialog::SettingsDialogState;
 use super::sftp_panel::SftpPanelState;
 use super::split_workspace::{self, SplitArea, SplitDragState, SplitHandle, SplitLeaf};
 use super::state::{
-    metrics, CloseTabsConfirmState, DockPanel, DockSlot, HostArg, ShellAction, ShellState,
-    StatusTone, TabMode, WorkspaceContent,
+    metrics, CloseTabsConfirmState, ConnectionToolbarAction, DockPanel, DockSlot, HostArg,
+    QuickConnectField, QuickConnectFocus, ShellAction, ShellState, StatusTone, TabMode,
+    WorkspaceContent,
 };
 use super::sync_input;
 use super::text_context_menu;
@@ -100,6 +102,7 @@ use crate::terminal_pointer::{
 use crate::terminal_scrollbar::{
     scrollbar_geometry, ScrollbarGeometry, TerminalScrollbar, TRACK_WIDTH,
 };
+use yshell_encoding::Encoding;
 
 /// GPUI-only shell copy that is not in the shared `view::i18n` catalog.
 /// Unknown keys fall back to `i18n::t`, so catalog-backed labels keep working.
@@ -181,19 +184,27 @@ fn shell_fmt(en: &'static str, args: &[&str]) -> String {
     text
 }
 
-/// Localize the fixed English sentences emitted by `yshell-config`'s Quick
-/// Connect parser. Unknown/detail errors stay verbatim; en-US always returns
-/// the Host text unchanged.
-fn quick_connect_error_display(raw: &str) -> String {
+/// Localize the fixed English sentences emitted by the Quick Connect form and
+/// serial form validation. Unknown/detail errors stay verbatim; en-US always
+/// returns the Host text unchanged.
+pub(crate) fn quick_connect_error_display(raw: &str) -> String {
     if i18n::is_english() {
         return raw.to_owned();
     }
     let text = raw.trim();
+    let quoted = |prefix: &str, suffix: &str| -> Option<&str> {
+        text.strip_prefix(prefix)?.strip_suffix(suffix)
+    };
     match text {
         "quick connect target is empty" => "快速连接目标不能为空。".to_owned(),
         "only ssh:// quick connect URLs are supported" => "快速连接仅支持 ssh:// 地址。".to_owned(),
         "quick connect target is missing a host" => "快速连接目标缺少主机。".to_owned(),
         "quick connect username is invalid" => "快速连接用户名无效。".to_owned(),
+        "Enter a host name or address." => "请输入主机名或地址。".to_owned(),
+        "Baud rate must be a whole number." => "波特率必须是整数。".to_owned(),
+        "Data bits must be a whole number." => "数据位必须是整数。".to_owned(),
+        "serial port must not be empty" => "串口不能为空。".to_owned(),
+        "serial baud_rate must be greater than 0" => "波特率必须大于 0。".to_owned(),
         _ => {
             if let Some(host) = text
                 .strip_prefix("invalid quick connect host '")
@@ -205,11 +216,130 @@ fn quick_connect_error_display(raw: &str) -> String {
                 .and_then(|rest| rest.strip_suffix('\''))
             {
                 format!("无效的快速连接端口“{port}”。")
+            } else if let Some(port) =
+                quoted("Port must be a number between 1 and 65535 (got `", "`).")
+            {
+                format!("端口必须是 1 到 65535 之间的数字（当前为 “{port}”）。")
+            } else if let Some(encoding) = quoted("Unknown character encoding `", "`.") {
+                format!("未知的字符编码 “{encoding}”。")
+            } else if let Some(protocol) =
+                quoted("Unknown protocol `", "` (expected ssh, telnet, or serial).")
+            {
+                format!("未知协议 “{protocol}”（应为 ssh、telnet 或 serial）。")
+            } else if let Some(mode) = quoted(
+                "Unknown local echo mode `",
+                "` (expected auto, force_local, or disabled).",
+            ) {
+                format!("未知本地回显模式 “{mode}”（应为 auto、force_local 或 disabled）。")
+            } else if let Some(parity) = quoted("Unknown parity `", "`.") {
+                format!("未知校验位 “{parity}”。")
+            } else if let Some(stop) = quoted("Unknown stop bits `", "` (expected one or two).") {
+                format!("未知停止位 “{stop}”（应为 one 或 two）。")
+            } else if let Some(flow) = quoted(
+                "Unknown flow control `",
+                "` (expected none, software, or hardware).",
+            ) {
+                format!("未知流控 “{flow}”（应为 none、software 或 hardware）。")
+            } else if let Some(newline) =
+                quoted("Unknown newline `", "` (expected cr, lf, or cr_lf).")
+            {
+                format!("未知换行符 “{newline}”（应为 cr、lf 或 cr_lf）。")
+            } else if let Some(echo) =
+                quoted("Unknown local echo value `", "` (expected off or on).")
+            {
+                format!("未知本地回显值 “{echo}”（应为 off 或 on）。")
+            } else if let Some(detail) = text.strip_prefix("Invalid serial settings: ") {
+                let detail = match detail.trim() {
+                    "serial port must not be empty" => "串口不能为空。".to_owned(),
+                    "serial baud_rate must be greater than 0" => "波特率必须大于 0。".to_owned(),
+                    other => {
+                        if let Some(bits) = other
+                            .strip_prefix("serial data_bits ")
+                            .and_then(|rest| rest.strip_suffix(" is unsupported (expected 5..=8)"))
+                        {
+                            format!("不支持 {bits} 位数据位（应为 5 到 8 位）。")
+                        } else if let Some(bits) = other.strip_prefix("serial ").and_then(|rest| {
+                            rest.strip_suffix(" data bits with two stop bits is not supported")
+                        }) {
+                            format!("不支持 {bits} 位数据位配合 2 位停止位。")
+                        } else {
+                            other.to_owned()
+                        }
+                    }
+                };
+                format!("串口设置无效：{detail}")
+            } else if let Some(detail) = text.strip_prefix("Could not list serial ports: ") {
+                format!("无法列出串口：{detail}")
             } else {
                 raw.to_owned()
             }
         }
     }
+}
+
+/// Stable element-id suffix of one connection-toolbar button.
+fn toolbar_action_id(action: ConnectionToolbarAction) -> &'static str {
+    match action {
+        ConnectionToolbarAction::NewConnection => "new-connection",
+        ConnectionToolbarAction::Disconnect => "disconnect",
+        ConnectionToolbarAction::Reconnect => "reconnect",
+        ConnectionToolbarAction::SaveSession => "save-session",
+        ConnectionToolbarAction::Encoding => "encoding",
+    }
+}
+
+/// Localized display label for a Quick Connect protocol tab; unknown ids stay
+/// verbatim (Host only projects ssh / telnet / serial).
+fn quick_connect_protocol_label(protocol: &str) -> String {
+    match protocol {
+        "ssh" => shell_tr("SSH").to_owned(),
+        "telnet" => shell_tr("Telnet").to_owned(),
+        "serial" => shell_tr("Serial").to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Localized label for the known Quick Connect field labels; unknown Host
+/// labels pass through verbatim.
+fn quick_connect_field_label(label: &str) -> String {
+    let key = match label {
+        "Host" => "Host",
+        "Port" => "Port",
+        "Username" => "Username",
+        "Encoding" => "Encoding",
+        "Local echo" => "Local echo",
+        "Baud" => "Baud",
+        "Baud rate" => "Baud rate",
+        "Data bits" => "Data bits",
+        "Parity" => "Parity",
+        "Stop bits" => "Stop bits",
+        "Flow control" => "Flow control",
+        "Newline" => "Newline",
+        _ => return label.to_owned(),
+    };
+    shell_tr(key).to_owned()
+}
+
+/// Display label of a character encoding id from the shared catalog; an id
+/// outside the catalog stays verbatim.
+fn encoding_display_label(id: &str) -> String {
+    Encoding::from_id(id)
+        .map(|encoding| encoding.label().to_owned())
+        .unwrap_or_else(|| id.to_owned())
+}
+
+/// Single-line input flattening: pasted line breaks become spaces.
+fn flatten_quick_connect_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+        .collect()
+}
+
+/// Whether the tab strip labels this tab as a local shell: disconnect fallback
+/// tabs always do, and `new` tabs do whenever the Quick Connect layer is not
+/// covering them (the hidden layer reveals their running local shell).
+fn tab_uses_local_shell(tab: &super::state::TabItem, active: bool, overlay_visible: bool) -> bool {
+    tab.local_shell_fallback || (tab.mode == TabMode::New && !(active && overlay_visible))
 }
 
 /// Localize the Host's fixed Quick Connect relative-time wording (`just now`,
@@ -440,6 +570,17 @@ enum PopupMenu {
     /// `panel_action([panel_id, action])`; nothing is applied optimistically.
     Panel {
         panel: DockPanel,
+        anchor_x: f32,
+        anchor_y: f32,
+    },
+    /// Connection toolbar > Character Encoding dropdown. Rows come from the
+    /// shared `yshell_encoding` catalog grouped by `EncodingGroup`; selecting a
+    /// row sends `set_active_connection_encoding([id])`.
+    Encoding { anchor_x: f32, anchor_y: f32 },
+    /// Quick Connect choice-field dropdown (e.g. character encoding) anchored
+    /// under the field trigger. Rows mirror the field's Host `options`.
+    QuickConnectChoice {
+        field_id: String,
         anchor_x: f32,
         anchor_y: f32,
     },
@@ -1054,6 +1195,83 @@ impl Render for SessionDragPreview {
 
 /// Height of the in-window menu bar (below the native titlebar).
 const MENU_BAR_H: f32 = 30.0;
+/// Height of the connection toolbar row at the top of the central workspace.
+const CONNECTION_TOOLBAR_H: f32 = 36.0;
+
+/// Maximum painted height of a scrollable popup menu (Character Encoding /
+/// Quick Connect long choice list). Bounded so a 56-row catalog scrolls in a
+/// card anchored under its trigger instead of clamping to the window top.
+fn scrollable_popup_max_height(viewport_h: f32) -> f32 {
+    (viewport_h - 24.0).clamp(120.0, 420.0)
+}
+
+/// Whether a split leaf's overlay scrollbar is painted and hit-testable. The
+/// focused leaf's scrollbar is skipped while the Quick Connect layer covers it;
+/// non-focused leaves keep their own scrollbars (the layer never covers them).
+fn split_leaf_scrollbar_present(focused: bool, quick_connect_visible: bool) -> bool {
+    !(focused && quick_connect_visible)
+}
+
+/// Whether Quick Connect recent/saved rows are rendered for this state: only
+/// the legacy single-input SSH path (no projected form fields) shows them.
+fn quick_connect_rows_visible(fields_empty: bool, protocol: &str) -> bool {
+    fields_empty && protocol == "ssh"
+}
+
+/// Whether a Quick Connect `text` field should render an editable suggestion
+/// list from its Host `options` (e.g. the serial port combo). Choice fields use
+/// their own control; empty/failed option lists and options whose display label
+/// is blank never render a blank row.
+fn quick_connect_text_has_suggestions(field: &QuickConnectField) -> bool {
+    field.is_text()
+        && field.options.iter().any(|option| {
+            !quick_connect_option_label(&field.id, &option.id, &option.label)
+                .trim()
+                .is_empty()
+        })
+}
+
+/// Whether a local serial HEX draft/focus bound to `tracked` may stay alive for
+/// the current `active` tab. A draft not yet bound to a tab (empty) is fine;
+/// once bound it only survives while the active tab id is unchanged.
+fn serial_hex_tab_matches(tracked: Option<&str>, active: Option<&str>) -> bool {
+    tracked.is_none() || tracked == active
+}
+
+/// Take keyboard ownership for the serial HEX-send input away from every
+/// transient chrome/dock/menu/popup owner. Returns true when any owner was
+/// released (the caller repaints). Kept pure so the click path is unit-tested
+/// without a GPUI window.
+fn claim_serial_hex_keyboard(
+    chrome_focus: &mut Option<accessibility::ChromeStop>,
+    dock_focus: &mut Option<DockPanel>,
+    panel_focus: &mut Option<accessibility::PanelStop>,
+    menu_bar: &mut accessibility::MenuBarArmState,
+    alt_mnemonics_held: &mut bool,
+    popup: &mut Option<PopupMenu>,
+) -> bool {
+    let mut changed = false;
+    if chrome_focus.take().is_some() {
+        changed = true;
+    }
+    if dock_focus.take().is_some() {
+        changed = true;
+    }
+    if panel_focus.take().is_some() {
+        changed = true;
+    }
+    if menu_bar.reset() {
+        changed = true;
+    }
+    if *alt_mnemonics_held {
+        *alt_mnemonics_held = false;
+        changed = true;
+    }
+    if popup.take().is_some() {
+        changed = true;
+    }
+    changed
+}
 
 type LeafViewportMetrics = Rc<RefCell<BTreeMap<i32, (f32, f32, f32)>>>;
 
@@ -1107,6 +1325,22 @@ pub struct ShellView {
     /// caret bar during paint; positions the IME candidate window.
     pub(crate) ime_caret_probe: super::ime_preedit::CaretProbe,
     ime_handler: Option<ImeHandler>,
+    /// Local, non-persisted HEX-send draft for the serial advanced strip. It is
+    /// passed to the Host on Send and never written into ShellState.
+    pub(crate) serial_hex_draft: String,
+    /// Shared single-line caret/selection for the HEX-send draft (D49 model:
+    /// `text_edit::Caret` + `text_context_menu` right-click).
+    pub(crate) serial_hex_caret: text_edit::Caret,
+    /// Whether the serial HEX-send input owns typing focus (the key handler
+    /// consumes text while this is set so nothing leaks into the terminal).
+    serial_hex_focused: bool,
+    /// Active tab id the local HEX draft/focus belongs to. A Host projection
+    /// for another active tab clears the draft and focus so a serial draft can
+    /// never be sent to a different serial tab.
+    serial_hex_tab_id: Option<String>,
+    /// Last accepted keyboard/button HEX send time; a short cooldown plus the
+    /// key-repeat flag prevents duplicate writes for one held Enter.
+    serial_hex_last_send: Option<std::time::Instant>,
     /// OS light/dark appearance last observed from the window; combined with
     /// the Host `mode_index` by `Theme::from_app_theme`.
     system_dark: bool,
@@ -1157,6 +1391,11 @@ pub struct ShellView {
     /// terminal link). Compared against `popup` on each render to detect a
     /// close / switch and to seed the non-interactive fade-out ghost.
     popup_shown: Option<PopupSnapshot>,
+    /// Window-space bounds of the connection toolbar's Character Encoding
+    /// button, recorded by a paint probe. Used to anchor the encoding dropdown
+    /// when opened from the keyboard (F6 chrome ring + Enter); mouse opens use
+    /// the click position. View-local transient, never Host state.
+    toolbar_encoding_anchor: Rc<RefCell<Option<(f32, f32)>>>,
     /// Logically closed popup still painted for `CLOSE_MS` (pure opacity
     /// fade-out, no scrim/listeners/a11y). Never receives input.
     closing_popup: Option<ClosingPopup>,
@@ -1274,8 +1513,8 @@ pub struct ShellView {
     /// Local Find dialog state (open/query/pending).
     pub(crate) find_dialog: FindDialogState,
     /// Local Sessions Manager modal state (open, search buffer + echo guard,
-    /// keyboard focus/cursor, Connect All pending guard). Rows / statuses /
-    /// summary are Host-projected (`ShellState::session_tree` /
+    /// keyboard focus/cursor, session-action pending guard). Rows / statuses
+    /// are Host-projected (`ShellState::session_tree` /
     /// `ShellState::sessions_manager`).
     pub(crate) sessions_manager: SessionsManagerState,
     /// Local buffers for the Host-driven Logging dialog.
@@ -1485,6 +1724,11 @@ impl ShellView {
             ime_preedit: super::ime_preedit::ImePreedit::new(),
             ime_caret_probe: super::ime_preedit::new_caret_probe(),
             ime_handler: None,
+            serial_hex_draft: String::new(),
+            serial_hex_caret: text_edit::Caret::default(),
+            serial_hex_focused: false,
+            serial_hex_tab_id: None,
+            serial_hex_last_send: None,
             system_dark: false,
             titlebar_dark: None,
             _appearance_subscription: None,
@@ -1500,6 +1744,7 @@ impl ShellView {
             popup: None,
             popup_selection: 0,
             popup_shown: None,
+            toolbar_encoding_anchor: Rc::new(RefCell::new(None)),
             closing_popup: None,
             popup_close_serial: 0,
             popup_close_task: None,
@@ -1648,6 +1893,7 @@ impl ShellView {
     /// row is selected, so Up/Down/Enter continue from there. Nothing is
     /// dispatched until the user activates an enabled row.
     fn open_top_menu_from_keyboard(&mut self, menu: TopMenu, cx: &mut Context<Self>) {
+        self.clear_serial_hex_focus();
         self.ime.set_accepts_text(false);
         self.popup = Some(PopupMenu::Top {
             menu,
@@ -1825,6 +2071,10 @@ impl ShellView {
                 state,
             ),
             Some(PopupMenu::Panel { panel, .. }) => build_panel_context_menu(*panel, state),
+            Some(PopupMenu::Encoding { .. }) => build_encoding_menu(state),
+            Some(PopupMenu::QuickConnectChoice { field_id, .. }) => {
+                build_quick_connect_choice_menu(field_id, state)
+            }
             None => Vec::new(),
         }
     }
@@ -1896,6 +2146,12 @@ impl ShellView {
         let window_close_became_visible = state.flags.close_window_confirm_visible
             && !self.state.flags.close_window_confirm_visible;
         let qc_became_visible = state.quick_connect.visible && !self.state.quick_connect.visible;
+        let qc_visibility_changed = state.quick_connect.visible != self.state.quick_connect.visible;
+        let active_tab_changed = state.active_tab != self.state.active_tab;
+        let serial_tab_changed = !serial_hex_tab_matches(
+            self.serial_hex_tab_id.as_deref(),
+            state.active_tab.as_deref(),
+        );
         let auth_visible = state.auth.any_visible();
         let editor_visible = state.editor.visible;
         let folder_editor_visible = state.folder_editor.visible;
@@ -1909,6 +2165,27 @@ impl ShellView {
         // popup/prompt the same way the other Host-driven modals do.
         let sftp_dialog_visible = state.sftp.subdialog_visible();
         self.state = state;
+        // Serial advanced strip: focus only survives while the strip and its
+        // HEX block are shown; leaving serial entirely drops the local draft.
+        // The draft/focus belongs to one tab id: switching the active tab or
+        // receiving a projection for another tab clears both, so a HEX draft
+        // can never travel to a different serial tab.
+        if !self.state.serial_advanced.visible
+            || !self.state.serial_advanced.hex_display
+            || active_tab_changed
+            || serial_tab_changed
+        {
+            self.reset_serial_hex_input();
+        }
+        if qc_visibility_changed {
+            // Opening or closing the Quick Connect layer ends any inline IME
+            // composition so stale preedit cannot survive into a later commit.
+            self.ime.set_accepts_text(false);
+            self.ime_preedit.clear();
+            if self.state.quick_connect.visible {
+                self.clear_serial_hex_focus();
+            }
+        }
         // Saved Sessions tree inline rename: a modal overlay, Quick Connect or
         // a layout that hides the Sessions dock ends the local edit; otherwise
         // a pending Host rename is resolved against the fresh projection.
@@ -2012,6 +2289,7 @@ impl ShellView {
             self.popup = None;
             self.text_prompt = None;
             self.confirm_prompt = None;
+            self.serial_hex_focused = false;
             // A modal/dialog owns the keyboard: stop advertising Alt menu
             // access keys behind it until the next pure Alt press.
             self.alt_mnemonics_held = false;
@@ -2080,8 +2358,8 @@ impl ShellView {
         self.private_keys.sync(&self.state.private_keys);
         self.observe_private_keys_status();
         self.find_dialog.sync(&self.state.find);
-        // Sessions Manager: reconcile the search echo guard, cursor clamp and
-        // Connect All pending/timeout with the fresh Host projection.
+        // Sessions Manager: reconcile the search echo guard and cursor clamp
+        // with the fresh Host projection.
         self.sessions_manager.sync(
             &self.state.sessions_manager,
             &self.state.flags.session_search_text,
@@ -2296,7 +2574,11 @@ impl ShellView {
                 // The Saved Sessions tree inline rename is a single-line text
                 // surface of its own: the terminal behind it must not receive
                 // platform text input (WM_CHAR / IME / paste) while editing.
-                || self.saved_rename.is_some(),
+                || self.saved_rename.is_some()
+                // The serial HEX-send input is a local text surface too: while
+                // it owns focus, platform text/IME/paste must not reach the
+                // terminal behind it.
+                || self.serial_hex_focused,
             matches!(
                 self.state.workspace_content(),
                 WorkspaceContent::Terminal { .. }
@@ -2327,6 +2609,47 @@ impl ShellView {
             && self.saved_rename.is_some()
             && self.focus.is_focused(window)
             && self.state.layout().contains(DockPanel::Sessions)
+    }
+
+    /// Whether the serial HEX-send input owns platform text input in this main
+    /// window (IME commits / platform paste). Mirrors the key-routing fence:
+    /// only while the strip + HEX block are visible, the input is focused, and
+    /// no modal / Quick Connect / popup / chrome ring owns the window.
+    fn serial_hex_owns_text_input(&self, window: &Window) -> bool {
+        self.tool_kind.is_none()
+            && self.serial_hex_focused
+            && self.state.serial_advanced.visible
+            && self.state.serial_advanced.hex_display
+            && self.focus.is_focused(window)
+            && !self.window_close_prompt_visible()
+            && !self.panel_gesture_active()
+            && self.split_drag.is_none()
+            && !self.text_menu.is_open()
+            && !self.close_tabs_confirm_active()
+            && !self.state.mcp_consent_visible
+            && !self.quick_commands_modal_active()
+            && !self.sftp_keyboard_active()
+            && !self.text_prompt_active()
+            && !self.confirm_prompt_active()
+            && !self.about_active()
+            && self.popup.is_none()
+            && self.chrome_focus.is_none()
+            && !self.state.quick_connect.visible
+            && ![
+                ToolWindowKind::Auth,
+                ToolWindowKind::KnownHosts,
+                ToolWindowKind::Proxies,
+                ToolWindowKind::ThemeManager,
+                ToolWindowKind::PrivateKeys,
+                ToolWindowKind::SessionEditor,
+                ToolWindowKind::FolderEditor,
+                ToolWindowKind::Find,
+                ToolWindowKind::SessionsManager,
+                ToolWindowKind::Logging,
+                ToolWindowKind::Settings,
+            ]
+            .iter()
+            .any(|kind| self.surface_active(*kind))
     }
 
     /// Stage E / E5: whether this entity is an independent tool window that
@@ -2449,9 +2772,71 @@ impl ShellView {
         *self.viewport_metrics.borrow()
     }
 
+    /// Release keyboard ownership from the serial HEX-send input while keeping
+    /// its local draft for the same tab. Every non-HEX click / popup / dock /
+    /// chrome action calls this (or [`Self::reset_serial_hex_input`]) so the
+    /// terminal input gate returns to its normal owner.
+    pub(crate) fn clear_serial_hex_focus(&mut self) -> bool {
+        let had = self.serial_hex_focused;
+        self.serial_hex_focused = false;
+        had
+    }
+
+    /// Give keyboard ownership to the serial HEX-send input from a mouse
+    /// click. F6 chrome focus, dock/panel traversal, an armed menu bar, an
+    /// open popup and any text context menu are released first; otherwise the
+    /// root key router and `serial_hex_owns_text_input` would keep routing to
+    /// the previous owner after the input looks focused.
+    fn focus_serial_hex_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = claim_serial_hex_keyboard(
+            &mut self.chrome_focus,
+            &mut self.dock_focus,
+            &mut self.panel_focus,
+            &mut self.menu_bar,
+            &mut self.alt_mnemonics_held,
+            &mut self.popup,
+        );
+        if self.text_menu.is_open() {
+            self.text_menu.close();
+            changed = true;
+        }
+        self.focus.focus(window, cx);
+        if self.serial_hex_tab_id.is_none() {
+            self.serial_hex_tab_id = self.state.active_tab.clone();
+        }
+        if !self.serial_hex_focused {
+            self.serial_hex_caret = text_edit::Caret::end_of(&self.serial_hex_draft);
+        }
+        if !self.serial_hex_focused {
+            changed = true;
+        }
+        self.serial_hex_focused = true;
+        self.ime.set_accepts_text(false);
+        if self.ime_preedit.clear() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Drop the tab-scoped serial HEX draft, caret/selection and focus. Called
+    /// when the active tab changes, the strip leaves serial/HEX display, or a
+    /// page-switching intent is dispatched.
+    fn reset_serial_hex_input(&mut self) {
+        self.serial_hex_focused = false;
+        self.serial_hex_draft.clear();
+        self.serial_hex_caret = text_edit::Caret::default();
+        self.serial_hex_tab_id = None;
+        self.serial_hex_last_send = None;
+    }
+
     pub fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // S4: returning to the terminal always leaves the chrome roving ring.
         self.chrome_focus = None;
+        if self.clear_serial_hex_focus() {
+            cx.notify();
+        }
         window.focus(&self.focus, cx);
     }
 
@@ -2464,7 +2849,8 @@ impl ShellView {
         // S4: a keyboard-capable dock and the chrome ring never own the
         // keyboard at the same time.
         self.chrome_focus = None;
-        let mut changed = self.dock_focus != Some(panel);
+        let had_serial_hex_focus = self.clear_serial_hex_focus();
+        let mut changed = self.dock_focus != Some(panel) || had_serial_hex_focus;
         self.dock_focus = Some(panel);
         // E4: side-dock panels (Sessions / Tunnels) traverse their rendered
         // controls with the `panel_focus` stop list. Clicking inside them hands
@@ -2656,6 +3042,12 @@ impl ShellView {
             .split
             .focused_leaf()
             .is_some_and(|focused| focused.pane_id == leaf.pane_id);
+        // While the Quick Connect layer covers the focused leaf, its overlay
+        // scrollbar is not painted and captures no pointer presses: the layer
+        // owns that area (focus/selection handlers behind it must not run).
+        if !split_leaf_scrollbar_present(focused, self.state.quick_connect.visible) {
+            return None;
+        }
         let banner_h = split_leaf_sync_banner_h(&self.state.sync_input, leaf, focused);
         let content = split_workspace::leaf_content_area_with_banner(
             leaf,
@@ -2745,6 +3137,9 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.clear_serial_hex_focus() {
+            cx.notify();
+        }
         // Clicking the terminal moves keyboard ownership back from an SFTP /
         // Transfers dock panel.
         let had_chrome_focus = self.chrome_focus.take().is_some();
@@ -2927,6 +3322,9 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.clear_serial_hex_focus() {
+            cx.notify();
+        }
         if self.terminal_pointer_metrics(window).is_none() {
             return;
         }
@@ -2957,6 +3355,9 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.clear_serial_hex_focus() {
+            cx.notify();
+        }
         let Some(metrics) = self.terminal_pointer_metrics(window) else {
             return;
         };
@@ -3012,11 +3413,49 @@ impl ShellView {
         if matches!(&action, ShellAction::PrepareTabContextMenu { .. }) {
             // Host bookkeeping request sent when a tab context menu opens; the
             // local menu is already showing and must stay open.
+            self.clear_serial_hex_focus();
             if let Some(handler) = &self.action_handler {
                 let handler = handler.clone();
                 handler(action, window, cx);
             }
             return;
+        }
+        // A click on any other control, a popup/dock/open intent or a page
+        // switch releases the serial HEX input's keyboard ownership. Only the
+        // HEX Send call itself keeps the input focused for the same tab.
+        let serial_hex_send = matches!(
+            &action,
+            ShellAction::HostUiCall { method, .. } if *method == "serial_hex_send"
+        );
+        let mut serial_hex_changed = if !serial_hex_send {
+            self.clear_serial_hex_focus()
+        } else {
+            false
+        };
+        if matches!(
+            &action,
+            ShellAction::SelectTab { .. }
+                | ShellAction::NewTab
+                | ShellAction::CloseTab { .. }
+                | ShellAction::CloseOtherTabs { .. }
+                | ShellAction::CloseLeftTabs { .. }
+                | ShellAction::CloseRightTabs { .. }
+                | ShellAction::CloseAllTabs
+                | ShellAction::CloseDisconnectedTabs
+                | ShellAction::ReconnectTab { .. }
+                | ShellAction::DisconnectTab { .. }
+                | ShellAction::NewLocalTerminal
+                | ShellAction::DuplicateActiveTab { .. }
+                | ShellAction::OpenSavedSession { .. }
+                | ShellAction::OpenSelectedSavedSession
+                | ShellAction::QuickConnectSubmit
+                | ShellAction::QuickConnectSubmitTarget { .. }
+                | ShellAction::QuickConnectFormSubmit
+                | ShellAction::OpenQuickConnect
+                | ShellAction::CloseQuickConnect
+        ) {
+            self.reset_serial_hex_input();
+            serial_hex_changed = true;
         }
         // Any dispatched intent dismisses whatever menu/context popup is open.
         self.popup = None;
@@ -3065,23 +3504,6 @@ impl ShellView {
                     }
                     self.sftp_panel
                         .begin_remote_edit_start(&self.state.status.status_text);
-                    cx.notify();
-                }
-                // Sessions Manager: Host-authoritative Connect All. One batch
-                // in flight at a time (menu + modal share this guard); the
-                // pending marker resolves when the Host batch sequence advances
-                // (or the summary/status changes), or times out locally with an
-                // honest notice.
-                "connect_all_saved_sessions" => {
-                    if self.sessions_manager.connect_all_pending() {
-                        return;
-                    }
-                    self.sessions_manager.begin_connect_all(
-                        self.state.sessions_manager.connect_all_sequence,
-                        &self.state.sessions_manager.connect_all_summary_text,
-                        &self.state.status.status_text,
-                        std::time::Instant::now(),
-                    );
                     cx.notify();
                 }
                 _ => {}
@@ -3385,7 +3807,12 @@ impl ShellView {
             }
             _ => {}
         }
+        let active_tab_before = self.state.active_tab.clone();
         let changed = self.state.apply_local(&action);
+        if self.state.active_tab != active_tab_before {
+            self.reset_serial_hex_input();
+            serial_hex_changed = true;
+        }
         // A local layout change (focus mode, sidebar / panel toggle) can hide
         // the Sessions dock; an inline rename cannot outlive its editor.
         if self.saved_rename.is_some() && !self.state.layout().contains(DockPanel::Sessions) {
@@ -3437,7 +3864,7 @@ impl ShellView {
             let handler = handler.clone();
             handler(action, window, cx);
         }
-        if changed || focus_changed {
+        if changed || focus_changed || serial_hex_changed {
             cx.notify();
         }
     }
@@ -3472,6 +3899,68 @@ impl ShellView {
         }
     }
 
+    /// Activate one enabled connection-toolbar button from the keyboard ring
+    /// (F6 / Tab + Enter / Space). Mirrors the mouse path: the four action
+    /// buttons dispatch the same `ShellAction`s; Character Encoding opens its
+    /// dropdown anchored under the button recorded by the paint probe. Disabled
+    /// buttons are never stops and also guard here. The ring is re-seated after
+    /// a Host-backed action unless the projection/overlay takes the keyboard.
+    fn activate_connection_toolbar(
+        &mut self,
+        action: ConnectionToolbarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_serial_hex_focus();
+        if !action.enabled(&self.state) {
+            return;
+        }
+        match action {
+            ConnectionToolbarAction::Encoding => {
+                self.ime.set_accepts_text(false);
+                let (anchor_x, anchor_y) = (*self.toolbar_encoding_anchor.borrow()).unwrap_or((
+                    accessibility::keyboard_menu_anchor_x(TopMenu::File),
+                    MENU_BAR_H + CONNECTION_TOOLBAR_H + 2.0,
+                ));
+                self.chrome_focus = None;
+                self.popup = Some(PopupMenu::Encoding { anchor_x, anchor_y });
+                self.reset_popup_selection();
+                cx.notify();
+            }
+            ConnectionToolbarAction::NewConnection => {
+                self.dispatch(ShellAction::OpenQuickConnect, window, cx);
+                // OpenQuickConnect takes the keyboard (Quick Connect overlay).
+                self.chrome_focus = None;
+                self.ime.set_accepts_text(false);
+                cx.notify();
+            }
+            ConnectionToolbarAction::Disconnect => {
+                self.dispatch(ShellAction::DisconnectActiveSession, window, cx);
+                if self.menu_mnemonics_allowed() && action.enabled(&self.state) {
+                    self.chrome_focus = Some(accessibility::ChromeStop::Toolbar(action));
+                }
+                self.ime.set_accepts_text(false);
+                cx.notify();
+            }
+            ConnectionToolbarAction::Reconnect => {
+                self.dispatch(ShellAction::ReconnectActiveSession, window, cx);
+                if self.menu_mnemonics_allowed() && action.enabled(&self.state) {
+                    self.chrome_focus = Some(accessibility::ChromeStop::Toolbar(action));
+                }
+                self.ime.set_accepts_text(false);
+                cx.notify();
+            }
+            ConnectionToolbarAction::SaveSession => {
+                self.dispatch(ShellAction::SaveActiveConnectionAsSession, window, cx);
+                if self.menu_mnemonics_allowed() && action.enabled(&self.state) {
+                    self.chrome_focus = Some(accessibility::ChromeStop::Toolbar(action));
+                }
+                self.ime.set_accepts_text(false);
+                cx.notify();
+            }
+        }
+    }
+
     /// S4: activate the focused chrome stop (Enter / Space).
     ///
     /// * a menu title opens that top-level menu and keeps the title marked
@@ -3491,6 +3980,9 @@ impl ShellView {
         match stop.clone() {
             ChromeStop::TopMenu(menu) => {
                 self.open_top_menu_from_keyboard(menu, cx);
+            }
+            ChromeStop::Toolbar(action) => {
+                self.activate_connection_toolbar(action, window, cx);
             }
             ChromeStop::Tab { id } => {
                 if self.state.tabs.iter().any(|tab| tab.id == id) {
@@ -3629,6 +4121,9 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Entering chrome (menu bar / tabs / stripes / docks) releases the
+        // serial HEX input's keyboard ownership.
+        self.clear_serial_hex_focus();
         let stops = accessibility::chrome_stops(&self.state);
         // E4: after the chrome regions (menu bar → tab strip → tool stripe →
         // status chip) F6 visits every visible dock panel in layout order
@@ -4529,6 +5024,19 @@ impl ShellView {
                 return;
             }
         }
+        // Serial HEX-send input: while focused it owns plain typing, paste,
+        // Backspace and Enter so no key leaks into the terminal or triggers
+        // chrome/dock shortcuts behind the strip.
+        if self.tool_kind.is_none()
+            && self.serial_hex_focused
+            && self.state.serial_advanced.visible
+            && self.state.serial_advanced.hex_display
+        {
+            if self.handle_serial_hex_key(ev, window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+        }
         // B6: Alt+<letter> access keys for the menu bar. A pure Alt chord
         // opens (or, when the key matches another title, switches to) the
         // matching top-level menu before the dock keyboard owner or the
@@ -4615,9 +5123,10 @@ impl ShellView {
         if self.tool_kind.is_some() {
             return;
         }
-        // Wired menu shortcuts (Ctrl+O/S/B/,, F5, F11). Only the subset shown
-        // in the menu shortcut column is handled; everything else falls
-        // through to the terminal key handler / global Ctrl+Q binding.
+        // Wired menu shortcuts (Ctrl+S/B/,, F5, F11); Ctrl+O no longer opens
+        // Quick Connect (New Connection lives in the connection toolbar). Only
+        // the subset shown in the menu shortcut column is handled; everything
+        // else falls through to the terminal key handler / global Ctrl+Q binding.
         let modifiers = ev.keystroke.modifiers;
         if let Some(action) = shortcut_action(
             ev.keystroke.key.as_str(),
@@ -4653,19 +5162,220 @@ impl ShellView {
         }
     }
 
-    /// Consume a key for the Quick Connect target field. Returns `false` only
-    /// for Ctrl+Q so it still reaches the binary handler / global Quit binding.
+    /// Consume a key while the serial HEX-send input is focused. Returns
+    /// `false` only for Ctrl+Q so the app-level Quit binding still runs.
+    /// The draft uses the shared D49 single-line model (`text_edit::Caret`):
+    /// printable text / paste insert at the caret replacing the selection,
+    /// Backspace/Delete, Left/Right/Home/End (Shift extends), Ctrl+A/C/X/V all
+    /// work, Enter dispatches one `serial_hex_send([draft])` with a short
+    /// cooldown and ignores key-repeat, Esc returns the keyboard to the
+    /// terminal. No key reaches the terminal or the chrome/dock shortcuts.
+    fn handle_serial_hex_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let keystroke = &ev.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && !modifiers.platform
+            && keystroke.key.eq_ignore_ascii_case("q")
+        {
+            return false;
+        }
+        if let Some(text) = quick_connect_prefer_text(
+            ev.prefer_character_input,
+            modifiers.control,
+            modifiers.alt,
+            keystroke.key_char.as_deref(),
+        ) {
+            if let Some(text) = text {
+                self.serial_hex_insert(text, cx);
+            }
+            return true;
+        }
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            if modifiers.control && !modifiers.alt && !modifiers.platform {
+                match keystroke.key.to_ascii_lowercase().as_str() {
+                    "v" => {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            self.serial_hex_insert(&text, cx);
+                        }
+                    }
+                    "a" => {
+                        let mut caret = self.serial_hex_caret;
+                        if text_edit::select_all(&self.serial_hex_draft, &mut caret) {
+                            self.serial_hex_caret = caret;
+                            cx.notify();
+                        }
+                    }
+                    "c" => {
+                        if let Some(selection) =
+                            self.serial_hex_caret.selection(&self.serial_hex_draft)
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(selection.to_owned()));
+                        }
+                    }
+                    "x" => {
+                        let mut caret = self.serial_hex_caret;
+                        let mut draft = std::mem::take(&mut self.serial_hex_draft);
+                        if let Some(cut) = text_edit::cut(&mut draft, &mut caret) {
+                            cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                            self.serial_hex_caret = caret;
+                            if self.serial_hex_tab_id.is_none() {
+                                self.serial_hex_tab_id = self.state.active_tab.clone();
+                            }
+                            cx.notify();
+                        }
+                        self.serial_hex_draft = draft;
+                    }
+                    _ => {}
+                }
+            }
+            return true;
+        }
+        match keystroke.key.as_str() {
+            "escape" | "esc" => {
+                self.clear_serial_hex_focus();
+                cx.notify();
+                true
+            }
+            "enter" | "return" => {
+                if super::serial_advanced::hex_send_allowed(
+                    ev.is_held,
+                    self.serial_hex_last_send
+                        .map(|sent| sent.elapsed().as_millis()),
+                ) && super::serial_advanced::hex_send_ready(
+                    self.state.serial_advanced.visible,
+                    self.state.serial_advanced.hex_display,
+                    &self.serial_hex_draft,
+                ) {
+                    self.serial_hex_last_send = Some(std::time::Instant::now());
+                    let action = super::serial_advanced::hex_send_action(&self.serial_hex_draft);
+                    self.dispatch(action, window, cx);
+                }
+                true
+            }
+            "backspace" | "bs" => {
+                if text_edit::backspace(&mut self.serial_hex_draft, &mut self.serial_hex_caret) {
+                    cx.notify();
+                }
+                true
+            }
+            "delete" | "del" => {
+                if text_edit::delete(&mut self.serial_hex_draft, &mut self.serial_hex_caret) {
+                    cx.notify();
+                }
+                true
+            }
+            "left" | "arrowleft" | "arrow_left" => {
+                let changed = text_edit::move_caret(
+                    &self.serial_hex_draft,
+                    &mut self.serial_hex_caret,
+                    text_edit::Motion::Left,
+                    modifiers.shift,
+                );
+                if changed {
+                    cx.notify();
+                }
+                true
+            }
+            "right" | "arrowright" | "arrow_right" => {
+                let changed = text_edit::move_caret(
+                    &self.serial_hex_draft,
+                    &mut self.serial_hex_caret,
+                    text_edit::Motion::Right,
+                    modifiers.shift,
+                );
+                if changed {
+                    cx.notify();
+                }
+                true
+            }
+            "up" | "arrowup" | "arrow_up" | "home" => {
+                let changed = text_edit::move_caret(
+                    &self.serial_hex_draft,
+                    &mut self.serial_hex_caret,
+                    text_edit::Motion::Home,
+                    modifiers.shift,
+                );
+                if changed {
+                    cx.notify();
+                }
+                true
+            }
+            "down" | "arrowdown" | "arrow_down" | "end" => {
+                let changed = text_edit::move_caret(
+                    &self.serial_hex_draft,
+                    &mut self.serial_hex_caret,
+                    text_edit::Motion::End,
+                    modifiers.shift,
+                );
+                if changed {
+                    cx.notify();
+                }
+                true
+            }
+            "space" => {
+                self.serial_hex_insert(" ", cx);
+                true
+            }
+            "tab" => true,
+            _ => {
+                if let Some(text) = keystroke
+                    .key_char
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                {
+                    self.serial_hex_insert(text, cx);
+                } else if keystroke.key.chars().count() == 1 {
+                    let text = keystroke.key.clone();
+                    self.serial_hex_insert(&text, cx);
+                }
+                true
+            }
+        }
+    }
+
+    /// Insert editable text into the serial HEX draft at the shared caret,
+    /// replacing any selection and dropping control characters. The first
+    /// local edit binds the draft to the current active tab id.
+    fn serial_hex_insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = super::serial_advanced::sanitize_draft(text);
+        if text.is_empty() {
+            return;
+        }
+        if self.serial_hex_tab_id.is_none() {
+            self.serial_hex_tab_id = self.state.active_tab.clone();
+        }
+        if text_edit::insert(
+            &mut self.serial_hex_draft,
+            &mut self.serial_hex_caret,
+            &text,
+        ) {
+            self.serial_hex_caret.clamp(&self.serial_hex_draft);
+            cx.notify();
+        }
+    }
+
+    /// Consume a key for the Quick Connect layer. Returns `false` only for
+    /// Ctrl+Q so it still reaches the binary handler / global Quit binding.
     ///
-    /// Supported: printable text via `keystroke.key_char` (plus single-char
-    /// key fallback), Space, Backspace, Enter (submit), Escape (dismiss) and
-    /// Ctrl+V (paste, newlines flattened to spaces). Dead keys / compose starts
-    /// (`prefer_character_input` without AltGr) are consumed without appending
-    /// anything — even when GPUI reports the dead accent in `key_char` — using
-    /// the same rule as the terminal's `map_key`
-    /// ([`quick_connect_prefer_text`]). **Limitation:** there is no IME
-    /// preedit/commit pipeline for this field in the current spike; the
-    /// composed result arrives on the next keydown's `key_char` (the same
-    /// commit-only/next-keydown behaviour as the Slint Quick Connect field).
+    /// Form mode (`fields` non-empty): Tab / Shift+Tab walk the protocol
+    /// tabs, projected fields, serial refresh, Connect, Save as Session and
+    /// Close; Enter / Space activate the focused stop (Enter in a text field
+    /// submits); Esc always hides the layer; text fields use the shared
+    /// `text_edit` caret/selection model, Ctrl+A/C/X/V, IME preedit/commit and
+    /// paste. Choice fields are Host-authoritative (Enter / Space / arrows emit
+    /// `update_quick_connect_field` and wait for the projection).
+    ///
+    /// Legacy mode (older Host with no projected fields) keeps the old
+    /// single-input contract: printable text via `keystroke.key_char`, Space,
+    /// Backspace, Enter (submit), Escape (dismiss) and Ctrl+V. Dead keys /
+    /// compose starts follow [`quick_connect_prefer_text`] in both modes.
     fn handle_quick_connect_key(
         &mut self,
         ev: &KeyDownEvent,
@@ -4685,12 +5395,157 @@ impl ShellView {
             return false;
         }
 
+        if self.state.quick_connect.fields.is_empty() {
+            return self.handle_quick_connect_legacy_key(ev, window, cx);
+        }
+
+        // Keep a valid form focus (normalization is idempotent after the Host
+        // projection; this covers local/isolated tests too).
+        self.state.quick_connect.normalize_focus();
+        let focused_text = self.state.quick_connect.focused_text_field().is_some();
+
         // `prefer_character_input` keys: AltGr (Ctrl+Alt) appends its produced
-        // character; every other prefer-character key is a dead-key/compose
-        // start and is swallowed WITHOUT appending, even when GPUI puts the
-        // dead accent in `key_char` (e.g. "^", "'", "`"). This is the same
-        // policy as `map_key` for the terminal (see quick_connect_prefer_text);
-        // previously the handler fell through and typed the accent literally.
+        // text to the focused text field; every other prefer-character key is
+        // a dead-key/compose start and is swallowed WITHOUT appending, even
+        // when GPUI puts the dead accent in `key_char` (the same policy as the
+        // terminal's `map_key`, see [`quick_connect_prefer_text`]).
+        if let Some(text) = quick_connect_prefer_text(
+            ev.prefer_character_input,
+            modifiers.control,
+            modifiers.alt,
+            keystroke.key_char.as_deref(),
+        ) {
+            if let Some(text) = text {
+                if focused_text {
+                    self.quick_connect_insert_text(text, window, cx);
+                }
+            }
+            return true;
+        }
+
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            if modifiers.control && !modifiers.alt && !modifiers.platform && focused_text {
+                match keystroke.key.to_ascii_lowercase().as_str() {
+                    "v" => {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            self.quick_connect_insert_text(text.trim(), window, cx);
+                        }
+                    }
+                    "a" => self.quick_connect_select_all(cx),
+                    "c" => self.quick_connect_copy_selection(cx),
+                    "x" => self.quick_connect_cut_selection(window, cx),
+                    _ => {}
+                }
+            }
+            // Every other command chord is swallowed while the overlay is
+            // open so terminal shortcuts cannot reach a session behind it.
+            return true;
+        }
+
+        match keystroke.key.as_str() {
+            "escape" | "esc" => {
+                self.dispatch(ShellAction::CloseQuickConnect, window, cx);
+                true
+            }
+            "tab" => {
+                self.state.quick_connect.focus_step(!modifiers.shift);
+                self.state.quick_connect.clamp_caret();
+                cx.notify();
+                true
+            }
+            "enter" | "return" | "space" if !focused_text => {
+                self.activate_quick_connect_focus(window, cx);
+                true
+            }
+            "enter" | "return" => {
+                self.dispatch(ShellAction::QuickConnectFormSubmit, window, cx);
+                true
+            }
+            _ if focused_text => match keystroke.key.as_str() {
+                "backspace" | "bs" => {
+                    self.quick_connect_apply_text_edit(text_edit::backspace, window, cx);
+                    true
+                }
+                "delete" | "del" => {
+                    self.quick_connect_apply_text_edit(text_edit::delete, window, cx);
+                    true
+                }
+                "left" | "arrowleft" | "arrow_left" => {
+                    self.quick_connect_move_caret(text_edit::Motion::Left, modifiers.shift, cx);
+                    true
+                }
+                "right" | "arrowright" | "arrow_right" => {
+                    self.quick_connect_move_caret(text_edit::Motion::Right, modifiers.shift, cx);
+                    true
+                }
+                "up" | "arrowup" | "arrow_up" => {
+                    self.quick_connect_move_caret(text_edit::Motion::Home, modifiers.shift, cx);
+                    true
+                }
+                "down" | "arrowdown" | "arrow_down" => {
+                    self.quick_connect_move_caret(text_edit::Motion::End, modifiers.shift, cx);
+                    true
+                }
+                "home" => {
+                    self.quick_connect_move_caret(text_edit::Motion::Home, modifiers.shift, cx);
+                    true
+                }
+                "end" => {
+                    self.quick_connect_move_caret(text_edit::Motion::End, modifiers.shift, cx);
+                    true
+                }
+                "space" => {
+                    self.quick_connect_insert_text(" ", window, cx);
+                    true
+                }
+                _ => {
+                    if let Some(text) = keystroke
+                        .key_char
+                        .as_deref()
+                        .filter(|text| !text.is_empty())
+                    {
+                        self.quick_connect_insert_text(text, window, cx);
+                    } else if keystroke.key.chars().count() == 1 {
+                        let text = keystroke.key.clone();
+                        self.quick_connect_insert_text(&text, window, cx);
+                    }
+                    // Named navigation/media keys are swallowed, never typed
+                    // as their key names.
+                    true
+                }
+            },
+            _ => {
+                // Non-text focus: arrows step a choice value / protocol tab;
+                // every other key is swallowed so nothing edits text or leaks
+                // to the terminal behind the layer.
+                match keystroke.key.as_str() {
+                    "left" | "arrowleft" | "arrow_left" | "up" | "arrowup" | "arrow_up" => {
+                        self.quick_connect_step_choice_or_protocol(false, window, cx);
+                    }
+                    "right" | "arrowright" | "arrow_right" | "down" | "arrowdown"
+                    | "arrow_down" => {
+                        self.quick_connect_step_choice_or_protocol(true, window, cx);
+                    }
+                    _ => {}
+                }
+                true
+            }
+        }
+    }
+
+    /// Legacy single-input Quick Connect key path (older Host projection with
+    /// no form fields). Kept verbatim so the old input/rows keyboard contract
+    /// keeps working; Esc / Enter / Backspace / text / Ctrl+V stay on the same
+    /// Host calls as before.
+    fn handle_quick_connect_legacy_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let keystroke = &ev.keystroke;
+        let modifiers = keystroke.modifiers;
+
         if let Some(text) = quick_connect_prefer_text(
             ev.prefer_character_input,
             modifiers.control,
@@ -4757,18 +5612,269 @@ impl ShellView {
         }
     }
 
+    /// Activate the focused non-text Quick Connect stop (Enter / Space).
+    fn activate_quick_connect_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(focus) = self.state.quick_connect.focus.clone() else {
+            return;
+        };
+        match focus {
+            QuickConnectFocus::Protocol(id) => {
+                if self.state.quick_connect.protocol_id() != id.as_str() {
+                    self.dispatch(
+                        ShellAction::QuickConnectProtocol { protocol: id },
+                        window,
+                        cx,
+                    );
+                } else {
+                    cx.notify();
+                }
+            }
+            QuickConnectFocus::Field(id) => {
+                let is_choice = self
+                    .state
+                    .quick_connect
+                    .field(&id)
+                    .is_some_and(|field| field.is_choice());
+                let is_text = self
+                    .state
+                    .quick_connect
+                    .field(&id)
+                    .is_some_and(|field| field.is_text());
+                if is_choice {
+                    self.quick_connect_cycle_choice(&id, true, window, cx);
+                } else if is_text {
+                    self.dispatch(ShellAction::QuickConnectFormSubmit, window, cx);
+                }
+            }
+            QuickConnectFocus::RefreshSerialPorts => {
+                self.dispatch(ShellAction::RefreshQuickConnectSerialPorts, window, cx);
+            }
+            QuickConnectFocus::Submit => {
+                self.dispatch(ShellAction::QuickConnectFormSubmit, window, cx);
+            }
+            QuickConnectFocus::SaveAsSession => {
+                self.dispatch(ShellAction::QuickConnectSaveSession, window, cx);
+            }
+            QuickConnectFocus::Dismiss => {
+                self.dispatch(ShellAction::CloseQuickConnect, window, cx);
+            }
+        }
+    }
+
+    /// Arrow navigation on a non-text stop: a choice field cycles its Host
+    /// options; a protocol tab roves across SSH / Telnet / Serial and switches
+    /// through `set_quick_connect_protocol` when the target differs.
+    fn quick_connect_step_choice_or_protocol(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(focus) = self.state.quick_connect.focus.clone() else {
+            return;
+        };
+        match focus {
+            QuickConnectFocus::Field(id) => {
+                if self
+                    .state
+                    .quick_connect
+                    .field(&id)
+                    .is_some_and(|field| field.is_choice())
+                {
+                    self.quick_connect_cycle_choice(&id, forward, window, cx);
+                }
+            }
+            QuickConnectFocus::Protocol(id) => {
+                let order = ["ssh", "telnet", "serial"];
+                if let Some(index) = order.iter().position(|candidate| *candidate == id) {
+                    let next =
+                        (index as isize + if forward { 1 } else { -1 }).rem_euclid(3) as usize;
+                    let target = order[next].to_owned();
+                    self.dispatch(
+                        ShellAction::QuickConnectFocus {
+                            focus: QuickConnectFocus::Protocol(target.clone()),
+                        },
+                        window,
+                        cx,
+                    );
+                    if self.state.quick_connect.protocol_id() != target.as_str() {
+                        self.dispatch(
+                            ShellAction::QuickConnectProtocol { protocol: target },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Cycle one Host-projected choice field through its `options` (Enter /
+    /// Space / arrows). No optimistic selection: the Host projection updates
+    /// the value; the focus ring stays on the field.
+    fn quick_connect_cycle_choice(
+        &mut self,
+        field_id: &str,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.state.quick_connect.field(field_id) else {
+            return;
+        };
+        if !field.is_choice() || field.options.is_empty() {
+            return;
+        }
+        let len = field.options.len() as isize;
+        let current = field
+            .options
+            .iter()
+            .position(|option| option.id == field.value)
+            .map(|index| index as isize);
+        let next = match current {
+            Some(index) => (index + if forward { 1 } else { -1 }).rem_euclid(len) as usize,
+            None if forward => 0,
+            None => field.options.len() - 1,
+        };
+        let value = field.options[next].id.clone();
+        self.dispatch(
+            ShellAction::QuickConnectField {
+                field_id: field_id.to_owned(),
+                value,
+            },
+            window,
+            cx,
+        );
+        self.state.quick_connect.focus = Some(QuickConnectFocus::Field(field_id.to_owned()));
+        self.state.quick_connect.clamp_caret();
+        cx.notify();
+    }
+
+    /// Apply one caret-aware edit (`text_edit` model) to the focused text field
+    /// and send the full new value through `update_quick_connect_field`. The
+    /// Host projection confirms the optimistic value (pending echo guard).
+    fn quick_connect_apply_text_edit(
+        &mut self,
+        edit: impl FnOnce(&mut String, &mut text_edit::Caret) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(field) = self.state.quick_connect.focused_text_field() else {
+            return false;
+        };
+        let field_id = field.id.clone();
+        let mut value = field.value.clone();
+        let mut caret = self.state.quick_connect.caret;
+        if !edit(&mut value, &mut caret) {
+            return false;
+        }
+        self.state.quick_connect.caret = caret;
+        self.dispatch(
+            ShellAction::QuickConnectField { field_id, value },
+            window,
+            cx,
+        );
+        // The caret may have moved even when the value was already the pending
+        // text (apply_local returned false); keep the field repainting.
+        cx.notify();
+        true
+    }
+
+    /// Insert text at the focused `text` field's caret (single-line: line
+    /// breaks from paste become spaces).
+    fn quick_connect_insert_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = flatten_quick_connect_text(text);
+        if text.is_empty() {
+            return;
+        }
+        self.quick_connect_apply_text_edit(
+            |value, caret| text_edit::insert(value, caret, &text),
+            window,
+            cx,
+        );
+    }
+
+    fn quick_connect_select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(field) = self.state.quick_connect.focused_text_field() else {
+            return;
+        };
+        let value = field.value.clone();
+        let mut caret = self.state.quick_connect.caret;
+        if text_edit::select_all(&value, &mut caret) {
+            self.state.quick_connect.caret = caret;
+            cx.notify();
+        }
+    }
+
+    fn quick_connect_copy_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(field) = self.state.quick_connect.focused_text_field() else {
+            return;
+        };
+        let value = field.value.clone();
+        if let Some(selection) = self.state.quick_connect.caret.selection(&value) {
+            cx.write_to_clipboard(ClipboardItem::new_string(selection.to_owned()));
+        }
+    }
+
+    fn quick_connect_cut_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.state.quick_connect.focused_text_field() else {
+            return;
+        };
+        let field_id = field.id.clone();
+        let mut value = field.value.clone();
+        let mut caret = self.state.quick_connect.caret;
+        let Some(cut) = text_edit::cut(&mut value, &mut caret) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(cut));
+        self.state.quick_connect.caret = caret;
+        self.dispatch(
+            ShellAction::QuickConnectField { field_id, value },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn quick_connect_move_caret(
+        &mut self,
+        motion: text_edit::Motion,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.state.quick_connect.focused_text_field() else {
+            return;
+        };
+        let value = field.value.clone();
+        let mut caret = self.state.quick_connect.caret;
+        if text_edit::move_caret(&value, &mut caret, motion, extend) {
+            self.state.quick_connect.caret = caret;
+            cx.notify();
+        }
+    }
+
     fn append_quick_connect_text(
         &mut self,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // New form: platform paste / IME commits insert at the focused text
+        // field's caret. Legacy projection with no fields keeps the old
+        // Host-backed single-input append below.
+        if !self.state.quick_connect.fields.is_empty() {
+            self.quick_connect_insert_text(text, window, cx);
+            return;
+        }
         // The target is a single-line field: flatten line breaks from a
         // pasted multi-line block into spaces before handing it to the Host.
-        let text: String = text
-            .chars()
-            .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
-            .collect();
+        let text = flatten_quick_connect_text(text);
         if text.is_empty() {
             return;
         }
@@ -5005,6 +6111,11 @@ impl ShellView {
         ]
         .iter()
         .any(|kind| self.surface_active(*kind))
+            // New form: only the focused `text` field owns platform IME text;
+            // choice / button stops keep the keyboard on the shell key handler.
+            // A legacy projection with no fields keeps the single-input path.
+            && (self.state.quick_connect.fields.is_empty()
+                || self.state.quick_connect.focused_text_field().is_some())
     }
 }
 
@@ -5063,6 +6174,17 @@ impl EntityInputHandler for ShellView {
                 self.saved_rename_append(&text, cx);
             }
             if had_preedit {
+                cx.notify();
+            }
+            return;
+        }
+        // Serial HEX-send input: platform paste inserts at the shared caret
+        // (replacing any selection), never into the terminal or Host state.
+        if self.serial_hex_owns_text_input(window) {
+            self.ime.set_accepts_text(false);
+            if let Some(text) = item.text() {
+                self.serial_hex_insert(&text, cx);
+            } else if had_preedit {
                 cx.notify();
             }
             return;
@@ -5134,6 +6256,16 @@ impl EntityInputHandler for ShellView {
             }
             return;
         }
+        // Serial HEX-send input: IME commits / WM_CHAR insert at the shared
+        // caret, never to the terminal and never to Host state.
+        if self.serial_hex_owns_text_input(window) {
+            self.ime.set_accepts_text(false);
+            self.serial_hex_insert(text, cx);
+            if had_preedit {
+                cx.notify();
+            }
+            return;
+        }
         // Stage E / E5 (tool-window IME): in a tool window the committed text
         // (WM_CHAR / WM_IME_CHAR / IME GCS_RESULTSTR / platform paste) is routed
         // into the tool's focused text field through its own key handler. It
@@ -5192,6 +6324,17 @@ impl EntityInputHandler for ShellView {
             // Inline Saved Sessions rename: track the composing text only;
             // the field paints it inline at the caret, nothing is committed
             // until `replace_text_in_range` receives the result string.
+            self.ime.set_accepts_text(false);
+            let changed = self.ime_preedit.mark(new_text, new_selected_range);
+            if changed {
+                window.invalidate_character_coordinates();
+                cx.notify();
+            }
+            return;
+        }
+        // Serial HEX-send input: track composition only; the commit arrives
+        // through `replace_text_in_range` above.
+        if self.serial_hex_owns_text_input(window) {
             self.ime.set_accepts_text(false);
             let changed = self.ime_preedit.mark(new_text, new_selected_range);
             if changed {
@@ -5315,6 +6458,7 @@ impl EntityInputHandler for ShellView {
         self.terminal_owns_text_input(window)
             || self.quick_connect_owns_text_input(window)
             || self.saved_rename_owns_text_input(window)
+            || self.serial_hex_owns_text_input(window)
     }
 }
 
@@ -5592,6 +6736,48 @@ impl Render for ShellView {
             .min_w_0()
             .h_full()
             .overflow_hidden();
+        // Connection toolbar: below the full-width menu bar, at the top of the
+        // central workspace column only (never across the side docks). One bar
+        // per main window; native tool windows return earlier and have none.
+        // Narrow center columns switch the five buttons to icon-only so no
+        // action is ever dropped (labels stay in aria/tooltips).
+        let stripes_w = if state.focus_mode { 0.0 } else { 72.0 };
+        let left_w = if left_panels.is_empty() {
+            0.0
+        } else {
+            state.left_dock_width.max(160.0)
+        };
+        let right_w = if right_panels.is_empty() {
+            0.0
+        } else {
+            state.right_dock_width.max(180.0)
+        };
+        let center_w = (viewport.width.as_f32() - stripes_w - left_w - right_w).max(0.0);
+        let compact_toolbar = center_w < 540.0;
+        center = center.child(Self::connection_toolbar(
+            &theme,
+            &state,
+            self.chrome_focus.as_ref(),
+            compact_toolbar,
+            self.toolbar_encoding_anchor.clone(),
+            cx,
+        ));
+        // Serial advanced strip: a separate flex-none block in the center
+        // column (never a sixth connection-toolbar action). It is shown only
+        // while the Host reports a connected serial terminal for the focused
+        // tab; expanding the HEX block shrinks the measured workspace rect, so
+        // the existing viewport/PTY size sync and pointer/scrollbar geometry
+        // below adapt automatically.
+        if state.serial_advanced.visible {
+            center = center.child(Self::serial_advanced_strip(
+                &theme,
+                &state,
+                &self.serial_hex_draft,
+                self.serial_hex_caret,
+                self.serial_hex_focused,
+                cx,
+            ));
+        }
         // Workspace = TabBar + active content, exactly like the historical
         // main-shell IA: the strip spans only the center column so left/right
         // docks run full height from below the menu bar and are not invaded by
@@ -6037,6 +7223,531 @@ impl Render for ShellView {
 }
 
 impl ShellView {
+    /// Connection toolbar: five fixed actions in the central workspace column,
+    /// directly below the menu bar and above the tab strip/content. New
+    /// Connection, Disconnect, Reconnect, Save as Session, Character Encoding.
+    /// Every enablement flag comes from the Host projection; disabled buttons
+    /// stay in place with an aria reason + tooltip. Narrow center columns keep
+    /// all five buttons as icon-only controls (labels remain in aria/tooltip).
+    /// Serial advanced strip (connected serial terminal only).
+    ///
+    /// A compact first row holds DTR / RTS toggles, one-shot BREAK, the HEX
+    /// display toggle, HEX-log clear and the CR / LF / CRLF send-newline
+    /// choice. With HEX display on it adds the local draft input + Send button
+    /// and a read-only, height-capped, scrollable monospace RX/TX log block.
+    /// Every state comes from the Host projection; clicks only dispatch
+    /// `UiCall`s. The input's draft is local and never enters `ShellState`.
+    fn serial_advanced_strip(
+        theme: &Theme,
+        state: &ShellState,
+        draft: &str,
+        caret: text_edit::Caret,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let serial = &state.serial_advanced;
+        let mut strip = div()
+            .id("serial-advanced-strip")
+            .accessibility_id("serial-advanced-strip")
+            .role(Role::Toolbar)
+            .aria_label(shell_tr("Serial tools"))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .gap_1()
+            .px(px(8.0))
+            .py(px(5.0))
+            .bg(theme.surface_bg)
+            .border_b_1()
+            .border_color(theme.border);
+
+        let mut controls = div()
+            .id("serial-advanced-controls")
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(shell_tr("Serial tools")),
+            )
+            .child(Self::toggle_button(
+                "serial-dtr-toggle",
+                "DTR",
+                serial.dtr,
+                theme,
+                cx,
+                super::serial_advanced::dtr_action(!serial.dtr),
+            ))
+            .child(Self::toggle_button(
+                "serial-rts-toggle",
+                "RTS",
+                serial.rts,
+                theme,
+                cx,
+                super::serial_advanced::rts_action(!serial.rts),
+            ))
+            .child(Self::secondary_button(
+                "serial-send-break",
+                "Send Break",
+                theme,
+                cx,
+                super::serial_advanced::send_break_action(),
+            ))
+            .child(Self::toggle_button(
+                "serial-hex-display-toggle",
+                "HEX display",
+                serial.hex_display,
+                theme,
+                cx,
+                super::serial_advanced::hex_toggle_action(),
+            ))
+            .child(Self::secondary_button(
+                "serial-hex-clear",
+                "Clear HEX",
+                theme,
+                cx,
+                super::serial_advanced::hex_clear_action(),
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(shell_tr("HEX send newline")),
+            );
+        for (id, label) in super::serial_advanced::HEX_NEWLINE_OPTIONS {
+            controls = controls.child(Self::toggle_button(
+                super::serial_advanced::newline_button_id(id),
+                label,
+                serial.hex_send_newline_id == id,
+                theme,
+                cx,
+                super::serial_advanced::newline_action(id),
+            ));
+        }
+        strip = strip.child(controls);
+
+        // Inline Host error (invalid HEX / exact raw write unavailable / line
+        // error). Shown verbatim only while non-empty; no terminal output.
+        if !serial.error_text.is_empty() {
+            strip = strip.child(
+                div()
+                    .id("serial-advanced-error")
+                    .text_xs()
+                    .text_color(theme.critical)
+                    .aria_label(SharedString::from(
+                        super::serial_advanced::serial_error_display(&serial.error_text),
+                    ))
+                    .child(SharedString::from(
+                        super::serial_advanced::serial_error_display(&serial.error_text),
+                    )),
+            );
+        }
+
+        if !serial.hex_display {
+            return strip;
+        }
+
+        let send_enabled = super::serial_advanced::hex_send_ready(true, true, draft);
+        let mut input_row = div()
+            .id("serial-hex-send-row")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(shell_tr("HEX to send")),
+            );
+        let mut field = div()
+            .id("serial-hex-input")
+            .accessibility_id("serial-hex-input")
+            .role(Role::TextInput)
+            .flex_1()
+            .min_w_0()
+            .h(px(28.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .rounded_md()
+            .border_1()
+            .border_color(if focused {
+                theme.focus_ring
+            } else {
+                theme.input_border
+            })
+            .bg(theme.input_bg)
+            .text_size(px(12.5))
+            .font_family("Consolas")
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_serial_hex_input(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_serial_hex_input(window, cx);
+                    this.open_text_context_menu(
+                        text_context_menu::TextMenuTarget::SerialHex,
+                        ev.position.x.as_f32(),
+                        ev.position.y.as_f32(),
+                        cx,
+                    );
+                    cx.notify();
+                }),
+            );
+        if focused {
+            field = field.child(text_edit::line_with_caret(
+                draft,
+                caret,
+                12.5,
+                theme.text_primary,
+                theme.text_primary,
+                theme.accent.opacity(0.32),
+            ));
+        } else if draft.is_empty() {
+            field = field.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from("48 65 6C 6C 6F")),
+            );
+        } else {
+            field = field.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.text_primary)
+                    .child(SharedString::from(draft.to_owned())),
+            );
+        }
+        field = field.aria_label(shell_tr("HEX to send"));
+        field =
+            accessibility::with_tooltip(field, SharedString::from(shell_tr("HEX to send")), theme);
+        input_row = input_row.child(field);
+
+        let mut send = div()
+            .id("serial-hex-send-button")
+            .accessibility_id("serial-hex-send-button")
+            .role(Role::Button)
+            .aria_label(shell_tr("Send"))
+            .aria_disabled(!send_enabled)
+            .flex_none()
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .px_3()
+            .rounded_md()
+            .text_xs()
+            .bg(if send_enabled {
+                theme.accent
+            } else {
+                theme.control_bg
+            })
+            .text_color(if send_enabled {
+                theme.accent_text
+            } else {
+                theme.text_disabled
+            });
+        if send_enabled {
+            send = send
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.accent_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        if super::serial_advanced::hex_send_allowed(
+                            false,
+                            this.serial_hex_last_send
+                                .map(|sent| sent.elapsed().as_millis()),
+                        ) {
+                            this.serial_hex_last_send = Some(std::time::Instant::now());
+                            let action =
+                                super::serial_advanced::hex_send_action(&this.serial_hex_draft);
+                            this.dispatch(action, window, cx);
+                        }
+                    }),
+                );
+        } else {
+            send = send.cursor_not_allowed().opacity(0.55);
+        }
+        send = send.child(shell_tr("Send"));
+        input_row = input_row.child(accessibility::with_tooltip(
+            send,
+            SharedString::from(shell_tr("Send")),
+            theme,
+        ));
+        strip = strip.child(input_row);
+
+        let mut log = div()
+            .id("serial-hex-log")
+            .accessibility_id("serial-hex-log")
+            .w_full()
+            .max_h(px(132.0))
+            .overflow_y_scroll()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.terminal_bg)
+            .px_2()
+            .py_1()
+            .font_family("Consolas")
+            .text_size(px(11.5))
+            .text_color(theme.text_secondary);
+        if serial.hex_text.is_empty() {
+            log = log
+                .text_color(theme.text_muted)
+                .child(SharedString::from(shell_tr("No HEX traffic yet.")));
+        } else {
+            log = log.child(SharedString::from(serial.hex_text.clone()));
+        }
+        strip.child(log)
+    }
+
+    fn connection_toolbar(
+        theme: &Theme,
+        state: &ShellState,
+        focused: Option<&accessibility::ChromeStop>,
+        compact: bool,
+        encoding_anchor: Rc<RefCell<Option<(f32, f32)>>>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut bar = div()
+            .id("connection-toolbar")
+            .accessibility_id("connection-toolbar")
+            .role(Role::Toolbar)
+            .aria_label(shell_tr("Connection toolbar"))
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .flex_none()
+            .w_full()
+            .min_h(px(CONNECTION_TOOLBAR_H))
+            .px(px(8.0))
+            .py(px(4.0))
+            .bg(theme.surface_bg)
+            .border_b_1()
+            .border_color(theme.border);
+        for action in ConnectionToolbarAction::ALL {
+            let is_focused = matches!(
+                focused,
+                Some(accessibility::ChromeStop::Toolbar(stop)) if *stop == action
+            );
+            bar = bar.child(Self::connection_toolbar_button(
+                theme,
+                state,
+                action,
+                is_focused,
+                compact,
+                encoding_anchor.clone(),
+                cx,
+            ));
+        }
+        bar
+    }
+
+    /// One connection-toolbar button. `28 px` high in the existing v2 control
+    /// style, icon + short label (icon-only when compact). Disabled buttons
+    /// keep their space and expose the short Host-state reason via tooltip and
+    /// `aria_description`; no click handler is attached.
+    fn connection_toolbar_button(
+        theme: &Theme,
+        state: &ShellState,
+        action: ConnectionToolbarAction,
+        focused: bool,
+        compact: bool,
+        encoding_anchor: Rc<RefCell<Option<(f32, f32)>>>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let enabled = action.enabled(state);
+        // The Encoding trigger shows the Host-projected current encoding
+        // (e.g. UTF-8), not a fixed label. Disabled keeps the same current
+        // encoding text as a placeholder and appends the disabled reason to
+        // the tooltip.
+        let encoding_label = encoding_display_label(&state.connection_toolbar.encoding_id);
+        let label = if action == ConnectionToolbarAction::Encoding {
+            encoding_label.clone()
+        } else {
+            i18n::t(action.label()).to_owned()
+        };
+        let reason = if enabled {
+            ""
+        } else {
+            i18n::t(action.disabled_reason(state))
+        };
+        let aria_label = if action == ConnectionToolbarAction::Encoding {
+            format!("{}: {}", i18n::t(action.label()), label)
+        } else {
+            label.clone()
+        };
+        let tooltip = if enabled {
+            aria_label.clone()
+        } else if action == ConnectionToolbarAction::Encoding {
+            format!("{label} · {reason}")
+        } else {
+            reason.to_owned()
+        };
+        let mut button = div()
+            .id(SharedString::from(format!(
+                "connection-toolbar-{}",
+                toolbar_action_id(action)
+            )))
+            .accessibility_id(SharedString::from(format!(
+                "connection-toolbar-{}",
+                toolbar_action_id(action)
+            )))
+            .role(Role::Button)
+            .aria_label(SharedString::from(aria_label))
+            .aria_disabled(!enabled)
+            .relative()
+            .h(px(28.0))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .when(compact, |el| el.px_1())
+            .when(!compact, |el| el.px_2())
+            .rounded_md()
+            .border_1()
+            .border_color(if focused {
+                theme.focus_ring
+            } else {
+                rgba(0x00000000)
+            })
+            .when(focused, |el| el.bg(theme.selection_bg))
+            .text_color(if enabled {
+                theme.text_secondary
+            } else {
+                theme.text_disabled
+            })
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+            })
+            .when(!enabled, |el| el.cursor_not_allowed().opacity(0.55))
+            .child(icons::icon(
+                action.icon(),
+                icons::ICON_MD,
+                if enabled {
+                    theme.text_secondary
+                } else {
+                    theme.text_disabled
+                },
+            ));
+        if !compact {
+            button = button.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(px(12.0))
+                    .child(SharedString::from(label)),
+            );
+        }
+        if !compact && action == ConnectionToolbarAction::Encoding {
+            button = button.child(icons::icon(
+                "chevron-down",
+                icons::ICON_SM,
+                if enabled {
+                    theme.text_secondary
+                } else {
+                    theme.text_disabled
+                },
+            ));
+        }
+        if !enabled {
+            button = button.aria_description(SharedString::from(reason));
+        }
+        if enabled {
+            button = match action {
+                ConnectionToolbarAction::NewConnection => button.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.dispatch(ShellAction::OpenQuickConnect, window, cx);
+                    }),
+                ),
+                ConnectionToolbarAction::Disconnect => button.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.dispatch(ShellAction::DisconnectActiveSession, window, cx);
+                    }),
+                ),
+                ConnectionToolbarAction::Reconnect => button.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.dispatch(ShellAction::ReconnectActiveSession, window, cx);
+                    }),
+                ),
+                ConnectionToolbarAction::SaveSession => button.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.dispatch(ShellAction::SaveActiveConnectionAsSession, window, cx);
+                    }),
+                ),
+                ConnectionToolbarAction::Encoding => button.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.clear_serial_hex_focus();
+                        this.ime.set_accepts_text(false);
+                        this.popup = Some(PopupMenu::Encoding {
+                            anchor_x: ev.position.x.as_f32(),
+                            anchor_y: ev.position.y.as_f32() + 18.0,
+                        });
+                        this.reset_popup_selection();
+                        cx.notify();
+                    }),
+                ),
+            };
+        }
+        if action == ConnectionToolbarAction::Encoding {
+            // Paint-only probe: records the button bounds for keyboard-opened
+            // dropdown anchoring without owning any hitbox.
+            let anchor = encoding_anchor;
+            button = button.child(
+                gpui::canvas(
+                    move |bounds, _window, _cx| {
+                        *anchor.borrow_mut() = Some((
+                            bounds.origin.x.as_f32(),
+                            bounds.origin.y.as_f32() + bounds.size.height.as_f32() + 2.0,
+                        ));
+                    },
+                    |_bounds, _state, _window, _cx| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        accessibility::with_tooltip(button, SharedString::from(tooltip), theme)
+    }
+
     /// Compact top row: tabs, the `+` new-tab button, and dock/focus switches.
     ///
     /// There is deliberately no window title or drag region here; the MVP uses
@@ -6072,7 +7783,21 @@ impl ShellView {
             let label = tab_strip_label(tab);
             let connected = tab.connected;
             let ai_origin = tab.ai_origin;
-            let tab_label = SharedString::from(shell_fmt("Tab: {0}", &[label.as_str()]));
+            // Disconnect fallback tabs always read as local shells; a `new` tab
+            // reveals its local shell whenever the Quick Connect layer is not
+            // covering it. Both are visible text tags (not colour-only).
+            let local_shell = tab_uses_local_shell(tab, is_active, state.quick_connect.visible);
+            let disconnected = tab.connection_badge == "disconnected";
+            let mut accessible = shell_fmt("Tab: {0}", &[label.as_str()]);
+            if local_shell {
+                accessible.push_str(" · ");
+                accessible.push_str(shell_tr("Local shell"));
+            }
+            if disconnected {
+                accessible.push_str(" · ");
+                accessible.push_str(shell_tr("Disconnected"));
+            }
+            let tab_label = SharedString::from(accessible);
             // S4: roving chrome focus — the focused tab carries the 1px
             // `focus_ring` border while the chrome ring owns the keyboard.
             let tab_focused = matches!(
@@ -6176,7 +7901,13 @@ impl ShellView {
                 );
 
             let tab_icon = if tab.mode == TabMode::New {
-                "plus"
+                if local_shell {
+                    "terminal"
+                } else {
+                    "plus"
+                }
+            } else if local_shell {
+                "terminal"
             } else {
                 icons::known_icon_name(&tab.icon_name, "terminal")
             };
@@ -6195,6 +7926,38 @@ impl ShellView {
                     .truncate()
                     .child(SharedString::from(label.clone())),
             );
+            if local_shell {
+                tab_el = tab_el.child(
+                    div()
+                        .id(SharedString::from(format!("tab-local-shell-{}", tab.id)))
+                        .role(Role::Label)
+                        .aria_label(SharedString::from(shell_tr("Local shell")))
+                        .flex_none()
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_size(px(10.0))
+                        .text_color(theme.text_secondary)
+                        .child(shell_tr("Local shell")),
+                );
+            }
+            if disconnected {
+                tab_el = tab_el.child(
+                    div()
+                        .id(SharedString::from(format!("tab-disconnected-{}", tab.id)))
+                        .role(Role::Label)
+                        .aria_label(SharedString::from(shell_tr("Disconnected")))
+                        .flex_none()
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_size(px(10.0))
+                        .text_color(theme.text_secondary)
+                        .child(shell_tr("Disconnected")),
+                );
+            }
             // N9: Host-projected input-sync membership badge (`sync_role_text`
             // == "sync"). The tab strip badges every member; the banner/toggle
             // remains scoped to the focused terminal.
@@ -6900,7 +8663,7 @@ impl ShellView {
         for (index, row) in state.session_tree.iter().enumerate() {
             let depth = row.indent_depth();
             let indent = session_tree::indent(depth);
-            let session_icon = icons::known_icon_name(&row.icon_name, "terminal");
+            let session_icon = icons::session_row_icon_name(&row.icon_name, &row.session_type);
             let label = if row.label.is_empty() {
                 row.id.clone()
             } else {
@@ -7657,17 +9420,8 @@ impl ShellView {
                     workspace = workspace.child(Self::workspace_notice(
                         theme,
                         "No tabs open",
-                        "Open a new tab to start Quick Connect.",
+                        "Open a new tab or use New Connection in the toolbar.",
                         Some(("New tab", ShellAction::NewTab)),
-                        cx,
-                    ));
-                }
-                WorkspaceContent::NewTab => {
-                    workspace = workspace.child(Self::workspace_notice(
-                        theme,
-                        "Quick Connect is closed",
-                        "Open Quick Connect to enter a target or pick a recent connection.",
-                        Some(("Open Quick Connect", ShellAction::OpenQuickConnect)),
                         cx,
                     ));
                 }
@@ -7997,6 +9751,22 @@ impl ShellView {
                 let connected = tab.connected;
                 let ai_origin = tab.ai_origin;
                 let is_new = tab.is_new_tab();
+                // Same semantics as the main strip: a `new` tab shows its
+                // running local shell whenever Quick Connect is not covering
+                // this leaf, and a fallback tab always reads as local shell.
+                let local_shell =
+                    tab.shows_local_shell(leaf_focused && state.quick_connect.visible);
+                let disconnected = tab.shows_disconnected();
+                let mut accessible = shell_fmt("Tab: {0}", &[label.as_str()]);
+                if local_shell {
+                    accessible.push_str(" · ");
+                    accessible.push_str(shell_tr("Local shell"));
+                }
+                if disconnected {
+                    accessible.push_str(" · ");
+                    accessible.push_str(shell_tr("Disconnected"));
+                }
+                let accessible = SharedString::from(accessible);
                 let tab_focused = matches!(
                     &chrome_focus,
                     Some(accessibility::ChromeStop::SplitTab { pane_id: focused_pane, id })
@@ -8005,7 +9775,7 @@ impl ShellView {
                 let mut chip = div()
                     .id(SharedString::from(format!("split-tab-{pane_id}-{tab_id}")))
                     .role(Role::Tab)
-                    .aria_label(SharedString::from(shell_fmt("Tab: {0}", &[label.as_str()])))
+                    .aria_label(accessible.clone())
                     .aria_selected(is_active)
                     .flex()
                     .flex_row()
@@ -8099,7 +9869,13 @@ impl ShellView {
                         }),
                     );
                 let tab_icon = if is_new {
-                    "plus"
+                    if local_shell {
+                        "terminal"
+                    } else {
+                        "plus"
+                    }
+                } else if local_shell {
+                    "terminal"
                 } else {
                     icons::known_icon_name(&tab.icon_name, "terminal")
                 };
@@ -8118,6 +9894,42 @@ impl ShellView {
                         .truncate()
                         .child(SharedString::from(label.clone())),
                 );
+                if local_shell {
+                    chip = chip.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "split-tab-local-shell-{pane_id}-{tab_id}"
+                            )))
+                            .role(Role::Label)
+                            .aria_label(SharedString::from(shell_tr("Local shell")))
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(10.0))
+                            .text_color(theme.text_secondary)
+                            .child(shell_tr("Local shell")),
+                    );
+                }
+                if disconnected {
+                    chip = chip.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "split-tab-disconnected-{pane_id}-{tab_id}"
+                            )))
+                            .role(Role::Label)
+                            .aria_label(SharedString::from(shell_tr("Disconnected")))
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(10.0))
+                            .text_color(theme.text_secondary)
+                            .child(shell_tr("Disconnected")),
+                    );
+                }
                 if !tab.sync_role_text.is_empty() {
                     chip = chip.child(sync_input::tab_badge(
                         theme,
@@ -8148,6 +9960,7 @@ impl ShellView {
                     },
                     20.0,
                 ));
+                chip = accessibility::with_tooltip(chip, accessible, theme);
                 strip = strip.child(chip);
             }
 
@@ -8265,7 +10078,16 @@ impl ShellView {
                 .overflow_hidden()
                 .bg(theme.terminal_bg);
 
-            if leaf.is_terminal() {
+            // The Quick Connect layer covers the focused leaf whenever the
+            // Host reports it visible (a reused local-shell/disconnected tab
+            // can still be `mode_text == "terminal"`). With the layer hidden,
+            // `new` leaves render their running local-shell terminal like a
+            // terminal tab; non-focused leaves never show the layer.
+            let focused_overlay = leaf_focused && state.quick_connect.visible;
+            let shows_terminal = !focused_overlay && (leaf.is_terminal() || leaf.is_new_tab());
+            if focused_overlay {
+                content = content.child(Self::quick_connect_overlay(theme, state, &qc_preedit, cx));
+            } else if shows_terminal {
                 // Stage F (Q7): focused leaf → primary snapshot; every other
                 // terminal leaf → its own frame keyed by Host pane id. The old
                 // secondary frame is only a fallback for the first non-focused
@@ -8337,29 +10159,6 @@ impl ShellView {
                         theme,
                         "Waiting for terminal",
                         detail,
-                        None,
-                        cx,
-                    ));
-                }
-            } else if leaf.is_new_tab() {
-                if leaf_focused && state.quick_connect.visible {
-                    // TAB-6: the Quick Connect overlay belongs to the focused
-                    // leaf only; other leaves stay normal terminals.
-                    content =
-                        content.child(Self::quick_connect_overlay(theme, state, &qc_preedit, cx));
-                } else if leaf_focused {
-                    content = content.child(Self::workspace_notice(
-                        theme,
-                        "Quick Connect is closed",
-                        "Open Quick Connect to enter a target or pick a recent connection.",
-                        Some(("Open Quick Connect", ShellAction::OpenQuickConnect)),
-                        cx,
-                    ));
-                } else {
-                    content = content.child(Self::workspace_notice(
-                        theme,
-                        "Quick Connect",
-                        "This pane has a New Tab. Click it to focus, then enter a target.",
                         None,
                         cx,
                     ));
@@ -9335,10 +11134,12 @@ impl ShellView {
         notice
     }
 
-    /// Quick Connect overlay. Everything shown is Host projection data:
-    /// `input`, `error`, `history_enabled` and `rows`. When the overlay is
-    /// open, the view routes keystrokes to this field (see
-    /// [`Self::handle_quick_connect_key`]).
+    /// Quick Connect layer: a protocol-tabbed form over the still-running
+    /// terminal. Everything shown is Host projection data (`protocol`,
+    /// `fields`, `error`, `rows`, legacy `input`). When `fields` is empty the
+    /// old single SSH input is rendered as a compatibility fallback. The layer
+    /// only hides on Close / Esc (dismiss_quick_connect); it never closes the
+    /// underlying tab.
     fn quick_connect_overlay(
         theme: &Theme,
         state: &ShellState,
@@ -9346,7 +11147,12 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let quick_connect = &state.quick_connect;
-        let has_input = !quick_connect.input.is_empty();
+        let legacy = quick_connect.fields.is_empty();
+        let focused_text = quick_connect
+            .focused_text_field()
+            .map(|field| field.id.clone());
+        let focus = quick_connect.focus.clone();
+        let protocol = quick_connect.protocol_id().to_owned();
 
         let mut card = div()
             .id("quick-connect")
@@ -9355,7 +11161,10 @@ impl ShellView {
             .flex()
             .flex_col()
             .gap_3()
-            .w(px(560.0))
+            .w(px(620.0))
+            .max_w_full()
+            .max_h_full()
+            .overflow_y_scroll()
             .p_4()
             .rounded_lg()
             .bg(theme.overlay_bg)
@@ -9388,60 +11197,600 @@ impl ShellView {
                 )),
         );
 
-        // Target field: a styled read-out of the Host-backed input that owns
-        // the keyboard while the overlay is open (accent border = focused).
-        let mut field = div()
-            .id("quick-connect-input")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .w_full()
-            .min_h(px(36.0))
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .bg(theme.input_bg)
-            .border_1()
-            .border_color(theme.accent);
-        // Stage F / task-4: inline IME preedit at the end of the Host-backed
-        // target text (Quick Connect's field is append-only). The composing
-        // text is painted only; nothing is sent to the Host until commit.
-        let preedit_active = preedit.is_active();
-        if has_input && !preedit_active {
-            field = field.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.text_primary)
-                    .child(SharedString::from(quick_connect.input.clone())),
-            );
-        } else if preedit_active {
-            let caret = super::text_edit::Caret::end_of(&quick_connect.input);
-            field = field.child(super::ime_preedit::line_with_caret_and_preedit(
-                &quick_connect.input,
-                caret,
-                preedit,
-                13.0,
-                theme.text_primary,
-                theme.accent,
-                theme.accent.opacity(0.32),
-            ));
+        if !legacy {
+            // Protocol tabs (SSH / Telnet / Serial), selected from the Host.
+            let mut protocol_row = div()
+                .id("quick-connect-protocols")
+                .role(Role::TabList)
+                .aria_label(SharedString::from(shell_tr("Protocol")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .w_full();
+            for id in ["ssh", "telnet", "serial"] {
+                let selected = protocol == id;
+                let focused = focus
+                    .as_ref()
+                    .is_some_and(|stop| stop == &QuickConnectFocus::Protocol(id.to_owned()));
+                let label = quick_connect_protocol_label(id);
+                let tab = div()
+                    .id(SharedString::from(format!("quick-connect-protocol-{id}")))
+                    .role(Role::Tab)
+                    .aria_label(SharedString::from(label.clone()))
+                    .aria_selected(selected)
+                    .flex_none()
+                    .h(px(28.0))
+                    .px_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if focused {
+                        theme.focus_ring
+                    } else if selected {
+                        theme.border
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .when(selected, |el| {
+                        el.bg(theme.tab_active_bg).text_color(theme.text_primary)
+                    })
+                    .when(!selected, |el| el.text_color(theme.text_secondary))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let id = id.to_owned();
+                            move |this, _ev: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.dispatch(
+                                    ShellAction::QuickConnectFocus {
+                                        focus: QuickConnectFocus::Protocol(id.clone()),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                if this.state.quick_connect.protocol_id() != id.as_str() {
+                                    this.dispatch(
+                                        ShellAction::QuickConnectProtocol {
+                                            protocol: id.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                        }),
+                    )
+                    .child(SharedString::from(label));
+                protocol_row = protocol_row.child(tab);
+            }
+            if protocol == "serial" {
+                let focused = focus
+                    .as_ref()
+                    .is_some_and(|stop| stop == &QuickConnectFocus::RefreshSerialPorts);
+                let mut refresh = div()
+                    .id("quick-connect-refresh-ports")
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(shell_tr("Refresh Ports")))
+                    .flex_none()
+                    .h(px(28.0))
+                    .px_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if focused {
+                        theme.focus_ring
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.dispatch(
+                                ShellAction::QuickConnectFocus {
+                                    focus: QuickConnectFocus::RefreshSerialPorts,
+                                },
+                                window,
+                                cx,
+                            );
+                            this.dispatch(ShellAction::RefreshQuickConnectSerialPorts, window, cx);
+                        }),
+                    )
+                    .child(icons::icon("refresh", icons::ICON_SM, theme.text_secondary))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(shell_tr("Refresh Ports")),
+                    );
+                refresh = accessibility::with_tooltip(
+                    refresh,
+                    SharedString::from(shell_tr("Refresh Ports")),
+                    theme,
+                );
+                protocol_row = protocol_row.child(div().flex_1()).child(refresh);
+            }
+            card = card.child(protocol_row);
+
+            // Dynamic fields: text (single-line) / choice (segmented or dropdown).
+            let mut form = div()
+                .id("quick-connect-form")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .w_full();
+            for field in &quick_connect.fields {
+                let field_id = field.id.clone();
+                let field_label = quick_connect_field_label(&field.label);
+                let field_stop = QuickConnectFocus::Field(field.id.clone());
+                let field_focused = focus.as_ref() == Some(&field_stop);
+                let mut row = div()
+                    .id(SharedString::from(format!(
+                        "quick-connect-field-row-{}",
+                        field.id
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(92.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(SharedString::from(field_label.clone())),
+                    );
+                if field.is_text() {
+                    let value = field.value.clone();
+                    let focused_here = focused_text.as_deref() == Some(field.id.as_str());
+                    let placeholder = if field.placeholder.is_empty() {
+                        field_label.clone()
+                    } else {
+                        field.placeholder.clone()
+                    };
+                    let mut input = div()
+                        .id(SharedString::from(format!(
+                            "quick-connect-field-{}",
+                            field.id
+                        )))
+                        .role(Role::TextInput)
+                        .aria_label(SharedString::from(field_label.clone()))
+                        .aria_placeholder(SharedString::from(placeholder.clone()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .h(px(32.0))
+                        .px_2()
+                        .rounded_md()
+                        .bg(theme.input_bg)
+                        .border_1()
+                        .border_color(if field_focused {
+                            theme.focus_ring
+                        } else {
+                            theme.input_border
+                        })
+                        .cursor_text();
+                    if !value.is_empty() {
+                        input = input.aria_value(SharedString::from(value.clone()));
+                    }
+                    if focused_here && (!value.is_empty() || preedit.is_active()) {
+                        input = input.child(super::ime_preedit::line_with_caret_and_preedit(
+                            &value,
+                            quick_connect.caret,
+                            preedit,
+                            13.0,
+                            theme.text_primary,
+                            theme.accent,
+                            theme.accent.opacity(0.32),
+                        ));
+                    } else if value.is_empty() {
+                        input = input.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(placeholder)),
+                        );
+                        if focused_here {
+                            input = input
+                                .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+                        }
+                    } else {
+                        input = input.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.text_primary)
+                                .child(SharedString::from(value.clone())),
+                        );
+                    }
+                    let focus_id = field.id.clone();
+                    input = input.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.dispatch(
+                                ShellAction::QuickConnectFocus {
+                                    focus: QuickConnectFocus::Field(focus_id.clone()),
+                                },
+                                window,
+                                cx,
+                            );
+                        }),
+                    );
+                    let menu_focus_id = field.id.clone();
+                    input = input.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.dispatch(
+                                ShellAction::QuickConnectFocus {
+                                    focus: QuickConnectFocus::Field(menu_focus_id.clone()),
+                                },
+                                window,
+                                cx,
+                            );
+                            this.open_text_context_menu(
+                                crate::view::text_context_menu::TextMenuTarget::QuickConnectField,
+                                ev.position.x.as_f32(),
+                                ev.position.y.as_f32(),
+                                cx,
+                            );
+                        }),
+                    );
+                    if quick_connect_text_has_suggestions(field) {
+                        let mut suggestions = div()
+                            .id(SharedString::from(format!(
+                                "quick-connect-field-{}-suggestions",
+                                field.id
+                            )))
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .w_full();
+                        let mut suggestion_count = 0usize;
+                        for option in &field.options {
+                            let option_label =
+                                quick_connect_option_label(&field.id, &option.id, &option.label);
+                            if option_label.trim().is_empty() && option.id.trim().is_empty() {
+                                continue;
+                            }
+                            suggestion_count += 1;
+                            let option_id = option.id.clone();
+                            let selected = option_id == field.value;
+                            let chip_id = SharedString::from(format!(
+                                "quick-connect-field-{}-suggestion-{}",
+                                field.id, option.id
+                            ));
+                            let aria = format!("{}: {}", field_label, option_label);
+                            let focus_field_id = field.id.clone();
+                            let field_id_for_click = field.id.clone();
+                            let chip = div()
+                                .id(chip_id)
+                                .role(Role::Button)
+                                .aria_label(SharedString::from(aria))
+                                .aria_selected(selected)
+                                .flex_none()
+                                .h(px(24.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if selected {
+                                    theme.focus_ring
+                                } else {
+                                    theme.input_border
+                                })
+                                .when(selected, |el| {
+                                    el.bg(theme.accent_soft).text_color(theme.text_primary)
+                                })
+                                .when(!selected, |el| el.text_color(theme.text_secondary))
+                                .text_size(px(11.5))
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style.bg(theme.hover_bg).text_color(theme.text_primary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.dispatch(
+                                            ShellAction::QuickConnectFocus {
+                                                focus: QuickConnectFocus::Field(
+                                                    focus_field_id.clone(),
+                                                ),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                        if !selected {
+                                            this.dispatch(
+                                                ShellAction::QuickConnectField {
+                                                    field_id: field_id_for_click.clone(),
+                                                    value: option_id.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                )
+                                .child(SharedString::from(option_label));
+                            suggestions = suggestions.child(chip);
+                        }
+                        let mut control = div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(input);
+                        if suggestion_count > 0 {
+                            control = control.child(suggestions);
+                        }
+                        row = row.child(control);
+                    } else {
+                        row = row.child(input.flex_1());
+                    }
+                } else if field.is_choice() {
+                    let current_label = field
+                        .options
+                        .iter()
+                        .find(|option| option.id == field.value)
+                        .map(|option| {
+                            quick_connect_option_label(&field.id, &option.id, &option.label)
+                        })
+                        .unwrap_or_else(|| {
+                            if field.id == "port" && field.value.trim().is_empty() {
+                                shell_tr("No serial port selected").to_owned()
+                            } else {
+                                field.value.clone()
+                            }
+                        });
+                    if field.options.len() <= 4 {
+                        let mut track = div()
+                            .id(SharedString::from(format!(
+                                "quick-connect-choice-{}",
+                                field.id
+                            )))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .p_0p5()
+                            .rounded_md()
+                            .bg(theme.input_bg)
+                            .border_1()
+                            .border_color(if field_focused {
+                                theme.focus_ring
+                            } else {
+                                theme.input_border
+                            });
+                        for option in &field.options {
+                            let selected = option.id == field.value;
+                            let chip_id = SharedString::from(format!(
+                                "quick-connect-field-{}-option-{}",
+                                field.id, option.id
+                            ));
+                            let option_label =
+                                quick_connect_option_label(&field.id, &option.id, &option.label);
+                            let aria = format!("{}: {}", field_label, option_label);
+                            let option_id = option.id.clone();
+                            let field_id_for_click = field_id.clone();
+                            let mut chip = div()
+                                .id(chip_id)
+                                .role(Role::RadioButton)
+                                .aria_label(SharedString::from(aria))
+                                .aria_selected(selected)
+                                .flex_none()
+                                .h(px(26.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.0))
+                                .text_size(px(12.0))
+                                .text_color(if selected {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .when(selected, |el| {
+                                    el.bg(theme.accent_soft)
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                })
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(theme.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.dispatch(
+                                            ShellAction::QuickConnectFocus {
+                                                focus: QuickConnectFocus::Field(
+                                                    field_id_for_click.clone(),
+                                                ),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                        if !selected {
+                                            this.dispatch(
+                                                ShellAction::QuickConnectField {
+                                                    field_id: field_id_for_click.clone(),
+                                                    value: option_id.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                )
+                                .child(SharedString::from(option_label));
+                            if field_focused && selected {
+                                chip = chip.border_1().border_color(theme.focus_ring);
+                            }
+                            track = track.child(chip);
+                        }
+                        row = row.child(track);
+                    } else {
+                        let mut trigger = div()
+                            .id(SharedString::from(format!(
+                                "quick-connect-field-{}-trigger",
+                                field.id
+                            )))
+                            .role(Role::ComboBox)
+                            .aria_label(SharedString::from(field_label.clone()))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(32.0))
+                            .px_2()
+                            .rounded_md()
+                            .bg(theme.input_bg)
+                            .border_1()
+                            .border_color(if field_focused {
+                                theme.focus_ring
+                            } else {
+                                theme.input_border
+                            })
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.hover_bg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.text_primary)
+                                    .child(SharedString::from(current_label)),
+                            )
+                            .child(icons::icon(
+                                "chevron-down",
+                                icons::ICON_SM,
+                                theme.text_secondary,
+                            ));
+                        let field_id_for_popup = field_id.clone();
+                        trigger = trigger.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.dispatch(
+                                    ShellAction::QuickConnectFocus {
+                                        focus: QuickConnectFocus::Field(field_id_for_popup.clone()),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                this.ime.set_accepts_text(false);
+                                this.popup = Some(PopupMenu::QuickConnectChoice {
+                                    field_id: field_id_for_popup.clone(),
+                                    anchor_x: ev.position.x.as_f32(),
+                                    anchor_y: ev.position.y.as_f32() + 18.0,
+                                });
+                                this.reset_popup_selection();
+                                cx.notify();
+                            }),
+                        );
+                        row = row.child(trigger);
+                    }
+                } else {
+                    // Unknown field kind: plain read-only value; never invent a
+                    // control for a kind the Host did not project.
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text_secondary)
+                            .child(SharedString::from(field.value.clone())),
+                    );
+                }
+                form = form.child(row);
+            }
+            card = card.child(form);
         } else {
-            field = field.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.text_muted)
-                    .child(shell_tr("user@host or saved session")),
-            );
+            // Legacy single SSH target input (older Host projection without
+            // `quick_connect_fields`). Keeps rows + keyboard path working.
+            let has_input = !quick_connect.input.is_empty();
+            let preedit_active = preedit.is_active();
+            let mut field = div()
+                .id("quick-connect-input")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .min_h(px(36.0))
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .bg(theme.input_bg)
+                .border_1()
+                .border_color(theme.accent);
+            if has_input && !preedit_active {
+                field = field.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.text_primary)
+                        .child(SharedString::from(quick_connect.input.clone())),
+                );
+            } else if preedit_active {
+                let caret = super::text_edit::Caret::end_of(&quick_connect.input);
+                field = field.child(super::ime_preedit::line_with_caret_and_preedit(
+                    &quick_connect.input,
+                    caret,
+                    preedit,
+                    13.0,
+                    theme.text_primary,
+                    theme.accent,
+                    theme.accent.opacity(0.32),
+                ));
+            } else {
+                field = field.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.text_muted)
+                        .child(shell_tr("user@host or saved session")),
+                );
+            }
+            if !preedit_active {
+                field = field.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+            }
+            card = card.child(field);
         }
-        if !preedit_active {
-            field = field.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
-        }
-        card = card.child(field);
 
         if let Some(error) = quick_connect
             .error
@@ -9456,20 +11805,37 @@ impl ShellView {
             );
         }
 
-        let mut actions =
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(Self::primary_button(
-                    "quick-connect-submit",
-                    "Connect",
-                    theme,
-                    cx,
-                    ShellAction::QuickConnectSubmit,
-                ));
-        if has_input {
+        // Action row: primary Connect, Save as Session, then a spacer and a
+        // compact Close (dismiss only). Legacy mode keeps the old "Clear"
+        // button and bare Submit rewrite; form mode uses submit_quick_connect_form.
+        let mut actions = div().flex().flex_row().items_center().gap_2().w_full();
+        let mut connect = Self::primary_button(
+            "quick-connect-submit",
+            "Connect",
+            theme,
+            cx,
+            if legacy {
+                ShellAction::QuickConnectSubmit
+            } else {
+                ShellAction::QuickConnectFormSubmit
+            },
+        );
+        if focus.as_ref() == Some(&QuickConnectFocus::Submit) {
+            connect = connect.border_1().border_color(theme.focus_ring);
+        }
+        actions = actions.child(connect);
+        let mut save = Self::secondary_button(
+            "quick-connect-save-session",
+            "Save as Session",
+            theme,
+            cx,
+            ShellAction::QuickConnectSaveSession,
+        );
+        if focus.as_ref() == Some(&QuickConnectFocus::SaveAsSession) {
+            save = save.border_1().border_color(theme.focus_ring);
+        }
+        actions = actions.child(save);
+        if legacy && !quick_connect.input.is_empty() {
             actions = actions.child(Self::secondary_button(
                 "quick-connect-clear",
                 "Clear",
@@ -9478,164 +11844,170 @@ impl ShellView {
                 ShellAction::ClearQuickConnect,
             ));
         }
-        actions = actions.child(div().flex_1()).child(
+        actions = actions.child(div().flex_1());
+        let mut dismiss = Self::secondary_button(
+            "quick-connect-dismiss",
+            "Close",
+            theme,
+            cx,
+            ShellAction::CloseQuickConnect,
+        );
+        if focus.as_ref() == Some(&QuickConnectFocus::Dismiss) {
+            dismiss = dismiss.border_1().border_color(theme.focus_ring);
+        }
+        actions = actions.child(dismiss);
+        card = card.child(actions);
+        card = card.child(
             div()
                 .text_xs()
                 .text_color(theme.text_muted)
-                .child(shell_tr("Enter to connect · Esc to close")),
+                .child(shell_tr("Tab to move · Enter to connect · Esc to close")),
         );
-        card = card.child(actions);
 
-        // Real recent/saved rows from the Host projection. No rows are invented
-        // and the list scrolls on its own so a long history stays reachable.
-        let mut rows = div()
-            .id("quick-connect-rows")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .max_h(px(240.0))
-            .overflow_y_scroll();
-        if quick_connect.rows.is_empty() {
-            let (title, detail) = if quick_connect.history_enabled {
-                ("No recent connections", "Type a target above to connect.")
-            } else {
-                (
-                    "History is off",
-                    "Recent connections are hidden while history is disabled.",
-                )
-            };
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_1()
-                    .w_full()
-                    .py_3()
-                    .text_center()
-                    .child(
-                        div()
-                            .text_color(theme.text_secondary)
-                            .child(shell_tr(title)),
+        // Recent / saved rows belong to the legacy single-input SSH path only.
+        // A projected form (including SSH) never shows them, so a row click can
+        // never bypass `submit_quick_connect_form`.
+        if quick_connect_rows_visible(legacy, &protocol) {
+            let mut rows = div()
+                .id("quick-connect-rows")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .max_h(px(240.0))
+                .overflow_y_scroll();
+            if quick_connect.rows.is_empty() {
+                let (title, detail) = if quick_connect.history_enabled {
+                    ("No recent connections", "Type a target above to connect.")
+                } else {
+                    (
+                        "History is off",
+                        "Recent connections are hidden while history is disabled.",
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(shell_tr(detail)),
-                    ),
-            );
-        } else {
-            for (index, row) in quick_connect.rows.iter().enumerate() {
-                let target = row.target.clone();
-                let title = row.title.clone();
-                let last_used = row.last_used.clone();
-                let kind_label = match row.kind.as_str() {
-                    "" => None,
-                    "recent" => Some(shell_tr("Recent").to_owned()),
-                    "saved" => Some(shell_tr("Saved").to_owned()),
-                    other => Some(other.to_owned()),
                 };
-
-                let mut row_el = div()
-                    .id(SharedString::from(format!("quick-connect-row-{}", index)))
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(if target.is_empty() {
-                        title.clone()
-                    } else {
-                        shell_fmt("Connect to {0}", &[target.as_str()])
-                    }))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .w_full()
-                    .px_2()
-                    .py_2()
-                    .rounded_md()
-                    .text_color(theme.text_primary);
-
-                if !target.is_empty() {
-                    let target_for_click = target.clone();
-                    row_el = row_el
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.hover_bg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev, window, cx| {
-                                this.dispatch(
-                                    ShellAction::QuickConnectSubmitTarget {
-                                        target: target_for_click.clone(),
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        );
-                }
-
-                if let Some(kind) = kind_label {
-                    row_el = row_el.child(
-                        div()
-                            .flex_none()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(theme.accent_soft)
-                            .text_size(px(10.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(kind)),
-                    );
-                }
-
-                let mut text = div().flex().flex_col().flex_1().min_w_0().gap_1().child(
+                rows = rows.child(
                     div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
                         .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .child(SharedString::from(if title.is_empty() {
-                            target.clone()
-                        } else {
-                            title
-                        })),
+                        .py_3()
+                        .text_center()
+                        .child(
+                            div()
+                                .text_color(theme.text_secondary)
+                                .child(shell_tr(title)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(shell_tr(detail)),
+                        ),
                 );
-                if !target.is_empty() {
-                    text = text.child(
+            } else {
+                for (index, row) in quick_connect.rows.iter().enumerate() {
+                    let target = row.target.clone();
+                    let title = row.title.clone();
+                    let last_used = row.last_used.clone();
+                    let kind_label = match row.kind.as_str() {
+                        "" => None,
+                        "recent" => Some(shell_tr("Recent").to_owned()),
+                        "saved" => Some(shell_tr("Saved").to_owned()),
+                        other => Some(other.to_owned()),
+                    };
+                    let mut row_el = div()
+                        .id(SharedString::from(format!("quick-connect-row-{}", index)))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(if target.is_empty() {
+                            title.clone()
+                        } else {
+                            shell_fmt("Connect to {0}", &[target.as_str()])
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .px_2()
+                        .py_2()
+                        .rounded_md()
+                        .text_color(theme.text_primary);
+                    if !target.is_empty() {
+                        let target_for_click = target.clone();
+                        row_el = row_el
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                                    this.dispatch(
+                                        ShellAction::QuickConnectSubmitTarget {
+                                            target: target_for_click.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            );
+                    }
+                    if let Some(kind) = kind_label {
+                        row_el = row_el.child(
+                            div()
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(theme.accent_soft)
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(SharedString::from(kind)),
+                        );
+                    }
+                    let mut text = div().flex().flex_col().flex_1().min_w_0().gap_1().child(
                         div()
                             .w_full()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(target)),
+                            .child(SharedString::from(if title.is_empty() {
+                                target.clone()
+                            } else {
+                                title
+                            })),
                     );
+                    if !target.is_empty() {
+                        text = text.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(target)),
+                        );
+                    }
+                    row_el = row_el.child(text);
+                    if !last_used.is_empty() {
+                        row_el = row_el.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(quick_connect_last_used_display(
+                                    &last_used,
+                                ))),
+                        );
+                    }
+                    rows = rows.child(row_el);
                 }
-                row_el = row_el.child(text);
-
-                if !last_used.is_empty() {
-                    row_el = row_el.child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(quick_connect_last_used_display(
-                                &last_used,
-                            ))),
-                    );
-                }
-                rows = rows.child(row_el);
             }
+            card = card.child(rows);
         }
-        card = card.child(rows);
 
-        // Task-88 / motion: Quick Connect opens with a 160 ms ease-out-quint
-        // fade — the scrim fades in behind and the card fades + rises 8 px
-        // into place. Both keys are stable for the whole open cycle; the
-        // overlay unmounts when Quick Connect closes (state-driven, immediate),
-        // so a later open replays the enter. `[ui] reduce_motion` mounts both
-        // untouched. The input field is mounted and keyed on the first frame:
-        // there is no deferred focus and no input delay.
+        // Task-88 / motion: same scrim + card fade-in as the old overlay. The
+        // overlay unmounts when the Host closes/hides it (state-driven); Esc /
+        // Close only call dismiss_quick_connect and never close the tab.
         let reduce_motion = state.settings.reduce_motion;
         let backdrop = motion::fade_in(
             div()
@@ -9665,7 +12037,7 @@ impl ShellView {
                 MouseButton::Left,
                 cx.listener(|_this, _ev, _window, cx| {
                     // Keep clicks on the scrim from bubbling into whatever sits
-                    // behind the overlay; dismiss is explicit (× / Esc).
+                    // behind the overlay; dismiss is explicit (× / Close / Esc).
                     cx.stop_propagation();
                 }),
             )
@@ -10014,6 +12386,7 @@ impl ShellView {
                             &this.popup,
                             Some(PopupMenu::Top { menu: current, .. }) if *current == menu
                         );
+                        this.clear_serial_hex_focus();
                         this.ime.set_accepts_text(false);
                         this.popup = if already_open {
                             None
@@ -10388,6 +12761,12 @@ impl ShellView {
             PopupMenu::Panel {
                 anchor_x, anchor_y, ..
             } => ("panel", *anchor_x, *anchor_y, 0.0, 236.0),
+            PopupMenu::Encoding {
+                anchor_x, anchor_y, ..
+            } => ("encoding", *anchor_x, *anchor_y, 0.0, 256.0),
+            PopupMenu::QuickConnectChoice {
+                anchor_x, anchor_y, ..
+            } => ("quick-connect-choice", *anchor_x, *anchor_y, 0.0, 236.0),
         };
 
         // Estimate the card height from the same row metrics used below, then
@@ -10397,12 +12776,26 @@ impl ShellView {
             .filter(|item| !item.separator && !item.hint.is_empty())
             .map(|item| item.hint)
             .unwrap_or("");
-        let height: f32 = 8.0
+        let raw_height: f32 = 8.0
             + items
                 .iter()
                 .map(|item| if item.separator { 9.0 } else { 27.0 })
                 .sum::<f32>()
             + if selected_hint.is_empty() { 0.0 } else { 34.0 };
+        // Long catalogs (56 encodings / grouped headers) scroll inside a
+        // bounded card instead of stretching to the window top. The height
+        // used for clamping is the clamped card height, so the menu stays
+        // anchored under its trigger whenever there is room below it.
+        let scrollable = matches!(
+            popup,
+            PopupMenu::Encoding { .. } | PopupMenu::QuickConnectChoice { .. }
+        );
+        let max_card_h = scrollable_popup_max_height(viewport_h);
+        let height = if scrollable {
+            raw_height.min(max_card_h)
+        } else {
+            raw_height
+        };
         let max_left = (viewport_w - width - 8.0).max(8.0);
         let max_top = (viewport_h - height - 8.0).max(8.0);
         let left = anchor_x.clamp(8.0, max_left);
@@ -10460,6 +12853,12 @@ impl ShellView {
             .left(px(left))
             .top(px(top))
             .w(px(width))
+            // Long catalogs (56 encodings / grouped headers) clamp to the
+            // bounded card height and scroll inside it. Other menus keep their
+            // original fixed behaviour.
+            .when(scrollable, |el| {
+                el.max_h(px(max_card_h)).overflow_y_scroll()
+            })
             .flex()
             .flex_col()
             .p_1()
@@ -12727,6 +15126,13 @@ mod tests {
                 },
                 build_sessions_context_menu(&session, &state),
             ),
+            (
+                PopupMenu::Encoding {
+                    anchor_x: 40.0,
+                    anchor_y: 80.0,
+                },
+                build_encoding_menu(&state),
+            ),
         ];
         for (popup, expected) in identities {
             assert_eq!(
@@ -12763,6 +15169,25 @@ mod tests {
                     }
                 ))));
         }
+        state.quick_connect.fields = vec![crate::view::QuickConnectField {
+            id: "encoding".to_owned(),
+            value: "gbk".to_owned(),
+            kind: "choice".to_owned(),
+            options: vec![crate::view::QuickConnectOption {
+                id: "utf-8".to_owned(),
+                label: "UTF-8".to_owned(),
+            }],
+            ..crate::view::QuickConnectField::default()
+        }];
+        let choice = PopupMenu::QuickConnectChoice {
+            field_id: "encoding".to_owned(),
+            anchor_x: 40.0,
+            anchor_y: 80.0,
+        };
+        assert_eq!(
+            ShellView::popup_items_for(Some(&choice), &state),
+            build_quick_connect_choice_menu("encoding", &state)
+        );
         assert!(ShellView::popup_items_for(None, &state).is_empty());
     }
 
@@ -12831,6 +15256,15 @@ mod tests {
             },
             PopupMenu::Panel {
                 panel: DockPanel::Sessions,
+                anchor_x: 1.0,
+                anchor_y: 2.0,
+            },
+            PopupMenu::Encoding {
+                anchor_x: 1.0,
+                anchor_y: 2.0,
+            },
+            PopupMenu::QuickConnectChoice {
+                field_id: "encoding".to_owned(),
                 anchor_x: 1.0,
                 anchor_y: 2.0,
             },
@@ -13494,5 +15928,230 @@ mod tests {
             timed_out.error.as_deref(),
             Some(shell_tr("Rename timed out. Try again."))
         );
+    }
+
+    #[test]
+    fn quick_connect_protocol_and_field_labels_localize_known_values() {
+        use crate::view::language::Language;
+        i18n::set_active_language(Language::ZhCn);
+        assert_eq!(quick_connect_protocol_label("ssh"), "SSH");
+        assert_eq!(quick_connect_protocol_label("telnet"), "Telnet");
+        assert_eq!(quick_connect_protocol_label("serial"), "串口");
+        assert_eq!(quick_connect_protocol_label("custom"), "custom");
+        assert_eq!(quick_connect_field_label("Host"), "主机");
+        assert_eq!(quick_connect_field_label("Port"), "端口");
+        assert_eq!(quick_connect_field_label("Username"), "用户名");
+        assert_eq!(quick_connect_field_label("Encoding"), "编码");
+        assert_eq!(quick_connect_field_label("Local echo"), "本地回显");
+        assert_eq!(quick_connect_field_label("Baud rate"), "波特率");
+        assert_eq!(quick_connect_field_label("Data bits"), "数据位");
+        assert_eq!(quick_connect_field_label("Parity"), "校验位");
+        assert_eq!(quick_connect_field_label("Stop bits"), "停止位");
+        assert_eq!(quick_connect_field_label("Flow control"), "流控");
+        assert_eq!(quick_connect_field_label("Newline"), "换行符");
+        assert_eq!(quick_connect_field_label("Vendor field"), "Vendor field");
+        let gbk = Encoding::from_id("gbk").expect("gbk in catalog");
+        assert_eq!(encoding_display_label("gbk"), gbk.label());
+        assert_eq!(encoding_display_label("not-an-encoding"), "not-an-encoding");
+        assert_eq!(flatten_quick_connect_text("a\r\nb\nc\rd"), "a b c d");
+
+        i18n::set_active_language(Language::EnUs);
+        assert_eq!(quick_connect_protocol_label("serial"), "Serial");
+        assert_eq!(quick_connect_field_label("Local echo"), "Local echo");
+        assert_eq!(quick_connect_field_label("Vendor field"), "Vendor field");
+        i18n::set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn tab_local_shell_marker_follows_fallback_and_overlay_visibility() {
+        use crate::view::TabItem;
+        let new_tab = TabItem::new("t-new", "New Tab", TabMode::New);
+        // Hidden overlay reveals the new tab's local shell (no "new" page).
+        assert!(tab_uses_local_shell(&new_tab, true, false));
+        // The active new tab covered by the visible layer is not tagged yet.
+        assert!(!tab_uses_local_shell(&new_tab, true, true));
+        // A background new tab still runs its local shell.
+        assert!(tab_uses_local_shell(&new_tab, false, true));
+        // Disconnect fallback tags always read as local shell, even when the
+        // layer is visible over another/active tab.
+        let mut fallback = TabItem::new("t-fb", "edge-01", TabMode::Terminal);
+        fallback.local_shell_fallback = true;
+        assert!(tab_uses_local_shell(&fallback, true, true));
+        assert!(tab_uses_local_shell(&fallback, false, true));
+        let terminal = TabItem::new("t-term", "edge-02", TabMode::Terminal);
+        assert!(!tab_uses_local_shell(&terminal, true, false));
+        assert!(!tab_uses_local_shell(&terminal, false, true));
+    }
+
+    #[test]
+    fn quick_connect_rows_are_legacy_only() {
+        assert!(quick_connect_rows_visible(true, "ssh"));
+        assert!(!quick_connect_rows_visible(false, "ssh"));
+        assert!(!quick_connect_rows_visible(true, "telnet"));
+        assert!(!quick_connect_rows_visible(true, "serial"));
+    }
+
+    #[test]
+    fn quick_connect_text_suggestions_only_render_readable_options() {
+        use crate::view::state::QuickConnectOption;
+        let mut port = QuickConnectField {
+            id: "port".to_owned(),
+            kind: "text".to_owned(),
+            ..Default::default()
+        };
+        // No options (or a failed refresh) never adds an empty suggestion row.
+        assert!(!quick_connect_text_has_suggestions(&port));
+        // The serial port's empty option still has a readable placeholder label.
+        port.options = vec![QuickConnectOption::default()];
+        assert!(quick_connect_text_has_suggestions(&port));
+        // Blank options on other text fields are skipped as bad controls.
+        let mut host = QuickConnectField {
+            id: "host".to_owned(),
+            kind: "text".to_owned(),
+            options: vec![QuickConnectOption::default()],
+            ..Default::default()
+        };
+        assert!(!quick_connect_text_has_suggestions(&host));
+        host.options = vec![QuickConnectOption {
+            id: "COM3".to_owned(),
+            label: "COM3".to_owned(),
+        }];
+        assert!(quick_connect_text_has_suggestions(&host));
+        // Projected choice fields keep using their own dropdown/chip control.
+        host.kind = "choice".to_owned();
+        assert!(!quick_connect_text_has_suggestions(&host));
+    }
+
+    #[test]
+    fn quick_connect_validation_errors_localize_host_sentences() {
+        use crate::view::language::Language;
+        i18n::set_active_language(Language::ZhCn);
+        assert_eq!(
+            quick_connect_error_display("Enter a host name or address."),
+            "请输入主机名或地址。"
+        );
+        assert_eq!(
+            quick_connect_error_display("Port must be a number between 1 and 65535 (got `99999`)."),
+            "端口必须是 1 到 65535 之间的数字（当前为 “99999”）。"
+        );
+        assert_eq!(
+            quick_connect_error_display("Baud rate must be a whole number."),
+            "波特率必须是整数。"
+        );
+        assert_eq!(
+            quick_connect_error_display("Data bits must be a whole number."),
+            "数据位必须是整数。"
+        );
+        assert_eq!(
+            quick_connect_error_display("Unknown parity `weird`."),
+            "未知校验位 “weird”。"
+        );
+        assert_eq!(
+            quick_connect_error_display("Unknown stop bits `three` (expected one or two)."),
+            "未知停止位 “three”（应为 one 或 two）。"
+        );
+        assert_eq!(
+            quick_connect_error_display(
+                "Unknown flow control `x` (expected none, software, or hardware)."
+            ),
+            "未知流控 “x”（应为 none、software 或 hardware）。"
+        );
+        assert_eq!(
+            quick_connect_error_display("Unknown newline `x` (expected cr, lf, or cr_lf)."),
+            "未知换行符 “x”（应为 cr、lf 或 cr_lf）。"
+        );
+        assert_eq!(
+            quick_connect_error_display("Unknown local echo value `x` (expected off or on)."),
+            "未知本地回显值 “x”（应为 off 或 on）。"
+        );
+        assert_eq!(
+            quick_connect_error_display(
+                "Invalid serial settings: serial baud_rate must be greater than 0"
+            ),
+            "串口设置无效：波特率必须大于 0。"
+        );
+        assert_eq!(
+            quick_connect_error_display("Invalid serial settings: serial port must not be empty"),
+            "串口设置无效：串口不能为空。"
+        );
+        assert_eq!(
+            quick_connect_error_display("Could not list serial ports: access denied"),
+            "无法列出串口：access denied"
+        );
+        assert_eq!(
+            quick_connect_error_display("upstream refused the connection"),
+            "upstream refused the connection"
+        );
+        i18n::set_active_language(Language::EnUs);
+        assert_eq!(
+            quick_connect_error_display("Enter a host name or address."),
+            "Enter a host name or address."
+        );
+        i18n::set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn popup_scroll_cap_and_quick_connect_scrollbar_gate() {
+        // A 56-row encoding popup is bounded well below a typical window height
+        // so it stays anchored under the trigger instead of clamping to the top.
+        let cap = scrollable_popup_max_height(900.0);
+        assert_eq!(cap, 420.0);
+        assert!(cap < 900.0);
+        assert_eq!(scrollable_popup_max_height(200.0), 176.0);
+        // The focused split leaf's scrollbar is hidden while Quick Connect
+        // covers it; background leaves and the normal view keep theirs.
+        assert!(!split_leaf_scrollbar_present(true, true));
+        assert!(split_leaf_scrollbar_present(true, false));
+        assert!(split_leaf_scrollbar_present(false, true));
+    }
+
+    #[test]
+    fn serial_hex_draft_is_scoped_to_its_active_tab() {
+        assert!(serial_hex_tab_matches(None, Some("tab-a")));
+        assert!(serial_hex_tab_matches(Some("tab-a"), Some("tab-a")));
+        assert!(!serial_hex_tab_matches(Some("tab-a"), Some("tab-b")));
+        assert!(!serial_hex_tab_matches(Some("tab-a"), None));
+    }
+
+    #[test]
+    fn serial_hex_click_claims_keyboard_from_chrome_dock_menu_and_popup() {
+        let mut chrome = Some(accessibility::ChromeStop::Toolbar(
+            ConnectionToolbarAction::NewConnection,
+        ));
+        let mut dock = Some(DockPanel::Sftp);
+        let mut panel = Some(accessibility::PanelStop::Hide(DockPanel::Tunnels));
+        let mut menu = accessibility::MenuBarArmState::default();
+        assert!(menu.toggle_f10());
+        assert!(menu.armed());
+        let mut alt_held = true;
+        let mut popup = Some(PopupMenu::Terminal {
+            anchor_x: 1.0,
+            anchor_y: 2.0,
+        });
+        assert!(claim_serial_hex_keyboard(
+            &mut chrome,
+            &mut dock,
+            &mut panel,
+            &mut menu,
+            &mut alt_held,
+            &mut popup,
+        ));
+        assert!(chrome.is_none());
+        assert!(dock.is_none());
+        assert!(panel.is_none());
+        assert!(!menu.armed());
+        assert_eq!(menu, accessibility::MenuBarArmState::default());
+        assert!(!alt_held);
+        assert!(popup.is_none());
+        // Nothing left to release: repeated clicks do not request a repaint
+        // for stale chrome owners.
+        assert!(!claim_serial_hex_keyboard(
+            &mut chrome,
+            &mut dock,
+            &mut panel,
+            &mut menu,
+            &mut alt_held,
+            &mut popup,
+        ));
     }
 }

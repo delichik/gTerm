@@ -301,20 +301,29 @@ fn run_requires_connected_terminal_and_sends_command_to_active_session() {
         "expected fixture shell echo, got: {visible}"
     );
 
-    // Disconnect: the flag flips off and run is refused with a clear status.
+    // Disconnect: the remote runtime is replaced by a fallback local shell in
+    // the same tab (the old remote shell handle is released).
     runtime
         .disconnect_session_by_key(&session_key)
         .expect("disconnect");
     let projection = runtime.projection();
-    assert!(!projection.quick_command_run_enabled);
-    let before = runtime.sessions[&session_key].visible_text();
-    let projection = runtime.run_quick_command(&id);
-    assert_eq!(
-        projection.status_kind,
-        "quick-command-terminal-not-connected"
-    );
-    assert!(!projection.status_text.contains("Ran quick command"));
-    assert_eq!(runtime.sessions[&session_key].visible_text(), before);
+    assert!(!runtime.sessions.contains_key(&session_key));
+    let active_row = projection
+        .tabs
+        .iter()
+        .find(|row| row.active)
+        .expect("active tab");
+    assert!(active_row.local_shell_fallback);
+    assert_eq!(active_row.connection_badge, "disconnected");
+    let fallback_key = runtime.active_session_key().expect("fallback local shell");
+    assert!(runtime.sessions[&fallback_key].is_local());
+
+    // The fallback local shell stands for a disconnected remote tab: Quick
+    // Commands must stay disabled and must never send input into that shell.
+    assert!(!runtime.projection().quick_command_run_enabled);
+    let blocked = runtime.run_quick_command(&id);
+    assert_eq!(blocked.status_kind, "quick-command-terminal-not-connected");
+    assert!(!blocked.status_text.contains("Ran quick command"));
 }
 
 #[test]

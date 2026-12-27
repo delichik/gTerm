@@ -34,14 +34,16 @@ impl AppRuntime {
         // policy applies and password / host-key / AuthPrompt flows mount
         // exactly as they do when opened from the Sessions tree. A bare
         // target with no saved row stays a Quick Connect (agent auth) session.
-        if let Some(profile_id) =
-            self.saved_profile_id_for_quick_connect_target(&target.canonical())
-        {
+        // The legacy single-input Quick Connect is the SSH form: a saved
+        // Telnet/serial profile with the same `host:port` text must never be
+        // opened through this SSH path.
+        if let Some(profile_id) = self.saved_profile_id_for_quick_connect_target_of_type(
+            &target.canonical(),
+            yshell_config::SessionType::Ssh,
+        ) {
             return self.open_saved_session(&profile_id);
         }
-        let runtime = SessionRuntime::from_quick_connect(target, self.allocate_runtime_ordinal());
-        let reuse_tab_id = self.reusable_active_tab_id();
-        self.activate_runtime_session_bound(runtime, reuse_tab_id)
+        self.start_ssh_quick_connection(target, None, None)
     }
 
     /// 旧 `+` 行为：新建一个草稿终端标签（`SessionRuntime::draft`）。
@@ -98,13 +100,23 @@ impl AppRuntime {
     }
 
     pub fn cancel_host_key_prompt(&mut self) -> AppProjection {
-        self.pending_host_key_prompt = None;
+        let pending = self.pending_host_key_prompt.take();
+        if let Some(prompt) = pending.as_ref() {
+            // A host-key prompt that was the last step of an initial connect:
+            // cancelling leaves a local shell in the target tab (no dead tab).
+            let reuse_tab_id = prompt
+                .resume_password
+                .as_ref()
+                .and_then(|resume| resume.reuse_tab_id.clone());
+            self.fallback_after_prompt_cancel(Some(&prompt.session_key), reuse_tab_id.as_deref());
+        }
         self.set_status_kind(
             "session-hostkey-canceled",
             "Canceled host key confirmation. Nothing was saved or connected.".to_owned(),
             String::new(),
             String::new(),
         );
+        self.mark_ui_dirty();
         self.projection()
     }
 
@@ -135,20 +147,91 @@ impl AppRuntime {
                     prompt.host_text(),
                     String::new(),
                 );
+                // A final password failure returns the target tab to its local
+                // shell (or keeps the new page's underlay) instead of leaving a
+                // dead/disconnected remote tab.
+                self.fallback_after_prompt_cancel(None, prompt.reuse_tab_id.as_deref());
+                self.mark_ui_dirty();
                 Ok(self.projection())
             }
         }
     }
 
     pub fn cancel_password_prompt(&mut self) -> AppProjection {
-        self.pending_password_prompt = None;
+        let prompt = self.pending_password_prompt.take();
         self.set_status_kind(
             "session-password-canceled",
             "Canceled the password prompt. The connection was not started.".to_owned(),
             String::new(),
             String::new(),
         );
+        if let Some(prompt) = prompt.as_ref() {
+            self.fallback_after_prompt_cancel(None, prompt.reuse_tab_id.as_deref());
+        }
+        self.mark_ui_dirty();
         self.projection()
+    }
+
+    /// Cancelling/failing a host-key/password prompt must not leave the target
+    /// tab on a dead remote runtime: return a reusable tab to a local shell, or
+    /// keep the local shell already running under a new page. When the pending
+    /// attempt never registered its runtime (probe/password before connect),
+    /// fall back to the tab's runtime only while it is still the local shell or
+    /// an unfinished attempt; a later healthy/active remote connection wins.
+    pub(crate) fn fallback_after_prompt_cancel(
+        &mut self,
+        session_key: Option<&str>,
+        reuse_tab_id: Option<&str>,
+    ) {
+        fn is_healthy_remote(runtime: &SessionRuntime) -> bool {
+            runtime.state == SessionState::Connected && !runtime.is_local()
+        }
+        fn is_later_active_remote(runtime: &SessionRuntime) -> bool {
+            !runtime.is_local()
+                && (runtime.connection_in_flight
+                    || matches!(
+                        runtime.state,
+                        SessionState::Connected | SessionState::Connecting
+                    ))
+        }
+        if let Some(session_key) = session_key {
+            // The prompt may be stale after another connection already took
+            // over the tab/session. Never replace a healthy remote connection
+            // with a local shell on behalf of an older cancelled attempt.
+            if self
+                .sessions
+                .get(session_key)
+                .is_some_and(is_healthy_remote)
+            {
+                return;
+            }
+            if self.fallback_terminal_tab_after_failed_attempt(session_key, None) {
+                self.mark_ui_dirty();
+                return;
+            }
+        }
+        let Some(tab_id) = reuse_tab_id else {
+            return;
+        };
+        let Some(old_session_key) = self
+            .tab_index(tab_id)
+            .and_then(|index| self.tabs[index].session_id().map(str::to_owned))
+        else {
+            return;
+        };
+        // The tab must still be on the local shell or an unfinished attempt
+        // runtime of this cancellation. A later normal connection that landed
+        // on the same tab must be left untouched.
+        if self
+            .sessions
+            .get(&old_session_key)
+            .is_some_and(is_later_active_remote)
+        {
+            return;
+        }
+        if self.fallback_terminal_tab_after_failed_attempt(&old_session_key, None) {
+            self.mark_ui_dirty();
+        }
     }
 
     /// 仅本次信任：把呈现的 key 写入内存临时 known_hosts（永不落盘）。
@@ -240,18 +323,52 @@ impl AppRuntime {
     }
 
     /// D18：按会话 key 断开（活动会话菜单与标签右键菜单复用同一动作）。
+    ///
+    /// A connected SSH/Telnet/serial terminal falls back to a fresh local shell
+    /// in the same tab (old output kept, disconnect banner appended once, no
+    /// status-bar notice). SFTP keeps its own honest disconnected state. Local
+    /// shells have nothing to disconnect and are left running.
     pub(crate) fn disconnect_session_by_key(
         &mut self,
         session_key: &str,
     ) -> AppResult<AppProjection> {
+        let (session_id, is_local, is_sftp, is_remote_terminal) = {
+            let runtime = self
+                .sessions
+                .get(session_key)
+                .ok_or_else(|| AppError::new("active runtime session is missing"))?;
+            (
+                runtime.session_id().clone(),
+                runtime.is_local(),
+                runtime.is_sftp(),
+                runtime.is_remote_terminal(),
+            )
+        };
+        if is_local {
+            self.set_status_kind(
+                "session-local-disconnect-unavailable",
+                "Local shell tabs have no remote connection to disconnect.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            return Ok(self.projection());
+        }
+        // Cancel any in-flight attempt for this session so its late result
+        // cannot rebind the tab after the user disconnected it.
+        if self
+            .sessions
+            .get(session_key)
+            .is_some_and(|runtime| runtime.connection_in_flight)
+        {
+            self.connect_job_started.remove(session_key);
+            if let Some(handle) = self.connect_jobs.as_mut() {
+                handle.cancel(session_key);
+                handle.forget(session_key);
+            }
+        }
         // Real forwards belong to the live SessionWorker: stop them and forget
         // the controller before the shell is dropped (the worker then exits).
         self.detach_tunnel_session(session_key);
-        let session_id = self
-            .sessions
-            .get(session_key)
-            .map(|session| session.session_id().clone())
-            .ok_or_else(|| AppError::new("active runtime session is missing"))?;
         {
             let runtime = self
                 .sessions
@@ -275,11 +392,7 @@ impl AppRuntime {
         let is_active = self.active_session_id.as_deref() == Some(session_key);
         let sftp_status = if is_active {
             let status = self.sync_sftp_lifecycle_for_session(session_key, false);
-            if self
-                .sessions
-                .get(session_key)
-                .is_some_and(|runtime| runtime.is_sftp())
-            {
+            if is_sftp {
                 self.mark_sftp_tab_disconnected(session_key);
             }
             status
@@ -296,6 +409,17 @@ impl AppRuntime {
             session = %session_key,
             "runtime session disconnected; {sftp_status}"
         );
+        if is_remote_terminal
+            && self.fallback_terminal_tab_after_failed_attempt(
+                session_key,
+                Some("disconnected by user"),
+            )
+        {
+            // Fallback local shell landed in the same tab; no status-bar notice.
+            self.reconcile_input_sync();
+            self.mark_ui_dirty();
+            return Ok(self.projection());
+        }
         self.set_status_kind(
             "session-disconnected",
             format!("Disconnected the runtime session. {sftp_status}"),
@@ -305,7 +429,131 @@ impl AppRuntime {
         Ok(self.projection())
     }
 
+    /// Toolbar / menu "Reconnect": routed by the focused tab's retained remote
+    /// target. A reusable tab (fallback local shell / disconnected SFTP) is
+    /// replaced in place; a live, connecting or authenticating tab opens a new
+    /// tab instead and is never replaced. No target → disabled/no-op.
     pub fn reconnect_active_session(&mut self) -> AppResult<AppProjection> {
+        let Some(tab_id) = self.active_tab_id.clone() else {
+            self.set_status_kind(
+                "session-reconnect-unavailable",
+                "There is no previous connection to reconnect.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            return Ok(self.projection());
+        };
+        self.reconnect_tab(&tab_id)
+    }
+
+    /// Toolbar projection state for one tab:
+    /// `(disconnect_enabled, reconnect_enabled, save_session_enabled,
+    /// encoding_enabled, encoding_id)`.
+    pub(crate) fn connection_toolbar_state(
+        &self,
+        tab_id: &str,
+    ) -> (bool, bool, bool, bool, String) {
+        let default_encoding = yshell_config::Encoding::default().id().to_owned();
+        let Some(index) = self.tab_index(tab_id) else {
+            return (false, false, false, false, default_encoding);
+        };
+        let tab = &self.tabs[index];
+        let target = tab.retained_remote_target.as_ref();
+        let reconnect_enabled = target.is_some();
+        let save_session_enabled = target.is_some_and(|target| target.is_manual());
+        let runtime = tab
+            .session_id()
+            .and_then(|session_id| self.sessions.get(session_id));
+        let connected_remote = runtime
+            .is_some_and(|runtime| runtime.state == SessionState::Connected && !runtime.is_local());
+        let encoding_enabled = runtime.is_some_and(|runtime| {
+            runtime.state == SessionState::Connected
+                && runtime.is_remote_terminal()
+                && runtime.supports_encoding()
+        });
+        let encoding_id = runtime
+            .map(|runtime| runtime.encoding.id().to_owned())
+            .unwrap_or(default_encoding);
+        (
+            connected_remote,
+            reconnect_enabled,
+            save_session_enabled,
+            encoding_enabled,
+            encoding_id,
+        )
+    }
+
+    /// Toolbar encoding switch: applies to subsequent output/input bytes of the
+    /// focused connected SSH/Telnet/serial terminal. No reconnect, no screen
+    /// clear, no re-interpretation of already displayed content. The retained
+    /// target remembers the new encoding for reconnect/save; the saved session
+    /// configuration is not rewritten.
+    pub fn set_active_connection_encoding(
+        &mut self,
+        encoding_id: &str,
+    ) -> AppResult<AppProjection> {
+        let trimmed = encoding_id.trim();
+        let encoding = yshell_config::Encoding::from_id(trimmed)
+            .ok_or_else(|| AppError::new(format!("Unknown character encoding `{trimmed}`.")))?;
+        let Some(tab_id) = self.active_tab_id.clone() else {
+            return Ok(self.projection());
+        };
+        let Some(index) = self.tab_index(&tab_id) else {
+            return Ok(self.projection());
+        };
+        let Some(session_id) = self.tabs[index].session_id().map(str::to_owned) else {
+            return Ok(self.projection());
+        };
+        let eligible = self.sessions.get(&session_id).is_some_and(|runtime| {
+            runtime.state == SessionState::Connected
+                && runtime.is_remote_terminal()
+                && runtime.supports_encoding()
+        });
+        if !eligible {
+            self.set_status_kind(
+                "connection-encoding-unavailable",
+                "Character encoding can only be changed on a connected SSH, Telnet, or serial terminal."
+                    .to_owned(),
+                String::new(),
+                String::new(),
+            );
+            return Ok(self.projection());
+        }
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|runtime| runtime.encoding == encoding)
+        {
+            return Ok(self.projection());
+        }
+        if let Some(runtime) = self.sessions.get_mut(&session_id) {
+            // Flush a dangling sequence from the old encoding into the grid
+            // before switching, so no pending bytes are silently dropped.
+            let tail = runtime.finish_decoder_tail();
+            if !tail.is_empty() {
+                runtime.append_terminal_bytes(tail.as_bytes());
+            }
+            runtime.set_encoding(encoding);
+            runtime.log_runtime_event(&format!(
+                "Character encoding switched to {} for subsequent bytes.",
+                encoding.id()
+            ));
+        }
+        self.refresh_retained_target_for_tab(&tab_id);
+        self.set_status_kind(
+            "connection-encoding-changed",
+            format!("Character encoding set to {}.", encoding.label()),
+            encoding.id().to_owned(),
+            String::new(),
+        );
+        self.mark_ui_dirty();
+        Ok(self.projection())
+    }
+
+    /// Re-opens the shell of the same runtime in place (host-key / auth prompt
+    /// resumption after the user supplied the missing confirmation). Toolbar
+    /// reconnect uses [`Self::reconnect_active_session`] instead.
+    fn restart_active_session_in_place(&mut self) -> AppResult<AppProjection> {
         let session_key = self.active_session_key()?;
         // TAB-4：本地终端不是 SSH 会话，重连没有意义也绝不能触发网络路径。
         if self
@@ -458,11 +706,18 @@ impl AppRuntime {
             })
             .unwrap_or(false);
         if !submitted {
+            let message = "Could not start the background connect worker.".to_owned();
             if let Some(runtime) = self.sessions.get_mut(session_key) {
                 runtime.connection_in_flight = false;
-                runtime.connection_error =
-                    "Could not start the background connect worker.".to_owned();
+                runtime.connection_stage = "failed".to_owned();
+                runtime.connection_error = message.clone();
             }
+            let _ = self.mark_session_failed_after_connect(session_key);
+            // A worker that cannot even accept the job is a final terminal
+            // failure: return the target tab to its local shell instead of
+            // leaving a dead connecting/failed remote page.
+            let _ = self.fallback_terminal_tab_after_failed_attempt(session_key, Some(&message));
+            self.mark_ui_dirty();
             return Err(AppError::new("connect job worker is unavailable"));
         }
         self.connect_job_started
@@ -528,6 +783,7 @@ impl AppRuntime {
             {
                 self.pending_auth_prompt = None;
             }
+            self.note_remote_connected(session_key);
         }
         // Do not eagerly list SFTP on (re)connect: the synchronous test shell has no
         // SSH/SFTP backend, and a real list can block the UI thread. Mark the
@@ -702,6 +958,7 @@ impl AppRuntime {
             {
                 self.pending_auth_prompt = None;
             }
+            self.note_remote_connected(session_key);
         }
         let sftp_status = if sftp_mode || shell_connected {
             if let Some(tab_id) = self.sftp_tab_id_for_session(session_key) {
@@ -786,6 +1043,7 @@ impl AppRuntime {
                 runtime.log_runtime_event(&message);
             }
             let _ = self.mark_session_failed_after_connect(session_key);
+            let _ = self.fallback_terminal_tab_after_failed_attempt(session_key, Some(&message));
             self.set_status_kind("session-shell-not-live", message, target, String::new());
             terminate_unadopted_worker(&mut worker);
         } else if let Some(worker) = worker {
@@ -855,22 +1113,28 @@ impl AppRuntime {
                 }
                 match outcome {
                     ConnectJobOutcome::Cancelled => {
-                        if let Some(runtime) = self.sessions.get_mut(&session_key) {
-                            runtime.connection_in_flight = false;
-                            runtime.connection_error.clear();
-                            runtime.connection_stage.clear();
-                            runtime.log_runtime_event("Connect job was cancelled.");
+                        // The tab/cancel action may already have returned this
+                        // session to a local shell or removed it. A late
+                        // cancellation must not overwrite that terminal state.
+                        if self.sessions.contains_key(&session_key) {
+                            if let Some(runtime) = self.sessions.get_mut(&session_key) {
+                                runtime.connection_in_flight = false;
+                                runtime.connection_error.clear();
+                                runtime.connection_stage.clear();
+                                runtime.log_runtime_event("Connect job was cancelled.");
+                            }
+                            let _ = self.mark_session_failed_after_connect(&session_key);
+                            self.set_status_kind(
+                                "session-connect-cancelled",
+                                "Connection cancelled.".to_owned(),
+                                self.sessions
+                                    .get(&session_key)
+                                    .map(SessionRuntime::connection_target_text)
+                                    .unwrap_or_default(),
+                                String::new(),
+                            );
+                            self.fallback_terminal_tab_after_failed_attempt(&session_key, None);
                         }
-                        let _ = self.mark_session_failed_after_connect(&session_key);
-                        self.set_status_kind(
-                            "session-connect-cancelled",
-                            "Connection cancelled.".to_owned(),
-                            self.sessions
-                                .get(&session_key)
-                                .map(SessionRuntime::connection_target_text)
-                                .unwrap_or_default(),
-                            String::new(),
-                        );
                     }
                     ConnectJobOutcome::Succeeded {
                         transport,
@@ -910,6 +1174,10 @@ impl AppRuntime {
                                     runtime.log_runtime_event(&message);
                                 }
                                 let _ = self.mark_session_failed_after_connect(&session_key);
+                                let _ = self.fallback_terminal_tab_after_failed_attempt(
+                                    &session_key,
+                                    Some(&message),
+                                );
                             }
                         } else if let Some(worker) = worker {
                             let _ = crate::host::liveness::terminate_pid(worker.pid);
@@ -934,6 +1202,13 @@ impl AppRuntime {
                         }
                     }
                 }
+            }
+            ConnectJobMessage::TransportFinished {
+                session_key,
+                is_reconnect,
+                outcome,
+            } => {
+                self.apply_protocol_connect_outcome(&session_key, is_reconnect, outcome);
             }
         }
         // Connect-job results arrive on the Host supervisor tick, outside any
@@ -1122,6 +1397,7 @@ impl AppRuntime {
                 continue;
             };
             let _ = self.mark_session_failed_after_connect(&session_key);
+            let _ = self.fallback_terminal_tab_after_failed_attempt(&session_key, None);
             last_target = target;
         }
         if !last_target.is_empty() {
@@ -1164,6 +1440,8 @@ impl AppRuntime {
             host_text,
             String::new(),
         );
+        let _ = self.fallback_terminal_tab_after_failed_attempt(&session_key, None);
+        self.mark_ui_dirty();
         Ok(self.projection())
     }
 
@@ -1202,7 +1480,7 @@ impl AppRuntime {
             self.activate_tab_in_window(&tab_id);
             self.active_tab_id = Some(tab_id);
         }
-        self.reconnect_active_session()
+        self.restart_active_session_in_place()
     }
 
     pub(crate) fn handle_runtime_shell_open_error(
@@ -1295,6 +1573,15 @@ impl AppRuntime {
             String::new(),
             String::new(),
         );
+        if !handled && !handled_auth {
+            // Final failure of a terminal attempt (first connect, auth failure,
+            // reconnect failure): put a fresh local shell in the tab instead of
+            // leaving a dead tab. Host-key/auth prompts wait for user input and
+            // are not final failures here.
+            let reason = error.to_string();
+            let _ = self.fallback_terminal_tab_after_failed_attempt(session_key, Some(&reason));
+            self.mark_ui_dirty();
+        }
         Ok(self.projection())
     }
 
@@ -1712,6 +1999,7 @@ impl AppRuntime {
                 true,
             );
             let _ = self.sync_sftp_lifecycle_for_session(&session_key, true);
+            self.note_remote_connected(&session_key);
             if let Some(notice) = logging_notice {
                 self.fold_logging_notice_into_status(notice);
             }
@@ -1815,6 +2103,9 @@ impl AppRuntime {
 
         // N2：shell 是否在本函数内连上（用于插入会话后触发连接成功钩子）。
         let connected_now = runtime.state == yshell_core::SessionState::Connected;
+        if connected_now {
+            runtime.mark_ever_connected();
+        }
         self.record_recent_session(&session_key);
         if let Some(error) = &shell_open_error {
             tracing::warn!(
@@ -1825,6 +2116,10 @@ impl AppRuntime {
         let logging_notice = runtime.take_logging_notice();
         self.sessions.insert(session_key.clone(), runtime);
         self.attach_or_bind_runtime_tab(reuse_tab_id.as_deref(), &tab_id_text, &session_key, false);
+        if connected_now {
+            // The tab is bound now: clear any previous fallback title/marker.
+            self.note_remote_connected(&session_key);
+        }
         let sftp_status = if connected_now {
             if let Some(tab_id) = self.sftp_tab_id_for_session(&session_key) {
                 self.mark_sftp_tab_connected(&tab_id, &session_key);
@@ -1874,6 +2169,14 @@ impl AppRuntime {
         // 因此该路径跳过历史记录；正常连接路径照常记录。
         if connected_now && !password_retry {
             self.record_connect_success(&session_key);
+        }
+        if let Some(error_text) = shell_open_error {
+            // Synchronous/test consume path must match the async path: a final
+            // terminal failure returns the target tab to a local shell instead
+            // of leaving a failed/dead terminal behind.
+            let _ =
+                self.fallback_terminal_tab_after_failed_attempt(&session_key, Some(&error_text));
+            self.mark_ui_dirty();
         }
         Ok(self.projection())
     }
@@ -2881,6 +3184,10 @@ impl AppRuntime {
             (prompt.keyboard_live || prompt.active_keyboard_challenge_id.is_some())
                 .then(|| prompt.session_key.clone())
         });
+        let prompt_session = self
+            .pending_auth_prompt
+            .as_ref()
+            .map(|prompt| prompt.session_key.clone());
         if let Some(prompt) = self.pending_auth_prompt.as_mut() {
             prompt.cancel();
         }
@@ -2899,6 +3206,12 @@ impl AppRuntime {
             String::new(),
             String::new(),
         );
+        if let Some(session_key) = prompt_session {
+            // Cancelling authentication ends the attempt: fall back to a local
+            // shell in the target tab instead of leaving a dead tab.
+            let _ = self.fallback_terminal_tab_after_failed_attempt(&session_key, None);
+        }
+        self.mark_ui_dirty();
         self.projection()
     }
 

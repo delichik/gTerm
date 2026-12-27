@@ -15,7 +15,8 @@ use std::borrow::Cow;
 
 use super::i18n;
 use super::split_workspace::move_to_pane_label;
-use super::state::{DockPanel, HostArg, ShellAction, ShellState, TabMode};
+use super::state::{ConnectionToolbarAction, DockPanel, HostArg, ShellAction, ShellState, TabMode};
+use yshell_encoding::{Encoding, EncodingGroup};
 
 /// Top-level titlebar menu groups (Slint order: File, Edit, Session, View,
 /// Tools, Help).
@@ -307,13 +308,6 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(ShellAction::NewWindow),
                 "Open a new gTerm window.",
             ),
-            MenuItem::new(
-                "Quick Connect",
-                true,
-                Some(ShellAction::OpenQuickConnect),
-                "Open the Quick Connect overlay.",
-            )
-            .shortcut("Ctrl+O"),
             // Stage E / E6: real local terminal tab through the Host's local
             // PTY pipeline (`open_local_terminal`); no Shell-side fake PTY.
             MenuItem::new(
@@ -412,7 +406,6 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
         ],
         TopMenu::Session => {
             let active_tab_id = state.active_tab().map(|tab| tab.id.clone());
-            let has_visible_saved_sessions = state.session_tree.iter().any(|row| row.is_session());
             vec![
                 MenuItem::new(
                     "Sessions Manager...",
@@ -431,40 +424,23 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     },
                 ),
                 MenuItem::new(
-                    "Connect All",
-                    has_visible_saved_sessions,
-                    has_visible_saved_sessions.then(|| ShellAction::HostUiCall {
-                        method: "connect_all_saved_sessions",
-                        args: vec![],
-                    }),
-                    if has_visible_saved_sessions {
-                        "Connect every saved session in the current search scope."
-                    } else {
-                        "No saved sessions are available to connect."
-                    },
-                ),
-                MenuItem::new(
                     "Disconnect",
-                    flags.active_session_connected,
+                    state.connection_toolbar.disconnect_enabled,
                     Some(ShellAction::DisconnectActiveSession),
-                    if flags.active_session_connected {
+                    if state.connection_toolbar.disconnect_enabled {
                         "Disconnect the active session."
                     } else {
-                        "The active session is not connected."
+                        ConnectionToolbarAction::Disconnect.disabled_reason(state)
                     },
                 ),
                 MenuItem::new(
                     "Reconnect",
-                    flags.has_active_session && !flags.active_session_connected,
+                    state.connection_toolbar.reconnect_enabled,
                     Some(ShellAction::ReconnectActiveSession),
-                    if flags.has_active_session {
-                        if flags.active_session_connected {
-                            "The active session is already connected."
-                        } else {
-                            "Reconnect the active session."
-                        }
+                    if state.connection_toolbar.reconnect_enabled {
+                        "Reconnect the active session."
                     } else {
-                        "Open a session first."
+                        ConnectionToolbarAction::Reconnect.disabled_reason(state)
                     },
                 )
                 .shortcut("F5"),
@@ -722,22 +698,22 @@ pub fn build_tab_context_menu(tab_id: &str, state: &ShellState) -> Vec<MenuItem>
     if tab.mode != TabMode::New {
         items.push(MenuItem::new(
             "Reconnect",
-            !tab.connected,
+            state.flags.tab_menu_reconnect_enabled,
             Some(ShellAction::ReconnectTab { tab_id: it.clone() }),
-            if tab.connected {
-                "This tab is already connected."
-            } else {
+            if state.flags.tab_menu_reconnect_enabled {
                 "Reconnect this tab's session."
+            } else {
+                ConnectionToolbarAction::Reconnect.disabled_reason(state)
             },
         ));
         items.push(MenuItem::new(
             "Disconnect",
-            tab.connected,
+            state.flags.tab_menu_disconnect_enabled,
             Some(ShellAction::DisconnectTab { tab_id: it.clone() }),
-            if tab.connected {
+            if state.flags.tab_menu_disconnect_enabled {
                 "Disconnect this tab's session."
             } else {
-                "This tab is already disconnected."
+                ConnectionToolbarAction::Disconnect.disabled_reason(state)
             },
         ));
     }
@@ -1153,18 +1129,6 @@ pub fn build_sessions_context_menu(
                     }),
                     "Create a folder inside this folder.",
                 ),
-                // Stage A: folder-scoped Connect All is a real Host batch call
-                // (`connect_saved_folder_sessions([folder_id])`), never a UI-side
-                // fan-out. The Host reports per-session failures honestly.
-                MenuItem::new(
-                    "Connect All",
-                    true,
-                    Some(ShellAction::HostUiCall {
-                        method: "connect_saved_folder_sessions",
-                        args: vec![HostArg::Str(id.clone())],
-                    }),
-                    "Connect every saved session in this folder.",
-                ),
                 MenuItem::separator(),
                 if is_root {
                     MenuItem::disabled("Rename...", "Built-in root folder cannot be renamed.")
@@ -1396,6 +1360,105 @@ fn panel_menu_item(
     MenuItem::new(label, true, Some(panel_action_call(panel, action)), hint)
 }
 
+/// Connection toolbar > Character Encoding dropdown.
+///
+/// Lists the shared `yshell_encoding::Encoding::ALL` catalog in its grouped
+/// order (`EncodingGroup::ALL`): one disabled group header + one checkable row
+/// per encoding, separated by hairline rows between groups. The checked row is
+/// the Host-projected `connection_toolbar_encoding_id`; selecting a row emits
+/// `set_active_connection_encoding([id])` with the stable encoding id.
+#[must_use]
+pub fn build_encoding_menu(state: &ShellState) -> Vec<MenuItem> {
+    let selected = state.connection_toolbar.encoding_id.as_str();
+    let mut items = Vec::new();
+    for &group in EncodingGroup::ALL {
+        let encodings: Vec<Encoding> = Encoding::ALL
+            .iter()
+            .copied()
+            .filter(|encoding| encoding.group() == group)
+            .collect();
+        if encodings.is_empty() {
+            continue;
+        }
+        if !items.is_empty() {
+            items.push(MenuItem::separator());
+        }
+        // Header row: exposed as a disabled menu item (never selectable, no
+        // action) so the group name is visible and announced.
+        items.push(MenuItem::disabled(group.label(), ""));
+        for encoding in encodings {
+            let id = encoding.id();
+            items.push(MenuItem {
+                label: Cow::Borrowed(encoding.label()),
+                shortcut: None,
+                enabled: true,
+                checked: Some(id == selected),
+                action: Some(ShellAction::SetActiveConnectionEncoding { id: id.to_owned() }),
+                hint: "Change the character encoding of the active connection.",
+                separator: false,
+            });
+        }
+    }
+    items
+}
+
+/// Quick Connect form dropdown for a `choice` field with many options (e.g.
+/// the encoding selector). Rows mirror the Host-projected `options` verbatim;
+/// the checked row follows `field.value`. Selecting emits
+/// `update_quick_connect_field([field_id, option_id])` (Host authoritative).
+#[must_use]
+pub fn quick_connect_option_label(field_id: &str, option_id: &str, fallback: &str) -> String {
+    if field_id == "port" && (option_id.trim().is_empty() || fallback.trim().is_empty()) {
+        return i18n::t("No serial port selected").to_owned();
+    }
+    if field_id == "encoding" {
+        return Encoding::from_id(option_id)
+            .map(|encoding| encoding.label().to_owned())
+            .unwrap_or_else(|| fallback.to_owned());
+    }
+    let key = match option_id {
+        "auto" => "Auto",
+        "force_local" => "Always",
+        "disabled" => "Never",
+        "off" => "Off",
+        "on" => "On",
+        "none" => "None",
+        "odd" => "Odd",
+        "even" => "Even",
+        "mark" => "Mark",
+        "space" => "Space",
+        _ => return fallback.to_owned(),
+    };
+    i18n::t(key).to_owned()
+}
+
+#[must_use]
+pub fn build_quick_connect_choice_menu(field_id: &str, state: &ShellState) -> Vec<MenuItem> {
+    let Some(field) = state.quick_connect.field(field_id) else {
+        return Vec::new();
+    };
+    field
+        .options
+        .iter()
+        .map(|option| MenuItem {
+            label: Cow::Owned(quick_connect_option_label(
+                field_id,
+                &option.id,
+                &option.label,
+            )),
+            shortcut: None,
+            enabled: true,
+            checked: Some(option.id == field.value),
+            action: Some(ShellAction::QuickConnectField {
+                field_id: field_id.to_owned(),
+                value: option.id.clone(),
+            }),
+            hint: "Select an option.",
+            separator: false,
+        })
+        .collect()
+}
+
 /// Keyboard shortcuts that are actually wired in the GPUI shell. Only the
 /// subset shown in the menu `shortcut` column is handled here; no fake hints.
 /// `key` is GPUI's `Keystroke::key` (lower-case for letters in practice, but
@@ -1414,7 +1477,6 @@ pub fn shortcut_action(
     let no_modifiers = !ctrl && !shift && !alt && !platform;
     let key = key.to_ascii_lowercase();
     match key.as_str() {
-        "o" if plain_ctrl => Some(ShellAction::OpenQuickConnect),
         // Stage E / E6: File > New Local Terminal — the Host spawns the
         // platform default shell through `open_local_terminal`.
         "t" if ctrl_shift => Some(ShellAction::NewLocalTerminal),
@@ -1430,10 +1492,7 @@ pub fn shortcut_action(
         // via the real Host-backed `SelectTab` action. No optimistic state.
         "tab" if plain_ctrl => cycle_tab_action(state, 1),
         "tab" if ctrl_shift => cycle_tab_action(state, -1),
-        "f5" if no_modifiers
-            && state.flags.has_active_session
-            && !state.flags.active_session_connected =>
-        {
+        "f5" if no_modifiers && state.connection_toolbar.reconnect_enabled => {
             Some(ShellAction::ReconnectActiveSession)
         }
         "f11" if no_modifiers => Some(ShellAction::ToggleFullScreen),
@@ -1542,11 +1601,25 @@ mod tests {
         state.flags.has_active_session = true;
         state.flags.active_session_connected = true;
         state.flags.has_saved_selection = true;
+        // Session menu uses the same Host toolbar authority as the connection
+        // toolbar (not the older active_session_connected flag).
+        state.connection_toolbar.disconnect_enabled = true;
+        state.connection_toolbar.reconnect_enabled = false;
         let items = build_top_menu(TopMenu::Session, &state);
         let find = |label: &str| items.iter().find(|item| item.label == label).unwrap();
         assert!(find("Connect").enabled);
         assert!(find("Disconnect").enabled);
         assert!(!find("Reconnect").enabled);
+        // A local shell can still have an active old `connected` flag, but the
+        // Host toolbar flags keep Disconnect disabled and Reconnect enabled.
+        state.flags.active_session_connected = true;
+        state.connection_toolbar.disconnect_enabled = false;
+        state.connection_toolbar.reconnect_enabled = true;
+        let reconnected = build_top_menu(TopMenu::Session, &state);
+        let reconnected_find =
+            |label: &str| reconnected.iter().find(|item| item.label == label).unwrap();
+        assert!(!reconnected_find("Disconnect").enabled);
+        assert!(reconnected_find("Reconnect").enabled);
         let dup = find("Duplicate Tab");
         assert!(dup.enabled);
         assert_eq!(
@@ -1716,13 +1789,19 @@ mod tests {
         );
         assert!(find("Settings...").enabled);
         assert_eq!(find("Settings...").action, Some(ShellAction::OpenSettings));
-        assert!(find("Quick Connect").enabled);
+        // Quick Connect is no longer a File menu entry; New Connection in the
+        // connection toolbar is the single entry point.
+        assert!(file.iter().all(|item| item.label != "Quick Connect"));
+        assert!(file
+            .iter()
+            .all(|item| item.action != Some(ShellAction::OpenQuickConnect)));
         assert_eq!(find("Quit").action, Some(ShellAction::Quit));
     }
 
     #[test]
     fn tab_context_enablement_follows_tab_positions_and_connection_state() {
-        let state = state_with_tabs();
+        let mut state = state_with_tabs();
+        state.flags.tab_menu_disconnect_enabled = true;
         let items = build_tab_context_menu("tab-a", &state);
         let find = |label: &str| items.iter().find(|item| item.label == label).unwrap();
         assert!(find("Close").enabled);
@@ -1769,11 +1848,14 @@ mod tests {
         assert!(items.iter().all(|item| item.label != "Disconnect"));
 
         // Rightmost tab: only left enabled.
+        state.flags.tab_menu_disconnect_enabled = false;
+        state.flags.tab_menu_reconnect_enabled = true;
         let items = build_tab_context_menu("tab-c", &state);
         let find = |label: &str| items.iter().find(|item| item.label == label).unwrap();
         assert!(find("Close Tabs to the Left").enabled);
         assert!(!find("Close Tabs to the Right").enabled);
-        // gamma is a disconnected terminal tab -> Reconnect enabled.
+        // gamma is a disconnected terminal tab -> Host tab-menu flags enable
+        // Reconnect and disable Disconnect.
         assert!(find("Reconnect").enabled);
         assert!(!find("Disconnect").enabled);
     }
@@ -1888,9 +1970,10 @@ mod tests {
     #[test]
     fn wired_shortcuts_only_fire_when_enabled_and_unmodified() {
         let mut state = state_with_tabs();
+        // Ctrl+O no longer opens Quick Connect; New Connection is toolbar-only.
         assert_eq!(
             shortcut_action("o", true, false, false, false, &state),
-            Some(ShellAction::OpenQuickConnect)
+            None
         );
         assert_eq!(
             shortcut_action(",", true, false, false, false, &state),
@@ -1919,7 +2002,10 @@ mod tests {
             shortcut_action("f5", false, false, false, false, &state),
             None
         );
+        // F5 follows the Host toolbar reconnect flag, not the old connected
+        // snapshot (a local shell may still report active_session_connected).
         state.flags.active_session_connected = false;
+        state.connection_toolbar.reconnect_enabled = true;
         assert_eq!(
             shortcut_action("f5", false, false, false, false, &state),
             Some(ShellAction::ReconnectActiveSession)
@@ -2652,11 +2738,11 @@ mod tests {
         assert_eq!(state.tabs[2].sync_role_text, "");
     }
 
-    /// Stage A (task-39): Session menu carries real Sessions Manager and
-    /// Connect All entries. Both are Host-backed/wired only when there is
-    /// something to act on; Connect All is never a fake UI-side fan-out.
+    /// Session menu keeps the Sessions Manager. Connect All is removed from the
+    /// Session menu, every session-tree context menu and the Sessions Manager
+    /// itself (D66: no one-click batch connect, no disabled placeholder).
     #[test]
-    fn session_manager_and_connect_all_menu_entries_are_wired() {
+    fn sessions_manager_menu_remains_and_connect_all_entries_are_removed() {
         use crate::view::SessionTreeRow;
 
         let row = |kind: &str, id: &str, selected: bool| SessionTreeRow {
@@ -2668,110 +2754,67 @@ mod tests {
             expanded: kind == "folder",
             selected,
             icon_name: String::new(),
+            session_type: if kind == "session" {
+                "ssh".to_owned()
+            } else {
+                String::new()
+            },
         };
 
-        // Empty tree: Sessions Manager is always reachable; Connect All is
-        // disabled with an honest hint and carries no action.
-        let empty = ShellState::default();
-        let items = build_top_menu(TopMenu::Session, &empty);
-        let manager = items
-            .iter()
-            .find(|item| item.label == "Sessions Manager...")
-            .expect("Sessions Manager entry present");
-        assert!(manager.enabled);
-        assert_eq!(manager.action, Some(ShellAction::OpenSessionsManager));
-        assert!(!manager.hint.is_empty());
-        let connect_all = items
-            .iter()
-            .find(|item| item.label == "Connect All")
-            .expect("Connect All entry present");
-        assert!(!connect_all.enabled);
-        assert!(connect_all.action.is_none());
-        assert!(!connect_all.hint.is_empty());
-
-        // Folders only (e.g. an unmatched search): still nothing to connect.
+        // Empty tree, folders only and visible saved sessions: Sessions Manager
+        // stays reachable and no Connect All row exists in any state.
         let mut folders_only = ShellState::default();
         folders_only.session_tree = vec![row("folder", "saved-sessions", false)];
-        let items = build_top_menu(TopMenu::Session, &folders_only);
-        let connect_all = items
-            .iter()
-            .find(|item| item.label == "Connect All")
-            .unwrap();
-        assert!(!connect_all.enabled);
-        assert!(connect_all.action.is_none());
-
-        // Visible saved sessions: Connect All emits the one Host batch call.
         let mut state = ShellState::default();
         state.session_tree = vec![
             row("folder", "saved-sessions", false),
             row("session", "saved-one", true),
         ];
         state.flags.has_saved_selection = true;
-        let items = build_top_menu(TopMenu::Session, &state);
-        let manager = items
-            .iter()
-            .find(|item| item.label == "Sessions Manager...")
-            .unwrap();
-        assert_eq!(manager.action, Some(ShellAction::OpenSessionsManager));
-        let connect_all = items
-            .iter()
-            .find(|item| item.label == "Connect All")
-            .unwrap();
-        assert!(connect_all.enabled);
-        assert_eq!(
-            connect_all.action,
-            Some(ShellAction::HostUiCall {
-                method: "connect_all_saved_sessions",
-                args: vec![],
-            })
-        );
-        assert_ne!(
-            connect_all.localized_label(),
-            "Connect All",
-            "Connect All is localized in the popup"
-        );
+        for tree_state in [&ShellState::default(), &folders_only, &state] {
+            let items = build_top_menu(TopMenu::Session, tree_state);
+            let manager = items
+                .iter()
+                .find(|item| item.label == "Sessions Manager...")
+                .expect("Sessions Manager entry present");
+            assert!(manager.enabled);
+            assert_eq!(manager.action, Some(ShellAction::OpenSessionsManager));
+            assert!(!manager.hint.is_empty());
+            assert!(items.iter().all(|item| item.label != "Connect All"));
+            assert!(items.iter().all(|item| {
+                !matches!(
+                    &item.action,
+                    Some(ShellAction::HostUiCall { method, .. })
+                        if *method == "connect_all_saved_sessions"
+                            || *method == "connect_saved_folder_sessions"
+                )
+            }));
+        }
 
-        // Folder context menu: folder-scoped Connect All targets that folder
-        // through the Host (`connect_saved_folder_sessions([folder_id])`).
-        let folder = build_sessions_context_menu(
-            &SessionMenuTarget::Folder {
+        // Session-tree context menus: no batch connect on root, folder or session.
+        for target in [
+            SessionMenuTarget::Root,
+            SessionMenuTarget::Folder {
                 id: "folder-prod".to_owned(),
                 name: "Prod".to_owned(),
             },
-            &state,
-        );
-        let folder_connect_all = folder
-            .iter()
-            .find(|item| item.label == "Connect All")
-            .expect("folder Connect All entry present");
-        assert!(folder_connect_all.enabled);
-        assert_eq!(
-            folder_connect_all.action,
-            Some(ShellAction::HostUiCall {
-                method: "connect_saved_folder_sessions",
-                args: vec![HostArg::Str("folder-prod".to_owned())],
-            })
-        );
-        // Only folder targets carry the folder-scoped batch; root / session
-        // menus must not send a folder id that the Host would reject.
-        for target in [
-            SessionMenuTarget::Root,
             SessionMenuTarget::Session {
                 id: "saved-one".to_owned(),
                 name: "One".to_owned(),
             },
         ] {
             let items = build_sessions_context_menu(&target, &state);
+            assert!(items.iter().all(|item| item.label != "Connect All"));
             assert!(items.iter().all(|item| {
-                item.action
-                    != Some(ShellAction::HostUiCall {
-                        method: "connect_saved_folder_sessions",
-                        args: vec![HostArg::Str("folder-prod".to_owned())],
-                    })
+                !matches!(
+                    &item.action,
+                    Some(ShellAction::HostUiCall { method, .. })
+                        if *method == "connect_saved_folder_sessions"
+                            || *method == "connect_all_saved_sessions"
+                )
             }));
         }
     }
-
     #[test]
     fn ctrl_tab_cycles_through_the_projected_tab_order_and_wraps() {
         let state = state_with_tabs();
@@ -3325,6 +3368,138 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| item.label == "Move to Pane 2 — New Tab"));
+        i18n::set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn encoding_menu_lists_grouped_catalog_and_checks_host_selection() {
+        let mut state = ShellState::default();
+        state.connection_toolbar.encoding_id = "gbk".to_owned();
+        let items = build_encoding_menu(&state);
+        assert!(!items.is_empty());
+        // Group header rows are disabled and carry no action; every encoding
+        // appears exactly once as a checkable row.
+        let first = &items[0];
+        assert!(!first.enabled);
+        assert!(first.action.is_none());
+        let encoding_rows: Vec<&MenuItem> =
+            items.iter().filter(|item| item.checked.is_some()).collect();
+        assert_eq!(encoding_rows.len(), Encoding::ALL.len());
+        for encoding in Encoding::ALL {
+            assert!(
+                encoding_rows
+                    .iter()
+                    .any(|row| row.label == encoding.label()),
+                "missing encoding row {encoding:?}"
+            );
+        }
+        // Exactly the Host-projected encoding is checked, and selecting it
+        // sends `set_active_connection_encoding([id])` with the stable id.
+        let checked: Vec<&&MenuItem> = encoding_rows
+            .iter()
+            .filter(|row| row.checked == Some(true))
+            .collect();
+        assert_eq!(checked.len(), 1);
+        let gbk = Encoding::from_id("gbk").expect("gbk in catalog");
+        assert_eq!(checked[0].label, gbk.label());
+        let call = checked[0]
+            .action
+            .clone()
+            .expect("encoding row action")
+            .suggested_host_call()
+            .expect("host call");
+        assert_eq!(
+            (call.method, call.args),
+            ("set_active_connection_encoding", vec![gbk.id().to_owned()])
+        );
+        // Groups are separated by hairline rows.
+        assert!(items.iter().any(|item| item.separator));
+        for group in EncodingGroup::ALL {
+            if Encoding::ALL
+                .iter()
+                .any(|encoding| encoding.group() == *group)
+            {
+                assert!(
+                    items.iter().any(|item| !item.separator
+                        && !item.enabled
+                        && item.label == group.label()),
+                    "missing group header {group:?}"
+                );
+            }
+        }
+        // A different selection moves the check mark without changing ids.
+        state.connection_toolbar.encoding_id = "utf-8".to_owned();
+        let items = build_encoding_menu(&state);
+        let checked: Vec<&MenuItem> = items
+            .iter()
+            .filter(|item| item.checked == Some(true))
+            .collect();
+        assert_eq!(checked.len(), 1);
+        assert_eq!(
+            checked[0].action,
+            Some(ShellAction::SetActiveConnectionEncoding {
+                id: "utf-8".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn quick_connect_choice_menu_mirrors_field_options_and_value() {
+        let mut state = ShellState::default();
+        state.quick_connect.fields = vec![crate::view::state::QuickConnectField {
+            id: "encoding".to_owned(),
+            label: "Encoding".to_owned(),
+            value: "gbk".to_owned(),
+            kind: "choice".to_owned(),
+            placeholder: String::new(),
+            options: vec![
+                crate::view::state::QuickConnectOption {
+                    id: "utf-8".to_owned(),
+                    label: "UTF-8".to_owned(),
+                },
+                crate::view::state::QuickConnectOption {
+                    id: "gbk".to_owned(),
+                    label: "GBK".to_owned(),
+                },
+            ],
+        }];
+        let items = build_quick_connect_choice_menu("encoding", &state);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].checked, Some(false));
+        assert_eq!(items[1].checked, Some(true));
+        assert_eq!(items[1].label, "GBK");
+        assert_eq!(
+            items[0].action,
+            Some(ShellAction::QuickConnectField {
+                field_id: "encoding".to_owned(),
+                value: "utf-8".to_owned(),
+            })
+        );
+        let call = items[1]
+            .action
+            .clone()
+            .unwrap()
+            .suggested_host_call()
+            .unwrap();
+        assert_eq!(
+            (call.method, call.args),
+            (
+                "update_quick_connect_field",
+                vec!["encoding".to_owned(), "gbk".to_owned()]
+            )
+        );
+        assert!(build_quick_connect_choice_menu("missing", &state).is_empty());
+    }
+
+    #[test]
+    fn empty_serial_port_option_has_a_readable_label() {
+        use crate::view::language::Language;
+        i18n::set_active_language(Language::ZhCn);
+        assert_eq!(quick_connect_option_label("port", "", ""), "未选择串口");
+        assert_eq!(quick_connect_option_label("port", "COM3", "COM3"), "COM3");
+        // The readable placeholder is not applied to a normal SSH/Telnet text
+        // port field's option labels (there are none) or unknown fields.
+        assert_eq!(quick_connect_option_label("encoding", "", ""), "");
         i18n::set_active_language(Language::ZhCn);
     }
 }

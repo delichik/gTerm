@@ -300,12 +300,14 @@ fn quick_connect_visible_projection_follows_the_new_tab_mode() {
     assert_eq!(startup.tab_count, 1);
     assert_eq!(startup.active_tab_mode_text, "new");
 
-    // 关闭 New Tab：零标签仍合法。
+    // Closing the Quick Connect layer only hides it: the tab and its local
+    // shell stay (no empty workspace).
     let closed = runtime.dismiss_quick_connect();
     assert!(!closed.quick_connect_visible);
-    assert_eq!(closed.tab_count, 0);
-    assert!(closed.tabs.is_empty());
-    assert_eq!(closed.active_tab_id, "");
+    assert_eq!(closed.tab_count, 1);
+    assert!(!closed.tabs.is_empty());
+    assert_eq!(closed.active_tab_mode_text, "new");
+    assert!(closed.has_active_session);
 
     // 连接终端：追加标签，QC 页不可见。
     let connected = runtime
@@ -316,16 +318,19 @@ fn quick_connect_visible_projection_follows_the_new_tab_mode() {
     assert_eq!(connected.active_tab_mode_text, "terminal");
     let tab_id = connected.active_tab_id.clone();
 
-    // 打开 New Tab：数量 +1，活动标签切到 New Tab。
+    // Focused tab is a live remote terminal: open_quick_connect opens a new
+    // page (local shell first), +1 tab, focus moves there.
     let opened = runtime.open_quick_connect();
     assert!(opened.quick_connect_visible);
     assert_eq!(opened.tab_count, 2);
     assert_ne!(opened.active_tab_id, tab_id);
     assert_eq!(opened.active_tab_mode_text, "new");
 
-    // 关闭后回到终端标签。
+    // Dismiss only hides the layer; the new page remains the focused tab with
+    // its local shell underneath.
     let dismissed = runtime.dismiss_quick_connect();
     assert!(!dismissed.quick_connect_visible);
-    assert_eq!(dismissed.tab_count, 1);
-    assert_eq!(dismissed.active_tab_id, tab_id);
+    assert_eq!(dismissed.tab_count, 2);
+    assert_eq!(dismissed.active_tab_id, opened.active_tab_id);
+    assert_ne!(dismissed.active_tab_id, tab_id);
 }

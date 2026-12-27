@@ -133,6 +133,759 @@ fn duplicate_saved_session_opens_distinct_tabs_and_runtimes() {
 }
 
 #[test]
+fn reusing_a_tab_keeps_core_binding_on_the_replacement_session() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let tab_id = open_saved_tab(&mut runtime, "saved-0");
+    let old_key = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == tab_id)
+        .and_then(|tab| tab.session_id())
+        .expect("old session")
+        .to_owned();
+    runtime
+        .disconnect_session_by_key(&old_key)
+        .expect("disconnect to fallback local shell");
+    let fallback_key = runtime.active_session_key().expect("fallback local shell");
+    let core_tab = |rt: &AppRuntime| {
+        rt.dispatcher
+            .manager()
+            .tab(&yshell_core::TabId::new(tab_id.clone()))
+            .expect("core tab")
+            .session_id()
+            .as_str()
+            .to_owned()
+    };
+    assert_eq!(core_tab(&runtime), fallback_key);
+
+    // Reusing the fallback tab for another session replaces the runtime in
+    // place; the core tab entry must follow the replacement session (the old
+    // runtime release must not delete the reborn tab).
+    let projection = runtime.open_saved_session("saved-1").expect("open saved-1");
+    assert_eq!(projection.tab_count, 1);
+    let new_key = runtime.active_session_key().expect("new session");
+    assert_ne!(new_key, fallback_key);
+    assert_eq!(core_tab(&runtime), new_key);
+    assert!(!runtime.sessions.contains_key(&fallback_key));
+}
+
+#[test]
+fn binding_a_new_page_replaces_its_local_core_session_with_the_remote_one() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 1);
+    runtime.open_new_tab();
+    let tab_id = runtime.active_tab_id.clone().expect("new page tab");
+    let local_key = runtime.active_session_key().expect("new page local shell");
+    assert!(runtime.sessions[&local_key].is_local());
+    assert_eq!(
+        runtime
+            .dispatcher
+            .manager()
+            .tab(&yshell_core::TabId::new(tab_id.clone()))
+            .expect("core new page tab")
+            .session_id()
+            .as_str(),
+        local_key
+    );
+
+    let projection = runtime.open_saved_session("saved-0").expect("open saved");
+    assert_eq!(projection.tab_count, 1);
+    let remote_key = runtime.active_session_key().expect("remote session");
+    assert_ne!(remote_key, local_key);
+    assert!(!runtime.sessions[&remote_key].is_local());
+    let tab = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == tab_id)
+        .expect("tab");
+    assert_eq!(tab.session_id(), Some(remote_key.as_str()));
+    assert_eq!(tab.kind.mode_text(), "terminal");
+    assert_eq!(
+        runtime
+            .dispatcher
+            .manager()
+            .tab(&yshell_core::TabId::new(tab_id))
+            .expect("core tab")
+            .session_id()
+            .as_str(),
+        remote_key
+    );
+}
+
+#[test]
+fn reconnect_validation_fails_before_creating_a_new_page() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let tab_id = open_saved_tab(&mut runtime, "saved-0");
+    let original_key = runtime.active_session_key().expect("live session");
+    let before = runtime.tabs.len();
+
+    // A saved profile with an algorithm this build does not support must fail
+    // validation before any fresh local-shell page is created.
+    for folder in &mut runtime.config_document.folders {
+        for session in &mut folder.sessions {
+            if session.id == "saved-0" {
+                session.algorithms = Some(yshell_ssh::SshAlgorithmPolicy {
+                    kex: vec!["ancient-kex".to_owned()],
+                    ..yshell_ssh::SshAlgorithmPolicy::default()
+                });
+            }
+        }
+    }
+    let projection = runtime
+        .reconnect_tab_session(&tab_id)
+        .expect("reconnect with invalid algorithms");
+    assert_eq!(runtime.tabs.len(), before, "no stray new page");
+    assert_eq!(projection.status_kind, "session-reconnect-target-invalid");
+    assert!(projection.status_text.contains("ancient-kex"));
+    assert_eq!(runtime.active_tab_id.as_deref(), Some(tab_id.as_str()));
+    assert!(runtime.sessions.contains_key(&original_key));
+
+    // A deleted saved profile is also detected before any page is created.
+    for folder in &mut runtime.config_document.folders {
+        folder.sessions.retain(|session| session.id != "saved-0");
+    }
+    let projection = runtime
+        .reconnect_tab_session(&tab_id)
+        .expect("reconnect with missing profile");
+    assert_eq!(runtime.tabs.len(), before, "no stray new page");
+    assert_eq!(projection.status_kind, "session-reconnect-target-missing");
+    assert_eq!(runtime.active_tab_id.as_deref(), Some(tab_id.as_str()));
+    assert!(runtime.sessions.contains_key(&original_key));
+}
+
+#[test]
+fn reconnecting_an_online_sftp_tab_opens_a_new_terminal_tab_and_keeps_sftp() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let sftp_tab = runtime
+        .open_saved_session_sftp("saved-0")
+        .expect("open sftp")
+        .active_tab_id;
+    let sftp_key = runtime.active_session_key().expect("sftp session");
+    assert!(runtime.sessions[&sftp_key].is_sftp());
+    let online = runtime.projection();
+    assert!(
+        online.connection_toolbar_disconnect_enabled,
+        "online SFTP is a live remote connection"
+    );
+    assert!(online.connection_toolbar_reconnect_enabled);
+    assert!(!online.connection_toolbar_encoding_enabled);
+    assert_eq!(online.connection_toolbar_encoding_id, "utf-8");
+
+    let projection = runtime
+        .reconnect_tab_session(&sftp_tab)
+        .expect("reconnect online sftp");
+    assert_eq!(runtime.tabs.len(), 2, "online SFTP is never replaced");
+    assert_ne!(projection.active_tab_id, sftp_tab);
+    assert_eq!(projection.active_tab_mode_text, "terminal");
+    let new_key = runtime.active_session_key().expect("reconnected terminal");
+    let new_session = runtime.sessions.get(&new_key).expect("new session");
+    assert!(!new_session.is_sftp());
+    assert_eq!(new_session.state, SessionState::Connected);
+    assert!(runtime.sessions.contains_key(&sftp_key));
+    let old_tab = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == sftp_tab)
+        .expect("original sftp tab");
+    assert!(old_tab.is_sftp());
+}
+
+#[test]
+fn reconnecting_a_disconnected_sftp_tab_reuses_it_as_a_terminal() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let sftp_tab = runtime
+        .open_saved_session_sftp("saved-0")
+        .expect("open sftp")
+        .active_tab_id;
+    let old_key = runtime.active_session_key().expect("sftp session");
+    runtime
+        .disconnect_session_by_key(&old_key)
+        .expect("disconnect sftp");
+    let disconnected = runtime.projection();
+    assert_eq!(disconnected.active_tab_mode_text, "sftp");
+    assert!(!disconnected.connection_toolbar_disconnect_enabled);
+    assert!(disconnected.connection_toolbar_reconnect_enabled);
+    assert!(!disconnected.connection_toolbar_encoding_enabled);
+    assert!(!runtime.tabs[0].local_shell_fallback);
+    assert_eq!(
+        runtime.sessions[&old_key].state,
+        SessionState::Disconnected,
+        "SFTP that was connected honestly stays in its disconnected SFTP view"
+    );
+
+    let projection = runtime
+        .reconnect_tab_session(&sftp_tab)
+        .expect("reconnect disconnected sftp");
+    assert_eq!(runtime.tabs.len(), 1);
+    assert_eq!(projection.active_tab_id, sftp_tab);
+    assert_eq!(projection.active_tab_mode_text, "terminal");
+    let new_key = runtime.active_session_key().expect("reconnected terminal");
+    assert_ne!(new_key, old_key);
+    assert!(!runtime.sessions[&new_key].is_sftp());
+    assert_eq!(runtime.sessions[&new_key].state, SessionState::Connected);
+    assert!(!runtime.tabs[0].local_shell_fallback);
+}
+
+#[test]
+fn first_sftp_failure_falls_back_to_a_local_shell_in_the_same_tab() {
+    use yshell_core::CommandDispatcher as _;
+
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 1);
+    let profile = runtime
+        .config_document
+        .find_session("saved-0")
+        .cloned()
+        .expect("saved profile");
+    let mut session = crate::session_runtime::SessionRuntime::from_profile(
+        &profile,
+        runtime.allocate_runtime_ordinal(),
+    );
+    session.set_view_mode(crate::session_runtime::SessionViewMode::Sftp);
+    let tab_id = runtime.allocate_tab_id();
+    session.retarget_tab_id(&tab_id);
+    let key = session.session_id().clone();
+    runtime
+        .dispatcher
+        .dispatch(yshell_core::SessionCommand::OpenSession {
+            tab_id: yshell_core::TabId::new(tab_id.clone()),
+            session_id: key.clone(),
+        })
+        .expect("core open");
+    runtime.sessions.insert(key.as_str().to_owned(), session);
+    runtime.attach_sftp_tab(&tab_id, key.as_str());
+    assert!(runtime.tabs[0].is_sftp());
+    assert!(!runtime.sessions[key.as_str()].was_ever_connected());
+
+    let error = yshell_ssh::SshError::new(yshell_ssh::SshErrorKind::Handshake, "handshake failed");
+    let _ = runtime
+        .handle_runtime_shell_open_error(key.as_str(), &key, error)
+        .expect("handle first sftp failure");
+    assert!(!runtime.sessions.contains_key(key.as_str()));
+    let fallback_key = runtime.active_session_key().expect("fallback local shell");
+    assert!(runtime.sessions[&fallback_key].is_local());
+    let tab = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == tab_id)
+        .expect("same tab");
+    assert_eq!(tab.session_id(), Some(fallback_key.as_str()));
+    assert!(tab.local_shell_fallback);
+    assert_eq!(tab.kind.mode_text(), "terminal");
+    assert_eq!(
+        runtime.tab_display_title(&tab_id),
+        "Session 0",
+        "the fallback keeps the original connection title, not the local shell name"
+    );
+    assert!(
+        tab.retained_remote_target.is_some(),
+        "the failed SFTP target is retained for reconnect"
+    );
+    let projection = runtime.projection();
+    assert_eq!(projection.status_connection_state_text, "disconnected");
+    assert!(
+        projection
+            .status_connection_target_text
+            .contains("host0.example.test"),
+        "the status target stays the remote target: {}",
+        projection.status_connection_target_text
+    );
+    assert_eq!(
+        runtime
+            .dispatcher
+            .manager()
+            .tab(&yshell_core::TabId::new(tab_id))
+            .expect("core tab")
+            .session_id()
+            .as_str(),
+        fallback_key,
+        "core keeps the replacement local session on the same tab"
+    );
+}
+
+#[test]
+fn connection_encoding_switch_rejects_local_and_sftp_and_updates_remote_target() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 1);
+
+    // A SFTP view is not a terminal: encoding must be rejected and unchanged.
+    let sftp_tab = runtime
+        .open_saved_session_sftp("saved-0")
+        .expect("open sftp")
+        .active_tab_id;
+    let sftp_key = runtime.active_session_key().expect("sftp session");
+    let rejected_sftp = runtime
+        .set_active_connection_encoding("gbk")
+        .expect("encoding rejected through projection");
+    assert_eq!(rejected_sftp.status_kind, "connection-encoding-unavailable");
+    assert_eq!(
+        runtime.sessions[&sftp_key].encoding.id(),
+        "utf-8",
+        "SFTP must keep its configured encoding"
+    );
+    assert!(rejected_sftp.sftp_available);
+
+    // A local shell has no code page conversion either.
+    let local_projection = runtime.open_local_terminal();
+    assert_ne!(local_projection.active_tab_id, sftp_tab);
+    let local_key = runtime.active_session_key().expect("local session");
+    assert!(runtime.sessions[&local_key].is_local());
+    let rejected_local = runtime
+        .set_active_connection_encoding("gbk")
+        .expect("encoding rejected for local shell");
+    assert_eq!(
+        rejected_local.status_kind,
+        "connection-encoding-unavailable"
+    );
+    assert_eq!(runtime.sessions[&local_key].encoding.id(), "utf-8");
+
+    // A connected remote terminal accepts a known encoding and remembers it on
+    // the retained target without rewriting the saved session configuration.
+    let remote_projection = runtime.open_saved_session("saved-0").expect("open saved");
+    let remote_key = runtime.active_session_key().expect("remote session");
+    assert!(!runtime.sessions[&remote_key].is_local());
+    let profile_before = runtime
+        .config_document
+        .find_session("saved-0")
+        .expect("saved profile")
+        .encoding;
+    let changed = runtime
+        .set_active_connection_encoding("gbk")
+        .expect("encoding accepted for remote terminal");
+    assert_eq!(changed.status_kind, "connection-encoding-changed");
+    assert_eq!(runtime.sessions[&remote_key].encoding.id(), "gbk");
+    let remote_tab = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.session_id() == Some(remote_key.as_str()))
+        .expect("remote tab");
+    assert_eq!(
+        remote_tab
+            .retained_remote_target
+            .as_ref()
+            .map(|target| target.encoding.id()),
+        Some("gbk")
+    );
+    assert_eq!(
+        runtime
+            .config_document
+            .find_session("saved-0")
+            .expect("saved profile")
+            .encoding,
+        profile_before,
+        "toolbar encoding must not rewrite the saved session"
+    );
+    // Unknown ids are an explicit Host error, never a silent no-op.
+    assert!(runtime
+        .set_active_connection_encoding("not-an-encoding")
+        .is_err());
+    assert!(remote_projection.has_active_session);
+}
+
+fn install_password_profile(runtime: &mut AppRuntime) {
+    runtime.config_document.auth_profiles.insert(
+        "auth-password".to_owned(),
+        yshell_config::AuthProfile {
+            id: "auth-password".to_owned(),
+            name: "Password".to_owned(),
+            method: yshell_config::AuthMethod::Password {
+                secret_key: "fake://yshell/missing".to_owned(),
+            },
+        },
+    );
+    let mut profile = yshell_config::QuickConnectTarget {
+        username: Some("root".to_owned()),
+        host: "password.example.test".to_owned(),
+        port: 2200,
+    }
+    .into_session_profile("saved-password");
+    profile.auth_profile_id = Some("auth-password".to_owned());
+    let folder = runtime
+        .config_document
+        .folders
+        .iter_mut()
+        .find(|folder| folder.id == SAVED_SESSIONS_FOLDER_ID)
+        .expect("saved sessions root");
+    folder.sessions.push(profile);
+}
+
+fn fresh_remote_runtime(
+    runtime: &mut AppRuntime,
+    profile_id: &str,
+) -> crate::session_runtime::SessionRuntime {
+    let profile = runtime
+        .config_document
+        .find_session(profile_id)
+        .cloned()
+        .expect("saved profile");
+    crate::session_runtime::SessionRuntime::from_profile(
+        &profile,
+        runtime.allocate_runtime_ordinal(),
+    )
+}
+
+#[test]
+fn pending_password_prompt_new_page_is_not_reusable_and_cancel_or_failure_keeps_later_connection() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 3);
+    install_password_profile(&mut runtime);
+
+    // No tabs: opening the password session creates a New Page with its local
+    // shell, then mounts the password prompt on that page.
+    let prompted = runtime
+        .open_saved_session("saved-password")
+        .expect("password prompt");
+    assert!(prompted.password_prompt_visible);
+    let pending_tab = runtime.active_tab_id.clone().expect("pending tab");
+    assert!(runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == pending_tab)
+        .expect("pending tab entry")
+        .is_new_tab());
+    assert_eq!(runtime.tabs.len(), 1);
+    assert!(
+        !runtime.tab_reusable_for_new_session(&pending_tab),
+        "a New Page waiting for a password must not be reusable"
+    );
+    assert_eq!(runtime.reusable_active_tab_id(), None);
+    // Any other connection action (saved session / MCP share this Host route)
+    // must open a fresh page, not reuse this pending tab.
+    let routed_projection = runtime
+        .open_saved_session("saved-0")
+        .expect("open another saved session while password prompt is pending");
+    assert!(routed_projection.has_active_session);
+    let routed = runtime.active_tab_id.clone().expect("routed tab");
+    assert_ne!(routed, pending_tab);
+    assert_eq!(runtime.tabs.len(), 2);
+    assert!(
+        runtime
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == pending_tab)
+            .expect("pending tab still present")
+            .is_new_tab(),
+        "the pending New Page must stay untouched by another connection"
+    );
+    assert!(runtime.pending_password_prompt.is_some());
+
+    // Simulate a later normal connection landing on the pending tab (this is
+    // what a buggy reuse path would do): cancelling the stale password prompt
+    // must not replace that healthy connection with a local shell.
+    let healthy = fresh_remote_runtime(&mut runtime, "saved-1");
+    let _ = runtime
+        .activate_runtime_session_bound(healthy, Some(pending_tab.clone()))
+        .expect("activate healthy saved-1");
+    let healthy_key = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == pending_tab)
+        .and_then(|tab| tab.session_id())
+        .expect("healthy tab session")
+        .to_owned();
+    assert!(!runtime.sessions[&healthy_key].is_local());
+    assert_eq!(
+        runtime.sessions[&healthy_key].state,
+        SessionState::Connected
+    );
+    assert!(runtime.pending_password_prompt.is_some());
+
+    let cancelled = runtime.cancel_password_prompt();
+    assert!(!cancelled.password_prompt_visible);
+    assert!(runtime.pending_password_prompt.is_none());
+    let tab = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == pending_tab)
+        .expect("pending tab entry");
+    assert_eq!(tab.session_id(), Some(healthy_key.as_str()));
+    assert!(!tab.local_shell_fallback);
+    assert!(runtime.sessions.contains_key(&healthy_key));
+    assert!(!runtime.sessions[&healthy_key].is_local());
+    assert_eq!(
+        runtime.sessions[&healthy_key].state,
+        SessionState::Connected
+    );
+
+    // Password failure path: prompt again on a fresh page, let a later healthy
+    // connection replace that page, then make the prompted target disappear so
+    // submit_password reports an error instead of connecting.
+    let prompted_again = runtime
+        .open_saved_session("saved-password")
+        .expect("password prompt again");
+    assert!(prompted_again.password_prompt_visible);
+    let pending_tab_two = runtime.active_tab_id.clone().expect("pending tab two");
+    assert!(runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == pending_tab_two)
+        .expect("pending tab two entry")
+        .is_new_tab());
+    let healthy_two = fresh_remote_runtime(&mut runtime, "saved-2");
+    let _ = runtime
+        .activate_runtime_session_bound(healthy_two, Some(pending_tab_two.clone()))
+        .expect("activate healthy saved-2");
+    let healthy_two_key = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == pending_tab_two)
+        .and_then(|tab| tab.session_id())
+        .expect("healthy two tab session")
+        .to_owned();
+    assert!(!runtime.sessions[&healthy_two_key].is_local());
+    assert_eq!(
+        runtime.sessions[&healthy_two_key].state,
+        SessionState::Connected
+    );
+    for folder in &mut runtime.config_document.folders {
+        folder
+            .sessions
+            .retain(|profile| profile.id != "saved-password");
+    }
+    let failed = runtime
+        .submit_password("hunter2")
+        .expect("password failure is reported through the projection");
+    assert!(!failed.password_prompt_visible);
+    assert!(runtime.pending_password_prompt.is_none());
+    let tab = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == pending_tab_two)
+        .expect("pending tab two entry");
+    assert_eq!(tab.session_id(), Some(healthy_two_key.as_str()));
+    assert!(!tab.local_shell_fallback);
+    assert!(runtime.sessions.contains_key(&healthy_two_key));
+    assert!(!runtime.sessions[&healthy_two_key].is_local());
+    assert_eq!(
+        runtime.sessions[&healthy_two_key].state,
+        SessionState::Connected,
+        "a failed password submit must not replace a later healthy connection"
+    );
+}
+
+#[test]
+fn pending_probe_host_key_prompt_marks_new_page_unusable_and_cancel_keeps_later_connection() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    runtime.open_new_tab();
+    let pending_tab = runtime.active_tab_id.clone().expect("new page tab");
+    assert!(runtime.tabs[0].is_new_tab());
+    let resume_password = PendingPasswordPrompt {
+        profile_id: "saved-0".to_owned(),
+        host: "host0.example.test".to_owned(),
+        port: 22,
+        username: "user".to_owned(),
+        auth_method: PendingPasswordAuthMethod::Password,
+        reuse_tab_id: Some(pending_tab.clone()),
+        view_mode: crate::session_runtime::SessionViewMode::Terminal,
+    };
+    runtime.pending_host_key_prompt = Some(PendingHostKeyPrompt {
+        session_key: "session-probe-pending".to_owned(),
+        host: "host0.example.test".to_owned(),
+        port: 22,
+        username: "user".to_owned(),
+        presented: yshell_ssh::HostKeyFingerprint {
+            algorithm: "ssh-ed25519".to_owned(),
+            fingerprint: "sha256:test".to_owned(),
+        },
+        expected: None,
+        known_hosts_path: runtime.config_store.known_hosts_file(),
+        resume_password: Some(resume_password),
+    });
+    assert!(
+        !runtime.tab_reusable_for_new_session(&pending_tab),
+        "a New Page waiting for a probe host-key confirmation must not be reusable"
+    );
+    assert_eq!(runtime.reusable_active_tab_id(), None);
+    let routed_projection = runtime
+        .open_saved_session("saved-1")
+        .expect("open another saved session while host-key prompt is pending");
+    assert!(routed_projection.has_active_session);
+    let routed = runtime.active_tab_id.clone().expect("routed tab");
+    assert_ne!(routed, pending_tab);
+    assert_eq!(runtime.tabs.len(), 2);
+    assert!(
+        runtime
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == pending_tab)
+            .expect("pending tab still present")
+            .is_new_tab(),
+        "the pending New Page must stay untouched by another connection"
+    );
+    assert!(runtime.pending_host_key_prompt.is_some());
+
+    // A later healthy connection lands on the pending tab; cancelling the
+    // stale probe host-key prompt must leave that connection untouched.
+    let healthy = fresh_remote_runtime(&mut runtime, "saved-0");
+    let _ = runtime
+        .activate_runtime_session_bound(healthy, Some(pending_tab.clone()))
+        .expect("activate healthy saved-0");
+    let healthy_key = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == pending_tab)
+        .and_then(|tab| tab.session_id())
+        .expect("healthy tab session")
+        .to_owned();
+    assert!(!runtime.sessions[&healthy_key].is_local());
+    assert_eq!(
+        runtime.sessions[&healthy_key].state,
+        SessionState::Connected
+    );
+
+    let cancelled = runtime.cancel_host_key_prompt();
+    assert!(!cancelled.host_key_prompt_visible);
+    assert!(runtime.pending_host_key_prompt.is_none());
+    let tab = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == pending_tab)
+        .expect("pending tab entry");
+    assert_eq!(tab.session_id(), Some(healthy_key.as_str()));
+    assert!(!tab.local_shell_fallback);
+    assert!(runtime.sessions.contains_key(&healthy_key));
+    assert!(!runtime.sessions[&healthy_key].is_local());
+    assert_eq!(
+        runtime.sessions[&healthy_key].state,
+        SessionState::Connected
+    );
+
+    // The same probe prompt bound to a reused (non-NewTab) local-shell tab
+    // must also block reuse until it is cancelled.
+    let local_tab = runtime.open_local_terminal().active_tab_id;
+    assert!(
+        runtime.tab_reusable_for_new_session(&local_tab),
+        "a plain local shell tab is normally reusable"
+    );
+    runtime.pending_host_key_prompt = Some(PendingHostKeyPrompt {
+        session_key: "session-probe-pending-local".to_owned(),
+        host: "host0.example.test".to_owned(),
+        port: 22,
+        username: "user".to_owned(),
+        presented: yshell_ssh::HostKeyFingerprint {
+            algorithm: "ssh-ed25519".to_owned(),
+            fingerprint: "sha256:test-local".to_owned(),
+        },
+        expected: None,
+        known_hosts_path: runtime.config_store.known_hosts_file(),
+        resume_password: Some(PendingPasswordPrompt {
+            profile_id: "saved-0".to_owned(),
+            host: "host0.example.test".to_owned(),
+            port: 22,
+            username: "user".to_owned(),
+            auth_method: PendingPasswordAuthMethod::Password,
+            reuse_tab_id: Some(local_tab.clone()),
+            view_mode: crate::session_runtime::SessionViewMode::Terminal,
+        }),
+    });
+    assert!(
+        !runtime.tab_reusable_for_new_session(&local_tab),
+        "a reused local-shell tab waiting for probe host-key confirmation must not be reusable"
+    );
+    assert_eq!(runtime.reusable_active_tab_id(), None);
+    let routed = runtime
+        .connection_target_tab_for_new_connection()
+        .expect("new connection target for reused local tab");
+    assert_ne!(routed, local_tab);
+    let _ = runtime.cancel_host_key_prompt();
+    assert!(runtime.pending_host_key_prompt.is_none());
+}
+
+#[test]
+fn first_sftp_failure_from_reused_local_shell_keeps_the_old_screen() {
+    use yshell_core::CommandDispatcher as _;
+
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 1);
+    runtime.open_new_tab();
+    let tab_id = runtime.active_tab_id.clone().expect("new page tab");
+    runtime.dismiss_quick_connect();
+    let local_key = runtime.active_session_key().expect("new page local shell");
+    runtime
+        .send_active_terminal_input("echo KEEP_OLD_SCREEN\n")
+        .expect("local shell input");
+    let mut seen = false;
+    for _ in 0..600 {
+        let _ = runtime.poll_all_terminal_outputs();
+        if runtime.sessions[&local_key]
+            .visible_text()
+            .contains("KEEP_OLD_SCREEN")
+        {
+            seen = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        seen,
+        "the local shell's old screen marker must be visible before the SFTP open"
+    );
+    assert!(runtime.tabs[0].is_new_tab());
+
+    // Reuse this local-shell page for an SFTP view, exactly like the real
+    // activation does before the first connection attempt: the old screen is
+    // carried into the SFTP runtime's hidden grid.
+    let profile = runtime
+        .config_document
+        .find_session("saved-0")
+        .cloned()
+        .expect("saved profile");
+    let mut sftp_runtime = crate::session_runtime::SessionRuntime::from_profile(
+        &profile,
+        runtime.allocate_runtime_ordinal(),
+    );
+    sftp_runtime.set_view_mode(crate::session_runtime::SessionViewMode::Sftp);
+    sftp_runtime.retarget_tab_id(&tab_id);
+    runtime.adopt_reused_tab_terminal_screen(&mut sftp_runtime, Some(tab_id.as_str()));
+    assert!(
+        sftp_runtime.visible_text().contains("KEEP_OLD_SCREEN"),
+        "activation carries the reused local shell's screen into the SFTP runtime"
+    );
+    let sftp_key = sftp_runtime.session_id().clone();
+    runtime
+        .dispatcher
+        .dispatch(yshell_core::SessionCommand::OpenSession {
+            tab_id: yshell_core::TabId::new(tab_id.clone()),
+            session_id: sftp_key.clone(),
+        })
+        .expect("core open sftp");
+    runtime
+        .sessions
+        .insert(sftp_key.as_str().to_owned(), sftp_runtime);
+    runtime.bind_runtime_tab(&tab_id, sftp_key.as_str(), true);
+    assert!(runtime.tabs[0].is_sftp());
+    assert!(!runtime.sessions[sftp_key.as_str()].was_ever_connected());
+
+    // First SFTP failure (never connected): the same tab falls back to a local
+    // shell and must keep the carried old screen instead of starting blank.
+    let error = yshell_ssh::SshError::new(yshell_ssh::SshErrorKind::Handshake, "handshake failed");
+    let _ = runtime
+        .handle_runtime_shell_open_error(sftp_key.as_str(), &sftp_key, error)
+        .expect("handle first sftp failure");
+    assert!(!runtime.sessions.contains_key(sftp_key.as_str()));
+    let fallback_key = runtime.active_session_key().expect("fallback local shell");
+    assert!(runtime.sessions[&fallback_key].is_local());
+    let tab = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == tab_id)
+        .expect("same tab");
+    assert!(tab.local_shell_fallback);
+    assert_eq!(tab.kind.mode_text(), "terminal");
+    let text = runtime.sessions[&fallback_key].visible_text();
+    assert!(
+        text.contains("KEEP_OLD_SCREEN"),
+        "first SFTP failure fallback must keep the old carried screen: {text}"
+    );
+    assert_eq!(runtime.tabs.len(), 1, "fallback stays in the same tab");
+}
+
+#[test]
 fn closing_active_tab_selects_right_neighbor_then_left() {
     let temp = tempdir().expect("tempdir");
     let mut runtime = tab_runtime(temp.path(), 3);
@@ -336,6 +1089,12 @@ fn batch_close_skips_already_closed_tabs_in_stable_order() {
     assert_eq!(confirmed.tab_count, 1);
     assert!(runtime.tabs[0].is_new_tab(), "Close All reopens a New Tab");
     assert!(
+        runtime.tabs[0].session_id().is_some() && confirmed.has_active_session,
+        "the reopened New Tab must already run its local shell"
+    );
+    let reopened_key = runtime.tabs[0].session_id().expect("local shell key");
+    assert!(runtime.sessions[reopened_key].is_local());
+    assert!(
         !tabs.contains(&runtime.tabs[0].tab_id),
         "the reopened New Tab is not one of the closed targets"
     );
@@ -457,6 +1216,10 @@ fn disabled_batch_close_reports_disconnected_connections() {
     assert_eq!(closed.tab_count, 1);
     assert!(runtime.tabs[0].is_new_tab(), "Close All reopens a New Tab");
     assert!(
+        runtime.tabs[0].session_id().is_some() && closed.has_active_session,
+        "the reopened New Tab must already run its local shell"
+    );
+    assert!(
         closed
             .status_text
             .contains("2 active connection(s) were disconnected without confirmation"),
@@ -483,6 +1246,10 @@ fn dont_ask_again_disables_close_confirmation_and_persists() {
     // Close All Tabs reopens a fresh New Tab instead of leaving an empty window.
     assert_eq!(confirmed.tab_count, 1);
     assert!(runtime.tabs[0].is_new_tab(), "Close All reopens a New Tab");
+    assert!(
+        runtime.tabs[0].session_id().is_some() && confirmed.has_active_session,
+        "the reopened New Tab must already run its local shell"
+    );
     assert!(!runtime.confirm_close_session_enabled());
 
     let persisted = ConfigStore::new(temp.path())
@@ -573,8 +1340,9 @@ fn background_output_updates_grid_and_background_close_refreshes_tabs() {
         .visible_text()
         .contains("bg-only"));
 
-    // 后台 shell 关闭：测试壳的断开路径让 poll 返回错误，运行时把 poll 错误
-    // 归类为 failed（带原因）；标签条投影必须随之刷新。
+    // Background shell closed: the remote terminal falls back to a local shell
+    // in the same tab (old output kept, tab honestly reports disconnected);
+    // the tab strip projection must refresh.
     runtime
         .sessions
         .get_mut(&background_session)
@@ -588,7 +1356,9 @@ fn background_output_updates_grid_and_background_close_refreshes_tabs() {
         .poll_all_terminal_outputs()
         .expect("state poll")
         .expect("background state change must refresh the projection");
-    assert_eq!(projection.tabs[0].state_text, "failed");
+    assert_eq!(projection.tabs[0].state_text, "disconnected");
+    assert!(projection.tabs[0].local_shell_fallback);
+    assert_eq!(projection.tabs[0].connection_badge, "disconnected");
     assert!(!projection.tabs[0].connected);
     assert!(projection.tab_has_disconnected);
     // 活动标签不受影响。
@@ -698,11 +1468,15 @@ fn opening_a_saved_session_reuses_a_disconnected_tab() {
     runtime
         .disconnect_session_by_key(&old_session)
         .expect("disconnect");
-    // 模拟旧连接残留的目录上报：换绑后不能带给新会话。
+    // Disconnect now falls back to a local shell in the same tab (the old
+    // remote runtime is recycled). Simulate a stale cwd report on the fallback
+    // runtime: it must not leak into the next remote session.
+    let fallback_session = runtime.active_session_key().expect("fallback local shell");
+    assert!(runtime.sessions[&fallback_session].is_local());
     runtime
         .sessions
-        .get_mut(&old_session)
-        .expect("disconnected session still present")
+        .get_mut(&fallback_session)
+        .expect("fallback session still present")
         .terminal_grid
         .set_reported_cwd(Some("/old/saved-0".to_owned()));
 

@@ -15,6 +15,7 @@ gpui_platform = "=0.3.0"
 image = "=0.25.10"
 serde_json = "1"
 yshell-terminal = { path = "../yshell-terminal" }
+yshell-encoding = { path = "../yshell-encoding" }
 yshell-gpui-host = { path = "../yshell-gpui-host" }
 yshell-gpui-wire = { path = "../yshell-gpui-wire" }
 

@@ -140,6 +140,8 @@ impl SplitLeaf {
             title: self.title_text.clone(),
             mode_text: self.mode_text.clone(),
             connected: false,
+            connection_badge: String::new(),
+            local_shell_fallback: false,
             active: true,
             sync_role_text: String::new(),
             icon_name: String::new(),
@@ -165,6 +167,12 @@ pub struct SplitTab {
     /// `new` / `terminal` / `sftp`.
     pub mode_text: String,
     pub connected: bool,
+    /// Host `TabData.connection_badge`: `connected` / `disconnected` /
+    /// `failed` / empty (same value the main tab strip renders).
+    pub connection_badge: String,
+    /// Host `TabData.local_shell_fallback`: a local shell replaced a remote
+    /// terminal after disconnect/failure (same marker as the main strip).
+    pub local_shell_fallback: bool,
     /// Active relative to the owning leaf (Host `TabData.active`).
     pub active: bool,
     /// N9 sync membership badge text (`"sync"` or empty).
@@ -179,6 +187,18 @@ pub struct SplitTab {
 impl SplitTab {
     pub fn is_new_tab(&self) -> bool {
         self.mode_text == "new"
+    }
+
+    /// Whether this leaf tab reads as a local shell, matching the main tab
+    /// strip rule: a disconnect fallback always does, and a `new` tab does
+    /// whenever the Quick Connect layer is not covering the active tab.
+    pub fn shows_local_shell(&self, overlay_visible: bool) -> bool {
+        self.local_shell_fallback || (self.is_new_tab() && !(self.active && overlay_visible))
+    }
+
+    /// Whether this leaf tab carries the disconnected badge.
+    pub fn shows_disconnected(&self) -> bool {
+        self.connection_badge == "disconnected"
     }
 
     /// Display label: the Host title, falling back to the Host tab id.
@@ -468,6 +488,8 @@ fn map_leaf(leaf: &WorkspacePaneLeaf) -> SplitLeaf {
                 title: tab.title.clone(),
                 mode_text: tab.mode_text.clone(),
                 connected: tab.connected,
+                connection_badge: tab.connection_badge.clone(),
+                local_shell_fallback: tab.local_shell_fallback,
                 active: tab.active,
                 sync_role_text: tab.sync_role_text.clone(),
                 icon_name: tab.icon_name.clone(),
@@ -702,8 +724,8 @@ mod tests {
             {"pane_id": 0, "x": 0.0, "y": 0.0, "w": 0.45, "h": 1.0, "focused": true,
              "tab_id": "t-a", "title_text": "A", "mode_text": "terminal",
              "tabs": [
-                 {"id": "t-a", "title": "A", "mode_text": "terminal", "connected": true, "active": true, "sync_role_text": "sync"},
-                 {"id": "t-c", "title": "C", "mode_text": "terminal", "connected": false, "active": false}
+                 {"id": "t-a", "title": "A", "mode_text": "terminal", "connected": true, "connection_badge": "connected", "icon_name": "session-server", "active": true, "sync_role_text": "sync"},
+                 {"id": "t-c", "title": "C", "mode_text": "terminal", "connected": false, "connection_badge": "disconnected", "local_shell_fallback": true, "active": false}
              ]},
             {"pane_id": 1, "x": 0.45, "y": 0.0, "w": 0.55, "h": 1.0, "focused": false,
              "tab_id": "t-b", "title_text": "B", "mode_text": "terminal",
@@ -750,8 +772,30 @@ mod tests {
         assert_eq!(focused.tab_rows()[0].id, "t-a");
         assert!(focused.tab_rows()[0].active);
         assert_eq!(focused.tab_rows()[0].sync_role_text, "sync");
+        assert_eq!(focused.tab_rows()[0].connection_badge, "connected");
+        assert!(!focused.tab_rows()[0].local_shell_fallback);
+        assert_eq!(focused.tab_rows()[0].icon_name, "session-server");
         assert!(!focused.tab_rows()[1].active);
         assert!(!focused.tab_rows()[1].connected);
+        assert_eq!(focused.tab_rows()[1].connection_badge, "disconnected");
+        assert!(focused.tab_rows()[1].local_shell_fallback);
+        assert!(focused.tab_rows()[1].shows_disconnected());
+        assert!(focused.tab_rows()[1].shows_local_shell(true));
+        let mut new_tab = SplitTab {
+            id: "t-new".into(),
+            mode_text: "new".into(),
+            active: true,
+            ..SplitTab::default()
+        };
+        // The active new tab under the visible layer still reads as plus/new;
+        // hidden overlay (or a background/new fallback) reads as local shell.
+        assert!(!new_tab.shows_local_shell(true));
+        assert!(new_tab.shows_local_shell(false));
+        new_tab.active = false;
+        assert!(new_tab.shows_local_shell(true));
+        new_tab.local_shell_fallback = true;
+        new_tab.active = true;
+        assert!(new_tab.shows_local_shell(true));
         assert!(focused.tab_rows()[0].label() == "A");
 
         let secondary = state.secondary_leaf().expect("secondary leaf");

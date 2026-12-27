@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
+pub use yshell_encoding::Encoding;
 
 use crate::quick_connect::{parse_quick_connect, QuickConnectError};
 
@@ -285,7 +286,274 @@ impl FolderProfile {
     }
 }
 
-/// Saved SSH/SFTP session profile.
+/// Transport protocol of a saved session.
+///
+/// The session type is fixed once the session is created; switching protocols
+/// is a UI/Host concern and deliberately not modeled by the configuration
+/// layer. Legacy session files without a `type` field are SSH.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionType {
+    /// Secure Shell (the default for existing/legacy sessions).
+    #[default]
+    Ssh,
+    /// Telnet.
+    Telnet,
+    /// Local serial port.
+    Serial,
+}
+
+impl SessionType {
+    /// Stable snake_case identifier used in configuration files.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Telnet => "telnet",
+            Self::Serial => "serial",
+        }
+    }
+}
+
+impl fmt::Display for SessionType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How a Telnet session echoes locally typed characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TelnetLocalEcho {
+    /// Follow the Telnet negotiation/remote server (default).
+    #[default]
+    Auto,
+    /// Always echo locally.
+    ForceLocal,
+    /// Never echo locally.
+    Disabled,
+}
+
+/// Telnet-specific session options (`[telnet]` in a session file).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelnetProfile {
+    /// Local echo behavior; missing fields default to [`TelnetLocalEcho::Auto`].
+    pub local_echo: TelnetLocalEcho,
+}
+
+/// Serial port parity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialParity {
+    /// No parity.
+    #[default]
+    None,
+    /// Odd parity.
+    Odd,
+    /// Even parity.
+    Even,
+    /// Mark parity.
+    Mark,
+    /// Space parity.
+    Space,
+}
+
+/// Serial port stop bits (`one` or `two`; 1.5 stop bits are not supported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialStopBits {
+    /// One stop bit.
+    #[default]
+    One,
+    /// Two stop bits.
+    Two,
+}
+
+/// Serial port flow control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialFlowControl {
+    /// No flow control.
+    #[default]
+    None,
+    /// XON/XOFF software flow control.
+    Software,
+    /// RTS/CTS hardware flow control.
+    Hardware,
+}
+
+/// Newline sequence used by a serial session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialNewline {
+    /// Carriage return (`\r`; default).
+    #[default]
+    Cr,
+    /// Line feed (`\n`).
+    Lf,
+    /// Carriage return followed by line feed (`\r\n`).
+    CrLf,
+}
+
+/// Serial-port session options (`[serial]` in a session file).
+///
+/// Every field has a serde default so partial tables still parse; fields equal
+/// to their built-in default are omitted when serializing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerialProfile {
+    /// Serial port name, e.g. `COM3` or `/dev/ttyUSB0`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub port: String,
+    /// Baud rate; must be greater than zero.
+    #[serde(
+        default = "default_serial_baud_rate",
+        skip_serializing_if = "is_default_serial_baud_rate"
+    )]
+    pub baud_rate: u32,
+    /// Data bits (`5..=8`).
+    #[serde(
+        default = "default_serial_data_bits",
+        skip_serializing_if = "is_default_serial_data_bits"
+    )]
+    pub data_bits: u8,
+    /// Parity.
+    ///
+    /// Only `none`, `odd`, and `even` are supported by the serial transport;
+    /// legacy `mark`/`space` values still deserialize but are rejected by
+    /// [`SerialProfile::validate`].
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub parity: SerialParity,
+    /// Stop bits.
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub stop_bits: SerialStopBits,
+    /// Flow control.
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub flow_control: SerialFlowControl,
+    /// Echo locally typed characters.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_echo: bool,
+    /// Newline sequence for both directions.
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub newline: SerialNewline,
+    /// Assert DTR on open.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub dtr: bool,
+    /// Assert RTS on open.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub rts: bool,
+    /// Show received data as hex.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hex_display: bool,
+    /// Newline appended to hex input.
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub hex_send_newline: SerialNewline,
+}
+
+impl Default for SerialProfile {
+    fn default() -> Self {
+        Self {
+            port: String::new(),
+            baud_rate: default_serial_baud_rate(),
+            data_bits: default_serial_data_bits(),
+            parity: SerialParity::default(),
+            stop_bits: SerialStopBits::default(),
+            flow_control: SerialFlowControl::default(),
+            local_echo: false,
+            newline: SerialNewline::default(),
+            dtr: true,
+            rts: true,
+            hex_display: false,
+            hex_send_newline: SerialNewline::default(),
+        }
+    }
+}
+
+/// Serial profile validation failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SerialProfileError {
+    /// `port` is empty or whitespace-only.
+    EmptyPort,
+    /// `baud_rate` is zero.
+    ZeroBaudRate,
+    /// `data_bits` is outside the supported `5..=8` range.
+    UnsupportedDataBits(u8),
+    /// The data-bits/stop-bits combination is not supported.
+    UnsupportedStopBits {
+        /// Configured data bits.
+        data_bits: u8,
+        /// Configured stop bits.
+        stop_bits: SerialStopBits,
+    },
+    /// Mark/space parity is not supported by the serial transport.
+    UnsupportedParity(SerialParity),
+}
+
+impl fmt::Display for SerialProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyPort => f.write_str("serial port must not be empty"),
+            Self::ZeroBaudRate => f.write_str("serial baud_rate must be greater than 0"),
+            Self::UnsupportedDataBits(data_bits) => {
+                write!(
+                    f,
+                    "serial data_bits {data_bits} is unsupported (expected 5..=8)"
+                )
+            }
+            Self::UnsupportedStopBits { data_bits, .. } => {
+                write!(
+                    f,
+                    "serial {data_bits} data bits with two stop bits is not supported"
+                )
+            }
+            Self::UnsupportedParity(parity) => {
+                let label = match parity {
+                    SerialParity::Mark => "mark",
+                    SerialParity::Space => "space",
+                    SerialParity::None => "none",
+                    SerialParity::Odd => "odd",
+                    SerialParity::Even => "even",
+                };
+                write!(
+                    f,
+                    "serial {label} parity is not supported (expected none, odd, or even)"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SerialProfileError {}
+
+impl SerialProfile {
+    /// Validates the serial parameters before a connection is attempted.
+    ///
+    /// Rejects an empty port, a zero baud rate, data bits outside `5..=8`, the
+    /// unsupported 5 data bits + 2 stop bits combination, and mark/space parity.
+    pub fn validate(&self) -> Result<(), SerialProfileError> {
+        if self.port.trim().is_empty() {
+            return Err(SerialProfileError::EmptyPort);
+        }
+        if self.baud_rate == 0 {
+            return Err(SerialProfileError::ZeroBaudRate);
+        }
+        if matches!(self.parity, SerialParity::Mark | SerialParity::Space) {
+            return Err(SerialProfileError::UnsupportedParity(self.parity));
+        }
+        if !(5..=8).contains(&self.data_bits) {
+            return Err(SerialProfileError::UnsupportedDataBits(self.data_bits));
+        }
+        if self.data_bits == 5 && self.stop_bits == SerialStopBits::Two {
+            return Err(SerialProfileError::UnsupportedStopBits {
+                data_bits: self.data_bits,
+                stop_bits: self.stop_bits,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Saved SSH/Telnet/serial session profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionProfile {
     pub id: String,
@@ -324,6 +592,28 @@ pub struct SessionProfile {
     pub notes: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Transport type (`type` in TOML). Missing on legacy SSH sessions → [`SessionType::Ssh`].
+    ///
+    /// The type is fixed once the session is created; the configuration layer
+    /// does not convert between types.
+    #[serde(default, rename = "type")]
+    pub session_type: SessionType,
+    /// Character encoding shared by every session type.
+    ///
+    /// Missing on legacy sessions → UTF-8.
+    #[serde(default)]
+    pub encoding: Encoding,
+    /// Telnet-specific options; `None` keeps the built-in defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet: Option<TelnetProfile>,
+    /// Serial-port options; `None` keeps the built-in defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<SerialProfile>,
+    /// SSH algorithm policy; `None` selects the built-in modern defaults.
+    ///
+    /// Only meaningful for SSH sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithms: Option<yshell_ssh::SshAlgorithmPolicy>,
 }
 
 impl SessionProfile {
@@ -348,7 +638,62 @@ impl SessionProfile {
             login_script: None,
             notes: None,
             tags: Vec::new(),
+            session_type: SessionType::Ssh,
+            encoding: Encoding::default(),
+            telnet: None,
+            serial: None,
+            algorithms: None,
         }
+    }
+
+    /// Creates a saved Telnet session with the default Telnet options.
+    pub fn new_telnet(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+    ) -> Self {
+        let mut session = Self::new(id, name, host);
+        session.port = port;
+        session.session_type = SessionType::Telnet;
+        session.telnet = Some(TelnetProfile::default());
+        session
+    }
+
+    /// Creates a saved serial session from a [`SerialProfile`].
+    ///
+    /// `name` is the display title; the configured serial port is mirrored to
+    /// [`Self::host`] and [`Self::port`] is `0` because serial sessions do not
+    /// use a TCP port.
+    pub fn new_serial(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        profile: SerialProfile,
+    ) -> Self {
+        let mut session = Self::new(id, name, profile.port.clone());
+        session.port = 0;
+        session.session_type = SessionType::Serial;
+        session.serial = Some(profile);
+        session
+    }
+
+    /// Returns the SSH algorithm policy to use: the embedded policy, or the
+    /// built-in modern defaults when none is configured.
+    #[must_use]
+    pub fn effective_algorithms(&self) -> yshell_ssh::SshAlgorithmPolicy {
+        self.algorithms.clone().unwrap_or_default()
+    }
+
+    /// Returns the Telnet options to use: the embedded profile or defaults.
+    #[must_use]
+    pub fn effective_telnet(&self) -> TelnetProfile {
+        self.telnet.clone().unwrap_or_default()
+    }
+
+    /// Returns the serial options to use: the embedded profile or defaults.
+    #[must_use]
+    pub fn effective_serial(&self) -> SerialProfile {
+        self.serial.clone().unwrap_or_default()
     }
 
     /// Applies a partial batch edit to basic user-facing fields.
@@ -887,6 +1232,9 @@ pub struct UiProfile {
     /// What the new-tab action (`+`) opens.
     #[serde(default)]
     pub new_tab_mode: NewTabMode,
+    /// Whether the new-page action opens Quick Connect (default on).
+    #[serde(default = "default_true")]
+    pub new_page_quick_connect: bool,
     /// Docked panel layout shared by every window.
     #[serde(default)]
     pub layout: LayoutProfile,
@@ -990,6 +1338,7 @@ impl Default for UiProfile {
     fn default() -> Self {
         Self {
             new_tab_mode: NewTabMode::default(),
+            new_page_quick_connect: true,
             layout: LayoutProfile::default(),
             multi_window_enabled: true,
             language: default_ui_language(),
@@ -2186,6 +2535,34 @@ const fn default_quick_connect_limit() -> usize {
     20
 }
 
+const fn default_serial_baud_rate() -> u32 {
+    115_200
+}
+
+const fn default_serial_data_bits() -> u8 {
+    8
+}
+
+fn is_default_serial_baud_rate(value: &u32) -> bool {
+    *value == default_serial_baud_rate()
+}
+
+fn is_default_serial_data_bits(value: &u8) -> bool {
+    *value == default_serial_data_bits()
+}
+
+fn is_default_value<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 const fn default_left_width() -> u32 {
     260
 }
@@ -2603,6 +2980,13 @@ path = "/home/me/.ssh/id_ed25519"
         assert_eq!(parsed.terminal.scrollback_lines, 2_000);
         let session = parsed.find_session("legacy").expect("session survives");
         assert_eq!(session.host, "example.test");
+        // Legacy SSH sessions stay SSH with default encoding and no
+        // Telnet/serial/algorithm overrides.
+        assert_eq!(session.session_type, SessionType::Ssh);
+        assert_eq!(session.encoding, Encoding::default());
+        assert!(session.telnet.is_none());
+        assert!(session.serial.is_none());
+        assert!(session.algorithms.is_none());
         assert_eq!(
             session
                 .terminal
@@ -3654,5 +4038,519 @@ key_id = "key-1"
         assert!(document.ui.mcp_view_user_connections);
         assert_eq!(document.ui.mcp_port, default_mcp_port());
         assert_eq!(document.ui.mcp_listen.bind_host(), "0.0.0.0");
+    }
+
+    #[test]
+    fn legacy_ssh_session_toml_defaults_to_ssh_utf8_and_none() {
+        let input = r#"
+id = "legacy-ssh"
+name = "Legacy SSH"
+host = "legacy.example.test"
+port = 2200
+username = "deploy"
+auth_profile_id = "auth-legacy"
+host_key_policy = "strict"
+icon = "server"
+tags = ["prod", "web"]
+"#;
+
+        let session: SessionProfile =
+            toml::from_str(input).expect("legacy SSH session should parse");
+
+        assert_eq!(session.session_type, SessionType::Ssh);
+        assert_eq!(session.encoding, Encoding::default());
+        assert!(session.telnet.is_none());
+        assert!(session.serial.is_none());
+        assert!(session.algorithms.is_none());
+        assert_eq!(
+            session.effective_algorithms(),
+            yshell_ssh::SshAlgorithmPolicy::default()
+        );
+        assert_eq!(session.effective_telnet(), TelnetProfile::default());
+        assert_eq!(session.effective_serial(), SerialProfile::default());
+
+        // Existing SSH fields survive unchanged.
+        assert_eq!(session.id, "legacy-ssh");
+        assert_eq!(session.name, "Legacy SSH");
+        assert_eq!(session.host, "legacy.example.test");
+        assert_eq!(session.port, 2200);
+        assert_eq!(session.username.as_deref(), Some("deploy"));
+        assert_eq!(session.auth_profile_id.as_deref(), Some("auth-legacy"));
+        assert_eq!(session.host_key_policy, Some(HostKeyPolicy::Strict));
+        assert_eq!(session.icon.as_deref(), Some("server"));
+        assert_eq!(session.tags, ["prod", "web"]);
+    }
+
+    #[test]
+    fn ssh_session_profile_round_trips_with_algorithms() {
+        let mut session = SessionProfile::new("ssh-1", "Prod", "prod.example.test");
+        session.username = Some("deploy".to_owned());
+        session.port = 2222;
+        session.algorithms = Some(yshell_ssh::SshAlgorithmPolicy::default());
+
+        let toml = toml::to_string(&session).expect("serialize SSH session");
+        assert!(toml.contains("type = \"ssh\""), "{toml}");
+        assert!(toml.contains("encoding = "), "{toml}");
+        assert!(toml.contains("[algorithms]"), "{toml}");
+        assert!(!toml.contains("[telnet]"), "{toml}");
+        assert!(!toml.contains("[serial]"), "{toml}");
+
+        let parsed: SessionProfile = toml::from_str(&toml).expect("parse SSH session");
+        assert_eq!(parsed, session);
+        assert_eq!(parsed.session_type, SessionType::Ssh);
+        assert!(parsed.telnet.is_none());
+        assert!(parsed.serial.is_none());
+        assert!(parsed.algorithms.is_some());
+        assert_eq!(
+            parsed.effective_algorithms(),
+            yshell_ssh::SshAlgorithmPolicy::default()
+        );
+    }
+
+    #[test]
+    fn telnet_session_profile_round_trips() {
+        let mut session =
+            SessionProfile::new_telnet("telnet-1", "Router", "router.example.test", 2323);
+        assert_eq!(session.session_type, SessionType::Telnet);
+        assert_eq!(session.host, "router.example.test");
+        assert_eq!(session.port, 2323);
+        assert_eq!(session.telnet, Some(TelnetProfile::default()));
+        assert_eq!(session.encoding, Encoding::default());
+        assert!(session.serial.is_none());
+        assert!(session.algorithms.is_none());
+
+        session.telnet = Some(TelnetProfile {
+            local_echo: TelnetLocalEcho::ForceLocal,
+        });
+        let toml = toml::to_string(&session).expect("serialize Telnet session");
+        assert!(toml.contains("type = \"telnet\""), "{toml}");
+        assert!(toml.contains("local_echo = \"force_local\""), "{toml}");
+        assert!(!toml.contains("[serial]"), "{toml}");
+        assert!(!toml.contains("[algorithms]"), "{toml}");
+
+        let parsed: SessionProfile = toml::from_str(&toml).expect("parse Telnet session");
+        assert_eq!(parsed, session);
+        assert_eq!(parsed.session_type, SessionType::Telnet);
+        assert_eq!(
+            parsed.effective_telnet().local_echo,
+            TelnetLocalEcho::ForceLocal
+        );
+    }
+
+    fn custom_serial_profile() -> SerialProfile {
+        SerialProfile {
+            port: "COM7".to_owned(),
+            baud_rate: 921_600,
+            data_bits: 7,
+            parity: SerialParity::Even,
+            stop_bits: SerialStopBits::Two,
+            flow_control: SerialFlowControl::Hardware,
+            local_echo: true,
+            newline: SerialNewline::CrLf,
+            dtr: false,
+            rts: false,
+            hex_display: true,
+            hex_send_newline: SerialNewline::Lf,
+        }
+    }
+
+    #[test]
+    fn serial_session_profile_round_trips() {
+        let profile = custom_serial_profile();
+        assert_eq!(profile.validate(), Ok(()));
+        let session = SessionProfile::new_serial("serial-1", "Console", profile.clone());
+        assert_eq!(session.session_type, SessionType::Serial);
+        assert_eq!(session.name, "Console");
+        assert_eq!(session.host, "COM7");
+        assert_eq!(session.port, 0);
+        assert_eq!(session.serial.as_ref(), Some(&profile));
+        assert_eq!(session.encoding, Encoding::default());
+        assert!(session.telnet.is_none());
+        assert!(session.algorithms.is_none());
+        assert_eq!(session.effective_serial(), profile);
+
+        let toml = toml::to_string(&session).expect("serialize serial session");
+        assert!(toml.contains("type = \"serial\""), "{toml}");
+        assert!(toml.contains("[serial]"), "{toml}");
+        assert!(toml.contains("port = \"COM7\""), "{toml}");
+        assert!(toml.contains("parity = \"even\""), "{toml}");
+        assert!(toml.contains("stop_bits = \"two\""), "{toml}");
+        assert!(toml.contains("flow_control = \"hardware\""), "{toml}");
+        assert!(toml.contains("newline = \"cr_lf\""), "{toml}");
+        assert!(toml.contains("hex_send_newline = \"lf\""), "{toml}");
+        assert!(!toml.contains("[telnet]"), "{toml}");
+        assert!(!toml.contains("[algorithms]"), "{toml}");
+
+        let parsed: SessionProfile = toml::from_str(&toml).expect("parse serial session");
+        assert_eq!(parsed, session);
+        assert_eq!(parsed.session_type, SessionType::Serial);
+        assert_eq!(parsed.serial.as_ref(), Some(&profile));
+        assert_eq!(parsed.effective_serial(), profile);
+
+        // A serial session using only default values still round-trips as
+        // `Some(..)`: the empty `[serial]` table stays explicit on write.
+        let default_session = SessionProfile::new_serial(
+            "serial-default",
+            "Default serial",
+            SerialProfile::default(),
+        );
+        let default_toml =
+            toml::to_string(&default_session).expect("serialize default serial session");
+        assert!(default_toml.contains("[serial]"), "{default_toml}");
+        let parsed_default: SessionProfile =
+            toml::from_str(&default_toml).expect("parse default serial session");
+        assert_eq!(parsed_default, default_session);
+        assert_eq!(parsed_default.serial, Some(SerialProfile::default()));
+    }
+
+    #[test]
+    fn serial_profile_defaults_serde_and_toml_format() {
+        let defaulted = SerialProfile::default();
+        assert!(defaulted.port.is_empty());
+        assert_eq!(defaulted.baud_rate, 115_200);
+        assert_eq!(defaulted.data_bits, 8);
+        assert_eq!(defaulted.parity, SerialParity::None);
+        assert_eq!(defaulted.stop_bits, SerialStopBits::One);
+        assert_eq!(defaulted.flow_control, SerialFlowControl::None);
+        assert!(!defaulted.local_echo);
+        assert_eq!(defaulted.newline, SerialNewline::Cr);
+        assert!(defaulted.dtr);
+        assert!(defaulted.rts);
+        assert!(!defaulted.hex_display);
+        assert_eq!(defaulted.hex_send_newline, SerialNewline::Cr);
+
+        // A partial table fills every omitted field from the built-in defaults.
+        let parsed: SerialProfile =
+            toml::from_str("port = \"COM3\"\n").expect("parse partial serial profile");
+        assert_eq!(
+            parsed,
+            SerialProfile {
+                port: "COM3".to_owned(),
+                ..SerialProfile::default()
+            }
+        );
+        assert!(parsed.dtr);
+        assert!(parsed.rts);
+
+        // Default-valued fields are skipped when writing.
+        let minimal = toml::to_string(&SerialProfile {
+            port: "COM3".to_owned(),
+            ..SerialProfile::default()
+        })
+        .expect("serialize minimal serial profile");
+        assert!(minimal.contains("port = \"COM3\""), "{minimal}");
+        for omitted in [
+            "baud_rate",
+            "data_bits",
+            "parity",
+            "stop_bits",
+            "flow_control",
+            "local_echo",
+            "newline",
+            "dtr",
+            "rts",
+            "hex_display",
+            "hex_send_newline",
+        ] {
+            assert!(
+                !minimal.contains(omitted),
+                "default field `{omitted}` should be skipped: {minimal}"
+            );
+        }
+        let reparsed: SerialProfile =
+            toml::from_str(&minimal).expect("reparse minimal serial profile");
+        assert_eq!(
+            reparsed,
+            SerialProfile {
+                port: "COM3".to_owned(),
+                ..SerialProfile::default()
+            }
+        );
+
+        // Non-default values are written with their stable snake_case ids.
+        let custom = toml::to_string(&custom_serial_profile()).expect("serialize custom profile");
+        for expected in [
+            "port = \"COM7\"",
+            "baud_rate = ",
+            "data_bits = 7",
+            "parity = \"even\"",
+            "stop_bits = \"two\"",
+            "flow_control = \"hardware\"",
+            "local_echo = true",
+            "newline = \"cr_lf\"",
+            "dtr = false",
+            "rts = false",
+            "hex_display = true",
+            "hex_send_newline = \"lf\"",
+        ] {
+            assert!(
+                custom.contains(expected),
+                "missing `{expected}` in:\n{custom}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_type_and_serial_enum_string_ids() {
+        for (value, expected) in [
+            (SessionType::Ssh, "ssh"),
+            (SessionType::Telnet, "telnet"),
+            (SessionType::Serial, "serial"),
+        ] {
+            let serialized = toml::Value::try_from(value).expect("serialize session type");
+            assert_eq!(serialized.as_str(), Some(expected));
+            assert_eq!(value.to_string(), expected);
+            assert_eq!(value.as_str(), expected);
+        }
+        assert_eq!(SessionType::default(), SessionType::Ssh);
+
+        for (value, expected) in [
+            (TelnetLocalEcho::Auto, "auto"),
+            (TelnetLocalEcho::ForceLocal, "force_local"),
+            (TelnetLocalEcho::Disabled, "disabled"),
+        ] {
+            let serialized = toml::Value::try_from(value).expect("serialize local echo");
+            assert_eq!(serialized.as_str(), Some(expected));
+        }
+        assert_eq!(TelnetLocalEcho::default(), TelnetLocalEcho::Auto);
+        assert_eq!(TelnetProfile::default().local_echo, TelnetLocalEcho::Auto);
+
+        for (value, expected) in [
+            (SerialParity::None, "none"),
+            (SerialParity::Odd, "odd"),
+            (SerialParity::Even, "even"),
+            (SerialParity::Mark, "mark"),
+            (SerialParity::Space, "space"),
+        ] {
+            let serialized = toml::Value::try_from(value).expect("serialize parity");
+            assert_eq!(serialized.as_str(), Some(expected));
+        }
+        assert_eq!(SerialParity::default(), SerialParity::None);
+
+        for (value, expected) in [(SerialStopBits::One, "one"), (SerialStopBits::Two, "two")] {
+            let serialized = toml::Value::try_from(value).expect("serialize stop bits");
+            assert_eq!(serialized.as_str(), Some(expected));
+        }
+        assert_eq!(SerialStopBits::default(), SerialStopBits::One);
+
+        for (value, expected) in [
+            (SerialFlowControl::None, "none"),
+            (SerialFlowControl::Software, "software"),
+            (SerialFlowControl::Hardware, "hardware"),
+        ] {
+            let serialized = toml::Value::try_from(value).expect("serialize flow control");
+            assert_eq!(serialized.as_str(), Some(expected));
+        }
+        assert_eq!(SerialFlowControl::default(), SerialFlowControl::None);
+
+        for (value, expected) in [
+            (SerialNewline::Cr, "cr"),
+            (SerialNewline::Lf, "lf"),
+            (SerialNewline::CrLf, "cr_lf"),
+        ] {
+            let serialized = toml::Value::try_from(value).expect("serialize newline");
+            assert_eq!(serialized.as_str(), Some(expected));
+        }
+        assert_eq!(SerialNewline::default(), SerialNewline::Cr);
+    }
+
+    #[test]
+    fn serial_profile_validation_rejects_invalid_parameters() {
+        let valid = SerialProfile {
+            port: "COM3".to_owned(),
+            ..SerialProfile::default()
+        };
+        assert_eq!(valid.validate(), Ok(()));
+
+        let empty = SerialProfile {
+            port: "   ".to_owned(),
+            ..SerialProfile::default()
+        };
+        assert_eq!(empty.validate(), Err(SerialProfileError::EmptyPort));
+        assert!(!empty
+            .validate()
+            .expect_err("empty port")
+            .to_string()
+            .is_empty());
+
+        let zero_baud = SerialProfile {
+            port: "COM3".to_owned(),
+            baud_rate: 0,
+            ..SerialProfile::default()
+        };
+        assert_eq!(zero_baud.validate(), Err(SerialProfileError::ZeroBaudRate));
+
+        for data_bits in [4, 9] {
+            let unsupported = SerialProfile {
+                port: "COM3".to_owned(),
+                data_bits,
+                ..SerialProfile::default()
+            };
+            assert_eq!(
+                unsupported.validate(),
+                Err(SerialProfileError::UnsupportedDataBits(data_bits))
+            );
+        }
+
+        let five_two = SerialProfile {
+            port: "COM3".to_owned(),
+            data_bits: 5,
+            stop_bits: SerialStopBits::Two,
+            ..SerialProfile::default()
+        };
+        assert_eq!(
+            five_two.validate(),
+            Err(SerialProfileError::UnsupportedStopBits {
+                data_bits: 5,
+                stop_bits: SerialStopBits::Two,
+            })
+        );
+        assert!(!five_two.validate().expect_err("5+2").to_string().is_empty());
+
+        let five_one = SerialProfile {
+            data_bits: 5,
+            ..valid.clone()
+        };
+        assert_eq!(five_one.validate(), Ok(()));
+        let eight_two = SerialProfile {
+            stop_bits: SerialStopBits::Two,
+            ..valid.clone()
+        };
+        assert_eq!(eight_two.validate(), Ok(()));
+        for data_bits in 5..=8 {
+            let profile = SerialProfile {
+                data_bits,
+                ..valid.clone()
+            };
+            assert_eq!(profile.validate(), Ok(()));
+        }
+
+        // Parity: none/odd/even are supported; mark/space are rejected with a
+        // clear error instead of failing only when the port is opened.
+        for parity in [SerialParity::None, SerialParity::Odd, SerialParity::Even] {
+            let profile = SerialProfile {
+                parity,
+                ..valid.clone()
+            };
+            assert_eq!(profile.validate(), Ok(()), "{parity:?}");
+        }
+        for parity in [SerialParity::Mark, SerialParity::Space] {
+            let profile = SerialProfile {
+                parity,
+                ..valid.clone()
+            };
+            assert_eq!(
+                profile.validate(),
+                Err(SerialProfileError::UnsupportedParity(parity))
+            );
+            let message = profile
+                .validate()
+                .expect_err("mark/space parity")
+                .to_string();
+            assert!(message.contains("not supported"), "{message}");
+            assert!(message.contains("none, odd, or even"), "{message}");
+        }
+        // Legacy configs that still contain mark/space keep parsing (no panic)
+        // and fail validation with the explicit unsupported-parity error.
+        let legacy: SerialProfile =
+            toml::from_str("port = \"COM3\"\nparity = \"mark\"\n").expect("legacy parity parses");
+        assert_eq!(legacy.parity, SerialParity::Mark);
+        assert_eq!(
+            legacy.validate(),
+            Err(SerialProfileError::UnsupportedParity(SerialParity::Mark))
+        );
+    }
+
+    #[test]
+    fn ui_new_page_quick_connect_defaults_on_and_round_trips() {
+        let defaulted = ConfigDocument::from_toml_str("schema_version = 2\n").expect("parse");
+        assert!(defaulted.ui.new_page_quick_connect);
+        assert!(UiProfile::default().new_page_quick_connect);
+
+        let disabled = ConfigDocument::from_toml_str(
+            "schema_version = 2\n\n[ui]\nnew_page_quick_connect = false\n",
+        )
+        .expect("parse");
+        assert!(!disabled.ui.new_page_quick_connect);
+
+        let toml = disabled.to_toml_string().expect("serialize");
+        assert!(toml.contains("new_page_quick_connect = false"), "{toml}");
+        let reparsed = ConfigDocument::from_toml_str(&toml).expect("reparse");
+        assert_eq!(reparsed.ui, disabled.ui);
+        assert!(!reparsed.ui.new_page_quick_connect);
+
+        let enabled_toml = ConfigDocument::default()
+            .to_toml_string()
+            .expect("serialize default");
+        assert!(
+            enabled_toml.contains("new_page_quick_connect = true"),
+            "{enabled_toml}"
+        );
+    }
+
+    #[test]
+    fn sanitize_preserves_telnet_and_serial_session_fields() {
+        let input = r#"
+schema_version = 2
+
+[[folders]]
+id = "proto"
+name = "Protocols"
+
+[[folders.sessions]]
+id = "telnet-1"
+name = "Router"
+host = "router.example.test"
+port = 2323
+type = "telnet"
+
+[folders.sessions.telnet]
+local_echo = "disabled"
+
+[[folders.sessions]]
+id = "serial-1"
+name = "Console"
+host = "COM7"
+port = 0
+type = "serial"
+
+[folders.sessions.serial]
+port = "COM7"
+baud_rate = 57600
+data_bits = 7
+parity = "even"
+"#;
+
+        let document = ConfigDocument::from_toml_str(input).expect("parse");
+        let telnet = document.find_session("telnet-1").expect("telnet session");
+        assert_eq!(telnet.session_type, SessionType::Telnet);
+        assert_eq!(
+            telnet.telnet,
+            Some(TelnetProfile {
+                local_echo: TelnetLocalEcho::Disabled,
+            })
+        );
+        assert_eq!(telnet.encoding, Encoding::default());
+
+        let serial = document.find_session("serial-1").expect("serial session");
+        assert_eq!(serial.session_type, SessionType::Serial);
+        let profile = serial.serial.as_ref().expect("serial profile");
+        assert_eq!(profile.port, "COM7");
+        assert_eq!(profile.baud_rate, 57_600);
+        assert_eq!(profile.data_bits, 7);
+        assert_eq!(profile.parity, SerialParity::Even);
+        // Unspecified serial fields keep their defaults through sanitize.
+        assert_eq!(profile.stop_bits, SerialStopBits::One);
+        assert_eq!(profile.flow_control, SerialFlowControl::None);
+        assert_eq!(profile.newline, SerialNewline::Cr);
+        assert!(profile.dtr);
+        assert!(profile.rts);
+
+        let resolved = document.resolve_session("serial-1").expect("resolve");
+        assert_eq!(resolved.session.session_type, SessionType::Serial);
+        assert_eq!(
+            resolved.session.effective_serial(),
+            serial.effective_serial()
+        );
     }
 }

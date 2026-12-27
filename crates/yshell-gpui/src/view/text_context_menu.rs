@@ -77,6 +77,12 @@ pub enum TextMenuTarget {
     /// Any Private Keys manager field (single-line fields plus the multiline
     /// pasted-key area; masked fields keep Cut/Copy disabled).
     PrivateKeysField,
+    /// The focused text field of the Quick Connect form (right-click Cut /
+    /// Copy / Paste / Select All routed through the same quick-connect key
+    /// handler).
+    QuickConnectField,
+    /// The serial advanced strip's local HEX-send single-line input.
+    SerialHex,
 }
 
 /// One row of the text context menu.
@@ -421,6 +427,38 @@ impl ShellView {
             TextMenuTarget::KnownHostsField => self.known_hosts_text_menu_caps(),
             TextMenuTarget::ProxiesField => self.proxies_text_menu_caps(),
             TextMenuTarget::PrivateKeysField => self.private_keys_text_menu_caps(),
+            TextMenuTarget::QuickConnectField => self.quick_connect_text_menu_caps(),
+            TextMenuTarget::SerialHex => self.serial_hex_text_menu_caps(),
+        }
+    }
+
+    /// Capability snapshot of the focused Quick Connect `text` field for the
+    /// shared right-click text menu. Choice/button stops have no editable text
+    /// (all capabilities false).
+    pub(crate) fn quick_connect_text_menu_caps(&self) -> TextMenuCaps {
+        let quick_connect = &self.state().quick_connect;
+        let Some(field) = quick_connect.focused_text_field() else {
+            return TextMenuCaps::default();
+        };
+        TextMenuCaps {
+            has_selection: quick_connect.caret.has_selection(),
+            has_text: !field.value.is_empty(),
+            editable: true,
+            masked: false,
+            paste_available: false,
+        }
+    }
+
+    /// Capability snapshot of the serial HEX-send draft for the shared
+    /// right-click text menu (Cut/Copy/Paste/Select All use the same
+    /// `text_edit::Caret` selection model as the keyboard path).
+    pub(crate) fn serial_hex_text_menu_caps(&self) -> TextMenuCaps {
+        TextMenuCaps {
+            has_selection: self.serial_hex_caret.has_selection(),
+            has_text: !self.serial_hex_draft.is_empty(),
+            editable: true,
+            masked: false,
+            paste_available: false,
         }
     }
 
@@ -562,6 +600,7 @@ impl ShellView {
                 MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
                     cx.stop_propagation();
+                    this.clear_serial_hex_focus();
                     this.close_text_context_menu(cx);
                 }),
             )
@@ -569,6 +608,7 @@ impl ShellView {
                 MouseButton::Right,
                 cx.listener(|this, _ev, _window, cx| {
                     cx.stop_propagation();
+                    this.clear_serial_hex_focus();
                     this.close_text_context_menu(cx);
                 }),
             );

@@ -3,11 +3,12 @@
 > 更新：2026-12-24 09:45（`spike/gpui-poc`；**Stage E / Phase 20 终审 PASS-with-notes / 已签收（verifier-11 task-91，report-stage-e.md；首轮 FAIL 仅 BUG-E1 → 修复后定向复验 PASS，无剩余产品 BUG）**：Tunnels 真 -L/-R/-D、SFTP 16KiB/park/覆盖/RemoteMove-Delete、i18n 424 模板、a11y F6/UIA/Invoke/ListItem、19 原生 D47 工具窗与 D49 UX 返工（Auth full-bleed 580×320、原生 titlebar only、固定无 min/max/resize、模态禁主窗 vs Find/SessionsManager/QuickCommands 无模式、文本右键菜单、160/140ms 动效受 Reduce motion、文案简洁）、Quick Commands 分组/本地终端、Host 快速 -43/Saved auth、theme/font、IME/AltGr/dead key/text_edit 全单行字段、终端三击整行/滚动条/URL、SessionEditor nested discard/login-step/tunnel full-bleed（BUG-E1 修复）；GPUI **15:24:24 / 640,622,024 / `714FD3A5…`**、Host+worker+mcp+fallback **14:13:05**；GPUI 881/0/1、Host full 594/0/0、xtask test/ci 1978/0/2、xtask check/fixture PASS；Stage E dist `BB037870…` 35,705,006 B verify PASS；docs 152 图 = 132 既有 + 20 Stage E；Stage D/C/B/A 已签收）
 > 地位：主壳布局/交互/文案/启用规则的结构规范；视觉 token 与组件样式以 [`gpui-design-language.md`](gpui-design-language.md) 为唯一设计依据。  
 > 事实来源：`crates/yshell-gpui/src/view/{shell.rs,state.rs,menu.rs,theme.rs,icons.rs}`、`main.rs`、`host_worker.rs`、`terminal_frame.rs`；Host 方法表 `crates/yshell-app/src/host/runtime_dispatch.rs`。  
-> 注意：本文描述当前规范与已落地行为；§16 按 Phase 保留当时的增量记录，旧“未做/待补”若已被后续 Phase 实现，以最新 §16.23–§16.24 与 `docs/product/yshell-current-status.md` 为准。**2026-12-26 最新增补见 §20（dock2 / appearance2 / editor2 / SFTP 定稿补记）与 §21（mcp-ui / tray-host）；2026-12-27 实测修复见 §22（folder-inherit / manager-return / PANE 整槽命中 / Settings 内嵌预览 / SFTP 未就绪文案 / terminal-preserve / DPI 实测备注）；均为工作树，仅编译，未运行测试/未实机。会话树层级与横向占用见 §23（按用户要求未编译、未测试、未实机）**。
+> 注意：本文描述当前规范与已落地行为；§16 按 Phase 保留当时的增量记录，旧“未做/待补”若已被后续 Phase 实现，以最新 §16.23–§16.24 与 `docs/product/yshell-current-status.md` 为准。**2026-12-26 增补见 §20（dock2 / appearance2 / editor2 / SFTP 定稿补记）与 §21（mcp-ui / tray-host）；2026-12-27 实测修复见 §22（folder-inherit / manager-return / PANE 整槽命中 / Settings 内嵌预览 / SFTP 未就绪文案 / terminal-preserve / DPI 实测备注）；均为工作树，仅编译，未运行测试/未实机。会话树层级与横向占用见 §23、内置会话图标见 §24（按要求未编译、未测试、未实机）；最新新连接能力工作面见 §25（代码已落地；编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），未实机/未验收）**。
 > **D50（2026-12-24）**：当前版本 GPUI-only；Slint 源码暂留磁盘但已移出编译/发布/启动链（无 feature 开关），无 Slint fallback。D50 后尚未重建新 final/dist、未 verifier 复验；Stage F final 仍为 identity-3。
 > **2026-12-24 晚（已过编译/静态检查；未测试/未实机）**：工具窗 full-bleed/固定尺寸、菜单纯透明度动效、行级操作进右键菜单、Sessions dock 只留树、选区统计 chip、SFTP 本地目录开关/默认下载目录/拖入接线等改动在工作树中；**已通过 `cargo check`/`cargo fmt --check`/`cargo clippy -D warnings`（仅编译/静态检查，未运行任何测试）；未提交、未实机验证、未截图验收**，详见 §17。
 > **2026-12-25 工作树（仅编译，未运行测试/未实机/未截图）**：状态栏移除左下 Host 操作说明、dock 左右/底边拖拽调尺寸、工具窗内容适配尺寸与 DPI/最大化防御、Saved Sessions 会话拖到文件夹、SFTP 跟随终端 cwd、SFTP 底栏常驻提示移除、SFTP 文件表列宽拖动/横向滚动/字号图标、`session-moved` 本地化、菜单栏移除左侧品牌图标；详见 §18 与 status §2.9。**editor-ux**：Session Editor 的 Username 移入 Authentication、新建文件夹改用 Folder Editor 新建模式，详见 §19 与 status §2.10。
 > **2026-12-26 工作树（仅编译，未运行测试/未实机/未截图）**：Dock 配对槽位比例分屏与三条内部分隔条、六个 resize 手柄统一 120ms opacity 淡入淡出、PANE 拖拽整槽落点预览、Pane 头部关闭 × 重做、Top 菜单标题锚点统一、Saved Sessions 会话行只显示图标+名字、原生标题栏明暗跟随应用主题、Settings 字体下拉与统一 segmented pill、三处预览固定默认字体/16px、预览字体与 Session/Folder Editor 配置风格/页级 Inherit/下拉选择器/Appearance 预览；详见 §20 与 status §2.11；SFTP 面板滚动条/折叠栏/菜单锚点等定稿补记见 §20.13。**2026-12-26 晚**：MCP 控制授权/接管 UI、Host Windows 托盘与常驻开关见 §21 与 status §2.12。**2026-12-27 实测修复**：Folder Editor 页级 Custom 标记（`explicit_sections`）、Sessions Manager 新建文件夹返回并定位、PANE 整槽拖放命中、Settings Appearance 内嵌 126px 预览、SFTP 未就绪 footer 单句、断线未关闭标签保留终端屏幕、DPI 96/100% 实测备注（暂不动尺寸）见 §22 与 status §2.13。**2026-12-27 追加（仅编译，未运行测试/未实机）**：分屏/调宽手柄命中带加宽与示意线弱化、GPUI 中文本地化补漏、状态栏终端数据流动 ↑/↓ 指示器（dataflow）见 §22.9–§22.11、§9 与 status §2.13/§2.14。
+> **2026-12-27 新连接能力工作面（D60–D67；代码已落地；编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），未实机/未验收）**：不内置 PowerShell/平台默认本地 shell、快速连接层与连接工具栏（菜单栏下方、中央 workspace 顶部、不横跨 Dock）、Host 目标复用原则、断开回退/重连、旧输出缓冲只承诺不主动清空（不冻历史段）、统一编码/Telnet/串口、保存会话类型扩展、SSH 算法允许列表、移除旧 Quick Connect 入口与 Connect All。**§25 为最新设计口径**；§1–§24 中与 §25 冲突的旧单输入 Quick Connect 卡片（历史 560px 形态）、`Ctrl+O`、Connect All、“已开始使用也替换/只读历史段/冻结画面/跨段”等旧句以 §25 为准，历史 Phase 记录保留；未验证项见 [`gpui-migration-plan.md`](../migration/gpui-migration-plan.md) §8。
 
 ---
 
@@ -19,18 +20,21 @@
 ├─ body
 │  ├─ 左 Dock 列（Sessions 等；可隐藏）
 │  ├─ 中间 workspace 列
+│  │   ├─ 连接工具栏（D61；仅中间列；固定五项：新建连接/断开/重连/保存为会话/字符编码）
 │  │   ├─ 标签条（34）：标签（活动态/连接图标/AI 徽标/关闭）+ `+`；**只横跨中间列**
-│  │   ├─ workspace（终端位图 / Quick Connect / 空态）
+│  │   ├─ workspace（终端位图 / 新页面本地默认 shell 与连接层 / 空态）
 │  │        └─ 底部 Dock 行（如 SFTP/Transfers；可隐藏）
 │  └─ 右 Dock 列（Tunnels 等；可隐藏）
 └─ 状态栏（24）：● 连接态 目标 … 选区 · SYNC/REC · 尺寸 · 编码 · 后端
 ```
 
-叠加层（从低到高）：Quick Connect（在 workspace 内）→ 弹出菜单/右键菜单（整窗 scrim）。About/Settings/Auth/关闭确认等为独立原生工具窗（§17.1），不占主窗叠加层；in-shell 卡片仅作 fallback 保留。  
-键盘归属：**弹出菜单 > Quick Connect > 终端**（§13）；原生工具窗各自持键/模态，不落到主窗。
+叠加层（从低到高）：连接层（覆盖在本地默认 shell 上，在 workspace 内；D61 起替代旧 Quick Connect 卡片，§25.2）→ 弹出菜单/右键菜单（整窗 scrim）。About/Settings/Auth/关闭确认等为独立原生工具窗（§17.1），不占主窗叠加层；in-shell 卡片仅作 fallback 保留。
+
+键盘归属：**弹出菜单 > 连接层 > 终端**（§13/§25.11）；原生工具窗各自持键/模态，不落到主窗。
 
 - 原生标题栏：不自绘 caption、无拖拽条、无 Mica（D43）。窗口标题 `gTerm`；窗口内不重复窗口标题，仅在菜单栏右侧显示 `gTerm <version>`。
 - **标签条归属 workspace 列（2026-12-19 用户纠正）**：标签条位于全宽菜单栏下方，但**只占中间 workspace 列**；它不横跨左右 Dock，不侵占 PANE 区域。左右 Dock 从菜单栏下方通高到状态栏；底部 Dock 仍夹在 workspace 下方。标签条由当前 pane leaf 渲染（分屏后每个 leaf 各自拥有标签条）。旧实现把标签条放在 `body` 之前整窗横贯，已修正。
+- **连接工具栏（D61/§25.3）**：位于主窗口菜单栏下面、中央 workspace 顶部（中间列内、标签条之上），**不横跨左右 Dock**；每个主窗口一条，作用于当前聚焦叶标签；固定五项、占位不隐藏。不要写成“在 workspace 标签条下方”。
 - 布局数据来自 Host 投影的 `layout`（左右/底 dock 面板列表与可见性）与本地 `ShellState`（`left_dock_width` / `right_dock_width` / `bottom_dock_height` 等）；视图不自己造 dock 行或面板。左 dock 右缘、右 dock 左缘、底部 dock 上缘可拖动调宽/高：拖动中走 Host `panel_width_preview`，松开 `panel_width_commit` 持久化，Esc 还原起始尺寸（§18.2）。**2026-12-26**：同侧配对槽位同时可见时按 Host 投影的 `left_split_ratio` / `right_split_ratio` / `bottom_split_ratio` 上下/左右分，另有 11px 透明命中带的内部可拖分隔条（2px 示意线；§20.1）。
 - **D40 工具条**在 body 最左/最右（36px）：左 Sessions/SFTP，右 Tunnels/Quick Commands/Transfers；点击 `TogglePanel` → Host `toggle_panel_visible`；active 由 resolved layout 决定；Focus 模式隐藏工具条与 dock。旧的 `Sessions / Docks / Focus` 标签条开关已移除（Focus 仍在 View 菜单）；`ToggleRightDock` 旧本地行为仅保留兼容。
 - `Docks` 面板：Sessions、Tunnels、**SFTP、Transfers** 均有真实投影内容（Phase 11 SFTP/Transfers：双栏本地/远程/上传下载/冲突/属性/Chmod、真实传输行/逐行与批量动作）；Quick Commands 为真实投影内容（见 §16.21）。打开 SFTP 会触发 Host 真实 SFTP 连接；夹具无 SFTP 子系统时 Host 会把整个 runtime session 置 disconnected（`sftp.rs:1556-1574`），面板显示真实断开态与本地栏，关闭后双击重连恢复。
@@ -50,8 +54,8 @@
 ## 3. 菜单栏（File / Edit / Session / View / Tools / Help）
 
 - 位置：原生标题栏下方、标签条上方；高 30（`MENU_BAR_H`）。**菜单栏无品牌图标**（2026-12-25 起）：左侧直接从六个标题 `File / Edit / Session / View / Tools / Help` 开始（标题自身的 `px_2` 提供 hover 内边距）；右侧版本文字（Host `app_version_text`，空则隐藏）。
-- 交互：左键点标题开/关；Top 菜单已打开时鼠标移到另一个标题立即切换（无动画）；打开态标题用 `selection_bg` + `text_primary`，hover 用 `menu_hover_bg`；点击外部（透明 scrim，从菜单栏下沿开始）或**菜单栏空白处**关闭；Esc 关闭；点击可用项 → 先关菜单 → dispatch；disabled 项无 hover、无 pointer、无 action。菜单/右键已支持 ↑/↓/Enter/Esc 导航、hover 更新选择、底部 hint footer（选中/悬停项 hint 显示）。`shortcut` 字段已接线的项显示真实快捷键（Ctrl+O/S/,/B、F5、F11、Ctrl+F、Ctrl+Shift+S）；未接线项不显示 shortcut。Alt 助记符与原生 tooltip（约 400ms）已接（Stage B/D）。
-- **v2 第一批状态**：已实现并经真实 Host + SSH 夹具实测（10:29:03 build）：File→Quick Connect 打开真实 QC；View→Sessions 隐藏/恢复（终端 100×37 ↔ 74×37）；标签右键/终端右键/About/菜单切换/Esc 关闭正常；gpui stderr 空、无 panic。逐项证据与待补验证见 §14。
+- 交互：左键点标题开/关；Top 菜单已打开时鼠标移到另一个标题立即切换（无动画）；打开态标题用 `selection_bg` + `text_primary`，hover 用 `menu_hover_bg`；点击外部（透明 scrim，从菜单栏下沿开始）或**菜单栏空白处**关闭；Esc 关闭；点击可用项 → 先关菜单 → dispatch；disabled 项无 hover、无 pointer、无 action。菜单/右键已支持 ↑/↓/Enter/Esc 导航、hover 更新选择、底部 hint footer（选中/悬停项 hint 显示）。`shortcut` 字段已接线的项显示真实快捷键（`Ctrl+S/,/B`、F5、F11、Ctrl+F、Ctrl+Shift+S；`Ctrl+O` Quick Connect 自 D61 起移除）；未接线项不显示 shortcut。Alt 助记符与原生 tooltip（约 400ms）已接（Stage B/D）。
+- **v2 第一批状态（历史记录；D61 起 File→Quick Connect 已删除/作废，不作现行证据）**：已实现并经真实 Host + SSH 夹具实测（10:29:03 build）：File→Quick Connect 打开真实 QC；View→Sessions 隐藏/恢复（终端 100×37 ↔ 74×37）；标签右键/终端右键/About/菜单切换/Esc 关闭正常；gpui stderr 空、无 panic。逐项证据与待补验证见 §14。
 - 菜单模型：`view/menu.rs::build_top_menu(TopMenu, &ShellState)`；每个 `MenuItem { label, shortcut, enabled, checked, action, hint, separator }`。
 - 动作映射：`ShellAction::suggested_host_call()` → `main.rs::host_call_for_action` → worker `HostCommand::UiCall`；Host 方法均已在 `runtime_dispatch.rs` 中确认存在。`Copy`/`Paste`/`Paste as Bracketed`/`Quit` 在 `main.rs` 特判（剪贴板、shutdown、app.quit）。
 
@@ -61,7 +65,7 @@
 |---|---|---|---|
 | New Session... | 启用 | `start_new_saved_session_editor()` | Host 投影 `editor_modal_visible` → 六分区 Session Editor |
 | Sessions... | 启用 | 本地 `OpenSessionsManager` → 原生无模式 `gTerm - Sessions Manager`（960×680，固定尺寸，见 §17.1） | 同 Session 菜单的 Sessions Manager 入口 |
-| Quick Connect | 启用 | `open_quick_connect()` | 打开 QC overlay（Host 投影驱动） |
+| Quick Connect（D61 已移除） | — | — | 旧 File 菜单入口与 `Ctrl+O` 已删除；统一入口为连接工具栏“新建连接”（§25.3）。 |
 | Save Active Session | `flags.has_active_session` | `save_active_session()` | 无活动会话时禁用，hint `"Open a session before saving it."` |
 | Settings... | 启用 | **本地** `OpenSettings` → 原生 `gTerm - Settings` 工具窗（980×720，full-bleed；七分区） | `Ctrl+,`；MCP Port/API key 可编辑、Advanced 调试目录显示 |
 | Quit | 启用 | **本地**：`worker.shutdown()` + `app.quit()` | 不是 Host `ui_call`；Ctrl+Q 全局绑定同效 |
@@ -88,6 +92,8 @@
 | Duplicate Tab | 有 active tab 且 `has_active_session` | `duplicate_tab(tab_id)` | 用当前 active tab id |
 | Edit Session... | `flags.has_saved_selection` | `load_selected_saved_session_into_editor()` | 需先在 Sessions 选中保存会话；打开六分区编辑器 |
 | Tunnels（check） | 启用；勾选 = 右 dock 含 Tunnels | `toggle_panel_visible(["tunnels"])` | 与 View > Tunnels 同一动作 |
+
+> **D62 起**：Session 菜单的 Connect / Reconnect 等所有连接入口都按 §25.4 由 Host 选择目标；正常连接中的标签不被悄悄替换。
 
 ### 3.4 View
 
@@ -136,7 +142,8 @@
 ### 5.1 标签条
 
 - 标签：高 26、最大宽 200、圆角 6；活动 `tab_active_bg` + `text_primary` + 1px border；空闲 `text_secondary`，hover `hover_bg`；前导 SVG 图标（`terminal` / `plus`），连接中的终端图标 `success` 着色、否则 `text_muted`（v2 用图标着色表达连接态，不再单独画圆点）；AI 来源显示 10px semibold `AI` 徽标（`accent_soft`）；关闭用 SVG `close` 按钮（20 热区，`stop_propagation` 不触发选标签）。
-- 左键点标签：`activate_tab(tab_id)`；中键：`request_close_tab(tab_id)`；关闭按钮：`request_close_tab(tab_id)`；`+`（SVG `plus`）：`handle_new_tab_default()`（按产品默认打开 QC）。
+- 左键点标签：`activate_tab(tab_id)`；中键：`request_close_tab(tab_id)`；关闭按钮：`request_close_tab(tab_id)`；`+`（SVG `plus`）：创建新页面（平台默认本地 shell；是否显示连接层由 Host 设置决定，D61/§25.2）。
+- **新页面 / 断开态标签（D60/D62）**：新标签初始标题“新标签”，连接成功后改为目标连接标题，用户改名后以改名为准；断开回退本地 shell 时保留原标题/用户改名，**不靠标题变色**表达断开，改用断开角标 + 本地 shell 标记（§25.5）。
 - 面板控制：D40 左右工具条 + View 菜单（Sessions/Tunnels/Full Screen/Focus Mode）；旧的 `Sessions / Docks / Focus` 标签条按钮已移除。
 - 标签右键：先设本地 popup，再立即发 `prepare_tab_context_menu([tab_id])` 让 Host 的 sticky `tab_menu_tab_id` 指向该标签（此动作不清 popup，`dispatch` 特判）；后续关闭/重连/复制动作携带同一 tab id。
 
@@ -166,6 +173,8 @@
 ## 6. 终端 workspace 与终端右键
 
 ### 6.1 workspace 内容
+
+> **D61 口径更新**：`NewTab` 现在始终是已运行的平台默认本地 shell；快速连接改为覆盖其上的连接层（`new_page_quick_connect` 默认开时显示）。下表 `NoTabs` / `NewTab（Quick Connect is closed）` / `QuickConnect overlay` 的旧文案与状态、以及 §6.2/§6.3 的旧 QC/New 说明不再作为现行设计依据，以 §25.2–§25.3 为准；`WorkspaceContent` 枚举/投影字段以代码落地后回填。
 
 | `WorkspaceContent` | 显示 |
 |---|---|
@@ -202,17 +211,17 @@
 
 ## 7. Sessions 面板
 
-- 形态（2026-12-24 晚；**2026-12-26 更新会话行；2026-12-27 §23 更新层级**）：只显示树；顶部 `SAVED SESSIONS` 工具栏与底部 `New Folder` 按钮已移除。根行即 Saved Sessions 文件夹（chevron + `folder` SVG 图标，标题本地化），会话行用 `terminal` SVG 图标；按 `depth` 缩进（`4 + 8 × depth`）并为每一级祖先画 1px 连续引导线（§23）；`selected` 行 `accent_soft`，hover `hover_bg`；会话行保持单行，**只保留图标 + 会话名**（不再显示 `user@host` connection detail，§20.5；文件夹行仍保留计数徽标）。
+- 形态（2026-12-24 晚；**2026-12-26 更新会话行；2026-12-27 §23 更新层级**）：只显示树；顶部 `SAVED SESSIONS` 工具栏与底部 `New Folder` 按钮已移除。根行即 Saved Sessions 文件夹（chevron + `folder` SVG 图标，标题本地化），会话行用 SVG 图标；按 `depth` 缩进（`4 + 8 × depth`）并为每一级祖先画 1px 连续引导线（§23）；`selected` 行 `accent_soft`，hover `hover_bg`；会话行保持单行，**只保留图标 + 会话名**（不再显示 `user@host` connection detail，§20.5；文件夹行仍保留计数徽标）。**D66 起**：会话行图标以预设/自定义图标优先；仅空或 generic `terminal` 才按保存会话类型取图标（SSH=`terminal` / Telnet=`globe` / 串口=`connect`；§25.9）。
 - 树数据：`session_tree_rows` 扁平列表按显示顺序，Host 投影是唯一来源。
 - 交互：单击文件夹 → `toggle_saved_folder(id)`；单击会话 → `select_saved_session_by_id(id)`；双击会话 → `activate_saved_session_tree_node(id)`；未知行类型只读展示。
 - **拖拽（2026-12-25，§18.3）**：会话行可拖到任意文件夹行（含根 Saved Sessions 与折叠文件夹）；拖起显示跟随光标的 pill 预览，目标文件夹行 `accent_soft` 高亮；drop 发 Host `move_saved_session_to_folder([session_id, folder_id])`，不乐观改树。Sessions Manager 同样支持；只支持 session → folder，不支持文件夹拖拽/排序。
 - 右键菜单（三套，均为本地 popup + 真实 Host 动作）：
   - 空白（`SessionsRoot`）：New Folder… / New Session… / Refresh / Expand All / Collapse All；Refresh/Expand All/Collapse All 均发真实 Host `UiCall`，不本地改树；
-  - 文件夹：New Session Here… / New Folder Here… / Connect All / Rename… / Delete… / Edit Folder Defaults…（`open_folder_editor`）/ Expand All / Collapse All；
+  - 文件夹：New Session Here… / New Folder Here… / Rename… / Delete… / Edit Folder Defaults…（`open_folder_editor`）/ Expand All / Collapse All；**Connect All 已于 D66 移除，不再保留入口（§25.9）**；
   - 会话：Connect / Open in New Tab / Rename… / Duplicate / Update from Active Session / Delete… / Edit…。
 - **新建文件夹（2026-12-25，§19.2）**：空白/根 `New Folder…`、文件夹 `New Folder Here…`（dock 与 Sessions Manager 的 New Folder 入口相同）不再弹只输名字的 TextPrompt，改发 Host `open_new_folder_editor([] / [parent_id])`，打开 Folder Editor 新建模式（名称 + Appearance/Terminal/Logging 三组默认项）；保存校验通过后 Host 创建 `.folder.toml` 并展开父目录；取消不创建。旧 `TextPromptKind::NewFolder` 代码保留但不再由这些入口使用。**2026-12-27（manager-return）**：从 Sessions Manager 的 New Folder / New Folder Here 新建时，保存成功后返回同一个 Sessions Manager，清搜索/展开/选中并滚动定位新文件夹；取消/Esc/X/校验失败只重开管理器；主菜单 New Folder 不触发（§22.2、status §2.13）。
 - 空态：只有单行 `暂无会话数据`（en-US `No session data`），无第二行说明；不放假行。
-- 仍缺：Sessions 树搜索（Sessions Manager 已有搜索与 Connect All）。
+- 仍缺：Sessions 树搜索（Sessions Manager 已有搜索）。**D66 起 Connect All 从菜单、会话树、Sessions Manager 与 Host 方法全部移除，不做任何一键批量连接。**
 
 ---
 
@@ -244,7 +253,7 @@
 | `SYNC` | `flags.input_sync_active` | `accent_soft` 底、`accent` 文字；`input_sync_target_count > 0` 时附数字 |
 | `● REC` | `flags.logging_active` | `accent_soft` 底、`critical` 文字 |
 | `AI 控制中 — 退出` | `mcp_controlling` | **2026-12-26**：真实按钮 chip（Role Button，accent 边 + `accent_soft` 底，右侧 accent close 图标），点击发 Host `exit_mcp_control`；也是 ChromeStop `StatusMcpExit`（F6 可到）。见 §21.2；未实机 |
-| 数据流动 `↑` `↓` | `terminal_input_activity` / `terminal_output_activity` | **2026-12-27**：始终显示的紧凑只读指示器（`view/dataflow.rs`）：两个 12px 图标并排，`upload` ↑ = 发送输入，`download` ↓ = 接收输出；对应方向在 Host 500ms 保持窗口内有真实非空字节流动时点 `accent`，空闲为 `text_muted` 45% 透明，可同时点亮。只取当前投影窗口活动终端的两个 Host 布尔（500ms 后 Host tick 置脏一次自动变暗；新标签 / Quick Connect / SFTP / 无会话恒暗，不沿用别的 tab）。GPUI 无定时器、无动画，`reduce_motion` 下为同一静态开关；`Role::Status` + 动态 aria_label / hover tooltip（`无数据流动` / `正在发送输入` / `正在接收输出` / `正在发送输入并接收输出`；en-US 为原 msgid）。只读，不新增 ChromeStop / 设置 / 命令 |
+| 数据流动 `↑` `↓` | `terminal_input_activity` / `terminal_output_activity` | **2026-12-27**：始终显示的紧凑只读指示器（`view/dataflow.rs`）：两个 12px 图标并排，`upload` ↑ = 发送输入，`download` ↓ = 接收输出；对应方向在 Host 500ms 保持窗口内有真实非空字节流动时点 `accent`，空闲为 `text_muted` 45% 透明，可同时点亮。只取当前投影窗口活动终端的两个 Host 布尔（500ms 后 Host tick 置脏一次自动变暗；非终端活动标签 Quick Connect/SFTP/无会话恒暗，切 tab 不串；D61 起“新页面=本地默认 shell + 连接层”，当前投影在连接层隐藏时按终端计算 New Tab 本地 shell 的数据流（连接层可见时不亮），待测试/实机验证，见 §25.12）。GPUI 无定时器、无动画，`reduce_motion` 下为同一静态开关；`Role::Status` + 动态 aria_label / hover tooltip（`无数据流动` / `正在发送输入` / `正在接收输出` / `正在发送输入并接收输出`；en-US 为原 msgid）。只读，不新增 ChromeStop / 设置 / 命令 |
 | 尺寸 `C×R` | `cols > 0 && rows > 0` | 文本，不伪造 80×24 |
 | encoding | 非空 | Host 文本 |
 | backend | 非空 | Host 文本（如 `native SSH`） |
@@ -290,8 +299,10 @@
 
 ## 12. Quick Connect
 
+> **D61 起本节旧形态作废（仅历史记录，不作设计依据）**：快速连接不再是旧的 560px 单输入 Quick Connect 卡片、独立 `Ctrl+O` 或 File 菜单入口，而是覆盖在本地默认 shell 上的 per-tab 连接层；当前 GPUI 为本地 shell 之上的覆盖卡片（约 620px、圆角、遮罩，居中于 workspace），顶部直接选择 SSH/Telnet/串口并显示对应字段；旧单输入卡片只在 Host `quick_connect_fields` 为空时作为 legacy 兼容回退，不作新设计；入口统一为工具栏“新建连接”。完整口径见 §25.2–§25.3。
+
 - 数据：Host 投影 `quick_connect.visible/input/error/history_enabled/rows`；`rows` 为 Recent/Saved 行（title/target/last_used/kind）；`pending_input` 是本地竞态缓冲（防 Host 回显延迟丢字符；提交/关闭/切换标签清空）。
-- 形态：覆盖 workspace 的居中卡片（宽 560；标题 `Quick Connect` + ×；输入区 36 高、accent 边框、占位 `user@host or saved session`；错误红字；`Connect` 主按钮 + 有输入时 `Clear` + 提示 `Enter to connect · Esc to close`；行列表 max-h 240 可滚动；空态区分 `History is off` 与 `No recent connections`）。
+- 形态（历史，D61 起被 §25.2 覆盖卡片取代，不作现行依据）：覆盖 workspace 的旧居中卡片（宽 560；标题 `Quick Connect` + ×；输入区 36 高、accent 边框、占位 `user@host or saved session`；错误红字；`Connect` 主按钮 + 有输入时 `Clear` + 提示 `Enter to connect · Esc to close`；行列表 max-h 240 可滚动；空态区分 `History is off` 与 `No recent connections`）。
 - 键盘（QC 拥有键盘；`stop_propagation`）：
   - 可打印字符/空格 → 追加输入（`QuickConnectInput` → `update_quick_connect_input`）；Backspace 删除；Enter → 提交（`QuickConnectSubmit` 在 view 内改写为 `QuickConnectSubmitTarget { target: 当前 input }` → `handle_quick_connect`）；Esc → `dismiss_quick_connect`；
   - Ctrl+V → 读剪贴板、换行折成空格后追加；其他 Ctrl/Alt/Meta 组合吞掉；**Ctrl+Q 透传**全局 Quit；
@@ -311,12 +322,12 @@
 | 1 | 关闭确认 modal（Host） | 仅 Esc → `cancel_close_tabs`；Enter 与其余全部吞掉；`stop_propagation` | 遮罩/Cancel/× → cancel；Close → confirm；卡片 occlude |
 | 2 | About（本地） | Esc → 关闭；其余吞掉 | 遮罩/×/Close → 关闭 |
 | 3 | 弹出菜单 / 右键菜单 | Esc → 关闭；其余吞掉（不落到终端/QC） | 外部 scrim → 关闭；项点击 → dispatch 后关闭 |
-| 4 | Quick Connect | 输入/提交/Esc/Ctrl+V；其他命令吞掉；Ctrl+Q 透传 | 遮罩拦截不关闭；×/Esc 关闭；行点击提交 |
+| 4 | 连接层（D61 起替代旧单输入 Quick Connect 卡片；当前为本地 shell 之上的约 620px 覆盖卡片 + 遮罩；旧键位仅历史） | 键盘归连接层（协议选择/字段/按钮），其余键不落到下方终端；Ctrl+Q 透传；细则为设计/修复要求，待验证（§25.11） | 关闭层只隐藏，不清屏/不重启/不关标签（§25.2） |
 | 5 | 终端 | key handler（`map_key` + `claims_keydown`）；否则 IME commit-only；Ctrl+Q 全局 | 终端鼠标选择/右键菜单/滚轮 |
 
 - 根 `on_key_down` 先按上表依次判断并 `return`；只有到第 5 层才调用终端 key handler。
 - `claims_keydown` 为真时 `stop_propagation`，避免 Windows `TranslateMessage → WM_CHAR` 二次提交；`accepts_text_input` 门禁确保 QC/modal/非终端不接 IME/平台 paste。
-- 模态期间（close confirm）不触发终端滚轮/选择/输入；QC 期间不触发终端滚轮/选择/输入。
+- 模态期间（close confirm）不触发终端滚轮/选择/输入；连接层可见时不触发下层终端滚轮/选择/输入（D61/§25.11，旧 QC 行为仅历史）。
 - **已知例外**：Ctrl+Q 是 App 级 key binding（`main.rs` 的 `Quit` action），关闭确认 modal 期间仍可触发 Quit；不是终端泄漏，但属于待修边界（status §4）。
 - 焦点：根视图 `track_focus`；GPUI 当前没有完整的 Tab 焦点链/菜单键盘导航；AccessKit 未迁。
 
@@ -324,12 +335,14 @@
 
 ## 14. 验收清单（主壳 v2 第一批）
 
+> **历史验收清单（2026-12-19 第一批）**：其中旧单输入 Quick Connect 卡片（历史 560px 形态）、`Ctrl+O`、Connect All 等已被 D60–D67/§25 覆盖，不作为本轮验收依据；本轮工作面验收见 [`gpui-migration-plan.md`](../migration/gpui-migration-plan.md) §8。
+
 > 证据要求：真实 Host（`target/debug/gterm.exe --host`）+ 真实 SSH 夹具 + 当前构建的 `target/debug/gterm-ui-gpui.exe`；输入用真实窗口消息（`PostMessage`/`SendMessage` 或系统输入）；关键路径独立 verifier 复测；截图 `PrintWindow` 后裁掉不可见外圈黑边；记录 build 时间 / 配置目录 / 结果。仅单测不算 E2E 验收。
 
 ### 14.0 本轮已取得证据（2026-12-19，v2 第一批）
 
 - **Build**：`target\debug\gterm-ui-gpui.exe` **10:29:03**（lead E2E）；verifier-3 第一轮 **10:41:51 / sha `31161287B20E4B33`**；修复 BUG-1/2 后最终构建 **11:09:02 / sha `C5D166116B9C706A`**（11:09 重跑 GPUI 测试仍 154 passed / 0 failed / 1 ignored）。真实 Host `target\debug\gterm.exe --host` + 真实 SSH 夹具（74×37）；隔离临时配置。
-- **已实测通过**：File→Quick Connect 打开真实 QC；View→Sessions 隐藏/恢复，终端 100×37 ↔ 74×37；终端右键 Select All→Copy 写入剪贴板 **223 字符**（原剪贴板已恢复）；标签右键菜单打开/禁用态正确；Help→About 正常；菜单间切换与 Esc 关闭正常；**gpui stderr 空、无 panic**。
+- **已实测通过（历史记录；D61 起 File→Quick Connect 已删除/作废，不作现行证据）**：File→Quick Connect 打开真实 QC；View→Sessions 隐藏/恢复，终端 100×37 ↔ 74×37；终端右键 Select All→Copy 写入剪贴板 **223 字符**（原剪贴板已恢复）；标签右键菜单打开/禁用态正确；Help→About 正常；菜单间切换与 Esc 关闭正常；**gpui stderr 空、无 panic**。
 - **截图**：`crates/yshell-gpui/docs/shell-v2-{main,file-menu,tab-menu,terminal-menu,view-menu,about}.png`（1280×831，已裁不可见外框黑边，10:29–10:33）；同批原始证据在 `%TEMP%\yshell-gpui-e2e\out\v2-*.png`。v1 四张基线保留并标明。
 - **测试**：`yshell-gpui` 154 passed / 0 failed / 1 ignored；`yshell-gpui-host` 15 passed；`yshell-gpui-wire` 19 passed。GPUI 仍有 8 条编译 warning，未做 clippy `-D warnings` 门禁。
 - **verifier-3 独立复测（第一轮 10:41:51 build；第二轮 11:09:02 build）**：菜单 6 组打开/禁用/切换/外部点击/Esc、File→QC、View→Sessions/Tunnels/Focus、About（Esc/Close/×/遮罩、菜单栏与右键优先级、普通 keydown 不泄漏）、Session Duplicate/Disconnect/Reconnect、标签右键（prepare 后 Host 字段正确、非活动 tab 的 Duplicate/Disconnect/Close、确认框 Enter 不确认/Esc 取消/红色 Close 关的是右键的非活动 tab）、终端右键（无选区 Copy 禁用、Select All 223 字符、Copy 写剪贴板、Paste、Clear Terminal）、Edit Select All→Copy、Sessions 三按钮（Refresh/Expand all/Collapse all 逐项 Host 投影）、Save Active Session、普通键入+Enter 恰好一次 command、10 张截图 1280×831 无黑边、docs 链接/权威检查均通过。第一轮发现 BUG-1（popup/About 打开时 WM_CHAR/IME commit/平台 paste 写进终端）与 BUG-2（QC 打开时点菜单栏只高亮不弹 popup）；修复后第二轮通过（File/About 下 WM_CHAR x/y 不进终端、frame 不变；QC 上 File popup 500ms/1600ms 保持、popup 吞 w、Esc 只关 popup、再 Esc 关 QC、QC 输入 abc 正常；菜单/右键/Copy 回归通过；stderr 0、无残留、剪贴板恢复）。报告 `%TEMP%\verifier-3\report.md`、`report-r2.md`。  
@@ -338,7 +351,7 @@
 ### 14.1 菜单与 popup
 
 - [x] 六个顶层菜单按 `File Edit Session View Tools Help` 顺序显示；点标题打开/切换；Esc 关闭；同一时间只开一个 — 实测（10:29:03 build）。
-- [x] File→Quick Connect 打开真实 QC；View→Sessions 隐藏/恢复（100×37 ↔ 74×37）— 实测。
+- [x]（历史，D61 起作废）File→Quick Connect 打开真实 QC；View→Sessions 隐藏/恢复（100×37 ↔ 74×37）— 实测。
 - [x] Tools 全部禁用；New Session/Sessions/Settings/Edit Session/Find/Split/SFTP/Transfers 禁用 — 模型 + 截图（file/view/tab/terminal 菜单）。
 - [x] 菜单内不出现未接线的快捷键提示；`shortcut` 字段当前为空 — 截图 + 代码。
 - [ ] 点击外部空白 → 菜单关闭且不触发底层动作 — 已实现（scrim），v2 实测记录待补。
@@ -383,7 +396,7 @@
 - [x] About：Help→About 打开、版本来自 Host、Esc/遮罩/Close 关闭、不调 Host、键盘不泄漏 — 实测 + 截图（`shell-v2-about.png`）。
 - [ ] 关闭确认单标签/批量/QC 同屏的 v2 回归 — v1 独立 verifier 复测通过（00:46 build）；v2 待回归。
 - [ ] 关闭确认 v2 回归（菜单/标签右键 Close 系 → Host 确认模态；Enter 不确认等）— 待补。
-- [x] QC：v2 File→Quick Connect 实测打开真实 QC；v1 已实测输入/Enter/Connect/40ms 连打/行点击/空态（00:46 / 01:21 build），v2 输入回归待补。
+- [x] QC（历史，D61 起 File→Quick Connect 已作废）：v2 File→Quick Connect 实测打开真实 QC；v1 已实测输入/Enter/Connect/40ms 连打/行点击/空态（00:46 / 01:21 build），v2 输入回归待补。
 - [ ] 模态优先级 close confirm > About > popup > QC > terminal 的 v2 组合回归 — 逻辑保持；v2 待补。
 
 ### 14.7 视觉与文档
@@ -410,6 +423,8 @@
 ---
 
 ## 16. Phase 4 增量（2026-12-19 11:30–12:25）
+
+> 本节按 Phase 保留历史增量记录（含已过时入口与交互）；与 D60–D67/§25 冲突者以 §25 为准（例如 `Ctrl+O` Quick Connect 已移除、Connect All 已移除、旧 QC 卡片让位于连接层、断线输出语义以 §25.6 为准）。历史 Phase 验收不能替代本轮验证。
 
 > 设计史：`docs/design/design-history.md`。git 历史最后视觉是 WinUI/Fluent；用户本轮 D41/D43 覆盖视觉；D40 工具条/五面板/独立工具窗/中文/七分区 Settings/Auth 四场景等历史 IA 继续作为目标。
 
@@ -493,7 +508,7 @@
 
 - **Phase 7 验证**：verifier-4 r5 与 verifier-5 接续独立验证，均因 QUOTA 中断（无最终报告）；证据 `%TEMP%\verifier-4\r5-*.json`/`shots-r5\`、`%TEMP%\verifier-5\p-*.json`/`shots\`。Find：Ctrl+F、gpui 3 matches、F3/Shift+F3、Next/Prev、Case/Whole/regex error、across 开关与行点击、Esc/×/Close/遮罩、输入不泄漏。Logging：Tools/上下文 Start/Stop、Start/Stop 主链路、日志落盘、Stop 视图、Raw/Timestamp/Record+确认/Start 门禁、Esc/×/Cancel/遮罩、非法文件名。仍未 E2E：Find Ctrl+V/IME/跨 tab across 自动退出；Logging file_exists 真实覆盖、path error、Stop 失败/超时、Open File/Folder（未接）、浅色/小窗滚动。verifier 的残留进程已停，剪贴板/日志已恢复；Phase 7 后续终端菜单与 i18n 为 lead 自测。
 - **i18n 基础设施**：`view/i18n.rs`；zh-CN `.po` 1229 条静态表（ordinal 排序 + binary search）+ `EXTRA` ~130 条 GPUI-only（菜单/按钮/空态/提示）；`t(en: &'static str) -> &'static str` 未知回退英文；3 tests。`settings_language_text` 未接切换，当前固定 zh-CN。
-- **已接中文**：菜单栏；顶部菜单/右键菜单 label+hint+禁用原因（`popup_layer` `t()`，菜单模型与测试不变）；`primary_button/critical_button/secondary_button/dynamic_secondary_button` 的 label/aria；dock 面板标题、Saved Sessions 工具栏、dock 空态、Quick Connect/About 标题。E2E（17:45:21 build）：File 菜单（新建会话…/会话管理器…/快速连接/保存活动会话/设置…/退出 + 中文 hint）；View 菜单（会话/隧道/文件传输（SFTP）/传输/向右分屏/向下分屏/全屏/专注模式 + 中文 hint）；面板 会话/隧道、已保存会话、新建文件夹、添加隧道（`shell-v2-i18n-file.png`、`i18n-view.png`）。
+- **已接中文**：菜单栏；顶部菜单/右键菜单 label+hint+禁用原因（`popup_layer` `t()`，菜单模型与测试不变）；`primary_button/critical_button/secondary_button/dynamic_secondary_button` 的 label/aria；dock 面板标题、Saved Sessions 工具栏、dock 空态、Quick Connect/About 标题。E2E（17:45:21 build，历史记录；D61 起 File→Quick Connect 已删除，不作现行证据）：File 菜单（新建会话…/会话管理器…/快速连接/保存活动会话/设置…/退出 + 中文 hint）；View 菜单（会话/隧道/文件传输（SFTP）/传输/向右分屏/向下分屏/全屏/专注模式 + 中文 hint）；面板 会话/隧道、已保存会话、新建文件夹、添加隧道（`shell-v2-i18n-file.png`、`i18n-view.png`）。
 - **未完成**：Settings/Auth/Editor/Find/Logging 卡片正文英文；状态栏 connected/Idle、Host 动态 status_text、部分 aria/tooltip 英文；无 en-US 切换；无独立 OS 工具窗。
 - **测试/构建**：gpui **324 passed/0 failed/1 ignored**（+3 i18n）；wire 24；host 15；最终构建 **17:45:21 / sha `E30277A443CB113E...`**；截图 **31** 张。
 - **团队清理**：所有 teammate 已 inactive（running=0）；verifier-4/5 QUOTA 中断；runtime 无删除已完成 agent 的 API，故不占用并发/不再运行；残留测试进程已停。后续由 lead 直接实现与自测。
@@ -1029,6 +1044,8 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 
 ### 22.6 断线未关闭标签保留终端屏幕（terminal-preserve，用户需求）
 
+> **D63 口径更新**：此处及下方记录的“保留终端屏幕”仅表示**不主动清空/重置/重建旧输出缓冲**；不作“只读历史段/冻结画面/保证保留全屏最后画面/跨段全局行号”的承诺，窗口缩放、终端自身清屏、回滚上限裁剪后的具体内容不保证。当前口径以 §25.6 为准。
+
 - 用户原话：“会话已经断开的tab如果没有关闭，无论重连的是否还是原来那个会话，都不要清空屏幕”。
 - **同会话重连**（`reconnect_active_session`；`reconnect_tab_session` → `reconnect_session_by_key` → `reconnect_active_session`）：不再调 `reset_terminal_view`，改 `SessionRuntime::keep_terminal_screen_for_reattach(reason)`：只重置 `terminal_parser`、清 `reported_cwd`、`frame_id += 1`；`terminal_grid`（内容/光标/回滚缓冲/终端模式）、`viewport_offset`、`selection`、`selection_anchor`、`selection_drag_moved` 保留。`disconnect_shell` 仍只丢 shell + 清 reported_cwd；新 shell 输出接在旧画面上。
 - **异会话复用已断开的旧 Terminal 标签**：`PreservedTerminalScreen { terminal_grid, viewport_offset, selection, selection_anchor, selection_drag_moved }`（只显示状态；不带 parser/日志/连接/SFTP/隧道/MCP 水位）；`SessionRuntime::snapshot_terminal_screen_for_rebind(&self)` 是 **clone 只读快照**（lead 加固：不 move，激活在成功换绑前少数可失败步骤失败时旧 runtime 屏幕不丢）；`restore_terminal_screen(screen)` 把旧 grid 接到新 runtime：以新会话 `terminal_limits` / `wrap_wide_lines` 为准（旧 scrollback 可能按新上限裁剪）、按新 runtime 已按视口 seed 的 PTY 尺寸 resize、清 reported_cwd、用新 parser、对 viewport/selection 做 clamp、bump frame、置 `carried_terminal_screen=true`。
@@ -1062,9 +1079,9 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 ### 22.11 状态栏当前终端数据流动指示器（dataflow，已实现）
 
 - 需求（用户）：“像 Xshell 看到当前 tab 正在上传输入还是接收输出”。
-- Host `SessionRuntime`：记录 `last_input_activity`（`write_terminal_input` 成功且写入非空字节：键盘/粘贴/输入同步/MCP/登录脚本/本地 PTY；0 字节、写失败、无 shell、VT parser 自动应答不算）/ `last_output_activity`（`poll_shell_output` 收到非空输出字节并进入解析；空轮询不算）；`TERMINAL_ACTIVITY_HOLD=500ms`，`terminal_dataflow_at(now)` 以 `<500ms` 保持窗口返回方向旗标。投影只对当前投影窗口的活动标签为 Terminal 的会话计算（新标签/Quick Connect/SFTP/无会话恒 false，切 tab 不串）。
+- Host `SessionRuntime`：记录 `last_input_activity`（`write_terminal_input` 成功且写入非空字节：键盘/粘贴/输入同步/MCP/登录脚本/本地 PTY；0 字节、写失败、无 shell、VT parser 自动应答不算）/ `last_output_activity`（`poll_shell_output` 收到非空输出字节并进入解析；空轮询不算）；`TERMINAL_ACTIVITY_HOLD=500ms`，`terminal_dataflow_at(now)` 以 `<500ms` 保持窗口返回方向旗标。投影只对当前投影窗口的活动标签为 Terminal 的会话计算（非终端活动标签如 Quick Connect/SFTP/无会话恒 false，切 tab 不串；D60/D61 起 New Tab 是本地默认 shell，当前投影在连接层隐藏时按终端计算其数据流（连接层可见时不亮），待测试/实机验证）。
 - Host `AppProjection` / wire `ShellProjection` / GPUI `StatusInfo` 新增 `terminal_input_activity: bool` / `terminal_output_activity: bool`（wire `#[serde(default)]`，旧 payload 缺省 false）。`poll_all_terminal_outputs_dirty` 每 tick 调 `sync_terminal_activity_dirty`，仅在起亮/到期变化置脏一次（首见窗口键建基线不置脏；持续输出保持亮不再额外投影；空闲只是小 map 比较）；GPUI 无 timer/动画。
-- GPUI 状态栏右侧位置：选区→SYNC→REC→MCP→**数据流 ↑/↓**→C×R/编码/后端（`shell.rs::status_bar`）；`view/dataflow.rs` 新模块：`upload` ↑ / `download` ↓ 现有 SVG 12px、`gap 3px`；活跃方向 `theme.accent` 全亮；空闲 `theme.text_muted` + 容器 opacity 0.45；两向可同时亮；容器 id `status-dataflow`、`Role::Status`、aria + tooltip（中文：无数据流动 / 正在发送输入 / 正在接收输出 / 正在发送输入并接收输出；en 原 msgid），无新增 ChromeStop（只读信息，不进 F6）；`reduce_motion` 下同一静态帧（Host 500ms 保持是状态窗口不是视觉过渡）；New Tab/Quick Connect/SFTP/无活动双暗。main-shell §9 与设计语言 §5.4/§17 已同步。
+- GPUI 状态栏右侧位置：选区→SYNC→REC→MCP→**数据流 ↑/↓**→C×R/编码/后端（`shell.rs::status_bar`）；`view/dataflow.rs` 新模块：`upload` ↑ / `download` ↓ 现有 SVG 12px、`gap 3px`；活跃方向 `theme.accent` 全亮；空闲 `theme.text_muted` + 容器 opacity 0.45；两向可同时亮；容器 id `status-dataflow`、`Role::Status`、aria + tooltip（中文：无数据流动 / 正在发送输入 / 正在接收输出 / 正在发送输入并接收输出；en 原 msgid），无新增 ChromeStop（只读信息，不进 F6）；`reduce_motion` 下同一静态帧（Host 500ms 保持是状态窗口不是视觉过渡）；Quick Connect/SFTP/无活动双暗；New Tab（本地默认 shell）在连接层隐藏时按终端计算数据流（连接层可见时不亮），待测试/实机验证。main-shell §9 与设计语言 §5.4/§17 已同步。
 - Host/wire/GPUI 测试只写未跑：Host IO 字节/衰减/0字节/切 tab、tick 起亮/静默/到期（`session_runtime.rs` + `runtime/tests/terminal.rs`）、wire decode/roundtrip/wrong type/empty defaults（`terminal_dataflow_activity_fields_decode_and_roundtrip`）、terminal_frame 映射（`projection_maps_terminal_dataflow_flags_to_status_with_idle_defaults`）、`view/dataflow.rs` 4 单测（四状态 en/zh、方向点亮、accent/muted、图标资源）。
 
 > 本节 22.9–22.11 与 §22.1–§22.8 同属 2026-12-27 工作树改动：**仅编译、未运行测试/未实机/未 commit**（lead 正在跑全量 fmt/check/clippy）；22.9–22.11 的新增单测只写未跑。状态见 status §2.13/§2.15。
@@ -1130,10 +1147,157 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 
 ### 24.3 树 / Manager / 标签实际显示
 
-- Sessions dock 与 Sessions Manager 的会话行改用 Host 投影 `row.icon_name`（未知/空值回退 `terminal`），不再固定画 terminal；选中/焦点着色规则不变；文件夹仍用 folder 图标。拖拽 pill 预览同步使用该会话图标。
+- Sessions dock 与 Sessions Manager 的会话行（及拖拽 pill）使用 `view/icons.rs::session_row_icon_name`：**预设/自定义图标优先**；仅空或 generic `terminal` 才按保存会话类型取图标（SSH=`terminal` / Telnet=`globe` / 串口=`connect`，D66 口径）；不再固定画 terminal，选中/焦点着色规则不变；文件夹仍用 folder 图标。
 - 主标签条与分屏叶标签条改用 `TabItem` / `SplitTab` 的 `icon_name`（从既有 Host 投影 `tabs[].icon_name` / 叶 `tabs[].icon_name` 透传，空/未知回退 `terminal`）；New Tab 仍显示 `plus`；SFTP 的 `upload` 等有效投影名按原样显示。图标尺寸沿用 14px（seed 编辑器网格 18px），host 未报值时回退。
 - `view/icons.rs::known_icon_name` 统一把 Host 图标名收敛到已嵌入资产，避免空值/旧投影触发 debug 断言。
 
 ### 24.4 未验证 / 边界
 
 - 用户明确**禁止编译、禁止测试**：本轮未运行编译、fmt/check/clippy、任何单测/合同测试、未实机、未截图、未 commit/push。只静态核对了 SVG XML 结构/数量与源码缺口；资产嵌入表、Host 索引映射、Session Editor 网格、树/Manager/Tab 渲染与测试预期均未编译验证。后续需按项目规则补编译、测试（含更新过的 index 4/16 与图标数量断言）、实机看图标辨识度/主题对比/选择器布局。
+
+---
+
+## 25. 2026-12-27 新连接能力工作面（D60–D67 代码已落地；编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），未实机/未验收）
+
+> 状态：本节按用户最新决定（D60–D67）记录设计口径；本轮代码已落地（`yshell-encoding`、`yshell-transport`、Host 目标路由/回退、GPUI 工具栏/连接层/串口高级区/SSH 算法区、SSH 算法策略、保存会话类型扩展及相关文档等），**编译与静态门禁已通过（2026-12-27）；测试暂未运行（按用户要求），未实机/未截图，未验收**，不写成已交付、已验收或已验证通过。临时设计稿 [tmp/design-new-page-powershell-telnet-serial.md](../../tmp/design-new-page-powershell-telnet-serial.md) 中“内置 PowerShell / 连接始终替换聚焦标签（已开始使用也替换）/ 只读历史段与冻结画面 / 工具栏在 workspace 标签条下方”等句已被用户后续决定覆盖；该文件为旧临时稿，已被本节与 [`yshell-current-status.md`](../product/yshell-current-status.md) §2.17、D60–D67 覆盖，不修改原稿，不作权威。§1–§24 中旧单输入 Quick Connect 卡片（历史 560px 形态）、`Ctrl+O`、Connect All、跨段模型等旧句与本节冲突时以本节为准；历史 Phase 记录保留。未验证范围见 [`gpui-migration-plan.md`](../migration/gpui-migration-plan.md) §8。
+
+### 25.1 平台默认本地 shell（D60）
+
+- 新页面、新标签、冷启动、新窗口始终先启动并显示**已运行的本地默认终端/shell**：Windows 使用系统默认本地终端/shell，macOS/Linux 使用平台默认终端/shell。
+- 标签初始标题为“新标签”。连接成功后标题改为目标连接的标题；用户重命名后以用户改名为准。
+- **不内置 PowerShell**：不发布、不打包 PowerShell。废除内置 PowerShell 7 LTS 的自包含随包，以及对应的许可证/第三方声明、完整性清单、启动检查、`-NoLogo -NoProfile -NoClear` 等全部内置做法。
+- 本地 shell 不做旧代码页转换。
+- 本地 shell 的启动失败/退出/子进程回收保持既有标签规则；不再以“内置 PowerShell 退出”作为设计前提。具体错误呈现以当前工作树代码为准，编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证。
+
+### 25.2 新页面、快速连接层与设置（D61）
+
+- 新页面/新标签/冷启动/新窗口都是本地默认 shell 页面。**快速连接不是标签类型**，是覆盖在该页本地默认 shell 上的**唯一层**（per-tab overlay，Host 投影，GPUI 渲染）；本地 shell 已在层下运行。
+- 层顶部直接选择协议：**SSH / Telnet / 串口**，下方显示对应协议字段（SSH 当前字段为 Host/Port/Username/Encoding，无认证字段；Telnet 主机/端口/编码/本地回显；串口端口/波特率/数据位/校验/停止位/流控/编码/本地回显/发送换行，校验当前支持范围 None/Odd/Even，Mark/Space 不提供；详见 §25.7–§25.9）。**不存在**额外的“切换快速连接/切换协议”概念，也没有其它独立连接面板。
+- Settings → General 增加“**新页面显示快速连接**”，默认开，Host 持久化，只影响之后创建的页面（已显示的页面不随设置变化）。Host 配置字段为 `new_page_quick_connect`（当前工作树已落地，默认 true），投影/持久化编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证。
+- 设置开启：新页面先显示连接层，底层本地默认 shell 已启动；设置关闭：新页面直接显示本地 shell，不显示连接层。
+- 关闭连接层只隐藏层：**不清屏、不重启本地 shell、不关闭标签**，立即露出本地 shell。连接层取消/关闭不结束底层本地 shell。
+- 入口统一为工具栏“新建连接”（§25.3）。**删除 `Ctrl+O` 与 File 菜单的 Quick Connect 入口**；旧单输入 Quick Connect 卡片（历史 560px 形态）不再作为设计依据。当前 GPUI 形态是本地 shell 之上的覆盖层/覆盖卡片：约 620px 宽、圆角、`overlay_bg`/边框/阴影 + 全窗遮罩，居中于 workspace（不是整页/全屏无卡片），关闭只隐藏；旧单输入卡片仅在 Host `quick_connect_fields` 为空时作为 legacy 兼容回退。
+- 快速连接默认使用 `SessionProfile.encoding` 的默认 UTF-8 和现代默认 SSH 算法（`SessionProfile.algorithms=None` 表示现代默认）；来源为已保存会话时按该会话配置（§25.7、§25.9）。SSH 快速连接表单只有 Host/Port/Username/Encoding，无认证字段。
+- 层内协议表单/焦点/键盘细节：见 §25.11；当前 GPUI 投影字段与布局已按工作树代码记录，编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证。
+
+### 25.3 连接工具栏（D61）
+
+- **位置**：主窗口**菜单栏下面、中央 workspace 顶部**，只占中间 workspace 列，**不横跨左右 Dock**；位于 workspace 列顶部、标签条之上，不是“在 workspace 标签条下方”。每个主窗口一条，作用于当前聚焦叶标签。
+- **五项固定顺序**：**新建连接、断开、重连、保存为会话、字符编码**。按钮固定占位、**不隐藏**（禁用也保留占位）；启用/禁用与连接状态由 Host 投影权威，GPUI 不乐观改状态。窄窗下五项仍可达（压缩间距/短文案等方案编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图确认，不能隐藏语义）。工具栏不塞 SFTP/分屏/查找等额外入口。
+- **新建连接**：打开 §25.2 连接层（可选 SSH/Telnet/串口）。聚焦标签可复用（未连接/本地默认 shell/已断开）时在原地本地 shell 上开层；不可复用或没有聚焦标签时，在当前窗口新开本地默认 shell 标签并聚焦，再开层（§25.4）。
+- **断开**：对活动且已连接的远端连接（SSH/Telnet/串口）或在线 SFTP 可用；本地 shell、连接中、认证中不可用；SSH/Telnet/串口断开回退本地 shell；SFTP 断开后保持 SFTP 诚实断开态、不回退本地 shell（§25.5）；不弹确认。
+- **重连**：只要当前标签有 retained target 就可用（不要求已断开）；按 §25.4 目标原则路由：可复用的聚焦标签（未连接/本地 shell/已断开标签，含已断开 SFTP）原地绑定；正常连接/连接中/认证中/在线 SFTP 按全局规则在当前窗口新开标签并聚焦后绑定；SFTP 重连成功后的视图为新连接终端（不再是 SFTP 视图）；正常连接/连接中不能用重连替代原连接（按原则新开标签）。无自动重连。
+- **保存为会话**：仅当前连接为手动创建/手动填写目标（非已保存会话打开）时可用；点击打开预填的**新建会话编辑器**，不直接落盘、不打断当前连接；保存后当前连接不改绑。连接前的“保存为会话”按钮在连接层面板内，打开同一编辑器（§25.9）。
+- **字符编码**：仅对活动且已连接的远端终端（SSH/Telnet/串口）可用；本地 shell、SFTP、回退本地 shell、连接中/认证中不可用。下拉显示当前编码；切换立即作用于后续字节，不重连、不清屏、不重解释已有输出；更新当前连接参数，供后续重连/手动保存使用；**不自动改写已有保存会话**。Host 调用/持久化边界已按工作树代码接入，编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证。
+- **旧入口移除**：`Ctrl+O` 与 File 菜单 Quick Connect 删除；旧 Quick Connect 菜单项/快捷键不显示；旧 `File→Quick Connect` 仅历史/作废，不作现行证据。Connect All 移除见 §25.9。当前 File 菜单保留 New Window / New Local Terminal（`Ctrl+Shift+T`）；New Local Terminal 当前代码为始终新开本地终端标签（不复用），待测试/实机验证（见 §25.10）。
+
+### 25.4 连接目标路由（D62）
+
+- 一个标签同时只有一个活动远程连接。所有连接入口——快速连接/连接层、会话树点击、会话编辑器连接（Save & Connect/Connect）、重连、打开 SFTP/保存会话、MCP 等——在提交时由 **Host** 决定目标并保留 target；GPUI 不在提交前自行决定或改投。
+- **可复用**：只有**未连接（含新页面/本地默认 shell）或已断开**的**聚焦标签**可复用。
+- **不复用**（在当前窗口新开标签并聚焦，再绑定新连接；原标签完全不动）：正常连接的 SSH/Telnet/串口、在线 SFTP、连接中、认证中。原连接正常时不能悄悄替换。
+- 没有聚焦标签：先创建新页面，再绑定新连接。
+- 新建标签/新窗口命令：先创建并聚焦目标标签/窗口，再绑定新连接；不允许先绑定再改目标。
+- 目标确定后焦点变化**不改投**；异步连接/认证/SFTP 打开等结果只回原定标签。
+- 连接成功后只替换可复用标签里的本地 shell；失败（含首次失败、认证失败/取消）留在或回到本地 shell，不留在死标签；新开标签失败也回到本地 shell。
+- 会话树点击、会话编辑器连接、MCP 等入口都遵守同一目标原则；具体调用命名/异步任务键已按工作树代码落地，编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证。
+
+### 25.5 断开回退、重连与标签表现（D62）
+
+- 已成功连接过的 SSH/Telnet/串口：主动断开、远端关闭、网络掉线、连接异常 → 回退到**新启动的本地默认 shell**，仍在同标签/同分屏位置。
+- 标签标题保持原标题；用户改过名用改名后的标题；**不靠标题变色**表达断开。用**断开角标 + 本地 shell 标记**表明已断开且当前落在本地 shell；该状态持续到标签关闭、重连成功或被新连接替换。
+- 终端中的断开文字使用**普通输出颜色**（不用红色），不弹状态栏提示；文字接在旧输出之后（§25.6）。
+- 保留上一次远端目标供“重连”；**不自动重连**。重连成功用远端连接替换当前本地 shell；正常连接/连接中不能原地被重连替代（按 §25.4 新开标签）。
+- 首次失败、认证失败/取消：留在或回到本地 shell，不留在死标签/失败页；新标签失败仍回到本地 shell。
+- SFTP 自身断线不回退本地 shell；在线 SFTP 上新连接 → 当前窗口新标签；已断开的 SFTP 标签可复用，新连接成功后该标签视图为新连接终端（不再是 SFTP）。
+- **SFTP 页工具栏（最终策略）**：在线 SFTP 标签“断开”可用（断开后保持 SFTP 诚实断开态、不回退本地 shell）；“重连”只要有 retained target 就可用，在线 SFTP 标签按 §25.4 全局规则在当前窗口新开标签并聚焦后重连；SFTP 重连成功后的视图按“连接动作成功显示新连接终端”（不再是 SFTP 视图）；“字符编码”仅 SSH/Telnet/串口终端可用，SFTP 不可用；“新建连接”按 §25.4，在线 SFTP 新开标签、原 SFTP 不动；已断开 SFTP 可复用（成功后视图为新连接终端）。以上为 lead 最终设计口径；代码现状已按此落地，编译与静态门禁已通过（2026-12-27），测试暂未运行、未实机验证。
+- 断开角标/本地 shell 标记的具体图形、字号、断开文字与原因字段已按当前工作树记录，编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图确认；不写未确认的具体英文句式/像素。
+
+### 25.6 旧输出缓冲与替换语义（D63）
+
+- 替换、重连、断开回退、失败回本地 shell 时：**不主动清空、不重置、不重建之前的输出缓冲区**。旧输出留在原终端 grid/scrollback，新输出接在后面。
+- 不采用“只读历史段 / 冻结画面 / 当前活动终端”分段模型；**不保证**后续窗口缩放、终端自身清屏、回滚上限裁剪后留下哪些具体内容；**不保证**保留全屏程序的最后画面。
+- 滚动、复制、查找沿用现有终端缓冲区正常行为；不做跨段模型，不做跨段全局行号。旧临时稿的“历史段/跨段全局行号/冻结画面”作废。
+- 编码切换不主动清屏、不重解释已有输出；只作用于后续字节。
+- 终端自身的 Clear/清屏、回滚裁剪、窗口 resize 仍按终端正常行为；不能宣传为“永不丢失”。
+
+### 25.7 统一字符编码（D64）
+
+- SSH/Telnet/串口共用统一编码层（`yshell-encoding` 已落地；编译与静态门禁已通过；测试暂未运行）；`SessionProfile.encoding` 默认 UTF-8。
+- 支持字符集目录：Unicode、GB18030/GBK、Big5、日文/韩文、ISO-8859、Windows 代码页及 OEM 代码页等；实际目录以运行时编码目录为准，不写死 UTF-8/GBK，不宣称未核实的具体数量/平台验证。
+- 流式解码：解码器状态跨读取块保留；多字节字符被拆在数据块之间也不能乱码/丢字。输出字节先解码为 Unicode，再交给终端解析器。
+- 输入、输入法提交/IME、粘贴文本、MCP 与同步输入等按当前编码编码发送（协同待验证）；不可编码字符**不发送**并给出明确提示。
+- 切换编码立即作用于后续字节；不重连、不清屏、不重解释已显示内容；可在新建连接、保存会话、会话编辑器以及工具栏中设置。
+- 本地 shell 不做旧代码页转换。
+- 编码切换更新当前连接参数，供重连/手动保存预填使用；不自动改写已有保存会话。Host 字段/调用/持久化已按工作树代码接入，编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证。
+
+### 25.8 Telnet 与串口（D64/D65）
+
+**Telnet**
+
+- 明确为明文 TCP；需要加密时使用 SSH。保存会话包含标题、主机、端口、字符编码、本地回显设置；密码在终端内交互输入，不保存密码。
+- 协议状态机：IAC 转义、选项协商、子协商、跨数据块续接状态；NAWS 窗口尺寸上报、终端类型上报。只接受实际支持的通用选项（如 BINARY/ECHO/SGA/TTYPE/NAWS），其余选项礼貌拒绝；协商字节不进入终端显示。
+- 回车、退格按 NVT 规则处理；发送按当前编码。
+- 本地回显三模式：自动、强制、关闭。自动按服务器是否协商回显决定；强制本地回显时键入字符在本地可见，退格同时擦除本地显示。
+- 连接失败/断开按 §25.4/§25.5。
+
+**串口**
+
+- Windows COM + Linux/macOS tty；端口枚举与刷新当前由快速连接层提供（编辑器中为手动端口输入，后续若补刷新再回填）；参数：端口、波特率、数据位、校验、停止位、流控。默认 115200、8 数据位、无校验、1 停止位、无流控；校验支持 None/Odd/Even；Mark/Space 不提供（旧配置中的 mark/space 仍可解析，但校验/连接/编辑器保存会拒绝）。
+- 回车发送序列可配置：CR、LF、CRLF；提供本地回显开关（设备不回显时也能看见输入）。
+- 高级操作区：GPUI 当前为连接工具栏正下方、workspace 标签条/分屏上方的独立 center strip（不是连接工具栏第六项），仅聚焦且已连接的串口可见；含 DTR/RTS、发送 Break、HEX 显示、HEX 发送（独立输入）、发送换行选择。HEX 显示记录 RX/TX 日志；HEX 发送使用 raw write + 发送换行；控件与普通终端内容流分开，不污染终端输出。`SerialProfile` 持久化 DTR/RTS/HEX display/两处换行（发送换行与 HEX 发送换行）/local_echo 等；Break 与 HEX 发送文本是即时操作不持久化。
+- 串口是原始字节流，经统一字符编码层交给终端解析器；窗口缩放不影响设备参数/连接。
+- 端口不存在、被占用、设备拔出明确报错；已连接后断开回退本地默认 shell，不自动重连；再次连接走上次目标（§25.4/§25.5）或打开已保存串口会话。
+- 真实 COM/tty 枚举、驱动与硬件行为待实机验证。
+
+### 25.9 保存会话、会话树、移除 Connect All、SSH 算法区（D66/D67）
+
+**保存会话**
+
+- 类型为 SSH、Telnet、串口（工作树 `SessionType`）；旧 SSH 会话配置兼容（缺类型按 SSH）。类型创建后固定，编辑已有会话不提供改类型；新会话创建时选择类型。
+- 会话树图标以**预设/自定义图标优先**；仅空或 generic `terminal` 才按保存会话类型取图标（SSH=`terminal` / Telnet=`globe` / 串口=`connect`），保证类型可区分（当前优先级见 `view/icons.rs::session_row_icon_name`，D66 口径）。
+- Telnet 保存标题、主机、端口、编码、本地回显；串口保存标题、端口、波特率/数据位/停止位/流控、编码、本地回显、回车发送序列；持久化高级设置 DTR/RTS/HEX display/发送换行/HEX 发送换行。Break 与 HEX 发送文本为即时操作不持久化；校验当前支持 None/Odd/Even。
+- 通用外观/日志等设置对三类连接都生效；当前 GPUI Session Editor 中 SSH 保留 **Authentication / Login Script / Proxy / Tunnels** 四个 SSH 专属分节；主机密钥策略不是编辑器状态（Host 保存时保持旧值/None），SFTP 不是当前编辑器分节；非 SSH（Telnet/串口）不显示 SSH 专属分节。
+- 当前 GPUI Session Editor 只有 General / Authentication / Login Script / Proxy / Tunnels / Appearance 六个分节；SSH 保留 Authentication / Login Script / Proxy / Tunnels 四个 SSH 专属分节（算法区位于 Authentication 内）；Telnet/串口只显示 General/Appearance 及对应协议字段；串口编辑器端口为手动文本输入。具体控件布局以当前工作树代码为准，编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证。
+- 快速连接里手动创建的 SSH/Telnet/串口连接支持两种另存：连接前点连接层面板“保存为会话”，连接后点工具栏“保存为会话”；都打开**预填的新建会话编辑器**，不直接落盘、不打断当前连接；保存后当前连接不改绑。
+- 已保存会话在会话编辑器中管理；连接入口走 §25.4。
+- **移除全部连接 / Connect All**：删除 Host 方法、菜单、会话树、Sessions Manager 入口；不做任何协议的一键批量连接，不留禁用占位或“即将支持”文案。旧 Stage A/E 的 Connect All 记录只是历史，不再作为现行功能/验收项。
+
+**SSH 算法区（仅 SSH，D67）**
+
+- 每个 SSH 连接/保存会话有 KEX、主机密钥、加密、MAC、压缩五类**有序允许列表**；每类可上移/下移调整优先级；界面只列**编译的 libssh2 实际支持**的算法（实际 55 项：KEX 12、HostKey 14、Cipher 15、MAC 11、Compression 3，其中 legacy 24；`ssh-dss` 不在目录，`rijndael-cbc@lysator.liu.se` 别名在目录内；`yshell-ssh/src/algorithms.rs` 已按当前编译构建核对）；算法区当前位于 Authentication 分节内且仅 SSH。
+- 默认只启用现代算法：KEX 八项（`curve25519-sha256`、`curve25519-sha256@libssh.org`、`ecdh-sha2-nistp256/384/521`、`diffie-hellman-group16-sha512`、`diffie-hellman-group14-sha256`、`diffie-hellman-group-exchange-sha256`）；主机密钥 Ed25519、ECDSA、RSA-SHA2（含对应证书）；加密 ChaCha20-Poly1305、AES-GCM、AES-CTR；MAC SHA-2 系列（含 ETM）；压缩 `none`。
+- 旧算法（目录内 legacy 24 项，如 `ssh-rsa`、CBC、Blowfish、RC4、CAST、3DES、HMAC-SHA1、HMAC-MD5 等；`ssh-dss` 不在目录）默认不启用，必须显式勾选并显示旧算法标记；具体可选名称以编译的 libssh2 实际支持为准。
+- 每类分别设置 libssh2 偏好；客户端→服务器与服务器→客户端使用同一允许集合。
+- 空列表、不受支持名称、客户端与服务器交集为空时报明确错误；不退回 libssh2 默认、不自动放宽到其它算法。
+- 已保存会话中不再受运行库支持的算法：连接前报出具体算法名，不静默删除/替换。
+- known_hosts 信任独立于算法允许列表；主机密钥算法允许列表只决定协商范围，不等于信任。
+- 公钥认证签名算法不在该五类传输算法列表中。
+- SSH 快速连接默认使用现代算法（已保存会话配置优先）；`SessionProfile.algorithms` 的 `None` 表示现代默认；算法默认/旧标记/错误文案/字段名及真实 SSH 夹具验证待测试/实机/截图回填；目录数量/名称已按当前编译构建核对。
+
+### 25.10 旧入口与作废口径清单（D61/D63/D66）
+
+- 删除：`Ctrl+O` Quick Connect、File 菜单 Quick Connect。
+- 当前 File 菜单保留 New Window / New Local Terminal（`Ctrl+Shift+T`，见 `crates/yshell-gpui/src/view/menu.rs`）；New Local Terminal 当前代码为始终新开本地终端标签（不复用；`LocalAttachMode::TerminalNew`），待测试/实机验证。旧 `File→Quick Connect` 仅历史/作废，不作现行证据。
+- 删除：Connect All 在菜单、会话树文件夹右键、Sessions Manager 与 Host 方法中的全部入口；不做任何一键批量连接。
+- 作废旧单输入 Quick Connect 卡片（历史 560px 形态）/File 菜单入口；当前 GPUI 为本地 shell 之上的覆盖卡片（约 620px、圆角、遮罩，见 §25.2），legacy 单输入只在 Host `quick_connect_fields` 为空时兼容。作废“连接始终替换聚焦标签（已开始使用的终端也替换，不新开标签）”，改按 §25.4。
+- 作废“只读历史段 / 冻结画面 / 保证保留全屏最后画面 / 跨段全局行号”，改按 §25.6。
+- 不复活 `docs-old/` 或 WinUI/Fluent 原型；旧 Phase/Stage 验收记录不得作为本轮证据。
+
+### 25.11 键盘、焦点、窄窗、i18n、可访问性
+
+- **连接层可见时**：键盘/焦点归连接层（协议选择、对应字段、保存/连接/取消等）；其余命令不落到下方终端，`Ctrl+Q` 按既有全局规则。Esc/关闭只隐藏层，不清屏、不重启、不关闭标签。协议切换/Tab 顺序/字段焦点为设计/修复要求，当前细节编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证，不写成已实现。
+- **工具栏**：五项按钮固定顺序、固定占位不隐藏；禁用按钮可读、无 hover/action，tooltip/aria 说明具体禁用原因（如本地 shell 不适用、连接中）；窄窗下五项保持可达；键盘 Tab/方向键/Enter 访问每个按钮与编码下拉当前项为设计要求。当前 GPUI 有工具栏 ChromeStop 停靠点，但完整键盘可达性/焦点顺序/快捷键及窄窗方案编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），仍待实机/截图验证；不写成已实现。
+- **编码下拉**：触发框显示当前项，展开列出运行库编码目录并在当前项有选中态（沿用既有下拉的 `accent_soft`/勾选/语义，见 [`gpui-design-language.md`](gpui-design-language.md) §20）；只读 Host 投影，选择发 Host 调用不乐观；禁用时保留当前项占位但不可展开/不可改；键盘可达性与实际编码目录待验证。
+- **断开标记**：断开角标 + 本地 shell 标记；不用标题变色、不用红色断字、不弹状态栏提示；状态不只靠颜色表达。
+- **文案**：简体中文、直接、简洁、说人话；禁用原因用短句；不写营销语或长说明；新词条必须入 i18n 表（en-US 保留原 msgid 或对应词条），不新增未入库硬编码；协议名/算法名等保留原文。实际词条覆盖待测试/实机验证，不写成全部完成。
+- **可访问性**：新按钮/下拉/协议表单/角标/本地 shell 标记/断开状态均应有 Role/aria/键盘可达与 tooltip（设计要求，当前待测试/实机验证）；不新增未验证的 UIA 承诺，按既有 a11y 规则实现并列入验收。
+- **待测试/实机验证项（不写成已实现/已验证）**：MCP 授权/接管键盘可达、同步输入与统一编码的协同、Session Editor 各控件键盘可达性、串口编辑器端口枚举/刷新（当前在快速连接层提供，编辑器为手动输入）；New Tab 本地 shell 数据流已按代码接入，待测试/实机验证。
+- **窄窗/DPI/多屏**：工具栏五项与连接层协议表单在窄窗下仍可操作、不溢出遮挡；具体尺寸/断点/实机结果编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），待实机/截图验证；不写未核实像素/截图。
+- 工具栏只这五项，不新增 SFTP/分屏/查找入口；分屏时作用对象是当前聚焦叶标签。
+
+### 25.12 测试 / 实机 / 截图待验证项（编译与静态门禁已通过；不写已交付）
+
+- Host 投影字段/启用条件与调用边界、连接层覆盖卡片/legacy 单输入、串口高级区位置与持久化/即时操作区分、编码目录与切换调用、SSH 算法目录/默认集合（实际 55 项：KEX 12、HostKey 14、Cipher 15、MAC 11、Compression 3，legacy 24；`ssh-dss` 不在目录，`rijndael-cbc@lysator.liu.se` 别名在目录内；`None`=现代默认）、断开角标/本地 shell 标记/断开文案、工具栏窄窗压缩方案、a11y 角色/快捷键；SFTP 工具栏最终策略（在线断开、重连有 retained target、在线标签新开标签重连、成功后显示新连接终端、编码不可用）按代码现状已核对（`protocol_connect.rs::reconnect_target_on_tab` 不再进入 SFTP 视图），待测试/实机验证。
+- 待测试/实机验证（不写成已实现/已验证）：Session Editor 控件键盘可达性、MCP 授权/接管键盘可达、MCP/键盘/同步输入与统一编码协同、串口编辑器端口枚举/刷新（当前在快速连接层提供，编辑器为手动输入）、i18n 新词条实际覆盖等待测试/实机验证；New Tab 本地 shell 数据流已按代码接入，待测试/实机验证。
+- 打包产物无 PowerShell 资源的实际清点；编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求）；单元/合同测试→基本功能测试→实机/截图待执行，清单见 [`gpui-migration-plan.md`](../migration/gpui-migration-plan.md) §8。当前状态：**代码已落地，编译与静态门禁已通过（2026-12-27），测试暂未运行（按用户要求），未实机/未验收；不写已验证通过/已交付/已验收**。

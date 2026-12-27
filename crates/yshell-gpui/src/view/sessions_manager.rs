@@ -1,8 +1,8 @@
 //! In-shell **Sessions Manager** modal (Stage A / task-39).
 //!
 //! A 960×680 card over a scrim listing the Host's saved-session tree with a
-//! live search field, per-session connection status, row selection/activation
-//! and a Host-authoritative **Connect All** action. It replaces the Slint
+//! live search field, per-session connection status and row
+//! selection/activation. It replaces the Slint
 //! standalone `SessionManagerWindow` tool window with an in-shell modal built
 //! from the v2 [`Theme`] tokens (same vocabulary as Find / Settings / Session
 //! Editor).
@@ -17,14 +17,8 @@
 //! * Per-session status comes from `ShellState.sessions_manager` (wire
 //!   `saved_session_status_rows`, Host `SavedSessionStatusRow`): `idle` /
 //!   `connecting` / `connected` / `failed` / `needs-auth` / `disconnected`,
-//!   derived by the Host from the real runtime state of open tabs (or an
-//!   honest Connect All start failure). Nothing is fabricated in the view.
-//! * `connect_all_summary_text` is the Host's live outcome line for the last
-//!   Connect All batch, re-derived on every projection from the status rows
-//!   (`connected` / `connecting` / `failed` / `needs authentication` /
-//!   `disconnected` / `not connected` counts plus failing names/reasons); the
-//!   manager prints it verbatim and also shows a local timeout notice if the
-//!   Host never answers within [`CONNECT_ALL_TIMEOUT`].
+//!   derived by the Host from the real runtime state of open tabs. Nothing is
+//!   fabricated in the view.
 //! * Visibility is Shell-local (`open`; the Host has no manager-visible flag,
 //!   like Find). Every other modal (Host-driven editors/managers, Settings,
 //!   auth, close-tab confirm, quick connect) closes the manager in
@@ -40,7 +34,7 @@
 //! | New Session / New Folder | `start_new_saved_session_editor([])` / local prompt (manager closes) |
 //! | click row | `select_saved_session_by_id([id])` / `toggle_saved_folder([id])` |
 //! | double-click / Enter on a row | `activate_saved_session_tree_node([id])` |
-//! | Connect / Connect All | `activate_saved_session_tree_node([id])` / `connect_all_saved_sessions([])` |
+//! | Connect | `activate_saved_session_tree_node([id])` |
 //! | Edit | `load_selected_saved_session_into_editor([])` (manager closes; Host projects the editor) |
 //! | Duplicate | `duplicate_selected_saved_session([])` (manager stays; Host selects the copy) |
 //! | Delete | local destructive confirm → `delete_selected_saved_session([])` (red button only) |
@@ -79,8 +73,8 @@
 //!   connects (Host selects + opens it in a tab) and the manager closes.
 //! * Tab / Shift+Tab walk every rendered, enabled stop in visual order:
 //!   search → clear × (when non-empty) → New Session → New Folder → row list
-//!   → Connect → Connect All → Close (wrap; disabled/hidden stops are
-//!   skipped). Space / Enter activate the focused button; in the
+//!   → Connect → Close (wrap; disabled/hidden stops are skipped). Space /
+//!   Enter activate the focused button; in the
 //!   delete-confirmation card Tab cycles Cancel ↔ Delete and Enter / Space
 //!   activate the focused button (default Cancel never deletes).
 //! * Esc closes the manager; a left click on the scrim closes it; clicks
@@ -120,11 +114,6 @@ pub(crate) const MANAGER_CARD_WIDTH: f32 = 880.0;
 /// Card height in logical pixels; clamps to the window. The native Sessions
 /// Manager window is exactly this size (full-bleed).
 pub(crate) const MANAGER_CARD_HEIGHT: f32 = 620.0;
-/// How long a `connect_all_saved_sessions` Host call may stay in flight
-/// before the local pending guard clears with an honest notice.
-pub const CONNECT_ALL_TIMEOUT: Duration = Duration::from_secs(6);
-/// Localized timeout notice (English source; `manager_tr` localizes it).
-pub const CONNECT_ALL_TIMEOUT_MESSAGE: &str = "Connect All did not complete. Try again.";
 /// How long a Duplicate / Delete Host call may stay in flight before the
 /// local pending guard clears with an honest notice.
 pub const SESSION_ACTION_TIMEOUT: Duration = Duration::from_secs(6);
@@ -143,7 +132,6 @@ fn manager_tr(en: &'static str) -> &'static str {
         "Sessions Manager..." => "会话管理器…",
         "No saved sessions yet." => "还没有保存的会话。",
         "↑/↓ select · Enter connect · Esc close" => "↑/↓ 选择 · Enter 连接 · Esc 关闭",
-        "Connect All did not complete. Try again." => "全部连接未完成，请重试。",
         "No sessions match the search." => "没有匹配搜索的已保存会话。",
         "Up/Down select · Enter connect · Tab search/list · Esc close" => {
             "↑/↓ 选择 · Enter 连接 · Tab 切换搜索/列表 · Esc 关闭"
@@ -195,22 +183,15 @@ fn sessions_count_badge(detail: &str) -> String {
 // Host-projected view model
 // ---------------------------------------------------------------------------
 
-/// Host-projected Sessions Manager data: saved-session count, live
-/// per-saved-session status rows and the last Connect All outcome summary.
+/// Host-projected Sessions Manager data: saved-session count and live
+/// per-saved-session status rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionsManagerView {
     /// `saved_session_count`: total saved sessions in the Host config tree.
     pub saved_session_count: i32,
     /// `saved_session_status_rows`: one row per saved profile, in saved
-    /// profile order (live runtime status / honest Connect All failure).
+    /// profile order (live runtime status).
     pub status_rows: Vec<SavedSessionStatusRow>,
-    /// `connect_all_summary_text`: Host-composed outcome of the last Connect
-    /// All batch; empty before any batch has run.
-    pub connect_all_summary_text: String,
-    /// `connect_all_sequence`: monotonic Host Connect All batch counter
-    /// (`0` before any batch). The pending guard resolves when it advances,
-    /// even if a repeated batch produces the identical summary text.
-    pub connect_all_sequence: i32,
 }
 
 impl SessionsManagerView {
@@ -219,8 +200,6 @@ impl SessionsManagerView {
         Self {
             saved_session_count: projection.saved_session_count,
             status_rows: projection.saved_session_status_rows.clone(),
-            connect_all_summary_text: projection.connect_all_summary_text.clone(),
-            connect_all_sequence: projection.connect_all_sequence,
         }
     }
 
@@ -245,9 +224,8 @@ pub fn session_status_label(state_text: &str) -> &'static str {
     }
 }
 
-/// Localized fixed failure reasons from the Host's session status rows and
-/// Connect All summary. Unknown error detail (OS / protocol text) stays
-/// verbatim in both languages.
+/// Localized fixed failure reasons from the Host's session status rows.
+/// Unknown error detail (OS / protocol text) stays verbatim in both languages.
 #[must_use]
 pub fn session_error_display(reason: &str) -> String {
     let trimmed = reason.trim();
@@ -264,142 +242,6 @@ pub fn session_error_display(reason: &str) -> String {
         _ => None,
     };
     key.map_or_else(|| trimmed.to_owned(), |key| i18n::t(key).to_owned())
-}
-
-/// Localize the Connect All scope label embedded in the Host summary.
-fn connect_all_scope_display(scope: &str) -> String {
-    let scope = scope.trim();
-    if let Some(query) = scope
-        .strip_prefix("saved sessions matching `")
-        .and_then(|rest| rest.strip_suffix('`'))
-    {
-        return format!("匹配 `{query}` 的已保存会话");
-    }
-    if let Some(folder) = scope
-        .strip_prefix("saved sessions in folder `")
-        .and_then(|rest| rest.strip_suffix('`'))
-    {
-        return format!("文件夹 `{folder}` 中的已保存会话");
-    }
-    if scope == "all saved sessions" {
-        return "全部已保存会话".to_owned();
-    }
-    scope.to_owned()
-}
-
-/// Extract the numeric prefix of one `"{n} <label>"` summary bucket.
-fn connect_all_count<'a>(part: &'a str, suffix: &str) -> Option<&'a str> {
-    part.strip_suffix(suffix)
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Localized presentation of the Host-composed Connect All live summary.
-///
-/// Host sentence:
-/// `Connect All ({scope}): {connected} connected, {connecting} connecting,
-/// {failed} failed, {needs_auth} needs authentication, {disconnected}
-/// disconnected, {idle} not connected of {total} saved session(s). Failed:
-/// {name} ({reason}); ...`
-///
-/// The structured counters and the fixed failure reasons are translated; names
-/// and unknown raw error detail stay verbatim. Any unrecognised shape keeps the
-/// Host text unchanged instead of guessing.
-#[must_use]
-pub fn connect_all_summary_display(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || i18n::is_english() {
-        return trimmed.to_owned();
-    }
-    let Some(rest) = trimmed.strip_prefix("Connect All (") else {
-        return trimmed.to_owned();
-    };
-    let Some((scope, rest)) = rest.split_once("): ") else {
-        return trimmed.to_owned();
-    };
-    let (counts_part, details_part) = match rest.split_once(" Failed: ") {
-        Some((counts, details)) => (
-            counts.trim().strip_suffix('.').unwrap_or(counts.trim()),
-            Some(details.trim().strip_suffix('.').unwrap_or(details.trim())),
-        ),
-        None => (rest.trim().strip_suffix('.').unwrap_or(rest.trim()), None),
-    };
-    let parts: Vec<&str> = counts_part.split(", ").collect();
-    if parts.len() != 6 {
-        return trimmed.to_owned();
-    }
-    let Some(connected) = connect_all_count(parts[0], " connected") else {
-        return trimmed.to_owned();
-    };
-    let Some(connecting) = connect_all_count(parts[1], " connecting") else {
-        return trimmed.to_owned();
-    };
-    let Some(failed) = connect_all_count(parts[2], " failed") else {
-        return trimmed.to_owned();
-    };
-    let Some(needs_auth) = connect_all_count(parts[3], " needs authentication") else {
-        return trimmed.to_owned();
-    };
-    let Some(disconnected) = connect_all_count(parts[4], " disconnected") else {
-        return trimmed.to_owned();
-    };
-    let Some(tail) = parts[5].strip_suffix(" saved session(s)") else {
-        return trimmed.to_owned();
-    };
-    let Some((idle, total)) = tail.split_once(" not connected of ") else {
-        return trimmed.to_owned();
-    };
-    let idle = idle.trim();
-    let total = total.trim();
-    if idle.is_empty()
-        || !idle.bytes().all(|b| b.is_ascii_digit())
-        || total.is_empty()
-        || !total.bytes().all(|b| b.is_ascii_digit())
-    {
-        return trimmed.to_owned();
-    }
-    let scope = connect_all_scope_display(scope);
-    let mut out = format!(
-        "全部连接（{scope}）：{connected} 个已连接，{connecting} 个连接中，{failed} 个失败，{needs_auth} 个需要认证，{disconnected} 个已断开，{idle} 个未连接，共 {total} 个已保存会话。"
-    );
-    if let Some(details) = details_part {
-        if !details.is_empty() {
-            let details = details
-                .split("; ")
-                .map(|entry| {
-                    let entry = entry.trim();
-                    // Only rewrite the fixed Host reasons; names and raw
-                    // error detail (which may itself contain parentheses) stay
-                    // verbatim.
-                    for (reason, key) in [
-                        (
-                            "requires interactive authentication",
-                            "requires interactive authentication",
-                        ),
-                        ("connection failed", "connection failed"),
-                        (
-                            "host key confirmation is required",
-                            "host key confirmation is required",
-                        ),
-                        ("connection did not start", "connection did not start"),
-                        (
-                            "interactive authentication required",
-                            "requires interactive authentication",
-                        ),
-                    ] {
-                        let suffix = format!(" ({reason})");
-                        if let Some(name) = entry.strip_suffix(&suffix) {
-                            return format!("{name}（{}）", i18n::t(key));
-                        }
-                    }
-                    entry.to_owned()
-                })
-                .collect::<Vec<_>>()
-                .join("；");
-            out.push_str(&format!(" 失败：{details}。"));
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -436,17 +278,6 @@ pub fn sessions_manager_insert_text(query: &mut String, caret: &mut Caret, text:
 /// character before the caret.
 pub fn sessions_manager_backspace_at(query: &mut String, caret: &mut Caret) -> bool {
     text_edit::backspace(query, caret)
-}
-
-/// Number of session rows in the visible tree (`kind == "session"`).
-pub fn visible_session_count(tree: &[SessionTreeRow]) -> usize {
-    tree.iter().filter(|row| row.is_session()).count()
-}
-
-/// Whether Connect All may dispatch: at least one visible session row and no
-/// in-flight Connect All request.
-pub fn can_connect_all(tree: &[SessionTreeRow], pending: bool) -> bool {
-    !pending && visible_session_count(tree) > 0
 }
 
 /// The session the Connect / Enter action would target: the Host-selected
@@ -653,11 +484,6 @@ pub fn sessions_manager_search_action(query: &str) -> ShellAction {
     )
 }
 
-/// Host-authoritative Connect All: `connect_all_saved_sessions([])`.
-pub fn sessions_manager_connect_all_action() -> ShellAction {
-    manager_ui_call("connect_all_saved_sessions", vec![])
-}
-
 /// Select a row (folder or session): `select_saved_session_by_id([id])`.
 pub fn sessions_manager_select_action(id: &str) -> ShellAction {
     ShellAction::SelectSavedSession { id: id.to_owned() }
@@ -747,7 +573,6 @@ pub enum SessionsManagerFocus {
     NewFolder,
     /// Footer buttons.
     Connect,
-    ConnectAll,
     Close,
 }
 
@@ -771,19 +596,16 @@ pub struct SessionsManagerTabScope {
     pub list: bool,
     /// Connect is enabled (a cursor target exists, no pending call).
     pub connect: bool,
-    /// Connect All is enabled.
-    pub connect_all: bool,
 }
 
 /// Tab order of every manager stop before optional/disabled filtering.
-pub const SESSIONS_MANAGER_TAB_ORDER: [SessionsManagerFocus; 8] = [
+pub const SESSIONS_MANAGER_TAB_ORDER: [SessionsManagerFocus; 7] = [
     SessionsManagerFocus::Search,
     SessionsManagerFocus::ClearSearch,
     SessionsManagerFocus::NewSession,
     SessionsManagerFocus::NewFolder,
     SessionsManagerFocus::List,
     SessionsManagerFocus::Connect,
-    SessionsManagerFocus::ConnectAll,
     SessionsManagerFocus::Close,
 ];
 
@@ -800,7 +622,6 @@ pub fn sessions_manager_tab_stops(scope: SessionsManagerTabScope) -> Vec<Session
             SessionsManagerFocus::ClearSearch => scope.clear_search,
             SessionsManagerFocus::List => scope.list,
             SessionsManagerFocus::Connect => scope.connect,
-            SessionsManagerFocus::ConnectAll => scope.connect_all,
         })
         .collect()
 }
@@ -842,14 +663,6 @@ pub enum DeleteConfirmFocus {
     #[default]
     Cancel,
     Delete,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConnectAllPending {
-    before_sequence: i32,
-    before_summary: String,
-    before_status: String,
-    sent_at: Instant,
 }
 
 /// Which in-flight session action the local pending guard is tracking.
@@ -948,9 +761,9 @@ struct PendingSessionAction {
 }
 
 /// Shell-local state of the Sessions Manager: visibility, search buffer with
-/// echo guard, keyboard focus/cursor, Connect All / session-action pending
-/// guards, the local delete confirmation and timeout notice. Rows / selection
-/// / statuses / summary stay Host-projected.
+/// echo guard, keyboard focus/cursor, session-action pending guard, the local
+/// delete confirmation and timeout notice. Rows / selection / statuses stay
+/// Host-projected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionsManagerState {
     /// Dialog visibility (Host has no manager-visible flag; local like Find).
@@ -971,8 +784,6 @@ pub struct SessionsManagerState {
     pub delete_focus: DeleteConfirmFocus,
     /// Local row cursor over the visible `session_tree` rows.
     pub cursor: Option<usize>,
-    /// In-flight Connect All request (double-dispatch guard + timeout anchor).
-    connect_all_pending: Option<ConnectAllPending>,
     /// Local destructive confirmation for deleting the Host-selected saved
     /// session. `Some` while the confirmation card owns the manager.
     pub confirm_delete: Option<ConfirmDeleteSession>,
@@ -994,7 +805,7 @@ pub struct SessionsManagerState {
     pub row_menu_close_serial: u64,
     /// Serial whose detached `CLOSE_MS` cleanup timer is already armed.
     pub row_menu_fade_armed: u64,
-    /// Local transient notice (Connect All / session-action timeout, stale
+    /// Local transient notice (session-action timeout, stale
     /// delete confirmation).
     pub notice: Option<String>,
     /// Row-list scroll handle + one-shot reveal of a Host-selected row. Kept
@@ -1073,7 +884,6 @@ impl Default for SessionsManagerState {
             focus: SessionsManagerFocus::Search,
             delete_focus: DeleteConfirmFocus::Cancel,
             cursor: None,
-            connect_all_pending: None,
             confirm_delete: None,
             confirm_delete_folder: None,
             pending_action: None,
@@ -1139,7 +949,6 @@ impl SessionsManagerState {
                 .filter(|row| row.selected)
                 .map(|row| row.id.clone()),
         );
-        self.connect_all_pending = None;
         self.confirm_delete = None;
         self.confirm_delete_folder = None;
         self.pending_action = None;
@@ -1154,7 +963,6 @@ impl SessionsManagerState {
         self.open = false;
         self.pending_query = None;
         self.notice = None;
-        self.connect_all_pending = None;
         self.confirm_delete = None;
         self.confirm_delete_folder = None;
         self.pending_action = None;
@@ -1179,29 +987,6 @@ impl SessionsManagerState {
     #[allow(dead_code)]
     pub fn pending_query(&self) -> Option<&str> {
         self.pending_query.as_deref()
-    }
-
-    /// Record a Connect All dispatch: the pending guard resolves when the
-    /// Host's summary/status changes or after [`CONNECT_ALL_TIMEOUT`].
-    pub fn begin_connect_all(
-        &mut self,
-        before_sequence: i32,
-        before_summary: &str,
-        before_status: &str,
-        now: Instant,
-    ) {
-        self.connect_all_pending = Some(ConnectAllPending {
-            before_sequence,
-            before_summary: before_summary.to_owned(),
-            before_status: before_status.to_owned(),
-            sent_at: now,
-        });
-        self.notice = None;
-    }
-
-    /// A Connect All request is in flight.
-    pub fn connect_all_pending(&self) -> bool {
-        self.connect_all_pending.is_some()
     }
 
     /// A Duplicate / Delete Host call is in flight.
@@ -1312,11 +1097,11 @@ impl SessionsManagerState {
     ///   another Sessions surface) is adopted into the buffer.
     /// * The row cursor is clamped whenever the visible tree shrinks, and
     ///   reset to the initial cursor when the Host query actually changed.
-    /// * Connect All pending resolves on a changed summary/status or timeout
-    ///   (the timeout leaves an honest localized notice).
+    /// * The saved-session view parameter is kept for signature compatibility
+    ///   with the manager callers; the manager no longer batches connections.
     pub fn sync(
         &mut self,
-        view: &SessionsManagerView,
+        _view: &SessionsManagerView,
         host_query: &str,
         status_text: &str,
         tree: &[SessionTreeRow],
@@ -1337,18 +1122,6 @@ impl SessionsManagerState {
                 self.confirm_delete_folder = None;
                 self.rename = None;
                 self.notice = Some(manager_tr(SESSION_ACTION_TIMEOUT_MESSAGE).to_owned());
-            }
-        }
-        if let Some(pending) = self.connect_all_pending.clone() {
-            let elapsed = now.saturating_duration_since(pending.sent_at);
-            if view.connect_all_sequence != pending.before_sequence
-                || view.connect_all_summary_text != pending.before_summary
-                || status_text != pending.before_status
-            {
-                self.connect_all_pending = None;
-            } else if elapsed >= CONNECT_ALL_TIMEOUT {
-                self.connect_all_pending = None;
-                self.notice = Some(manager_tr(CONNECT_ALL_TIMEOUT_MESSAGE).to_owned());
             }
         }
         // A context menu only survives while its target row still exists and
@@ -1710,7 +1483,6 @@ impl ShellView {
             SessionsManagerFocus::NewSession => self.sessions_manager_new_session(window, cx),
             SessionsManagerFocus::NewFolder => self.sessions_manager_new_folder(window, cx),
             SessionsManagerFocus::Connect => self.sessions_manager_connect_target(window, cx),
-            SessionsManagerFocus::ConnectAll => self.sessions_manager_connect_all(window, cx),
             SessionsManagerFocus::Close => self.close_sessions_manager(cx),
         }
     }
@@ -1735,19 +1507,6 @@ impl ShellView {
         };
         self.dispatch(sessions_manager_activate_action(&id), window, cx);
         self.close_sessions_manager(cx);
-    }
-
-    /// Connect All: dispatch the Host-authoritative batch. The pending guard
-    /// lives in `ShellView::dispatch` so menu and modal share the same gate.
-    fn sessions_manager_connect_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !can_connect_all(
-            &self.state.session_tree,
-            self.sessions_manager.connect_all_pending(),
-        ) {
-            return;
-        }
-        self.dispatch(sessions_manager_connect_all_action(), window, cx);
-        cx.notify();
     }
 
     /// Close the manager and ask the Host for the New Folder editor
@@ -1830,9 +1589,7 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sessions_manager.connect_all_pending()
-            || self.sessions_manager.action_pending()
-            || !self.sessions_manager_menu_targets_session(id)
+        if self.sessions_manager.action_pending() || !self.sessions_manager_menu_targets_session(id)
         {
             return;
         }
@@ -1849,9 +1606,7 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sessions_manager.connect_all_pending()
-            || self.sessions_manager.action_pending()
-            || !self.sessions_manager_menu_targets_session(id)
+        if self.sessions_manager.action_pending() || !self.sessions_manager_menu_targets_session(id)
         {
             return;
         }
@@ -1872,9 +1627,7 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sessions_manager.connect_all_pending()
-            || self.sessions_manager.action_pending()
-            || !self.sessions_manager_menu_targets_session(id)
+        if self.sessions_manager.action_pending() || !self.sessions_manager_menu_targets_session(id)
         {
             return;
         }
@@ -1890,7 +1643,7 @@ impl ShellView {
     /// Row-menu Rename: target the right-clicked row and start the existing
     /// local inline-rename draft (committed only by Enter, never optimistically).
     fn sessions_manager_menu_rename(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.sessions_manager.action_pending() || self.sessions_manager.connect_all_pending() {
+        if self.sessions_manager.action_pending() {
             return;
         }
         self.sessions_manager.close_row_menu();
@@ -1908,9 +1661,7 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sessions_manager.connect_all_pending()
-            || self.sessions_manager.action_pending()
-            || !self.sessions_manager_menu_targets_session(id)
+        if self.sessions_manager.action_pending() || !self.sessions_manager_menu_targets_session(id)
         {
             return;
         }
@@ -1940,9 +1691,7 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sessions_manager.connect_all_pending()
-            || self.sessions_manager.action_pending()
-            || !self.sessions_manager_menu_targets_session(id)
+        if self.sessions_manager.action_pending() || !self.sessions_manager_menu_targets_session(id)
         {
             return;
         }
@@ -1964,9 +1713,7 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sessions_manager.connect_all_pending()
-            || self.sessions_manager.action_pending()
-            || !self.sessions_manager_menu_targets_session(id)
+        if self.sessions_manager.action_pending() || !self.sessions_manager_menu_targets_session(id)
         {
             return;
         }
@@ -2047,7 +1794,7 @@ impl ShellView {
         folder_name: &str,
         cx: &mut Context<Self>,
     ) {
-        if self.sessions_manager.connect_all_pending() || self.sessions_manager.action_pending() {
+        if self.sessions_manager.action_pending() {
             return;
         }
         if folder_id == "saved-sessions" {
@@ -2147,7 +1894,7 @@ impl ShellView {
     /// folder (footer `Rename` or F2). Local only: the draft is seeded from the
     /// Host-projected label and nothing is changed until Enter commits.
     fn sessions_manager_start_rename(&mut self, cx: &mut Context<Self>) {
-        if self.sessions_manager.action_pending() || self.sessions_manager.connect_all_pending() {
+        if self.sessions_manager.action_pending() {
             return;
         }
         match renameable_row(&self.state.session_tree, self.sessions_manager.cursor) {
@@ -2554,12 +2301,10 @@ impl ShellView {
 
         // Which optional/disabled manager stops Tab may land on right now.
         let tree = self.state().session_tree.clone();
-        let pending = self.sessions_manager.connect_all_pending();
         let scope = SessionsManagerTabScope {
             clear_search: !self.sessions_manager.query.is_empty(),
             list: !tree.is_empty(),
-            connect: target_session_id(&tree, self.sessions_manager.cursor).is_some() && !pending,
-            connect_all: can_connect_all(&tree, pending),
+            connect: target_session_id(&tree, self.sessions_manager.cursor).is_some(),
         };
 
         match keystroke.key.as_str() {
@@ -2899,11 +2644,9 @@ impl ShellView {
         let query = self.sessions_manager.query.clone();
         let cursor = self.sessions_manager.cursor;
         let focus = self.sessions_manager.focus;
-        let pending = self.sessions_manager.connect_all_pending();
         let notice = self.sessions_manager.notice.clone();
         let target_id = target_session_id(&tree, cursor);
-        let connect_all_enabled = can_connect_all(&tree, pending);
-        let connect_enabled = target_id.is_some() && !pending;
+        let connect_enabled = target_id.is_some();
         // Destructive delete confirmation owns the overlay: render only its
         // card until Cancel/Esc or the Host answer clears it.
         if let Some(confirm) = self.sessions_manager.confirm_delete.clone() {
@@ -3226,7 +2969,7 @@ impl ShellView {
             for (index, row) in tree.iter().enumerate() {
                 let depth = row.indent_depth();
                 let indent = session_tree::indent(depth);
-                let session_icon = icons::known_icon_name(&row.icon_name, "terminal");
+                let session_icon = icons::session_row_icon_name(&row.icon_name, &row.session_type);
                 let label = if row.label.is_empty() {
                     row.id.clone()
                 } else {
@@ -3579,8 +3322,7 @@ impl ShellView {
             }
         }
 
-        // --- Summary / notice -------------------------------------------------
-        let summary = connect_all_summary_display(&view.connect_all_summary_text);
+        // --- Notice -----------------------------------------------------------
         let mut summary_row = div()
             .id("sessions-manager-summary")
             .flex()
@@ -3609,23 +3351,6 @@ impl ShellView {
                             .text_color(theme.critical)
                             .child(SharedString::from(notice.clone().unwrap_or_default())),
                     ),
-            );
-        }
-        if pending {
-            summary_row = summary_row.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.accent)
-                    .child(manager_tr("Connecting…")),
-            );
-        } else if !summary.is_empty() {
-            summary_row = summary_row.child(
-                div()
-                    .w_full()
-                    .whitespace_normal()
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .child(SharedString::from(summary)),
             );
         }
         let hint = div()
@@ -3660,16 +3385,6 @@ impl ShellView {
                         theme,
                         cx,
                         |this, window, cx| this.sessions_manager_connect_target(window, cx),
-                    ))
-                    .child(manager_button(
-                        "sessions-manager-connect-all",
-                        "Connect All",
-                        true,
-                        connect_all_enabled,
-                        connect_all_enabled && focus == SessionsManagerFocus::ConnectAll,
-                        theme,
-                        cx,
-                        |this, window, cx| this.sessions_manager_connect_all(window, cx),
                     )),
             )
             .child(manager_button(
@@ -3751,7 +3466,6 @@ impl ShellView {
                 if !reduce_motion {
                     root = root.child(self.sessions_manager_row_menu(
                         closing,
-                        pending,
                         action_pending,
                         theme,
                         reduce_motion,
@@ -3764,7 +3478,6 @@ impl ShellView {
                 let menu_scrim = manager_menu_scrim(menu, cx);
                 let menu_card = self.sessions_manager_row_menu(
                     menu,
-                    pending,
                     action_pending,
                     theme,
                     reduce_motion,
@@ -3808,7 +3521,6 @@ impl ShellView {
             if !reduce_motion {
                 root = root.child(self.sessions_manager_row_menu(
                     closing,
-                    pending,
                     action_pending,
                     theme,
                     reduce_motion,
@@ -3821,7 +3533,6 @@ impl ShellView {
             let menu_scrim = manager_menu_scrim(menu, cx);
             let menu_card = self.sessions_manager_row_menu(
                 menu,
-                pending,
                 action_pending,
                 theme,
                 reduce_motion,
@@ -3845,7 +3556,6 @@ impl ShellView {
     fn sessions_manager_row_menu(
         &self,
         menu: &SessionsManagerRowMenu,
-        pending: bool,
         action_pending: bool,
         theme: &Theme,
         reduce_motion: bool,
@@ -3886,7 +3596,7 @@ impl ShellView {
             .shadow_lg();
         match &menu.kind {
             SessionsManagerRowMenuKind::Session { id, label } => {
-                let ready = !pending && !action_pending;
+                let ready = !action_pending;
                 let (c_id, o_id, e_id, r_id, d_id, s_id, x_id) = (
                     id.clone(),
                     id.clone(),
@@ -3983,7 +3693,7 @@ impl ShellView {
             }
             SessionsManagerRowMenuKind::Folder { id, label } => {
                 let is_root = id == "saved-sessions";
-                let ready = !pending && !action_pending;
+                let ready = !action_pending;
                 let (ns_id, nf_id, rn_id, del_id, def_id) =
                     (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
                 let (nf_label, del_label) = (label.clone(), label.clone());
@@ -4367,8 +4077,8 @@ fn manager_icon_button(
     accessibility::with_tooltip(button, SharedString::from(manager_tr(aria)), theme)
 }
 
-/// Modal button. Primary = accent fill (Connect All); secondary = neutral
-/// control. Disabled buttons are dimmed, show a not-allowed cursor and have no
+/// Modal button. Primary = accent fill; secondary = neutral control. Disabled
+/// buttons are dimmed, show a not-allowed cursor and have no
 /// click handler (so no Host call can fire).
 fn manager_button(
     id: &'static str,
@@ -4495,6 +4205,7 @@ mod tests {
             expanded: kind == "folder",
             selected,
             icon_name: String::new(),
+            session_type: String::new(),
         }
     }
 
@@ -4528,8 +4239,6 @@ mod tests {
                     error_text: "requires interactive authentication".to_owned(),
                 },
             ],
-            connect_all_summary_text: "Connect All (all saved sessions): 1 connected, 0 connecting, 1 failed, 0 needs authentication, 0 disconnected, 1 not connected of 3 saved session(s). Failed: Cache (requires interactive authentication).".to_owned(),
-            connect_all_sequence: 1,
             ..ShellProjection::default()
         }
     }
@@ -4549,8 +4258,6 @@ mod tests {
                     error_text: String::new(),
                 },
             ],
-            connect_all_summary_text: "before".to_owned(),
-            connect_all_sequence: 7,
         }
     }
 
@@ -4560,7 +4267,6 @@ mod tests {
     fn from_projection_maps_sessions_manager_fields() {
         let view = SessionsManagerView::from_projection(&projection_with_manager());
         assert_eq!(view.saved_session_count, 3);
-        assert_eq!(view.connect_all_sequence, 1);
         assert_eq!(view.status_rows.len(), 3);
         assert_eq!(
             view.status_for("saved-prod-db")
@@ -4573,9 +4279,6 @@ mod tests {
             Some("requires interactive authentication")
         );
         assert_eq!(view.status_for("missing"), None);
-        assert!(view
-            .connect_all_summary_text
-            .contains("1 connected, 0 connecting, 1 failed, 0 needs authentication, 0 disconnected, 1 not connected of 3 saved session(s)"));
     }
 
     #[test]
@@ -4583,9 +4286,7 @@ mod tests {
         let view = SessionsManagerView::from_projection(&ShellProjection::default());
         assert_eq!(view, SessionsManagerView::default());
         assert_eq!(view.saved_session_count, 0);
-        assert_eq!(view.connect_all_sequence, 0);
         assert!(view.status_rows.is_empty());
-        assert!(view.connect_all_summary_text.is_empty());
     }
 
     // ---- localized status labels ------------------------------------------
@@ -4627,21 +4328,6 @@ mod tests {
         // Empty tree / out-of-range cursor = no target.
         assert_eq!(target_session_id(&[], Some(0)), None);
         assert_eq!(target_session_id(&folder_selected, Some(99)), None);
-    }
-
-    #[test]
-    fn connect_all_requires_visible_sessions_and_no_pending_call() {
-        let tree = sample_tree();
-        assert!(can_connect_all(&tree, false));
-        assert!(!can_connect_all(&tree, true));
-        // Only folders visible (e.g. unmatched search) => nothing to connect.
-        let folders_only = vec![
-            tree_row("folder", 0, "Saved Sessions", "saved-sessions", false),
-            tree_row("folder", 1, "Prod", "folder-prod", false),
-        ];
-        assert!(!can_connect_all(&folders_only, false));
-        assert!(!can_connect_all(&[], false));
-        assert_eq!(visible_session_count(&tree), 3);
     }
 
     #[test]
@@ -4713,13 +4399,6 @@ mod tests {
                 args: vec![HostArg::Str(String::new())],
             }
         );
-        assert_eq!(
-            sessions_manager_connect_all_action(),
-            ShellAction::HostUiCall {
-                method: "connect_all_saved_sessions",
-                args: vec![],
-            }
-        );
         // Existing Host methods; no new protocol surface for row actions.
         assert_eq!(
             sessions_manager_select_action("saved-one"),
@@ -4740,7 +4419,7 @@ mod tests {
             }
         );
         // The row actions reuse the existing action→Host-call mapping (the
-        // search / Connect All `HostUiCall`s are built directly above).
+        // search `HostUiCall`s are built directly above).
         let calls: Vec<(&'static str, Vec<String>)> = [
             sessions_manager_select_action("saved-one"),
             sessions_manager_activate_action("saved-one"),
@@ -4778,16 +4457,13 @@ mod tests {
         assert_eq!(state.cursor, Some(3));
         assert_eq!(state.focus, SessionsManagerFocus::Search);
         assert!(!state.is_query_pending());
-        assert!(!state.connect_all_pending());
 
         state.focus = SessionsManagerFocus::List;
         state.begin_submit("prod x");
-        state.begin_connect_all(1, "old", "old status", Instant::now());
         state.notice = Some("stale".to_owned());
         state.close();
         assert!(!state.open);
         assert!(!state.is_query_pending());
-        assert!(!state.connect_all_pending());
         assert_eq!(state.notice, None);
 
         // A fresh open re-seeds from the Host query again.
@@ -4860,101 +4536,6 @@ mod tests {
         assert_eq!(state.cursor, Some(1));
         state.sync(&view, "", "status", &[], now);
         assert_eq!(state.cursor, None);
-    }
-
-    // ---- connect-all pending guard -------------------------------------------
-
-    #[test]
-    fn connect_all_pending_resolves_on_a_new_host_summary_or_status() {
-        let tree = sample_tree();
-        let now = Instant::now();
-        let mut state = SessionsManagerState::default();
-        state.open_seeded("", &tree);
-        state.begin_connect_all(7, "before", "old status", now);
-        assert!(state.connect_all_pending());
-
-        // Intermediate projection that didn't process the call yet: still pending.
-        let view = view_with_status();
-        state.sync(
-            &view,
-            "",
-            "old status",
-            &tree,
-            now + Duration::from_millis(500),
-        );
-        assert!(state.connect_all_pending());
-        assert_eq!(state.notice, None);
-
-        // Host summary changed: the batch was processed, clear pending.
-        state.sync(
-            &view,
-            "",
-            "Connect All (all saved sessions): 1 connected, 1 connecting, 0 failed, 0 needs authentication, 0 disconnected, 1 not connected of 2 saved session(s).",
-            &tree,
-            now + Duration::from_millis(800),
-        );
-        assert!(!state.connect_all_pending());
-        assert_eq!(state.notice, None);
-    }
-
-    #[test]
-    fn connect_all_pending_times_out_with_an_honest_notice() {
-        let tree = sample_tree();
-        let now = Instant::now();
-        let mut state = SessionsManagerState::default();
-        state.open_seeded("", &tree);
-        state.begin_connect_all(7, "before", "old status", now);
-        let view = view_with_status();
-
-        // Still pending just before the timeout.
-        state.sync(
-            &view,
-            "",
-            "old status",
-            &tree,
-            now + CONNECT_ALL_TIMEOUT - Duration::from_millis(1),
-        );
-        assert!(state.connect_all_pending());
-        assert_eq!(state.notice, None);
-
-        // At the timeout the pending guard clears and a localized notice shows.
-        state.sync(&view, "", "old status", &tree, now + CONNECT_ALL_TIMEOUT);
-        assert!(!state.connect_all_pending());
-        assert_eq!(
-            state.notice.as_deref(),
-            Some("全部连接未完成，请重试。"),
-            "timeout notice must be the localized honest message"
-        );
-
-        // A successful dispatch clears the stale timeout notice.
-        state.begin_connect_all(7, "before", "old status", now + CONNECT_ALL_TIMEOUT);
-        assert_eq!(state.notice, None);
-    }
-
-    #[test]
-    fn connect_all_pending_resolves_when_only_the_host_sequence_advances() {
-        // A repeated batch can yield the exact same summary + status text
-        // (e.g. all sessions already open and connected). The Host's monotonic batch counter
-        // still advances, so the guard resolves without a false timeout notice.
-        let repeated = "Connect All (all saved sessions): 3 connected, 0 connecting, 0 failed, 0 needs authentication, 0 disconnected, 0 not connected of 3 saved session(s).";
-        let tree = sample_tree();
-        let now = Instant::now();
-        let mut state = SessionsManagerState::default();
-        state.open_seeded("", &tree);
-        let mut view = view_with_status();
-        view.connect_all_summary_text = repeated.to_owned();
-        view.connect_all_sequence = 7;
-        state.begin_connect_all(7, repeated, repeated, now);
-
-        // Same sequence/text projection (the batch has not been processed yet).
-        state.sync(&view, "", repeated, &tree, now + Duration::from_millis(300));
-        assert!(state.connect_all_pending());
-
-        // Sequence advanced even though text is identical: resolved, no notice.
-        view.connect_all_sequence = 8;
-        state.sync(&view, "", repeated, &tree, now + Duration::from_millis(600));
-        assert!(!state.connect_all_pending());
-        assert_eq!(state.notice, None);
     }
 
     // ---- Stage D / S6: session parity actions ------------------------------
@@ -5434,8 +5015,6 @@ mod text_edit_model_tests {
         SessionsManagerView {
             saved_session_count: 0,
             status_rows: Vec::new(),
-            connect_all_summary_text: String::new(),
-            connect_all_sequence: 0,
         }
     }
 
@@ -5545,7 +5124,6 @@ mod text_edit_model_tests {
             clear_search: true,
             list: true,
             connect: true,
-            connect_all: true,
         }
     }
 
@@ -5567,7 +5145,7 @@ mod text_edit_model_tests {
         );
         assert_eq!(
             sessions_manager_tab_step(SessionsManagerFocus::Search, false, scope),
-            SessionsManagerFocus::ConnectAll
+            SessionsManagerFocus::Close
         );
     }
 
@@ -5584,8 +5162,8 @@ mod text_edit_model_tests {
                 SessionsManagerFocus::Close,
             ]
         );
-        // From New Folder, forward skips disabled List / Connect / Connect All
-        // and lands on Close; backward from Search wraps to Close.
+        // From New Folder, forward skips disabled List / Connect and lands on
+        // Close; backward from Search wraps to Close.
         assert_eq!(
             sessions_manager_tab_step(SessionsManagerFocus::NewFolder, true, scope),
             SessionsManagerFocus::Close
@@ -5595,12 +5173,11 @@ mod text_edit_model_tests {
             SessionsManagerFocus::Close
         );
         // With a non-empty list + a cursor target, List and Connect appear in
-        // visual order; Connect All stays skipped while disabled.
+        // visual order.
         let partial = SessionsManagerTabScope {
             clear_search: true,
             list: true,
             connect: true,
-            connect_all: false,
         };
         assert_eq!(
             sessions_manager_tab_stops(partial),
@@ -5963,6 +5540,7 @@ mod text_edit_model_tests {
             expanded: true,
             selected,
             icon_name: String::new(),
+            session_type: String::new(),
         }
     }
 
@@ -5976,6 +5554,7 @@ mod text_edit_model_tests {
             expanded: false,
             selected,
             icon_name: String::new(),
+            session_type: String::new(),
         }
     }
 
@@ -6148,34 +5727,8 @@ mod i18n_audit_tests {
     use crate::view::language::Language;
 
     #[test]
-    fn host_connect_all_summary_localizes_counts_scope_and_fixed_reasons() {
+    fn host_session_status_errors_localize_known_reasons_and_keep_raw_detail() {
         set_active_language(Language::ZhCn);
-        let all = "Connect All (all saved sessions): 1 connected, 0 connecting, 1 failed, 1 needs authentication, 0 disconnected, 1 not connected of 4 saved session(s). Failed: Cache (requires interactive authentication); Prod (host key confirmation is required).";
-        assert_eq!(
-            connect_all_summary_display(all),
-            "全部连接（全部已保存会话）：1 个已连接，0 个连接中，1 个失败，1 个需要认证，0 个已断开，1 个未连接，共 4 个已保存会话。 失败：Cache（需要交互式认证）；Prod（需要确认主机密钥）。"
-        );
-        assert_eq!(
-            connect_all_summary_display(
-                "Connect All (saved sessions matching `prod`): 2 connected, 0 connecting, 0 failed, 0 needs authentication, 0 disconnected, 0 not connected of 2 saved session(s)."
-            ),
-            "全部连接（匹配 `prod` 的已保存会话）：2 个已连接，0 个连接中，0 个失败，0 个需要认证，0 个已断开，0 个未连接，共 2 个已保存会话。"
-        );
-        assert_eq!(
-            connect_all_summary_display(
-                "Connect All (saved sessions in folder `Prod`): 1 connected, 0 connecting, 1 failed, 0 needs authentication, 0 disconnected, 0 not connected of 2 saved session(s). Failed: Cache (connection did not start)."
-            ),
-            "全部连接（文件夹 `Prod` 中的已保存会话）：1 个已连接，0 个连接中，1 个失败，0 个需要认证，0 个已断开，0 个未连接，共 2 个已保存会话。 失败：Cache（连接未启动）。"
-        );
-        // Unknown shapes and raw details stay verbatim.
-        assert_eq!(
-            connect_all_summary_display("future Host wording"),
-            "future Host wording"
-        );
-        // Raw error detail containing parentheses is never mis-split.
-        let raw_detail = "Connect All (all saved sessions): 0 connected, 0 connecting, 1 failed, 0 needs authentication, 0 disconnected, 0 not connected of 1 saved session(s). Failed: Cache (Connection refused (os error 10061)).";
-        assert!(connect_all_summary_display(raw_detail)
-            .contains("失败：Cache (Connection refused (os error 10061))。"));
         assert_eq!(session_error_display("TCP refused"), "TCP refused");
         assert_eq!(
             session_error_display("interactive authentication required"),
@@ -6183,7 +5736,6 @@ mod i18n_audit_tests {
         );
 
         set_active_language(Language::EnUs);
-        assert_eq!(connect_all_summary_display(all), all);
         assert_eq!(
             session_error_display("connection failed"),
             "connection failed"

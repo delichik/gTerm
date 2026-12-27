@@ -1,13 +1,22 @@
 //! Session editor draft state: field updates, section selection, folder choice
 //! and persistence.
 
-use crate::{error::AppError, error::AppResult, session_runtime::SessionSource};
+use crate::{
+    error::AppError,
+    error::AppResult,
+    session_runtime::{SessionRuntime, SessionSource},
+};
 use yshell_config::{
-    AuthMethod as ConfigAuthMethod, FolderProfile, LoggingProfile, LoginScriptProfile, LoginStep,
-    LoginStepAction, ProxyProfile, ResolvedSessionProfile, SessionProfile, TerminalProfile,
-    ThemeCatalog, TunnelForward, TunnelForwardKind, TunnelProfile, LOGIN_STEP_MAX_WAIT_MILLIS,
+    AuthMethod as ConfigAuthMethod, Encoding, FolderProfile, LoggingProfile, LoginScriptProfile,
+    LoginStep, LoginStepAction, ProxyProfile, QuickConnectTarget, ResolvedSessionProfile,
+    SerialFlowControl, SerialNewline, SerialParity, SerialProfile, SerialStopBits, SessionProfile,
+    SessionType, TelnetLocalEcho, TelnetProfile, TerminalProfile, ThemeCatalog, TunnelForward,
+    TunnelForwardKind, TunnelProfile, LOGIN_STEP_MAX_WAIT_MILLIS,
 };
 use yshell_core::SessionState;
+use yshell_ssh::{
+    supported_algorithm_catalog, SshAlgorithmCatalog, SshAlgorithmCategory, SshAlgorithmPolicy,
+};
 
 use super::panels::{
     SETTINGS_SCROLLBACK_LINES_MAX, SETTINGS_SCROLLBACK_LINES_MIN,
@@ -26,7 +35,11 @@ use super::theme::{
 use super::*;
 
 impl AppRuntime {
-    pub fn start_new_saved_session_editor(&mut self) -> AppProjection {
+    /// Resets draft/modal state for a brand-new session editor.
+    ///
+    /// The caller commits `editor_baseline` only after every protocol prefill
+    /// has been applied, so a prefilled editor opens clean (not dirty).
+    fn begin_new_session_editor_draft(&mut self) {
         self.editor = SessionEditorDraft::default();
         self.new_folder_name.clear();
         self.editor_discard_dialog_visible = false;
@@ -35,6 +48,10 @@ impl AppRuntime {
         self.editor_auth_test_status = EditorAuthTestStatus::Hint;
         self.editor_clear_sub_dialogs();
         self.editor_set_theme_baseline(None);
+    }
+
+    pub fn start_new_saved_session_editor(&mut self) -> AppProjection {
+        self.begin_new_session_editor_draft();
         self.editor_baseline = Some(self.editor.clone());
         self.set_status_kind(
             "editor-started",
@@ -43,6 +60,127 @@ impl AppRuntime {
             String::new(),
         );
         self.projection()
+    }
+
+    /// Opens the new-session editor prefilled from an unsaved `SessionProfile`
+    /// template, routed by `prefill.session_type`.
+    ///
+    /// Only the draft/modal state changes: nothing is written to config, the
+    /// active tab and live connections are untouched, and Cancel/discard
+    /// leaves nothing behind. The template id is ignored; saving assigns a
+    /// fresh id. `name` falls back to the host/serial port when empty, and the
+    /// SSH algorithm policy uses the modern defaults when absent.
+    pub fn open_new_session_editor_prefilled(&mut self, prefill: &SessionProfile) -> AppProjection {
+        self.begin_new_session_editor_draft();
+        self.editor.session_type = prefill.session_type;
+        self.editor.encoding = prefill.encoding;
+        match prefill.session_type {
+            SessionType::Ssh => {
+                self.editor.name = if prefill.name.trim().is_empty() {
+                    prefill.host.clone()
+                } else {
+                    prefill.name.clone()
+                };
+                self.editor.host = prefill.host.clone();
+                self.editor.port_text = prefill.port.to_string();
+                self.editor.username = prefill.username.clone().unwrap_or_default();
+                self.editor.ssh_algorithms = prefill.effective_algorithms();
+            }
+            SessionType::Telnet => {
+                self.editor.name = if prefill.name.trim().is_empty() {
+                    prefill.host.clone()
+                } else {
+                    prefill.name.clone()
+                };
+                self.editor.telnet_host = prefill.host.clone();
+                self.editor.telnet_port_text = prefill.port.to_string();
+                self.editor.telnet = prefill.effective_telnet();
+            }
+            SessionType::Serial => {
+                let serial = prefill.effective_serial();
+                let fallback = if serial.port.trim().is_empty() {
+                    "Serial".to_owned()
+                } else {
+                    serial.port.trim().to_owned()
+                };
+                self.editor.name = if prefill.name.trim().is_empty() {
+                    fallback
+                } else {
+                    prefill.name.clone()
+                };
+                self.editor.serial = serial;
+            }
+        }
+        self.editor_baseline = Some(self.editor.clone());
+        let title = self.editor.name.clone();
+        self.set_status_kind(
+            "editor-prefilled",
+            "Review the connection details before saving.".to_owned(),
+            title,
+            String::new(),
+        );
+        self.projection()
+    }
+
+    /// Opens the new-session editor prefilled from a manual SSH Quick Connect
+    /// target (Host toolbar "save current manual connection").
+    ///
+    /// This only prepares a draft: it writes no config, does not touch the live
+    /// connection, and Cancel/discard leaves nothing behind. A `None` algorithm
+    /// policy means the modern defaults; a new SSH session saves that policy
+    /// explicitly.
+    pub fn open_new_session_editor_prefilled_ssh(
+        &mut self,
+        target: &QuickConnectTarget,
+        encoding: Encoding,
+        algorithms: Option<SshAlgorithmPolicy>,
+    ) -> AppProjection {
+        let mut prefill = target.clone().into_session_profile("");
+        prefill.encoding = encoding;
+        prefill.algorithms = algorithms;
+        self.open_new_session_editor_prefilled(&prefill)
+    }
+
+    /// Host toolbar entry: opens the prefilled new-session editor for the
+    /// current manual SSH target with UTF-8 and the modern default algorithms.
+    /// Nothing is persisted until the user saves the editor.
+    pub fn open_new_session_editor_from_quick_connect(
+        &mut self,
+        target: &QuickConnectTarget,
+    ) -> AppProjection {
+        self.open_new_session_editor_prefilled_ssh(target, Encoding::default(), None)
+    }
+
+    /// Opens the new-session editor prefilled for a Telnet target. Only the
+    /// draft/modal state changes; nothing is saved or connected.
+    pub fn open_new_session_editor_prefilled_telnet(
+        &mut self,
+        host: &str,
+        port: u16,
+        encoding: Encoding,
+        local_echo: TelnetLocalEcho,
+    ) -> AppProjection {
+        let mut prefill = SessionProfile::new_telnet("", host, host, port);
+        prefill.encoding = encoding;
+        prefill.telnet = Some(TelnetProfile { local_echo });
+        self.open_new_session_editor_prefilled(&prefill)
+    }
+
+    /// Opens the new-session editor prefilled for a serial-port target. Only
+    /// the draft/modal state changes; nothing is saved or connected.
+    pub fn open_new_session_editor_prefilled_serial(
+        &mut self,
+        profile: SerialProfile,
+        encoding: Encoding,
+    ) -> AppProjection {
+        let title = if profile.port.trim().is_empty() {
+            "Serial".to_owned()
+        } else {
+            profile.port.trim().to_owned()
+        };
+        let mut prefill = SessionProfile::new_serial("", title, profile);
+        prefill.encoding = encoding;
+        self.open_new_session_editor_prefilled(&prefill)
     }
 
     /// Tunnels dock panel `+`: load the selected saved session into the editor,
@@ -253,13 +391,584 @@ impl AppRuntime {
     }
 
     pub fn update_editor_host(&mut self, value: &str) -> AppProjection {
-        self.editor.host = value.to_owned();
+        match self.editor.session_type {
+            SessionType::Ssh => self.editor.host = value.to_owned(),
+            SessionType::Telnet => self.editor.telnet_host = value.to_owned(),
+            SessionType::Serial => self.editor.serial.port = value.to_owned(),
+        }
         self.projection()
     }
 
     pub fn update_editor_port(&mut self, value: &str) -> AppProjection {
-        self.editor.port_text = value.to_owned();
+        match self.editor.session_type {
+            SessionType::Ssh => self.editor.port_text = value.to_owned(),
+            SessionType::Telnet => self.editor.telnet_port_text = value.to_owned(),
+            SessionType::Serial => {}
+        }
         self.projection()
+    }
+
+    // --- Session type / encoding -------------------------------------------
+
+    /// Switches a new-session draft to another protocol. Existing saved
+    /// sessions keep their fixed type and reject a different one.
+    pub fn set_editor_session_type(
+        &mut self,
+        session_type: SessionType,
+    ) -> AppResult<AppProjection> {
+        if self.editor_session_type_locked() && self.editor.session_type != session_type {
+            return Err(AppError::new(format!(
+                "session type is fixed once saved: this session is {} and cannot be changed to {}",
+                self.editor.session_type, session_type
+            )));
+        }
+        self.editor.session_type = session_type;
+        Ok(self.projection())
+    }
+
+    /// Stable-id variant of [`Self::set_editor_session_type`] (`ssh` /
+    /// `telnet` / `serial`).
+    pub fn set_editor_session_type_id(&mut self, id: &str) -> AppResult<AppProjection> {
+        let session_type = match id.trim().to_ascii_lowercase().as_str() {
+            "ssh" => SessionType::Ssh,
+            "telnet" => SessionType::Telnet,
+            "serial" => SessionType::Serial,
+            other => {
+                return Err(AppError::new(format!(
+                    "unknown session type `{other}` (expected ssh, telnet, or serial)"
+                )));
+            }
+        };
+        self.set_editor_session_type(session_type)
+    }
+
+    /// Index into [`SESSION_EDITOR_TYPE_ORDER`] (`0` SSH, `1` Telnet,
+    /// `2` serial).
+    pub fn select_editor_session_type_index(&mut self, index: i32) -> AppResult<AppProjection> {
+        let session_type = option_at(&SESSION_EDITOR_TYPE_ORDER, index)
+            .ok_or_else(|| AppError::new("session type index is out of range"))?;
+        self.set_editor_session_type(session_type)
+    }
+
+    pub(crate) fn editor_session_type_id(&self) -> &'static str {
+        self.editor.session_type.as_str()
+    }
+
+    pub(crate) fn editor_session_type_index(&self) -> i32 {
+        option_index(&SESSION_EDITOR_TYPE_ORDER, &self.editor.session_type)
+    }
+
+    /// `true` when the draft edits an existing saved session (type is fixed).
+    pub(crate) fn editor_session_type_locked(&self) -> bool {
+        self.editor.target_session_id.is_some()
+    }
+
+    pub(crate) fn editor_session_type_options(&self) -> Vec<EditorSessionTypeOptionData> {
+        SESSION_EDITOR_TYPE_ORDER
+            .iter()
+            .map(|session_type| EditorSessionTypeOptionData {
+                id: session_type.as_str().to_owned(),
+                label: session_type_label(*session_type).to_owned(),
+            })
+            .collect()
+    }
+
+    /// Character encoding currently selected in the draft.
+    pub(crate) fn editor_encoding_id(&self) -> &'static str {
+        self.editor.encoding.id()
+    }
+
+    pub(crate) fn editor_encoding_index(&self) -> i32 {
+        option_index(Encoding::ALL, &self.editor.encoding)
+    }
+
+    pub(crate) fn editor_encoding_options(&self) -> Vec<EditorEncodingOptionData> {
+        Encoding::ALL
+            .iter()
+            .map(|encoding| EditorEncodingOptionData {
+                id: encoding.id().to_owned(),
+                label: encoding.label().to_owned(),
+                group: encoding.group().label().to_owned(),
+            })
+            .collect()
+    }
+
+    /// Index into `Encoding::ALL` (same order as the projected options).
+    pub fn select_editor_encoding_index(&mut self, index: i32) -> AppProjection {
+        if let Some(encoding) = usize::try_from(index)
+            .ok()
+            .and_then(|index| Encoding::ALL.get(index))
+            .copied()
+        {
+            self.editor.encoding = encoding;
+        }
+        self.projection()
+    }
+
+    pub fn set_editor_encoding(&mut self, encoding: Encoding) -> AppProjection {
+        self.editor.encoding = encoding;
+        self.projection()
+    }
+
+    /// Stable-id variant (accepts the same ids/aliases as
+    /// `Encoding::from_id`); unknown values are rejected, never coerced.
+    pub fn set_editor_encoding_id(&mut self, id: &str) -> AppResult<AppProjection> {
+        let encoding = Encoding::from_id(id)
+            .ok_or_else(|| AppError::new(format!("unknown character encoding `{id}`")))?;
+        self.editor.encoding = encoding;
+        Ok(self.projection())
+    }
+
+    // --- Telnet fields -----------------------------------------------------
+
+    pub fn update_editor_telnet_host(&mut self, value: &str) -> AppProjection {
+        self.editor.telnet_host = value.to_owned();
+        self.projection()
+    }
+
+    pub fn update_editor_telnet_port(&mut self, value: &str) -> AppProjection {
+        self.editor.telnet_port_text = value.to_owned();
+        self.projection()
+    }
+
+    pub fn set_editor_telnet_local_echo(&mut self, local_echo: TelnetLocalEcho) -> AppProjection {
+        self.editor.telnet.local_echo = local_echo;
+        self.projection()
+    }
+
+    pub fn set_editor_telnet_local_echo_id(&mut self, id: &str) -> AppResult<AppProjection> {
+        let normalized = id.trim().to_ascii_lowercase().replace('-', "_");
+        let local_echo = match normalized.as_str() {
+            "auto" => TelnetLocalEcho::Auto,
+            "force_local" => TelnetLocalEcho::ForceLocal,
+            "disabled" | "none" | "off" => TelnetLocalEcho::Disabled,
+            other => {
+                return Err(AppError::new(format!(
+                    "unknown Telnet local echo mode `{other}` (expected auto, force_local, or disabled)"
+                )));
+            }
+        };
+        self.editor.telnet.local_echo = local_echo;
+        Ok(self.projection())
+    }
+
+    /// Index into [`TELNET_LOCAL_ECHO_ORDER`] (`0` auto, `1` force local,
+    /// `2` disabled).
+    pub fn select_editor_telnet_local_echo_index(&mut self, index: i32) -> AppProjection {
+        if let Some(local_echo) = option_at(&TELNET_LOCAL_ECHO_ORDER, index) {
+            self.editor.telnet.local_echo = local_echo;
+        }
+        self.projection()
+    }
+
+    pub(crate) fn editor_telnet_local_echo_index(&self) -> i32 {
+        option_index(&TELNET_LOCAL_ECHO_ORDER, &self.editor.telnet.local_echo)
+    }
+
+    // --- Serial fields -----------------------------------------------------
+
+    pub fn update_editor_serial_port(&mut self, value: &str) -> AppProjection {
+        self.editor.serial.port = value.to_owned();
+        self.projection()
+    }
+
+    pub fn set_editor_serial_port(&mut self, port: &str) -> AppProjection {
+        self.editor.serial.port = port.to_owned();
+        self.projection()
+    }
+
+    /// Parses whole-number text into `SerialProfile.baud_rate`. A zero rate is
+    /// kept in the draft and rejected when saving.
+    pub fn update_editor_serial_baud_rate(&mut self, value: &str) -> AppResult<AppProjection> {
+        let baud_rate = value
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| AppError::new("editor serial baud rate must be a valid whole number"))?;
+        self.editor.serial.baud_rate = baud_rate;
+        Ok(self.projection())
+    }
+
+    pub fn set_editor_serial_baud_rate(&mut self, baud_rate: u32) -> AppProjection {
+        self.editor.serial.baud_rate = baud_rate;
+        self.projection()
+    }
+
+    /// Parses whole-number text into `SerialProfile.data_bits`. Out-of-range
+    /// values stay in the draft and are rejected when saving.
+    pub fn update_editor_serial_data_bits(&mut self, value: &str) -> AppResult<AppProjection> {
+        let data_bits = value.trim().parse::<u8>().map_err(|_| {
+            AppError::new("editor serial data bits must be a whole number between 0 and 255")
+        })?;
+        self.editor.serial.data_bits = data_bits;
+        Ok(self.projection())
+    }
+
+    pub fn set_editor_serial_data_bits(&mut self, data_bits: u8) -> AppProjection {
+        self.editor.serial.data_bits = data_bits;
+        self.projection()
+    }
+
+    pub fn set_editor_serial_parity(&mut self, parity: SerialParity) -> AppProjection {
+        if matches!(parity, SerialParity::Mark | SerialParity::Space) {
+            // Mark/Space parity is not supported by the serial transport; do
+            // not stage it in the draft.
+            self.set_status_kind(
+                "editor-serial-parity-unsupported",
+                format!(
+                    "Serial parity `{}` is not supported; choose none, odd, or even.",
+                    serial_parity_label(parity)
+                ),
+                serial_parity_label(parity).to_owned(),
+                String::new(),
+            );
+            return self.projection();
+        }
+        self.editor.serial.parity = parity;
+        self.projection()
+    }
+
+    pub fn set_editor_serial_parity_id(&mut self, id: &str) -> AppResult<AppProjection> {
+        let normalized = id.trim().to_ascii_lowercase();
+        let parity = match normalized.as_str() {
+            "none" => SerialParity::None,
+            "odd" => SerialParity::Odd,
+            "even" => SerialParity::Even,
+            "mark" | "space" => {
+                return Err(AppError::new(format!(
+                    "serial parity `{normalized}` is not supported (expected none, odd, or even)"
+                )));
+            }
+            other => {
+                return Err(AppError::new(format!(
+                    "unknown serial parity `{other}` (expected none, odd, or even)"
+                )));
+            }
+        };
+        self.editor.serial.parity = parity;
+        Ok(self.projection())
+    }
+
+    /// Index into [`SERIAL_PARITY_ORDER`] (`none`, `odd`, `even`).
+    pub fn select_editor_serial_parity_index(&mut self, index: i32) -> AppProjection {
+        if let Some(parity) = option_at(&SERIAL_PARITY_ORDER, index) {
+            self.editor.serial.parity = parity;
+        }
+        self.projection()
+    }
+
+    pub(crate) fn editor_serial_parity_index(&self) -> i32 {
+        option_index(&SERIAL_PARITY_ORDER, &self.editor.serial.parity)
+    }
+
+    pub fn set_editor_serial_stop_bits(&mut self, stop_bits: SerialStopBits) -> AppProjection {
+        self.editor.serial.stop_bits = stop_bits;
+        self.projection()
+    }
+
+    pub fn set_editor_serial_stop_bits_id(&mut self, id: &str) -> AppResult<AppProjection> {
+        let stop_bits = match id.trim().to_ascii_lowercase().as_str() {
+            "one" => SerialStopBits::One,
+            "two" => SerialStopBits::Two,
+            other => {
+                return Err(AppError::new(format!(
+                    "unknown serial stop bits `{other}` (expected one or two)"
+                )));
+            }
+        };
+        self.editor.serial.stop_bits = stop_bits;
+        Ok(self.projection())
+    }
+
+    /// Index into [`SERIAL_STOP_BITS_ORDER`] (`one`, `two`).
+    pub fn select_editor_serial_stop_bits_index(&mut self, index: i32) -> AppProjection {
+        if let Some(stop_bits) = option_at(&SERIAL_STOP_BITS_ORDER, index) {
+            self.editor.serial.stop_bits = stop_bits;
+        }
+        self.projection()
+    }
+
+    pub(crate) fn editor_serial_stop_bits_index(&self) -> i32 {
+        option_index(&SERIAL_STOP_BITS_ORDER, &self.editor.serial.stop_bits)
+    }
+
+    pub fn set_editor_serial_flow_control(
+        &mut self,
+        flow_control: SerialFlowControl,
+    ) -> AppProjection {
+        self.editor.serial.flow_control = flow_control;
+        self.projection()
+    }
+
+    pub fn set_editor_serial_flow_control_id(&mut self, id: &str) -> AppResult<AppProjection> {
+        let flow_control = match id.trim().to_ascii_lowercase().as_str() {
+            "none" => SerialFlowControl::None,
+            "software" => SerialFlowControl::Software,
+            "hardware" => SerialFlowControl::Hardware,
+            other => {
+                return Err(AppError::new(format!(
+                    "unknown serial flow control `{other}` (expected none, software, or hardware)"
+                )));
+            }
+        };
+        self.editor.serial.flow_control = flow_control;
+        Ok(self.projection())
+    }
+
+    /// Index into [`SERIAL_FLOW_CONTROL_ORDER`] (`none`, `software`,
+    /// `hardware`).
+    pub fn select_editor_serial_flow_control_index(&mut self, index: i32) -> AppProjection {
+        if let Some(flow_control) = option_at(&SERIAL_FLOW_CONTROL_ORDER, index) {
+            self.editor.serial.flow_control = flow_control;
+        }
+        self.projection()
+    }
+
+    pub(crate) fn editor_serial_flow_control_index(&self) -> i32 {
+        option_index(&SERIAL_FLOW_CONTROL_ORDER, &self.editor.serial.flow_control)
+    }
+
+    pub fn set_editor_serial_local_echo(&mut self, enabled: bool) -> AppProjection {
+        self.editor.serial.local_echo = enabled;
+        self.projection()
+    }
+
+    pub fn set_editor_serial_newline(&mut self, newline: SerialNewline) -> AppProjection {
+        self.editor.serial.newline = newline;
+        self.projection()
+    }
+
+    pub fn set_editor_serial_newline_id(&mut self, id: &str) -> AppResult<AppProjection> {
+        let newline = serial_newline_from_id(id).ok_or_else(|| {
+            AppError::new(format!(
+                "unknown serial newline `{id}` (expected cr, lf, or cr_lf)"
+            ))
+        })?;
+        self.editor.serial.newline = newline;
+        Ok(self.projection())
+    }
+
+    /// Index into [`SERIAL_NEWLINE_ORDER`] (`cr`, `lf`, `cr_lf`).
+    pub fn select_editor_serial_newline_index(&mut self, index: i32) -> AppProjection {
+        if let Some(newline) = option_at(&SERIAL_NEWLINE_ORDER, index) {
+            self.editor.serial.newline = newline;
+        }
+        self.projection()
+    }
+
+    pub(crate) fn editor_serial_newline_index(&self) -> i32 {
+        option_index(&SERIAL_NEWLINE_ORDER, &self.editor.serial.newline)
+    }
+
+    pub fn set_editor_serial_hex_send_newline(&mut self, newline: SerialNewline) -> AppProjection {
+        self.editor.serial.hex_send_newline = newline;
+        self.projection()
+    }
+
+    pub fn set_editor_serial_hex_send_newline_id(&mut self, id: &str) -> AppResult<AppProjection> {
+        let newline = serial_newline_from_id(id).ok_or_else(|| {
+            AppError::new(format!(
+                "unknown serial hex send newline `{id}` (expected cr, lf, or cr_lf)"
+            ))
+        })?;
+        self.editor.serial.hex_send_newline = newline;
+        Ok(self.projection())
+    }
+
+    /// Index into [`SERIAL_NEWLINE_ORDER`] for `hex_send_newline`.
+    pub fn select_editor_serial_hex_send_newline_index(&mut self, index: i32) -> AppProjection {
+        if let Some(newline) = option_at(&SERIAL_NEWLINE_ORDER, index) {
+            self.editor.serial.hex_send_newline = newline;
+        }
+        self.projection()
+    }
+
+    pub(crate) fn editor_serial_hex_send_newline_index(&self) -> i32 {
+        option_index(&SERIAL_NEWLINE_ORDER, &self.editor.serial.hex_send_newline)
+    }
+
+    pub fn set_editor_serial_dtr(&mut self, enabled: bool) -> AppProjection {
+        self.editor.serial.dtr = enabled;
+        self.projection()
+    }
+
+    pub fn set_editor_serial_rts(&mut self, enabled: bool) -> AppProjection {
+        self.editor.serial.rts = enabled;
+        self.projection()
+    }
+
+    pub fn set_editor_serial_hex_display(&mut self, enabled: bool) -> AppProjection {
+        self.editor.serial.hex_display = enabled;
+        self.projection()
+    }
+
+    // --- Active protocol host/port accessors -------------------------------
+
+    /// Host-like text of the active protocol: SSH host, Telnet host, or serial
+    /// port name. Serial sessions have no TCP port (`editor_active_port_text`
+    /// returns an empty string for them).
+    pub(crate) fn editor_active_host(&self) -> &str {
+        match self.editor.session_type {
+            SessionType::Ssh => self.editor.host.as_str(),
+            SessionType::Telnet => self.editor.telnet_host.as_str(),
+            SessionType::Serial => self.editor.serial.port.as_str(),
+        }
+    }
+
+    pub(crate) fn editor_active_port_text(&self) -> &str {
+        match self.editor.session_type {
+            SessionType::Ssh => self.editor.port_text.as_str(),
+            SessionType::Telnet => self.editor.telnet_port_text.as_str(),
+            SessionType::Serial => "",
+        }
+    }
+
+    // --- SSH algorithm allowlist editing -----------------------------------
+
+    /// Validates the draft SSH algorithm policy against `catalog`. Empty
+    /// lists, empty names, duplicates, and names outside the catalog are
+    /// errors; nothing is filtered, replaced, or filled with defaults.
+    pub(crate) fn validate_editor_ssh_algorithms(
+        &self,
+        catalog: &SshAlgorithmCatalog,
+    ) -> AppResult<()> {
+        self.editor
+            .ssh_algorithms
+            .validate_against(catalog)
+            .map_err(|error| AppError::new(format!("invalid SSH algorithms: {error}")))
+    }
+
+    /// Enables/disables one algorithm in a category list (`kex`, `host_key`,
+    /// `cipher`, `mac`, `compression`).
+    ///
+    /// Enabling a name outside the build catalog is rejected; already-enabled
+    /// names (including unknown names preserved from older saved sessions) are
+    /// left untouched. Enabling appends to the end of the user's order;
+    /// disabling removes the name. Disabling the last entry is allowed in the
+    /// draft and rejected when saving.
+    pub fn set_editor_ssh_algorithm_enabled(
+        &mut self,
+        category: &str,
+        name: &str,
+        enabled: bool,
+    ) -> AppResult<AppProjection> {
+        let category = SshAlgorithmCategory::from_name(category).ok_or_else(|| {
+            AppError::new(format!(
+                "unknown SSH algorithm category `{category}` (expected kex, host_key, cipher, mac, or compression)"
+            ))
+        })?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::new("SSH algorithm name must not be empty"));
+        }
+        if enabled {
+            if self
+                .editor
+                .ssh_algorithms
+                .algorithms(category)
+                .iter()
+                .any(|existing| existing.as_str() == name)
+            {
+                return Ok(self.projection());
+            }
+            let catalog = supported_algorithm_catalog();
+            if !catalog.contains(category, name) {
+                return Err(AppError::new(format!(
+                    "SSH {} algorithm `{name}` is not supported by this build",
+                    category.label()
+                )));
+            }
+            self.editor
+                .ssh_algorithms
+                .algorithms_mut(category)
+                .push(name.to_owned());
+        } else {
+            self.editor
+                .ssh_algorithms
+                .algorithms_mut(category)
+                .retain(|existing| existing.as_str() != name);
+        }
+        Ok(self.projection())
+    }
+
+    /// Moves an enabled algorithm one slot toward the front of its category
+    /// list (higher preference).
+    pub fn move_editor_ssh_algorithm_up(&mut self, category: &str, name: &str) -> AppProjection {
+        self.move_editor_ssh_algorithm_by(category, name, -1);
+        self.projection()
+    }
+
+    /// Moves an enabled algorithm one slot toward the back of its category
+    /// list (lower preference).
+    pub fn move_editor_ssh_algorithm_down(&mut self, category: &str, name: &str) -> AppProjection {
+        self.move_editor_ssh_algorithm_by(category, name, 1);
+        self.projection()
+    }
+
+    fn move_editor_ssh_algorithm_by(&mut self, category: &str, name: &str, delta: i32) {
+        let Some(category) = SshAlgorithmCategory::from_name(category) else {
+            return;
+        };
+        let list = self.editor.ssh_algorithms.algorithms_mut(category);
+        let Some(from) = list
+            .iter()
+            .position(|existing| existing.as_str() == name.trim())
+        else {
+            return;
+        };
+        let Some(to) = from.checked_add_signed(delta as isize) else {
+            return;
+        };
+        if to >= list.len() || from == to {
+            return;
+        }
+        list.swap(from, to);
+    }
+
+    /// Enabled algorithm rows in projection order: categories in
+    /// `SshAlgorithmCategory::ALL` order, entries in the user's allowlist
+    /// order. Unknown names preserved from older configs are flagged
+    /// `supported = false` (and `legacy = false`).
+    pub(crate) fn editor_ssh_algorithm_enabled_rows(&self) -> Vec<EditorSshAlgorithmRowData> {
+        let catalog = supported_algorithm_catalog();
+        let mut rows = Vec::new();
+        for category in SshAlgorithmCategory::ALL {
+            let list = self.editor.ssh_algorithms.algorithms(category);
+            let last = list.len().saturating_sub(1);
+            for (index, name) in list.iter().enumerate() {
+                let info = catalog.info(category, name.as_str());
+                rows.push(EditorSshAlgorithmRowData {
+                    category: category.name().to_owned(),
+                    category_label: category.label().to_owned(),
+                    name: name.clone(),
+                    supported: info.is_some(),
+                    legacy: info.is_some_and(|info| info.legacy),
+                    can_move_up: index > 0,
+                    can_move_down: index < last,
+                });
+            }
+        }
+        rows
+    }
+
+    /// Full picker catalog for all five categories: what this build supports,
+    /// whether each entry is compatibility-only (`legacy`), and whether it is
+    /// currently enabled in the draft.
+    pub(crate) fn editor_ssh_algorithm_options(&self) -> Vec<EditorSshAlgorithmOptionData> {
+        let catalog = supported_algorithm_catalog();
+        let mut options = Vec::new();
+        for category in SshAlgorithmCategory::ALL {
+            let selected = self.editor.ssh_algorithms.algorithms(category);
+            for info in catalog.all(category) {
+                options.push(EditorSshAlgorithmOptionData {
+                    category: category.name().to_owned(),
+                    category_label: category.label().to_owned(),
+                    name: info.name.to_owned(),
+                    legacy: info.legacy,
+                    enabled: selected.iter().any(|name| name.as_str() == info.name),
+                });
+            }
+        }
+        options
     }
 
     fn detach_editor_inherit_auth(&mut self) {
@@ -480,71 +1189,129 @@ impl AppRuntime {
     }
 
     pub(crate) fn persist_editor_to_saved_session(&mut self) -> AppResult<String> {
-        let port = self.editor.port_text.trim().parse::<u16>().map_err(|_| {
-            AppError::new("editor port must be a valid integer between 1 and 65535")
-        })?;
-        if port == 0 {
-            return Err(AppError::new("editor port must be greater than zero"));
-        }
+        let session_type = self.editor.session_type;
         if self.editor.name.trim().is_empty() {
             return Err(AppError::new("editor session name must not be empty"));
         }
-        if self.editor.host.trim().is_empty() {
-            return Err(AppError::new("editor host must not be empty"));
+
+        // 已有会话类型固定：草稿只能写回同一种协议，绝不把旧 SSH 会话转成其它类型。
+        let existing_profile = self
+            .editor
+            .target_session_id
+            .as_deref()
+            .and_then(|existing_id| self.config_document.find_session(existing_id))
+            .cloned();
+        if let Some(existing) = &existing_profile {
+            if existing.session_type != session_type {
+                return Err(AppError::new(format!(
+                    "session type is fixed once saved: `{}` is {} and cannot be changed to {}",
+                    existing.name, existing.session_type, session_type
+                )));
+            }
+        }
+        let is_new_session = self.editor.target_session_id.is_none();
+
+        // 按协议分别校验：Telnet/Serial 不进入 SSH 端口或认证字段校验。
+        let ssh_port = if session_type == SessionType::Ssh {
+            let port = self.editor.port_text.trim().parse::<u16>().map_err(|_| {
+                AppError::new("editor port must be a valid integer between 1 and 65535")
+            })?;
+            if port == 0 {
+                return Err(AppError::new("editor port must be greater than zero"));
+            }
+            if self.editor.host.trim().is_empty() {
+                return Err(AppError::new("editor host must not be empty"));
+            }
+            self.validate_editor_ssh_algorithms(&supported_algorithm_catalog())?;
+            Some(port)
+        } else {
+            None
+        };
+        let telnet_port = if session_type == SessionType::Telnet {
+            let port = self
+                .editor
+                .telnet_port_text
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| {
+                    AppError::new("editor Telnet port must be a valid integer between 1 and 65535")
+                })?;
+            if port == 0 {
+                return Err(AppError::new(
+                    "editor Telnet port must be greater than zero",
+                ));
+            }
+            if self.editor.telnet_host.trim().is_empty() {
+                return Err(AppError::new("editor Telnet host must not be empty"));
+            }
+            Some(port)
+        } else {
+            None
+        };
+        if session_type == SessionType::Serial {
+            self.editor
+                .serial
+                .validate()
+                .map_err(|error| AppError::new(format!("invalid serial settings: {error}")))?;
         }
 
+        let active_host = self.editor_active_host().trim().to_owned();
         let session_id = self
             .editor
             .target_session_id
             .clone()
-            .unwrap_or_else(|| self.next_saved_profile_id(&self.editor.host));
-        // --- session-editor：页级 Inherit + auth profile 归属 -------------------
-        // Inherit = 会话不写本级 auth 引用（父级链路负责解析）；Custom = 写成
-        // 会话自己的 auth profile；父级已有 profile 时先复制（口令/密钥引用原样
-        // 保留，用户不必重填）。
+            .unwrap_or_else(|| self.next_saved_profile_id(&active_host));
         let mut inline_auth: Option<yshell_config::AuthProfile> = None;
         let mut auth_profile_id: Option<String> = None;
-        if !self.editor.inherit_auth {
-            let own_id = self
+        let mut previous_proxy_id: Option<String> = None;
+        let mut proxy_profile_id: Option<String> = None;
+        if session_type == SessionType::Ssh {
+            // --- session-editor：页级 Inherit + auth profile 归属 -------------------
+            // Inherit = 会话不写本级 auth 引用（父级链路负责解析）；Custom = 写成
+            // 会话自己的 auth profile；父级已有 profile 时先复制（口令/密钥引用原样
+            // 保留，用户不必重填）。
+            if !self.editor.inherit_auth {
+                let own_id = self
+                    .config_document
+                    .find_session(&session_id)
+                    .and_then(|profile| self.config_document.resolve_session_own_auth(profile))
+                    .map(|auth| auth.id.clone())
+                    .unwrap_or_else(|| yshell_config::generate_opaque_id("auth"));
+                self.editor.auth_profile_id = Some(own_id.clone());
+                let mut auth_profile = self.build_auth_profile_for_editor(&own_id)?;
+                // Private Key 口令：填写即保存（无 Remember）；留空 = 需要时再问。
+                self.editor_store_key_passphrase(&mut auth_profile)?;
+                auth_profile_id = Some(own_id);
+                inline_auth = Some(auth_profile);
+            }
+            // NET-1：saving a session only writes `proxy_profile_id`; it never creates
+            // or overwrites a proxy profile. Legacy per-session references are kept
+            // until the user picks a managed profile (or No Proxy) explicitly.
+            previous_proxy_id = self
                 .config_document
                 .find_session(&session_id)
-                .and_then(|profile| self.config_document.resolve_session_own_auth(profile))
-                .map(|auth| auth.id.clone())
-                .unwrap_or_else(|| yshell_config::generate_opaque_id("auth"));
-            self.editor.auth_profile_id = Some(own_id.clone());
-            let mut auth_profile = self.build_auth_profile_for_editor(&own_id)?;
-            // Private Key 口令：填写即保存（无 Remember）；留空 = 需要时再问。
-            self.editor_store_key_passphrase(&mut auth_profile)?;
-            auth_profile_id = Some(own_id);
-            inline_auth = Some(auth_profile);
-        }
-        // NET-1：saving a session only writes `proxy_profile_id`; it never creates
-        // or overwrites a proxy profile. Legacy per-session references are kept
-        // until the user picks a managed profile (or No Proxy) explicitly.
-        let previous_proxy_id = self
-            .config_document
-            .find_session(&session_id)
-            .and_then(|profile| profile.proxy_profile_id.clone());
-        let proxy_profile_id = if self.editor.inherit_proxy {
-            // 页级 Inherit：不写本级 proxy 引用，解析回落到父级链路。
-            None
-        } else {
-            match self.editor.proxy_mode {
-                EditorProxyMode::None => None,
-                EditorProxyMode::Managed => {
-                    let proxy_id = self.editor.proxy_profile_id.clone().ok_or_else(|| {
-                        AppError::new("select a managed proxy profile or choose No Proxy")
-                    })?;
-                    if !self.config_document.proxy_profiles.contains_key(&proxy_id) {
-                        return Err(AppError::new(format!(
-                            "the selected managed proxy `{proxy_id}` is no longer available; choose another proxy"
-                        )));
+                .and_then(|profile| profile.proxy_profile_id.clone());
+            proxy_profile_id = if self.editor.inherit_proxy {
+                // 页级 Inherit：不写本级 proxy 引用，解析回落到父级链路。
+                None
+            } else {
+                match self.editor.proxy_mode {
+                    EditorProxyMode::None => None,
+                    EditorProxyMode::Managed => {
+                        let proxy_id = self.editor.proxy_profile_id.clone().ok_or_else(|| {
+                            AppError::new("select a managed proxy profile or choose No Proxy")
+                        })?;
+                        if !self.config_document.proxy_profiles.contains_key(&proxy_id) {
+                            return Err(AppError::new(format!(
+                                "the selected managed proxy `{proxy_id}` is no longer available; choose another proxy"
+                            )));
+                        }
+                        Some(proxy_id)
                     }
-                    Some(proxy_id)
+                    EditorProxyMode::Legacy => self.editor.proxy_profile_id.clone(),
                 }
-                EditorProxyMode::Legacy => self.editor.proxy_profile_id.clone(),
-            }
-        };
+            };
+        }
         let target_folder_id = self.editor.target_folder_id.trim().to_owned();
         if target_folder_id.is_empty() {
             return Err(AppError::new("editor target folder must not be empty"));
@@ -555,43 +1322,86 @@ impl AppRuntime {
             self.editor.name.trim(),
             self.editor.target_session_id.as_deref(),
         )?;
-        let mut profile = SessionProfile::new(
-            session_id.clone(),
-            session_name,
-            self.editor.host.trim().to_owned(),
-        );
-        profile.port = port;
-        profile.username = if self.editor.username.trim().is_empty() {
-            None
-        } else {
-            Some(self.editor.username.trim().to_owned())
+        let mut profile = match session_type {
+            SessionType::Ssh => {
+                let mut profile = SessionProfile::new(
+                    session_id.clone(),
+                    session_name,
+                    self.editor.host.trim().to_owned(),
+                );
+                // 端口与算法已在进入本分支前校验；Ssh 分支必有 Some。
+                profile.port = ssh_port.unwrap_or(0);
+                profile.username = if self.editor.username.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.editor.username.trim().to_owned())
+                };
+                // 主机密钥策略不属于编辑器状态：保存时保持 `SessionProfile::host_key_policy`
+                // 为 None，运行时解析回退到 Strict（known_hosts 严格校验）。
+                // 兼容性：旧配置/导入的会话仍可带 `host_key_policy`（见 `yshell_config`），
+                // 但用编辑器再保存会清掉该字段——这是有意的，Accept Any 不再是用户可选项；
+                // 测试/自动化需要 accept-any 时走 `host_key_policy_override`。
+                profile.auth = inline_auth;
+                profile.auth_profile_id = None;
+                profile.proxy_profile_id = proxy_profile_id.clone();
+                // 旧 SSH 会话没有显式算法策略且本次未改算法时，保存仍写 None（不无谓改写旧配置）；
+                // 新建会话或算法有改动时按用户顺序写 Some(policy)。
+                let algorithms_changed = self
+                    .editor_baseline
+                    .as_ref()
+                    .is_none_or(|baseline| baseline.ssh_algorithms != self.editor.ssh_algorithms);
+                profile.algorithms = if is_new_session || algorithms_changed {
+                    Some(self.editor.ssh_algorithms.clone())
+                } else {
+                    existing_profile
+                        .as_ref()
+                        .and_then(|profile| profile.algorithms.clone())
+                };
+                profile
+            }
+            SessionType::Telnet => {
+                // Telnet 分支必有 Some（已在进入本分支前校验）。
+                let port = telnet_port.unwrap_or(0);
+                SessionProfile::new_telnet(
+                    session_id.clone(),
+                    session_name,
+                    self.editor.telnet_host.trim().to_owned(),
+                    port,
+                )
+            }
+            SessionType::Serial => {
+                let mut serial = self.editor.serial.clone();
+                serial.port = serial.port.trim().to_owned();
+                SessionProfile::new_serial(session_id.clone(), session_name, serial)
+            }
         };
-        // 主机密钥策略不属于编辑器状态：保存时保持 `SessionProfile::host_key_policy`
-        // 为 None，运行时解析回退到 Strict（known_hosts 严格校验）。
-        // 兼容性：旧配置/导入的会话仍可带 `host_key_policy`（见 `yshell_config`），
-        // 但用编辑器再保存会清掉该字段——这是有意的，Accept Any 不再是用户可选项；
-        // 测试/自动化需要 accept-any 时走 `host_key_policy_override`。
-        profile.auth = inline_auth;
-        profile.auth_profile_id = None;
-        profile.proxy_profile_id = proxy_profile_id.clone();
+        // 编码对所有协议生效；Telnet/Serial 的 SSH-only 字段由构造函数保持 None
+        // （username / auth / auth_profile_id / proxy_profile_id / login_script /
+        // tunnel / algorithms），这里只填各自协议的选项。
+        profile.encoding = self.editor.encoding;
+        if session_type == SessionType::Telnet {
+            profile.telnet = Some(self.editor.telnet.clone());
+        }
         // --- session-editor：General / Login Script / Tunnels / Terminal Style --
         profile.icon = self.editor_icon_config_value();
         profile.notes = self.editor_notes_config_value();
-        profile.login_script = if self.editor.inherit_login_script {
-            None
-        } else {
-            Some(LoginScriptProfile {
-                steps: self.editor.login_steps.clone(),
-            })
-        };
-        profile.tunnel = if self.editor.inherit_tunnels {
-            None
-        } else {
-            // Custom + 空列表 = 明确"本会话无隧道"，覆盖父级继承值。
-            Some(TunnelProfile {
-                forwards: self.editor.tunnels.clone(),
-            })
-        };
+        if session_type == SessionType::Ssh {
+            profile.login_script = if self.editor.inherit_login_script {
+                None
+            } else {
+                Some(LoginScriptProfile {
+                    steps: self.editor.login_steps.clone(),
+                })
+            };
+            profile.tunnel = if self.editor.inherit_tunnels {
+                None
+            } else {
+                // Custom + 空列表 = 明确"本会话无隧道"，覆盖父级继承值。
+                Some(TunnelProfile {
+                    forwards: self.editor.tunnels.clone(),
+                })
+            };
+        }
         profile.terminal = if self.editor.inherit_terminal_style {
             None
         } else {
@@ -1252,6 +2062,124 @@ impl EditorAuthTestStatus {
     }
 }
 
+/// Order of the selectable session types in the editor (`0` SSH, `1` Telnet,
+/// `2` serial).
+const SESSION_EDITOR_TYPE_ORDER: [SessionType; 3] =
+    [SessionType::Ssh, SessionType::Telnet, SessionType::Serial];
+
+/// Order of the Telnet local-echo choices (`0` auto, `1` force local,
+/// `2` disabled).
+const TELNET_LOCAL_ECHO_ORDER: [TelnetLocalEcho; 3] = [
+    TelnetLocalEcho::Auto,
+    TelnetLocalEcho::ForceLocal,
+    TelnetLocalEcho::Disabled,
+];
+
+const SERIAL_PARITY_ORDER: [SerialParity; 3] =
+    [SerialParity::None, SerialParity::Odd, SerialParity::Even];
+
+const SERIAL_STOP_BITS_ORDER: [SerialStopBits; 2] = [SerialStopBits::One, SerialStopBits::Two];
+
+const SERIAL_FLOW_CONTROL_ORDER: [SerialFlowControl; 3] = [
+    SerialFlowControl::None,
+    SerialFlowControl::Software,
+    SerialFlowControl::Hardware,
+];
+
+const SERIAL_NEWLINE_ORDER: [SerialNewline; 3] =
+    [SerialNewline::Cr, SerialNewline::Lf, SerialNewline::CrLf];
+
+fn session_type_label(session_type: SessionType) -> &'static str {
+    match session_type {
+        SessionType::Ssh => "SSH",
+        SessionType::Telnet => "Telnet",
+        SessionType::Serial => "Serial",
+    }
+}
+
+fn serial_parity_label(parity: SerialParity) -> &'static str {
+    match parity {
+        SerialParity::None => "none",
+        SerialParity::Odd => "odd",
+        SerialParity::Even => "even",
+        SerialParity::Mark => "mark",
+        SerialParity::Space => "space",
+    }
+}
+
+/// Position of `current` in an editor option order; `-1` when absent.
+fn option_index<T: PartialEq>(options: &[T], current: &T) -> i32 {
+    options
+        .iter()
+        .position(|option| option == current)
+        .map_or(-1, |index| i32::try_from(index).unwrap_or(i32::MAX))
+}
+
+/// Option at `index` when it is a valid in-range non-negative index.
+fn option_at<T: Copy>(options: &[T], index: i32) -> Option<T> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| options.get(index))
+        .copied()
+}
+
+fn serial_newline_from_id(id: &str) -> Option<SerialNewline> {
+    match id.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "cr" => Some(SerialNewline::Cr),
+        "lf" => Some(SerialNewline::Lf),
+        "cr_lf" | "crlf" => Some(SerialNewline::CrLf),
+        _ => None,
+    }
+}
+
+/// One selectable session type for the type picker.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EditorSessionTypeOptionData {
+    /// `ssh` | `telnet` | `serial`
+    pub(crate) id: String,
+    pub(crate) label: String,
+}
+
+/// One character-encoding choice, in `Encoding::ALL` order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EditorEncodingOptionData {
+    /// Canonical encoding id (`utf-8`, `gbk`, ...).
+    pub(crate) id: String,
+    pub(crate) label: String,
+    /// Catalog group label.
+    pub(crate) group: String,
+}
+
+/// One enabled SSH algorithm, in the user's allowlist order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EditorSshAlgorithmRowData {
+    /// `kex` | `host_key` | `cipher` | `mac` | `compression`
+    pub(crate) category: String,
+    pub(crate) category_label: String,
+    pub(crate) name: String,
+    /// Present in this build's catalog. `false` = old config name preserved
+    /// verbatim; saving fails with the specific unsupported name until the
+    /// user removes it.
+    pub(crate) supported: bool,
+    /// Compatibility-only algorithm in this build's catalog.
+    pub(crate) legacy: bool,
+    pub(crate) can_move_up: bool,
+    pub(crate) can_move_down: bool,
+}
+
+/// One picker entry from this build's SSH catalog (all five categories).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EditorSshAlgorithmOptionData {
+    /// `kex` | `host_key` | `cipher` | `mac` | `compression`
+    pub(crate) category: String,
+    pub(crate) category_label: String,
+    pub(crate) name: String,
+    /// Compatibility-only algorithm in this build's catalog.
+    pub(crate) legacy: bool,
+    /// Currently present in the draft allowlist for this category.
+    pub(crate) enabled: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EditorAuthMethod {
     Agent,
@@ -1355,6 +2283,23 @@ pub(crate) struct SessionEditorDraft {
     pub(crate) name: String,
     pub(crate) host: String,
     pub(crate) port_text: String,
+    /// Transport type of the session being edited. Existing saved sessions
+    /// keep their fixed type; only a new draft may switch protocols.
+    pub(crate) session_type: SessionType,
+    /// Character encoding shared by every protocol (default UTF-8).
+    pub(crate) encoding: Encoding,
+    /// Telnet target host/port, kept apart from the SSH fields so switching a
+    /// new draft's type never discards the SSH values already typed.
+    pub(crate) telnet_host: String,
+    pub(crate) telnet_port_text: String,
+    /// Telnet options (local echo).
+    pub(crate) telnet: TelnetProfile,
+    /// Serial line options (port, baud rate, data bits, parity, stop bits,
+    /// flow control, local echo, newline, DTR/RTS, hex display).
+    pub(crate) serial: SerialProfile,
+    /// SSH algorithm policy loaded from the profile's effective policy and
+    /// edited in the five category lists.
+    pub(crate) ssh_algorithms: SshAlgorithmPolicy,
     pub(crate) username: String,
     pub(crate) auth_method: EditorAuthMethod,
     pub(crate) password: String,
@@ -1401,6 +2346,13 @@ impl Default for SessionEditorDraft {
             name: String::new(),
             host: String::new(),
             port_text: "22".to_owned(),
+            session_type: SessionType::Ssh,
+            encoding: Encoding::default(),
+            telnet_host: String::new(),
+            telnet_port_text: "23".to_owned(),
+            telnet: TelnetProfile::default(),
+            serial: SerialProfile::default(),
+            ssh_algorithms: SshAlgorithmPolicy::default(),
             username: String::new(),
             auth_method: EditorAuthMethod::Agent,
             password: String::new(),
@@ -1758,6 +2710,22 @@ impl AppRuntime {
     // --- 页级 Inherit ------------------------------------------------------
     /// 从已解析会话回填草稿里的 icon / notes / Inherit 标记 / login script 步骤。
     pub(crate) fn editor_apply_resolved_session(&mut self, resolved: &ResolvedSessionProfile) {
+        self.editor.session_type = resolved.session.session_type;
+        self.editor.encoding = resolved.session.encoding;
+        self.editor.telnet = resolved.session.effective_telnet();
+        self.editor.serial = resolved.session.effective_serial();
+        self.editor.ssh_algorithms = resolved.session.effective_algorithms();
+        if resolved.session.session_type == SessionType::Telnet {
+            self.editor.telnet_host = resolved.session.host.clone();
+            self.editor.telnet_port_text = resolved.session.port.to_string();
+        }
+        if resolved.session.session_type == SessionType::Serial
+            && self.editor.serial.port.trim().is_empty()
+        {
+            // Serial conventions mirror the port name into `host`; use it only
+            // as a fallback when the serial table itself has no port.
+            self.editor.serial.port = resolved.session.host.clone();
+        }
         self.editor.icon = resolved.session.icon.clone().unwrap_or_default();
         self.editor.notes = resolved.session.notes.clone().unwrap_or_default();
         self.editor.inherit_auth =
@@ -2481,19 +3449,31 @@ fn build_tunnel_forward_from_dialog(dialog: &EditorTunnelDialog) -> AppResult<Tu
     })
 }
 
-/// 把 Login Script 的 Keys 文本展开成写入终端的字节。
+/// A login-script payload segment.
+///
+/// Literal text (including `{host}` / `{username}` expansions) must be encoded
+/// with the target runtime's current character encoding at send time; control
+/// keys and VT escape sequences (`{Enter}`, `{Up}`, `{Ctrl+C}`, ...) keep raw
+/// bytes and must never be re-encoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoginKeySegment {
+    Text(String),
+    Raw(Vec<u8>),
+}
+
+/// 把 Login Script 的 Keys 文本展开成文本/原始字节分段。
 ///
 /// 规则（原型 `sections/login-step-keys.html` 的转换表）：
-/// * 普通字符原样发送；`{{` / `}}` 转义为字面量花括号；
-/// * 特殊键写成 `{Enter}` / `{Tab}` / `{Ctrl+C}` …（大小写不敏感）；
-/// * `{host}` / `{username}` 在 `expand_tokens` 时展开为会话上下文；
+/// * 普通字符进入文本段；`{{` / `}}` 转义为字面量花括号；
+/// * 特殊键写成 `{Enter}` / `{Tab}` / `{Ctrl+C}` …（大小写不敏感）→ 原始字节；
+/// * `{host}` / `{username}` 在 `expand_tokens` 时展开为会话上下文的文本段；
 /// * 未知 token 原样保留（含花括号），不吞用户输入。
-pub(crate) fn login_keys_to_bytes(
+pub(crate) fn login_keys_to_segments(
     keys: &str,
     expand_tokens: bool,
     context: &LoginScriptTokens,
-) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
+) -> Vec<LoginKeySegment> {
+    let mut out: Vec<LoginKeySegment> = Vec::new();
     let mut literal = String::new();
     // 用 `Vec<char>` + 下标解析：token 内需要“读到 `}` 为止”的前瞻，普通迭代器
     // 会同时触发 while_let_on_iterator / while_let_loop 两条 clippy 规则。
@@ -2527,8 +3507,8 @@ pub(crate) fn login_keys_to_bytes(
                     continue;
                 }
                 flush_literal(&mut out, &mut literal);
-                match login_key_token(&token, expand_tokens, context) {
-                    Some(bytes) => out.extend_from_slice(&bytes),
+                match login_key_token_segments(&token, expand_tokens, context) {
+                    Some(segments) => out.extend(segments),
                     None => {
                         literal.push('{');
                         literal.push_str(&token);
@@ -2549,25 +3529,44 @@ pub(crate) fn login_keys_to_bytes(
     out
 }
 
-fn flush_literal(out: &mut Vec<u8>, literal: &mut String) {
+fn flush_literal(out: &mut Vec<LoginKeySegment>, literal: &mut String) {
     if !literal.is_empty() {
-        out.extend_from_slice(literal.as_bytes());
-        literal.clear();
+        out.push(LoginKeySegment::Text(std::mem::take(literal)));
     }
 }
 
-/// 单个 `{…}` token → 字节；`None` = 未知 token（保留原文）。
-fn login_key_token(
+/// Test-only UTF-8 flattening kept for the runtime test helper that inspects
+/// login-script key expansion without a live session encoding.
+#[cfg(test)]
+pub(crate) fn login_keys_to_bytes(
+    keys: &str,
+    expand_tokens: bool,
+    context: &LoginScriptTokens,
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for segment in login_keys_to_segments(keys, expand_tokens, context) {
+        match segment {
+            LoginKeySegment::Text(text) => bytes.extend_from_slice(text.as_bytes()),
+            LoginKeySegment::Raw(raw) => bytes.extend_from_slice(&raw),
+        }
+    }
+    bytes
+}
+
+/// 单个 `{…}` token → 分段；`None` = 未知 token（保留原文）。
+fn login_key_token_segments(
     token: &str,
     expand_tokens: bool,
     context: &LoginScriptTokens,
-) -> Option<Vec<u8>> {
+) -> Option<Vec<LoginKeySegment>> {
     let trimmed = token.trim();
     let lower = trimmed.to_ascii_lowercase();
     if expand_tokens {
         match lower.as_str() {
-            "host" => return Some(context.host.as_bytes().to_vec()),
-            "username" | "user" => return Some(context.username.as_bytes().to_vec()),
+            "host" => return Some(vec![LoginKeySegment::Text(context.host.clone())]),
+            "username" | "user" => {
+                return Some(vec![LoginKeySegment::Text(context.username.clone())]);
+            }
             _ => {}
         }
     }
@@ -2579,9 +3578,9 @@ fn login_key_token(
         base = rest.trim();
     }
     if !modifiers.is_empty() {
-        return modified_key_bytes(&modifiers, base);
+        return modified_key_segments(&modifiers, base);
     }
-    simple_key_bytes(&lower)
+    simple_key_bytes(&lower).map(|bytes| vec![LoginKeySegment::Raw(bytes)])
 }
 
 fn simple_key_bytes(key: &str) -> Option<Vec<u8>> {
@@ -2606,7 +3605,7 @@ fn simple_key_bytes(key: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn modified_key_bytes(modifiers: &[String], base: &str) -> Option<Vec<u8>> {
+fn modified_key_segments(modifiers: &[String], base: &str) -> Option<Vec<LoginKeySegment>> {
     if !modifiers
         .iter()
         .all(|modifier| matches!(modifier.as_str(), "ctrl" | "alt" | "shift"))
@@ -2615,20 +3614,20 @@ fn modified_key_bytes(modifiers: &[String], base: &str) -> Option<Vec<u8>> {
     }
     let has = |name: &str| modifiers.iter().any(|modifier| modifier == name);
     if has("shift") && base == "tab" {
-        return Some(if has("alt") {
+        return Some(vec![LoginKeySegment::Raw(if has("alt") {
             b"\x1b\x1b[Z".to_vec()
         } else {
             b"\x1b[Z".to_vec()
-        });
+        })]);
     }
     // 命名基键（Enter / Tab / 方向键…）带修饰符时按基键发送。
     if let Some(mut bytes) = simple_key_bytes(base) {
         if has("alt") {
             let mut prefixed = vec![0x1b];
             prefixed.append(&mut bytes);
-            return Some(prefixed);
+            return Some(vec![LoginKeySegment::Raw(prefixed)]);
         }
-        return Some(bytes);
+        return Some(vec![LoginKeySegment::Raw(bytes)]);
     }
     let mut chars = base.chars();
     let ch = chars.next()?;
@@ -2643,26 +3642,76 @@ fn modified_key_bytes(modifiers: &[String], base: &str) -> Option<Vec<u8>> {
         if (0x40..0x80).contains(&code) {
             let control = (code & 0x1f) as u8;
             if has("alt") {
-                return Some(vec![0x1b, control]);
+                return Some(vec![
+                    LoginKeySegment::Raw(vec![0x1b]),
+                    LoginKeySegment::Raw(vec![control]),
+                ]);
             }
-            return Some(vec![control]);
+            return Some(vec![LoginKeySegment::Raw(vec![control])]);
         }
     }
     if has("shift") {
-        let mut out: Vec<u8> = Vec::new();
+        let mut out: Vec<LoginKeySegment> = Vec::new();
         if has("alt") {
-            out.push(0x1b);
+            out.push(LoginKeySegment::Raw(vec![0x1b]));
         }
         let upper = ch.to_uppercase().collect::<String>();
-        out.extend_from_slice(upper.as_bytes());
+        out.push(LoginKeySegment::Text(upper));
         return Some(out);
     }
     if has("alt") {
-        let mut out = vec![0x1b];
-        out.extend_from_slice(ch.to_string().as_bytes());
-        return Some(out);
+        return Some(vec![
+            LoginKeySegment::Raw(vec![0x1b]),
+            LoginKeySegment::Text(ch.to_string()),
+        ]);
     }
     None
+}
+
+/// Encodes login-script segments for the target runtime.
+///
+/// Text segments go through the runtime's current character encoding; escape
+/// sequences/control bytes pass through untouched. If any text character is
+/// unmappable the whole step fails before anything is sent to the remote.
+fn encode_login_script_segments(
+    runtime: &mut SessionRuntime,
+    segments: &[LoginKeySegment],
+) -> AppResult<Vec<u8>> {
+    if runtime.is_local() || !runtime.supports_encoding() {
+        let mut bytes = Vec::new();
+        for segment in segments {
+            match segment {
+                LoginKeySegment::Text(text) => bytes.extend_from_slice(text.as_bytes()),
+                LoginKeySegment::Raw(raw) => bytes.extend_from_slice(raw),
+            }
+        }
+        return Ok(bytes);
+    }
+    let encoding_label = runtime.encoding.label();
+    let mut unmappable = Vec::new();
+    for segment in segments {
+        if let LoginKeySegment::Text(text) = segment {
+            unmappable.extend(runtime.unmappable_text_input(text));
+        }
+    }
+    if !unmappable.is_empty() {
+        let omitted: String = unmappable.iter().collect();
+        return Err(AppError::new(format!(
+            "login script text cannot be encoded in {encoding_label} ({} character(s) were not sent): {omitted}",
+            unmappable.len()
+        )));
+    }
+    let mut bytes = Vec::new();
+    for segment in segments {
+        match segment {
+            LoginKeySegment::Text(text) => {
+                let (encoded, _unmappable) = runtime.encode_text_input(text);
+                bytes.extend_from_slice(&encoded);
+            }
+            LoginKeySegment::Raw(raw) => bytes.extend_from_slice(raw),
+        }
+    }
+    Ok(bytes)
 }
 
 impl AppRuntime {
@@ -2768,11 +3817,11 @@ impl AppRuntime {
                         keys,
                         tokens: expand,
                     } => {
-                        let bytes = login_keys_to_bytes(keys, *expand, &run.tokens);
+                        let segments = login_keys_to_segments(keys, *expand, &run.tokens);
                         match self.write_login_script_bytes(
                             run.session_key.as_deref(),
                             &run.profile_id,
-                            &bytes,
+                            &segments,
                         ) {
                             Ok(()) => {
                                 run.next_index += 1;
@@ -2905,7 +3954,7 @@ impl AppRuntime {
         &mut self,
         session_key: Option<&str>,
         profile_id: &str,
-        bytes: &[u8],
+        segments: &[LoginKeySegment],
     ) -> AppResult<()> {
         let resolved_key = match session_key {
             Some(key) => key.to_owned(),
@@ -2927,8 +3976,9 @@ impl AppRuntime {
             .sessions
             .get_mut(&resolved_key)
             .ok_or_else(|| AppError::new("the session is no longer connected"))?;
+        let bytes = encode_login_script_segments(runtime, segments)?;
         runtime
-            .write_terminal_input(bytes)
+            .write_terminal_input(&bytes)
             .map(|_| ())
             .map_err(AppError::from_error)
     }
@@ -3000,29 +4050,103 @@ mod session_editor_tests {
         runtime.save_editor_login_step().expect("save keys step");
     }
 
+    /// Test-only rendering: joins segments as UTF-8 text + raw control bytes.
+    fn login_keys_utf8(keys: &str, expand: bool, tokens: &LoginScriptTokens) -> Vec<u8> {
+        login_keys_to_bytes(keys, expand, tokens)
+    }
+
+    #[test]
+    fn login_keys_segments_separate_literal_text_from_control_sequences() {
+        let tokens = LoginScriptTokens {
+            host: "edge.example.com".to_owned(),
+            username: "alice".to_owned(),
+        };
+        let segments = login_keys_to_segments("ssh {username}@{host}中文{Enter}", true, &tokens);
+        assert_eq!(
+            segments,
+            vec![
+                LoginKeySegment::Text("ssh ".to_owned()),
+                LoginKeySegment::Text("alice".to_owned()),
+                LoginKeySegment::Text("@".to_owned()),
+                LoginKeySegment::Text("edge.example.com".to_owned()),
+                LoginKeySegment::Text("中文".to_owned()),
+                LoginKeySegment::Raw(vec![b'\r']),
+            ]
+        );
+        // Alt-modified letters keep ESC raw while the letter itself is text.
+        assert_eq!(
+            login_keys_to_segments("{Alt+x}", false, &tokens),
+            vec![
+                LoginKeySegment::Raw(vec![0x1b]),
+                LoginKeySegment::Text("x".to_owned()),
+            ]
+        );
+        assert_eq!(
+            login_keys_to_segments("{Up}{Ctrl+C}", false, &tokens),
+            vec![
+                LoginKeySegment::Raw(b"\x1b[A".to_vec()),
+                LoginKeySegment::Raw(vec![0x03]),
+            ]
+        );
+    }
+
+    #[test]
+    fn login_script_text_is_encoded_in_the_target_charset_and_unmappable_fails_whole_step() {
+        let mut runtime = SessionRuntime::draft(1);
+        runtime.set_encoding(Encoding::Gbk);
+        let tokens = LoginScriptTokens::default();
+
+        let segments = login_keys_to_segments("中文{Enter}", false, &tokens);
+        let bytes =
+            encode_login_script_segments(&mut runtime, &segments).expect("GBK login text encodes");
+        assert_eq!(bytes, vec![0xD6, 0xD0, 0xCE, 0xC4, b'\r']);
+
+        // Escape sequences/control keys stay raw in a non-UTF-8 session.
+        let raw = login_keys_to_segments("{Up}{Ctrl+C}abc", false, &tokens);
+        assert_eq!(
+            encode_login_script_segments(&mut runtime, &raw).expect("raw sequences"),
+            b"\x1b[A\x03abc".to_vec()
+        );
+
+        // An unmappable character fails the whole step and sends no bytes.
+        let bad = login_keys_to_segments("ok😀{Enter}", false, &tokens);
+        let error = encode_login_script_segments(&mut runtime, &bad)
+            .expect_err("emoji cannot be encoded in GBK");
+        assert!(error.message.contains("GBK"), "{}", error.message);
+        assert!(error.message.contains("not sent"), "{}", error.message);
+
+        // Shift_JIS round-trips Japanese text as Shift_JIS bytes.
+        runtime.set_encoding(Encoding::ShiftJis);
+        let japanese = login_keys_to_segments("日本語{Enter}", false, &tokens);
+        assert_eq!(
+            encode_login_script_segments(&mut runtime, &japanese).expect("Shift_JIS login text"),
+            vec![0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA, b'\r']
+        );
+    }
+
     #[test]
     fn login_keys_expand_named_tokens_and_escapes() {
         let tokens = LoginScriptTokens::default();
         assert_eq!(
-            login_keys_to_bytes("cd ~{Enter}", false, &tokens),
+            login_keys_utf8("cd ~{Enter}", false, &tokens),
             b"cd ~\r".to_vec()
         );
         assert_eq!(
-            login_keys_to_bytes("a{Tab}b{Esc}{Space}c", false, &tokens),
+            login_keys_utf8("a{Tab}b{Esc}{Space}c", false, &tokens),
             b"a\tb\x1b c".to_vec()
         );
         assert_eq!(
-            login_keys_to_bytes("{Up}{Down}{Left}{Right}", false, &tokens),
+            login_keys_utf8("{Up}{Down}{Left}{Right}", false, &tokens),
             b"\x1b[A\x1b[B\x1b[D\x1b[C".to_vec()
         );
         // 字面量花括号：`{{` / `}}`。
         assert_eq!(
-            login_keys_to_bytes("echo {{a}}{Enter}", false, &tokens),
+            login_keys_utf8("echo {{a}}{Enter}", false, &tokens),
             b"echo {a}\r".to_vec()
         );
         // 大小写不敏感 + 回车别名。
         assert_eq!(
-            login_keys_to_bytes("{ENTER}{return}", false, &tokens),
+            login_keys_utf8("{ENTER}{return}", false, &tokens),
             b"\r\r".to_vec()
         );
     }
@@ -3030,15 +4154,15 @@ mod session_editor_tests {
     #[test]
     fn login_keys_expand_control_and_alt_modifiers() {
         let tokens = LoginScriptTokens::default();
-        assert_eq!(login_keys_to_bytes("{Ctrl+C}", false, &tokens), vec![0x03]);
-        assert_eq!(login_keys_to_bytes("{Ctrl+d}", false, &tokens), vec![0x04]);
+        assert_eq!(login_keys_utf8("{Ctrl+C}", false, &tokens), vec![0x03]);
+        assert_eq!(login_keys_utf8("{Ctrl+d}", false, &tokens), vec![0x04]);
         assert_eq!(
-            login_keys_to_bytes("{Alt+x}", false, &tokens),
+            login_keys_utf8("{Alt+x}", false, &tokens),
             b"\x1bx".to_vec()
         );
         // `{Shift+Tab}` is the xterm back-tab sequence (CSI Z), not a plain Tab.
         assert_eq!(
-            login_keys_to_bytes("{Shift+Tab}", false, &tokens),
+            login_keys_utf8("{Shift+Tab}", false, &tokens),
             b"\x1b[Z".to_vec()
         );
     }
@@ -3050,12 +4174,12 @@ mod session_editor_tests {
             username: "alice".to_owned(),
         };
         assert_eq!(
-            login_keys_to_bytes("ssh {username}@{host}{Enter}", true, &tokens),
+            login_keys_utf8("ssh {username}@{host}{Enter}", true, &tokens),
             b"ssh alice@edge.example.com\r".to_vec()
         );
         // tokens=false 时保留原文（由终端看到的字面量）。
         assert_eq!(
-            login_keys_to_bytes("{host}", false, &tokens),
+            login_keys_utf8("{host}", false, &tokens),
             b"{host}".to_vec()
         );
     }
@@ -3064,11 +4188,11 @@ mod session_editor_tests {
     fn login_keys_keep_unknown_tokens_literal_and_utf8() {
         let tokens = LoginScriptTokens::default();
         assert_eq!(
-            login_keys_to_bytes("{Unknown}中文", false, &tokens),
+            login_keys_utf8("{Unknown}中文", false, &tokens),
             "{Unknown}中文".as_bytes().to_vec()
         );
         // 没有闭合花括号：原样回填，不吞输入。
-        assert_eq!(login_keys_to_bytes("a{b", false, &tokens), b"a{b".to_vec());
+        assert_eq!(login_keys_utf8("a{b", false, &tokens), b"a{b".to_vec());
     }
 
     #[test]
@@ -3446,5 +4570,796 @@ mod session_editor_tests {
             .expect("saved session")
             .terminal
             .is_none());
+    }
+
+    #[test]
+    fn legacy_ssh_editor_roundtrip_keeps_type_encoding_and_algorithms() {
+        let (_temp, mut runtime) = test_runtime();
+        let session_id = save_new_session(&mut runtime, "legacy-ssh", "legacy.example.com");
+        // Simulate a legacy SSH profile: implicit UTF-8, no explicit algorithm
+        // policy, no Telnet/serial tables.
+        {
+            let profile = runtime
+                .config_document
+                .find_session_mut(&session_id)
+                .expect("saved session");
+            profile.session_type = SessionType::Ssh;
+            profile.encoding = Encoding::default();
+            profile.telnet = None;
+            profile.serial = None;
+            profile.algorithms = None;
+            profile.port = 2222;
+        }
+        runtime.selected_saved_session_id = Some(session_id.clone());
+        runtime
+            .load_selected_saved_session_into_editor()
+            .expect("open legacy SSH editor");
+        assert_eq!(runtime.editor.session_type, SessionType::Ssh);
+        assert_eq!(runtime.editor.encoding, Encoding::default());
+        assert_eq!(runtime.editor.ssh_algorithms, SshAlgorithmPolicy::default());
+        assert_eq!(runtime.editor.host, "legacy.example.com");
+        assert_eq!(runtime.editor.port_text, "2222");
+        assert_eq!(runtime.editor.username, "alice");
+        assert!(runtime.editor_session_type_locked());
+        // Existing sessions keep their fixed type.
+        let rejected = runtime
+            .set_editor_session_type(SessionType::Telnet)
+            .expect_err("existing SSH type is fixed");
+        assert!(rejected.message.contains("session type is fixed"));
+        assert_eq!(runtime.editor.session_type, SessionType::Ssh);
+
+        // Untouched algorithms: the legacy `None` stays `None`.
+        runtime.update_editor_name("legacy-ssh-renamed");
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save legacy SSH");
+        let saved = runtime
+            .config_document
+            .find_session(&session_id)
+            .expect("saved session")
+            .clone();
+        assert_eq!(saved.session_type, SessionType::Ssh);
+        assert_eq!(saved.encoding, Encoding::default());
+        assert_eq!(saved.algorithms, None);
+        assert_eq!(saved.name, "legacy-ssh-renamed");
+        assert_eq!(saved.host, "legacy.example.com");
+        assert_eq!(saved.port, 2222);
+        assert_eq!(saved.username.as_deref(), Some("alice"));
+        assert!(saved.telnet.is_none());
+        assert!(saved.serial.is_none());
+    }
+
+    #[test]
+    fn new_session_type_switch_keeps_ssh_fields_and_type_locks_after_save() {
+        let (_temp, mut runtime) = test_runtime();
+        runtime.start_new_saved_session_editor();
+        runtime.update_editor_name("multi");
+        runtime.update_editor_host("ssh.example.com");
+        runtime.update_editor_port("2200");
+        runtime.update_editor_username("bob");
+        assert!(!runtime.editor_session_type_locked());
+
+        runtime
+            .set_editor_session_type(SessionType::Telnet)
+            .expect("switch new draft to Telnet");
+        // Switching keeps the SSH draft values and uses the Telnet fields.
+        assert_eq!(runtime.editor.host, "ssh.example.com");
+        assert_eq!(runtime.editor.port_text, "2200");
+        assert_eq!(runtime.editor.telnet_host, "");
+        assert_eq!(runtime.editor.telnet_port_text, "23");
+        // The generic host/port updates target the active protocol.
+        runtime.update_editor_host("telnet.example.com");
+        runtime.update_editor_port("2323");
+        assert_eq!(runtime.editor.telnet_host, "telnet.example.com");
+        assert_eq!(runtime.editor.telnet_port_text, "2323");
+        assert_eq!(runtime.editor.host, "ssh.example.com");
+        assert_eq!(runtime.editor.port_text, "2200");
+        runtime.set_editor_telnet_local_echo(TelnetLocalEcho::ForceLocal);
+
+        runtime
+            .set_editor_session_type(SessionType::Ssh)
+            .expect("switch back to SSH");
+        assert_eq!(runtime.editor.host, "ssh.example.com");
+        assert_eq!(runtime.editor.port_text, "2200");
+        assert_eq!(runtime.editor.telnet_host, "telnet.example.com");
+        runtime
+            .set_editor_session_type_id("telnet")
+            .expect("switch by stable id");
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save Telnet session");
+        let id = runtime
+            .selected_saved_session_id
+            .clone()
+            .expect("saved session id");
+        let saved = runtime
+            .config_document
+            .find_session(&id)
+            .expect("saved session")
+            .clone();
+        assert_eq!(saved.session_type, SessionType::Telnet);
+        assert_eq!(saved.name, "multi");
+        assert_eq!(saved.host, "telnet.example.com");
+        assert_eq!(saved.port, 2323);
+        assert_eq!(
+            saved.telnet,
+            Some(TelnetProfile {
+                local_echo: TelnetLocalEcho::ForceLocal,
+            })
+        );
+        assert!(saved.serial.is_none());
+        assert!(saved.algorithms.is_none());
+        assert!(saved.username.is_none());
+        assert!(saved.auth.is_none());
+        assert!(saved.auth_profile_id.is_none());
+        assert!(saved.proxy_profile_id.is_none());
+
+        // Reopening an existing Telnet session locks its type again.
+        runtime
+            .load_selected_saved_session_into_editor()
+            .expect("reload Telnet");
+        assert_eq!(runtime.editor.session_type, SessionType::Telnet);
+        assert!(runtime.editor_session_type_locked());
+        assert_eq!(runtime.editor.telnet_host, "telnet.example.com");
+        assert_eq!(runtime.editor.telnet_port_text, "2323");
+        assert!(runtime.set_editor_session_type(SessionType::Ssh).is_err());
+        assert_eq!(runtime.editor.session_type, SessionType::Telnet);
+    }
+
+    #[test]
+    fn telnet_editor_roundtrip_and_validation_skip_ssh_auth_fields() {
+        let (_temp, mut runtime) = test_runtime();
+        let gbk = Encoding::from_id("gbk").expect("gbk encoding available");
+        runtime.start_new_saved_session_editor();
+        runtime
+            .set_editor_session_type(SessionType::Telnet)
+            .expect("Telnet draft");
+        runtime.update_editor_name("telnet-box");
+        runtime.update_editor_telnet_host("telnet.example.com");
+        runtime.update_editor_telnet_port("2323");
+        runtime.set_editor_telnet_local_echo(TelnetLocalEcho::Disabled);
+        runtime.set_editor_encoding(gbk);
+        // An invalid SSH-only password auth must not block a Telnet save.
+        runtime.set_editor_auth_method_password();
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save Telnet session");
+        let telnet_id = runtime
+            .selected_saved_session_id
+            .clone()
+            .expect("saved session id");
+        let telnet = runtime
+            .config_document
+            .find_session(&telnet_id)
+            .expect("saved session")
+            .clone();
+        assert_eq!(telnet.session_type, SessionType::Telnet);
+        assert_eq!(telnet.name, "telnet-box");
+        assert_eq!(telnet.host, "telnet.example.com");
+        assert_eq!(telnet.port, 2323);
+        assert_eq!(telnet.encoding, gbk);
+        assert_eq!(
+            telnet.effective_telnet().local_echo,
+            TelnetLocalEcho::Disabled
+        );
+        assert!(telnet.telnet.is_some());
+        assert!(telnet.serial.is_none());
+        assert!(telnet.algorithms.is_none());
+        assert!(telnet.username.is_none());
+        assert!(telnet.auth.is_none());
+        assert!(telnet.auth_profile_id.is_none());
+        assert!(telnet.proxy_profile_id.is_none());
+        assert!(telnet.login_script.is_none());
+        assert!(telnet.tunnel.is_none());
+
+        runtime
+            .load_selected_saved_session_into_editor()
+            .expect("reload Telnet");
+        assert_eq!(runtime.editor.session_type, SessionType::Telnet);
+        assert_eq!(runtime.editor.telnet_host, "telnet.example.com");
+        assert_eq!(runtime.editor.telnet_port_text, "2323");
+        assert_eq!(runtime.editor.telnet.local_echo, TelnetLocalEcho::Disabled);
+        assert_eq!(runtime.editor.encoding, gbk);
+
+        // Telnet validation: host and port, never SSH auth.
+        runtime.start_new_saved_session_editor();
+        runtime
+            .set_editor_session_type(SessionType::Telnet)
+            .expect("Telnet draft");
+        runtime.update_editor_name("telnet-invalid");
+        runtime.set_editor_auth_method_password();
+        runtime.update_editor_telnet_port("0");
+        let zero_port = runtime
+            .save_editor_to_saved_session()
+            .expect_err("zero Telnet port");
+        assert!(
+            zero_port
+                .message
+                .contains("Telnet port must be greater than zero"),
+            "{}",
+            zero_port.message
+        );
+        runtime.update_editor_telnet_port("99999");
+        let bad_port = runtime
+            .save_editor_to_saved_session()
+            .expect_err("invalid Telnet port");
+        assert!(
+            bad_port
+                .message
+                .contains("Telnet port must be a valid integer"),
+            "{}",
+            bad_port.message
+        );
+        runtime.update_editor_telnet_port("2323");
+        let empty_host = runtime
+            .save_editor_to_saved_session()
+            .expect_err("empty Telnet host");
+        assert!(
+            empty_host.message.contains("Telnet host must not be empty"),
+            "{}",
+            empty_host.message
+        );
+        let count = runtime.projection().saved_session_count;
+        assert_eq!(count, 1, "failed Telnet saves must not write a session");
+    }
+
+    #[test]
+    fn serial_editor_rejects_mark_and_space_parity_with_clear_errors() {
+        let (_temp, mut runtime) = test_runtime();
+        runtime.start_new_saved_session_editor();
+        runtime
+            .set_editor_session_type(SessionType::Serial)
+            .expect("serial draft");
+        runtime.update_editor_name("serial-parity");
+        runtime.update_editor_serial_port("COM7");
+
+        // The selectable order exposes only none/odd/even.
+        assert_eq!(runtime.editor_serial_parity_index(), 0);
+        runtime.select_editor_serial_parity_index(2);
+        assert_eq!(runtime.editor.serial.parity, SerialParity::Even);
+        runtime.select_editor_serial_parity_index(3);
+        assert_eq!(
+            runtime.editor.serial.parity,
+            SerialParity::Even,
+            "out-of-range index must not select mark/space"
+        );
+        runtime.select_editor_serial_parity_index(0);
+        assert_eq!(runtime.editor.serial.parity, SerialParity::None);
+
+        for id in ["mark", "space"] {
+            let error = runtime
+                .set_editor_serial_parity_id(id)
+                .expect_err("mark/space parity id is unsupported");
+            assert!(error.message.contains("not supported"), "{}", error.message);
+        }
+
+        // Direct setter refuses unsupported parity with a visible status.
+        runtime.set_editor_serial_parity(SerialParity::Mark);
+        assert_eq!(runtime.editor.serial.parity, SerialParity::None);
+        assert_eq!(runtime.status_kind, "editor-serial-parity-unsupported");
+        assert!(runtime.status_text.contains("not supported"));
+
+        // A legacy draft loaded with mark/space parity cannot be saved.
+        runtime.editor.serial.parity = SerialParity::Mark;
+        let error = runtime
+            .save_editor_to_saved_session()
+            .expect_err("mark parity must not save");
+        assert!(error.message.contains("not supported"), "{}", error.message);
+        runtime.editor.serial.parity = SerialParity::Space;
+        let error = runtime
+            .save_editor_to_saved_session()
+            .expect_err("space parity must not save");
+        assert!(error.message.contains("not supported"), "{}", error.message);
+    }
+
+    #[test]
+    fn serial_editor_roundtrip_and_validation_skip_ssh_auth_fields() {
+        let (_temp, mut runtime) = test_runtime();
+        let gbk = Encoding::from_id("gbk").expect("gbk encoding available");
+        runtime.start_new_saved_session_editor();
+        runtime
+            .set_editor_session_type(SessionType::Serial)
+            .expect("serial draft");
+        runtime.update_editor_name("serial-device");
+        runtime.update_editor_serial_port("COM7");
+        runtime
+            .update_editor_serial_baud_rate("115200")
+            .expect("baud rate");
+        runtime
+            .update_editor_serial_data_bits("7")
+            .expect("data bits");
+        runtime.select_editor_serial_parity_index(2); // even
+        runtime.select_editor_serial_stop_bits_index(1); // two
+        runtime.select_editor_serial_flow_control_index(2); // hardware
+        runtime.set_editor_serial_local_echo(true);
+        runtime.select_editor_serial_newline_index(1); // lf
+        runtime.set_editor_serial_dtr(false);
+        runtime.set_editor_serial_rts(false);
+        runtime.set_editor_serial_hex_display(true);
+        runtime.select_editor_serial_hex_send_newline_index(2); // crlf
+        runtime.set_editor_encoding(gbk);
+        // An invalid SSH-only password auth must not block a serial save.
+        runtime.set_editor_auth_method_password();
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save serial session");
+        let serial_id = runtime
+            .selected_saved_session_id
+            .clone()
+            .expect("saved session id");
+        let saved = runtime
+            .config_document
+            .find_session(&serial_id)
+            .expect("saved session")
+            .clone();
+        assert_eq!(saved.session_type, SessionType::Serial);
+        assert_eq!(saved.name, "serial-device");
+        assert_eq!(saved.host, "COM7");
+        assert_eq!(saved.port, 0);
+        assert_eq!(saved.encoding, gbk);
+        let serial = saved.serial.clone().expect("serial profile");
+        assert_eq!(serial.port, "COM7");
+        assert_eq!(serial.baud_rate, 115200);
+        assert_eq!(serial.data_bits, 7);
+        assert_eq!(serial.parity, SerialParity::Even);
+        assert_eq!(serial.stop_bits, SerialStopBits::Two);
+        assert_eq!(serial.flow_control, SerialFlowControl::Hardware);
+        assert!(serial.local_echo);
+        assert_eq!(serial.newline, SerialNewline::Lf);
+        assert!(!serial.dtr);
+        assert!(!serial.rts);
+        assert!(serial.hex_display);
+        assert_eq!(serial.hex_send_newline, SerialNewline::CrLf);
+        assert!(saved.telnet.is_none());
+        assert!(saved.algorithms.is_none());
+        assert!(saved.username.is_none());
+        assert!(saved.auth.is_none());
+        assert!(saved.auth_profile_id.is_none());
+        assert!(saved.proxy_profile_id.is_none());
+        assert!(saved.login_script.is_none());
+        assert!(saved.tunnel.is_none());
+
+        runtime
+            .load_selected_saved_session_into_editor()
+            .expect("reload serial");
+        assert_eq!(runtime.editor.session_type, SessionType::Serial);
+        assert_eq!(runtime.editor.serial, serial);
+        assert_eq!(runtime.editor.encoding, gbk);
+        assert_eq!(runtime.editor_serial_parity_index(), 2);
+        assert_eq!(runtime.editor_serial_stop_bits_index(), 1);
+        assert_eq!(runtime.editor_serial_flow_control_index(), 2);
+        assert_eq!(runtime.editor_serial_newline_index(), 1);
+        assert_eq!(runtime.editor_serial_hex_send_newline_index(), 2);
+
+        // Serial validation: port, baud, data bits, stop bits.
+        runtime.update_editor_serial_port("   ");
+        let empty_port = runtime
+            .save_editor_to_saved_session()
+            .expect_err("empty serial port");
+        assert!(
+            empty_port.message.contains("serial port must not be empty"),
+            "{}",
+            empty_port.message
+        );
+        runtime.update_editor_serial_port("COM7");
+        runtime
+            .update_editor_serial_baud_rate("0")
+            .expect("zero baud stays in draft");
+        let zero_baud = runtime
+            .save_editor_to_saved_session()
+            .expect_err("zero serial baud");
+        assert!(
+            zero_baud
+                .message
+                .contains("baud_rate must be greater than 0"),
+            "{}",
+            zero_baud.message
+        );
+        runtime
+            .update_editor_serial_baud_rate("9600")
+            .expect("valid baud");
+        runtime
+            .update_editor_serial_data_bits("4")
+            .expect("out-of-range bits stay in draft");
+        let bad_bits = runtime
+            .save_editor_to_saved_session()
+            .expect_err("unsupported data bits");
+        assert!(
+            bad_bits.message.contains("data_bits 4 is unsupported"),
+            "{}",
+            bad_bits.message
+        );
+        runtime
+            .update_editor_serial_data_bits("5")
+            .expect("5 data bits");
+        runtime.select_editor_serial_stop_bits_index(1); // two
+        let bad_stop = runtime
+            .save_editor_to_saved_session()
+            .expect_err("5 data bits with two stop bits");
+        assert!(
+            bad_stop.message.contains("5 data bits with two stop bits"),
+            "{}",
+            bad_stop.message
+        );
+        runtime
+            .update_editor_serial_data_bits("8")
+            .expect("valid data bits");
+        runtime
+            .save_editor_to_saved_session()
+            .expect("serial save ignores SSH auth validation");
+        assert_eq!(runtime.projection().saved_session_count, 1);
+    }
+
+    #[test]
+    fn editor_encoding_options_index_and_unknown_id_validation() {
+        let (_temp, mut runtime) = test_runtime();
+        runtime.start_new_saved_session_editor();
+        let options = runtime.editor_encoding_options();
+        assert_eq!(options.len(), Encoding::ALL.len());
+        assert_eq!(
+            runtime.editor_encoding_index(),
+            option_index(Encoding::ALL, &Encoding::default())
+        );
+        assert_eq!(runtime.editor_encoding_id(), Encoding::default().id());
+        let gbk_index = Encoding::ALL
+            .iter()
+            .position(|encoding| encoding.id() == "gbk")
+            .expect("gbk in encoding catalog");
+        let gbk = Encoding::from_id("gbk").expect("gbk encoding available");
+        runtime.select_editor_encoding_index(i32::try_from(gbk_index).expect("index"));
+        assert_eq!(runtime.editor.encoding, gbk);
+        assert_eq!(runtime.editor_encoding_id(), "gbk");
+        assert_eq!(
+            runtime.editor_encoding_index(),
+            i32::try_from(gbk_index).expect("index")
+        );
+
+        // Unknown ids and out-of-range indices are rejected, never coerced.
+        let rejected = runtime
+            .set_editor_encoding_id("no-such-encoding")
+            .expect_err("unknown encoding");
+        assert!(
+            rejected.message.contains("unknown character encoding"),
+            "{}",
+            rejected.message
+        );
+        assert_eq!(runtime.editor.encoding, gbk);
+        runtime.select_editor_encoding_index(9999);
+        runtime.select_editor_encoding_index(-1);
+        assert_eq!(runtime.editor.encoding, gbk);
+        runtime
+            .set_editor_encoding_id("GBK")
+            .expect("case-insensitive alias accepted by Encoding::from_id");
+        assert_eq!(runtime.editor.encoding, gbk);
+    }
+
+    #[test]
+    fn ssh_algorithm_editing_keeps_user_order_and_validates_strictly() {
+        let (_temp, mut runtime) = test_runtime();
+        let target = QuickConnectTarget {
+            username: Some("ops".to_owned()),
+            host: "algo.example.com".to_owned(),
+            port: 2202,
+        };
+        let gbk = Encoding::from_id("gbk").expect("gbk encoding available");
+        let opened = runtime.open_new_session_editor_prefilled_ssh(&target, gbk, None);
+        assert!(opened.editor_modal_visible);
+        assert_eq!(runtime.editor.session_type, SessionType::Ssh);
+        assert_eq!(runtime.editor.ssh_algorithms, SshAlgorithmPolicy::default());
+        assert_eq!(runtime.editor.host, "algo.example.com");
+        assert_eq!(runtime.editor.username, "ops");
+
+        let defaults = SshAlgorithmPolicy::default();
+        runtime.move_editor_ssh_algorithm_up("kex", &defaults.kex[1]);
+        let kex_expected = vec![defaults.kex[1].clone(), defaults.kex[0].clone()]
+            .into_iter()
+            .chain(defaults.kex.iter().skip(2).cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(runtime.editor.ssh_algorithms.kex, kex_expected);
+        // Moving the first entry further up is a harmless no-op.
+        runtime.move_editor_ssh_algorithm_up("kex", &defaults.kex[1]);
+        assert_eq!(runtime.editor.ssh_algorithms.kex, kex_expected);
+        runtime.move_editor_ssh_algorithm_down("kex", &defaults.kex[1]);
+        assert_eq!(runtime.editor.ssh_algorithms.kex, defaults.kex);
+
+        // Toggling a compatibility-only (legacy) algorithm appends it.
+        runtime
+            .set_editor_ssh_algorithm_enabled("cipher", "aes128-cbc", true)
+            .expect("catalog supports legacy cipher");
+        let cipher_options = runtime.editor_ssh_algorithm_options();
+        let legacy_option = cipher_options
+            .iter()
+            .find(|option| option.category == "cipher" && option.name == "aes128-cbc")
+            .expect("catalog lists legacy cipher");
+        assert!(legacy_option.legacy);
+        assert!(legacy_option.enabled);
+        assert_eq!(
+            runtime
+                .editor
+                .ssh_algorithms
+                .cipher
+                .last()
+                .map(String::as_str),
+            Some("aes128-cbc")
+        );
+        runtime
+            .set_editor_ssh_algorithm_enabled("cipher", "aes128-cbc", false)
+            .expect("explicitly disable legacy cipher");
+        assert!(!runtime
+            .editor
+            .ssh_algorithms
+            .cipher
+            .iter()
+            .any(|name| name == "aes128-cbc"));
+
+        // Names outside the build catalog are rejected and never inserted.
+        let rejected = runtime
+            .set_editor_ssh_algorithm_enabled("kex", "not-a-real-kex", true)
+            .expect_err("unsupported algorithm");
+        assert!(
+            rejected.message.contains("not supported by this build"),
+            "{}",
+            rejected.message
+        );
+        assert!(!runtime
+            .editor
+            .ssh_algorithms
+            .kex
+            .iter()
+            .any(|name| name == "not-a-real-kex"));
+        let bad_category = runtime
+            .set_editor_ssh_algorithm_enabled("bogus", "x", true)
+            .expect_err("unknown category");
+        assert!(
+            bad_category
+                .message
+                .contains("unknown SSH algorithm category"),
+            "{}",
+            bad_category.message
+        );
+
+        // New SSH sessions save the explicit policy in the user's order.
+        runtime.move_editor_ssh_algorithm_up("kex", &defaults.kex[1]);
+        let saved_kex = runtime.editor.ssh_algorithms.kex.clone();
+        assert_eq!(saved_kex, kex_expected);
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save prefilled SSH");
+        let id = runtime
+            .selected_saved_session_id
+            .clone()
+            .expect("saved session id");
+        let saved = runtime
+            .config_document
+            .find_session(&id)
+            .expect("saved session")
+            .clone();
+        assert_eq!(saved.session_type, SessionType::Ssh);
+        assert_eq!(saved.encoding, gbk);
+        assert_eq!(saved.host, "algo.example.com");
+        assert_eq!(saved.port, 2202);
+        assert_eq!(saved.username.as_deref(), Some("ops"));
+        let policy = saved.algorithms.expect("new SSH saves explicit policy");
+        assert_eq!(policy.kex, saved_kex);
+        assert_eq!(policy.host_key, defaults.host_key);
+        assert_eq!(policy.cipher, defaults.cipher);
+        assert_eq!(policy.mac, defaults.mac);
+        assert_eq!(policy.compression, defaults.compression);
+
+        // An old saved session with a name this build does not support keeps
+        // that name in the draft; saving reports the exact name until the user
+        // explicitly removes it.
+        {
+            let profile = runtime
+                .config_document
+                .find_session_mut(&id)
+                .expect("saved session");
+            let mut kex = saved_kex.clone();
+            kex.insert(0, "ancient-kex".to_owned());
+            profile.algorithms = Some(SshAlgorithmPolicy {
+                kex,
+                ..SshAlgorithmPolicy::default()
+            });
+        }
+        runtime.selected_saved_session_id = Some(id.clone());
+        runtime
+            .load_selected_saved_session_into_editor()
+            .expect("reload SSH with unknown algorithm");
+        assert_eq!(runtime.editor.ssh_algorithms.kex[0], "ancient-kex");
+        let rows = runtime.editor_ssh_algorithm_enabled_rows();
+        let unknown_row = rows
+            .iter()
+            .find(|row| row.name == "ancient-kex")
+            .expect("unknown name preserved in rows");
+        assert!(!unknown_row.supported);
+        assert!(!unknown_row.legacy);
+        assert_eq!(unknown_row.category, "kex");
+        assert!(unknown_row.category_label.contains("KEX"));
+        let unsupported_save = runtime
+            .save_editor_to_saved_session()
+            .expect_err("unsupported old algorithm blocks save with its name");
+        assert!(
+            unsupported_save.message.contains("ancient-kex"),
+            "{}",
+            unsupported_save.message
+        );
+        runtime
+            .set_editor_ssh_algorithm_enabled("kex", "ancient-kex", false)
+            .expect("explicit removal");
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save after removing the unsupported name");
+        let saved = runtime
+            .config_document
+            .find_session(&id)
+            .expect("saved session")
+            .clone();
+        let policy = saved.algorithms.expect("edited policy saved explicitly");
+        assert_eq!(policy.kex, kex_expected);
+    }
+
+    #[test]
+    fn ssh_algorithm_empty_and_duplicate_lists_fail_without_writing() {
+        let (_temp, mut runtime) = test_runtime();
+        runtime.start_new_saved_session_editor();
+        runtime.update_editor_name("algo-invalid");
+        runtime.update_editor_host("algo-invalid.example.com");
+        let before = runtime.projection().saved_session_count;
+        let catalog = supported_algorithm_catalog();
+        for info in catalog.kex {
+            runtime
+                .set_editor_ssh_algorithm_enabled("kex", info.name, false)
+                .expect("disable kex entry");
+        }
+        assert!(runtime.editor.ssh_algorithms.kex.is_empty());
+        let empty = runtime
+            .save_editor_to_saved_session()
+            .expect_err("empty KEX list");
+        assert!(
+            empty.message.contains("KEX") && empty.message.contains("must not be empty"),
+            "{}",
+            empty.message
+        );
+        assert_eq!(
+            runtime.projection().saved_session_count,
+            before,
+            "failed validation must not write a session"
+        );
+        assert!(runtime.editor.target_session_id.is_none());
+
+        runtime
+            .set_editor_ssh_algorithm_enabled("kex", info_first_name(catalog.kex), true)
+            .expect("re-enable first kex");
+        let first = runtime.editor.ssh_algorithms.kex[0].clone();
+        runtime.editor.ssh_algorithms.kex.push(first.clone());
+        let duplicate = runtime
+            .save_editor_to_saved_session()
+            .expect_err("duplicate KEX name");
+        assert!(
+            duplicate.message.contains("listed more than once")
+                && duplicate.message.contains(&first),
+            "{}",
+            duplicate.message
+        );
+        assert_eq!(runtime.projection().saved_session_count, before);
+    }
+
+    fn info_first_name(infos: &[yshell_ssh::SshAlgorithmInfo]) -> &'static str {
+        infos
+            .first()
+            .map(|info| info.name)
+            .unwrap_or("curve25519-sha256")
+    }
+
+    #[test]
+    fn prefilled_editor_only_prepares_a_draft_and_cancel_writes_nothing() {
+        let (_temp, mut runtime) = test_runtime();
+        let baseline_count = runtime.projection().saved_session_count;
+        let baseline_tabs = runtime.tabs.len();
+        let baseline_sessions = runtime.sessions.len();
+        let gbk = Encoding::from_id("gbk").expect("gbk encoding available");
+
+        let target = QuickConnectTarget {
+            username: Some("ops".to_owned()),
+            host: "prefill.example.com".to_owned(),
+            port: 2202,
+        };
+        let opened = runtime.open_new_session_editor_prefilled_ssh(&target, gbk, None);
+        assert!(opened.editor_modal_visible);
+        assert!(runtime.editor.target_session_id.is_none());
+        assert_eq!(runtime.editor.session_type, SessionType::Ssh);
+        assert_eq!(runtime.editor.host, "prefill.example.com");
+        assert_eq!(runtime.editor.port_text, "2202");
+        assert_eq!(runtime.editor.username, "ops");
+        assert_eq!(runtime.editor.name, "prefill.example.com");
+        assert_eq!(runtime.editor.encoding, gbk);
+        assert_eq!(runtime.editor.ssh_algorithms, SshAlgorithmPolicy::default());
+        assert!(!runtime.editor_is_dirty());
+        assert_eq!(runtime.projection().saved_session_count, baseline_count);
+        assert_eq!(runtime.tabs.len(), baseline_tabs);
+        assert_eq!(runtime.sessions.len(), baseline_sessions);
+
+        // Clean close: no discard prompt, nothing saved.
+        let closed = runtime.request_close_session_editor_modal();
+        assert!(!closed.editor_modal_visible);
+        assert!(!closed.editor_discard_dialog_visible);
+        assert_eq!(runtime.projection().saved_session_count, baseline_count);
+
+        // The toolbar convenience entry uses the same draft-only behaviour.
+        let _ = runtime.open_new_session_editor_from_quick_connect(&target);
+        assert!(runtime.editor_modal_visible);
+        assert!(!runtime.editor_is_dirty());
+        assert_eq!(runtime.editor.encoding, Encoding::default());
+        let _ = runtime.request_close_session_editor_modal();
+
+        // Telnet prefill: clean open, then a dirty close asks to discard.
+        let _ = runtime.open_new_session_editor_prefilled_telnet(
+            "tel.example.com",
+            2323,
+            gbk,
+            TelnetLocalEcho::ForceLocal,
+        );
+        assert_eq!(runtime.editor.session_type, SessionType::Telnet);
+        assert_eq!(runtime.editor.telnet_host, "tel.example.com");
+        assert_eq!(runtime.editor.telnet_port_text, "2323");
+        assert_eq!(
+            runtime.editor.telnet.local_echo,
+            TelnetLocalEcho::ForceLocal
+        );
+        assert_eq!(runtime.editor.name, "tel.example.com");
+        assert_eq!(runtime.editor.encoding, gbk);
+        assert!(!runtime.editor_is_dirty());
+        runtime.update_editor_name("changed");
+        assert!(runtime.editor_is_dirty());
+        let dirty_close = runtime.request_close_session_editor_modal();
+        assert!(dirty_close.editor_modal_visible);
+        assert!(dirty_close.editor_discard_dialog_visible);
+        let discarded = runtime.confirm_discard_session_editor();
+        assert!(!discarded.editor_modal_visible);
+        assert_eq!(runtime.projection().saved_session_count, baseline_count);
+        assert_eq!(runtime.tabs.len(), baseline_tabs);
+        assert_eq!(runtime.sessions.len(), baseline_sessions);
+
+        // Serial prefill carries every line parameter in the draft only.
+        let serial = SerialProfile {
+            port: "COM7".to_owned(),
+            baud_rate: 9600,
+            data_bits: 7,
+            parity: SerialParity::Even,
+            stop_bits: SerialStopBits::Two,
+            flow_control: SerialFlowControl::Hardware,
+            local_echo: true,
+            newline: SerialNewline::Lf,
+            dtr: false,
+            rts: false,
+            hex_display: true,
+            hex_send_newline: SerialNewline::CrLf,
+        };
+        let _ = runtime.open_new_session_editor_prefilled_serial(serial.clone(), gbk);
+        assert_eq!(runtime.editor.session_type, SessionType::Serial);
+        assert_eq!(runtime.editor.serial, serial);
+        assert_eq!(runtime.editor.name, "COM7");
+        assert_eq!(runtime.editor.encoding, gbk);
+        assert!(!runtime.editor_is_dirty());
+        let _ = runtime.request_close_session_editor_modal();
+        assert!(!runtime.editor_modal_visible);
+        assert_eq!(runtime.projection().saved_session_count, baseline_count);
+
+        // Generic entry: routed by the template's session type, id ignored.
+        let mut template =
+            SessionProfile::new_telnet("ignored-id", "Telnet Title", "host.example.com", 2323);
+        template.encoding = gbk;
+        template.telnet = Some(TelnetProfile {
+            local_echo: TelnetLocalEcho::Auto,
+        });
+        let _ = runtime.open_new_session_editor_prefilled(&template);
+        assert_eq!(runtime.editor.session_type, SessionType::Telnet);
+        assert_eq!(runtime.editor.name, "Telnet Title");
+        assert_eq!(runtime.editor.telnet_host, "host.example.com");
+        assert_eq!(runtime.editor.telnet_port_text, "2323");
+        assert_eq!(runtime.editor.encoding, gbk);
+        assert!(runtime.editor.target_session_id.is_none());
+        let _ = runtime.request_close_session_editor_modal();
+        assert_eq!(runtime.projection().saved_session_count, baseline_count);
     }
 }

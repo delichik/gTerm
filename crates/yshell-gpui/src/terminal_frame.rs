@@ -635,6 +635,8 @@ pub fn state_from_projection(
             item.connected = tab.connected;
             item.sync_role_text = tab.sync_role_text.clone();
             item.icon_name = tab.icon_name.clone();
+            item.connection_badge = tab.connection_badge.clone();
+            item.local_shell_fallback = tab.local_shell_fallback;
             item
         })
         .collect();
@@ -729,6 +731,7 @@ pub fn state_from_projection(
             expanded: row.expanded,
             selected: row.selected,
             icon_name: row.icon_name.clone(),
+            session_type: row.session_type.clone(),
         })
         .collect();
     // Tunnels dock: Host tunnel_rows + summary kind, passed through verbatim.
@@ -808,6 +811,36 @@ pub fn state_from_projection(
         quit_confirm_note_text: projection.quit_confirm_note_text.clone(),
         app_version_text: projection.app_version_text.clone(),
     };
+    // Connection toolbar (main window, below the menu bar at the top of the
+    // central workspace). Every enablement flag and the selected encoding id
+    // mirror the Host projection; nothing is derived locally.
+    state.connection_toolbar = crate::view::ConnectionToolbarState {
+        disconnect_enabled: projection.connection_toolbar_disconnect_enabled,
+        reconnect_enabled: projection.connection_toolbar_reconnect_enabled,
+        save_session_enabled: projection.connection_toolbar_save_session_enabled,
+        encoding_enabled: projection.connection_toolbar_encoding_enabled,
+        encoding_id: if projection.connection_toolbar_encoding_id.is_empty() {
+            "utf-8".to_owned()
+        } else {
+            projection.connection_toolbar_encoding_id.clone()
+        },
+    };
+    // Serial advanced strip: Host-projected only for the focused tab's
+    // connected serial terminal; a local fallback / other protocol / SFTP
+    // projects visible=false and empty defaults. No field is derived locally.
+    state.serial_advanced = crate::view::SerialAdvancedState {
+        visible: projection.serial_advanced_visible,
+        dtr: projection.serial_dtr,
+        rts: projection.serial_rts,
+        hex_display: projection.serial_hex_display,
+        hex_text: projection.serial_hex_text.clone(),
+        hex_send_newline_id: if projection.serial_hex_send_newline_id.is_empty() {
+            "cr".to_owned()
+        } else {
+            projection.serial_hex_send_newline_id.clone()
+        },
+        error_text: projection.serial_advanced_error_text.clone(),
+    };
     // N9 Sync Input (group model): active/mode/targets/source/notice, the
     // terminal_sync_* menu enablement flags and the per-leaf membership rows
     // are copied verbatim from the real Host projection. Nothing is derived or
@@ -849,9 +882,8 @@ pub fn state_from_projection(
     // echo-guarded local drafts only while the same editor dialog stays open.
     state.quick_commands =
         crate::view::QuickCommandsView::from_projection(projection, &previous.quick_commands);
-    // Sessions Manager: saved-session count, per-saved-session live status
-    // rows and the last Connect All outcome summary, copied verbatim from the
-    // Host projection (`saved_session_*` / `connect_all_summary_text`).
+    // Sessions Manager: saved-session count and per-saved-session live status
+    // rows, copied verbatim from the Host projection (`saved_session_*`).
     state.sessions_manager = crate::view::SessionsManagerView::from_projection(projection);
     // Split workspace: the Host's `workspace_split` projection (active flag,
     // focused pane, laid-out leaves with their own tab rows, splitters). When
@@ -958,6 +990,47 @@ pub fn state_from_projection(
             last_used: row.last_used_text.clone(),
         })
         .collect();
+    // Quick Connect protocol tabs + dynamic form fields. Protocol switches and
+    // choice edits are Host-owned (never optimistic). Only a currently pending
+    // text-field echo may preserve the local text across a stale projection.
+    let protocol = if projection.quick_connect_protocol.is_empty() {
+        "ssh".to_owned()
+    } else {
+        projection.quick_connect_protocol.clone()
+    };
+    let normalized_protocol = match protocol.as_str() {
+        "telnet" | "serial" | "ssh" => protocol.as_str(),
+        _ => "ssh",
+    };
+    let protocol_changed = previous.quick_connect.protocol_id() != normalized_protocol;
+    let host_fields: Vec<crate::view::QuickConnectField> = projection
+        .quick_connect_fields
+        .iter()
+        .map(|field| crate::view::QuickConnectField {
+            id: field.id.clone(),
+            label: field.label.clone(),
+            value: field.value.clone(),
+            kind: field.kind.clone(),
+            placeholder: field.placeholder.clone(),
+            options: field
+                .options
+                .iter()
+                .map(|option| crate::view::QuickConnectOption {
+                    id: option.id.clone(),
+                    label: option.label.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    let force_host_fields = !qc.visible
+        || visible_changed
+        || active_changed
+        || protocol_changed
+        || !qc.error_text.is_empty()
+        || !previous.quick_connect.has_pending_fields();
+    state
+        .quick_connect
+        .merge_host_fields(protocol, host_fields, force_host_fields);
     state
 }
 
@@ -2036,7 +2109,8 @@ mod tests {
                     "id": "saved-edge-01",
                     "expanded": false,
                     "selected": true,
-                    "icon_name": "server"
+                    "icon_name": "",
+                    "session_type": "telnet"
                 }
             ]
         }))
@@ -2070,7 +2144,12 @@ mod tests {
         assert_eq!(session.id, "saved-edge-01");
         assert!(!session.expanded);
         assert!(session.selected);
-        assert_eq!(session.icon_name, "server");
+        assert_eq!(session.icon_name, "");
+        assert_eq!(session.session_type, "telnet");
+        assert_eq!(
+            crate::view::icons::session_row_icon_name(&session.icon_name, &session.session_type),
+            "globe"
+        );
 
         // Tabs alone never fabricate saved-session rows, and an empty Host
         // list clears the previous rows instead of keeping stale ones.
@@ -3799,5 +3878,261 @@ mod tests {
         assert_eq!(partial_state.split.leaves.len(), 1);
         assert!(!partial_state.split.is_split());
         assert!(!partial_state.split.can_close_pane_for_menu(true));
+    }
+
+    #[test]
+    fn projection_maps_connection_toolbar_and_tab_local_shell_fallback() {
+        let projection = ShellProjection::from_value(serde_json::json!({
+            "connection_toolbar_disconnect_enabled": true,
+            "connection_toolbar_reconnect_enabled": false,
+            "connection_toolbar_save_session_enabled": true,
+            "connection_toolbar_encoding_enabled": true,
+            "connection_toolbar_encoding_id": "gbk",
+            "tabs": [
+                {
+                    "id": "t-fb",
+                    "title": "edge-01",
+                    "mode_text": "terminal",
+                    "connected": false,
+                    "connection_badge": "disconnected",
+                    "local_shell_fallback": true,
+                    "active": true
+                },
+                {
+                    "id": "t-new",
+                    "title": "New Tab",
+                    "mode_text": "new",
+                    "connected": false,
+                    "connection_badge": "",
+                    "local_shell_fallback": false,
+                    "active": false
+                }
+            ],
+            "active_tab_id": "t-fb"
+        }))
+        .expect("toolbar projection decodes");
+        let state = state_from_projection(&projection, &crate::view::ShellState::default());
+        assert!(state.connection_toolbar.disconnect_enabled);
+        assert!(!state.connection_toolbar.reconnect_enabled);
+        assert!(state.connection_toolbar.save_session_enabled);
+        assert!(state.connection_toolbar.encoding_enabled);
+        assert_eq!(state.connection_toolbar.encoding_id, "gbk");
+
+        let fallback = &state.tabs[0];
+        assert!(fallback.local_shell_fallback);
+        assert_eq!(fallback.connection_badge, "disconnected");
+        assert!(!fallback.connected);
+        assert_eq!(fallback.title, "edge-01");
+        let new_tab = &state.tabs[1];
+        assert!(!new_tab.local_shell_fallback);
+        assert_eq!(new_tab.mode, crate::view::TabMode::New);
+
+        // A missing/empty encoding id falls back to the default contract id.
+        let empty = ShellProjection::from_value(serde_json::json!({
+            "connection_toolbar_encoding_id": ""
+        }))
+        .unwrap();
+        let empty_state = state_from_projection(&empty, &crate::view::ShellState::default());
+        assert_eq!(empty_state.connection_toolbar.encoding_id, "utf-8");
+    }
+
+    #[test]
+    fn projection_maps_serial_advanced_fields_and_hides_non_serial() {
+        let projection = ShellProjection::from_value(serde_json::json!({
+            "serial_advanced_visible": true,
+            "serial_dtr": true,
+            "serial_rts": false,
+            "serial_hex_display": true,
+            "serial_hex_text": "TX 48 69\nRX 4F 4B",
+            "serial_hex_send_newline_id": "crlf",
+            "serial_advanced_error_text": "Odd hex digit count"
+        }))
+        .expect("serial projection decodes");
+        let state = state_from_projection(&projection, &crate::view::ShellState::default());
+        assert!(state.serial_advanced.visible);
+        assert!(state.serial_advanced.dtr);
+        assert!(!state.serial_advanced.rts);
+        assert!(state.serial_advanced.hex_display);
+        assert_eq!(state.serial_advanced.hex_text, "TX 48 69\nRX 4F 4B");
+        assert_eq!(state.serial_advanced.hex_send_newline_id, "crlf");
+        assert_eq!(state.serial_advanced.error_text, "Odd hex digit count");
+
+        // Missing serial fields (older Host / non-serial protocol / local
+        // fallback / SFTP) keep the strip hidden with honest empty defaults.
+        let hidden =
+            ShellProjection::from_value(serde_json::json!({})).expect("minimal projection decodes");
+        let hidden_state = state_from_projection(&hidden, &crate::view::ShellState::default());
+        assert_eq!(
+            hidden_state.serial_advanced,
+            crate::view::SerialAdvancedState::default()
+        );
+        assert!(!hidden_state.serial_advanced.visible);
+        assert!(!hidden_state.serial_advanced.dtr);
+        assert!(!hidden_state.serial_advanced.rts);
+        assert!(!hidden_state.serial_advanced.hex_display);
+        assert!(hidden_state.serial_advanced.hex_text.is_empty());
+        assert_eq!(hidden_state.serial_advanced.hex_send_newline_id, "cr");
+        assert!(hidden_state.serial_advanced.error_text.is_empty());
+
+        // Empty newline id falls back to the default id; the strip can still
+        // be visible while the HEX block is switched off.
+        let serial_without_hex = ShellProjection::from_value(serde_json::json!({
+            "serial_advanced_visible": true,
+            "serial_hex_display": false,
+            "serial_hex_send_newline_id": ""
+        }))
+        .expect("serial projection without hex block decodes");
+        let no_hex_state =
+            state_from_projection(&serial_without_hex, &crate::view::ShellState::default());
+        assert!(no_hex_state.serial_advanced.visible);
+        assert!(!no_hex_state.serial_advanced.hex_display);
+        assert_eq!(no_hex_state.serial_advanced.hex_send_newline_id, "cr");
+    }
+
+    #[test]
+    fn projection_maps_quick_connect_protocol_fields_and_text_echo_guard() {
+        let projection = ShellProjection::from_value(serde_json::json!({
+            "quick_connect_visible": true,
+            "quick_connect_protocol": "serial",
+            "quick_connect_fields": [
+                {
+                    "id": "port",
+                    "label": "Port",
+                    "value": "COM3",
+                    "kind": "text",
+                    "placeholder": "COM1",
+                    "options": []
+                },
+                {
+                    "id": "local_echo",
+                    "label": "Local echo",
+                    "value": "yes",
+                    "kind": "choice",
+                    "placeholder": "",
+                    "options": [
+                        {"id": "yes", "label": "Yes"},
+                        {"id": "no", "label": "No"}
+                    ]
+                }
+            ]
+        }))
+        .expect("quick connect form projection decodes");
+        let state = state_from_projection(&projection, &crate::view::ShellState::default());
+        assert_eq!(state.quick_connect.protocol_id(), "serial");
+        assert_eq!(state.quick_connect.fields.len(), 2);
+        assert_eq!(state.quick_connect.fields[0].id, "port");
+        assert_eq!(state.quick_connect.fields[0].placeholder, "COM1");
+        assert_eq!(state.quick_connect.fields[1].id, "local_echo");
+        assert!(state.quick_connect.fields[1].is_choice());
+        assert_eq!(state.quick_connect.fields[1].options.len(), 2);
+        assert_eq!(state.quick_connect.fields[1].options[1].id, "no");
+        assert_eq!(
+            state.quick_connect.focus,
+            Some(crate::view::QuickConnectFocus::Field("port".to_owned()))
+        );
+
+        // Local typing sets a pending echo; a stale Host projection keeps the
+        // local text, and the matching echo confirms + clears the guard.
+        let mut previous = state;
+        assert!(
+            previous.apply_local(&crate::view::ShellAction::QuickConnectField {
+                field_id: "port".to_owned(),
+                value: "COM4".to_owned(),
+            })
+        );
+        assert_eq!(
+            previous
+                .quick_connect
+                .pending_fields
+                .get("port")
+                .map(|pending| pending.value.as_str()),
+            Some("COM4")
+        );
+        let stale = ShellProjection::from_value(serde_json::json!({
+            "quick_connect_visible": true,
+            "quick_connect_protocol": "serial",
+            "quick_connect_fields": [
+                {"id": "port", "label": "Port", "value": "COM3", "kind": "text", "placeholder": "COM1", "options": []},
+                {"id": "local_echo", "label": "Local echo", "value": "yes", "kind": "choice", "placeholder": "", "options": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}]}
+            ]
+        }))
+        .unwrap();
+        let next = state_from_projection(&stale, &previous);
+        assert_eq!(next.quick_connect.fields[0].value, "COM4");
+        assert_eq!(
+            next.quick_connect
+                .pending_fields
+                .get("port")
+                .map(|pending| pending.value.as_str()),
+            Some("COM4")
+        );
+        let confirmed = ShellProjection::from_value(serde_json::json!({
+            "quick_connect_visible": true,
+            "quick_connect_protocol": "serial",
+            "quick_connect_fields": [
+                {"id": "port", "label": "Port", "value": "COM4", "kind": "text", "placeholder": "COM1", "options": []},
+                {"id": "local_echo", "label": "Local echo", "value": "yes", "kind": "choice", "placeholder": "", "options": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}]}
+            ]
+        }))
+        .unwrap();
+        let confirmed_state = state_from_projection(&confirmed, &next);
+        assert_eq!(confirmed_state.quick_connect.fields[0].value, "COM4");
+        assert!(!confirmed_state.quick_connect.has_pending_fields());
+
+        // Protocol switch is Host-authoritative: fields are replaced and focus
+        // falls back to the first text field of the new protocol.
+        let switched = ShellProjection::from_value(serde_json::json!({
+            "quick_connect_visible": true,
+            "quick_connect_protocol": "ssh",
+            "quick_connect_fields": [
+                {"id": "host", "label": "Host", "value": "", "kind": "text", "placeholder": "example.com", "options": []},
+                {"id": "encoding", "label": "Encoding", "value": "utf-8", "kind": "choice", "placeholder": "", "options": [{"id": "utf-8", "label": "UTF-8"}, {"id": "gbk", "label": "GBK"}]}
+            ]
+        }))
+        .unwrap();
+        let switched_state = state_from_projection(&switched, &confirmed_state);
+        assert_eq!(switched_state.quick_connect.protocol_id(), "ssh");
+        assert_eq!(switched_state.quick_connect.fields.len(), 2);
+        assert_eq!(switched_state.quick_connect.fields[0].id, "host");
+        assert_eq!(
+            switched_state.quick_connect.focus,
+            Some(crate::view::QuickConnectFocus::Field("host".to_owned()))
+        );
+    }
+
+    #[test]
+    fn quick_connect_host_error_projection_forces_host_and_drops_pending_echo() {
+        let base = ShellProjection::from_value(serde_json::json!({
+            "quick_connect_visible": true,
+            "quick_connect_protocol": "serial",
+            "quick_connect_fields": [
+                {"id": "port", "label": "Port", "value": "COM3", "kind": "text", "placeholder": "COM1", "options": []}
+            ]
+        }))
+        .unwrap();
+        let mut previous = state_from_projection(&base, &crate::view::ShellState::default());
+        assert!(
+            previous.apply_local(&crate::view::ShellAction::QuickConnectField {
+                field_id: "port".to_owned(),
+                value: "COM4".to_owned(),
+            })
+        );
+        assert!(previous.quick_connect.has_pending_fields());
+        let rejected = ShellProjection::from_value(serde_json::json!({
+            "quick_connect_visible": true,
+            "quick_connect_protocol": "serial",
+            "quick_connect_error_text": "Invalid serial settings: serial port must not be empty",
+            "quick_connect_fields": [
+                {"id": "port", "label": "Port", "value": "COM3", "kind": "text", "placeholder": "COM1", "options": []}
+            ]
+        }))
+        .unwrap();
+        let next = state_from_projection(&rejected, &previous);
+        assert_eq!(next.quick_connect.field("port").unwrap().value, "COM3");
+        assert!(!next.quick_connect.has_pending_fields());
+        assert_eq!(
+            next.quick_connect.error.as_deref(),
+            Some("Invalid serial settings: serial port must not be empty")
+        );
     }
 }

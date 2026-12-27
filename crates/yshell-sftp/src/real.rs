@@ -14,7 +14,9 @@ use std::{
 use ssh2::{
     FileStat, KeyboardInteractivePrompt, OpenFlags, OpenType, Prompt, RenameFlags, Session, Sftp,
 };
-use yshell_ssh::{AuthMethod, ProxyConfig, SshConnectionConfig, SshTransport};
+use yshell_ssh::{
+    apply_algorithm_preferences, AuthMethod, ProxyConfig, SshConnectionConfig, SshTransport,
+};
 
 use crate::{
     client::SftpBackend,
@@ -1122,14 +1124,43 @@ fn connect_session(config: &SshConnectionConfig, tcp: TcpStream) -> SftpResult<S
     })?;
     session.set_timeout(session_timeout_ms(config.connect_timeout));
     session.set_tcp_stream(tcp);
-    // 与终端连接用同一套 KEX 偏好：不设的话 libssh2 会先试 DH-GEX，在部分服务器上
-    // 握手直接失败（"Session(-5)"）——浏览（复用终端的 transport）不受影响，但
-    // 自己开连接的传输任务（上传/下载/删除）会全部失败。
-    yshell_ssh::real::apply_preferred_kex_methods(&session);
-    session.handshake().map_err(|error| {
+    // 与终端连接用同一份每连接算法允许列表：握手前严格校验并应用到五个类别
+    // （KEX / HostKey / Cipher / MAC / Compression）。失败必须在此中止，不能
+    // 退回 libssh2 默认算法再握手。
+    apply_algorithm_preferences(&session, &config.algorithms).map_err(|error| {
         SftpError::new(
             SftpErrorKind::Backend,
-            format!("native SSH handshake failed for SFTP: {error}"),
+            format!(
+                "failed to apply configured SSH algorithm allowlist before SFTP handshake: {}",
+                error.message
+            ),
+        )
+    })?;
+    session.handshake().map_err(|error| {
+        let configured = format!(
+            "KEX=[{}]; Host key=[{}]; Cipher=[{}]; MAC=[{}]; Compression=[{}]",
+            config.algorithms.kex.join(","),
+            config.algorithms.host_key.join(","),
+            config.algorithms.cipher.join(","),
+            config.algorithms.mac.join(","),
+            config.algorithms.compression.join(","),
+        );
+        // -5 KEX_FAILURE / -8 KEY_EXCHANGE_FAILURE / -33 METHOD_NOT_SUPPORTED.
+        // libssh2 does not expose the server's offers on failure, so name only
+        // the configured allowlists and never invent the server's list.
+        let context = if matches!(
+            error.code(),
+            ssh2::ErrorCode::Session(-5 | -8 | -33)
+        ) {
+            format!(
+                "SSH algorithm negotiation failed with the configured allowlist ({configured}); no fallback algorithms were attempted"
+            )
+        } else {
+            format!("configured SSH algorithm allowlist: {configured}")
+        };
+        SftpError::new(
+            SftpErrorKind::Backend,
+            format!("native SSH handshake failed for SFTP: {error}. {context}"),
         )
     })?;
     verify_host_key(&session, config)?;

@@ -1,5 +1,6 @@
 //! SSH protocol adapter for YShell.
 
+pub mod algorithms;
 pub mod auth;
 pub mod channel;
 pub mod client;
@@ -14,6 +15,13 @@ pub mod pty;
 pub mod real;
 pub mod tunnel;
 
+pub use algorithms::{
+    apply_algorithm_preferences, default_algorithms, inspect_runtime_supported,
+    supported_algorithm_catalog, SshAlgorithmCatalog, SshAlgorithmCategory, SshAlgorithmError,
+    SshAlgorithmInfo, SshAlgorithmPolicy, DEFAULT_CIPHER_ALGORITHMS,
+    DEFAULT_COMPRESSION_ALGORITHMS, DEFAULT_HOST_KEY_ALGORITHMS, DEFAULT_KEX_ALGORITHMS,
+    DEFAULT_MAC_ALGORITHMS,
+};
 pub use auth::{
     AuthAttempt, AuthAttemptKind, AuthMethod, AuthMethods, AuthProblemKind,
     KeyboardInteractiveChallenge, KeyboardInteractivePrompter, KeyboardInteractiveResponse, Prompt,

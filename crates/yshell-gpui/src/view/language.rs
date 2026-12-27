@@ -293,6 +293,55 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
         "Local terminal sessions cannot be reconnected. Open a new local tab with `+`.",
     ),
     (
+        "session-local-disconnect-unavailable",
+        "Local shell tabs have no remote connection to disconnect.",
+    ),
+    (
+        "session-reconnect-unavailable",
+        "There is no previous connection to reconnect.",
+    ),
+    (
+        "session-reconnect-target-missing",
+        "The saved session `{0}` no longer exists; cannot reconnect.",
+    ),
+    (
+        "editor-prefilled",
+        "Review the connection details before saving.",
+    ),
+    (
+        "serial-parity-unsupported",
+        "Serial parity {0} is not supported; choose None, Odd, or Even.",
+    ),
+    (
+        "editor-serial-parity-unsupported",
+        "Serial parity `{0}` is not supported; choose none, odd, or even.",
+    ),
+    (
+        "session-save-manual-unavailable",
+        "Only manually created connections can be saved here.",
+    ),
+    (
+        "connection-encoding-unavailable",
+        "Character encoding can only be changed on a connected SSH, Telnet, or serial terminal.",
+    ),
+    (
+        "connection-encoding-changed",
+        "Character encoding set to {0}.",
+    ),
+    (
+        "settings-new-page-quick-connect-enabled",
+        "New pages will show Quick Connect.",
+    ),
+    (
+        "settings-new-page-quick-connect-disabled",
+        "New pages will open directly in the local shell.",
+    ),
+    ("quick-connect-serial-ports", "Found {0} serial port(s)."),
+    (
+        "quick-connect-serial-ports-failed",
+        "Could not list serial ports: {0}",
+    ),
+    (
         "session-draft-created",
         "Created a runtime-backed session draft.",
     ),
@@ -315,6 +364,22 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
     (
         "session-hostkey-saved",
         "Saved the presented host key for {0} to `{1}` and reconnecting.",
+    ),
+    // Serial advanced strip operations.
+    ("serial-hex-toggled", "HEX display enabled."),
+    ("serial-hex-cleared", "Cleared the serial HEX log."),
+    ("serial-hex-newline-updated", "HEX send newline set to {0}."),
+    (
+        "serial-hex-newline-invalid",
+        "Unknown HEX send newline `{0}` (expected cr, lf or crlf).",
+    ),
+    ("serial-hex-sent", "Sent {0} hex byte(s)."),
+    ("serial-break-sent", "Sent BREAK to the serial device."),
+    ("serial-dtr-updated", "DTR enabled."),
+    ("serial-rts-updated", "RTS enabled."),
+    (
+        "serial-operation-unavailable",
+        "{0} requires a connected serial session.",
     ),
     // Known error envelopes. The parameter (raw Host detail) stays verbatim.
     ("auth-prompt-error", "Authentication failed: {0}"),
@@ -983,7 +1048,7 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
         "quick-connect-activated",
         "Activated the Quick Connect page.",
     ),
-    ("quick-connect-closed", "Closed the Quick Connect page."),
+    ("quick-connect-closed", "Closed the Quick Connect layer."),
     ("quick-connect-copied", "Copied `{0}` to the clipboard."),
     (
         "quick-connect-history",
@@ -1069,10 +1134,6 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
     (
         "session-updated",
         "Updated saved session `{0}` from the active runtime session.",
-    ),
-    (
-        "sessions-connect-all",
-        "Connect All finished: {0} active, {1} failed.",
     ),
     (
         "sessions-reloaded",
@@ -1427,6 +1488,18 @@ fn localize_status_param(kind: &str, value: &str, slot: usize) -> String {
     if value.is_empty() || i18n::is_english() {
         return value.to_owned();
     }
+    // `connection-encoding-changed`: the Host projects the encoding id
+    // (`utf-8`, `gbk`, ...) as param 1; the sentence shows its human label.
+    if kind == "connection-encoding-changed" && slot == 0 {
+        return yshell_encoding::Encoding::from_id(value)
+            .map(|encoding| encoding.label().to_owned())
+            .unwrap_or_else(|| value.to_owned());
+    }
+    // Inline Quick Connect validation sentences are shared with the status bar
+    // so the same Host detail gets the same Chinese wording in both places.
+    if kind == "quick-connect-error" && slot == 0 {
+        return super::shell::quick_connect_error_display(value);
+    }
     let key: &'static str = match (kind, slot) {
         ("split-workspace", 0) | ("split-pane", 1) => match value {
             "horizontal" => "horizontally",
@@ -1509,6 +1582,107 @@ fn moved_session_original_name(fallback: &str) -> Option<&str> {
     rest.strip_suffix("`.").map(|_| original)
 }
 
+/// Find the start of the next joined `terminal-input-unmappable` entry. Unicode
+/// characters in the omitted text are preserved; only a `"; "` followed by a
+/// real entry prefix (a target label or a digit count) is a separator.
+fn next_terminal_input_unmappable_entry(text: &str) -> Option<usize> {
+    let mut search = 0usize;
+    while let Some(relative) = text[search..].find("; ") {
+        let index = search + relative;
+        let next = &text[index + 2..];
+        let starts_target = next.starts_with("sync target `");
+        let starts_count = {
+            let digits = next.chars().take_while(|ch| ch.is_ascii_digit()).count();
+            digits > 0 && next[digits..].starts_with(" character(s) cannot be encoded")
+        };
+        if starts_target || starts_count {
+            return Some(index);
+        }
+        search = index + 2;
+        if search >= text.len() {
+            break;
+        }
+    }
+    None
+}
+
+/// Localize the fixed prefixes of a joined `terminal-input-unmappable` status
+/// while keeping target titles, encoding labels and the omitted characters
+/// verbatim. Unknown wording returns the original Host sentence unchanged.
+fn localize_terminal_input_unmappable(fallback: &str) -> String {
+    let source = fallback.trim();
+    if source.is_empty() {
+        return fallback.to_owned();
+    }
+    let mut localized_entries: Vec<String> = Vec::new();
+    let mut rest = source;
+    while !rest.is_empty() {
+        let mut prefix = String::new();
+        if let Some(after) = rest.strip_prefix("sync target `") {
+            let Some((title, after)) = after.split_once("`: ") else {
+                return fallback.to_owned();
+            };
+            prefix = i18n::t("sync target `{0}`: ").replace("{0}", title);
+            rest = after;
+        }
+        let digits = rest.chars().take_while(|ch| ch.is_ascii_digit()).count();
+        if digits == 0 {
+            return fallback.to_owned();
+        }
+        let count = &rest[..digits];
+        let Some(after_count) = rest[digits..].strip_prefix(" character(s) cannot be encoded")
+        else {
+            return fallback.to_owned();
+        };
+        // `form`: 0 = in <label> + were not sent, 1 = were not sent (no label),
+        // 2 = in <label> + nothing was sent, 3 = nothing was sent (no label).
+        let (form, label, after_form) = if let Some(after) = after_count.strip_prefix(" in ") {
+            if let Some((label, after)) = after.split_once(" and were not sent: ") {
+                (0u8, Some(label), after)
+            } else if let Some((label, after)) = after.split_once(" and nothing was sent: ") {
+                (2u8, Some(label), after)
+            } else {
+                return fallback.to_owned();
+            }
+        } else if let Some(after) = after_count.strip_prefix(" and were not sent: ") {
+            (1u8, None, after)
+        } else if let Some(after) = after_count.strip_prefix(" and nothing was sent: ") {
+            (3u8, None, after)
+        } else {
+            return fallback.to_owned();
+        };
+        let boundary = next_terminal_input_unmappable_entry(after_form);
+        let (omitted, next_rest) = match boundary {
+            Some(index) => (&after_form[..index], &after_form[index + 2..]),
+            None => (after_form, ""),
+        };
+        let translated = match (form, label) {
+            (0, Some(label)) => {
+                i18n::t("{0} character(s) cannot be encoded in {1} and were not sent: {2}")
+                    .replace("{0}", count)
+                    .replace("{1}", label)
+                    .replace("{2}", omitted)
+            }
+            (1, _) => i18n::t("{0} character(s) cannot be encoded and were not sent: {1}")
+                .replace("{0}", count)
+                .replace("{1}", omitted),
+            (2, Some(label)) => {
+                i18n::t("{0} character(s) cannot be encoded in {1} and nothing was sent: {2}")
+                    .replace("{0}", count)
+                    .replace("{1}", label)
+                    .replace("{2}", omitted)
+            }
+            (3, _) => i18n::t("{0} character(s) cannot be encoded and nothing was sent: {1}")
+                .replace("{0}", count)
+                .replace("{1}", omitted),
+            _ => return fallback.to_owned(),
+        };
+        localized_entries.push(format!("{prefix}{translated}"));
+        rest = next_rest;
+    }
+    localized_entries.join("；")
+}
+
 /// Status kinds that need more than a single template: optional suffixes
 /// (`tab-closed`, `tabs-closed`, `host-keys-imported`, ...), plural sentences
 /// composed from several catalog fragments (`tabs-closed-active`, ...) or
@@ -1518,7 +1692,12 @@ fn moved_session_original_name(fallback: &str) -> Option<&str> {
 /// en-US path is normally the Host `status_text` (see [`localize_status`]),
 /// this only composes English when the Host supplied no fallback text.
 #[must_use]
-fn localize_status_special(kind: &str, param_1: &str, param_2: &str) -> Option<String> {
+fn localize_status_special(
+    kind: &str,
+    param_1: &str,
+    param_2: &str,
+    fallback: &str,
+) -> Option<String> {
     let fill = |template: &'static str, a: &str, b: &str| {
         i18n::t(template).replace("{0}", a).replace("{1}", b)
     };
@@ -1644,6 +1823,172 @@ fn localize_status_special(kind: &str, param_1: &str, param_2: &str) -> Option<S
                 ))
             }
         }
+        // Host error envelopes whose projected param is the full sentence (or
+        // empty) parse the stable English prefix and translate the fixed
+        // wording; the raw OS/detail tail stays verbatim.
+        "quick-connect-serial-ports-failed" => {
+            let source = if !fallback.trim().is_empty() {
+                fallback.trim()
+            } else {
+                param_1.trim()
+            };
+            let detail = source
+                .strip_prefix("Could not list serial ports: ")
+                .unwrap_or(source);
+            Some(i18n::t("Could not list serial ports: {0}").replace("{0}", detail))
+        }
+        "session-save-manual-unavailable" => {
+            if fallback
+                .trim()
+                .starts_with("Saved sessions are edited in the Sessions editor.")
+            {
+                Some(i18n::t("Saved sessions are edited in the Sessions editor.").to_owned())
+            } else if param_1
+                .trim()
+                .starts_with("Saved sessions are edited in the Sessions editor.")
+            {
+                Some(i18n::t("Saved sessions are edited in the Sessions editor.").to_owned())
+            } else {
+                Some(i18n::t("Only manually created connections can be saved here.").to_owned())
+            }
+        }
+        "session-reconnect-target-invalid" => {
+            let source = fallback.trim();
+            if let Some(rest) =
+                source.strip_prefix("invalid SSH algorithm allowlist for saved session `")
+            {
+                if let Some((id, detail)) = rest.split_once("`: ") {
+                    return Some(
+                        i18n::t("invalid SSH algorithm allowlist for saved session `{0}`: {1}")
+                            .replace("{0}", id)
+                            .replace("{1}", detail),
+                    );
+                }
+            }
+            if let Some(rest) = source.strip_prefix("Invalid serial settings for saved session `") {
+                if let Some((id, detail)) = rest.split_once("`: ") {
+                    return Some(
+                        i18n::t("Invalid serial settings for saved session `{0}`: {1}")
+                            .replace("{0}", id)
+                            .replace("{1}", detail),
+                    );
+                }
+            }
+            if let Some(rest) = source.strip_prefix("Serial parity ") {
+                if let Some((parity, rest)) =
+                    rest.split_once(" is not supported for saved session `")
+                {
+                    if let Some(id) = rest.strip_suffix("`; choose None, Odd, or Even.") {
+                        return Some(
+                            i18n::t(
+                                "Serial parity {0} is not supported for saved session `{1}`; choose None, Odd, or Even.",
+                            )
+                            .replace("{0}", parity)
+                            .replace("{1}", id),
+                        );
+                    }
+                }
+            }
+            None
+        }
+        "serial-hex-send-invalid" | "serial-hex-newline-invalid" | "serial-operation-failed" => {
+            let detail = if !param_1.trim().is_empty() {
+                param_1.trim()
+            } else {
+                fallback.trim()
+            };
+            Some(super::serial_advanced::serial_error_display(detail))
+        }
+        "serial-hex-toggled" => {
+            if fallback.trim().starts_with("HEX display disabled.") {
+                Some(i18n::t("HEX display disabled.").to_owned())
+            } else if param_1.trim().starts_with("HEX display disabled.") {
+                Some(i18n::t("HEX display disabled.").to_owned())
+            } else {
+                Some(i18n::t("HEX display enabled.").to_owned())
+            }
+        }
+        "serial-hex-sent" => {
+            let count = fallback
+                .trim()
+                .strip_prefix("Sent ")
+                .and_then(|rest| rest.strip_suffix(" hex byte(s)."))
+                .map(str::to_owned)
+                .or_else(|| {
+                    param_1
+                        .trim()
+                        .strip_prefix("Sent ")
+                        .and_then(|rest| rest.strip_suffix(" hex byte(s)."))
+                        .map(str::to_owned)
+                });
+            Some(match count {
+                Some(count) => i18n::t("Sent {0} hex byte(s).").replace("{0}", &count),
+                None => fallback.to_owned(),
+            })
+        }
+        "serial-hex-newline-updated" => {
+            let label = fallback
+                .trim()
+                .strip_prefix("HEX send newline set to ")
+                .and_then(|rest| rest.strip_suffix('.'))
+                .map(str::to_owned)
+                .or_else(|| {
+                    param_1
+                        .trim()
+                        .strip_prefix("HEX send newline set to ")
+                        .and_then(|rest| rest.strip_suffix('.'))
+                        .map(str::to_owned)
+                });
+            Some(match label {
+                Some(label) => i18n::t("HEX send newline set to {0}.").replace("{0}", &label),
+                None => fallback.to_owned(),
+            })
+        }
+        "serial-dtr-updated" => {
+            if fallback.trim().starts_with("DTR disabled.") {
+                Some(i18n::t("DTR disabled.").to_owned())
+            } else {
+                Some(i18n::t("DTR enabled.").to_owned())
+            }
+        }
+        "serial-rts-updated" => {
+            if fallback.trim().starts_with("RTS disabled.") {
+                Some(i18n::t("RTS disabled.").to_owned())
+            } else {
+                Some(i18n::t("RTS enabled.").to_owned())
+            }
+        }
+        "serial-operation-unavailable" => {
+            let source = if !fallback.trim().is_empty() {
+                fallback.trim()
+            } else {
+                param_1.trim()
+            };
+            let operation = source
+                .strip_suffix(" requires a connected serial session.")
+                .unwrap_or(source);
+            let operation = match operation {
+                "DTR control" => i18n::t("DTR control"),
+                "RTS control" => i18n::t("RTS control"),
+                "Sending BREAK" => i18n::t("Sending BREAK"),
+                "HEX display" => i18n::t("HEX display"),
+                "HEX clear" => i18n::t("HEX clear"),
+                "HEX send newline" => i18n::t("HEX send newline"),
+                "HEX send" => i18n::t("HEX send"),
+                other => other,
+            };
+            Some(i18n::t("{0} requires a connected serial session.").replace("{0}", operation))
+        }
+        "editor-prefilled" => {
+            let title = param_1.trim();
+            Some(if title.is_empty() {
+                i18n::t("Review the connection details before saving.").to_owned()
+            } else {
+                i18n::t("Review the connection details for `{0}` before saving.")
+                    .replace("{0}", title)
+            })
+        }
+        "terminal-input-unmappable" => Some(localize_terminal_input_unmappable(fallback)),
         _ => None,
     }
 }
@@ -1731,7 +2076,7 @@ pub fn localize_status(kind: &str, param_1: &str, param_2: &str, fallback: &str)
             i18n::t("MCP daemon failed to start: {0}").replace("{0}", detail)
         };
     }
-    if let Some(text) = localize_status_special(kind, &param_1, &param_2) {
+    if let Some(text) = localize_status_special(kind, &param_1, &param_2, fallback) {
         return text;
     }
     let Some((_, template)) = STATUS_TEMPLATES.iter().find(|(id, _)| *id == kind) else {
@@ -2808,5 +3153,338 @@ mod tests {
         });
         // The helper restores nothing itself; tests leave the catalog zh-CN.
         assert_eq!(i18n::active_language(), Language::ZhCn);
+    }
+
+    #[test]
+    fn connection_and_serial_status_kinds_localize_and_map_parameters() {
+        zh(|| {
+            let text = |kind: &str, p1: &str, p2: &str, fallback: &str| {
+                localize_status(kind, p1, p2, fallback)
+            };
+            assert_eq!(
+                text("connection-encoding-unavailable", "", "", "raw"),
+                "字符编码只能在已连接的 SSH、Telnet 或串口终端上切换。"
+            );
+            let gbk = yshell_encoding::Encoding::from_id("gbk")
+                .expect("gbk in catalog")
+                .label();
+            assert_eq!(
+                text(
+                    "connection-encoding-changed",
+                    "gbk",
+                    "",
+                    "Character encoding set to GBK."
+                ),
+                format!("字符编码已设为 {gbk}。")
+            );
+            assert_eq!(
+                text("session-local-disconnect-unavailable", "", "", "raw"),
+                "本地 shell 标签没有可断开的远端连接。"
+            );
+            assert_eq!(
+                text("session-reconnect-unavailable", "", "", "raw"),
+                "没有可重连的上一次连接。"
+            );
+            assert_eq!(
+                text(
+                    "quick-connect-serial-ports",
+                    "3",
+                    "",
+                    "Found 3 serial port(s)."
+                ),
+                "已找到 3 个串口。"
+            );
+            assert_eq!(
+                text(
+                    "quick-connect-serial-ports-failed",
+                    "",
+                    "",
+                    "Could not list serial ports: access denied"
+                ),
+                "无法列出串口：access denied"
+            );
+            assert_eq!(
+                text(
+                    "session-save-manual-unavailable",
+                    "",
+                    "",
+                    "Only manually created connections can be saved here."
+                ),
+                "这里只能保存手动创建的连接。"
+            );
+            assert_eq!(
+                text(
+                    "session-save-manual-unavailable",
+                    "",
+                    "",
+                    "Saved sessions are edited in the Sessions editor."
+                ),
+                "已保存会话请在“会话”编辑器中修改。"
+            );
+            assert_eq!(
+                text(
+                    "session-reconnect-target-missing",
+                    "saved-1",
+                    "",
+                    "The saved session `saved-1` no longer exists; cannot reconnect."
+                ),
+                "已保存会话 `saved-1` 已不存在，无法重连。"
+            );
+            assert_eq!(
+                text(
+                    "session-reconnect-target-invalid",
+                    "saved-1",
+                    "",
+                    "invalid SSH algorithm allowlist for saved session `saved-1`: bad allowlist"
+                ),
+                "已保存会话 `saved-1` 的 SSH 算法允许列表无效：bad allowlist"
+            );
+            assert_eq!(
+                text(
+                    "session-reconnect-target-invalid",
+                    "saved-1",
+                    "",
+                    "Invalid serial settings for saved session `saved-1`: serial port must not be empty"
+                ),
+                "已保存会话 `saved-1` 的串口设置无效：serial port must not be empty"
+            );
+            assert_eq!(
+                text(
+                    "session-reconnect-target-invalid",
+                    "saved-1",
+                    "",
+                    "Serial parity Mark is not supported for saved session `saved-1`; choose None, Odd, or Even."
+                ),
+                "已保存会话 `saved-1` 不支持串口校验位 Mark；请选择 None、Odd 或 Even。"
+            );
+            assert_eq!(
+                text(
+                    "editor-prefilled",
+                    "SSH",
+                    "",
+                    "Review the connection details before saving."
+                ),
+                "保存前请检查 `SSH` 的连接信息。"
+            );
+            assert_eq!(
+                text(
+                    "editor-prefilled",
+                    "",
+                    "",
+                    "Review the connection details before saving."
+                ),
+                "保存前请检查连接信息。"
+            );
+            assert_eq!(
+                text(
+                    "terminal-input-unmappable",
+                    "GBK",
+                    "2",
+                    "2 character(s) cannot be encoded in GBK and were not sent: 中漢"
+                ),
+                "2 个字符无法使用 GBK 编码，未发送：中漢"
+            );
+            assert_eq!(
+                text(
+                    "terminal-input-unmappable",
+                    "",
+                    "2",
+                    "2 character(s) cannot be encoded and were not sent: 中漢"
+                ),
+                "2 个字符无法编码，未发送：中漢"
+            );
+            assert_eq!(
+                text(
+                    "terminal-input-unmappable",
+                    "GBK",
+                    "1",
+                    "sync target `git-bash`: 1 character(s) cannot be encoded in GBK and were not sent: é"
+                ),
+                "同步目标 `git-bash`：1 个字符无法使用 GBK 编码，未发送：é"
+            );
+            assert_eq!(
+                text(
+                    "terminal-input-unmappable",
+                    "GBK",
+                    "3",
+                    "2 character(s) cannot be encoded and were not sent: 中漢; sync target `git-bash`: 1 character(s) cannot be encoded in GBK and were not sent: é"
+                ),
+                "2 个字符无法编码，未发送：中漢；同步目标 `git-bash`：1 个字符无法使用 GBK 编码，未发送：é"
+            );
+            assert_eq!(
+                text(
+                    "terminal-input-unmappable",
+                    "GBK",
+                    "1",
+                    "1 character(s) cannot be encoded in GBK and nothing was sent: 中"
+                ),
+                "1 个字符无法使用 GBK 编码，未发送任何内容：中"
+            );
+            // A `"; "` inside the omitted characters is preserved verbatim.
+            assert_eq!(
+                text(
+                    "terminal-input-unmappable",
+                    "",
+                    "1",
+                    "1 character(s) cannot be encoded and were not sent: ; 中"
+                ),
+                "1 个字符无法编码，未发送：; 中"
+            );
+            assert_eq!(
+                text(
+                    "terminal-input-unmappable",
+                    "",
+                    "",
+                    "unrecognized Host detail"
+                ),
+                "unrecognized Host detail"
+            );
+            assert_eq!(
+                text(
+                    "serial-parity-unsupported",
+                    "Mark",
+                    "",
+                    "Serial parity Mark is not supported; choose None, Odd, or Even."
+                ),
+                "不支持串口校验位 Mark；请选择 None、Odd 或 Even。"
+            );
+            assert_eq!(
+                text(
+                    "editor-serial-parity-unsupported",
+                    "Space",
+                    "",
+                    "Serial parity `Space` is not supported; choose none, odd, or even."
+                ),
+                "不支持串口校验位 `Space`；请选择 none、odd 或 even。"
+            );
+            assert_eq!(
+                text(
+                    "settings-new-page-quick-connect-enabled",
+                    "",
+                    "",
+                    "New pages will show Quick Connect."
+                ),
+                "新页面将显示快速连接。"
+            );
+            assert_eq!(
+                text(
+                    "settings-new-page-quick-connect-disabled",
+                    "",
+                    "",
+                    "New pages will open directly in the local shell."
+                ),
+                "新页面将直接打开本地 shell。"
+            );
+            assert_eq!(
+                text(
+                    "quick-connect-closed",
+                    "",
+                    "",
+                    "Closed the Quick Connect layer."
+                ),
+                "已关闭快速连接层。"
+            );
+            assert_eq!(
+                text("serial-hex-toggled", "", "", "HEX display enabled."),
+                "已开启 HEX 显示。"
+            );
+            assert_eq!(
+                text("serial-hex-toggled", "", "", "HEX display disabled."),
+                "已关闭 HEX 显示。"
+            );
+            assert_eq!(
+                text("serial-hex-cleared", "", "", "Cleared the serial HEX log."),
+                "已清空串口 HEX 日志。"
+            );
+            assert_eq!(
+                text("serial-hex-sent", "", "", "Sent 2 hex byte(s)."),
+                "已发送 2 个 HEX 字节。"
+            );
+            assert_eq!(
+                text(
+                    "serial-hex-newline-updated",
+                    "",
+                    "",
+                    "HEX send newline set to CRLF."
+                ),
+                "HEX 发送换行符已设为 CRLF。"
+            );
+            assert_eq!(
+                text(
+                    "serial-hex-newline-invalid",
+                    "",
+                    "",
+                    "Unknown HEX send newline `xx` (expected cr, lf or crlf)."
+                ),
+                "未知 HEX 发送换行符 “xx”（应为 cr、lf 或 crlf）。"
+            );
+            assert_eq!(
+                text(
+                    "serial-hex-send-invalid",
+                    "",
+                    "",
+                    "Enter hex bytes to send (for example: 48 65 6C 6C 6F)."
+                ),
+                "请输入要发送的 HEX 字节（例如：48 65 6C 6C 6F）。"
+            );
+            assert_eq!(
+                text(
+                    "serial-operation-unavailable",
+                    "",
+                    "",
+                    "HEX display requires a connected serial session."
+                ),
+                "HEX 显示 需要已连接的串口会话。"
+            );
+            assert_eq!(
+                text(
+                    "serial-operation-failed",
+                    "",
+                    "",
+                    "No live serial session is attached."
+                ),
+                "没有已连接的串口会话。"
+            );
+            // Quick Connect error detail shares the inline form's mapping.
+            assert_eq!(
+                text(
+                    "quick-connect-error",
+                    "Enter a host name or address.",
+                    "",
+                    "Quick Connect error: Enter a host name or address."
+                ),
+                "快速连接错误：请输入主机名或地址。"
+            );
+            // en-US keeps the Host fallback sentence verbatim.
+            i18n::set_active_language(Language::EnUs);
+            assert_eq!(
+                localize_status(
+                    "connection-encoding-changed",
+                    "gbk",
+                    "",
+                    "Character encoding set to GBK."
+                ),
+                "Character encoding set to GBK."
+            );
+            assert_eq!(
+                localize_status(
+                    "terminal-input-unmappable",
+                    "GBK",
+                    "1",
+                    "1 character(s) cannot be encoded in GBK and were not sent: é"
+                ),
+                "1 character(s) cannot be encoded in GBK and were not sent: é"
+            );
+            assert_eq!(
+                localize_status(
+                    "editor-prefilled",
+                    "SSH",
+                    "",
+                    "Review the connection details before saving."
+                ),
+                "Review the connection details before saving."
+            );
+            i18n::set_active_language(Language::ZhCn);
+        });
     }
 }
