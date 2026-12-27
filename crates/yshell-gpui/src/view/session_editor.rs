@@ -37,8 +37,9 @@
 //!   tri-state Appearance and Terminal rows (`editor_appearance_fields` /
 //!   `editor_terminal_fields`; Inherit <-> Explicit via
 //!   `editor_theme_field_action`, typing via `update_editor_theme_field`),
-//!   reset-all-to-inherit (`reset_all_editor_theme`), icon index
-//!   (`update_editor_icon_index`), custom icon path text
+//!   reset-all-to-inherit (`reset_all_editor_theme`), built-in icon picker index
+//!   (`update_editor_icon_index`: 0 default, 3 custom, 1/2 and 4..=16 presets),
+//!   custom icon path text
 //!   (`update_editor_icon_custom`), icon reset (`reset_editor_icon`) and the
 //!   Notes free-text buffer (`update_editor_notes`).
 //!
@@ -306,6 +307,20 @@ fn editor_tr(en: &'static str) -> &'static str {
         }
         // ---- appearance / icon / notes -----------------------------------
         "Session icon" => "会话图标",
+        "Server" => "服务器",
+        "Database" => "数据库",
+        "Cloud" => "云",
+        "Container" => "容器",
+        "Network" => "网络",
+        "Firewall" => "防火墙",
+        "Storage" => "存储",
+        "Backup" => "备份",
+        "Monitor" => "监控",
+        "Bastion" => "堡垒机",
+        "Workstation" => "工作站",
+        "Web" => "Web",
+        "Mail" => "邮件",
+        "VPN" => "VPN",
         "Custom image path" => "自定义图片路径",
         "Pick an image file with the system file picker. The chosen path fills the custom image field and is saved with the session." => {
             "使用系统文件选择器选择图片。所选路径会填入自定义图片字段，并随会话保存。"
@@ -3370,7 +3385,7 @@ fn theme_source_label(field: &EditorTriStateField) -> String {
 }
 
 fn icon_index_action(index: i32) -> Option<ShellAction> {
-    (0..=3)
+    (0..=SESSION_ICON_INDEX_MAX)
         .contains(&index)
         .then(|| editor_int_action("update_editor_icon_index", index))
 }
@@ -3386,7 +3401,7 @@ fn icon_custom_action(value: &str) -> ShellAction {
 /// The Browse button is real only when the native picker exists on this
 /// target, the Host icon index is `Custom image` (3) and no save is in flight.
 fn icon_browse_enabled(pending: bool, icon_index: i32) -> bool {
-    icon_picker::AVAILABLE && !pending && icon_index == 3
+    icon_picker::AVAILABLE && !pending && icon_index == CUSTOM_ICON_INDEX
 }
 
 // ---- Native custom-icon file picker (Windows) -----------------------------
@@ -3413,10 +3428,13 @@ mod icon_picker {
     /// NUL-separated UTF-16, terminated by a double NUL.
     fn filter_wide() -> Vec<u16> {
         let mut wide: Vec<u16> = Vec::new();
+        let image_files =
+            super::editor_tr("Image files (*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif;*.webp;*.svg)");
+        let all_files = super::editor_tr("All files (*.*)");
         for part in [
-            "Image files (*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif;*.webp;*.svg)",
+            image_files,
             "*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif;*.webp;*.svg",
-            "All files (*.*)",
+            all_files,
             "*.*",
         ] {
             wide.extend(part.encode_utf16());
@@ -3438,7 +3456,7 @@ mod icon_picker {
         file_buffer[existing_len] = 0;
 
         let filter = filter_wide();
-        let title: Vec<u16> = "Choose a session icon image"
+        let title: Vec<u16> = super::editor_tr("Choose a session icon image")
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -3547,7 +3565,20 @@ fn editor_host_detail_display(detail: &str) -> String {
     if i18n::is_english() {
         return detail.to_owned();
     }
-    let key: Option<&'static str> = match detail.trim() {
+    let trimmed = detail.trim();
+    if let Some(proxy_id) = trimmed
+        .strip_prefix("the selected managed proxy `")
+        .and_then(|rest| rest.strip_suffix("` is no longer available; choose another proxy"))
+    {
+        return format!("选中的托管代理 `{proxy_id}` 已不可用，请选择其他代理或“无代理”。");
+    }
+    if let Some(session_id) = trimmed
+        .strip_prefix("saved session `")
+        .and_then(|rest| rest.strip_suffix("` was not found"))
+    {
+        return format!("找不到已保存会话「{session_id}」。");
+    }
+    let key: Option<&'static str> = match trimmed {
         "editor session name must not be empty" => Some("Enter a session name before saving."),
         "editor host must not be empty" => Some("Enter a host before saving."),
         "editor port must be a valid integer between 1 and 65535"
@@ -3575,7 +3606,26 @@ fn editor_host_detail_display(detail: &str) -> String {
         "the session is no longer connected" => Some("The session is no longer connected."),
         _ => None,
     };
-    key.map_or_else(|| detail.to_owned(), |key| editor_tr(key).to_owned())
+    key.map_or_else(
+        || crate::view::language::localize_theme_field_error(trimmed),
+        |key| editor_tr(key).to_owned(),
+    )
+}
+
+/// Localize the fixed Host sentence for a dangling legacy proxy reference;
+/// protocol/address summaries stay verbatim.
+fn editor_proxy_detail_display(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || i18n::is_english() {
+        return trimmed.to_owned();
+    }
+    if let Some(proxy_id) = trimmed
+        .strip_prefix("Missing proxy profile `")
+        .and_then(|rest| rest.strip_suffix("` (legacy per-session proxy reference)."))
+    {
+        return format!("缺少代理配置 `{proxy_id}`（旧版按会话代理引用）。");
+    }
+    trimmed.to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -5177,14 +5227,133 @@ fn editor_scrim(card: Stateful<Div>, theme: &Theme, cx: &mut Context<ShellView>)
         .child(card)
 }
 
-/// Label of one icon preset row, indexed like `editor_icon_index`.
-fn icon_option_label(index: i32) -> &'static str {
-    match index {
-        1 => "Preset · Server",
-        2 => "Preset · Database",
-        3 => "Custom image",
-        _ => "Default",
+/// Highest valid `editor_icon_index`; `3` stays reserved for a custom image.
+const SESSION_ICON_INDEX_MAX: i32 = 16;
+/// Reserved Session Editor index for a custom image path.
+const CUSTOM_ICON_INDEX: i32 = 3;
+
+/// `(Host editor icon index, embedded asset, localized label)` for the built-in
+/// session icon picker. Indices mirror `runtime::session_icon`; index 3 is not
+/// a built-in tile and is offered as the separate Custom image option.
+const SESSION_ICON_OPTIONS: &[(i32, &str, &str)] = &[
+    (0, "terminal", "Default"),
+    (1, "session-server", "Server"),
+    (2, "session-database", "Database"),
+    (4, "session-cloud", "Cloud"),
+    (5, "session-container", "Container"),
+    (6, "session-network", "Network"),
+    (7, "session-firewall", "Firewall"),
+    (8, "session-storage", "Storage"),
+    (9, "session-backup", "Backup"),
+    (10, "session-monitor", "Monitor"),
+    (11, "session-proxy", "Proxy"),
+    (12, "session-bastion", "Bastion"),
+    (13, "session-workstation", "Workstation"),
+    (14, "session-web", "Web"),
+    (15, "session-mail", "Mail"),
+    (16, "session-vpn", "VPN"),
+];
+
+fn icon_option(index: i32) -> Option<(i32, &'static str, &'static str)> {
+    SESSION_ICON_OPTIONS
+        .iter()
+        .copied()
+        .find(|(candidate, _, _)| *candidate == index)
+}
+
+/// Embedded asset shown for an icon index, including the custom-image slot.
+fn icon_option_asset(index: i32) -> &'static str {
+    if index == CUSTOM_ICON_INDEX {
+        "link"
+    } else {
+        icon_option(index)
+            .map(|(_, asset, _)| asset)
+            .unwrap_or("terminal")
     }
+}
+
+/// Label / tooltip of one icon option, indexed like `editor_icon_index`.
+fn icon_option_label(index: i32) -> &'static str {
+    if index == CUSTOM_ICON_INDEX {
+        return "Custom image";
+    }
+    icon_option(index)
+        .map(|(_, _, label)| label)
+        .unwrap_or("Default")
+}
+
+/// Compact 8 × 2 icon grid for the built-in session icons. Selection is
+/// Host-owned: a click sends `update_editor_icon_index` and the projected
+/// `icon_index` decides which tile is highlighted.
+fn session_editor_icon_grid(
+    selected: i32,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+) -> Div {
+    let mut grid = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .flex_none()
+        .p(px(4.0))
+        .rounded_md()
+        .bg(theme.control_bg);
+    for row_options in SESSION_ICON_OPTIONS.chunks_exact(8) {
+        let mut row = div().flex().flex_row().gap_1().flex_none();
+        for &(index, asset_name, _) in row_options {
+            let label = SharedString::from(editor_tr(icon_option_label(index)));
+            let selected_tile = selected == index;
+            let tint = if selected_tile {
+                theme.accent
+            } else {
+                theme.text_secondary
+            };
+            let hover_bg = if selected_tile {
+                theme.accent_soft
+            } else {
+                theme.control_hover_bg
+            };
+            let mut tile = div()
+                .id(SharedString::from(format!(
+                    "session-editor-icon-option-{index}"
+                )))
+                .role(Role::ListItem)
+                .aria_label(label.clone())
+                .aria_selected(selected_tile)
+                .aria_disabled(!enabled)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(30.0))
+                .rounded(px(4.0))
+                .when(selected_tile, |el| {
+                    el.bg(theme.accent_soft)
+                        .border_1()
+                        .border_color(theme.accent)
+                })
+                .child(icons::icon(asset_name, icons::ICON_LG, tint));
+            if enabled {
+                tile = tile
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, window, cx| {
+                            cx.stop_propagation();
+                            this.session_editor_select_icon_index(index, window, cx);
+                        }),
+                    );
+            } else {
+                tile = tile.opacity(0.5).cursor_not_allowed();
+            }
+            let tile = accessibility::with_tooltip(tile, label, theme);
+            row = row.child(tile);
+        }
+        grid = grid.child(row);
+    }
+    grid
 }
 
 /// Small × close button for sub-dialog headers (same idiom as the editor
@@ -7670,13 +7839,9 @@ impl ShellView {
             detail
         };
         if !selected_detail.is_empty() {
-            col = col.child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(selected_detail)),
-            );
+            col = col.child(div().w_full().text_xs().text_color(theme.text_muted).child(
+                SharedString::from(editor_proxy_detail_display(&selected_detail)),
+            ));
         }
         if view.proxy_selected_missing {
             col = col.child(editor_warning(
@@ -7694,7 +7859,7 @@ impl ShellView {
                     .w_full()
                     .text_xs()
                     .text_color(theme.text_secondary)
-                    .child(SharedString::from(legacy)),
+                    .child(SharedString::from(editor_proxy_detail_display(&legacy))),
                 theme,
             ));
         }
@@ -8315,10 +8480,10 @@ impl ShellView {
         row
     }
 
-    /// Icon row (General): preview glyph, four Host icon index options as a
-    /// Settings choice track on the right of the label + description, reset and
-    /// — when `Custom image` is selected — the typed custom path plus the real
-    /// native Browse button (disabled only while unavailable / saving).
+    /// Icon row (General): live preview, a compact 8 × 2 grid of the 16
+    /// built-in Host icon options, a separate Custom image entry, reset and —
+    /// when Custom image is selected — the typed path plus the real native
+    /// Browse button (disabled only while unavailable / saving).
     fn session_editor_icon_block(
         &self,
         view: &SessionEditorView,
@@ -8326,32 +8491,7 @@ impl ShellView {
         cx: &mut Context<ShellView>,
     ) -> Stateful<Div> {
         let pending = self.session_editor.save_pending;
-        let glyph = match view.icon_index {
-            1 => "S",
-            2 => "D",
-            3 => "★",
-            _ => "•",
-        };
-        let options: Vec<(SharedString, bool)> = (0..=3i32)
-            .map(|index| {
-                (
-                    SharedString::from(editor_tr(icon_option_label(index))),
-                    view.icon_index == index,
-                )
-            })
-            .collect();
-        let track = super::settings_style::choice_track(
-            "session-editor-icon",
-            &options,
-            !pending,
-            theme,
-            cx,
-            Rc::new(|this, index, window, cx| {
-                if let Ok(index) = i32::try_from(index) {
-                    this.session_editor_select_icon_index(index, window, cx);
-                }
-            }),
-        );
+        let grid = session_editor_icon_grid(view.icon_index, !pending, theme, cx);
         let mut block = div()
             .id("session-editor-icon-block")
             .flex()
@@ -8362,7 +8502,7 @@ impl ShellView {
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .justify_between()
                     .gap_4()
                     .w_full()
@@ -8399,10 +8539,11 @@ impl ShellView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child(glyph),
+                                            .child(icons::icon(
+                                                icon_option_asset(view.icon_index),
+                                                icons::ICON_SM,
+                                                theme.text_primary,
+                                            )),
                                     ),
                             )
                             .child(
@@ -8412,9 +8553,79 @@ impl ShellView {
                                     .child(editor_tr("Shown in the session list.")),
                             ),
                     )
-                    .child(track),
+                    .child(grid),
             );
-        if view.icon_index == 3 {
+        let selected_custom = view.icon_index == CUSTOM_ICON_INDEX;
+        let custom_label = SharedString::from(editor_tr("Custom image"));
+        let custom_icon_tint = if selected_custom {
+            theme.accent
+        } else {
+            theme.text_secondary
+        };
+        let custom_hover_bg = if selected_custom {
+            theme.accent_soft
+        } else {
+            theme.control_hover_bg
+        };
+        let mut custom_option = div()
+            .id("session-editor-icon-custom-option")
+            .role(Role::Button)
+            .aria_label(custom_label.clone())
+            .aria_disabled(pending)
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .h(px(28.0))
+            .px_2()
+            .rounded_md()
+            .bg(if selected_custom {
+                theme.accent_soft
+            } else {
+                theme.control_bg
+            })
+            .when(selected_custom, |el| {
+                el.border_1().border_color(theme.accent)
+            })
+            .text_xs()
+            .text_color(if selected_custom {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            })
+            .child(icons::icon("link", icons::ICON_SM, custom_icon_tint))
+            .child(custom_label.clone());
+        if !pending {
+            custom_option = custom_option
+                .cursor_pointer()
+                .hover(move |style| style.bg(custom_hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.session_editor_select_icon_index(CUSTOM_ICON_INDEX, window, cx);
+                    }),
+                );
+        } else {
+            custom_option = custom_option.opacity(0.5).cursor_not_allowed();
+        }
+        block = block.child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .w_full()
+                .flex_none()
+                .px_3()
+                .pb_2p5()
+                .child(accessibility::with_tooltip(
+                    custom_option,
+                    custom_label,
+                    theme,
+                )),
+        );
+        if selected_custom {
             let browse_enabled = icon_browse_enabled(
                 pending || self.session_editor.icon_pick_in_flight,
                 view.icon_index,
@@ -13048,7 +13259,15 @@ mod tests {
             icon_index_action(3),
             Some(call("update_editor_icon_index", vec![HostArg::Int(3)]))
         );
-        assert_eq!(icon_index_action(4), None);
+        assert_eq!(
+            icon_index_action(4),
+            Some(call("update_editor_icon_index", vec![HostArg::Int(4)]))
+        );
+        assert_eq!(
+            icon_index_action(16),
+            Some(call("update_editor_icon_index", vec![HostArg::Int(16)]))
+        );
+        assert_eq!(icon_index_action(17), None);
         assert_eq!(icon_index_action(-1), None);
         assert_eq!(icon_reset_action(), call("reset_editor_icon", vec![]));
         assert_eq!(
@@ -13066,10 +13285,16 @@ mod tests {
             )
         );
         assert_eq!(icon_option_label(0), "Default");
-        assert_eq!(icon_option_label(1), "Preset · Server");
-        assert_eq!(icon_option_label(2), "Preset · Database");
+        assert_eq!(icon_option_label(1), "Server");
+        assert_eq!(icon_option_label(2), "Database");
+        assert_eq!(icon_option_label(4), "Cloud");
+        assert_eq!(icon_option_label(16), "VPN");
         assert_eq!(icon_option_label(3), "Custom image");
-        assert_eq!(icon_option_label(9), "Default");
+        assert_eq!(icon_option_label(99), "Default");
+        assert_eq!(icon_option_asset(0), "terminal");
+        assert_eq!(icon_option_asset(3), "link");
+        assert_eq!(icon_option_asset(4), "session-cloud");
+        assert_eq!(icon_option_asset(16), "session-vpn");
         // Icon Browse opens the native picker in the Shell process and sends
         // the picked path through the existing Host `update_editor_icon_custom`
         // ui_call; no `request_editor_icon_browse` call is needed (that Host
@@ -13078,7 +13303,7 @@ mod tests {
         // save is in flight.
         assert_eq!(icon_browse_enabled(false, 3), icon_picker::AVAILABLE);
         assert!(!icon_browse_enabled(true, 3));
-        for index in [0, 1, 2, -1, 4] {
+        for index in [0, 1, 2, -1, 4, 16] {
             assert!(!icon_browse_enabled(false, index));
         }
         // The chosen path reuses the exact Host custom-icon update.
@@ -14570,5 +14795,67 @@ mod tests {
         let view = SessionEditorView::from_projection(&hidden);
         assert_eq!(view.preview, None);
         assert_eq!(view.preview_background, [0, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod i18n_audit_tests {
+    use super::*;
+    use crate::view::i18n::set_active_language;
+    use crate::view::language::Language;
+
+    #[test]
+    fn host_theme_field_and_lookup_errors_localize() {
+        set_active_language(Language::ZhCn);
+        assert_eq!(
+            editor_host_detail_display("appearance.font_size: font size must be between 6 and 72"),
+            "字体大小：必须在 6 到 72 之间。"
+        );
+        assert_eq!(
+            editor_host_detail_display("appearance.color_scheme: unknown color scheme id"),
+            "配色方案：未知的配色方案 ID。"
+        );
+        assert_eq!(
+            editor_host_detail_display(
+                "the selected managed proxy `p1` is no longer available; choose another proxy"
+            ),
+            "选中的托管代理 `p1` 已不可用，请选择其他代理或“无代理”。"
+        );
+        assert_eq!(
+            editor_host_detail_display("saved session `s1` was not found"),
+            "找不到已保存会话「s1」。"
+        );
+        assert_eq!(
+            editor_proxy_detail_display(
+                "Missing proxy profile `old` (legacy per-session proxy reference)."
+            ),
+            "缺少代理配置 `old`（旧版按会话代理引用）。"
+        );
+        // Technical proxy summaries stay verbatim.
+        assert_eq!(
+            editor_proxy_detail_display("SOCKS5 · proxy.example.com:1080"),
+            "SOCKS5 · proxy.example.com:1080"
+        );
+        // Unknown raw detail still passes through unchanged.
+        assert_eq!(editor_host_detail_display("disk full"), "disk full");
+
+        set_active_language(Language::EnUs);
+        assert_eq!(
+            editor_host_detail_display("appearance.font_size: font size must be between 6 and 72"),
+            "appearance.font_size: font size must be between 6 and 72"
+        );
+        assert_eq!(
+            editor_host_detail_display(
+                "the selected managed proxy `p1` is no longer available; choose another proxy"
+            ),
+            "the selected managed proxy `p1` is no longer available; choose another proxy"
+        );
+        assert_eq!(
+            editor_proxy_detail_display(
+                "Missing proxy profile `old` (legacy per-session proxy reference)."
+            ),
+            "Missing proxy profile `old` (legacy per-session proxy reference)."
+        );
+        set_active_language(Language::ZhCn);
     }
 }

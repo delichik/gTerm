@@ -16,21 +16,23 @@
 //!   than [`PANEL_DRAG_THRESHOLD`] keeps the press a click: releasing a stripe
 //!   press still toggles the panel (Host `toggle_panel_visible`, exactly as
 //!   before).
-//! * No Host call is made while dragging. Targets are **button-sized slot
-//!   targets** ([`VisibilityTarget`], always [`STRIPE_BUTTON_SIZE`] = 28×28):
-//!   every rendered visibility button in the six slots, plus a same-size
-//!   placeholder at the canonical stripe-button position of a slot that has
-//!   no button right now (default: `LeftBottom`). A target is valid only when
-//!   its slot differs from the source panel's slot.
+//! * No Host call is made while dragging. Targets are slot targets: every
+//!   rendered visibility button in the six slots, plus a same-size placeholder
+//!   at the canonical stripe-button position of a slot that has no button
+//!   right now (default: `LeftBottom`). The 28×28 buttons ([`VisibilityTarget`],
+//!   [`STRIPE_BUTTON_SIZE`]) are the drag origin and remain exact drop targets,
+//!   while the **whole previewed slot region** is also a drop target. A target
+//!   is valid only when its slot differs from the source panel's slot.
 //! * While the pointer is over a valid target the overlay previews the
 //!   **whole target slot's region** — the rectangle the panel will occupy once
 //!   it opens — with a translucent `theme.accent` fill and a 2 px accent
 //!   border. The slot region is computed from the same layout the shell
 //!   renders (dock widths, bottom height, paired split ratios, and the current
-//!   visibility of the sibling slot). The 28×28 visibility button under the
-//!   pointer still gets its small accent outline, and a floating chip with the
-//!   panel icon/title follows the pointer. The overlay paints only and owns no
-//!   hitbox.
+//!   visibility of the sibling slot). While the pointer is on a 28×28
+//!   visibility button it still gets its small accent outline; in the rest of
+//!   the slot body only the whole-slot preview is painted. A floating chip
+//!   with the panel icon/title follows the pointer. The overlay paints only
+//!   and owns no hitbox.
 //! * Release over a valid target sends the Host
 //!   `panel_action([source_panel_id, "move-<slot>"])` — `move-left-top`,
 //!   `move-left-bottom`, `move-bottom-left`, `move-right-top`,
@@ -369,9 +371,33 @@ pub fn visibility_targets(
     targets
 }
 
-/// The valid drop target under a body-relative pointer position: a 28×28
-/// button target whose slot differs from `source_slot`'s slot. `None` when the
-/// pointer is elsewhere or only over the source slot itself.
+/// All six dock slots in stable visual order (left column top → bottom, bottom
+/// row left → right, right column top → bottom). Used only to resolve the
+/// whole-slot drop regions in a deterministic order.
+const DROP_HIT_SLOTS: [DockSlot; 6] = [
+    DockSlot::LeftTop,
+    DockSlot::LeftBottom,
+    DockSlot::RightTop,
+    DockSlot::RightBottom,
+    DockSlot::BottomLeft,
+    DockSlot::BottomRight,
+];
+
+/// The valid drop target under a body-relative pointer position.
+///
+/// A slot differs from `source_slot`'s slot and the pointer is either:
+/// * directly over one of its 28×28 tool-stripe buttons / empty placeholders
+///   (these exact hits win so the visibility-button affordance never changes),
+///   or
+/// * anywhere inside the slot's [`slot_preview_rect`] (the whole highlighted
+///   region is droppable).
+///
+/// When whole-slot previews overlap (for example the visible Top pane previews
+/// the full column while its hidden Bottom sibling only previews the lower
+/// half), the **smaller, more specific** region wins. Two equally sized
+/// closed-slot previews choose the slot whose canonical stripe button is
+/// nearest, so the left/right or top/bottom half still maps to the expected
+/// slot. `None` when the pointer is elsewhere or only over the source slot.
 pub fn visibility_drop_target(
     state: &ShellState,
     body_width: f32,
@@ -383,14 +409,65 @@ pub fn visibility_drop_target(
     if !pointer_x.is_finite() || !pointer_y.is_finite() {
         return None;
     }
-    visibility_targets(state, body_width, body_height)
-        .into_iter()
+    let targets = visibility_targets(state, body_width, body_height);
+    if targets.is_empty() {
+        return None;
+    }
+    // Exact button/placeholder wins before the broad slot region.
+    if let Some(target) = targets
+        .iter()
         .find(|target| target.slot != source_slot && target.contains(pointer_x, pointer_y))
+    {
+        return Some(*target);
+    }
+    let mut best: Option<(f32, f32, VisibilityTarget)> = None;
+    for slot in DROP_HIT_SLOTS {
+        if slot == source_slot {
+            continue;
+        }
+        let Some(rect) = slot_preview_rect(state, body_width, body_height, slot) else {
+            continue;
+        };
+        if !rect.contains(pointer_x, pointer_y) {
+            continue;
+        }
+        // The slot preview is the full open region; the returned target still
+        // names the slot and its nearest canonical button (for the small
+        // button cue, which is only painted when the pointer is on it).
+        let Some(&target) = targets
+            .iter()
+            .filter(|target| target.slot == slot)
+            .min_by(|a, b| {
+                let (ax, ay) = a.center();
+                let (bx, by) = b.center();
+                let da = (ax - pointer_x).powi(2) + (ay - pointer_y).powi(2);
+                let db = (bx - pointer_x).powi(2) + (by - pointer_y).powi(2);
+                da.total_cmp(&db)
+            })
+        else {
+            continue;
+        };
+        let area = rect.width * rect.height;
+        let (tx, ty) = target.center();
+        let distance = (tx - pointer_x).powi(2) + (ty - pointer_y).powi(2);
+        let better = match best {
+            None => true,
+            Some((best_area, best_distance, _)) => {
+                area < best_area - 1e-4
+                    || ((area - best_area).abs() <= 1e-4 && distance < best_distance - 1e-4)
+            }
+        };
+        if better {
+            best = Some((area, distance, target));
+        }
+    }
+    best.map(|(_, _, target)| target)
 }
 
 /// Rectangle a target slot will occupy once the dragged panel is opened there,
-/// in body-relative logical px. Purely descriptive: the overlay paints it, the
-/// drop hit-test still uses the 28×28 visibility buttons.
+/// in body-relative logical px. The overlay paints it, and the drop hit-test
+/// accepts the whole rectangle (with the 28×28 visibility buttons taking
+/// precedence and overlapping previews resolved by specificity).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SlotPreviewRect {
     pub slot: DockSlot,
@@ -672,9 +749,10 @@ impl ShellView {
     }
 
     /// Window capture-phase left-button release: finishes a drag with Host
-    /// `panel_action([source, "move-<slot>"])` when over a valid button-sized
-    /// target of a different slot; otherwise a no-op. A sub-threshold release
-    /// is the existing visibility toggle (`TogglePanel` -> Host
+    /// `panel_action([source, "move-<slot>"])` when over a valid target of a
+    /// different slot — a 28×28 button/placeholder or anywhere inside its
+    /// previewed slot region; otherwise a no-op. A sub-threshold release is the
+    /// existing visibility toggle (`TogglePanel` -> Host
     /// `toggle_panel_visible`).
     pub(crate) fn on_panel_pointer_up(
         &mut self,
@@ -786,10 +864,10 @@ impl ShellView {
     /// Drag overlay painted inside the body after every other child: (a) the
     /// **whole target slot region** the dragged panel will occupy once opened
     /// (translucent accent fill + 2 px accent border), (b) the same-size 28×28
-    /// accent outline on the visibility button / empty-slot placeholder under
-    /// the pointer, and (c) the small floating chip with the dragged panel's
-    /// icon/title following the pointer. Pure paint: no hitbox, no Host state
-    /// is touched while dragging.
+    /// accent outline only when the pointer is actually on the visibility
+    /// button / empty-slot placeholder, and (c) the small floating chip with
+    /// the dragged panel's icon/title following the pointer. Pure paint: no
+    /// hitbox, no Host state is touched while dragging.
     pub(crate) fn panel_drag_overlay(
         &self,
         theme: &Theme,
@@ -826,20 +904,22 @@ impl ShellView {
                         .border_color(theme.accent),
                 );
             }
-            // The button-sized outline under the pointer stays as the drop
-            // affordance cue on top of the slot preview.
-            layer = layer.child(
-                div()
-                    .id("panel-drag-target-frame")
-                    .absolute()
-                    .left(px(target.x))
-                    .top(px(target.y))
-                    .w(px(target.size))
-                    .h(px(target.size))
-                    .rounded_md()
-                    .border_2()
-                    .border_color(theme.accent),
-            );
+            // Keep the button-sized cue only while the pointer is on that
+            // button; elsewhere the whole-slot preview is the drop affordance.
+            if target.contains(rel_x, rel_y) {
+                layer = layer.child(
+                    div()
+                        .id("panel-drag-target-frame")
+                        .absolute()
+                        .left(px(target.x))
+                        .top(px(target.y))
+                        .w(px(target.size))
+                        .h(px(target.size))
+                        .rounded_md()
+                        .border_2()
+                        .border_color(theme.accent),
+                );
+            }
         }
         let (chip_x, chip_y) = drag_chip_position(rel_x, rel_y, body_width, body_height);
         layer = layer.child(Self::panel_drag_chip(theme, drag.panel, chip_x, chip_y));
@@ -1073,37 +1153,126 @@ mod tests {
     }
 
     #[test]
-    fn drop_hit_testing_is_button_sized_not_positional_bands() {
+    fn drop_hit_testing_accepts_the_whole_slot_preview_and_keeps_button_hits() {
         let state = default_state();
         let (w, h) = (1280.0, 746.0);
         let source = DockSlot::LeftTop;
-        // Center of the RightTop visibility button -> RightTop target.
-        let rt = target_for_slot(&visibility_targets(&state, w, h), DockSlot::RightTop);
+        let targets = visibility_targets(&state, w, h);
+        let rt = target_for_slot(&targets, DockSlot::RightTop);
+        let lt = target_for_slot(&targets, DockSlot::LeftTop);
+        let lb = target_for_slot(&targets, DockSlot::LeftBottom);
+
+        // Exact button centers still hit their own slot first.
         let (cx, cy) = rt.center();
         assert_eq!(
             visibility_drop_target(&state, w, h, cx, cy, source).map(|t| t.slot),
             Some(DockSlot::RightTop)
         );
-        // Empty-slot placeholder (LeftBottom) is a same-size target too.
-        let lb = target_for_slot(&visibility_targets(&state, w, h), DockSlot::LeftBottom);
         let (cx, cy) = lb.center();
         assert_eq!(
             visibility_drop_target(&state, w, h, cx, cy, source).map(|t| (t.slot, t.placeholder)),
             Some((DockSlot::LeftBottom, true))
         );
-        // The source slot itself is never a valid target.
-        let lt = target_for_slot(&visibility_targets(&state, w, h), DockSlot::LeftTop);
         let (cx, cy) = lt.center();
         assert_eq!(visibility_drop_target(&state, w, h, cx, cy, source), None);
-        // The old positional bands/midpoints are NOT targets anymore: the
-        // workspace center, the old left/right band midpoints (y=390 body
-        // coords), and points just outside the 28x28 button all miss.
+
+        // Points inside the highlighted slot region are now droppable even
+        // when they are not on a 28×28 button. RightTop's visible pane previews
+        // its own top half (RightBottom is also visible), so its center targets
+        // RightTop; a point in RightBottom's lower half targets RightBottom.
+        let rt_rect = slot_preview_rect(&state, w, h, DockSlot::RightTop).expect("rt rect");
+        let rt_body = (
+            rt_rect.x + rt_rect.width * 0.5,
+            rt_rect.y + rt_rect.height * 0.5,
+        );
+        assert_eq!(
+            visibility_drop_target(&state, w, h, rt_body.0, rt_body.1, source).map(|t| t.slot),
+            Some(DockSlot::RightTop)
+        );
+        let rb_rect = slot_preview_rect(&state, w, h, DockSlot::RightBottom).expect("rb rect");
+        let rb_body = (
+            rb_rect.x + rb_rect.width * 0.5,
+            rb_rect.y + rb_rect.height * 0.5,
+        );
+        assert_eq!(
+            visibility_drop_target(&state, w, h, rb_body.0, rb_body.1, source).map(|t| t.slot),
+            Some(DockSlot::RightBottom)
+        );
+
+        // Overlap rule: LeftTop is the visible top pane (its solo preview covers
+        // the whole column) and LeftBottom is closed (preview = bottom half).
+        // The smaller, more specific bottom region wins there; the top half is
+        // still LeftTop. Use a RightBottom source so neither is the source slot.
+        let overlap_source = DockSlot::RightBottom;
+        let lt_rect = slot_preview_rect(&state, w, h, DockSlot::LeftTop).expect("lt rect");
+        let lb_rect = slot_preview_rect(&state, w, h, DockSlot::LeftBottom).expect("lb rect");
+        let top_point = (lt_rect.x + lt_rect.width * 0.5, lt_rect.y + 20.0);
+        let bottom_point = (
+            lb_rect.x + lb_rect.width * 0.5,
+            lb_rect.y + lb_rect.height * 0.5,
+        );
+        assert_eq!(
+            visibility_drop_target(&state, w, h, top_point.0, top_point.1, overlap_source)
+                .map(|t| t.slot),
+            Some(DockSlot::LeftTop)
+        );
+        assert_eq!(
+            visibility_drop_target(&state, w, h, bottom_point.0, bottom_point.1, overlap_source)
+                .map(|t| t.slot),
+            Some(DockSlot::LeftBottom)
+        );
+
+        // Both bottom slots are closed, so both future previews cover the same
+        // bottom row. The nearest canonical stripe button picks the left or
+        // right half deterministically.
+        let bottom_rect =
+            slot_preview_rect(&state, w, h, DockSlot::BottomLeft).expect("bottom rect");
+        let bottom_left_point = (
+            bottom_rect.x + bottom_rect.width * 0.25,
+            bottom_rect.y + bottom_rect.height * 0.5,
+        );
+        let bottom_right_point = (
+            bottom_rect.x + bottom_rect.width * 0.75,
+            bottom_rect.y + bottom_rect.height * 0.5,
+        );
+        assert_eq!(
+            visibility_drop_target(
+                &state,
+                w,
+                h,
+                bottom_left_point.0,
+                bottom_left_point.1,
+                source
+            )
+            .map(|t| t.slot),
+            Some(DockSlot::BottomLeft)
+        );
+        assert_eq!(
+            visibility_drop_target(
+                &state,
+                w,
+                h,
+                bottom_right_point.0,
+                bottom_right_point.1,
+                source
+            )
+            .map(|t| t.slot),
+            Some(DockSlot::BottomRight)
+        );
+
+        // The source slot's own region is still never a valid target.
+        assert_eq!(
+            visibility_drop_target(&state, w, h, top_point.0, top_point.1, DockSlot::LeftTop),
+            None
+        );
+
+        // Points outside every slot preview and every 28×28 button still miss:
+        // workspace center, the side stripes between buttons, the old band
+        // midpoints, and just-outside-button points.
         for (px, py) in [
             (640.0, 390.0),
             (18.0, 390.0),
             (1262.0, 390.0),
-            (500.0, 690.0), // old bottom band left half
-            (800.0, 690.0), // old bottom band right half
             (lt.x - 1.0, lt.y + 14.0),
             (lt.x + 14.0, lt.y - 1.0),
             (rt.x + rt.size + 0.5, rt.y + 14.0),
@@ -1113,7 +1282,7 @@ mod tests {
             assert_eq!(
                 visibility_drop_target(&state, w, h, px, py, source),
                 None,
-                "({px},{py}) must not be a positional/band target"
+                "({px},{py}) must not be a drop target"
             );
         }
         // Slot identity decides validity, not which panel is there: pointing
@@ -1142,6 +1311,10 @@ mod tests {
         assert!(visibility_targets(&state, w, 0.0).is_empty());
         assert_eq!(
             visibility_drop_target(&state, 0.0, 0.0, 10.0, 10.0, source),
+            None
+        );
+        assert_eq!(
+            visibility_drop_target(&state, w, h, f32::NAN, 10.0, source),
             None
         );
     }
@@ -1329,7 +1502,9 @@ mod tests {
         let right_w = state.right_dock_width.max(180.0);
         assert_eq!((left_w, right_w), (240.0, 260.0));
         let right_x = w - 36.0 - right_w;
-        let column_avail = h - 5.0;
+        let split_gap = SPLIT_HANDLE_THICKNESS;
+        let dock_gap = DOCK_HANDLE_THICKNESS;
+        let column_avail = h - split_gap;
         // Left top is already solo -> full column height.
         assert_preview(
             slot_preview_rect(&state, w, h, DockSlot::LeftTop),
@@ -1341,7 +1516,12 @@ mod tests {
         assert_preview(
             slot_preview_rect(&state, w, h, DockSlot::LeftBottom),
             DockSlot::LeftBottom,
-            (36.0, column_avail * 0.5 + 5.0, left_w, column_avail * 0.5),
+            (
+                36.0,
+                column_avail * 0.5 + split_gap,
+                left_w,
+                column_avail * 0.5,
+            ),
         );
         // Right has both panes already visible -> each gets its 50 % share.
         assert_preview(
@@ -1354,15 +1534,15 @@ mod tests {
             DockSlot::RightBottom,
             (
                 right_x,
-                column_avail * 0.5 + 5.0,
+                column_avail * 0.5 + split_gap,
                 right_w,
                 column_avail * 0.5,
             ),
         );
         // Bottom row is closed: opening either corner is solo -> whole center
         // span between the visible left/right columns (36 + 240 + 5 ..).
-        let center_x = 36.0 + left_w + 5.0;
-        let center_w = w - 72.0 - (left_w + 5.0) - (right_w + 5.0);
+        let center_x = 36.0 + left_w + dock_gap;
+        let center_w = w - 72.0 - (left_w + dock_gap) - (right_w + dock_gap);
         assert_eq!((center_x, center_w), (281.0, 698.0));
         let bottom_y = h - state.bottom_dock_height.max(120.0);
         assert_eq!(bottom_y, 526.0);
@@ -1393,9 +1573,11 @@ mod tests {
         assert_eq!(layout.bottom_panels().len(), 2);
         let left_w = state.left_dock_width.max(160.0);
         let right_w = state.right_dock_width.max(180.0);
-        let center_x = 36.0 + left_w + 5.0;
-        let center_w = w - 72.0 - (left_w + 5.0) - (right_w + 5.0);
-        let avail = center_w - 5.0;
+        let dock_gap = DOCK_HANDLE_THICKNESS;
+        let split_gap = SPLIT_HANDLE_THICKNESS;
+        let center_x = 36.0 + left_w + dock_gap;
+        let center_w = w - 72.0 - (left_w + dock_gap) - (right_w + dock_gap);
+        let avail = center_w - split_gap;
         let left_w = avail * 0.62;
         let right_w = avail - left_w;
         assert_preview(
@@ -1406,7 +1588,7 @@ mod tests {
         assert_preview(
             slot_preview_rect(&state, w, h, DockSlot::BottomRight),
             DockSlot::BottomRight,
-            (center_x + left_w + 5.0, h - 220.0, right_w, 220.0),
+            (center_x + left_w + split_gap, h - 220.0, right_w, 220.0),
         );
         // Right dock now shows only RightTop: opening RightBottom would split
         // the right column at the right ratio.
@@ -1414,7 +1596,12 @@ mod tests {
         assert_preview(
             slot_preview_rect(&state, w, h, DockSlot::RightBottom),
             DockSlot::RightBottom,
-            (right_x, (h - 5.0) * 0.5 + 5.0, 260.0, (h - 5.0) * 0.5),
+            (
+                right_x,
+                (h - split_gap) * 0.5 + split_gap,
+                260.0,
+                (h - split_gap) * 0.5,
+            ),
         );
     }
 
@@ -1458,7 +1645,8 @@ mod tests {
         assert_eq!(layout.left_panels().len(), 2);
         assert_eq!(layout.right_panels().len(), 2);
         assert!(layout.bottom_panels().is_empty());
-        let avail = h - 5.0;
+        let split_gap = SPLIT_HANDLE_THICKNESS;
+        let avail = h - split_gap;
         assert_preview(
             slot_preview_rect(&state, w, h, DockSlot::LeftTop),
             DockSlot::LeftTop,
@@ -1467,7 +1655,7 @@ mod tests {
         assert_preview(
             slot_preview_rect(&state, w, h, DockSlot::LeftBottom),
             DockSlot::LeftBottom,
-            (36.0, avail * 0.30 + 5.0, 240.0, avail * 0.70),
+            (36.0, avail * 0.30 + split_gap, 240.0, avail * 0.70),
         );
         let right_x = w - 36.0 - 260.0;
         assert_preview(
@@ -1478,7 +1666,7 @@ mod tests {
         assert_preview(
             slot_preview_rect(&state, w, h, DockSlot::RightBottom),
             DockSlot::RightBottom,
-            (right_x, avail * 0.70 + 5.0, 260.0, avail * 0.30),
+            (right_x, avail * 0.70 + split_gap, 260.0, avail * 0.30),
         );
         // Bottom row stays hidden here; opening BottomLeft would fill the
         // center span (281..979 in this layout).

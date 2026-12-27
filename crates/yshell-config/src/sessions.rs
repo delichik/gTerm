@@ -22,8 +22,8 @@ use crate::{
         name_collides, names_equal_ignore_case, sanitize_entry_name, validate_entry_name, NameError,
     },
     schema::{
-        AppearanceProfile, AuthProfile, FolderProfile, LoggingProfile, LoginScriptProfile,
-        SessionProfile, SftpProfile, TerminalProfile, TunnelProfile,
+        AppearanceProfile, AuthProfile, FolderExplicitSections, FolderProfile, LoggingProfile,
+        LoginScriptProfile, SessionProfile, SftpProfile, TerminalProfile, TunnelProfile,
     },
 };
 
@@ -94,6 +94,9 @@ struct FolderMetaFile {
     pub logging: Option<LoggingProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<AppearanceProfile>,
+    /// Folder Editor page-level Custom markers (optional in older files).
+    #[serde(default, skip_serializing_if = "FolderExplicitSections::is_default")]
+    pub explicit_sections: FolderExplicitSections,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -549,6 +552,7 @@ impl SessionTreeStore {
             terminal: folder.terminal.clone(),
             logging: folder.logging.clone(),
             appearance: folder.appearance.clone(),
+            explicit_sections: folder.explicit_sections,
             auth: folder.auth.clone(),
             auth_profile_id: folder.auth_profile_id.clone(),
             proxy_profile_id: folder.proxy_profile_id.clone(),
@@ -607,6 +611,7 @@ impl SessionTreeStore {
                         terminal: None,
                         logging: None,
                         appearance: None,
+                        explicit_sections: FolderExplicitSections::default(),
                         auth: None,
                         auth_profile_id: None,
                         proxy_profile_id: None,
@@ -623,6 +628,7 @@ impl SessionTreeStore {
                 terminal: None,
                 logging: None,
                 appearance: None,
+                explicit_sections: FolderExplicitSections::default(),
                 auth: None,
                 auth_profile_id: None,
                 proxy_profile_id: None,
@@ -687,6 +693,7 @@ impl SessionTreeStore {
             terminal: meta.terminal,
             logging: meta.logging,
             appearance: meta.appearance,
+            explicit_sections: meta.explicit_sections,
             auth: meta.auth,
             auth_profile_id: meta.auth_profile_id,
             proxy_profile_id: meta.proxy_profile_id,

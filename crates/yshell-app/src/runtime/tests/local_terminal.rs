@@ -437,3 +437,64 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
         .contains("guard-check"));
     assert!(!dropped.load(Ordering::SeqCst));
 }
+
+#[test]
+fn opening_a_local_terminal_in_a_disconnected_tab_keeps_the_old_screen() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 1);
+    let tab_id = open_saved_tab(&mut runtime, "saved-0");
+    let old_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    runtime
+        .send_active_terminal_input("echo keep-for-local\n")
+        .expect("send ssh input");
+    let marker = "test-shell received input: echo keep-for-local";
+    assert!(runtime.sessions[&old_session]
+        .visible_text()
+        .contains(marker));
+    runtime
+        .disconnect_session_by_key(&old_session)
+        .expect("disconnect");
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    // 本地终端复用已断开的 SSH 标签：旧屏幕保留，本地首屏接在旧画面之后。
+    let projection = runtime.open_local_terminal_with_shell(
+        "zsh",
+        test_size(100, 30),
+        injected_shell(Arc::clone(&dropped)),
+    );
+    assert_eq!(
+        runtime.tabs.len(),
+        1,
+        "the disconnected tab is reused in place"
+    );
+    assert_eq!(projection.active_tab_id, tab_id);
+    let new_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    assert_ne!(new_session, old_session);
+    assert!(!runtime.sessions.contains_key(&old_session));
+    let session = runtime.sessions.get(&new_session).expect("local runtime");
+    assert!(session.is_local());
+    assert_eq!(session.current_pty_size().columns, 100);
+    assert_eq!(session.current_pty_size().rows, 30);
+    assert_eq!(session.terminal_grid.columns, 100);
+    assert_eq!(session.terminal_grid.rows, 30);
+    let text = session.visible_text();
+    assert!(
+        text.contains(marker),
+        "old screen must be kept when a local terminal reuses the tab: {text}"
+    );
+    assert!(
+        text.contains("local-shell-ready"),
+        "the local shell's first output must render on the kept screen: {text}"
+    );
+    assert!(
+        text.find(marker) < text.find("local-shell-ready"),
+        "local first output must be appended after the kept screen: {text}"
+    );
+    assert_tab_invariants(&runtime);
+}

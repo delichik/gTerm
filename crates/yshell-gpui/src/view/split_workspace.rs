@@ -142,6 +142,7 @@ impl SplitLeaf {
             connected: false,
             active: true,
             sync_role_text: String::new(),
+            icon_name: String::new(),
             ai_origin: false,
             unread: 0,
         }]
@@ -168,6 +169,9 @@ pub struct SplitTab {
     pub active: bool,
     /// N9 sync membership badge text (`"sync"` or empty).
     pub sync_role_text: String,
+    /// Host-projected icon asset name (`TabData.icon_name`); empty falls back
+    /// to `terminal` in the leaf tab strip.
+    pub icon_name: String,
     pub ai_origin: bool,
     pub unread: u32,
 }
@@ -466,6 +470,7 @@ fn map_leaf(leaf: &WorkspacePaneLeaf) -> SplitLeaf {
                 connected: tab.connected,
                 active: tab.active,
                 sync_role_text: tab.sync_role_text.clone(),
+                icon_name: tab.icon_name.clone(),
                 ai_origin: tab.ai_origin,
                 unread: tab.unread,
             })

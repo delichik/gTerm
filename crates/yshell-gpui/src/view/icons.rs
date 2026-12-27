@@ -86,6 +86,22 @@ pub fn icon(name: &'static str, size: f32, color: Rgba) -> Svg {
     svg().path(icon_path(name)).size(px(size)).text_color(color)
 }
 
+/// Resolve a Host-projected icon name to an embedded asset.
+///
+/// Session rows/tabs carry their icon name from the Host projection; older or
+/// partial projections can be empty or name an asset this build does not have.
+/// Fall back to the caller's embedded icon instead of tripping the debug
+/// assertion in [`icon_path`].
+pub fn known_icon_name(name: &str, fallback: &'static str) -> &'static str {
+    let name = name.trim();
+    if name.is_empty() {
+        return fallback;
+    }
+    assets::icon_names()
+        .find(|known| *known == name)
+        .unwrap_or(fallback)
+}
+
 /// Square icon-only button with a hover surface, pointer cursor and click
 /// handler — the compact GPUI/Zed idiom for close buttons, "more" menus and
 /// toolbar toggles.
@@ -131,7 +147,7 @@ mod tests {
             assert_eq!(icon_path(name).as_ref(), format!("icons/{name}.svg"));
             count += 1;
         }
-        assert_eq!(count, 34, "all 34 embedded icons must be addressable");
+        assert_eq!(count, 49, "all 49 embedded icons must be addressable");
     }
 
     #[test]

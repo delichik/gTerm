@@ -2122,6 +2122,73 @@ static EXTRA: &[(&str, &str)] = &[
         "Moved saved session `{0}` to `{1}` as `{2}`.",
         "已将已保存会话 `{0}` 移至 `{1}`，并重命名为 `{2}`。",
     ),
+    // Status-bar terminal data-flow indicator (hover tooltip + aria label).
+    ("No data flow", "无数据流动"),
+    ("Receiving output", "正在接收输出"),
+    ("Sending input", "正在发送输入"),
+    ("Sending input and receiving output", "正在发送输入并接收输出"),
+    // Chinese coverage audit: GPUI native pickers, Host-composed sentences and
+    // status fragments that used to pass through in English.
+    ("Choose a private key file", "选择私钥文件"),
+    ("Choose a session icon image", "选择会话图标图片"),
+    (
+        "Private key files (*.pem;*.key;*.ppk;*.id_rsa;*.id_ed25519;*.id_ecdsa)",
+        "私钥文件 (*.pem;*.key;*.ppk;*.id_rsa;*.id_ed25519;*.id_ecdsa)",
+    ),
+    (
+        "Image files (*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif;*.webp;*.svg)",
+        "图片文件 (*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif;*.webp;*.svg)",
+    ),
+    ("Font files (*.ttf;*.otf)", "字体文件 (*.ttf;*.otf)"),
+    ("All files (*.*)", "所有文件 (*.*)"),
+    ("Symlink", "符号链接"),
+    ("raw", "原始格式"),
+    ("sanitized", "净化文本"),
+    ("encrypted (unlocked)", "已加密（已解锁）"),
+    ("encrypted (locked)", "已加密（未解锁）"),
+    ("not encrypted", "未加密"),
+    ("passphrase stored", "口令已保存"),
+    ("passphrase provided", "口令为本次输入"),
+    ("passphrase missing", "缺少口令"),
+    ("passphrase not-required", "无需口令"),
+    ("requires interactive authentication", "需要交互式认证"),
+    ("interactive authentication required", "需要交互式认证"),
+    ("host key confirmation is required", "需要确认主机密钥"),
+    ("connection did not start", "连接未启动"),
+    ("connection failed", "连接失败"),
+    ("unknown color scheme id", "未知的配色方案 ID"),
+    ("font size must be a number", "必须是数字"),
+    ("value must be a number", "必须是数字"),
+    (
+        "font size must be between {0} and {1}",
+        "必须在 {0} 到 {1} 之间",
+    ),
+    ("value must be between {0} and {1}", "必须在 {0} 到 {1} 之间"),
+    (
+        "font file `{0}` must be a .ttf or .otf file",
+        "字体文件 `{0}` 必须是 .ttf 或 .otf 文件",
+    ),
+    (
+        "font file `{0}` is inside a Windows Fonts directory; copy it to another folder and choose it there",
+        "字体文件 `{0}` 位于 Windows 字体目录；请复制到其它文件夹后再选择",
+    ),
+    (
+        "font file `{0}` is a directory, not a font file",
+        "字体文件 `{0}` 是文件夹，不是字体文件",
+    ),
+    ("font file `{0}` was not found", "找不到字体文件 `{0}`"),
+    (
+        "Choose Trust Once or Replace and Trust.",
+        "请选择“仅信任一次”或“替换并信任”。",
+    ),
+    (
+        "Choose Trust Once or Trust and Save.",
+        "请选择“仅信任一次”或“信任并保存”。",
+    ),
+    (
+        "The Host has not sent a terminal snapshot for this pane yet.",
+        "Host 尚未为此窗格发送终端快照。",
+    ),
 ];
 
 /// Translate an English UI string to the active GPUI language.
@@ -2299,6 +2366,35 @@ mod tests {
         assert_eq!(tab_display_label("", "tab-4", true), "tab-4");
         set_active_language(Language::EnUs);
         assert_eq!(tab_display_label("New Tab", "tab-1", true), "New Tab");
+        set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn audit_gap_keys_translate_and_keep_english_passthrough() {
+        let gaps = [
+            ("Choose a private key file", "选择私钥文件"),
+            ("Choose a session icon image", "选择会话图标图片"),
+            ("Font files (*.ttf;*.otf)", "字体文件 (*.ttf;*.otf)"),
+            ("All files (*.*)", "所有文件 (*.*)"),
+            ("Symlink", "符号链接"),
+            ("encrypted (unlocked)", "已加密（已解锁）"),
+            ("not encrypted", "未加密"),
+            ("passphrase stored", "口令已保存"),
+            ("requires interactive authentication", "需要交互式认证"),
+            ("connection failed", "连接失败"),
+            ("unknown color scheme id", "未知的配色方案 ID"),
+            ("font file `{0}` was not found", "找不到字体文件 `{0}`"),
+            (
+                "Choose Trust Once or Replace and Trust.",
+                "请选择“仅信任一次”或“替换并信任”。",
+            ),
+        ];
+        for (english, chinese) in gaps {
+            set_active_language(Language::ZhCn);
+            assert_eq!(t(english), chinese, "zh-CN audit key `{english}`");
+            set_active_language(Language::EnUs);
+            assert_eq!(t(english), english, "en-US audit key `{english}`");
+        }
         set_active_language(Language::ZhCn);
     }
 }

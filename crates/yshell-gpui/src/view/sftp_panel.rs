@@ -544,6 +544,9 @@ fn sftp_tr(en: &'static str) -> &'static str {
         "SFTP is not ready. Local files are still available." => {
             "SFTP 未就绪，本地文件仍可使用。"
         }
+        "SFTP is not ready. Local files are still available, but uploads are unavailable." => {
+            "SFTP 未就绪，本地文件仍可使用，但无法上传。"
+        }
         "Select local entries to upload, or remote entries to download." => {
             "选择本地条目可上传；选择远端条目可下载。"
         }
@@ -2599,11 +2602,10 @@ pub fn footer_hint(sftp: &SftpView, gates: &SftpActionGates) -> String {
     }
     if !sftp.available {
         return if sftp.shows_local_directory() {
-            format!(
-                "{} {}",
-                sftp_tr("SFTP is not ready. Local files are still available."),
-                sftp_tr(gates.upload.hint)
+            sftp_tr(
+                "SFTP is not ready. Local files are still available, but uploads are unavailable.",
             )
+            .to_owned()
         } else {
             sftp_tr(gates.download.hint).to_owned()
         };
@@ -9066,6 +9068,20 @@ fn dialog_header(
     header
 }
 
+/// Localized entry-kind value for the SFTP Properties dialog. The Host projects
+/// the fixed English words `Directory` / `File` / `Symlink` / `Other`; unknown
+/// values pass through verbatim.
+fn sftp_kind_display(kind: &str) -> String {
+    let trimmed = kind.trim();
+    match trimmed {
+        "Directory" => i18n::t("Directory").to_owned(),
+        "File" => i18n::t("File").to_owned(),
+        "Symlink" => i18n::t("Symlink").to_owned(),
+        "Other" => i18n::t("Other").to_owned(),
+        _ => trimmed.to_owned(),
+    }
+}
+
 /// Properties row: muted label column + wrapping value.
 fn property_row(theme: &Theme, label_key: &'static str, value: &str, mono: bool) -> Div {
     let mut value_div = div()
@@ -9125,7 +9141,12 @@ fn properties_overlay(
         .overflow_y_scroll()
         .child(property_row(theme, "Name", &p.name_text, false))
         .child(property_row(theme, "Path", &p.path_text, true))
-        .child(property_row(theme, "Kind", &p.kind_text, false))
+        .child(property_row(
+            theme,
+            "Kind",
+            &sftp_kind_display(&p.kind_text),
+            false,
+        ))
         .child(property_row(theme, "Size", &p.size_text, false))
         .child(property_row(theme, "Modified", &p.modified_text, false))
         .child(property_row(
@@ -11231,7 +11252,8 @@ mod tests {
         let mut s = SftpView::default();
         s.local.path_text = "C:\\work".to_owned();
         let hint = footer_hint(&s, &action_gates(&s));
-        assert!(hint.contains("SFTP 未就绪"), "{hint}");
+        assert_eq!(hint, "SFTP 未就绪，本地文件仍可使用，但无法上传。");
+        assert_eq!(hint.matches("SFTP 未就绪").count(), 1, "{hint}");
         assert!(hint.contains("本地文件仍可使用"), "{hint}");
         assert!(hint.contains("无法上传"), "{hint}");
 
@@ -14310,5 +14332,29 @@ mod sftp_inline_edit_tests {
         ));
         let caps = panel.text_menu_caps_prompt();
         assert!(caps.has_selection && caps.has_text && caps.editable && !caps.masked);
+    }
+}
+
+#[cfg(test)]
+mod i18n_audit_tests {
+    use super::*;
+    use crate::view::i18n::set_active_language;
+    use crate::view::language::Language;
+
+    #[test]
+    fn sftp_property_kind_localizes_host_words() {
+        set_active_language(Language::ZhCn);
+        assert_eq!(sftp_kind_display("Directory"), "目录");
+        assert_eq!(sftp_kind_display("File"), "文件");
+        assert_eq!(sftp_kind_display("Symlink"), "符号链接");
+        assert_eq!(sftp_kind_display("Other"), "其他");
+        // Unknown / test ids stay verbatim.
+        assert_eq!(sftp_kind_display("file"), "file");
+
+        set_active_language(Language::EnUs);
+        assert_eq!(sftp_kind_display("Directory"), "Directory");
+        assert_eq!(sftp_kind_display("File"), "File");
+        assert_eq!(sftp_kind_display("Symlink"), "Symlink");
+        set_active_language(Language::ZhCn);
     }
 }

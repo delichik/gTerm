@@ -325,6 +325,7 @@ fn private_keys_tr(en: &'static str) -> &'static str {
         "Key test passed." => "私钥测试已通过。",
         "Key test failed." => "私钥测试失败。",
         "Ready." => "就绪。",
+        "Fingerprint" => "指纹",
         _ => en,
     }
 }
@@ -744,6 +745,18 @@ pub fn private_keys_status_display(view: &PrivateKeysView) -> String {
         "private-key-remove-failed" => fill("移除失败：{0}"),
         "private-key-remove-requires-selection" => "请先选择一个托管的私钥。".to_owned(),
         _ => {
+            // Kinds covered by the shared status catalog but not listed above
+            // (for example clipboard/save/dialog feedback kinds) still render
+            // in the active language; unknown kinds keep the Host text.
+            let resolved = crate::view::language::localize_status(
+                view.private_keys_status_kind_text.as_str(),
+                &p1,
+                &p2,
+                "",
+            );
+            if !resolved.trim().is_empty() {
+                return resolved;
+            }
             if view.private_keys_status_text.is_empty() {
                 return String::new();
             }
@@ -751,6 +764,84 @@ pub fn private_keys_status_display(view: &PrivateKeysView) -> String {
         }
     };
     localized
+}
+
+/// Localized presentation of the Host-composed private-key test result
+/// (`<algorithm> · <fingerprint> · <lock state> · passphrase <source>`).
+/// Known English fragments are mapped through the catalog; unknown raw detail
+/// stays verbatim. en-US keeps the Host sentence unchanged.
+#[must_use]
+pub fn private_keys_test_result_display(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || i18n::is_english() {
+        return trimmed.to_owned();
+    }
+    let mut out = trimmed.to_owned();
+    for key in [
+        "encrypted (unlocked)",
+        "encrypted (locked)",
+        "not encrypted",
+        "passphrase stored",
+        "passphrase provided",
+        "passphrase missing",
+        "passphrase not-required",
+    ] {
+        out = out.replace(key, i18n::t(key));
+    }
+    out
+}
+
+/// Localized Host deploy summary sentence for the Private Keys deploy dialog.
+#[must_use]
+pub fn private_keys_deploy_summary_display(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || i18n::is_english() {
+        return trimmed.to_owned();
+    }
+    if let Some(target) = trimmed
+        .strip_prefix("Add the public key to ~/.ssh/authorized_keys on ")
+        .and_then(|rest| rest.strip_suffix(". Safe to repeat; fixes permissions."))
+    {
+        return i18n::t(
+            "Add the public key to ~/.ssh/authorized_keys on {0}. Safe to repeat; fixes permissions.",
+        )
+        .replace("{0}", target);
+    }
+    if trimmed
+        == "Connect to the target host first. The key is added safely; permissions are fixed."
+    {
+        return i18n::t(
+            "Connect to the target host first. The key is added safely; permissions are fixed.",
+        )
+        .to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Localized Host removal warning for the Private Keys remove confirmation.
+#[must_use]
+pub fn private_keys_remove_warning_display(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || i18n::is_english() {
+        return trimmed.to_owned();
+    }
+    if trimmed == "Select a managed key to remove." {
+        return i18n::t("Select a managed key to remove.").to_owned();
+    }
+    if let Some(rest) = trimmed.strip_prefix("Removing `") {
+        if let Some((label, used_by)) =
+            rest.split_once("` deletes its key and passphrase from the secret store. Used by: ")
+        {
+            if let Some(used_by) = used_by.strip_suffix('.') {
+                return i18n::t(
+                    "Removing `{0}` deletes its key and passphrase from the secret store. Used by: {1}.",
+                )
+                .replace("{0}", label)
+                .replace("{1}", used_by);
+            }
+        }
+    }
+    trimmed.to_owned()
 }
 
 /// Localized manager summary: the Host-composed summary when present, else a
@@ -4199,6 +4290,33 @@ fn tidy_private_keys_error(text: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Localize the fixed import-failure prefix before the dedupe pass when the
+/// Host projects only the English sentence (no localized status kind). The
+/// raw parser/passphrase detail after the prefix stays verbatim.
+fn private_keys_import_error_display(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || i18n::is_english() {
+        return trimmed.to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "import failed: import failed:",
+        "importing the private key failed: import failed:",
+        "importing the private key failed:",
+        "import failed:",
+    ] {
+        if lower.starts_with(prefix) {
+            let detail = trimmed[prefix.len()..].trim();
+            return if detail.is_empty() {
+                "导入失败".to_owned()
+            } else {
+                format!("导入失败：{detail}")
+            };
+        }
+    }
+    trimmed.to_owned()
+}
+
 fn strip_import_failed_prefix(text: &str) -> &str {
     let lower = text.to_ascii_lowercase();
     for prefix in [
@@ -6123,9 +6241,9 @@ impl ShellView {
                     .whitespace_normal()
                     .text_xs()
                     .text_color(theme.success)
-                    .child(SharedString::from(
-                        view.private_keys_test_result_text.clone(),
-                    ))
+                    .child(SharedString::from(private_keys_test_result_display(
+                        &view.private_keys_test_result_text,
+                    )))
             });
         panel = panel
             .child(
@@ -6543,7 +6661,7 @@ impl ShellView {
             // still passes through verbatim).
             let localized = private_keys_status_display(&self.state().private_keys);
             let text = if localized.trim().is_empty() {
-                view_error.trim().to_owned()
+                private_keys_import_error_display(view_error)
             } else {
                 localized
             };
@@ -7353,7 +7471,7 @@ impl ShellView {
         if !view.private_keys_deploy_summary_text.trim().is_empty() {
             body = body.child(pk_kv_row(
                 private_keys_tr("Deploy summary"),
-                &view.private_keys_deploy_summary_text,
+                &private_keys_deploy_summary_display(&view.private_keys_deploy_summary_text),
                 theme,
             ));
         }
@@ -7494,7 +7612,10 @@ impl ShellView {
                 theme,
             ));
         if !view.private_keys_remove_warning_text.trim().is_empty() {
-            body = body.child(pk_error_line(&view.private_keys_remove_warning_text, theme));
+            body = body.child(pk_error_line(
+                &private_keys_remove_warning_display(&view.private_keys_remove_warning_text),
+                theme,
+            ));
         }
         body = body.child(pk_hint(
             private_keys_tr(
@@ -12383,5 +12504,78 @@ mod text_edit_model_tests {
             (1000.0 - 200.0 - 8.0, 700.0 - 190.0 - 8.0),
             "a click near the bottom-right edge is clamped inside the viewport"
         );
+    }
+}
+
+#[cfg(test)]
+mod i18n_audit_tests {
+    use super::*;
+    use crate::view::i18n::set_active_language;
+    use crate::view::language::Language;
+
+    #[test]
+    fn host_private_key_sentences_localize_and_keep_english() {
+        set_active_language(Language::ZhCn);
+        assert_eq!(private_keys_tr("Fingerprint"), "指纹");
+        assert_eq!(
+            private_keys_test_result_display(
+                "ssh-ed25519 SHA256:abc · encrypted (unlocked) · passphrase stored"
+            ),
+            "ssh-ed25519 SHA256:abc · 已加密（已解锁） · 口令已保存"
+        );
+        assert_eq!(
+            private_keys_deploy_summary_display(
+                "Add the public key to ~/.ssh/authorized_keys on alice@alpha:22. Safe to repeat; fixes permissions."
+            ),
+            "将公钥添加到 alice@alpha:22 上的 ~/.ssh/authorized_keys。可重复执行，并会修复权限。"
+        );
+        assert_eq!(
+            private_keys_remove_warning_display(
+                "Removing `Work` deletes its key and passphrase from the secret store. Used by: Prod."
+            ),
+            "移除 `Work` 会从密钥库删除其私钥和口令。使用者：Prod。"
+        );
+        let mut view = PrivateKeysView::default();
+        view.private_keys_status_kind_text = "private-key-public-copied".to_owned();
+        view.private_keys_status_param_1_text = "42".to_owned();
+        view.private_keys_status_text =
+            "Copied the derived public key (42 chars) to the clipboard.".to_owned();
+        assert_eq!(
+            private_keys_status_display(&view),
+            "已将派生公钥（42 个字符）复制到剪贴板。"
+        );
+        view.private_keys_status_kind_text = "private-key-dialog-failed".to_owned();
+        view.private_keys_status_param_1_text = "denied".to_owned();
+        view.private_keys_status_text = "Dialog failed: denied".to_owned();
+        assert_eq!(private_keys_status_display(&view), "对话框操作失败：denied");
+        assert_eq!(
+            tidy_private_keys_error(&private_keys_import_error_display(
+                "Import failed: import failed: damaged"
+            )),
+            "导入失败：damaged"
+        );
+
+        set_active_language(Language::EnUs);
+        assert_eq!(private_keys_tr("Fingerprint"), "Fingerprint");
+        assert_eq!(
+            private_keys_test_result_display(
+                "ssh-ed25519 SHA256:abc · encrypted (unlocked) · passphrase stored"
+            ),
+            "ssh-ed25519 SHA256:abc · encrypted (unlocked) · passphrase stored"
+        );
+        assert_eq!(
+            private_keys_deploy_summary_display(
+                "Connect to the target host first. The key is added safely; permissions are fixed."
+            ),
+            "Connect to the target host first. The key is added safely; permissions are fixed."
+        );
+        assert_eq!(private_keys_status_display(&view), "Dialog failed: denied");
+        assert_eq!(
+            tidy_private_keys_error(&private_keys_import_error_display(
+                "Import failed: import failed: damaged"
+            )),
+            "Import failed: damaged"
+        );
+        set_active_language(Language::ZhCn);
     }
 }

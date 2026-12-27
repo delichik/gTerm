@@ -1817,6 +1817,78 @@ pub fn localize_logging_dialog_error(text: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Localize a Host theme-field rejection sentence (`<field key>: <message>`),
+/// e.g. `appearance.font_size: font size must be between 6 and 72`. These are
+/// projected by the Settings → Appearance page and the Session Editor save
+/// path. The field label and known validation messages are translated; unknown
+/// fields/messages and en-US keep the Host text unchanged.
+#[must_use]
+pub fn localize_theme_field_error(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || i18n::is_english() {
+        return trimmed.to_owned();
+    }
+    let Some((field, message)) = trimmed.split_once(": ") else {
+        return trimmed.to_owned();
+    };
+    let field_label: &'static str = match field {
+        "appearance.color_scheme" => "配色方案",
+        "appearance.foreground" => "前景色",
+        "appearance.background" => "背景色",
+        "appearance.cursor" => "光标颜色",
+        "appearance.selection" => "选区颜色",
+        "appearance.font_family" => "字体",
+        "appearance.font_size" => "字体大小",
+        "appearance.backup_font" | "appearance.fallback_font" => "备用字体",
+        "terminal.scrollback_lines" => "回滚缓冲行数",
+        "terminal.scrollback_max_cells" => "回滚缓冲内存上限",
+        "logging.enabled" => "会话日志",
+        "logging.format" => "日志格式",
+        "logging.directory" => "日志目录",
+        _ => return trimmed.to_owned(),
+    };
+    let message = message.trim();
+    let localized = if let Some(rest) = message.strip_prefix("font file `") {
+        if let Some(path) = rest.strip_suffix("` must be a .ttf or .otf file") {
+            i18n::t("font file `{0}` must be a .ttf or .otf file").replace("{0}", path)
+        } else if let Some(path) = rest.strip_suffix(
+            "` is inside a Windows Fonts directory; copy it to another folder and choose it there",
+        ) {
+            i18n::t(
+                "font file `{0}` is inside a Windows Fonts directory; copy it to another folder and choose it there",
+            )
+            .replace("{0}", path)
+        } else if let Some(path) = rest.strip_suffix("` is a directory, not a font file") {
+            i18n::t("font file `{0}` is a directory, not a font file").replace("{0}", path)
+        } else if let Some(path) = rest.strip_suffix("` was not found") {
+            i18n::t("font file `{0}` was not found").replace("{0}", path)
+        } else {
+            message.to_owned()
+        }
+    } else if let Some(range) = message
+        .strip_prefix("font size must be between ")
+        .or_else(|| message.strip_prefix("value must be between "))
+    {
+        if let Some((min, max)) = range.split_once(" and ") {
+            i18n::t("value must be between {0} and {1}")
+                .replace("{0}", min.trim())
+                .replace("{1}", max.trim())
+        } else {
+            message.to_owned()
+        }
+    } else if message == "font size must be a number" || message == "value must be a number" {
+        i18n::t("value must be a number").to_owned()
+    } else if message == "unknown color scheme id" {
+        i18n::t("unknown color scheme id").to_owned()
+    } else {
+        message.to_owned()
+    };
+    if localized == message {
+        return trimmed.to_owned();
+    }
+    format!("{field_label}：{localized}。")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

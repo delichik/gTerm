@@ -146,7 +146,16 @@ impl DockResizeDrag {
 /// Thickness of the three GPUI dock-edge resize strips (`dock_resize_handle`).
 pub(crate) const DOCK_HANDLE_THICKNESS: f32 = 5.0;
 /// Thickness and full hit area of the three dock-internal split dividers.
-pub(crate) const SPLIT_HANDLE_THICKNESS: f32 = 5.0;
+///
+/// The hit band is deliberately wider than the visible divider: at 100 % DPI a
+/// 5 px band was easy to miss by a pixel, which made the divider feel
+/// undraggable. Only the thin centred line is painted; the rest stays
+/// transparent while remaining hoverable/draggable.
+pub(crate) const SPLIT_HANDLE_THICKNESS: f32 = 11.0;
+/// Painted thickness of every dock resize line (outer dock strips and the
+/// internal split dividers). The hit band stays larger; the line itself is a
+/// subtle 2 px cue instead of a thick accent bar.
+pub(crate) const RESIZE_HANDLE_LINE_THICKNESS: f32 = 2.0;
 /// Pure-opacity fade duration for the resize strips / split dividers when they
 /// appear (hover / drag start) or hide (hover leave / drag end).
 pub(crate) const HANDLE_FADE_MS: u64 = 120;
@@ -669,29 +678,42 @@ mod tests {
         assert_eq!(clamp_split_ratio(0.0, 0.62), 0.62);
         // Short pure-opacity fade, no travel.
         assert!((100..=140).contains(&HANDLE_FADE_MS));
-        assert_eq!(SPLIT_HANDLE_THICKNESS, 5.0);
-        assert_eq!(SPLIT_HANDLE_THICKNESS, DOCK_HANDLE_THICKNESS);
+        // Bind through locals so clippy does not treat these as constant
+        // assertions; the values still pin the geometry contract.
+        let split = SPLIT_HANDLE_THICKNESS;
+        let dock = DOCK_HANDLE_THICKNESS;
+        let line = RESIZE_HANDLE_LINE_THICKNESS;
+        assert_eq!(split, 11.0);
+        assert_eq!(dock, 5.0);
+        assert_eq!(line, 2.0);
+        assert!(split > dock);
+        assert!(line < dock);
     }
 
     #[test]
     fn left_split_drag_maps_body_y_to_the_host_pointer_and_dedupes() {
         let geom = split_geometry(true, true);
-        // Left column: 746 - 5 px handle = 741 logical px of pane share.
+        // Left column: 746 - 11 px hit band = 735 logical px of pane share.
         let mut drag = SplitResizeDrag::new(SplitResizeSide::Left, 0.5, geom);
         assert_eq!(drag.side.as_str(), "left");
         // Host default content height 794, Host handle 4: 0.5 * 790 = 395.
         assert_eq!(drag.restore_pointer(), 395);
-        // Midpoint of the remaining 741 px -> ratio slightly above 0.5.
-        let ratio = drag.ratio_at(0.0, 370.5).expect("finite ratio");
+        // Midpoint of the remaining 735 px -> ratio slightly above 0.5.
+        let midpoint = (geom.body_height - SPLIT_HANDLE_THICKNESS) * 0.5;
+        let ratio = drag.ratio_at(0.0, midpoint).expect("finite ratio");
         assert_eq!(ratio, 0.5);
-        let pointer = drag.preview_pointer(0.0, 370.5).expect("first preview");
+        let pointer = drag.preview_pointer(0.0, midpoint).expect("first preview");
         assert_eq!(pointer, 395, "ratio 0.5 -> Host y=395 in the 794 px area");
         assert_eq!(
-            drag.preview_pointer(0.0, 370.5),
+            drag.preview_pointer(0.0, midpoint),
             None,
             "dedupe identical px"
         );
-        assert_eq!(drag.preview_pointer(0.0, 370.8), None, "same rounded px");
+        assert_eq!(
+            drag.preview_pointer(0.0, midpoint + 0.3),
+            None,
+            "same rounded px"
+        );
         // Clamp to the Host range at both extremes.
         assert_eq!(drag.ratio_at(0.0, 5000.0), Some(SPLIT_RATIO_MAX));
         assert_eq!(drag.ratio_at(0.0, -50.0), Some(SPLIT_RATIO_MIN));
@@ -703,7 +725,7 @@ mod tests {
         // Right side shares the same vertical mapping, with its own side id.
         let right = SplitResizeDrag::new(SplitResizeSide::Right, 0.5, geom);
         assert_eq!(right.side.as_str(), "right");
-        assert_eq!(right.ratio_at(0.0, 370.5), Some(0.5));
+        assert_eq!(right.ratio_at(0.0, midpoint), Some(0.5));
     }
 
     #[test]
@@ -712,17 +734,14 @@ mod tests {
         let geom = split_geometry(true, true);
         let mut drag = SplitResizeDrag::new(SplitResizeSide::Bottom, 0.62, geom);
         assert_eq!(drag.side.as_str(), "bottom");
+        // Local center x=281, center w - 11 = 698 - 11; 281 + (687 / 2) = 624.5.
+        assert_eq!(drag.ratio_at(624.5, 100.0), Some(0.5),);
         assert_eq!(
-            drag.ratio_at(627.5, 100.0),
-            Some(0.5),
-            "local center x=281, center w - 5 = 698 - 5; 281 + 346.5"
-        );
-        assert_eq!(
-            drag.preview_pointer(627.5, 100.0),
+            drag.preview_pointer(624.5, 100.0),
             Some(708),
             "Host area 1440: center x=280, center w=856: 280 + 0.5*856"
         );
-        assert_eq!(drag.preview_pointer(627.5, 100.0), None);
+        assert_eq!(drag.preview_pointer(624.5, 100.0), None);
         // Esc restore: 280 + 0.62 * 856 = 810.72 -> 811.
         assert_eq!(drag.restore_pointer(), 811);
         // Clamped extremes still use the Host's bottom geometry.
@@ -732,8 +751,8 @@ mod tests {
         // No side docks open: the bottom row spans the full center width.
         let bare = split_geometry(false, false);
         let bottom = SplitResizeDrag::new(SplitResizeSide::Bottom, 0.5, bare);
-        // Local center x=36, w=1208; midpoint after the 5 px handle.
-        assert_eq!(bottom.ratio_at(36.0 + 601.5, 10.0), Some(0.5));
+        // Local center x=36, w=1208; midpoint after the 11 px hit band.
+        assert_eq!(bottom.ratio_at(36.0 + 598.5, 10.0), Some(0.5));
         // Host: left/right effective 240/260 are still reported (Host sees the
         // docks open), so the host pointer uses the same center as `drag`.
         assert!((bottom.host_pointer(0.5) - 708.0).abs() < 0.01);
@@ -768,7 +787,7 @@ mod tests {
         assert_eq!(fade.phase(key), HandleFadePhase::Visible);
         assert_eq!(fade.plan(key, false).opacity, 1.0);
         assert_eq!(fade.plan(key, false).animation, None);
-        // Leaving the 5 px strip while pressed must not hide the line.
+        // Leaving the hit band while pressed must not hide the line.
         assert!(fade.hovered(key, false));
         assert_eq!(fade.phase(key), HandleFadePhase::Visible);
         assert_eq!(fade.plan(key, false).opacity, 1.0);

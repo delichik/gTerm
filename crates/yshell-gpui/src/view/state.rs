@@ -489,6 +489,10 @@ pub struct TabItem {
     /// N9 input-sync membership badge (`tabs[].sync_role_text`): `"sync"` when
     /// the tab's session is in the sync group, else `""`.
     pub sync_role_text: String,
+    /// Host-projected icon asset name for this tab (`tabs[].icon_name`):
+    /// session icon, `upload` for SFTP, `connect` for new-tab payloads. Empty
+    /// or unknown names fall back to `terminal` when rendered.
+    pub icon_name: String,
 }
 
 impl TabItem {
@@ -500,6 +504,7 @@ impl TabItem {
             ai_origin: false,
             connected: false,
             sync_role_text: String::new(),
+            icon_name: "terminal".to_owned(),
         }
     }
 }
@@ -845,6 +850,17 @@ pub struct StatusInfo {
     /// (Host `terminal_selection_lines`; inclusive, blank rows count). `0`
     /// means no selection and hides the status-bar selection chip.
     pub terminal_selection_lines: i32,
+    /// Host-projected terminal data-flow (uplink): true while the focused
+    /// terminal of the projected window accepted non-empty input bytes inside
+    /// the Host's short activity-hold window. Drives the ↑ ("sending input")
+    /// arrow of the status-bar data-flow indicator; false for a non-terminal
+    /// active tab (New Tab / Quick Connect / SFTP) or an idle session.
+    pub terminal_input_activity: bool,
+    /// Host-projected terminal data-flow (downlink): true while the focused
+    /// terminal received non-empty output bytes inside the Host's short
+    /// activity-hold window. Drives the ↓ ("receiving output") arrow; false
+    /// for a non-terminal active tab or an idle session.
+    pub terminal_output_activity: bool,
     /// Focused terminal grid size from the Host. `0` means "not reported"
     /// (no focused terminal yet); the view hides the dimensions unless both
     /// values are positive instead of showing an invented `80x24`.
@@ -869,6 +885,8 @@ impl Default for StatusInfo {
             status_param_2: String::new(),
             terminal_selection_characters: 0,
             terminal_selection_lines: 0,
+            terminal_input_activity: false,
+            terminal_output_activity: false,
             cols: 0,
             rows: 0,
             encoding: String::new(),

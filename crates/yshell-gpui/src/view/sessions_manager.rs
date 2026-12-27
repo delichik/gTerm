@@ -86,11 +86,13 @@
 //! * Esc closes the manager; a left click on the scrim closes it; clicks
 //!   inside the card never do.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use gpui::{
     anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, SharedString, Stateful, Window,
+    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, ScrollHandle, SharedString, Stateful,
+    Window,
 };
 use yshell_gpui_wire::projection::SavedSessionStatusRow;
 use yshell_gpui_wire::ShellProjection;
@@ -99,6 +101,7 @@ use super::accessibility;
 use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
+use super::session_tree;
 use super::shell::{
     move_saved_session_to_folder_action, SessionDragPayload, SessionDragPreview, ShellView,
 };
@@ -242,6 +245,163 @@ pub fn session_status_label(state_text: &str) -> &'static str {
     }
 }
 
+/// Localized fixed failure reasons from the Host's session status rows and
+/// Connect All summary. Unknown error detail (OS / protocol text) stays
+/// verbatim in both languages.
+#[must_use]
+pub fn session_error_display(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() || i18n::is_english() {
+        return trimmed.to_owned();
+    }
+    let key: Option<&'static str> = match trimmed {
+        "requires interactive authentication" | "interactive authentication required" => {
+            Some("requires interactive authentication")
+        }
+        "host key confirmation is required" => Some("host key confirmation is required"),
+        "connection did not start" => Some("connection did not start"),
+        "connection failed" => Some("connection failed"),
+        _ => None,
+    };
+    key.map_or_else(|| trimmed.to_owned(), |key| i18n::t(key).to_owned())
+}
+
+/// Localize the Connect All scope label embedded in the Host summary.
+fn connect_all_scope_display(scope: &str) -> String {
+    let scope = scope.trim();
+    if let Some(query) = scope
+        .strip_prefix("saved sessions matching `")
+        .and_then(|rest| rest.strip_suffix('`'))
+    {
+        return format!("匹配 `{query}` 的已保存会话");
+    }
+    if let Some(folder) = scope
+        .strip_prefix("saved sessions in folder `")
+        .and_then(|rest| rest.strip_suffix('`'))
+    {
+        return format!("文件夹 `{folder}` 中的已保存会话");
+    }
+    if scope == "all saved sessions" {
+        return "全部已保存会话".to_owned();
+    }
+    scope.to_owned()
+}
+
+/// Extract the numeric prefix of one `"{n} <label>"` summary bucket.
+fn connect_all_count<'a>(part: &'a str, suffix: &str) -> Option<&'a str> {
+    part.strip_suffix(suffix)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Localized presentation of the Host-composed Connect All live summary.
+///
+/// Host sentence:
+/// `Connect All ({scope}): {connected} connected, {connecting} connecting,
+/// {failed} failed, {needs_auth} needs authentication, {disconnected}
+/// disconnected, {idle} not connected of {total} saved session(s). Failed:
+/// {name} ({reason}); ...`
+///
+/// The structured counters and the fixed failure reasons are translated; names
+/// and unknown raw error detail stay verbatim. Any unrecognised shape keeps the
+/// Host text unchanged instead of guessing.
+#[must_use]
+pub fn connect_all_summary_display(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || i18n::is_english() {
+        return trimmed.to_owned();
+    }
+    let Some(rest) = trimmed.strip_prefix("Connect All (") else {
+        return trimmed.to_owned();
+    };
+    let Some((scope, rest)) = rest.split_once("): ") else {
+        return trimmed.to_owned();
+    };
+    let (counts_part, details_part) = match rest.split_once(" Failed: ") {
+        Some((counts, details)) => (
+            counts.trim().strip_suffix('.').unwrap_or(counts.trim()),
+            Some(details.trim().strip_suffix('.').unwrap_or(details.trim())),
+        ),
+        None => (rest.trim().strip_suffix('.').unwrap_or(rest.trim()), None),
+    };
+    let parts: Vec<&str> = counts_part.split(", ").collect();
+    if parts.len() != 6 {
+        return trimmed.to_owned();
+    }
+    let Some(connected) = connect_all_count(parts[0], " connected") else {
+        return trimmed.to_owned();
+    };
+    let Some(connecting) = connect_all_count(parts[1], " connecting") else {
+        return trimmed.to_owned();
+    };
+    let Some(failed) = connect_all_count(parts[2], " failed") else {
+        return trimmed.to_owned();
+    };
+    let Some(needs_auth) = connect_all_count(parts[3], " needs authentication") else {
+        return trimmed.to_owned();
+    };
+    let Some(disconnected) = connect_all_count(parts[4], " disconnected") else {
+        return trimmed.to_owned();
+    };
+    let Some(tail) = parts[5].strip_suffix(" saved session(s)") else {
+        return trimmed.to_owned();
+    };
+    let Some((idle, total)) = tail.split_once(" not connected of ") else {
+        return trimmed.to_owned();
+    };
+    let idle = idle.trim();
+    let total = total.trim();
+    if idle.is_empty()
+        || !idle.bytes().all(|b| b.is_ascii_digit())
+        || total.is_empty()
+        || !total.bytes().all(|b| b.is_ascii_digit())
+    {
+        return trimmed.to_owned();
+    }
+    let scope = connect_all_scope_display(scope);
+    let mut out = format!(
+        "全部连接（{scope}）：{connected} 个已连接，{connecting} 个连接中，{failed} 个失败，{needs_auth} 个需要认证，{disconnected} 个已断开，{idle} 个未连接，共 {total} 个已保存会话。"
+    );
+    if let Some(details) = details_part {
+        if !details.is_empty() {
+            let details = details
+                .split("; ")
+                .map(|entry| {
+                    let entry = entry.trim();
+                    // Only rewrite the fixed Host reasons; names and raw
+                    // error detail (which may itself contain parentheses) stay
+                    // verbatim.
+                    for (reason, key) in [
+                        (
+                            "requires interactive authentication",
+                            "requires interactive authentication",
+                        ),
+                        ("connection failed", "connection failed"),
+                        (
+                            "host key confirmation is required",
+                            "host key confirmation is required",
+                        ),
+                        ("connection did not start", "connection did not start"),
+                        (
+                            "interactive authentication required",
+                            "requires interactive authentication",
+                        ),
+                    ] {
+                        let suffix = format!(" ({reason})");
+                        if let Some(name) = entry.strip_suffix(&suffix) {
+                            return format!("{name}（{}）", i18n::t(key));
+                        }
+                    }
+                    entry.to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join("；");
+            out.push_str(&format!(" 失败：{details}。"));
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Pure helpers (unit tested without GPUI)
 // ---------------------------------------------------------------------------
@@ -383,6 +543,85 @@ pub fn initial_cursor(tree: &[SessionTreeRow]) -> Option<usize> {
         .position(|row| row.selected)
         .or_else(|| tree.iter().position(|row| row.is_session()))
         .or(Some(0))
+}
+
+/// Every folder id in the visible tree (the `before` snapshot of the
+/// Sessions-Manager New Folder return flow).
+pub fn folder_ids_of(tree: &[SessionTreeRow]) -> BTreeSet<String> {
+    tree.iter()
+        .filter(|row| row.is_folder())
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+/// Folder ids present in `tree` but not in `before`, in display order. Used
+/// when the tree was unfiltered/expanded before the create (a normal New
+/// Folder from the manager), where the sole new folder id is the created one.
+pub fn new_folder_ids(before: &BTreeSet<String>, tree: &[SessionTreeRow]) -> Vec<String> {
+    tree.iter()
+        .filter(|row| row.is_folder() && !before.contains(&row.id))
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+/// Map each folder row id to its parent folder id (`None` for a root folder).
+/// The Host tree is a flat pre-order list with `depth` (`0` = root); the
+/// parent is the nearest preceding folder at `depth - 1`.
+pub fn folder_parent_map(tree: &[SessionTreeRow]) -> BTreeMap<String, Option<String>> {
+    let mut stack: Vec<(i32, String)> = Vec::new();
+    let mut parents = BTreeMap::new();
+    for row in tree {
+        if !row.is_folder() {
+            continue;
+        }
+        while stack.last().is_some_and(|(depth, _)| *depth >= row.depth) {
+            stack.pop();
+        }
+        let parent = stack.last().map(|(_, id)| id.clone());
+        parents.insert(row.id.clone(), parent);
+        stack.push((row.depth, row.id.clone()));
+    }
+    parents
+}
+
+/// Locate the folder created by `save_new_folder_editor` in an unfiltered,
+/// expanded tree: a folder row under the expected parent (`parent_id` of the
+/// manager's New Folder action; `None` = tree root) that was not in the
+/// `before` tree. When `created_name` is known (the Host's validated folder
+/// name), only a row with that label is accepted. Returns `None` when the
+/// match is ambiguous or absent, so the caller never selects a pre-existing
+/// or unrelated row.
+pub fn locate_created_folder(
+    tree: &[SessionTreeRow],
+    created_name: &str,
+    parent_id: Option<&str>,
+    before_folder_ids: &BTreeSet<String>,
+) -> Option<String> {
+    let parents = folder_parent_map(tree);
+    let mut fresh_matches: Vec<&str> = Vec::new();
+    for row in tree {
+        if !row.is_folder() {
+            continue;
+        }
+        if parents.get(&row.id).and_then(|parent| parent.as_deref()) != parent_id {
+            continue;
+        }
+        if !created_name.is_empty() && row.label != created_name {
+            continue;
+        }
+        if !before_folder_ids.contains(&row.id) {
+            fresh_matches.push(row.id.as_str());
+        }
+    }
+    if fresh_matches.len() == 1 {
+        return Some(fresh_matches[0].to_owned());
+    }
+    None
+}
+
+/// Row index of `row_id` in the visible tree.
+pub fn row_index_of(tree: &[SessionTreeRow], row_id: &str) -> Option<usize> {
+    tree.iter().position(|row| row.id == row_id)
 }
 
 /// Move the row cursor by `delta` over `len` rows (clamped at the ends).
@@ -758,7 +997,70 @@ pub struct SessionsManagerState {
     /// Local transient notice (Connect All / session-action timeout, stale
     /// delete confirmation).
     pub notice: Option<String>,
+    /// Row-list scroll handle + one-shot reveal of a Host-selected row. Kept
+    /// beside the comparable fields because GPUI's `ScrollHandle` is shared
+    /// with the rendered element tree.
+    pub scroll: SessionsManagerScrollState,
 }
+
+/// Local scroll state for the Sessions Manager row list. `pending_reveal`
+/// holds the row id that should be scrolled into view as soon as it is present
+/// in the visible tree (a Host-selected row on open, including the folder just
+/// created from the manager). The scroll is minimal: an already visible row
+/// does not move the list.
+#[derive(Clone, Debug, Default)]
+pub struct SessionsManagerScrollState {
+    handle: ScrollHandle,
+    pending_reveal: Option<String>,
+}
+
+impl SessionsManagerScrollState {
+    /// Handle passed to the row list's `.track_scroll(...)`.
+    #[must_use]
+    pub fn handle(&self) -> &ScrollHandle {
+        &self.handle
+    }
+
+    /// Queue a one-shot reveal for `row_id` (clears any earlier reveal).
+    pub fn queue_reveal(&mut self, row_id: Option<String>) {
+        self.pending_reveal = row_id;
+    }
+
+    /// The row still waiting to be revealed, if any (tests / diagnostics).
+    #[must_use]
+    pub fn pending_reveal(&self) -> Option<&str> {
+        self.pending_reveal.as_deref()
+    }
+
+    /// Drop the queued reveal (manager closed).
+    pub fn clear_pending_reveal(&mut self) {
+        self.pending_reveal = None;
+    }
+
+    /// Request the minimal scroll when the queued row is visible in `tree`.
+    /// Returns `true` when a scroll was requested. A row not yet in the tree
+    /// keeps waiting for a later projection; once scrolled the reveal is
+    /// consumed so later tree updates never move the list again.
+    pub fn reveal_pending(&mut self, tree: &[SessionTreeRow]) -> bool {
+        let Some(row_id) = self.pending_reveal.clone() else {
+            return false;
+        };
+        let Some(index) = row_index_of(tree, &row_id) else {
+            return false;
+        };
+        self.handle.scroll_to_item(index);
+        self.pending_reveal = None;
+        true
+    }
+}
+
+impl PartialEq for SessionsManagerScrollState {
+    fn eq(&self, other: &Self) -> bool {
+        self.pending_reveal == other.pending_reveal
+    }
+}
+
+impl Eq for SessionsManagerScrollState {}
 
 impl Default for SessionsManagerState {
     fn default() -> Self {
@@ -781,6 +1083,7 @@ impl Default for SessionsManagerState {
             row_menu_close_serial: 0,
             row_menu_fade_armed: 0,
             notice: None,
+            scroll: SessionsManagerScrollState::default(),
         }
     }
 }
@@ -827,6 +1130,15 @@ impl SessionsManagerState {
         self.last_host_query = Some(host_query.to_owned());
         self.focus = SessionsManagerFocus::Search;
         self.cursor = initial_cursor(tree);
+        // Host-selected row (session, or the folder just created from the
+        // manager and selected by the return flow) is the initial cursor:
+        // reveal it once the list has laid out, without touching focus/search.
+        self.scroll.queue_reveal(
+            self.cursor
+                .and_then(|index| tree.get(index))
+                .filter(|row| row.selected)
+                .map(|row| row.id.clone()),
+        );
         self.connect_all_pending = None;
         self.confirm_delete = None;
         self.confirm_delete_folder = None;
@@ -849,6 +1161,7 @@ impl SessionsManagerState {
         self.rename = None;
         self.row_menu = None;
         self.row_menu_closing = None;
+        self.scroll.clear_pending_reveal();
     }
 
     /// Record that `query` is being committed to the Host.
@@ -1079,6 +1392,10 @@ impl SessionsManagerState {
             self.last_host_query = Some(host_query.to_owned());
         }
         self.clamp_cursor(tree.len());
+        // The queued reveal may have been waiting for this projection (the
+        // created folder was not in the first seeded tree). Once the row is
+        // visible, ask for the minimal scroll and drop the one-shot request.
+        self.scroll.reveal_pending(tree);
     }
 
     fn clamp_cursor(&mut self, len: usize) {
@@ -1141,6 +1458,23 @@ impl ShellView {
         self.sessions_manager
             .open_seeded(&host_query, &self.state.session_tree);
         self.ime.set_accepts_text(false);
+        cx.notify();
+    }
+
+    /// Put the local row cursor on the Host-selected row and queue its
+    /// one-shot reveal. Used when the Sessions Manager window is already open
+    /// while the created-folder return completes; the normal reopen path seeds
+    /// cursor and reveal through `open_seeded`.
+    pub(crate) fn sessions_manager_focus_selected_row(&mut self, cx: &mut Context<Self>) {
+        if !self.sessions_manager.open {
+            return;
+        }
+        let Some(index) = self.state.session_tree.iter().position(|row| row.selected) else {
+            return;
+        };
+        let row_id = self.state.session_tree[index].id.clone();
+        self.sessions_manager.cursor = Some(index);
+        self.sessions_manager.scroll.queue_reveal(Some(row_id));
         cx.notify();
     }
 
@@ -2555,6 +2889,12 @@ impl ShellView {
         // black surround). The in-shell fallback keeps the centered card.
         let embedded = self.tool_kind.is_some();
         let tree = self.state.session_tree.clone();
+        // One-shot reveal (Host-selected row on open, including the folder
+        // just created from the manager): request the minimal scroll before
+        // this frame's list is laid out. A row hidden by a search/collapse
+        // keeps waiting until the projection makes it visible.
+        self.sessions_manager.scroll.reveal_pending(&tree);
+        let list_scroll = self.sessions_manager.scroll.handle().clone();
         let view = self.state.sessions_manager.clone();
         let query = self.sessions_manager.query.clone();
         let cursor = self.sessions_manager.cursor;
@@ -2815,7 +3155,7 @@ impl ShellView {
             .id("sessions-manager-list")
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_0()
             .w_full()
             .flex_1()
             .min_h_0()
@@ -2829,6 +3169,7 @@ impl ShellView {
             })
             .bg(theme.surface_bg)
             .overflow_y_scroll()
+            .track_scroll(&list_scroll)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, window, cx| {
@@ -2883,7 +3224,9 @@ impl ShellView {
             );
         } else {
             for (index, row) in tree.iter().enumerate() {
-                let indent = px(8.0 + 16.0 * row.indent_depth() as f32);
+                let depth = row.indent_depth();
+                let indent = session_tree::indent(depth);
+                let session_icon = icons::known_icon_name(&row.icon_name, "terminal");
                 let label = if row.label.is_empty() {
                     row.id.clone()
                 } else {
@@ -2904,7 +3247,7 @@ impl ShellView {
                     // Dragged session rows can be dropped on any folder row
                     // (including the Saved Sessions root and collapsed folders).
                     let drop_folder_id = row_id.clone();
-                    list = list.child(
+                    let row_el =
                         div()
                             .id(SharedString::from(format!("sessions-manager-row-{index}")))
                             // E4c: selectable folder row -> ListItem: UIA
@@ -2916,7 +3259,7 @@ impl ShellView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
                             .w_full()
                             .flex_none()
                             .pl(indent)
@@ -3015,13 +3358,15 @@ impl ShellView {
                                     });
                                 }
                             })
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(theme.text_muted)
-                                    .child(if expanded { "▾" } else { "▸" }),
-                            )
+                            .child(icons::icon(
+                                if expanded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                },
+                                12.0,
+                                theme.text_secondary,
+                            ))
                             .child(icons::icon("folder", icons::ICON_SM, theme.text_secondary))
                             .child(if rename.as_ref().is_some_and(|draft| draft.id == row_id) {
                                 inline_rename_field(
@@ -3051,23 +3396,22 @@ impl ShellView {
                                         .text_color(theme.text_muted)
                                         .child(SharedString::from(sessions_count_badge(&detail))),
                                 )
-                            }),
-                    );
+                            });
+                    list = list.child(session_tree::with_guides(row_el, depth, theme));
                     continue;
                 }
 
                 if !row.is_session() {
                     // Unknown future row kind: read-only label, no guess.
-                    list = list.child(
-                        div()
-                            .flex_none()
-                            .pl(indent)
-                            .pr_2()
-                            .py_1p5()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(label)),
-                    );
+                    let row_el = div()
+                        .flex_none()
+                        .pl(indent)
+                        .pr_2()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(label));
+                    list = list.child(session_tree::with_guides(row_el, depth, theme));
                     continue;
                 }
 
@@ -3103,7 +3447,7 @@ impl ShellView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .w_full()
                     .flex_none()
                     .pl(indent)
@@ -3123,12 +3467,14 @@ impl ShellView {
                         SessionDragPayload {
                             session_id: row_id.clone(),
                             label: label.clone(),
+                            icon_name: session_icon,
                         },
                         {
                             let theme = theme.clone();
                             move |payload: &SessionDragPayload, position, _window, cx| {
                                 cx.new(|_| SessionDragPreview {
                                     label: payload.label.clone(),
+                                    icon_name: payload.icon_name,
                                     offset: position,
                                     theme: theme.clone(),
                                 })
@@ -3163,7 +3509,7 @@ impl ShellView {
                             );
                         }),
                     )
-                    .child(icons::icon("terminal", icons::ICON_SM, icon_tint))
+                    .child(icons::icon(session_icon, icons::ICON_SM, icon_tint))
                     .child(
                         div()
                             .flex()
@@ -3211,7 +3557,9 @@ impl ShellView {
                                         .truncate()
                                         .text_xs()
                                         .text_color(theme.critical)
-                                        .child(SharedString::from(status_error.clone())),
+                                        .child(SharedString::from(session_error_display(
+                                            &status_error,
+                                        ))),
                                 )
                             }),
                     )
@@ -3227,12 +3575,12 @@ impl ShellView {
                             .child(div().size(px(6.0)).rounded_full().bg(status_color))
                             .child(status_label),
                     );
-                list = list.child(item);
+                list = list.child(session_tree::with_guides(item, depth, theme));
             }
         }
 
         // --- Summary / notice -------------------------------------------------
-        let summary = view.connect_all_summary_text.trim().to_owned();
+        let summary = connect_all_summary_display(&view.connect_all_summary_text);
         let mut summary_row = div()
             .id("sessions-manager-summary")
             .flex()
@@ -5601,5 +5949,245 @@ mod text_edit_model_tests {
         assert!(!menu.contains(".left(px(menu.anchor_x as f32))"));
         assert!(menu.contains("fn manager_menu_scrim("));
         assert!(source.contains("manager_menu_scrim(menu, cx)"));
+    }
+
+    // ---- New Folder return: folder identity + one-shot reveal ---------------
+
+    fn folder_row(depth: i32, label: &str, id: &str, selected: bool) -> SessionTreeRow {
+        SessionTreeRow {
+            kind: "folder".to_owned(),
+            depth,
+            label: label.to_owned(),
+            detail: String::new(),
+            id: id.to_owned(),
+            expanded: true,
+            selected,
+            icon_name: String::new(),
+        }
+    }
+
+    fn session_row(depth: i32, label: &str, id: &str, selected: bool) -> SessionTreeRow {
+        SessionTreeRow {
+            kind: "session".to_owned(),
+            depth,
+            label: label.to_owned(),
+            detail: String::new(),
+            id: id.to_owned(),
+            expanded: false,
+            selected,
+            icon_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn folder_parent_map_tracks_nested_folders_across_sessions() {
+        let tree = vec![
+            folder_row(0, "Root", "f-root", false),
+            folder_row(1, "A", "f-a", false),
+            session_row(2, "S", "s-1", false),
+            folder_row(2, "A1", "f-a1", false),
+            folder_row(1, "B", "f-b", false),
+            folder_row(0, "Other", "f-other", false),
+        ];
+        let parents = folder_parent_map(&tree);
+        assert_eq!(parents.get("f-root"), Some(&None));
+        assert_eq!(parents.get("f-a"), Some(&Some("f-root".to_owned())));
+        assert_eq!(parents.get("f-a1"), Some(&Some("f-a".to_owned())));
+        assert_eq!(parents.get("f-b"), Some(&Some("f-root".to_owned())));
+        assert_eq!(parents.get("f-other"), Some(&None));
+        // Session rows are not folders and never appear in the map.
+        assert!(!parents.contains_key("s-1"));
+    }
+
+    #[test]
+    fn new_folder_ids_is_the_before_difference_in_display_order() {
+        let before = folder_ids_of(&sample_tree());
+        assert_eq!(
+            before,
+            BTreeSet::from(["saved-sessions".to_owned(), "folder-prod".to_owned()])
+        );
+        let mut after = sample_tree();
+        after.push(folder_row(1, "New", "folder-new", false));
+        after.push(folder_row(2, "For prod", "folder-newer", false));
+        assert_eq!(
+            new_folder_ids(&before, &after),
+            vec!["folder-new".to_owned(), "folder-newer".to_owned()]
+        );
+    }
+
+    #[test]
+    fn locate_created_folder_finds_the_new_root_and_nested_folder_by_name() {
+        let before = folder_ids_of(&sample_tree());
+        // A root-level folder created from the manager's New Folder button.
+        let mut root_after = sample_tree();
+        root_after.push(folder_row(0, "Fresh", "folder-fresh", false));
+        assert_eq!(
+            locate_created_folder(&root_after, "Fresh", None, &before),
+            Some("folder-fresh".to_owned())
+        );
+        assert_eq!(
+            locate_created_folder(&root_after, "Fresh", Some("saved-sessions"), &before),
+            None
+        );
+        // A nested folder created with New Folder Here under Prod; its row sits
+        // after the existing sessions of the parent.
+        let mut nested_after = sample_tree();
+        nested_after.push(folder_row(2, "Nested", "folder-nested", false));
+        assert_eq!(
+            locate_created_folder(&nested_after, "Nested", Some("folder-prod"), &before),
+            Some("folder-nested".to_owned())
+        );
+        // The parent filter keeps a same-labelled folder under another parent
+        // from being selected.
+        assert_eq!(
+            locate_created_folder(&nested_after, "Nested", Some("saved-sessions"), &before),
+            None
+        );
+    }
+
+    #[test]
+    fn locate_created_folder_never_picks_an_existing_or_ambiguous_folder() {
+        let tree = sample_tree();
+        let before = folder_ids_of(&tree);
+        // Cancelled create: no new folder id under the expected parent.
+        assert_eq!(
+            locate_created_folder(&tree, "Prod", Some("saved-sessions"), &before),
+            None
+        );
+        assert_eq!(
+            locate_created_folder(&tree, "Saved Sessions", None, &before),
+            None
+        );
+        // Two new folders under the same parent with an unknown name: ambiguous.
+        let before_empty = BTreeSet::new();
+        let ambiguous = vec![
+            folder_row(0, "One", "folder-one", false),
+            folder_row(0, "Two", "folder-two", false),
+        ];
+        assert_eq!(
+            locate_created_folder(&ambiguous, "", None, &before_empty),
+            None
+        );
+        // With the Host-reported validated name only the matching one is picked.
+        assert_eq!(
+            locate_created_folder(&ambiguous, "Two", None, &before_empty),
+            Some("folder-two".to_owned())
+        );
+        // A row already present in the `before` snapshot is pre-existing and
+        // must never be mistaken for the created folder, even when its name
+        // and parent match.
+        let hidden_existing = vec![folder_row(0, "Existing", "folder-existing", false)];
+        assert_eq!(
+            locate_created_folder(&hidden_existing, "Existing", None, &BTreeSet::new()),
+            Some("folder-existing".to_owned())
+        );
+        let before_had_existing = BTreeSet::from(["folder-existing".to_owned()]);
+        assert_eq!(
+            locate_created_folder(&hidden_existing, "Existing", None, &before_had_existing),
+            None
+        );
+    }
+
+    #[test]
+    fn open_seeded_queues_the_host_selected_row_and_reveal_is_one_shot() {
+        let tree = sample_tree();
+        let mut state = SessionsManagerState::default();
+        state.open_seeded("", &tree);
+        // sample_tree's Host-selected row is `saved-prod-db` (index 3).
+        assert_eq!(state.cursor, Some(3));
+        assert_eq!(state.scroll.pending_reveal(), Some("saved-prod-db"));
+        assert!(state.scroll.reveal_pending(&tree));
+        assert_eq!(state.scroll.pending_reveal(), None);
+        // Once consumed, a later reveal request is a no-op.
+        assert!(!state.scroll.reveal_pending(&tree));
+    }
+
+    #[test]
+    fn reveal_waits_until_the_created_folder_row_is_in_the_visible_tree() {
+        let mut state = SessionsManagerState::default();
+        state.scroll.queue_reveal(Some("folder-new".to_owned()));
+        // The first seeded projection may not carry the new row yet.
+        assert!(!state.scroll.reveal_pending(&sample_tree()));
+        assert_eq!(state.scroll.pending_reveal(), Some("folder-new"));
+        // Once a projection carries it, the row is revealed and the request
+        // is consumed exactly once.
+        let mut with_new = sample_tree();
+        with_new.push(folder_row(1, "New", "folder-new", true));
+        assert!(state.scroll.reveal_pending(&with_new));
+        assert_eq!(state.scroll.pending_reveal(), None);
+        assert!(!state.scroll.reveal_pending(&with_new));
+    }
+
+    #[test]
+    fn open_seeded_without_a_host_selection_queues_no_reveal() {
+        let unselected = vec![
+            folder_row(0, "Root", "f-root", false),
+            session_row(1, "One", "s-1", false),
+        ];
+        let mut state = SessionsManagerState::default();
+        state.open_seeded("", &unselected);
+        assert_eq!(state.cursor, Some(1));
+        assert_eq!(state.scroll.pending_reveal(), None);
+    }
+
+    #[test]
+    fn close_clears_a_still_pending_reveal() {
+        let tree = sample_tree();
+        let mut state = SessionsManagerState::default();
+        state.open_seeded("", &tree);
+        assert!(state.scroll.pending_reveal().is_some());
+        state.close();
+        assert_eq!(state.scroll.pending_reveal(), None);
+    }
+}
+
+#[cfg(test)]
+mod i18n_audit_tests {
+    use super::*;
+    use crate::view::i18n::set_active_language;
+    use crate::view::language::Language;
+
+    #[test]
+    fn host_connect_all_summary_localizes_counts_scope_and_fixed_reasons() {
+        set_active_language(Language::ZhCn);
+        let all = "Connect All (all saved sessions): 1 connected, 0 connecting, 1 failed, 1 needs authentication, 0 disconnected, 1 not connected of 4 saved session(s). Failed: Cache (requires interactive authentication); Prod (host key confirmation is required).";
+        assert_eq!(
+            connect_all_summary_display(all),
+            "全部连接（全部已保存会话）：1 个已连接，0 个连接中，1 个失败，1 个需要认证，0 个已断开，1 个未连接，共 4 个已保存会话。 失败：Cache（需要交互式认证）；Prod（需要确认主机密钥）。"
+        );
+        assert_eq!(
+            connect_all_summary_display(
+                "Connect All (saved sessions matching `prod`): 2 connected, 0 connecting, 0 failed, 0 needs authentication, 0 disconnected, 0 not connected of 2 saved session(s)."
+            ),
+            "全部连接（匹配 `prod` 的已保存会话）：2 个已连接，0 个连接中，0 个失败，0 个需要认证，0 个已断开，0 个未连接，共 2 个已保存会话。"
+        );
+        assert_eq!(
+            connect_all_summary_display(
+                "Connect All (saved sessions in folder `Prod`): 1 connected, 0 connecting, 1 failed, 0 needs authentication, 0 disconnected, 0 not connected of 2 saved session(s). Failed: Cache (connection did not start)."
+            ),
+            "全部连接（文件夹 `Prod` 中的已保存会话）：1 个已连接，0 个连接中，1 个失败，0 个需要认证，0 个已断开，0 个未连接，共 2 个已保存会话。 失败：Cache（连接未启动）。"
+        );
+        // Unknown shapes and raw details stay verbatim.
+        assert_eq!(
+            connect_all_summary_display("future Host wording"),
+            "future Host wording"
+        );
+        // Raw error detail containing parentheses is never mis-split.
+        let raw_detail = "Connect All (all saved sessions): 0 connected, 0 connecting, 1 failed, 0 needs authentication, 0 disconnected, 0 not connected of 1 saved session(s). Failed: Cache (Connection refused (os error 10061)).";
+        assert!(connect_all_summary_display(raw_detail)
+            .contains("失败：Cache (Connection refused (os error 10061))。"));
+        assert_eq!(session_error_display("TCP refused"), "TCP refused");
+        assert_eq!(
+            session_error_display("interactive authentication required"),
+            "需要交互式认证"
+        );
+
+        set_active_language(Language::EnUs);
+        assert_eq!(connect_all_summary_display(all), all);
+        assert_eq!(
+            session_error_display("connection failed"),
+            "connection failed"
+        );
+        set_active_language(Language::ZhCn);
     }
 }

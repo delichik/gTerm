@@ -79,11 +79,14 @@ use terminal_input::{
     TerminalInputState,
 };
 use terminal_pointer::TerminalPointerCommand;
+use view::sessions_manager::{folder_ids_of, locate_created_folder};
 use view::tool_window::{
     place_window_rect, tool_window_size_needs_correction, PlacementRect, ToolWindowKind,
     TOOL_WINDOW_MARGIN, TOOL_WINDOW_SIZE_TOLERANCE,
 };
-use view::{HostArg, ShellAction, ShellState, ShellView, TerminalSlot, WorkspaceContent};
+use view::{
+    HostArg, SessionTreeRow, ShellAction, ShellState, ShellView, TerminalSlot, WorkspaceContent,
+};
 
 /// GPUI event-pump cadence while the worker has no events ready.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -354,9 +357,292 @@ struct SharedUi {
     forgotten: BTreeSet<u64>,
     /// Host window id most recently reported with `focus_window`.
     last_focused: Option<u64>,
+    /// A Sessions-Manager-originated New Folder waiting to return to the
+    /// manager (reopen after Folder Editor save/cancel/Esc/X; when a folder
+    /// was created, clear search / expand / select it and reveal its row).
+    /// `None` for main-menu New Folder and every other flow.
+    pending_folder_manager_return: Option<PendingFolderManagerReturn>,
 }
 
 type Shared = Rc<RefCell<SharedUi>>;
+
+/// How long a Sessions-Manager-originated New Folder waits for the Host to
+/// project the new-folder Folder Editor. When it never appears (e.g.
+/// `open_new_folder_editor` failed), the pending return is dropped and the
+/// manager reopened so the user is not left outside it.
+const FOLDER_RETURN_EDITOR_OPEN_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long the locate / select round-trips for a created folder may take
+/// before the manager is reopened anyway (never stuck outside the manager).
+const FOLDER_RETURN_FINISH_TIMEOUT: Duration = Duration::from_secs(4);
+/// Host `folder_editor_status_kind_text` set only by a successful
+/// `save_new_folder_editor` (reset when a new-folder draft opens/edits, never
+/// set by cancel), so a closing Folder Editor carrying it created a folder.
+const FOLDER_EDITOR_CREATED_STATUS_KIND: &str = "folder-defaults-created";
+
+/// Phase of the Sessions Manager New Folder return state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FolderReturnPhase {
+    /// `open_new_folder_editor` sent; waiting for the Host projection that
+    /// shows the new-folder Folder Editor (`visible && is_new`).
+    AwaitingEditor,
+    /// The new-folder Folder Editor is/was visible; waiting for its close.
+    EditorOpen,
+    /// The editor created a folder. The Host is clearing search / expanding
+    /// folders; waiting for the owner projection that carries the new row.
+    LocatingCreated { created_name: String },
+    /// `select_saved_session_by_id` sent; waiting for the selected row.
+    SelectingCreated { folder_id: String },
+}
+
+/// Pending return armed only by a New Folder action emitted from the Sessions
+/// Manager tool window. One at a time; the latest manager action replaces an
+/// older unfinished return.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingFolderManagerReturn {
+    /// Host id of the main window the manager belonged to (projection owner).
+    owner: u64,
+    /// `None` = tree root (toolbar / blank-area New Folder), `Some(id)` =
+    /// inside that folder (folder context menu New Folder Here).
+    parent_id: Option<String>,
+    /// Folder ids visible in the owner projection when the manager action was
+    /// emitted; a newly created folder id is never in this snapshot.
+    before_folder_ids: BTreeSet<String>,
+    phase: FolderReturnPhase,
+    /// When the current finish phase was entered (finish timeout anchor).
+    phase_since: Instant,
+    /// When the manager action was emitted (editor-open timeout anchor).
+    sent_at: Instant,
+}
+
+/// Side effects of advancing the return state machine; executed by the pump
+/// (the pure transition itself sends nothing and touches no window).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FolderReturnEffect {
+    /// Host `update_session_search([""])` (only when the query is non-empty).
+    ClearSessionSearch,
+    /// Host `expand_all_saved_folders([])`.
+    ExpandAllFolders,
+    /// Host `select_saved_session_by_id([folder_id])`.
+    SelectFolder(String),
+    /// Reopen the Sessions Manager for the pending owner (and clear pending).
+    ReopenManager,
+}
+
+/// Parent folder a manager New Folder action targets: `Some(None)` = root,
+/// `Some(Some(parent_id))` = New Folder Here inside that folder, `None` for
+/// every other action.
+fn new_folder_parent_for_action(action: &ShellAction) -> Option<Option<String>> {
+    match action {
+        ShellAction::NewFolder => Some(None),
+        ShellAction::NewFolderIn { parent_id, .. } => Some(Some(parent_id.clone())),
+        _ => None,
+    }
+}
+
+/// Build the pending return for a New Folder action, but only when it came
+/// from the Sessions Manager tool window for a known owner main window. The
+/// main menu and every other window/action return `None`, so they never
+/// trigger a manager reopen.
+fn arm_folder_manager_return(
+    kind: ToolWindowKind,
+    owner: Option<u64>,
+    action: &ShellAction,
+    before_tree: &[SessionTreeRow],
+    now: Instant,
+) -> Option<PendingFolderManagerReturn> {
+    if kind != ToolWindowKind::SessionsManager {
+        return None;
+    }
+    let parent_id = new_folder_parent_for_action(action)?;
+    let owner = owner?;
+    Some(PendingFolderManagerReturn {
+        owner,
+        parent_id,
+        before_folder_ids: folder_ids_of(before_tree),
+        phase: FolderReturnPhase::AwaitingEditor,
+        phase_since: now,
+        sent_at: now,
+    })
+}
+
+/// If the Host rejected `open_new_folder_editor` while the return is still
+/// waiting for the editor, drop the pending return and return the owner so the
+/// manager can be reopened at once. Any other error / phase keeps the state
+/// untouched.
+fn folder_return_on_open_error(
+    pending: &mut Option<PendingFolderManagerReturn>,
+    message: &str,
+) -> Option<u64> {
+    if !message.starts_with("open_new_folder_editor:") {
+        return None;
+    }
+    let current = pending.as_ref()?;
+    if current.phase != FolderReturnPhase::AwaitingEditor {
+        return None;
+    }
+    let owner = current.owner;
+    *pending = None;
+    Some(owner)
+}
+
+/// The view-model rows of a Host projection, identical to what
+/// `set_state` writes into `ShellState::session_tree`.
+fn session_tree_of_projection(projection: &ShellProjection) -> Vec<SessionTreeRow> {
+    projection
+        .session_tree_rows
+        .iter()
+        .map(|row| SessionTreeRow {
+            kind: row.kind.clone(),
+            depth: row.depth,
+            label: row.label.clone(),
+            detail: row.detail.clone(),
+            id: row.id.clone(),
+            expanded: row.expanded,
+            selected: row.selected,
+            icon_name: row.icon_name.clone(),
+        })
+        .collect()
+}
+
+/// Pure transition for the manager New Folder return. Advances `pending`
+/// against the owner's latest projection and returns the effects to execute.
+/// `pending` is consumed (set to `None`) when the manager should reopen or the
+/// return is abandoned.
+fn advance_pending_folder_manager_return(
+    pending: &mut Option<PendingFolderManagerReturn>,
+    projection: Option<&ShellProjection>,
+    now: Instant,
+) -> Vec<FolderReturnEffect> {
+    let Some(current) = pending.as_ref().cloned() else {
+        return Vec::new();
+    };
+    let phase_elapsed = now.saturating_duration_since(current.phase_since);
+    match current.phase.clone() {
+        FolderReturnPhase::AwaitingEditor => {
+            if let Some(proj) = projection {
+                if proj.folder_editor_visible && proj.folder_editor_is_new {
+                    if let Some(p) = pending.as_mut() {
+                        p.phase = FolderReturnPhase::EditorOpen;
+                        p.phase_since = now;
+                    }
+                    return Vec::new();
+                }
+            }
+            // An existing edit-mode editor (`folder_editor_is_new == false`)
+            // is never taken for the new-folder editor requested here.
+            if now.saturating_duration_since(current.sent_at) >= FOLDER_RETURN_EDITOR_OPEN_TIMEOUT {
+                *pending = None;
+                return vec![FolderReturnEffect::ReopenManager];
+            }
+            Vec::new()
+        }
+        FolderReturnPhase::EditorOpen => {
+            let Some(proj) = projection else {
+                return Vec::new();
+            };
+            if proj.folder_editor_visible {
+                return Vec::new();
+            }
+            if proj.folder_editor_status_kind_text != FOLDER_EDITOR_CREATED_STATUS_KIND {
+                // Cancel / Esc / X (or a validation-error draft): nothing was
+                // created, so return to the manager with search/selection
+                // untouched.
+                *pending = None;
+                return vec![FolderReturnEffect::ReopenManager];
+            }
+            let created_name = proj.folder_editor_status_param_1_text.clone();
+            if proj.session_search_text.trim().is_empty() {
+                let tree = session_tree_of_projection(proj);
+                if let Some(folder_id) = locate_created_folder(
+                    &tree,
+                    &created_name,
+                    current.parent_id.as_deref(),
+                    &current.before_folder_ids,
+                ) {
+                    if tree
+                        .iter()
+                        .any(|row| row.is_folder() && row.id == folder_id && row.selected)
+                    {
+                        *pending = None;
+                        return vec![FolderReturnEffect::ReopenManager];
+                    }
+                    if let Some(p) = pending.as_mut() {
+                        p.phase = FolderReturnPhase::SelectingCreated {
+                            folder_id: folder_id.clone(),
+                        };
+                        p.phase_since = now;
+                    }
+                    return vec![FolderReturnEffect::SelectFolder(folder_id)];
+                }
+            }
+            // The new folder is hidden by the search filter / a collapsed
+            // tree, or its row has not arrived yet: clear search when needed,
+            // expand all folders, then locate it in the next projection.
+            let mut effects = Vec::new();
+            if !proj.session_search_text.trim().is_empty() {
+                effects.push(FolderReturnEffect::ClearSessionSearch);
+            }
+            effects.push(FolderReturnEffect::ExpandAllFolders);
+            if let Some(p) = pending.as_mut() {
+                p.phase = FolderReturnPhase::LocatingCreated { created_name };
+                p.phase_since = now;
+            }
+            effects
+        }
+        FolderReturnPhase::LocatingCreated { created_name } => {
+            if let Some(proj) = projection {
+                if !proj.folder_editor_visible && proj.session_search_text.trim().is_empty() {
+                    let tree = session_tree_of_projection(proj);
+                    if let Some(folder_id) = locate_created_folder(
+                        &tree,
+                        &created_name,
+                        current.parent_id.as_deref(),
+                        &current.before_folder_ids,
+                    ) {
+                        if tree
+                            .iter()
+                            .any(|row| row.is_folder() && row.id == folder_id && row.selected)
+                        {
+                            *pending = None;
+                            return vec![FolderReturnEffect::ReopenManager];
+                        }
+                        if let Some(p) = pending.as_mut() {
+                            p.phase = FolderReturnPhase::SelectingCreated {
+                                folder_id: folder_id.clone(),
+                            };
+                            p.phase_since = now;
+                        }
+                        return vec![FolderReturnEffect::SelectFolder(folder_id)];
+                    }
+                }
+            }
+            if phase_elapsed >= FOLDER_RETURN_FINISH_TIMEOUT {
+                *pending = None;
+                return vec![FolderReturnEffect::ReopenManager];
+            }
+            Vec::new()
+        }
+        FolderReturnPhase::SelectingCreated { folder_id } => {
+            if let Some(proj) = projection {
+                if !proj.folder_editor_visible && proj.session_search_text.trim().is_empty() {
+                    let tree = session_tree_of_projection(proj);
+                    if tree
+                        .iter()
+                        .any(|row| row.is_folder() && row.id == folder_id && row.selected)
+                    {
+                        *pending = None;
+                        return vec![FolderReturnEffect::ReopenManager];
+                    }
+                }
+            }
+            if phase_elapsed >= FOLDER_RETURN_FINISH_TIMEOUT {
+                *pending = None;
+                return vec![FolderReturnEffect::ReopenManager];
+            }
+            Vec::new()
+        }
+    }
+}
 
 fn worker_of(shared: &Shared) -> Rc<HostWorker> {
     shared
@@ -970,6 +1256,13 @@ fn close_main_window(app: &mut App, window_id: u64, shared: &Shared) {
         state.cached_secondary_snapshots.remove(&window_id);
         state.cached_leaf_snapshots.remove(&window_id);
         state.forgotten.insert(window_id);
+        if state
+            .pending_folder_manager_return
+            .as_ref()
+            .is_some_and(|pending| pending.owner == window_id)
+        {
+            state.pending_folder_manager_return = None;
+        }
         if state.last_focused == Some(window_id) {
             state.last_focused = None;
         }
@@ -1326,12 +1619,19 @@ fn build_tool_window(
             view::shell::LocalPromptSeed::default(),
         ),
     };
-    let initial_state = shared
-        .borrow()
-        .latest_projection
-        .as_ref()
-        .map(|projection| state_from_projection(projection, &base_state))
-        .unwrap_or(base_state);
+    let initial_state = {
+        let shared_state = shared.borrow();
+        // Prefer the owning main window's own projection so a reopened tool
+        // window seeds from the state that belongs to it (e.g. the Sessions
+        // Manager return seeded with the newly selected folder) even when
+        // another main window emitted the most recent projection.
+        let projection = owner
+            .and_then(|host_id| shared_state.cached_projections.get(&host_id))
+            .or(shared_state.latest_projection.as_ref());
+        projection
+            .map(|projection| state_from_projection(projection, &base_state))
+            .unwrap_or(base_state)
+    };
     let desired_size = kind.content_size(&initial_state);
     // Host-projected kinds seed their local buffers through the same `set_state`
     // the in-shell overlay ran on its first projection; `with_tool` already
@@ -1484,6 +1784,25 @@ fn handle_tool_action(
     worker: &Rc<HostWorker>,
     shared: &Shared,
 ) {
+    // Sessions Manager New Folder… (toolbar / blank menu / folder menu): arm
+    // the return to the manager. Only this tool window's `NewFolder` /
+    // `NewFolderIn` arm it; main-menu New Folder and every other action pass
+    // through untouched.
+    if kind == ToolWindowKind::SessionsManager && new_folder_parent_for_action(&action).is_some() {
+        let before_tree = owner
+            .and_then(|host_id| {
+                shared
+                    .borrow()
+                    .cached_projections
+                    .get(&host_id)
+                    .map(session_tree_of_projection)
+            })
+            .unwrap_or_default();
+        let armed = arm_folder_manager_return(kind, owner, &action, &before_tree, Instant::now());
+        // One pending return at a time: a fresh manager New Folder replaces
+        // any older unfinished one (the latest user intent wins).
+        shared.borrow_mut().pending_folder_manager_return = armed;
+    }
     match &action {
         ShellAction::Quit => {
             // The per-window Ctrl+Q interceptor already swallows Ctrl+Q while
@@ -1929,6 +2248,84 @@ fn sync_tool_windows_lifecycle(cx: &mut gpui::AsyncApp, shared: &Shared) {
     }
 }
 
+/// Drive the Sessions Manager New Folder return once per pump tick (after
+/// events and tool-window lifecycle): read the owner's latest projection,
+/// send the Host calls that clear search / expand / select the created folder,
+/// and reopen the Sessions Manager once the selected row is in that projection
+/// (or when a cancel/close/timeout means there is nothing to select).
+fn advance_folder_manager_return(cx: &mut gpui::AsyncApp, shared: &Shared) {
+    let (owner, effects) = {
+        let mut state = shared.borrow_mut();
+        let Some(owner) = state
+            .pending_folder_manager_return
+            .as_ref()
+            .map(|pending| pending.owner)
+        else {
+            return;
+        };
+        // The owning main window vanished (close-now / platform destroy): the
+        // pending return must never reopen the manager for it.
+        if !state.main_windows.contains_key(&owner) {
+            state.pending_folder_manager_return = None;
+            return;
+        }
+        let projection = state.cached_projections.get(&owner).cloned();
+        let effects = advance_pending_folder_manager_return(
+            &mut state.pending_folder_manager_return,
+            projection.as_ref(),
+            Instant::now(),
+        );
+        (owner, effects)
+    };
+    if effects.is_empty() {
+        return;
+    }
+    let worker = worker_of(shared);
+    let mut reopen = false;
+    for effect in effects {
+        match effect {
+            FolderReturnEffect::ClearSessionSearch => {
+                send_ui_call(&worker, "update_session_search", serde_json::json!([""]));
+            }
+            FolderReturnEffect::ExpandAllFolders => {
+                send_ui_call(&worker, "expand_all_saved_folders", serde_json::json!([]));
+            }
+            FolderReturnEffect::SelectFolder(folder_id) => {
+                send_ui_call(
+                    &worker,
+                    "select_saved_session_by_id",
+                    serde_json::json!([folder_id]),
+                );
+            }
+            FolderReturnEffect::ReopenManager => reopen = true,
+        }
+    }
+    if reopen {
+        // If the manager was already reopened manually while this return was
+        // in flight, refresh its local cursor / reveal from the Host-selected
+        // row instead of relying on a fresh window build.
+        let existing = shared
+            .borrow()
+            .tool_windows
+            .get(&ToolWindowKind::SessionsManager)
+            .map(|slot| slot.view.clone());
+        if let Some(view) = existing {
+            let _ = view.update(cx, |this, cx| this.sessions_manager_focus_selected_row(cx));
+        }
+        let shared_for_open = shared.clone();
+        cx.update(|app| {
+            let worker = worker_of(&shared_for_open);
+            open_tool_window(
+                app,
+                ToolWindowKind::SessionsManager,
+                &worker,
+                &shared_for_open,
+                Some(owner),
+            );
+        });
+    }
+}
+
 /// Stage D / S1: push the set of native-hosted tool kinds to every main window
 /// so it suppresses those in-shell overlays and key/text-input paths (and
 /// stays usable). `set_native_tool_windows` notifies only on a real change.
@@ -2324,6 +2721,27 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
         HostEvent::Clipboard(None) => {}
         HostEvent::Error(message) => {
             eprintln!("host error: {message}");
+            // `open_new_folder_editor` failed (e.g. the parent folder vanished):
+            // no editor will appear, so return to the manager at once instead
+            // of leaving a pending return that a later unrelated Folder
+            // Editor close could consume.
+            let failed_owner = {
+                let mut state = shared.borrow_mut();
+                folder_return_on_open_error(&mut state.pending_folder_manager_return, &message)
+            };
+            if let Some(owner) = failed_owner {
+                let shared_for_open = shared.clone();
+                cx.update(|app| {
+                    let worker = worker_of(&shared_for_open);
+                    open_tool_window(
+                        app,
+                        ToolWindowKind::SessionsManager,
+                        &worker,
+                        &shared_for_open,
+                        Some(owner),
+                    );
+                });
+            }
             let views: Vec<Entity<ShellView>> = {
                 let state = shared.borrow();
                 state
@@ -2533,6 +2951,11 @@ async fn pump_host_events(events: Receiver<HostEvent>, cx: &mut gpui::AsyncApp, 
         // learns which kinds are currently hosted natively.
         ensure_local_prompt_tool_windows(cx, &shared);
         sync_tool_windows_lifecycle(cx, &shared);
+        // Sessions Manager New Folder return: decide from the owner's latest
+        // projection whether a folder was created, then select/reveal it or
+        // reopen the manager (after the manager's own close above freed the
+        // single tool-window slot).
+        advance_folder_manager_return(cx, &shared);
         sync_native_tool_ownership(cx, &shared);
         sync_interactive_window_focus(cx, &shared);
         sync_window_terminals(cx, &shared);
@@ -2564,6 +2987,13 @@ fn handle_gpui_window_closed(
             state.forgotten.insert(host_id);
             if state.last_focused == Some(host_id) {
                 state.last_focused = None;
+            }
+            if state
+                .pending_folder_manager_return
+                .as_ref()
+                .is_some_and(|pending| pending.owner == host_id)
+            {
+                state.pending_folder_manager_return = None;
             }
             removed_main = Some(host_id);
         }
@@ -2973,5 +3403,572 @@ mod tests {
             ShellAction::ConfirmCloseWindow { dont_ask: true }.suggested_host_call(),
             None
         );
+    }
+
+    // ---- Sessions Manager New Folder return --------------------------------
+
+    fn view_row(kind: &str, depth: i32, label: &str, id: &str, selected: bool) -> SessionTreeRow {
+        SessionTreeRow {
+            kind: kind.to_owned(),
+            depth,
+            label: label.to_owned(),
+            detail: String::new(),
+            id: id.to_owned(),
+            expanded: kind == "folder",
+            selected,
+            icon_name: String::new(),
+        }
+    }
+
+    fn wire_row(
+        kind: &str,
+        depth: i32,
+        label: &str,
+        id: &str,
+        selected: bool,
+    ) -> yshell_gpui_wire::projection::SessionTreeRow {
+        yshell_gpui_wire::projection::SessionTreeRow {
+            kind: kind.to_owned(),
+            depth,
+            label: label.to_owned(),
+            id: id.to_owned(),
+            expanded: kind == "folder",
+            selected,
+            ..Default::default()
+        }
+    }
+
+    fn armed_pending(
+        parent_id: Option<&str>,
+        before: &[&str],
+        now: Instant,
+    ) -> Option<PendingFolderManagerReturn> {
+        Some(PendingFolderManagerReturn {
+            owner: 7,
+            parent_id: parent_id.map(str::to_owned),
+            before_folder_ids: before.iter().map(|id| (*id).to_owned()).collect(),
+            phase: FolderReturnPhase::AwaitingEditor,
+            phase_since: now,
+            sent_at: now,
+        })
+    }
+
+    fn open_pending(
+        parent_id: Option<&str>,
+        before: &[&str],
+        now: Instant,
+    ) -> Option<PendingFolderManagerReturn> {
+        let mut pending = armed_pending(parent_id, before, now);
+        if let Some(p) = pending.as_mut() {
+            p.phase = FolderReturnPhase::EditorOpen;
+            p.phase_since = now;
+        }
+        pending
+    }
+
+    /// Only a New Folder action emitted by the Sessions Manager tool window
+    /// arms the return; main-menu New Folder (a different handler / kind) and
+    /// every other manager action never do.
+    #[test]
+    fn manager_new_folder_return_arms_only_from_sessions_manager_new_folder() {
+        let tree = vec![view_row(
+            "folder",
+            0,
+            "Saved Sessions",
+            "saved-sessions",
+            false,
+        )];
+        let now = Instant::now();
+        let root = arm_folder_manager_return(
+            ToolWindowKind::SessionsManager,
+            Some(7),
+            &ShellAction::NewFolder,
+            &tree,
+            now,
+        )
+        .expect("manager toolbar / blank-area New Folder arms the return");
+        assert_eq!(root.owner, 7);
+        assert_eq!(root.parent_id, None);
+        assert_eq!(
+            root.before_folder_ids,
+            BTreeSet::from(["saved-sessions".to_owned()])
+        );
+        assert_eq!(root.phase, FolderReturnPhase::AwaitingEditor);
+
+        let nested = arm_folder_manager_return(
+            ToolWindowKind::SessionsManager,
+            Some(7),
+            &ShellAction::NewFolderIn {
+                parent_id: "saved-sessions".to_owned(),
+                parent_name: "Saved Sessions".to_owned(),
+            },
+            &tree,
+            now,
+        )
+        .expect("folder context New Folder Here arms the return");
+        assert_eq!(nested.parent_id, Some("saved-sessions".to_owned()));
+
+        // Main menu New Folder goes through handle_main_action (not this
+        // helper); even if seen from a non-manager tool kind / without an
+        // owner it must never arm.
+        assert!(arm_folder_manager_return(
+            ToolWindowKind::FolderEditor,
+            Some(7),
+            &ShellAction::NewFolder,
+            &tree,
+            now
+        )
+        .is_none());
+        assert!(arm_folder_manager_return(
+            ToolWindowKind::Settings,
+            Some(7),
+            &ShellAction::NewFolderIn {
+                parent_id: "saved-sessions".to_owned(),
+                parent_name: "Saved Sessions".to_owned(),
+            },
+            &tree,
+            now
+        )
+        .is_none());
+        assert!(arm_folder_manager_return(
+            ToolWindowKind::SessionsManager,
+            None,
+            &ShellAction::NewFolder,
+            &tree,
+            now
+        )
+        .is_none());
+        // Other Sessions Manager actions never arm a New Folder return.
+        for action in [
+            ShellAction::OpenSettings,
+            ShellAction::NewSession,
+            ShellAction::NewSessionHere {
+                folder_id: "saved-sessions".to_owned(),
+            },
+            ShellAction::OpenSessionsManager,
+        ] {
+            assert!(arm_folder_manager_return(
+                ToolWindowKind::SessionsManager,
+                Some(7),
+                &action,
+                &tree,
+                now
+            )
+            .is_none());
+        }
+    }
+
+    /// Cancel / Esc / X (no created-folder status) reopens the manager with the
+    /// search and selection untouched; a later unrelated Folder Editor close
+    /// cannot fire the consumed return again.
+    #[test]
+    fn folder_return_reopens_manager_after_cancel_without_touching_search_or_selection() {
+        let now = Instant::now();
+        let mut pending = armed_pending(None, &["saved-sessions", "folder-prod"], now);
+
+        let opened = ShellProjection {
+            folder_editor_visible: true,
+            folder_editor_is_new: true,
+            ..Default::default()
+        };
+        assert!(advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&opened),
+            now + Duration::from_millis(50)
+        )
+        .is_empty());
+        assert_eq!(
+            pending.as_ref().map(|p| p.phase.clone()),
+            Some(FolderReturnPhase::EditorOpen)
+        );
+
+        // Esc / X: status kind is not the created marker, search is still
+        // active. Only the reopen happens: no clear / expand / select calls.
+        let closed = ShellProjection {
+            folder_editor_visible: false,
+            folder_editor_is_new: false,
+            session_search_text: "prod".to_owned(),
+            session_tree_rows: vec![wire_row(
+                "folder",
+                0,
+                "Saved Sessions",
+                "saved-sessions",
+                false,
+            )],
+            ..Default::default()
+        };
+        let effects = advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&closed),
+            now + Duration::from_millis(100),
+        );
+        assert_eq!(effects, vec![FolderReturnEffect::ReopenManager]);
+        assert!(pending.is_none());
+
+        // Consumed: later unrelated Folder Editor projections are ignored.
+        let later = advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&closed),
+            now + Duration::from_millis(200),
+        );
+        assert!(later.is_empty());
+        assert!(pending.is_none());
+    }
+
+    /// A validation-error draft closed by cancel still has a non-created
+    /// status kind: no selection or search clearing happens.
+    #[test]
+    fn folder_return_validation_error_cancel_only_reopens() {
+        let now = Instant::now();
+        let mut pending = open_pending(Some("saved-sessions"), &["saved-sessions"], now);
+        let closed = ShellProjection {
+            folder_editor_visible: false,
+            folder_editor_status_kind_text: "folder-defaults-new-name-invalid".to_owned(),
+            folder_editor_status_param_1_text: "reserved".to_owned(),
+            session_search_text: "prod".to_owned(),
+            ..Default::default()
+        };
+        let effects = advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&closed),
+            now + Duration::from_millis(10),
+        );
+        assert_eq!(effects, vec![FolderReturnEffect::ReopenManager]);
+        assert!(pending.is_none());
+    }
+
+    /// Created folder with an active search: first clear the search / expand
+    /// all, then select the located folder under the expected parent, and only
+    /// after the Host marks it selected reopen the manager — exactly once.
+    #[test]
+    fn folder_return_clears_search_expands_selects_created_folder_and_reopens_once() {
+        let now = Instant::now();
+        let mut pending = open_pending(Some("saved-sessions"), &["saved-sessions"], now);
+        let saved = ShellProjection {
+            folder_editor_visible: false,
+            folder_editor_is_new: false,
+            folder_editor_status_kind_text: "folder-defaults-created".to_owned(),
+            folder_editor_status_param_1_text: "Fresh".to_owned(),
+            session_search_text: "nomatch".to_owned(),
+            session_tree_rows: vec![wire_row(
+                "folder",
+                0,
+                "Saved Sessions",
+                "saved-sessions",
+                false,
+            )],
+            ..Default::default()
+        };
+        let effects = advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&saved),
+            now + Duration::from_millis(10),
+        );
+        assert_eq!(
+            effects,
+            vec![
+                FolderReturnEffect::ClearSessionSearch,
+                FolderReturnEffect::ExpandAllFolders
+            ]
+        );
+        assert!(matches!(
+            pending.as_ref().map(|p| p.phase.clone()),
+            Some(FolderReturnPhase::LocatingCreated { .. })
+        ));
+
+        let cleared = ShellProjection {
+            folder_editor_visible: false,
+            folder_editor_status_kind_text: "folder-defaults-created".to_owned(),
+            folder_editor_status_param_1_text: "Fresh".to_owned(),
+            session_search_text: String::new(),
+            session_tree_rows: vec![
+                wire_row("folder", 0, "Saved Sessions", "saved-sessions", false),
+                wire_row("folder", 1, "Prod", "folder-prod", false),
+                wire_row("folder", 1, "Fresh", "folder-fresh", false),
+            ],
+            ..Default::default()
+        };
+        let effects = advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&cleared),
+            now + Duration::from_millis(20),
+        );
+        assert_eq!(
+            effects,
+            vec![FolderReturnEffect::SelectFolder("folder-fresh".to_owned())]
+        );
+        assert_eq!(
+            pending.as_ref().map(|p| p.phase.clone()),
+            Some(FolderReturnPhase::SelectingCreated {
+                folder_id: "folder-fresh".to_owned()
+            })
+        );
+
+        let selected = ShellProjection {
+            session_tree_rows: vec![
+                wire_row("folder", 0, "Saved Sessions", "saved-sessions", false),
+                wire_row("folder", 1, "Prod", "folder-prod", false),
+                wire_row("folder", 1, "Fresh", "folder-fresh", true),
+            ],
+            ..cleared.clone()
+        };
+        let effects = advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&selected),
+            now + Duration::from_millis(30),
+        );
+        assert_eq!(effects, vec![FolderReturnEffect::ReopenManager]);
+        assert!(pending.is_none());
+        // Reopen exactly once: the consumed pending does nothing afterwards.
+        assert!(advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&selected),
+            now + Duration::from_millis(40)
+        )
+        .is_empty());
+        assert!(pending.is_none());
+    }
+
+    /// With an already unfiltered tree and the created row visible, the
+    /// folder id is found by the `before` difference / name + parent and
+    /// selected directly (no search-clear / expand round-trip). A root-level
+    /// New Folder is matched at depth 0 and never under the built-in folder.
+    #[test]
+    fn folder_return_selects_created_root_folder_directly_when_tree_is_unfiltered() {
+        let now = Instant::now();
+        let mut pending = open_pending(None, &["saved-sessions"], now);
+        let saved = ShellProjection {
+            folder_editor_visible: false,
+            folder_editor_status_kind_text: "folder-defaults-created".to_owned(),
+            folder_editor_status_param_1_text: "Fresh".to_owned(),
+            session_search_text: String::new(),
+            session_tree_rows: vec![
+                wire_row("folder", 0, "Saved Sessions", "saved-sessions", false),
+                wire_row("folder", 0, "Fresh", "folder-fresh", false),
+                wire_row("folder", 1, "Prod", "folder-prod", false),
+            ],
+            ..Default::default()
+        };
+        let effects = advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&saved),
+            now + Duration::from_millis(1),
+        );
+        assert_eq!(
+            effects,
+            vec![FolderReturnEffect::SelectFolder("folder-fresh".to_owned())]
+        );
+        // The folder under saved-sessions is not mistaken for the root one.
+        let mut wrong_parent = saved.clone();
+        wrong_parent.session_tree_rows = vec![
+            wire_row("folder", 0, "Saved Sessions", "saved-sessions", false),
+            wire_row("folder", 1, "Fresh", "folder-fresh", false),
+        ];
+        assert!(locate_created_folder(
+            &session_tree_of_projection(&wrong_parent),
+            "Fresh",
+            None,
+            &BTreeSet::from(["saved-sessions".to_owned()])
+        )
+        .is_none());
+    }
+
+    /// A folder already selected in the closing projection (e.g. the Host
+    /// selected it as part of save) needs no extra select call.
+    #[test]
+    fn folder_return_reopens_when_created_folder_is_already_selected() {
+        let now = Instant::now();
+        let mut pending = open_pending(None, &["saved-sessions"], now);
+        let saved = ShellProjection {
+            folder_editor_visible: false,
+            folder_editor_status_kind_text: "folder-defaults-created".to_owned(),
+            folder_editor_status_param_1_text: "Fresh".to_owned(),
+            session_search_text: String::new(),
+            session_tree_rows: vec![
+                wire_row("folder", 0, "Saved Sessions", "saved-sessions", false),
+                wire_row("folder", 0, "Fresh", "folder-fresh", true),
+            ],
+            ..Default::default()
+        };
+        let effects = advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&saved),
+            now + Duration::from_millis(1),
+        );
+        assert_eq!(effects, vec![FolderReturnEffect::ReopenManager]);
+        assert!(pending.is_none());
+    }
+
+    /// If the new-folder editor never appears (e.g. `open_new_folder_editor`
+    /// failed) an already-open edit-mode Folder Editor (`is_new == false`) is
+    /// never taken for ours; after the open timeout the pending is dropped and
+    /// the manager reopened once, so a later unrelated editor close cannot
+    /// trigger the return.
+    #[test]
+    fn folder_return_never_takes_an_unrelated_editor_and_times_out_once() {
+        let now = Instant::now();
+        let mut pending = armed_pending(None, &["saved-sessions"], now);
+        let unrelated_edit = ShellProjection {
+            folder_editor_visible: true,
+            folder_editor_is_new: false,
+            folder_editor_name_text: "Prod".to_owned(),
+            ..Default::default()
+        };
+        assert!(advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&unrelated_edit),
+            now + Duration::from_secs(1)
+        )
+        .is_empty());
+        assert_eq!(
+            pending.as_ref().map(|p| p.phase.clone()),
+            Some(FolderReturnPhase::AwaitingEditor)
+        );
+        let effects = advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&unrelated_edit),
+            now + FOLDER_RETURN_EDITOR_OPEN_TIMEOUT + Duration::from_millis(1),
+        );
+        assert_eq!(effects, vec![FolderReturnEffect::ReopenManager]);
+        assert!(pending.is_none());
+
+        // A later unrelated Folder Editor close (even one whose status still
+        // looks like a creation) cannot reopen the manager now.
+        let unrelated_closed = ShellProjection {
+            folder_editor_visible: false,
+            folder_editor_status_kind_text: "folder-defaults-created".to_owned(),
+            folder_editor_status_param_1_text: "Fresh".to_owned(),
+            session_tree_rows: vec![wire_row("folder", 0, "Fresh", "folder-other", false)],
+            ..Default::default()
+        };
+        let later = advance_pending_folder_manager_return(
+            &mut pending,
+            Some(&unrelated_closed),
+            now + Duration::from_secs(20),
+        );
+        assert!(later.is_empty());
+        assert!(pending.is_none());
+    }
+
+    /// A created folder whose row never becomes locatable (search never
+    /// clears / selection never echoes) still reopens the manager exactly once
+    /// on timeout; the pending is consumed.
+    #[test]
+    fn folder_return_locating_and_selecting_timeouts_reopen_manager_once() {
+        let now = Instant::now();
+        let mut locating = Some(PendingFolderManagerReturn {
+            owner: 7,
+            parent_id: Some("saved-sessions".to_owned()),
+            before_folder_ids: BTreeSet::from(["saved-sessions".to_owned()]),
+            phase: FolderReturnPhase::LocatingCreated {
+                created_name: "Fresh".to_owned(),
+            },
+            phase_since: now,
+            sent_at: now,
+        });
+        let never_cleared = ShellProjection {
+            folder_editor_visible: false,
+            session_search_text: "still-filtered".to_owned(),
+            ..Default::default()
+        };
+        assert!(advance_pending_folder_manager_return(
+            &mut locating,
+            Some(&never_cleared),
+            now + Duration::from_secs(1)
+        )
+        .is_empty());
+        let effects = advance_pending_folder_manager_return(
+            &mut locating,
+            Some(&never_cleared),
+            now + FOLDER_RETURN_FINISH_TIMEOUT + Duration::from_millis(1),
+        );
+        assert_eq!(effects, vec![FolderReturnEffect::ReopenManager]);
+        assert!(locating.is_none());
+
+        let mut selecting = Some(PendingFolderManagerReturn {
+            owner: 7,
+            parent_id: None,
+            before_folder_ids: BTreeSet::from(["saved-sessions".to_owned()]),
+            phase: FolderReturnPhase::SelectingCreated {
+                folder_id: "folder-fresh".to_owned(),
+            },
+            phase_since: now,
+            sent_at: now,
+        });
+        let not_selected = ShellProjection {
+            folder_editor_visible: false,
+            session_search_text: String::new(),
+            session_tree_rows: vec![
+                wire_row("folder", 0, "Saved Sessions", "saved-sessions", false),
+                wire_row("folder", 0, "Fresh", "folder-fresh", false),
+            ],
+            ..Default::default()
+        };
+        assert!(advance_pending_folder_manager_return(
+            &mut selecting,
+            Some(&not_selected),
+            now + Duration::from_secs(1)
+        )
+        .is_empty());
+        let effects = advance_pending_folder_manager_return(
+            &mut selecting,
+            Some(&not_selected),
+            now + FOLDER_RETURN_FINISH_TIMEOUT + Duration::from_millis(1),
+        );
+        assert_eq!(effects, vec![FolderReturnEffect::ReopenManager]);
+        assert!(selecting.is_none());
+        assert!(advance_pending_folder_manager_return(
+            &mut selecting,
+            Some(&not_selected),
+            now + Duration::from_secs(30)
+        )
+        .is_empty());
+    }
+
+    /// A rejected `open_new_folder_editor` clears the waiting return at once
+    /// (the caller reopens the manager), while unrelated errors and errors in
+    /// later phases never touch it.
+    #[test]
+    fn folder_return_open_error_clears_only_while_waiting_for_the_editor() {
+        let now = Instant::now();
+        let mut pending = armed_pending(None, &["saved-sessions"], now);
+        // Unrelated Host error: pending stays armed.
+        assert_eq!(
+            folder_return_on_open_error(&mut pending, "save_new_folder_editor: disk full"),
+            None
+        );
+        assert!(pending.is_some());
+        assert_eq!(
+            folder_return_on_open_error(&mut pending, "host tick: disconnected"),
+            None
+        );
+        assert!(pending.is_some());
+        // The open call itself failed: clear and hand the owner back for the
+        // manager reopen.
+        assert_eq!(
+            folder_return_on_open_error(
+                &mut pending,
+                "open_new_folder_editor: saved-session folder `gone` was not found"
+            ),
+            Some(7)
+        );
+        assert!(pending.is_none());
+        // Already consumed: a repeated error does nothing.
+        assert_eq!(
+            folder_return_on_open_error(&mut pending, "open_new_folder_editor: gone"),
+            None
+        );
+
+        // Once the editor is actually open, an open-call error is stale and
+        // must not discard the return waiting for the editor to close.
+        let mut opened = open_pending(None, &["saved-sessions"], now);
+        assert_eq!(
+            folder_return_on_open_error(&mut opened, "open_new_folder_editor: stale"),
+            None
+        );
+        assert!(matches!(
+            opened.as_ref().map(|p| p.phase.clone()),
+            Some(FolderReturnPhase::EditorOpen)
+        ));
     }
 }

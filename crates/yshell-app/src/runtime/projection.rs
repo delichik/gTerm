@@ -36,6 +36,78 @@ impl AppRuntime {
         projection
     }
 
+    /// 指定投影窗口的活动标签终端的（上行输入、下行输出）数据流动旗标，与
+    /// `projection()` 同源同语义：只有活动标签是 Terminal、且最近
+    /// `TERMINAL_ACTIVITY_HOLD` 内该会话有真实字节流动才为 true。`window_id`
+    /// 为 `None` 时按 `projection_active_tab_id()` 的回退规则使用全局活动标签。
+    fn terminal_activity_for_window_at(
+        &self,
+        window_id: Option<u64>,
+        now: std::time::Instant,
+    ) -> (bool, bool) {
+        let active_tab_id = window_id
+            .and_then(|id| self.window_active_tab(id).map(str::to_owned))
+            .or_else(|| self.active_tab_id.clone())
+            .unwrap_or_default();
+        let Some(index) = self.tab_index(&active_tab_id) else {
+            return (false, false);
+        };
+        let tab = &self.tabs[index];
+        if tab.kind.mode_text() != "terminal" {
+            return (false, false);
+        }
+        let Some(session_id) = tab.session_id() else {
+            return (false, false);
+        };
+        self.sessions
+            .get(session_id)
+            .map(|runtime| runtime.terminal_dataflow_at(now))
+            .unwrap_or((false, false))
+    }
+
+    /// Host tick 的数据流动衰减判定（真实时钟）：对比每个投影窗口当前活动
+    /// 终端的数据流动旗标与上次 tick 的值；只有"开始流动"或"保持窗口到期"
+    /// 的瞬间才返回 true（调用方置位 `ui_dirty` → 下发一次新投影）。持续输出
+    /// 期间旗标不变，不产生额外投影；空闲时也只是一次极小的 map 比较。
+    ///
+    /// 某个窗口键第一次出现时只建立基线、不置脏：连接首屏/窗口创建时的活动
+    /// 已随当次 UiCall 响应或窗口投影下发，GPUI 拿到的是实时旗标；tick 只负责
+    /// 之后的到期/再次起亮。这样 `poll_all_terminal_outputs_dirty` 在"刚连接、
+    /// 无新输出"时仍保持既有语义（不因首屏被同步读走的 MOTD 而多报 dirty）。
+    pub(crate) fn sync_terminal_activity_dirty(&mut self) -> bool {
+        self.sync_terminal_activity_dirty_at(std::time::Instant::now())
+    }
+
+    /// [`Self::sync_terminal_activity_dirty`] 的可注入时钟版本（单测用同一
+    /// 逻辑验证起亮/保持/到期，不需要 sleep）。
+    pub(crate) fn sync_terminal_activity_dirty_at(&mut self, now: std::time::Instant) -> bool {
+        let mut keys = std::collections::BTreeSet::new();
+        keys.insert(None);
+        keys.extend(self.windows.keys().map(|id| Some(*id)));
+        if let Some(id) = self.focused_window {
+            keys.insert(Some(id));
+        }
+        if let Some(id) = self.projection_window.get() {
+            keys.insert(Some(id));
+        }
+        if let Some(id) = self.main_window_id() {
+            keys.insert(Some(id));
+        }
+        let mut next = std::collections::BTreeMap::new();
+        let mut changed = false;
+        for key in keys {
+            let flags = self.terminal_activity_for_window_at(key, now);
+            if let Some(previous) = self.terminal_activity_reported.get(&key).copied() {
+                if previous != flags {
+                    changed = true;
+                }
+            }
+            next.insert(key, flags);
+        }
+        self.terminal_activity_reported = next;
+        changed
+    }
+
     /// Whether the projected window's active tab is a New Tab page.
     fn projection_quick_connect_visible(&self) -> bool {
         let tab_id = self.projection_active_tab_id();
@@ -190,6 +262,18 @@ impl AppRuntime {
                 )
             })
             .unwrap_or((0, 0));
+        // 数据流动指示（上行输入 / 下行输出）：只看当前投影窗口活动标签的终端
+        // 会话，且只反映最近的单次字节流动窗口（Host tick 负责到期置脏）。
+        // 非终端标签（新标签 / Quick Connect / SFTP）永远两个都 idle，不沿用
+        // 其他 tab 或其他会话的活动。
+        let (terminal_input_activity, terminal_output_activity) =
+            if active_tab_mode_text == "terminal" {
+                focus_terminal
+                    .map(|runtime| runtime.terminal_dataflow_at(std::time::Instant::now()))
+                    .unwrap_or((false, false))
+            } else {
+                (false, false)
+            };
         // N6：终端日志（菜单/状态栏入口、REC 指示、弹窗字段）。
         let (
             terminal_logging_start_enabled,
@@ -764,6 +848,8 @@ impl AppRuntime {
                 .is_some_and(SessionRuntime::terminal_selection_active),
             terminal_selection_characters,
             terminal_selection_lines,
+            terminal_input_activity,
+            terminal_output_activity,
             terminal_has_scrollback: focus_terminal.is_some_and(SessionRuntime::has_scrollback),
             terminal_has_screen_content: focus_terminal
                 .is_some_and(SessionRuntime::has_screen_content),
@@ -2564,6 +2650,14 @@ pub struct AppProjection {
     /// 聚焦终端选区覆盖的显示（网格）行数：归一化选区闭区间，空行与软换行
     /// 的每一显示行各计 1 行。无选区 / 非终端标签 / 会话断开时为 0。
     pub terminal_selection_lines: i32,
+    /// 数据流动指示（上行 / 发送输入）：当前投影窗口的活动标签是终端，且其
+    /// shell 在最近 `TERMINAL_ACTIVITY_HOLD` 内成功收到了非空输入字节。
+    /// 新标签 / Quick Connect / SFTP / 无活动终端时恒为 false。
+    pub terminal_input_activity: bool,
+    /// 数据流动指示（下行 / 接收输出）：当前投影窗口的活动标签是终端，且其
+    /// shell 在最近 `TERMINAL_ACTIVITY_HOLD` 内收到了非空输出字节并进入解析。
+    /// 新标签 / Quick Connect / SFTP / 无活动终端时恒为 false。
+    pub terminal_output_activity: bool,
     /// WP2：scrollback 非空（Clear Scrollback 启用条件）。
     pub terminal_has_scrollback: bool,
     /// WP2：当前屏幕有可见内容（Select/Copy Screen 启用条件）。

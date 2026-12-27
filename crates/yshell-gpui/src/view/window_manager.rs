@@ -73,6 +73,77 @@ fn english() -> bool {
     crate::view::i18n::is_english()
 }
 
+fn stripped<'a>(line: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    line.strip_prefix(prefix)?.strip_suffix(suffix)
+}
+
+/// Localized Host-projected consequence bullet shown in the quit / close-tab
+/// confirmations. The Host emits a fixed set of English count sentences; known
+/// shapes are rebuilt in Chinese with the original numbers/names, anything
+/// unrecognised stays verbatim.
+#[must_use]
+pub fn consequence_bullet_display(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || english() {
+        return trimmed.to_owned();
+    }
+    if let Some(count) = stripped(trimmed, "Disconnect ", " active SSH session(s).") {
+        return format!("断开 {count} 个活动 SSH 会话。");
+    }
+    if let Some(rest) = trimmed.strip_prefix("Stop SFTP where open (") {
+        if let Some((tabs, rest)) = rest.split_once(" tab(s)) and cancel ") {
+            if let Some(transfers) = rest.strip_suffix(" in-flight file transfer(s).") {
+                return format!(
+                    "停止已打开的 SFTP（{tabs} 个标签页），取消 {transfers} 个进行中的文件传输。"
+                );
+            }
+        }
+    }
+    if let Some(tabs) = stripped(trimmed, "Close all workspace tabs (", ").") {
+        return format!("关闭全部工作区标签页（{tabs} 个）。");
+    }
+    if let Some(count) = stripped(trimmed, "Stop ", " port forward(s) tied to those sessions.") {
+        return format!("停止与这些会话关联的 {count} 个端口转发。");
+    }
+    if let Some(count) = stripped(
+        trimmed,
+        "Disconnect ",
+        " active SSH session(s) on the closing tab(s).",
+    ) {
+        return format!("断开正在关闭的标签页上的 {count} 个活动 SSH 会话。");
+    }
+    if let Some(tabs) = stripped(trimmed, "Stop the SFTP panel on ", " closing tab(s).") {
+        return format!("停止 {tabs} 个正在关闭的标签页上的 SFTP 面板。");
+    }
+    if trimmed == "Unsaved terminal buffer content is not preserved." {
+        return "未保存的终端缓冲内容不会保留。".to_owned();
+    }
+    if let Some(count) = stripped(trimmed, "Cancel ", " in-flight file transfer(s).") {
+        return format!("取消 {count} 个进行中的文件传输。");
+    }
+    if let Some(count) = stripped(
+        trimmed,
+        "Stop ",
+        " port forward(s) attached to the closing session(s).",
+    ) {
+        return format!("停止与正在关闭的会话关联的 {count} 个端口转发。");
+    }
+    trimmed.to_owned()
+}
+
+/// Localized Host-projected note under the quit / close-tab consequence list.
+#[must_use]
+pub fn consequence_note_display(note: &str) -> String {
+    let trimmed = note.trim();
+    if trimmed.is_empty() || english() {
+        return trimmed.to_owned();
+    }
+    if trimmed == "Port forwards tied to those sessions stop with them (see Tunnels panel)." {
+        return "与这些会话关联的端口转发会随会话停止（见“隧道”面板）。".to_owned();
+    }
+    trimmed.to_owned()
+}
+
 /// Localized prompt title (a Host-projected count never contains user text).
 pub fn close_window_title(prompt: &WindowClosePrompt) -> &'static str {
     match prompt.kind {
@@ -255,7 +326,7 @@ impl ShellView {
                                     .flex_1()
                                     .min_w_0()
                                     .text_color(theme.text_primary)
-                                    .child(SharedString::from(line.clone())),
+                                    .child(SharedString::from(consequence_bullet_display(line))),
                             ),
                     );
                 }
@@ -263,7 +334,9 @@ impl ShellView {
             }
             if !self.state.flags.quit_confirm_note_text.is_empty() {
                 card = card.child(div().text_xs().text_color(theme.text_muted).child(
-                    SharedString::from(self.state.flags.quit_confirm_note_text.clone()),
+                    SharedString::from(consequence_note_display(
+                        &self.state.flags.quit_confirm_note_text,
+                    )),
                 ));
             }
         }
@@ -491,5 +564,81 @@ mod tests {
         let quit = window_close_prompt(&state_with_window_confirm(false, 0), Some(2))
             .expect("last-window quit prompt");
         assert_eq!(quit.kind, WindowClosePromptKind::QuitApp);
+    }
+}
+
+#[cfg(test)]
+mod i18n_audit_tests {
+    use super::*;
+    use crate::view::i18n::set_active_language;
+    use crate::view::language::Language;
+
+    #[test]
+    fn host_quit_and_close_consequence_bullets_localize() {
+        set_active_language(Language::ZhCn);
+        let cases = [
+            (
+                "Disconnect 2 active SSH session(s).",
+                "断开 2 个活动 SSH 会话。",
+            ),
+            (
+                "Stop SFTP where open (1 tab(s)) and cancel 3 in-flight file transfer(s).",
+                "停止已打开的 SFTP（1 个标签页），取消 3 个进行中的文件传输。",
+            ),
+            (
+                "Close all workspace tabs (4).",
+                "关闭全部工作区标签页（4 个）。",
+            ),
+            (
+                "Stop 5 port forward(s) tied to those sessions.",
+                "停止与这些会话关联的 5 个端口转发。",
+            ),
+            (
+                "Disconnect 2 active SSH session(s) on the closing tab(s).",
+                "断开正在关闭的标签页上的 2 个活动 SSH 会话。",
+            ),
+            (
+                "Stop the SFTP panel on 1 closing tab(s).",
+                "停止 1 个正在关闭的标签页上的 SFTP 面板。",
+            ),
+            (
+                "Unsaved terminal buffer content is not preserved.",
+                "未保存的终端缓冲内容不会保留。",
+            ),
+            (
+                "Cancel 3 in-flight file transfer(s).",
+                "取消 3 个进行中的文件传输。",
+            ),
+            (
+                "Stop 5 port forward(s) attached to the closing session(s).",
+                "停止与正在关闭的会话关联的 5 个端口转发。",
+            ),
+        ];
+        for (english, chinese) in cases {
+            assert_eq!(consequence_bullet_display(english), chinese, "{english}");
+        }
+        assert_eq!(
+            consequence_note_display(
+                "Port forwards tied to those sessions stop with them (see Tunnels panel)."
+            ),
+            "与这些会话关联的端口转发会随会话停止（见“隧道”面板）。"
+        );
+        // Unrecognised future wording stays verbatim.
+        assert_eq!(
+            consequence_bullet_display("Future Host wording."),
+            "Future Host wording."
+        );
+
+        set_active_language(Language::EnUs);
+        for (english, _) in cases {
+            assert_eq!(consequence_bullet_display(english), english);
+        }
+        assert_eq!(
+            consequence_note_display(
+                "Port forwards tied to those sessions stop with them (see Tunnels panel)."
+            ),
+            "Port forwards tied to those sessions stop with them (see Tunnels panel)."
+        );
+        set_active_language(Language::ZhCn);
     }
 }

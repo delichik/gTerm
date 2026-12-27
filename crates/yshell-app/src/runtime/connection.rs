@@ -346,9 +346,12 @@ impl AppRuntime {
             // Drop any previous shell before reconnecting.
             let _ = runtime.disconnect_shell();
             runtime.shell_session = None;
-            // 旧连接的内容不该留在新连接里：清屏（网格 + 解析器 + 选区），
-            // 新 shell 从干净的屏幕开始。
-            runtime.reset_terminal_view("Terminal view reset before reconnecting.");
+            // 用户要求：没关闭的标签重连后旧屏幕保留，新 shell 的输出继续
+            // 画在旧画面上。只丢弃随旧 shell 流结束的状态（解析器/回应队列、
+            // 上报目录），不清网格/光标/回滚/选区/视口。
+            runtime.keep_terminal_screen_for_reattach(
+                "Terminal screen kept while reconnecting the runtime shell session.",
+            );
         }
         let connecting_events = self
             .dispatcher
@@ -1648,6 +1651,10 @@ impl AppRuntime {
         self.seed_session_pty_from_viewport(&mut runtime);
         self.configure_runtime_logging(&mut runtime);
         self.configure_runtime_terminal_limits(&mut runtime);
+        // 复用已断开的 Terminal 标签：在打开新 shell / poll 首屏输出之前先把
+        // 旧屏幕接到新 runtime 上，新 shell 的输出才会自然接在旧画面之后；
+        // 等 rebind 再承接会覆盖掉这里已经生成的新 shell 首屏。
+        self.adopt_reused_tab_terminal_screen(&mut runtime, reuse_tab_id.as_deref());
         runtime.log_runtime_event("Core session entry created. Opening shell runtime boundary.");
 
         let session_key = session_id.as_str().to_owned();

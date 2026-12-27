@@ -169,6 +169,10 @@ fn sample_projection() -> Value {
         "terminal_has_screen_content": true,
         "terminal_scroll_offset": 0,
         "terminal_scrollback_lines": 40,
+        // Terminal data-flow indicator: the sample is sending input, not
+        // receiving output (real Host AppProjection booleans).
+        "terminal_input_activity": true,
+        "terminal_output_activity": false,
         // Tunnels dock for the active session: three configured forwards
         // (local / remote / dynamic). Current Host runtime never provisions
         // forwarding, so every row is idle with both actions disabled.
@@ -406,6 +410,8 @@ fn sample_projection() -> Value {
         "settings_appearance_font_size_text": "16",
         "settings_appearance_backup_font_text": "",
         "settings_appearance_status_text": "Changes apply to terminals opened after saving; open terminals keep their theme.",
+        "settings_appearance_preview": null,
+        "settings_appearance_preview_background": [0, 0, 0],
         "settings_terminal_middle_click_index": 0,
         "settings_terminal_right_click_index": 0,
         "settings_terminal_multi_line_paste_index": 0,
@@ -487,6 +493,8 @@ fn real_shaped_projection_decodes_and_projects_render_fields() {
     assert_eq!(projection_again.terminal_viewport_rows, 40);
     assert!(projection_again.terminal_selection_active);
     assert!(projection_again.terminal_has_selection);
+    assert!(projection_again.terminal_input_activity);
+    assert!(!projection_again.terminal_output_activity);
     assert_eq!(projection.terminal_frame_id, 42);
     assert_eq!(projection.terminal_body_kind_text, "no-output");
 
@@ -869,6 +877,8 @@ fn active_new_tab_projection_exposes_quick_connect_and_title_fallback() {
     raw["terminal_viewport_rows"] = json!(0);
     raw["terminal_selection_active"] = json!(false);
     raw["terminal_has_selection"] = json!(false);
+    raw["terminal_input_activity"] = json!(false);
+    raw["terminal_output_activity"] = json!(false);
     raw["workspace_split"]["focused_pane"] = json!(1);
     raw["workspace_split"]["leaves"][0]["focused"] = json!(false);
     raw["workspace_split"]["leaves"][1]["focused"] = json!(true);
@@ -890,6 +900,8 @@ fn active_new_tab_projection_exposes_quick_connect_and_title_fallback() {
     assert_eq!(projection.terminal_viewport_rows, 0);
     assert!(!projection.terminal_selection_active);
     assert!(!projection.terminal_has_selection);
+    assert!(!projection.terminal_input_activity);
+    assert!(!projection.terminal_output_activity);
     let focused = model.split.focused_leaf.as_ref().expect("focused leaf");
     assert_eq!(focused.pane_id, 1);
     assert!(focused.is_new_tab());
@@ -943,6 +955,10 @@ fn missing_fields_use_defaults_and_unknown_fields_are_ignored() {
     assert_eq!(projection.terminal_viewport_rows, 0);
     assert!(!projection.terminal_selection_active);
     assert!(!projection.terminal_has_selection);
+    // Terminal data-flow defaults: both arrows are idle when the Host does not
+    // report activity (or reports a non-terminal active tab).
+    assert!(!projection.terminal_input_activity);
+    assert!(!projection.terminal_output_activity);
     // Phase 6 Auth prompt defaults: hidden/idle. Missing fields take the wire
     // defaults (all bools false, numbers 0, strings empty, vecs empty); note
     // the real Host idle projection sends `has_usable_method: true` and
@@ -1292,6 +1308,9 @@ fn present_fields_with_wrong_json_types_error_instead_of_defaulting() {
         json!({"settings_appearance_font_size_text": 16}),
         json!({"settings_appearance_backup_font_text": false}),
         json!({"settings_appearance_status_text": ["saved"]}),
+        json!({"settings_appearance_preview": "frame"}),
+        json!({"settings_appearance_preview_background": "black"}),
+        json!({"settings_appearance_preview_background": [1, 2]}),
         // Phase 4 Settings v1: terminal interaction + scrollback text.
         json!({"settings_terminal_middle_click_index": "0"}),
         json!({"settings_terminal_right_click_index": 1.5}),
@@ -2590,6 +2609,8 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
         sample.settings_appearance_status_text,
         "Changes apply to terminals opened after saving; open terminals keep their theme."
     );
+    assert!(sample.settings_appearance_preview.is_none());
+    assert_eq!(sample.settings_appearance_preview_background, [0, 0, 0]);
     assert_eq!(sample.settings_terminal_middle_click_index, 0);
     assert_eq!(sample.settings_terminal_right_click_index, 0);
     assert_eq!(sample.settings_terminal_multi_line_paste_index, 0);
@@ -2773,6 +2794,14 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     appearance["settings_appearance_font_size_text"] = json!("18");
     appearance["settings_appearance_backup_font_text"] = json!("C:/Fonts/Fallback.ttf");
     appearance["settings_appearance_status_text"] = json!("Applied to new terminals.");
+    appearance["settings_appearance_preview"] = json!({
+        "width": 2,
+        "height": 1,
+        "cell_width": 8,
+        "cell_height": 16,
+        "rgba": [1, 2, 3, 255, 4, 5, 6, 255]
+    });
+    appearance["settings_appearance_preview_background"] = json!([16, 32, 48]);
     let appearance_state =
         ShellProjection::from_value(appearance).expect("appearance draft decodes");
     assert!(appearance_state.settings_appearance_visible);
@@ -2804,6 +2833,20 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     assert_eq!(
         appearance_state.settings_appearance_status_text,
         "Applied to new terminals."
+    );
+    assert_eq!(
+        appearance_state.settings_appearance_preview,
+        Some(ThemePreviewFrame {
+            width: 2,
+            height: 1,
+            cell_width: 8,
+            cell_height: 16,
+            rgba: vec![1, 2, 3, 255, 4, 5, 6, 255],
+        })
+    );
+    assert_eq!(
+        appearance_state.settings_appearance_preview_background,
+        [16, 32, 48]
     );
     // Unrelated settings stay at the sample values.
     assert!(appearance_state.settings_confirm_close_session);
@@ -2957,6 +3000,8 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
 
     // ---- Missing fields take serde defaults --------------------------------
     let empty = ShellProjection::from_json("{}").expect("empty projection decodes");
+    assert!(empty.settings_appearance_preview.is_none());
+    assert_eq!(empty.settings_appearance_preview_background, [0, 0, 0]);
     for flag in [
         empty.password_prompt_visible,
         empty.host_key_prompt_visible,
@@ -10014,4 +10059,73 @@ fn sftp_local_directory_visibility_and_download_settings_decode_with_safe_defaul
     );
     let decoded = ShellProjection::from_value(encoded).expect("round-trip");
     assert_eq!(decoded, projection);
+}
+
+/// Status-bar terminal data-flow indicator (uplink input / downlink output).
+///
+/// The Host `AppProjection` computes both booleans for the projected window's
+/// active terminal; the read-only wire slice carries them 1:1. Missing fields
+/// on older Host payloads default to idle (`false`), and wrong JSON types must
+/// fail instead of silently decoding as idle.
+#[test]
+fn terminal_dataflow_activity_fields_decode_and_roundtrip() {
+    // Idle by default: empty / legacy payloads never fabricate flowing data.
+    let idle = ShellProjection::from_json("{}").expect("empty projection decodes");
+    assert!(!idle.terminal_input_activity);
+    assert!(!idle.terminal_output_activity);
+    assert_eq!(idle, ShellProjection::default());
+
+    // One direction at a time, then both together.
+    let input_only = ShellProjection::from_value(json!({
+        "terminal_input_activity": true,
+        "terminal_output_activity": false
+    }))
+    .expect("input-only activity decodes");
+    assert!(input_only.terminal_input_activity);
+    assert!(!input_only.terminal_output_activity);
+
+    let output_only = ShellProjection::from_value(json!({
+        "terminal_input_activity": false,
+        "terminal_output_activity": true
+    }))
+    .expect("output-only activity decodes");
+    assert!(!output_only.terminal_input_activity);
+    assert!(output_only.terminal_output_activity);
+
+    let both = ShellProjection::from_value(json!({
+        "terminal_input_activity": true,
+        "terminal_output_activity": true
+    }))
+    .expect("bidirectional activity decodes");
+    assert!(both.terminal_input_activity);
+    assert!(both.terminal_output_activity);
+
+    // Encoded field names are the Host's flat field names, and the shape
+    // round-trips unchanged.
+    let encoded = serde_json::to_value(&both).expect("encode");
+    assert_eq!(encoded["terminal_input_activity"], json!(true));
+    assert_eq!(encoded["terminal_output_activity"], json!(true));
+    let decoded = ShellProjection::from_value(encoded).expect("round-trip");
+    assert_eq!(decoded, both);
+
+    let encoded = serde_json::to_value(&input_only).expect("encode input-only");
+    assert_eq!(encoded["terminal_input_activity"], json!(true));
+    assert_eq!(encoded["terminal_output_activity"], json!(false));
+    let decoded = ShellProjection::from_value(encoded).expect("round-trip input-only");
+    assert_eq!(decoded, input_only);
+
+    // Present fields with the wrong JSON type must fail, not silently default.
+    for bad in [
+        json!({"terminal_input_activity": "true"}),
+        json!({"terminal_input_activity": 1}),
+        json!({"terminal_input_activity": null}),
+        json!({"terminal_output_activity": "false"}),
+        json!({"terminal_output_activity": 0}),
+        json!({"terminal_output_activity": []}),
+    ] {
+        assert!(
+            ShellProjection::from_value(bad.clone()).is_err(),
+            "wrong-typed data-flow payload must fail: {bad}"
+        );
+    }
 }

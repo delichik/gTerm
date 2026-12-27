@@ -262,6 +262,7 @@ impl AppRuntime {
             pending_close_windows: BTreeSet::new(),
             requested_window_close: None,
             ui_dirty: false,
+            terminal_activity_reported: BTreeMap::new(),
             terminal_poll_cursor: 0,
             terminal_viewport_hint: (120, 32),
             pending_close_tabs: None,
@@ -641,6 +642,11 @@ pub struct AppRuntime {
     pub(crate) requested_window_close: Option<u64>,
     /// N7：UI 脏标记（窗口回调的任何变更置位；应用级定时器消费后广播所有窗口）。
     pub(crate) ui_dirty: bool,
+    /// 终端数据流动旗标的"上次 tick 报告值"（键：投影窗口 id；`None` = 无窗口
+    /// 时的全局回退路径）。`poll_all_terminal_outputs_dirty` 每 tick 对比当前
+    /// 活动终端的旗标：只在起亮 / 到期变暗的瞬间置位 `ui_dirty`，持续输出不
+    /// 产生额外投影；空闲时没有状态变化也没有额外投影。
+    pub(crate) terminal_activity_reported: BTreeMap<Option<u64>, (bool, bool)>,
     /// N0 轮询游标：非活动标签轮转的起点（对 `tabs` 顺序取模）。
     pub(crate) terminal_poll_cursor: usize,
     /// TAB-4：最近一次窗口布局同步得到的终端视口尺寸（列, 行）。

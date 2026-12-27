@@ -1343,6 +1343,19 @@ pub struct ShellProjection {
     /// blank rows and each soft-wrapped row count as one row). `0` when there
     /// is no selection. The chip is hidden while this is not positive.
     pub terminal_selection_lines: i32,
+    /// `terminal_input_activity`: the projected window's active tab is a
+    /// terminal and its shell successfully accepted non-empty input bytes
+    /// within the Host's short activity-hold window (uplink / ↑ "sending
+    /// input"). `false` for a new tab / Quick Connect / SFTP tab or an idle
+    /// session; absent in older Host payloads defaults to `false`.
+    pub terminal_input_activity: bool,
+    /// `terminal_output_activity`: the projected window's active tab is a
+    /// terminal and its shell delivered non-empty output bytes into the
+    /// terminal parser within the Host's short activity-hold window
+    /// (downlink / ↓ "receiving output"). `false` for a non-terminal active
+    /// tab or an idle session; absent in older Host payloads defaults to
+    /// `false`.
+    pub terminal_output_activity: bool,
     /// Focused terminal has scrollback content (`terminal_has_scrollback:
     /// bool` in Host; Clear Scrollback enablement); `false` without a focused
     /// terminal.
@@ -1663,8 +1676,8 @@ pub struct ShellProjection {
     /// `editor_tunnel_target_port_text`: legacy inline form target port
     /// (text).
     pub editor_tunnel_target_port_text: String,
-    /// `editor_icon_index`: icon dropdown index — `0` Default / `1` preset
-    /// Server / `2` preset Database / `3` custom image.
+    /// `editor_icon_index`: icon picker index — `0` Default (terminal), `3`
+    /// custom image, and built-in presets use `1`, `2` and `4..=16`.
     pub editor_icon_index: i32,
     /// `editor_icon_custom_text`: custom icon path; non-empty only when
     /// `editor_icon_index == 3`.
@@ -2292,6 +2305,13 @@ pub struct ShellProjection {
     /// `settings_appearance_status_text`: inline Appearance status line
     /// (English fallback; empty when there is nothing to say).
     pub settings_appearance_status_text: String,
+    /// `settings_appearance_preview`: Host-rendered terminal preview frame
+    /// shown inline on Settings → Appearance; `None` while the Appearance
+    /// section is not visible or the Host has no bitmap yet.
+    pub settings_appearance_preview: Option<ThemePreviewFrame>,
+    /// `settings_appearance_preview_background`: surface background RGB
+    /// behind the Appearance preview (matches the previewed terminal palette).
+    pub settings_appearance_preview_background: [u8; 3],
     /// `settings_reduce_motion`: persisted `[ui] reduce_motion` preference
     /// (Host `set_reduce_motion([bool])`; false / absent means motion allowed).
     pub settings_reduce_motion: bool,

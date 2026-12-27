@@ -634,6 +634,7 @@ pub fn state_from_projection(
             item.ai_origin = tab.ai_origin;
             item.connected = tab.connected;
             item.sync_role_text = tab.sync_role_text.clone();
+            item.icon_name = tab.icon_name.clone();
             item
         })
         .collect();
@@ -872,6 +873,11 @@ pub fn state_from_projection(
         status_param_2: projection.status_param_2.clone(),
         terminal_selection_characters: projection.terminal_selection_characters.max(0),
         terminal_selection_lines: projection.terminal_selection_lines.max(0),
+        // Host-authoritative terminal data-flow flags for the projected
+        // window's active terminal (500 ms activity hold + tick decay on the
+        // Host side). Absent on older Host payloads -> both idle.
+        terminal_input_activity: projection.terminal_input_activity,
+        terminal_output_activity: projection.terminal_output_activity,
         // The Host's runtime grid for the focused terminal (the same values
         // Slint binds to `terminal_viewport_columns/rows` and the status bar).
         // 0 when there is no focused terminal: never substitute the previous
@@ -1731,7 +1737,8 @@ mod tests {
                 "title": "web-01",
                 "mode_text": "terminal",
                 "connected": true,
-                "active": true
+                "active": true,
+                "icon_name": "session-server"
             }],
             "active_tab_id": "t1",
             "close_tabs_confirm_visible": true,
@@ -1875,6 +1882,7 @@ mod tests {
         assert_eq!(state.active_tab.as_deref(), Some("t1"));
         assert_eq!(state.tabs.len(), 1);
         assert_eq!(state.tabs[0].title, "web-01");
+        assert_eq!(state.tabs[0].icon_name, "session-server");
 
         // No focused terminal: the Host sends 0; do not keep previous 80x24.
         let projection = ShellProjection::from_value(serde_json::json!({
@@ -1893,6 +1901,49 @@ mod tests {
         .unwrap();
         let state = state_from_projection(&projection, &previous);
         assert_eq!((state.status.cols, state.status.rows), (0, u16::MAX));
+    }
+
+    #[test]
+    fn projection_maps_terminal_dataflow_flags_to_status_with_idle_defaults() {
+        // Both directions flowing in the Host projection (e.g. typing visible
+        // in an echo-enabled shell): both arrows light.
+        let both = ShellProjection::from_value(serde_json::json!({
+            "terminal_input_activity": true,
+            "terminal_output_activity": true
+        }))
+        .expect("projection decodes");
+        let state = state_from_projection(&both, &crate::view::ShellState::default());
+        assert!(state.status.terminal_input_activity);
+        assert!(state.status.terminal_output_activity);
+
+        // Each direction maps independently.
+        let input_only = ShellProjection::from_value(serde_json::json!({
+            "terminal_input_activity": true,
+            "terminal_output_activity": false
+        }))
+        .expect("input-only projection decodes");
+        let state = state_from_projection(&input_only, &crate::view::ShellState::default());
+        assert!(state.status.terminal_input_activity);
+        assert!(!state.status.terminal_output_activity);
+
+        let output_only = ShellProjection::from_value(serde_json::json!({
+            "terminal_input_activity": false,
+            "terminal_output_activity": true
+        }))
+        .expect("output-only projection decodes");
+        let state = state_from_projection(&output_only, &crate::view::ShellState::default());
+        assert!(!state.status.terminal_input_activity);
+        assert!(state.status.terminal_output_activity);
+
+        // Older Host payloads / non-terminal active tabs: both idle, never a
+        // stale value carried over from the previous projection.
+        let mut previous = crate::view::ShellState::default();
+        previous.status.terminal_input_activity = true;
+        previous.status.terminal_output_activity = true;
+        let idle = ShellProjection::from_json("{}").expect("empty projection decodes");
+        let state = state_from_projection(&idle, &previous);
+        assert!(!state.status.terminal_input_activity);
+        assert!(!state.status.terminal_output_activity);
     }
 
     #[test]

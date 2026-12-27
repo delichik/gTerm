@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use yshell_config::{LoggingProfile, QuickConnectTarget, SessionProfile, TerminalProfile};
 use yshell_core::{SessionId, SessionState, TabId};
@@ -100,6 +101,16 @@ impl SessionViewMode {
     }
 }
 
+/// 终端数据流动指示的短时保持窗口：最近一次真实输入/输出字节之后，对应方向
+/// 的箭头保持点亮这么久，然后由 Host tick 自动衰减回空闲（无动画）。
+pub const TERMINAL_ACTIVITY_HOLD: Duration = Duration::from_millis(500);
+
+/// 最近一次活动是否仍在保持窗口内。`now` 由调用方传入，投影/tick/测试共用同一
+/// 时钟；`None`（从未有真实字节）永远是空闲。
+fn terminal_activity_within_hold(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|at| now.saturating_duration_since(at) < TERMINAL_ACTIVITY_HOLD)
+}
+
 #[derive(Debug)]
 pub struct SessionRuntime {
     session_id: SessionId,
@@ -134,6 +145,10 @@ pub struct SessionRuntime {
     /// True once the pointer left the anchor cell during the current drag.
     selection_drag_moved: bool,
     frame_id: u64,
+    /// 该 runtime 的终端网格是从同标签旧 Terminal 会话承接来的（见
+    /// [`Self::restore_terminal_screen`]）。SFTP → Terminal 仅在已承接旧屏幕
+    /// 时跳过清屏；普通 SFTP 标签切回终端仍按既有语义清空。
+    carried_terminal_screen: bool,
     /// N5/D17：创建时冻结的外观（调色板 + 字体 + 字号）。
     appearance: TerminalAppearance,
     /// WP1：连接 overlay 当前阶段（`tcp` / `handshake` / `host-key` / `auth` / `shell`）。
@@ -152,6 +167,26 @@ pub struct SessionRuntime {
     pub(crate) mcp_output_watermark: Option<usize>,
     /// Mirror `[ui] terminal_wide_line_mode == Wrap` for grid resizes and resets.
     wrap_wide_lines: bool,
+    /// 数据流动指示（上行）：最近一次成功写入 shell 的输入字节时间（0 字节不计；
+    /// 解析器自动回写的 VT 应答不算用户输入）。
+    last_input_activity: Option<Instant>,
+    /// 数据流动指示（下行）：最近一次从 shell 轮询到并解析了输出字节的时间
+    /// （0 字节轮询不计）。
+    last_output_activity: Option<Instant>,
+}
+
+/// 同标签换绑会话时随标签保留的终端显示状态（见
+/// [`SessionRuntime::snapshot_terminal_screen_for_rebind`]）。
+///
+/// 只有用户看得到的画面与选区；解析器、日志、连接、SFTP、隧道等仍属于
+/// 旧会话，不在此结构里。
+#[derive(Debug)]
+pub(crate) struct PreservedTerminalScreen {
+    terminal_grid: TerminalGrid,
+    viewport_offset: usize,
+    selection: Option<SelectionRange>,
+    selection_anchor: Option<GridPoint>,
+    selection_drag_moved: bool,
 }
 
 impl SessionRuntime {
@@ -192,6 +227,7 @@ impl SessionRuntime {
             selection_anchor: None,
             selection_drag_moved: false,
             frame_id: 0,
+            carried_terminal_screen: false,
             appearance: TerminalAppearance::default(),
             connection_stage: String::new(),
             connection_error: String::new(),
@@ -199,6 +235,8 @@ impl SessionRuntime {
             pty_force_resync: false,
             mcp_output_watermark: None,
             wrap_wide_lines: false,
+            last_input_activity: None,
+            last_output_activity: None,
         };
         runtime.log_runtime_event("Quick Connect accepted. Preparing runtime session.");
         runtime
@@ -250,6 +288,7 @@ impl SessionRuntime {
             selection_anchor: None,
             selection_drag_moved: false,
             frame_id: 0,
+            carried_terminal_screen: false,
             appearance: TerminalAppearance::default(),
             connection_stage: String::new(),
             connection_error: String::new(),
@@ -257,6 +296,8 @@ impl SessionRuntime {
             pty_force_resync: false,
             mcp_output_watermark: None,
             wrap_wide_lines: false,
+            last_input_activity: None,
+            last_output_activity: None,
         };
         runtime.log_runtime_event("Saved session loaded into runtime inventory.");
         runtime
@@ -307,6 +348,7 @@ impl SessionRuntime {
             selection_anchor: None,
             selection_drag_moved: false,
             frame_id: 0,
+            carried_terminal_screen: false,
             appearance: TerminalAppearance::default(),
             connection_stage: String::new(),
             connection_error: String::new(),
@@ -314,6 +356,8 @@ impl SessionRuntime {
             pty_force_resync: false,
             mcp_output_watermark: None,
             wrap_wide_lines: false,
+            last_input_activity: None,
+            last_output_activity: None,
         };
         // 本地 shell 已由调用方 spawn 并确认连接；`attach_shell_session` 同时置位
         // `pty_force_resync`，让下一次视口同步把真实窗口尺寸推给 PTY。
@@ -358,6 +402,7 @@ impl SessionRuntime {
             selection_anchor: None,
             selection_drag_moved: false,
             frame_id: 0,
+            carried_terminal_screen: false,
             appearance: TerminalAppearance::default(),
             connection_stage: String::new(),
             connection_error: String::new(),
@@ -365,6 +410,8 @@ impl SessionRuntime {
             pty_force_resync: false,
             mcp_output_watermark: None,
             wrap_wide_lines: false,
+            last_input_activity: None,
+            last_output_activity: None,
         };
         runtime.log_runtime_event("Draft session created. Waiting for connection details.");
         runtime
@@ -616,7 +663,8 @@ impl SessionRuntime {
 
     /// 清空终端视图（网格 + 解析器 + 选区 + 视口偏移）。
     ///
-    /// 重连时也用它：旧 shell 的内容不该留在新连接里（新 shell 从干净屏幕开始）。
+    /// 仅用于用户显式清屏/重置的路径；重连、标签换绑必须保留旧屏幕，
+    /// 不要调用它。
     pub fn reset_terminal_view(&mut self, reason: &str) {
         let columns = self.terminal_grid.columns;
         let rows = self.terminal_grid.rows;
@@ -628,8 +676,83 @@ impl SessionRuntime {
         self.selection = None;
         self.selection_anchor = None;
         self.selection_drag_moved = false;
+        self.carried_terminal_screen = false;
         self.frame_id = self.frame_id.wrapping_add(1);
         self.log_runtime_event(reason);
+    }
+
+    /// 同一会话重连：保留终端屏幕，只丢弃随旧 shell 流结束的状态。
+    ///
+    /// 网格（内容、光标、回滚缓冲、终端模式）、视口偏移、选区原样保留；
+    /// 解析器（旧流里未完成的转义序列、待回的 VT 回应）、shell 上报的目录
+    /// 属于旧连接，不能带给新 shell。frame id 递增让 UI 重新渲染。
+    pub(crate) fn keep_terminal_screen_for_reattach(&mut self, reason: &str) {
+        self.terminal_parser = TerminalParser::new();
+        self.terminal_grid.set_reported_cwd(None);
+        self.frame_id = self.frame_id.wrapping_add(1);
+        self.log_runtime_event(reason);
+    }
+
+    /// 拍下同标签旧会话的终端显示状态快照，供换绑新会话后继续显示。
+    ///
+    /// 只取用户看得到的东西：网格（内容、光标、回滚、模式）、视口偏移、
+    /// 选区。解析器/日志/连接/SFTP/隧道/水位都属于旧会话，留在旧 runtime 里
+    /// 随它一起释放。**这是只读快照（clone）**：激活流程在成功换绑前仍有
+    /// 少数可失败步骤；若失败，旧 runtime 的屏幕必须原样保留，所以不能提前
+    /// 把旧网格移走。成功换绑后旧 runtime 由 `release_tab_session` 回收。
+    pub(crate) fn snapshot_terminal_screen_for_rebind(&self) -> PreservedTerminalScreen {
+        PreservedTerminalScreen {
+            terminal_grid: self.terminal_grid.clone(),
+            viewport_offset: self.viewport_offset,
+            selection: self.selection,
+            selection_anchor: self.selection_anchor,
+            selection_drag_moved: self.selection_drag_moved,
+        }
+    }
+
+    /// 把同标签旧会话的屏幕快照接到新会话 runtime 上。
+    ///
+    /// 新会话自己的终端配置为准：回滚上限、宽行换行模式套到旧网格上，
+    /// 网格列行对齐新会话已按视口 seed 的 PTY 尺寸（窗口在断开期间变化时
+    /// 重新 resize）。旧会话上报的目录不带过来；解析器用新的（新 shell 的
+    /// 字节流不能接在旧 shell 的半截转义序列后面）。frame id 递增保证重绘。
+    pub(crate) fn restore_terminal_screen(&mut self, screen: PreservedTerminalScreen) {
+        let PreservedTerminalScreen {
+            terminal_grid,
+            viewport_offset,
+            selection,
+            selection_anchor,
+            selection_drag_moved,
+        } = screen;
+        self.terminal_grid = terminal_grid;
+        let (line_limit, cell_limit) = self.terminal_limits;
+        self.terminal_grid
+            .set_scrollback_limits(line_limit, cell_limit);
+        self.terminal_grid.set_wrap_on_resize(self.wrap_wide_lines);
+        let pty = self.ssh_config.pty.size;
+        let columns = pty.columns.max(1);
+        let rows = pty.rows.max(1);
+        if columns != self.terminal_grid.columns || rows != self.terminal_grid.rows {
+            self.terminal_grid.resize(columns, rows);
+        }
+        self.terminal_grid.set_reported_cwd(None);
+        self.terminal_parser = TerminalParser::new();
+        self.viewport_offset = viewport_offset;
+        self.selection = selection;
+        self.selection_anchor = selection_anchor;
+        self.selection_drag_moved = selection_drag_moved;
+        self.clamp_view_state();
+        self.carried_terminal_screen = true;
+        self.frame_id = self.frame_id.wrapping_add(1);
+        self.log_runtime_event("Reused tab kept the previous terminal screen for the new session.");
+    }
+
+    /// 取走“终端网格来自旧 Terminal 标签承接”的标记。
+    ///
+    /// 仅供 SFTP → Terminal 模式切换判断是否跳过清屏：一次承接的旧屏幕在第一次
+    /// 切回终端时被消费，之后的模式切换回到既有的“新终端屏幕”语义。
+    pub(crate) fn take_carried_terminal_screen(&mut self) -> bool {
+        std::mem::take(&mut self.carried_terminal_screen)
     }
 
     /// Clear scrollback only; keep the live screen cells and cursor.
@@ -1103,6 +1226,11 @@ impl SessionRuntime {
                 chunks.push(bytes);
             }
         }
+        if !chunks.is_empty() {
+            // 数据流动（下行）：真实收到并解析了输出字节（循环只收集非空块）。
+            // 只统计从 shell 收到的字节，不是屏幕变化/日志/输入同步的状态。
+            self.last_output_activity = Some(Instant::now());
+        }
         for bytes in &chunks {
             self.terminal_parser.advance(&mut self.terminal_grid, bytes);
             self.record_transcript_chunk(TranscriptDirection::Output, bytes);
@@ -1123,6 +1251,24 @@ impl SessionRuntime {
             self.clamp_view_state();
         }
         Ok(chunks)
+    }
+
+    /// 数据流动指示（上行输入 / 下行输出）：在 [`TERMINAL_ACTIVITY_HOLD`] 保持
+    /// 窗口内是否有真实字节流动。仅表示当前 runtime 自己的活动；调用方（投影 /
+    /// tick）负责限定到当前投影窗口的活动终端，切 tab 不会串到别的会话。
+    #[must_use]
+    pub(crate) fn terminal_dataflow_at(&self, now: Instant) -> (bool, bool) {
+        (
+            terminal_activity_within_hold(self.last_input_activity, now),
+            terminal_activity_within_hold(self.last_output_activity, now),
+        )
+    }
+
+    /// 单测：清除连接首屏同步读取留下的活动时间戳，建立确定的空闲基线。
+    #[cfg(test)]
+    pub(crate) fn reset_terminal_activity_for_testing(&mut self) {
+        self.last_input_activity = None;
+        self.last_output_activity = None;
     }
 
     pub fn shell_is_connected(&self) -> Option<bool> {
@@ -1157,6 +1303,12 @@ impl SessionRuntime {
             .as_mut()
             .expect("shell session checked above");
         shell_session.write_input(bytes)?;
+        if !bytes.is_empty() {
+            // 数据流动（上行）：成功写入 shell 的用户/同步/MCP 输入字节。
+            // 0 字节不点亮；`poll_shell_output` 中解析器自动回写的 VT 应答
+            // 直接走 `shell_session.write_input`，不经过这里，不算用户输入。
+            self.last_input_activity = Some(Instant::now());
+        }
         // N6：勾选"记录本地输入"的手动日志按 Input 方向记录（自动日志不记输入，
         // 沿用 G0 语义）。
         self.record_transcript_chunk(TranscriptDirection::Input, bytes);
@@ -1930,5 +2082,50 @@ mod tests {
         runtime.scroll_terminal(5);
         let restored = runtime.terminal_render_snapshot().expect("restored");
         assert_eq!(cells_text(&restored.lines[0]), "1234");
+    }
+
+    #[test]
+    fn terminal_dataflow_tracks_io_bytes_and_decays_without_counting_zero_bytes() {
+        let mut runtime = SessionRuntime::draft(1);
+        assert_eq!(runtime.terminal_dataflow_at(Instant::now()), (false, false));
+
+        let shell = yshell_test_support::TestShellSession::open(&runtime.ssh_config)
+            .expect("open test shell");
+        runtime.attach_shell_session(Box::new(shell));
+
+        // Initial banner bytes are real output.
+        runtime.poll_shell_output().expect("banner");
+        assert_eq!(runtime.terminal_dataflow_at(Instant::now()), (false, true));
+        let expired = Instant::now() + TERMINAL_ACTIVITY_HOLD + Duration::from_millis(1);
+        assert_eq!(runtime.terminal_dataflow_at(expired), (false, false));
+
+        // A zero-byte poll is not output: no new output activity is stamped.
+        runtime.poll_shell_output().expect("idle poll");
+        assert_eq!(runtime.terminal_dataflow_at(expired), (false, false));
+
+        // A zero-byte input write is not input activity. The test shell still
+        // echoes it as output, so only the input direction stays off.
+        runtime.write_terminal_input(b"").expect("empty write");
+        let (input, output) = runtime.terminal_dataflow_at(Instant::now());
+        assert!(!input, "0-byte input must not light the input arrow");
+        assert!(output, "the test shell's echo is real output");
+
+        // Non-empty input lights input; the test shell echo lights output.
+        runtime.write_terminal_input(b"pwd\n").expect("input");
+        assert_eq!(runtime.terminal_dataflow_at(Instant::now()), (true, true));
+        let expired = Instant::now() + TERMINAL_ACTIVITY_HOLD + Duration::from_millis(1);
+        assert_eq!(runtime.terminal_dataflow_at(expired), (false, false));
+
+        // Pure window helper: one millisecond before the hold is active, the
+        // exact boundary is already idle.
+        let at = Instant::now();
+        assert!(terminal_activity_within_hold(
+            Some(at),
+            at + TERMINAL_ACTIVITY_HOLD - Duration::from_millis(1)
+        ));
+        assert!(!terminal_activity_within_hold(
+            Some(at),
+            at + TERMINAL_ACTIVITY_HOLD
+        ));
     }
 }

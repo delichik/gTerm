@@ -361,8 +361,9 @@ structs live in `yshell_gpui_wire::projection`:
     source): `editor_tunnel_kind_text`, `editor_tunnel_bind_host_text`,
     `editor_tunnel_bind_port_text`, `editor_tunnel_target_host_text`,
     `editor_tunnel_target_port_text`.
-  - General: `editor_icon_index` (`0` Default / `1` Server / `2` Database /
-    `3` custom), `editor_icon_custom_text`, `editor_notes_text`.
+  - General: `editor_icon_index` (`0` Default terminal; `3` custom image; `1`
+    Server, `2` Database, and `4..=16` built-in session icons), and
+    `editor_icon_custom_text`, `editor_notes_text`.
   - Inherit: `editor_inherit_auth`, `editor_inherit_login_script`,
     `editor_inherit_proxy`, `editor_inherit_tunnels`,
     `editor_inherit_terminal_style`, `editor_inherit_sources:
@@ -970,11 +971,18 @@ carry `#[serde(default)]` semantics (older payloads without them still decode):
 - `ShellProjection`: `session_editor_preview: Option<ThemePreviewFrame>` and
   `session_editor_preview_background: [u8; 3]` (Session Editor Appearance
   preview frame; absent → `None` / zero background);
+  `settings_appearance_preview: Option<ThemePreviewFrame>` and
+  `settings_appearance_preview_background: [u8; 3]` (Settings → Appearance
+  inline 126 px preview frame; same defaults; added 2026-12-27);
   `folder_editor_inherit_appearance` / `folder_editor_inherit_terminal` /
   `folder_editor_inherit_logging: bool` (whole-page Inherit switches);
   `settings_resident_in_tray: bool`; `mcp_controlling: bool` (AI holds the MCP
   control lock) and `mcp_consent_visible: bool` (Host is waiting for the user
-  to answer a `request_control`).
+  to answer a `request_control`); `terminal_input_activity: bool` and
+  `terminal_output_activity: bool` (status-bar terminal data-flow indicator
+  for the projected window's active terminal: true while non-empty input /
+  received output bytes flowed in the Host's 500 ms hold window; missing,
+  idle or non-terminal active tab → `false`; added 2026-12-27).
 - `settings_mcp_host_config_text` is generated from the configured listen host
   + `mcp_port` (`/mcp` Streamable HTTP endpoint; `127.0.0.1` Local /
   `0.0.0.0` LAN), not a fixed 18765/stdio snippet.
@@ -982,8 +990,12 @@ carry `#[serde(default)]` semantics (older payloads without them still decode):
   `crates/yshell-gpui-wire/tests/projection_contract.rs` include the new shapes,
   their all-false/zero defaults for an empty projection, and wrong-type
   rejection for `settings_resident_in_tray`, `mcp_controlling`,
-  `mcp_consent_visible`. These tests were extended in the same working tree
-  but **were not run** by the docs update; compilation only.
+  `mcp_consent_visible`, `settings_appearance_preview`,
+  `settings_appearance_preview_background`,
+  `terminal_input_activity`, `terminal_output_activity` (including
+  `terminal_dataflow_activity_fields_decode_and_roundtrip`). These tests were
+  extended in the same working tree (2026-12-26 and 2026-12-27) but **were not
+  run** by the docs update; compilation only.
 
 ## Real Host sample decode
 

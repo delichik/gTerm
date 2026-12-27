@@ -15,7 +15,7 @@
 
 ## 1. 方向红线（D41/D43）
 
-- 使用**官方 GPUI 0.3.0** 范式：中性 Zinc/石墨色层级、原生系统标题栏 + 窗口内菜单栏、紧凑工具栏、1px 细边框、柔和单一 accent、SVG 图标（`ui/icons/svg`，34 个，alpha mask + theme tint）、popup/context menu、modal、状态 chips。
+- 使用**官方 GPUI 0.3.0** 范式：中性 Zinc/石墨色层级、原生系统标题栏 + 窗口内菜单栏、紧凑工具栏、1px 细边框、柔和单一 accent、SVG 图标（`ui/icons/svg`，49 个；含 15 个内置会话图标，alpha mask + theme tint）、popup/context menu、modal、状态 chips。
 - **不采用** WinUI3 / Fluent 视觉原型、Mica、自绘标题栏/窗口按钮、Fluent 图标/配色。
 - **不使用** Longbridge `gpui-kit`；不引入其他 UI 组件库/设计系统来覆盖现有 tokens。
 - 浅/深色 + Host accent 跟随 `settings_appearance_mode_index` 与 `active_accent_light/dark`；终端颜色由 Host 快照/渲染器决定，app theme 不改终端。

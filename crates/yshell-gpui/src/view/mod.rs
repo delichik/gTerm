@@ -6,6 +6,7 @@
 pub mod accessibility;
 pub mod auth_dialogs;
 pub mod context_menu_anchor;
+pub mod dataflow;
 pub mod dock_resize;
 pub mod find_dialog;
 pub mod folder_editor;
@@ -23,6 +24,7 @@ pub mod private_keys_dialog;
 pub mod proxies_dialog;
 pub mod quick_commands;
 pub mod session_editor;
+pub mod session_tree;
 pub mod sessions_manager;
 pub mod settings_dialog;
 pub mod settings_style;

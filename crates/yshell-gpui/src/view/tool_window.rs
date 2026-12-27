@@ -1109,7 +1109,7 @@ impl ShellView {
                     .justify_center()
                     .text_sm()
                     .text_color(theme.text_muted)
-                    .child(kind.title()),
+                    .child(i18n::t(kind.title())),
             )
         }
     }

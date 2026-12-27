@@ -1459,6 +1459,37 @@ fn host_key_lead_label(kind: HostKeyKind, target: &str) -> String {
     }
 }
 
+/// Localized body of the Host-composed host-key prompt. The Host sentence is
+/// built from the same projected fields as the verification rows; in zh-CN
+/// rebuild it from those rows so no English sentence leaks into the dialog or
+/// the Copy Details payload. Missing structured fields keep the Host text.
+fn host_key_prompt_display(view: &AuthView) -> String {
+    let raw = view.host_key_prompt_text.trim();
+    if i18n::is_english() || raw.is_empty() {
+        return raw.to_owned();
+    }
+    let rows = host_key_details_rows(view);
+    if rows.is_empty() {
+        return raw.to_owned();
+    }
+    let kind = HostKeyKind::from_mode_text(&view.host_key_prompt_mode_text);
+    let mut lines = vec![host_key_lead_label(kind, &view.host_key_prompt_target_text)];
+    for (label, value) in rows {
+        // The target is already in the lead sentence above.
+        if label == "Target" {
+            continue;
+        }
+        lines.push(format!("{}：{}", auth_tr(label), value));
+    }
+    let choice = if kind.is_changed() {
+        "Choose Trust Once or Replace and Trust."
+    } else {
+        "Choose Trust Once or Trust and Save."
+    };
+    lines.push(i18n::t(choice).to_owned());
+    lines.join("\n")
+}
+
 /// Map the Host's stable master-password unlock error id to the sentence shown
 /// inline. `wrong-current` / `not-set` are the ids the unlock flow emits; the
 /// other known master-password ids are mapped for completeness; any other
@@ -2401,10 +2432,10 @@ fn host_key_copy_details_text_tr(view: &AuthView) -> String {
     for (label, value) in host_key_details_rows(view) {
         lines.push(auth_fmt("{0}: {1}", &[auth_tr(label), &value]));
     }
-    let prompt = view.host_key_prompt_text.trim();
+    let prompt = host_key_prompt_display(view);
     if !prompt.is_empty() {
         lines.push(String::new());
-        lines.push(prompt.to_owned());
+        lines.push(prompt);
     }
     lines.join("\n")
 }
@@ -4174,10 +4205,14 @@ mod key_picker {
     /// (`id_ed25519`), so `All files` is always offered.
     fn filter_wide() -> Vec<u16> {
         let mut wide: Vec<u16> = Vec::new();
-        for part in [
+        let key_files = super::auth_tr(
             "Private key files (*.pem;*.key;*.ppk;*.id_rsa;*.id_ed25519;*.id_ecdsa)",
+        );
+        let all_files = super::auth_tr("All files (*.*)");
+        for part in [
+            key_files,
             "*.pem;*.key;*.ppk;*.id_rsa;*.id_ed25519;*.id_ecdsa",
-            "All files (*.*)",
+            all_files,
             "*.*",
         ] {
             wide.extend(part.encode_utf16());
@@ -4199,7 +4234,7 @@ mod key_picker {
         file_buffer[existing_len] = 0;
 
         let filter = filter_wide();
-        let title: Vec<u16> = "Choose a private key file"
+        let title: Vec<u16> = super::auth_tr("Choose a private key file")
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -5620,16 +5655,17 @@ impl ShellView {
             card = card.child(host_key_warning_banner(theme));
         }
 
-        // The Host-composed body (same text the Slint dialog falls back to) is
-        // shown verbatim; the structured rows below make the facts scannable.
-        let prompt_text = view.host_key_prompt_text.trim();
+        // The Host-composed body is rebuilt from the projected fields in
+        // zh-CN (English keeps the Host sentence verbatim); the structured
+        // rows below make the facts scannable.
+        let prompt_text = host_key_prompt_display(&view);
         if !prompt_text.is_empty() {
             card = card.child(
                 div()
                     .w_full()
                     .text_xs()
                     .text_color(theme.text_secondary)
-                    .child(SharedString::from(prompt_text.to_owned())),
+                    .child(SharedString::from(prompt_text)),
             );
         }
 
@@ -11638,5 +11674,55 @@ mod text_edit_model_tests {
             state.master_dialog_caret(MasterDialogField::Current),
             Caret::default()
         );
+    }
+}
+
+#[cfg(test)]
+mod i18n_audit_tests {
+    use super::*;
+    use crate::view::i18n::set_active_language;
+    use crate::view::language::Language;
+
+    fn prompt_view(changed: bool) -> AuthView {
+        let mut view = AuthView::default();
+        view.host_key_prompt_mode_text = if changed { "changed" } else { "first-trust" }.to_owned();
+        view.host_key_prompt_target_text = "alice@example.com:22".to_owned();
+        view.host_key_prompt_known_hosts_path_text =
+            "C:\\Users\\me\\.yshell\\known_hosts.toml".to_owned();
+        view.host_key_prompt_algorithm_text = "ssh-ed25519".to_owned();
+        view.host_key_prompt_fingerprint_text = "SHA256:presented".to_owned();
+        view.host_key_prompt_expected_algorithm_text = "ssh-ed25519".to_owned();
+        view.host_key_prompt_expected_fingerprint_text = "SHA256:expected".to_owned();
+        view.host_key_prompt_text = if changed {
+            "Host key changed for alice@example.com:22. ...".to_owned()
+        } else {
+            "First-time host key for alice@example.com:22. ...".to_owned()
+        };
+        view
+    }
+
+    #[test]
+    fn host_key_prompt_body_localizes_in_zh_and_stays_host_text_in_en() {
+        set_active_language(Language::ZhCn);
+        assert_eq!(
+            host_key_prompt_display(&prompt_view(false)),
+            "alice@example.com:22 的首次主机密钥。\n已知主机：C:\\Users\\me\\.yshell\\known_hosts.toml\n指纹：ssh-ed25519 SHA256:presented\n请选择“仅信任一次”或“信任并保存”。"
+        );
+        assert_eq!(
+            host_key_prompt_display(&prompt_view(true)),
+            "alice@example.com:22 的主机密钥已更改。\n已知主机：C:\\Users\\me\\.yshell\\known_hosts.toml\n预期：ssh-ed25519 SHA256:expected\n实际呈现：ssh-ed25519 SHA256:presented\n请选择“仅信任一次”或“替换并信任”。"
+        );
+        assert!(host_key_copy_details_text_tr(&prompt_view(false))
+            .contains("请选择“仅信任一次”或“信任并保存”。"));
+
+        set_active_language(Language::EnUs);
+        let view = prompt_view(false);
+        assert_eq!(
+            host_key_prompt_display(&view),
+            "First-time host key for alice@example.com:22. ..."
+        );
+        assert!(host_key_copy_details_text_tr(&view)
+            .contains("First-time host key for alice@example.com:22. ..."));
+        set_active_language(Language::ZhCn);
     }
 }

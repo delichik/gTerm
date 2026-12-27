@@ -685,8 +685,26 @@ fn opening_a_saved_session_reuses_a_disconnected_tab() {
         .expect("terminal tab")
         .to_owned();
     runtime
+        .send_active_terminal_input("echo keep-screen-across-sessions\n")
+        .expect("send input");
+    let marker = "test-shell received input: echo keep-screen-across-sessions";
+    let before = runtime
+        .sessions
+        .get(&old_session)
+        .expect("old session")
+        .visible_lines()
+        .join("\n");
+    assert!(before.contains(marker), "{before}");
+    runtime
         .disconnect_session_by_key(&old_session)
         .expect("disconnect");
+    // 模拟旧连接残留的目录上报：换绑后不能带给新会话。
+    runtime
+        .sessions
+        .get_mut(&old_session)
+        .expect("disconnected session still present")
+        .terminal_grid
+        .set_reported_cwd(Some("/old/saved-0".to_owned()));
 
     // 活动标签已断开：连接已保存会话时直接占用它（不新开标签）。
     let projection = runtime.open_saved_session("saved-1").expect("open saved");
@@ -699,6 +717,299 @@ fn opening_a_saved_session_reuses_a_disconnected_tab() {
     assert_ne!(new_session, old_session);
     // 旧会话被彻底回收。
     assert!(!runtime.sessions.contains_key(&old_session));
+    // 旧屏幕随标签保留，新会话的输出接在旧画面之后。
+    let after = runtime
+        .sessions
+        .get(&new_session)
+        .expect("new session")
+        .visible_lines()
+        .join("\n");
+    assert!(
+        after.contains(marker),
+        "reused tab must keep the old screen: {after}"
+    );
+    assert!(
+        after.contains("host1.example.test"),
+        "new shell output must render on the kept screen: {after}"
+    );
+    assert!(
+        after.find(marker) < after.find("host1.example.test"),
+        "new shell output must continue after the kept screen: {after}"
+    );
+    assert!(
+        runtime.sessions[&new_session].reported_cwd().is_none(),
+        "the old shell-reported cwd must not leak into the new session"
+    );
+    let pty = runtime.sessions[&new_session].current_pty_size();
+    let grid = &runtime.sessions[&new_session].terminal_grid;
+    assert_eq!(
+        (grid.columns, grid.rows),
+        (pty.columns, pty.rows),
+        "the carried grid must match the new runtime's seeded PTY size"
+    );
+    assert!(
+        projection
+            .terminal_visible_lines
+            .join("\n")
+            .contains(marker),
+        "the kept screen must be visible in the projection"
+    );
+    assert_tab_invariants(&runtime);
+}
+
+#[test]
+fn quick_connect_reusing_a_disconnected_tab_keeps_its_screen() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let tab_id = open_saved_tab(&mut runtime, "saved-0");
+    runtime
+        .send_active_terminal_input("echo keep-screen-on-quick-connect\n")
+        .expect("send input");
+    let marker = "test-shell received input: echo keep-screen-on-quick-connect";
+    let old_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    runtime
+        .disconnect_session_by_key(&old_session)
+        .expect("disconnect");
+    assert!(runtime
+        .projection()
+        .terminal_visible_lines
+        .join("\n")
+        .contains(marker));
+
+    // Quick Connect 复用已断开的标签：换的是会话，不是这块屏幕。
+    let projection = runtime
+        .handle_quick_connect("bob@example.com:2222")
+        .expect("quick connect");
+    assert_eq!(
+        runtime.tabs.len(),
+        1,
+        "the disconnected tab is reused in place"
+    );
+    assert_eq!(projection.active_tab_id, tab_id);
+    let new_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    assert_ne!(new_session, old_session);
+    assert!(!runtime.sessions.contains_key(&old_session));
+    let after = projection.terminal_visible_lines.join("\n");
+    assert!(after.contains(marker), "old screen must be kept: {after}");
+    assert!(
+        after.contains("bob@example.com:2222"),
+        "the new Quick Connect shell must write onto the kept screen: {after}"
+    );
+    assert!(after.find(marker) < after.find("bob@example.com:2222"));
+    assert_tab_invariants(&runtime);
+}
+
+#[test]
+fn opening_a_saved_session_in_new_tab_starts_blank() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let first_tab = open_saved_tab(&mut runtime, "saved-0");
+    let first_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    runtime
+        .send_active_terminal_input("echo only-in-the-first-tab\n")
+        .expect("send input");
+    let marker = "test-shell received input: echo only-in-the-first-tab";
+    assert!(runtime.sessions[&first_session]
+        .visible_lines()
+        .join("\n")
+        .contains(marker));
+
+    // 明确要求新标签：既不复用旧标签，也不能把旧标签的屏幕复制过来。
+    let projection = runtime
+        .open_saved_session_in_new_tab("saved-1")
+        .expect("open saved in new tab");
+    assert_eq!(runtime.tabs.len(), 2);
+    assert_ne!(projection.active_tab_id, first_tab);
+    let new_session = runtime.tabs[1]
+        .session_id()
+        .expect("new terminal tab")
+        .to_owned();
+    let fresh = runtime.sessions[&new_session].visible_lines().join("\n");
+    assert!(
+        !fresh.contains(marker),
+        "a brand-new tab must not inherit another tab's screen: {fresh}"
+    );
+    // 原标签的会话与屏幕不受影响。
+    assert!(runtime.sessions.contains_key(&first_session));
+    assert!(runtime.sessions[&first_session]
+        .visible_lines()
+        .join("\n")
+        .contains(marker));
+    assert_tab_invariants(&runtime);
+}
+
+#[test]
+fn converting_a_new_tab_keeps_it_blank_instead_of_copying_another_tabs_screen() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let old_tab = open_saved_tab(&mut runtime, "saved-0");
+    let old_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    runtime
+        .send_active_terminal_input("echo not-for-the-new-tab\n")
+        .expect("send input");
+    let marker = "test-shell received input: echo not-for-the-new-tab";
+    assert!(runtime.sessions[&old_session]
+        .visible_lines()
+        .join("\n")
+        .contains(marker));
+    let new_tab = runtime.open_new_tab().active_tab_id.clone();
+    assert_ne!(new_tab, old_tab);
+
+    // 活动标签是 New Tab：就地转换，不能拿旁边旧标签的屏幕。
+    let projection = runtime.open_saved_session("saved-1").expect("open saved");
+    assert_eq!(runtime.tabs.len(), 2, "the New Tab is converted in place");
+    assert_eq!(projection.active_tab_id, new_tab);
+    let fresh = projection.terminal_visible_lines.join("\n");
+    assert!(
+        !fresh.contains(marker),
+        "a New Tab had no screen to keep: {fresh}"
+    );
+    assert!(fresh.contains("host1.example.test"));
+    // 旧标签仍是旧会话，画面还在。
+    assert!(runtime.sessions.contains_key(&old_session));
+    assert!(runtime.sessions[&old_session]
+        .visible_lines()
+        .join("\n")
+        .contains(marker));
+    assert_tab_invariants(&runtime);
+}
+
+#[test]
+fn closing_a_disconnected_tab_does_not_carry_its_screen_to_the_next_tab() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let closed_tab = open_saved_tab(&mut runtime, "saved-0");
+    let old_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    runtime
+        .send_active_terminal_input("echo should-not-reappear\n")
+        .expect("send input");
+    let marker = "test-shell received input: echo should-not-reappear";
+    assert!(runtime.sessions[&old_session]
+        .visible_lines()
+        .join("\n")
+        .contains(marker));
+    runtime
+        .disconnect_session_by_key(&old_session)
+        .expect("disconnect");
+
+    // 已断开的标签关闭时不弹确认：直接释放会话；屏幕不能留给别的标签。
+    runtime
+        .request_close_tab(&closed_tab)
+        .expect("close disconnected tab");
+    assert!(runtime.tabs.is_empty());
+    assert!(!runtime.sessions.contains_key(&old_session));
+
+    let projection = runtime.open_saved_session("saved-1").expect("open saved");
+    assert_eq!(runtime.tabs.len(), 1);
+    let fresh = projection.terminal_visible_lines.join("\n");
+    assert!(
+        !fresh.contains(marker),
+        "a closed tab's screen must not leak into the next tab: {fresh}"
+    );
+    assert!(fresh.contains("host1.example.test"));
+    assert_tab_invariants(&runtime);
+}
+
+#[test]
+fn opening_an_sftp_session_in_a_disconnected_terminal_tab_keeps_the_hidden_snapshot() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let tab_id = open_saved_tab(&mut runtime, "saved-0");
+    let old_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    runtime
+        .send_active_terminal_input("echo hidden-after-sftp\n")
+        .expect("send input");
+    let marker = "test-shell received input: echo hidden-after-sftp";
+    assert!(runtime.sessions[&old_session]
+        .visible_lines()
+        .join("\n")
+        .contains(marker));
+    runtime
+        .disconnect_session_by_key(&old_session)
+        .expect("disconnect");
+
+    // 旧标签原本是 Terminal：换绑成 SFTP 时旧屏幕仍保存在新 runtime 的
+    // grid 上，只是 SFTP 页面不显示终端；绑定流程不能因此崩或丢失快照。
+    let projection = runtime
+        .open_saved_session_sftp("saved-1")
+        .expect("open saved sftp");
+    assert_eq!(runtime.tabs.len(), 1);
+    assert_eq!(projection.active_tab_id, tab_id);
+    assert!(runtime.tabs[0].is_sftp());
+    let new_session = runtime.tabs[0].session_id().expect("sftp tab").to_owned();
+    assert_ne!(new_session, old_session);
+    assert!(!runtime.sessions.contains_key(&old_session));
+    let new_runtime = runtime.sessions.get(&new_session).expect("new runtime");
+    assert!(new_runtime.is_sftp());
+    assert!(
+        new_runtime.visible_lines().join("\n").contains(marker),
+        "the old Terminal screen must stay on the new runtime's grid"
+    );
+    assert_tab_invariants(&runtime);
+}
+
+#[test]
+fn reusing_a_disconnected_sftp_tab_for_a_terminal_session_starts_blank() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let tab_id = open_saved_tab(&mut runtime, "saved-0");
+    let old_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    runtime
+        .send_active_terminal_input("echo hidden-behind-sftp\n")
+        .expect("send input");
+    let marker = "test-shell received input: echo hidden-behind-sftp";
+    // 先切成 SFTP：Terminal → SFTP 结束终端，但旧 grid 还留在 runtime 里。
+    runtime
+        .switch_tab_to_sftp(&tab_id)
+        .expect("switch tab to sftp");
+    assert!(runtime.tabs[0].is_sftp());
+    runtime
+        .disconnect_session_by_key(&old_session)
+        .expect("disconnect");
+    assert!(runtime.sessions[&old_session]
+        .visible_lines()
+        .join("\n")
+        .contains(marker));
+
+    // 旧标签是 SFTP：用户看到的不是终端，复用它开新的终端会话应保持空白，
+    // 不能把切换前隐藏的旧 grid 带过来。
+    let projection = runtime.open_saved_session("saved-1").expect("open saved");
+    assert_eq!(runtime.tabs.len(), 1);
+    assert_eq!(projection.active_tab_id, tab_id);
+    assert!(!runtime.tabs[0].is_sftp(), "the tab now hosts a terminal");
+    let new_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    assert_ne!(new_session, old_session);
+    assert!(!runtime.sessions.contains_key(&old_session));
+    let fresh = projection.terminal_visible_lines.join("\n");
+    assert!(
+        !fresh.contains(marker),
+        "an old SFTP tab had no visible terminal screen to keep: {fresh}"
+    );
+    assert!(fresh.contains("host1.example.test"));
     assert_tab_invariants(&runtime);
 }
 
@@ -900,6 +1211,66 @@ fn terminal_and_sftp_modes_convert_in_place() {
     assert_eq!(to_terminal.active_tab_id, tab_id);
     assert_eq!(to_terminal.active_tab_mode_text, "terminal");
     assert!(!runtime.sessions[&session_key].is_sftp());
+    assert_tab_invariants(&runtime);
+}
+
+#[test]
+fn switching_a_carried_screen_runtime_back_to_terminal_keeps_the_old_screen_once() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 2);
+    let tab_id = open_saved_tab(&mut runtime, "saved-0");
+    let old_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    runtime
+        .send_active_terminal_input("echo keep-after-sftp\n")
+        .expect("send input");
+    let marker = "test-shell received input: echo keep-after-sftp";
+    assert!(runtime.sessions[&old_session]
+        .visible_text()
+        .contains(marker));
+    runtime
+        .disconnect_session_by_key(&old_session)
+        .expect("disconnect");
+
+    // 旧 Terminal 标签换绑成 SFTP：旧屏幕承接进新 runtime（SFTP 页面不显示）。
+    let projection = runtime
+        .open_saved_session_sftp("saved-1")
+        .expect("open saved sftp");
+    assert_eq!(projection.active_tab_id, tab_id);
+    assert!(runtime.tabs[0].is_sftp());
+    let new_session = runtime.tabs[0].session_id().expect("sftp tab").to_owned();
+    assert!(runtime.sessions[&new_session].is_sftp());
+    assert!(runtime.sessions[&new_session]
+        .visible_text()
+        .contains(marker));
+
+    // 第一次切回 Terminal：承接的旧屏幕不能被清掉。
+    let to_terminal = runtime
+        .switch_tab_to_terminal(&tab_id)
+        .expect("switch to terminal");
+    assert_eq!(to_terminal.active_tab_id, tab_id);
+    assert!(!runtime.tabs[0].is_sftp());
+    let kept = runtime.sessions[&new_session].visible_text();
+    assert!(
+        kept.contains(marker),
+        "the carried screen must survive SFTP -> Terminal: {kept}"
+    );
+
+    // 再次 SFTP -> Terminal 回到既有语义：普通模式切换清屏（新终端屏幕）。
+    runtime
+        .switch_tab_to_sftp(&tab_id)
+        .expect("switch to sftp again");
+    let to_terminal_again = runtime
+        .switch_tab_to_terminal(&tab_id)
+        .expect("switch to terminal again");
+    assert_eq!(to_terminal_again.active_tab_id, tab_id);
+    let fresh = runtime.sessions[&new_session].visible_text();
+    assert!(
+        !fresh.contains(marker),
+        "the carried-screen exception is one-shot: {fresh}"
+    );
     assert_tab_invariants(&runtime);
 }
 

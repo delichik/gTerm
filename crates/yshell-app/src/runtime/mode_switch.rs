@@ -6,7 +6,9 @@
 //! * Terminal → SFTP: close the shell channel (the remote shell process ends),
 //!   keep TCP + SSH auth, open the SFTP subsystem on the same transport.
 //! * SFTP → Terminal: drop the SFTP channel, open a fresh shell/PTY channel on
-//!   the same transport. The terminal screen is intentionally new.
+//!   the same transport. The terminal screen is intentionally new, unless this
+//!   runtime carried over the tab's previous terminal screen from an abandoned
+//!   Terminal tab (then that screen is kept).
 
 use crate::error::{AppError, AppResult};
 use crate::runtime::tabs::TabKind;
@@ -158,7 +160,11 @@ impl AppRuntime {
                 .get_mut(&session_key)
                 .ok_or_else(|| AppError::new("active runtime session is missing"))?;
             runtime.set_view_mode(SessionViewMode::Terminal);
-            runtime.clear_visible_terminal();
+            // 正常 SFTP 标签切回终端沿用清屏语义；只有从旧 Terminal 标签承接了
+            // 屏幕的 runtime 第一次切回终端时保留那块旧屏幕。
+            if !runtime.take_carried_terminal_screen() {
+                runtime.clear_visible_terminal();
+            }
             self.tabs[index].kind = TabKind::Terminal {
                 session_id: session_key.clone(),
             };
@@ -209,7 +215,11 @@ impl AppRuntime {
                 .get_mut(&session_key)
                 .ok_or_else(|| AppError::new("active runtime session is missing"))?;
             runtime.set_view_mode(SessionViewMode::Terminal);
-            runtime.clear_visible_terminal();
+            // 正常 SFTP 标签切回终端沿用清屏语义；只有从旧 Terminal 标签承接了
+            // 屏幕的 runtime 第一次切回终端时保留那块旧屏幕。
+            if !runtime.take_carried_terminal_screen() {
+                runtime.clear_visible_terminal();
+            }
             runtime.attach_shell_session(shell);
             let _ = runtime
                 .resize_shell_pty(viewport.columns, viewport.rows)

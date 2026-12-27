@@ -276,6 +276,24 @@ pub fn logging_mode_display(mode_text: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Localized display label for the Host logging mode id. The English model
+/// helper [`logging_mode_display`] stays unchanged for the pure-logic tests;
+/// the stop view renders this version so zh-CN never shows `Automatic` /
+/// `Manual`. Unknown non-empty values stay verbatim.
+#[must_use]
+pub fn logging_mode_label(mode_text: &str) -> String {
+    let mode = logging_mode_display(mode_text);
+    if i18n::is_english() {
+        return mode;
+    }
+    match mode.as_str() {
+        "Off" => i18n::t("Off").to_owned(),
+        "Automatic" => i18n::t("automatic").to_owned(),
+        "Manual" => i18n::t("manual").to_owned(),
+        _ => mode,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pure logic: options, fields, Host actions, validation (unit-tested below)
 // ---------------------------------------------------------------------------
@@ -2319,7 +2337,7 @@ impl ShellView {
         cx: &mut Context<ShellView>,
     ) -> Div {
         let path = view.display_path().to_owned();
-        let mode = logging_mode_display(&view.logging_mode_text);
+        let mode = logging_mode_label(&view.logging_mode_text);
         let file_name = view.logging_file_name_text.trim().to_owned();
 
         let mut body = div().flex().flex_col().gap_3().w_full().flex_none().child(
@@ -4272,5 +4290,31 @@ mod text_edit_model_tests {
             ..LoggingView::default()
         });
         assert_eq!(state.focus, LoggingFocus::StartStop);
+    }
+}
+
+#[cfg(test)]
+mod i18n_audit_tests {
+    use super::*;
+    use crate::view::i18n::set_active_language;
+    use crate::view::language::Language;
+
+    #[test]
+    fn logging_mode_label_localizes_mode_words_without_changing_the_english_model() {
+        set_active_language(Language::ZhCn);
+        assert_eq!(logging_mode_label("auto"), "自动");
+        assert_eq!(logging_mode_label("manual"), "手动");
+        assert_eq!(logging_mode_label("off"), "关");
+        // Unknown mode ids stay verbatim.
+        assert_eq!(logging_mode_label("custom"), "custom");
+        // The pure-logic model helper stays English for the existing tests.
+        assert_eq!(logging_mode_display("auto"), "Automatic");
+        assert_eq!(logging_mode_display("manual"), "Manual");
+
+        set_active_language(Language::EnUs);
+        assert_eq!(logging_mode_label("auto"), "Automatic");
+        assert_eq!(logging_mode_label("manual"), "Manual");
+        assert_eq!(logging_mode_label("off"), "Off");
+        set_active_language(Language::ZhCn);
     }
 }

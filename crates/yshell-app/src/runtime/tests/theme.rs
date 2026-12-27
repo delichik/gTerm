@@ -4,7 +4,9 @@
 #![allow(clippy::field_reassign_with_default, clippy::useless_conversion)]
 
 use tempfile::tempdir;
-use yshell_config::{ConfigDocument, ConfigStore, FolderProfile, SessionProfile, TerminalProfile};
+use yshell_config::{
+    ConfigDocument, ConfigStore, FolderProfile, LoggingProfile, SessionProfile, TerminalProfile,
+};
 use yshell_terminal::{TerminalCell, TerminalColor, TerminalPalette};
 
 use crate::runtime::ThemeFieldAction;
@@ -743,7 +745,9 @@ fn folder_editor_three_state_round_trip() {
         .iter()
         .find(|field| field.key == "terminal.scrollback_lines")
         .expect("lines row");
-    assert_eq!(lines_row.state, "explicit");
+    // `folder-prod` stores the default scrollback, which equals the resolved
+    // parent value, so value-difference inference keeps the row inherited.
+    assert_eq!(lines_row.state, "inherit");
     assert_eq!(
         lines_row.value,
         TerminalProfile::default().scrollback_lines.to_string()
@@ -1067,6 +1071,593 @@ fn new_folder_editor_inherits_parent_defaults_and_cancel_creates_nothing() {
     assert!(runtime
         .open_new_folder_editor(Some("folder-missing"))
         .is_err());
+}
+
+fn read_folder_meta(config_dir: &Path, segments: &[&str]) -> String {
+    let mut path = config_dir.join(yshell_config::SESSIONS_DIR_NAME);
+    for segment in segments {
+        path.push(segment);
+    }
+    std::fs::read_to_string(path.join(yshell_config::FOLDER_META_FILE_NAME))
+        .expect("read .folder.toml")
+}
+
+const APPEARANCE_KEYS: [&str; 4] = [
+    "appearance.color_scheme",
+    "appearance.font_family",
+    "appearance.font_size",
+    "appearance.backup_font",
+];
+const TERMINAL_KEYS: [&str; 2] = ["terminal.scrollback_lines", "terminal.scrollback_max_cells"];
+const LOGGING_KEYS: [&str; 3] = ["logging.enabled", "logging.format", "logging.directory"];
+
+#[test]
+fn folder_editor_new_folder_keeps_custom_sections_when_values_match_parent() {
+    let temp = tempdir().expect("tempdir");
+    store_with_prod_folder(temp.path());
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    let parent_terminal = runtime.terminal_profile_for_draft(Some("folder-prod"));
+    let catalog = yshell_config::ThemeCatalog::default();
+    let parent_palette = crate::runtime::theme::resolve_palette(&parent_terminal, &catalog);
+
+    runtime
+        .open_new_folder_editor(Some("folder-prod"))
+        .expect("open new folder editor");
+    runtime.update_new_folder_editor_name("CustomSinceOff");
+    // Switch Appearance and Terminal off Inherit without touching any value;
+    // Logging stays inherited.
+    runtime.set_folder_editor_inherit("appearance", false);
+    runtime.set_folder_editor_inherit("terminal", false);
+    let saved = runtime
+        .save_new_folder_editor()
+        .expect("create folder without changing any value");
+    assert!(!saved.folder_editor_visible);
+
+    let folder = runtime
+        .config_document
+        .find_folder("folder-prod")
+        .expect("parent")
+        .folders
+        .iter()
+        .find(|folder| folder.name == "CustomSinceOff")
+        .expect("new child folder")
+        .clone();
+    assert!(folder.explicit_sections.appearance);
+    assert!(folder.explicit_sections.terminal);
+    assert!(
+        !folder.explicit_sections.logging,
+        "an inherited Logging page must not be marked Custom"
+    );
+    assert!(
+        folder.terminal.is_some(),
+        "Custom Appearance stores a terminal override"
+    );
+    assert!(folder.logging.is_none(), "inherited Logging stays absent");
+    // Effective values are unchanged for the subtree.
+    let resolved = runtime.terminal_profile_for_draft(Some(&folder.id));
+    assert_eq!(resolved.scrollback_lines, parent_terminal.scrollback_lines);
+    assert_eq!(
+        resolved.scrollback_max_cells,
+        parent_terminal.scrollback_max_cells
+    );
+    assert_eq!(
+        crate::runtime::theme::resolve_palette(&resolved, &catalog),
+        parent_palette
+    );
+
+    let meta = read_folder_meta(
+        temp.path(),
+        &[SAVED_SESSIONS_FOLDER_NAME, "Prod", "CustomSinceOff"],
+    );
+    assert!(meta.contains("[explicit_sections]"), "{meta}");
+    assert!(meta.contains("appearance = true"), "{meta}");
+    assert!(meta.contains("terminal = true"), "{meta}");
+    assert!(meta.contains("logging = false"), "{meta}");
+
+    // Reopen: the pages stay Custom even though their values equal the parent.
+    let reopened = runtime
+        .open_folder_editor(&folder.id)
+        .expect("reopen editor");
+    assert!(!reopened.folder_editor_inherit_appearance);
+    assert!(!reopened.folder_editor_inherit_terminal);
+    assert!(reopened.folder_editor_inherit_logging);
+    for key in APPEARANCE_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_appearance_fields, key).state,
+            "explicit",
+            "{key} must stay explicit"
+        );
+    }
+    for key in TERMINAL_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_terminal_fields, key).state,
+            "explicit",
+            "{key} must stay explicit"
+        );
+    }
+    for key in LOGGING_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_logging_fields, key).state,
+            "inherit",
+            "{key} must stay inherited"
+        );
+    }
+
+    // Saving the reopened draft again keeps the persisted markers.
+    let resaved = runtime.save_folder_editor().expect("save reopened editor");
+    assert!(!resaved.folder_editor_visible);
+    let reloaded = ConfigStore::new(temp.path())
+        .load_or_recover()
+        .expect("reload");
+    let on_disk = reloaded
+        .document
+        .find_folder(&folder.id)
+        .expect("persisted folder");
+    assert!(on_disk.explicit_sections.appearance);
+    assert!(on_disk.explicit_sections.terminal);
+    assert!(!on_disk.explicit_sections.logging);
+    let reopened_again = runtime
+        .open_folder_editor(&folder.id)
+        .expect("reopen again");
+    assert!(!reopened_again.folder_editor_inherit_appearance);
+    assert!(!reopened_again.folder_editor_inherit_terminal);
+    assert!(reopened_again.folder_editor_inherit_logging);
+    for key in APPEARANCE_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened_again.folder_editor_appearance_fields, key).state,
+            "explicit",
+            "{key} must stay explicit"
+        );
+    }
+    for key in TERMINAL_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened_again.folder_editor_terminal_fields, key).state,
+            "explicit",
+            "{key} must stay explicit"
+        );
+    }
+}
+
+#[test]
+fn folder_editor_edit_folder_keeps_custom_sections_when_values_match_parent() {
+    let temp = tempdir().expect("tempdir");
+    let store = ConfigStore::new(temp.path());
+    let mut document = ConfigDocument::default();
+    let mut root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+    // No overrides at all: every editor field starts inherited.
+    root.folders
+        .push(FolderProfile::new("folder-plain", "Plain"));
+    document.folders.push(root);
+    store.save_all(&document).expect("save config");
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    let parent_terminal = runtime.terminal_profile_for_draft(Some(SAVED_SESSIONS_FOLDER_ID));
+    let catalog = yshell_config::ThemeCatalog::default();
+    let parent_palette = crate::runtime::theme::resolve_palette(&parent_terminal, &catalog);
+
+    let opened = runtime
+        .open_folder_editor("folder-plain")
+        .expect("open editor");
+    assert!(opened.folder_editor_inherit_appearance);
+    assert!(opened.folder_editor_inherit_terminal);
+    assert!(opened.folder_editor_inherit_logging);
+
+    // Edit mode: switch Appearance and Terminal off Inherit and save without
+    // changing any value.
+    runtime.set_folder_editor_inherit("appearance", false);
+    runtime.set_folder_editor_inherit("terminal", false);
+    let saved = runtime.save_folder_editor().expect("save folder defaults");
+    assert!(!saved.folder_editor_visible);
+
+    let folder = runtime
+        .config_document
+        .find_folder("folder-plain")
+        .expect("folder")
+        .clone();
+    assert!(folder.explicit_sections.appearance);
+    assert!(folder.explicit_sections.terminal);
+    assert!(!folder.explicit_sections.logging);
+    assert!(
+        folder.terminal.is_some(),
+        "Custom Appearance stores a terminal override"
+    );
+    assert!(folder.logging.is_none(), "inherited Logging stays absent");
+    let resolved = runtime.terminal_profile_for_draft(Some(&folder.id));
+    assert_eq!(resolved.scrollback_lines, parent_terminal.scrollback_lines);
+    assert_eq!(
+        resolved.scrollback_max_cells,
+        parent_terminal.scrollback_max_cells
+    );
+    assert_eq!(
+        crate::runtime::theme::resolve_palette(&resolved, &catalog),
+        parent_palette
+    );
+
+    let meta = read_folder_meta(temp.path(), &[SAVED_SESSIONS_FOLDER_NAME, "Plain"]);
+    assert!(meta.contains("[explicit_sections]"), "{meta}");
+    assert!(meta.contains("appearance = true"), "{meta}");
+    assert!(meta.contains("terminal = true"), "{meta}");
+    assert!(meta.contains("logging = false"), "{meta}");
+
+    // Reopen: the switches stay off, all fields of the Custom pages explicit.
+    let reopened = runtime
+        .open_folder_editor("folder-plain")
+        .expect("reopen editor");
+    assert!(!reopened.folder_editor_inherit_appearance);
+    assert!(!reopened.folder_editor_inherit_terminal);
+    assert!(reopened.folder_editor_inherit_logging);
+    for key in APPEARANCE_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_appearance_fields, key).state,
+            "explicit",
+            "{key} must stay explicit"
+        );
+    }
+    for key in TERMINAL_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_terminal_fields, key).state,
+            "explicit",
+            "{key} must stay explicit"
+        );
+    }
+    for key in LOGGING_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_logging_fields, key).state,
+            "inherit",
+            "{key} must stay inherited"
+        );
+    }
+
+    // Save and reopen again: still Custom.
+    runtime.save_folder_editor().expect("save reopened editor");
+    let reopened_again = runtime
+        .open_folder_editor("folder-plain")
+        .expect("reopen again");
+    assert!(!reopened_again.folder_editor_inherit_appearance);
+    assert!(!reopened_again.folder_editor_inherit_terminal);
+    assert!(reopened_again.folder_editor_inherit_logging);
+    assert_eq!(
+        folder_editor_row(
+            &reopened_again.folder_editor_terminal_fields,
+            "terminal.scrollback_lines"
+        )
+        .state,
+        "explicit"
+    );
+}
+
+#[test]
+fn folder_editor_logging_custom_with_parent_equal_values_round_trips() {
+    let temp = tempdir().expect("tempdir");
+    let store = ConfigStore::new(temp.path());
+    let mut document = ConfigDocument::default();
+    let root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+    document.folders.push(root);
+    store.save_all(&document).expect("save config");
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    let parent_logging = runtime.resolved_logging_for_draft(Some(SAVED_SESSIONS_FOLDER_ID));
+
+    runtime
+        .open_new_folder_editor(None)
+        .expect("open new folder editor");
+    runtime.update_new_folder_editor_name("LogsSinceOff");
+    // Logging values start equal to the parent (global) defaults; switch the
+    // page off Inherit without editing anything.
+    runtime.set_folder_editor_inherit("logging", false);
+    runtime.save_new_folder_editor().expect("create folder");
+
+    let folder = runtime
+        .config_document
+        .folders
+        .iter()
+        .find(|folder| folder.name == "LogsSinceOff")
+        .expect("new root folder")
+        .clone();
+    assert!(!folder.explicit_sections.appearance);
+    assert!(!folder.explicit_sections.terminal);
+    assert!(folder.explicit_sections.logging);
+    assert!(
+        folder.terminal.is_none(),
+        "an inherited Terminal page keeps no override"
+    );
+    let logging = folder.logging.as_ref().expect("logging override");
+    assert_eq!(logging.enabled, parent_logging.enabled);
+    assert_eq!(logging.format, parent_logging.format);
+    assert_eq!(logging.directory, parent_logging.directory);
+    let resolved_logging = runtime.resolved_logging_for_draft(Some(&folder.id));
+    assert_eq!(resolved_logging, parent_logging);
+
+    let meta = read_folder_meta(temp.path(), &["LogsSinceOff"]);
+    assert!(meta.contains("appearance = false"), "{meta}");
+    assert!(meta.contains("terminal = false"), "{meta}");
+    assert!(meta.contains("logging = true"), "{meta}");
+
+    let reopened = runtime
+        .open_folder_editor(&folder.id)
+        .expect("reopen editor");
+    assert!(reopened.folder_editor_inherit_appearance);
+    assert!(reopened.folder_editor_inherit_terminal);
+    assert!(!reopened.folder_editor_inherit_logging);
+    for key in LOGGING_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_logging_fields, key).state,
+            "explicit",
+            "{key} must stay explicit"
+        );
+    }
+    for key in APPEARANCE_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_appearance_fields, key).state,
+            "inherit",
+            "{key} must stay inherited"
+        );
+    }
+    for key in TERMINAL_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_terminal_fields, key).state,
+            "inherit",
+            "{key} must stay inherited"
+        );
+    }
+
+    runtime.save_folder_editor().expect("save reopened editor");
+    let reopened_again = runtime
+        .open_folder_editor(&folder.id)
+        .expect("reopen again");
+    assert!(!reopened_again.folder_editor_inherit_logging);
+    for key in LOGGING_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened_again.folder_editor_logging_fields, key).state,
+            "explicit",
+            "{key} must stay explicit"
+        );
+    }
+}
+
+#[test]
+fn folder_editor_legacy_profiles_without_markers_infer_inherit_from_values() {
+    let temp = tempdir().expect("tempdir");
+    let store = ConfigStore::new(temp.path());
+    let mut document = ConfigDocument::default();
+    let mut root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+
+    // Legacy config: no `explicit_sections` marker, every override equals the
+    // parent-resolved value -> every page stays inherited.
+    let mut equal = FolderProfile::new("folder-equal", "Equal");
+    equal.terminal = Some(TerminalProfile::default());
+    equal.logging = Some(LoggingProfile::default());
+    root.folders.push(equal);
+
+    // Legacy config: values differ from the parent -> only the differing pages
+    // are inferred Custom.
+    let mut different = FolderProfile::new("folder-different", "Different");
+    different.terminal = Some(TerminalProfile {
+        color_scheme: Some("nord".to_owned()),
+        scrollback_lines: 12_000,
+        ..TerminalProfile::default()
+    });
+    different.logging = Some(LoggingProfile {
+        enabled: true,
+        directory: Some("/var/log/different".to_owned()),
+        ..LoggingProfile::default()
+    });
+    root.folders.push(different);
+    document.folders.push(root);
+    store.save_all(&document).expect("save config");
+
+    // Older serialization has no new noise when the marker is empty.
+    let equal_meta = read_folder_meta(temp.path(), &[SAVED_SESSIONS_FOLDER_NAME, "Equal"]);
+    assert!(
+        !equal_meta.contains("explicit_sections"),
+        "default markers must be omitted: {equal_meta}"
+    );
+    let different_meta = read_folder_meta(temp.path(), &[SAVED_SESSIONS_FOLDER_NAME, "Different"]);
+    assert!(
+        !different_meta.contains("explicit_sections"),
+        "default markers must be omitted: {different_meta}"
+    );
+
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+    let equal_opened = runtime
+        .open_folder_editor("folder-equal")
+        .expect("open equal editor");
+    assert!(equal_opened.folder_editor_inherit_appearance);
+    assert!(equal_opened.folder_editor_inherit_terminal);
+    assert!(equal_opened.folder_editor_inherit_logging);
+    for key in APPEARANCE_KEYS {
+        assert_eq!(
+            folder_editor_row(&equal_opened.folder_editor_appearance_fields, key).state,
+            "inherit",
+            "{key} must be inferred inherited"
+        );
+    }
+    for key in TERMINAL_KEYS {
+        assert_eq!(
+            folder_editor_row(&equal_opened.folder_editor_terminal_fields, key).state,
+            "inherit",
+            "{key} must be inferred inherited"
+        );
+    }
+    for key in LOGGING_KEYS {
+        assert_eq!(
+            folder_editor_row(&equal_opened.folder_editor_logging_fields, key).state,
+            "inherit",
+            "{key} must be inferred inherited"
+        );
+    }
+
+    let different_opened = runtime
+        .open_folder_editor("folder-different")
+        .expect("open different editor");
+    assert!(!different_opened.folder_editor_inherit_appearance);
+    assert!(!different_opened.folder_editor_inherit_terminal);
+    assert!(!different_opened.folder_editor_inherit_logging);
+    assert_eq!(
+        folder_editor_row(
+            &different_opened.folder_editor_appearance_fields,
+            "appearance.color_scheme"
+        )
+        .state,
+        "explicit"
+    );
+    assert_eq!(
+        folder_editor_row(
+            &different_opened.folder_editor_appearance_fields,
+            "appearance.font_family"
+        )
+        .state,
+        "inherit",
+        "per-field legacy inference still applies inside a Custom page"
+    );
+    for key in TERMINAL_KEYS {
+        assert_eq!(
+            folder_editor_row(&different_opened.folder_editor_terminal_fields, key).state,
+            "explicit",
+            "{key} differs from the parent"
+        );
+    }
+    for key in LOGGING_KEYS {
+        assert_eq!(
+            folder_editor_row(&different_opened.folder_editor_logging_fields, key).state,
+            "explicit",
+            "{key} must be explicit after the page became Custom"
+        );
+    }
+}
+
+#[test]
+fn folder_editor_reset_and_per_field_inherit_clear_persisted_markers() {
+    let temp = tempdir().expect("tempdir");
+    let store = ConfigStore::new(temp.path());
+    let mut document = ConfigDocument::default();
+    let root = FolderProfile::new(SAVED_SESSIONS_FOLDER_ID, SAVED_SESSIONS_FOLDER_NAME);
+    document.folders.push(root);
+    store.save_all(&document).expect("save config");
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+
+    runtime
+        .open_new_folder_editor(None)
+        .expect("open new folder editor");
+    runtime.update_new_folder_editor_name("ResetMe");
+    runtime.set_folder_editor_inherit("appearance", false);
+    runtime.set_folder_editor_inherit("terminal", false);
+    runtime.set_folder_editor_inherit("logging", false);
+    runtime
+        .save_new_folder_editor()
+        .expect("create all-custom folder");
+    let folder = runtime
+        .config_document
+        .folders
+        .iter()
+        .find(|folder| folder.name == "ResetMe")
+        .expect("new root folder")
+        .clone();
+    assert!(folder.explicit_sections.appearance);
+    assert!(folder.explicit_sections.terminal);
+    assert!(folder.explicit_sections.logging);
+    assert!(folder.terminal.is_some());
+    assert!(folder.logging.is_some());
+
+    // Returning every field of Terminal to Inherit makes that page inherited
+    // again; Appearance and Logging stay Custom.
+    runtime
+        .open_folder_editor(&folder.id)
+        .expect("reopen editor");
+    for (index, key) in TERMINAL_KEYS.into_iter().enumerate() {
+        let projection = runtime.folder_editor_field_action(key, ThemeFieldAction::SetInherit);
+        assert_eq!(
+            projection.folder_editor_inherit_terminal,
+            index == TERMINAL_KEYS.len() - 1,
+            "the Terminal page stays Custom until its last explicit field is back to Inherit"
+        );
+    }
+    runtime
+        .save_folder_editor()
+        .expect("save terminal inherited");
+    let folder = runtime
+        .config_document
+        .find_folder(&folder.id)
+        .expect("folder")
+        .clone();
+    assert!(folder.explicit_sections.appearance);
+    assert!(
+        !folder.explicit_sections.terminal,
+        "the Terminal marker clears with its last explicit field"
+    );
+    assert!(folder.explicit_sections.logging);
+    assert!(
+        folder.terminal.is_some(),
+        "Custom Appearance still stores a terminal override"
+    );
+    assert!(folder.logging.is_some());
+
+    let reopened = runtime
+        .open_folder_editor(&folder.id)
+        .expect("reopen after terminal inherit");
+    assert!(!reopened.folder_editor_inherit_appearance);
+    assert!(reopened.folder_editor_inherit_terminal);
+    assert!(!reopened.folder_editor_inherit_logging);
+    for key in TERMINAL_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_terminal_fields, key).state,
+            "inherit",
+            "{key} was returned to Inherit"
+        );
+    }
+    for key in LOGGING_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_logging_fields, key).state,
+            "explicit",
+            "{key} stays explicit"
+        );
+    }
+
+    // Reset all clears every override and every persisted marker.
+    runtime.reset_all_folder_editor();
+    runtime.save_folder_editor().expect("save reset");
+    let folder = runtime
+        .config_document
+        .find_folder(&folder.id)
+        .expect("folder")
+        .clone();
+    assert!(!folder.explicit_sections.appearance);
+    assert!(!folder.explicit_sections.terminal);
+    assert!(!folder.explicit_sections.logging);
+    assert!(folder.terminal.is_none());
+    assert!(folder.logging.is_none());
+    let meta = read_folder_meta(temp.path(), &["ResetMe"]);
+    assert!(
+        !meta.contains("explicit_sections"),
+        "reset must drop the marker table from .folder.toml: {meta}"
+    );
+    let reopened = runtime
+        .open_folder_editor(&folder.id)
+        .expect("reopen after reset");
+    assert!(reopened.folder_editor_inherit_appearance);
+    assert!(reopened.folder_editor_inherit_terminal);
+    assert!(reopened.folder_editor_inherit_logging);
+    for key in APPEARANCE_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_appearance_fields, key).state,
+            "inherit"
+        );
+    }
+    for key in TERMINAL_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_terminal_fields, key).state,
+            "inherit"
+        );
+    }
+    for key in LOGGING_KEYS {
+        assert_eq!(
+            folder_editor_row(&reopened.folder_editor_logging_fields, key).state,
+            "inherit"
+        );
+    }
 }
 
 #[test]

@@ -73,8 +73,15 @@ impl AppRuntime {
         // move a still-following SFTP pane with it. In-process runtimes have
         // no SFTP control worker, so this poll is also their follow trigger.
         let cwd_follow_changed = self.sync_sftp_cwd_follow();
+        // 数据流动指示：只在"开始流动 / 短时保持窗口到期"的瞬间置脏一次；
+        // 持续输出期间旗标不变，不产生额外投影；空闲 tick 只做一次小比较。
+        let activity_changed = self.sync_terminal_activity_dirty();
 
-        Ok(active_changed || background_state_changed || sync_changed || cwd_follow_changed)
+        Ok(active_changed
+            || background_state_changed
+            || sync_changed
+            || cwd_follow_changed
+            || activity_changed)
     }
 
     pub fn poll_all_terminal_outputs(&mut self) -> AppResult<Option<AppProjection>> {
@@ -2086,6 +2093,9 @@ impl AppRuntime {
     ///
     /// 旧会话先被彻底回收（core 登记、shell、SFTP 客户端、日志），标签再绑定
     /// 新会话；断开/未连接的标签因此可以"就地复活"，不会多出一个空标签。
+    /// 断开的 Terminal 标签在复活前已由
+    /// [`Self::adopt_reused_tab_terminal_screen`] 在 activate 阶段把旧屏幕接进
+    /// 新 runtime，换绑不会让画面变空白。
     pub(crate) fn rebind_runtime_tab(&mut self, tab_id: &str, session_id: &str, sftp: bool) {
         let Some(index) = self.tab_index(tab_id) else {
             return;
@@ -2095,6 +2105,10 @@ impl AppRuntime {
             if old_session_id == session_id {
                 return;
             }
+            // 旧屏幕已在 activate/local attach 打开新 shell 之前由
+            // `adopt_reused_tab_terminal_screen` 接进新 runtime（必须在首屏
+            // 输出之前，否则会覆盖新 shell 自己的输出）。这里只回收旧会话
+            // 并原地换绑标签。
             self.release_tab_session(tab_id, old_session_id);
         }
         let entry = &mut self.tabs[index];
@@ -2121,6 +2135,44 @@ impl AppRuntime {
             self.restore_sftp_tab(tab_id);
         }
         self.refresh_active_view_mirrors();
+    }
+
+    /// 新会话即将复用某个已断开的 Terminal 标签时，把该标签的旧终端屏幕
+    /// 从旧 runtime 接进新 runtime。
+    ///
+    /// 必须在打开新 shell / poll 其首屏输出之前调用：之后新 shell 的字节流
+    /// 会直接画在旧画面上。只承接旧 `TabKind::Terminal` 标签——New Tab 过去
+    /// 没有屏幕；旧 SFTP 标签从未显示过终端（它 runtime 里可能还有切换前留下
+    /// 的隐藏网格，不能带给新会话）。旧连接/日志/隧道/SFTP 状态留在旧
+    /// runtime，由 rebind 的 `release_tab_session` 统一回收。
+    pub(crate) fn adopt_reused_tab_terminal_screen(
+        &mut self,
+        runtime: &mut SessionRuntime,
+        reuse_tab_id: Option<&str>,
+    ) {
+        let Some(tab_id) = reuse_tab_id else {
+            return;
+        };
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+        if !matches!(self.tabs[index].kind, TabKind::Terminal { .. }) {
+            return;
+        }
+        let Some(old_session_id) = self.tabs[index].session_id().map(str::to_owned) else {
+            return;
+        };
+        if old_session_id.as_str() == runtime.session_id().as_str() {
+            return;
+        }
+        let Some(screen) = self
+            .sessions
+            .get(&old_session_id)
+            .map(SessionRuntime::snapshot_terminal_screen_for_rebind)
+        else {
+            return;
+        };
+        runtime.restore_terminal_screen(screen);
     }
 
     /// 回收标签上的旧会话（标签本身保留）：core 登记、shell、SFTP 客户端、日志。

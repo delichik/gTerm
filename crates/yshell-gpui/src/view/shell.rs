@@ -52,9 +52,10 @@ use gpui::{
 
 use super::accessibility;
 use super::auth_dialogs::AuthDialogsState;
+use super::dataflow;
 use super::dock_resize::{
     DockResizeSide, ResizeHandleKey, SplitResizeDrag, SplitResizeGeometry, SplitResizeSide,
-    HANDLE_FADE_MS, SPLIT_HANDLE_THICKNESS,
+    DOCK_HANDLE_THICKNESS, HANDLE_FADE_MS, RESIZE_HANDLE_LINE_THICKNESS, SPLIT_HANDLE_THICKNESS,
 };
 use super::find_dialog::FindDialogState;
 use super::folder_editor::FolderEditorState;
@@ -72,6 +73,7 @@ use super::motion;
 use super::private_keys_dialog::PrivateKeysState;
 use super::proxies_dialog::ProxiesState;
 use super::session_editor::SessionEditorState;
+use super::session_tree;
 use super::sessions_manager::SessionsManagerState;
 use super::settings_dialog::SettingsDialogState;
 use super::sftp_panel::SftpPanelState;
@@ -137,6 +139,9 @@ fn shell_tr(en: &'static str) -> &'static str {
         "Hide {0}" => "隐藏“{0}”",
         "Cancel prompt" => "取消输入",
         "Close About dialog" => "关闭关于对话框",
+        // Dock/split resize handle tooltips + accessibility labels.
+        "Drag to resize the dock" => "拖动以调整停靠栏宽度",
+        "Drag to resize the bottom dock" => "拖动以调整底部停靠栏高度",
         // Workspace notices.
         "Quick Connect is closed" => "快速连接已关闭",
         // Quick Connect.
@@ -147,6 +152,7 @@ fn shell_tr(en: &'static str) -> &'static str {
         "Recent" => "最近",
         "Saved" => "已保存",
         "Connect to {0}" => "连接到 {0}",
+        "Dynamic" => "动态",
         // Host-driven close-tabs confirmation (single uses the shared catalog).
         "Close {0} tabs" => "关闭 {0} 个标签",
         "{0} of them have active connections and will be disconnected." => {
@@ -173,6 +179,86 @@ fn shell_fmt(en: &'static str, args: &[&str]) -> String {
         text = text.replace(&format!("{{{index}}}"), value);
     }
     text
+}
+
+/// Localize the fixed English sentences emitted by `yshell-config`'s Quick
+/// Connect parser. Unknown/detail errors stay verbatim; en-US always returns
+/// the Host text unchanged.
+fn quick_connect_error_display(raw: &str) -> String {
+    if i18n::is_english() {
+        return raw.to_owned();
+    }
+    let text = raw.trim();
+    match text {
+        "quick connect target is empty" => "快速连接目标不能为空。".to_owned(),
+        "only ssh:// quick connect URLs are supported" => "快速连接仅支持 ssh:// 地址。".to_owned(),
+        "quick connect target is missing a host" => "快速连接目标缺少主机。".to_owned(),
+        "quick connect username is invalid" => "快速连接用户名无效。".to_owned(),
+        _ => {
+            if let Some(host) = text
+                .strip_prefix("invalid quick connect host '")
+                .and_then(|rest| rest.strip_suffix('\''))
+            {
+                format!("无效的快速连接主机“{host}”。")
+            } else if let Some(port) = text
+                .strip_prefix("invalid quick connect port '")
+                .and_then(|rest| rest.strip_suffix('\''))
+            {
+                format!("无效的快速连接端口“{port}”。")
+            } else {
+                raw.to_owned()
+            }
+        }
+    }
+}
+
+/// Localize the Host's fixed Quick Connect relative-time wording (`just now`,
+/// `N minutes ago`, ...). Unusable/unknown formats stay verbatim.
+fn quick_connect_last_used_display(raw: &str) -> String {
+    if i18n::is_english() {
+        return raw.to_owned();
+    }
+    let text = raw.trim();
+    let digits = |value: &str| !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit());
+    let result = match text {
+        "" => Some(String::new()),
+        "just now" => Some("刚刚".to_owned()),
+        "1 minute ago" => Some("1 分钟前".to_owned()),
+        "1 hour ago" => Some("1 小时前".to_owned()),
+        "Yesterday" => Some("昨天".to_owned()),
+        _ => {
+            let parse = |suffix: &str, unit: &str| {
+                text.strip_suffix(suffix)
+                    .map(str::trim)
+                    .filter(|count| digits(count))
+                    .map(|count| format!("{count} {unit}前"))
+            };
+            parse(" minutes ago", "分钟")
+                .or_else(|| parse(" hours ago", "小时"))
+                .or_else(|| parse(" days ago", "天"))
+        }
+    };
+    result.unwrap_or_else(|| raw.to_owned())
+}
+
+/// Localize a tunnel row's `"{Kind} :{port}"` display name by its stable
+/// `kind_id`. Unknown kinds and the user/id fallback stay verbatim.
+fn tunnel_row_display_name(kind_id: &str, kind_text: &str, name_text: &str, id: &str) -> String {
+    if name_text.is_empty() {
+        return id.to_owned();
+    }
+    let kind = match kind_id {
+        "local" => shell_tr("Local"),
+        "remote" => shell_tr("Remote"),
+        "dynamic" => shell_tr("Dynamic"),
+        _ => "",
+    };
+    if !kind.is_empty() && !kind_text.is_empty() {
+        if let Some(rest) = name_text.strip_prefix(kind_text) {
+            return format!("{kind}{rest}");
+        }
+    }
+    name_text.to_owned()
 }
 
 /// Display label for one tab-strip row. The Host default `New Tab` title is
@@ -619,6 +705,7 @@ pub(crate) struct LocalPromptSeed {
 pub(crate) struct SessionDragPayload {
     pub(crate) session_id: String,
     pub(crate) label: String,
+    pub(crate) icon_name: &'static str,
 }
 
 /// Host call emitted when a dragged session is dropped on a folder row. The
@@ -926,6 +1013,7 @@ impl SavedRename {
 /// Floating pill that follows the cursor while a saved session is dragged.
 pub(crate) struct SessionDragPreview {
     pub(crate) label: String,
+    pub(crate) icon_name: &'static str,
     /// Pointer position inside the dragged row at drag start. GPUI paints the
     /// preview at `mouse - offset`; re-adding the offset places the pill just
     /// below/right of the cursor.
@@ -953,7 +1041,7 @@ impl Render for SessionDragPreview {
                 .shadow_md()
                 .text_xs()
                 .text_color(self.theme.text_primary)
-                .child(icons::icon("terminal", 12.0, self.theme.accent))
+                .child(icons::icon(self.icon_name, 12.0, self.theme.accent))
                 .child(
                     div()
                         .min_w_0()
@@ -6087,9 +6175,10 @@ impl ShellView {
                     }),
                 );
 
-            let tab_icon = match tab.mode {
-                TabMode::Terminal => "terminal",
-                TabMode::New => "plus",
+            let tab_icon = if tab.mode == TabMode::New {
+                "plus"
+            } else {
+                icons::known_icon_name(&tab.icon_name, "terminal")
             };
             tab_el = tab_el.child(div().flex_none().flex().items_center().child(icons::icon(
                 tab_icon,
@@ -6573,11 +6662,8 @@ impl ShellView {
                 .gap_1()
                 .overflow_y_scroll();
             for row in &tunnels.rows {
-                let name = if row.name_text.is_empty() {
-                    row.id.clone()
-                } else {
-                    row.name_text.clone()
-                };
+                let name =
+                    tunnel_row_display_name(&row.kind_id, &row.kind_text, &row.name_text, &row.id);
                 // Status word localized by the Host's stable status id (the
                 // i18n table already carries Idle / Starting / Active /
                 // Failed). Unknown ids fall back to the Host status text.
@@ -6784,8 +6870,9 @@ impl ShellView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .p_2()
-            .gap_1()
+            .px_1p5()
+            .py_2()
+            .gap_0()
             .overflow_y_scroll();
         rows = rows.on_mouse_down(
             MouseButton::Right,
@@ -6811,7 +6898,9 @@ impl ShellView {
         }
 
         for (index, row) in state.session_tree.iter().enumerate() {
-            let indent = px(6.0 + 10.0 * row.indent_depth() as f32);
+            let depth = row.indent_depth();
+            let indent = session_tree::indent(depth);
+            let session_icon = icons::known_icon_name(&row.icon_name, "terminal");
             let label = if row.label.is_empty() {
                 row.id.clone()
             } else {
@@ -6844,7 +6933,7 @@ impl ShellView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .w_full()
                     .pl(indent)
                     .pr_2()
@@ -6878,7 +6967,7 @@ impl ShellView {
                             .child(icons::icon("folder", 14.0, theme.accent))
                     })
                     .when(row.is_session(), |el| {
-                        el.child(icons::icon("terminal", 14.0, theme.accent))
+                        el.child(icons::icon(session_icon, 14.0, theme.accent))
                     })
                     .child(Self::saved_rename_field(
                         theme,
@@ -6900,7 +6989,7 @@ impl ShellView {
                                 .child(SharedString::from(detail.clone())),
                         )
                     });
-                rows = rows.child(row_el);
+                rows = rows.child(session_tree::with_guides(row_el, depth, theme));
                 if let Some(error) = rename.error.as_ref() {
                     rows = rows.child(Self::saved_rename_error_line(theme, indent, error));
                 }
@@ -6927,7 +7016,7 @@ impl ShellView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .w_full()
                     .pl(indent)
                     .pr_2()
@@ -7042,7 +7131,11 @@ impl ShellView {
                         )
                     });
                 // E4: hover tooltip mirrors the accessible row label.
-                rows = rows.child(accessibility::with_tooltip(row_el, folder_tip, theme));
+                rows = rows.child(accessibility::with_tooltip(
+                    session_tree::with_guides(row_el, depth, theme),
+                    folder_tip,
+                    theme,
+                ));
             } else if row.is_session() {
                 let id = row.id.clone();
                 let selected = row.selected;
@@ -7064,7 +7157,7 @@ impl ShellView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .w_full()
                     .pl(indent)
                     .pr_2()
@@ -7088,12 +7181,14 @@ impl ShellView {
                         SessionDragPayload {
                             session_id: id.clone(),
                             label: label.clone(),
+                            icon_name: session_icon,
                         },
                         {
                             let theme = theme.clone();
                             move |payload: &SessionDragPayload, position, _window, cx| {
                                 cx.new(|_| SessionDragPreview {
                                     label: payload.label.clone(),
+                                    icon_name: payload.icon_name,
                                     offset: position,
                                     theme: theme.clone(),
                                 })
@@ -7144,7 +7239,7 @@ impl ShellView {
                         }
                     })
                     .child(icons::icon(
-                        "terminal",
+                        session_icon,
                         14.0,
                         if selected {
                             theme.accent
@@ -7159,19 +7254,22 @@ impl ShellView {
                             .truncate()
                             .child(SharedString::from(label)),
                     );
-                rows = rows.child(accessibility::with_tooltip(row_el, session_tip, theme));
+                rows = rows.child(accessibility::with_tooltip(
+                    session_tree::with_guides(row_el, depth, theme),
+                    session_tip,
+                    theme,
+                ));
             } else {
                 // Unknown future row kind: show the Host label read-only
                 // instead of guessing an interaction.
-                rows = rows.child(
-                    div()
-                        .pl(indent)
-                        .pr_2()
-                        .py_1()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from(label)),
-                );
+                let row_el = div()
+                    .pl(indent)
+                    .pr_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(label));
+                rows = rows.child(session_tree::with_guides(row_el, depth, theme));
             }
         }
         div().flex().flex_col().flex_1().min_h_0().child(rows)
@@ -8000,8 +8098,13 @@ impl ShellView {
                             }
                         }),
                     );
+                let tab_icon = if is_new {
+                    "plus"
+                } else {
+                    icons::known_icon_name(&tab.icon_name, "terminal")
+                };
                 chip = chip.child(div().flex_none().flex().items_center().child(icons::icon(
-                    if is_new { "plus" } else { "terminal" },
+                    tab_icon,
                     icons::ICON_SM,
                     if connected {
                         theme.success
@@ -8617,10 +8720,10 @@ impl ShellView {
 
     /// 5 px drag strip on one dock edge. The left dock's strip sits on its right
     /// edge, the right dock's on its left edge and the bottom dock's on its top
-    /// edge (all as `flex_none` siblings in the body layout). The accent line is
-    /// always accent-coloured but its opacity is driven by `HandleFadeState`:
-    /// transparent at rest (hitbox stays hoverable), a short pure-opacity fade
-    /// in on hover / drag start and fade out on leave / drag end. No travel.
+    /// edge (all as `flex_none` siblings in the body layout). A thin centred
+    /// accent line is faded by `HandleFadeState`: transparent at rest (hitbox
+    /// stays hoverable), a short pure-opacity fade in on hover / drag start and
+    /// fade out on leave / drag end. No travel.
     fn dock_resize_handle(
         &mut self,
         theme: &Theme,
@@ -8634,22 +8737,42 @@ impl ShellView {
             DockResizeSide::Bottom => "dock-resize-bottom",
         };
         let tip: SharedString = match side {
-            DockResizeSide::Bottom => SharedString::from("Drag to resize the bottom dock"),
-            DockResizeSide::Left | DockResizeSide::Right => {
-                SharedString::from("Drag to resize the dock")
+            DockResizeSide::Bottom => {
+                SharedString::from(shell_tr("Drag to resize the bottom dock"))
             }
+            DockResizeSide::Left | DockResizeSide::Right => {
+                SharedString::from(shell_tr("Drag to resize the dock"))
+            }
+        };
+        let dragging = self.dock_resize.is_some_and(|drag| drag.side == side);
+        let line_color = theme.accent.opacity(if dragging { 0.8 } else { 0.45 });
+        let line = if side == DockResizeSide::Bottom {
+            div()
+                .w_full()
+                .h(px(RESIZE_HANDLE_LINE_THICKNESS))
+                .rounded_full()
+                .bg(line_color)
+        } else {
+            div()
+                .w(px(RESIZE_HANDLE_LINE_THICKNESS))
+                .h_full()
+                .rounded_full()
+                .bg(line_color)
         };
         let handle = div()
             .id(id)
             .role(Role::Button)
             .aria_label(tip.clone())
             .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor(if side == DockResizeSide::Bottom {
                 CursorStyle::ResizeRow
             } else {
                 CursorStyle::ResizeColumn
             })
-            .bg(theme.accent)
+            .child(line)
             .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                 if this.handle_fade.hovered(key, *hovered) {
                     cx.notify();
@@ -8663,8 +8786,10 @@ impl ShellView {
                 }),
             );
         let handle = match side {
-            DockResizeSide::Bottom => handle.w_full().h(px(5.0)),
-            DockResizeSide::Left | DockResizeSide::Right => handle.w(px(5.0)).h_full(),
+            DockResizeSide::Bottom => handle.w_full().h(px(DOCK_HANDLE_THICKNESS)),
+            DockResizeSide::Left | DockResizeSide::Right => {
+                handle.w(px(DOCK_HANDLE_THICKNESS)).h_full()
+            }
         };
         let handle = accessibility::with_tooltip(handle, tip, theme);
         Self::resize_handle_with_fade(
@@ -8870,9 +8995,11 @@ impl ShellView {
             .into_any_element()
     }
 
-    /// 5 px divider between the two visible panes of one dock side. Horizontal
-    /// for the left/right columns (drag = ResizeRow), vertical for the bottom
-    /// row (drag = ResizeColumn). Accent line faded by hover/press state.
+    /// Divider between the two visible panes of one dock side. Horizontal for
+    /// the left/right columns (drag = ResizeRow), vertical for the bottom row
+    /// (drag = ResizeColumn). The full band ([`SPLIT_HANDLE_THICKNESS`]) is a
+    /// transparent hit target; only a thin centred accent line is painted and
+    /// faded by hover/press state.
     fn split_resize_handle(
         &mut self,
         theme: &Theme,
@@ -8893,17 +9020,35 @@ impl ShellView {
                 SharedString::from(shell_tr("Drag to resize the left and right panes"))
             }
         };
+        let dragging = self.split_resize.is_some_and(|drag| drag.side == side);
+        let line_color = theme.accent.opacity(if dragging { 0.8 } else { 0.48 });
+        let line = if side.is_horizontal() {
+            div()
+                .w_full()
+                .h(px(RESIZE_HANDLE_LINE_THICKNESS))
+                .rounded_full()
+                .bg(line_color)
+        } else {
+            div()
+                .w(px(RESIZE_HANDLE_LINE_THICKNESS))
+                .h_full()
+                .rounded_full()
+                .bg(line_color)
+        };
         let handle = div()
             .id(id)
             .role(Role::Button)
             .aria_label(tip.clone())
             .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor(if side.is_horizontal() {
                 CursorStyle::ResizeRow
             } else {
                 CursorStyle::ResizeColumn
             })
-            .bg(theme.accent)
+            .child(line)
             .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                 if this.handle_fade.hovered(key, *hovered) {
                     cx.notify();
@@ -9307,7 +9452,7 @@ impl ShellView {
                 div()
                     .text_xs()
                     .text_color(theme.critical)
-                    .child(SharedString::from(error.to_owned())),
+                    .child(SharedString::from(quick_connect_error_display(error))),
             );
         }
 
@@ -9474,7 +9619,9 @@ impl ShellView {
                             .flex_none()
                             .text_xs()
                             .text_color(theme.text_muted)
-                            .child(SharedString::from(last_used)),
+                            .child(SharedString::from(quick_connect_last_used_display(
+                                &last_used,
+                            ))),
                     );
                 }
                 rows = rows.child(row_el);
@@ -9648,19 +9795,20 @@ impl ShellView {
                                 .flex_1()
                                 .min_w_0()
                                 .text_color(theme.text_primary)
-                                .child(SharedString::from(line.clone())),
+                                .child(SharedString::from(
+                                    super::window_manager::consequence_bullet_display(line),
+                                )),
                         ),
                 );
             }
             card = card.child(list);
         }
         if !confirm.note_text.is_empty() {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(confirm.note_text.clone())),
-            );
+            card = card.child(div().text_xs().text_color(theme.text_muted).child(
+                SharedString::from(super::window_manager::consequence_note_display(
+                    &confirm.note_text,
+                )),
+            ));
         }
 
         let checkbox = div()
@@ -11645,6 +11793,11 @@ impl ShellView {
             let mcp_focused = matches!(focused, Some(accessibility::ChromeStop::StatusMcpExit));
             right = right.child(mcp_control::status_bar_chip(theme, mcp_focused, cx));
         }
+        // Terminal data-flow indicator: ↑ input / ↓ output for the active tab.
+        // Always rendered; both arrows stay dim when idle or when the active
+        // tab is not a terminal. Host-projected flags only — no local fading
+        // state, no timer, no extra chrome focus stop.
+        right = right.child(dataflow::status_bar_indicator(theme, status));
         if status.cols > 0 && status.rows > 0 {
             right = right.child(format!("{}×{}", status.cols, status.rows));
         }
@@ -12069,6 +12222,75 @@ mod tests {
         let call = action.suggested_host_call().expect("host call");
         assert_eq!(call.method, "handle_quick_connect");
         assert_eq!(call.args, vec!["bob@jump".to_owned()]);
+    }
+
+    #[test]
+    fn quick_connect_and_tunnel_host_words_localize_and_keep_raw_in_english() {
+        use crate::view::language::Language;
+        i18n::set_active_language(Language::ZhCn);
+        assert_eq!(
+            quick_connect_error_display("quick connect target is empty"),
+            "快速连接目标不能为空。"
+        );
+        assert_eq!(
+            quick_connect_error_display("invalid quick connect host 'bad host'"),
+            "无效的快速连接主机“bad host”。"
+        );
+        assert_eq!(
+            quick_connect_error_display("invalid quick connect port '99999'"),
+            "无效的快速连接端口“99999”。"
+        );
+        assert_eq!(
+            quick_connect_error_display("upstream refused the connection"),
+            "upstream refused the connection",
+            "unknown Host detail stays verbatim"
+        );
+        assert_eq!(quick_connect_last_used_display("just now"), "刚刚");
+        assert_eq!(quick_connect_last_used_display("1 minute ago"), "1 分钟前");
+        assert_eq!(quick_connect_last_used_display("7 minutes ago"), "7 分钟前");
+        assert_eq!(quick_connect_last_used_display("1 hour ago"), "1 小时前");
+        assert_eq!(quick_connect_last_used_display("2 hours ago"), "2 小时前");
+        assert_eq!(quick_connect_last_used_display("Yesterday"), "昨天");
+        assert_eq!(quick_connect_last_used_display("3 days ago"), "3 天前");
+        assert_eq!(
+            quick_connect_last_used_display("last Tuesday"),
+            "last Tuesday"
+        );
+        assert_eq!(
+            tunnel_row_display_name("local", "Local", "Local :8080", "tunnel-1"),
+            "本地 :8080"
+        );
+        assert_eq!(
+            tunnel_row_display_name("remote", "Remote", "Remote :22", "tunnel-2"),
+            "远端 :22"
+        );
+        assert_eq!(
+            tunnel_row_display_name("dynamic", "Dynamic", "Dynamic :1080", "tunnel-3"),
+            "动态 :1080"
+        );
+        assert_eq!(
+            tunnel_row_display_name("socks", "Socks", "Socks :1080", "tunnel-4"),
+            "Socks :1080"
+        );
+        assert_eq!(
+            tunnel_row_display_name("local", "Local", "", "tunnel-5"),
+            "tunnel-5"
+        );
+
+        i18n::set_active_language(Language::EnUs);
+        assert_eq!(
+            quick_connect_error_display("quick connect target is empty"),
+            "quick connect target is empty"
+        );
+        assert_eq!(
+            quick_connect_last_used_display("3 minutes ago"),
+            "3 minutes ago"
+        );
+        assert_eq!(
+            tunnel_row_display_name("local", "Local", "Local :8080", "tunnel-1"),
+            "Local :8080"
+        );
+        i18n::set_active_language(Language::ZhCn);
     }
 
     /// Non-Submit actions keep their identity, except `ToggleRightDock` when
@@ -12975,6 +13197,7 @@ mod tests {
         let payload = SessionDragPayload {
             session_id: "saved-one".to_owned(),
             label: "One".to_owned(),
+            icon_name: "terminal",
         };
         assert_eq!(payload.session_id, "saved-one");
         let root_action =

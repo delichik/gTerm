@@ -9,7 +9,7 @@
 //! ## Asset paths
 //!
 //! Icons live under the logical `icons/` directory as `icons/<name>.svg`.
-//! The canonical names are the 34 files in `ui/icons/svg/` (see [`ICONS`]).
+//! The canonical names are the 49 files in `ui/icons/svg/` (see [`ICONS`]).
 //! The helpers in [`crate::view::icons`] always spell the full path; a plain
 //! `svg().path("icons/terminal.svg")` also works as long as the app registered
 //! [`Assets`].
@@ -82,6 +82,21 @@ const ICONS: &[(&str, &str, &[u8])] = icon_table![
     "plus",
     "refresh",
     "search",
+    "session-backup",
+    "session-bastion",
+    "session-cloud",
+    "session-container",
+    "session-database",
+    "session-firewall",
+    "session-mail",
+    "session-monitor",
+    "session-network",
+    "session-proxy",
+    "session-server",
+    "session-storage",
+    "session-vpn",
+    "session-web",
+    "session-workstation",
     "settings",
     "shield",
     "sync",
@@ -193,7 +208,7 @@ mod tests {
             );
         }
         assert_eq!(names.len(), ICONS.len(), "icon names must be unique");
-        assert_eq!(ICONS.len(), 34, "ui/icons/svg currently ships 34 icons");
+        assert_eq!(ICONS.len(), 49, "ui/icons/svg currently ships 49 icons");
     }
 
     #[test]

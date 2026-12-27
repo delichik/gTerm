@@ -3,11 +3,11 @@
 > 更新：2026-12-24 09:45（`spike/gpui-poc`；**Stage E / Phase 20 终审 PASS-with-notes / 已签收（verifier-11 task-91，report-stage-e.md；首轮 FAIL 仅 BUG-E1 → 修复后定向复验 PASS，无剩余产品 BUG）**：Tunnels 真 -L/-R/-D、SFTP 16KiB/park/覆盖/RemoteMove-Delete、i18n 424 模板、a11y F6/UIA/Invoke/ListItem、19 原生 D47 工具窗与 D49 UX 返工（Auth full-bleed 580×320、原生 titlebar only、固定无 min/max/resize、模态禁主窗 vs Find/SessionsManager/QuickCommands 无模式、文本右键菜单、160/140ms 动效受 Reduce motion、文案简洁）、Quick Commands 分组/本地终端、Host 快速 -43/Saved auth、theme/font、IME/AltGr/dead key/text_edit 全单行字段、终端三击整行/滚动条/URL、SessionEditor nested discard/login-step/tunnel full-bleed（BUG-E1 修复）；GPUI **15:24:24 / 640,622,024 / `714FD3A5…`**、Host+worker+mcp+fallback **14:13:05**；GPUI 881/0/1、Host full 594/0/0、xtask test/ci 1978/0/2、xtask check/fixture PASS；Stage E dist `BB037870…` 35,705,006 B verify PASS；docs 152 图 = 132 既有 + 20 Stage E；Stage D/C/B/A 已签收）
 > 地位：主壳布局/交互/文案/启用规则的结构规范；视觉 token 与组件样式以 [`gpui-design-language.md`](gpui-design-language.md) 为唯一设计依据。  
 > 事实来源：`crates/yshell-gpui/src/view/{shell.rs,state.rs,menu.rs,theme.rs,icons.rs}`、`main.rs`、`host_worker.rs`、`terminal_frame.rs`；Host 方法表 `crates/yshell-app/src/host/runtime_dispatch.rs`。  
-> 注意：本文描述当前规范与已落地行为；§16 按 Phase 保留当时的增量记录，旧“未做/待补”若已被后续 Phase 实现，以最新 §16.23–§16.24 与 `docs/product/yshell-current-status.md` 为准。**2026-12-26 最新增补见 §20（dock2 / appearance2 / editor2 / SFTP 定稿补记）与 §21（mcp-ui / tray-host），工作树；仅编译，未运行测试/未实机**。
+> 注意：本文描述当前规范与已落地行为；§16 按 Phase 保留当时的增量记录，旧“未做/待补”若已被后续 Phase 实现，以最新 §16.23–§16.24 与 `docs/product/yshell-current-status.md` 为准。**2026-12-26 最新增补见 §20（dock2 / appearance2 / editor2 / SFTP 定稿补记）与 §21（mcp-ui / tray-host）；2026-12-27 实测修复见 §22（folder-inherit / manager-return / PANE 整槽命中 / Settings 内嵌预览 / SFTP 未就绪文案 / terminal-preserve / DPI 实测备注）；均为工作树，仅编译，未运行测试/未实机。会话树层级与横向占用见 §23（按用户要求未编译、未测试、未实机）**。
 > **D50（2026-12-24）**：当前版本 GPUI-only；Slint 源码暂留磁盘但已移出编译/发布/启动链（无 feature 开关），无 Slint fallback。D50 后尚未重建新 final/dist、未 verifier 复验；Stage F final 仍为 identity-3。
 > **2026-12-24 晚（已过编译/静态检查；未测试/未实机）**：工具窗 full-bleed/固定尺寸、菜单纯透明度动效、行级操作进右键菜单、Sessions dock 只留树、选区统计 chip、SFTP 本地目录开关/默认下载目录/拖入接线等改动在工作树中；**已通过 `cargo check`/`cargo fmt --check`/`cargo clippy -D warnings`（仅编译/静态检查，未运行任何测试）；未提交、未实机验证、未截图验收**，详见 §17。
 > **2026-12-25 工作树（仅编译，未运行测试/未实机/未截图）**：状态栏移除左下 Host 操作说明、dock 左右/底边拖拽调尺寸、工具窗内容适配尺寸与 DPI/最大化防御、Saved Sessions 会话拖到文件夹、SFTP 跟随终端 cwd、SFTP 底栏常驻提示移除、SFTP 文件表列宽拖动/横向滚动/字号图标、`session-moved` 本地化、菜单栏移除左侧品牌图标；详见 §18 与 status §2.9。**editor-ux**：Session Editor 的 Username 移入 Authentication、新建文件夹改用 Folder Editor 新建模式，详见 §19 与 status §2.10。
-> **2026-12-26 工作树（仅编译，未运行测试/未实机/未截图）**：Dock 配对槽位比例分屏与三条内部分隔条、六个 resize 手柄统一 120ms opacity 淡入淡出、PANE 拖拽整槽落点预览、Pane 头部关闭 × 重做、Top 菜单标题锚点统一、Saved Sessions 会话行只显示图标+名字、原生标题栏明暗跟随应用主题、Settings 字体下拉与统一 segmented pill、三处预览固定默认字体/16px、预览字体与 Session/Folder Editor 配置风格/页级 Inherit/下拉选择器/Appearance 预览；详见 §20 与 status §2.11；SFTP 面板滚动条/折叠栏/菜单锚点等定稿补记见 §20.13。**2026-12-26 晚**：MCP 控制授权/接管 UI、Host Windows 托盘与常驻开关见 §21 与 status §2.12。
+> **2026-12-26 工作树（仅编译，未运行测试/未实机/未截图）**：Dock 配对槽位比例分屏与三条内部分隔条、六个 resize 手柄统一 120ms opacity 淡入淡出、PANE 拖拽整槽落点预览、Pane 头部关闭 × 重做、Top 菜单标题锚点统一、Saved Sessions 会话行只显示图标+名字、原生标题栏明暗跟随应用主题、Settings 字体下拉与统一 segmented pill、三处预览固定默认字体/16px、预览字体与 Session/Folder Editor 配置风格/页级 Inherit/下拉选择器/Appearance 预览；详见 §20 与 status §2.11；SFTP 面板滚动条/折叠栏/菜单锚点等定稿补记见 §20.13。**2026-12-26 晚**：MCP 控制授权/接管 UI、Host Windows 托盘与常驻开关见 §21 与 status §2.12。**2026-12-27 实测修复**：Folder Editor 页级 Custom 标记（`explicit_sections`）、Sessions Manager 新建文件夹返回并定位、PANE 整槽拖放命中、Settings Appearance 内嵌 126px 预览、SFTP 未就绪 footer 单句、断线未关闭标签保留终端屏幕、DPI 96/100% 实测备注（暂不动尺寸）见 §22 与 status §2.13。**2026-12-27 追加（仅编译，未运行测试/未实机）**：分屏/调宽手柄命中带加宽与示意线弱化、GPUI 中文本地化补漏、状态栏终端数据流动 ↑/↓ 指示器（dataflow）见 §22.9–§22.11、§9 与 status §2.13/§2.14。
 
 ---
 
@@ -31,7 +31,7 @@
 
 - 原生标题栏：不自绘 caption、无拖拽条、无 Mica（D43）。窗口标题 `gTerm`；窗口内不重复窗口标题，仅在菜单栏右侧显示 `gTerm <version>`。
 - **标签条归属 workspace 列（2026-12-19 用户纠正）**：标签条位于全宽菜单栏下方，但**只占中间 workspace 列**；它不横跨左右 Dock，不侵占 PANE 区域。左右 Dock 从菜单栏下方通高到状态栏；底部 Dock 仍夹在 workspace 下方。标签条由当前 pane leaf 渲染（分屏后每个 leaf 各自拥有标签条）。旧实现把标签条放在 `body` 之前整窗横贯，已修正。
-- 布局数据来自 Host 投影的 `layout`（左右/底 dock 面板列表与可见性）与本地 `ShellState`（`left_dock_width` / `right_dock_width` / `bottom_dock_height` 等）；视图不自己造 dock 行或面板。左 dock 右缘、右 dock 左缘、底部 dock 上缘可拖动调宽/高：拖动中走 Host `panel_width_preview`，松开 `panel_width_commit` 持久化，Esc 还原起始尺寸（§18.2）。**2026-12-26**：同侧配对槽位同时可见时按 Host 投影的 `left_split_ratio` / `right_split_ratio` / `bottom_split_ratio` 上下/左右分，另有 5px 内部可拖分隔条（§20.1）。
+- 布局数据来自 Host 投影的 `layout`（左右/底 dock 面板列表与可见性）与本地 `ShellState`（`left_dock_width` / `right_dock_width` / `bottom_dock_height` 等）；视图不自己造 dock 行或面板。左 dock 右缘、右 dock 左缘、底部 dock 上缘可拖动调宽/高：拖动中走 Host `panel_width_preview`，松开 `panel_width_commit` 持久化，Esc 还原起始尺寸（§18.2）。**2026-12-26**：同侧配对槽位同时可见时按 Host 投影的 `left_split_ratio` / `right_split_ratio` / `bottom_split_ratio` 上下/左右分，另有 11px 透明命中带的内部可拖分隔条（2px 示意线；§20.1）。
 - **D40 工具条**在 body 最左/最右（36px）：左 Sessions/SFTP，右 Tunnels/Quick Commands/Transfers；点击 `TogglePanel` → Host `toggle_panel_visible`；active 由 resolved layout 决定；Focus 模式隐藏工具条与 dock。旧的 `Sessions / Docks / Focus` 标签条开关已移除（Focus 仍在 View 菜单）；`ToggleRightDock` 旧本地行为仅保留兼容。
 - `Docks` 面板：Sessions、Tunnels、**SFTP、Transfers** 均有真实投影内容（Phase 11 SFTP/Transfers：双栏本地/远程/上传下载/冲突/属性/Chmod、真实传输行/逐行与批量动作）；Quick Commands 为真实投影内容（见 §16.21）。打开 SFTP 会触发 Host 真实 SFTP 连接；夹具无 SFTP 子系统时 Host 会把整个 runtime session 置 disconnected（`sftp.rs:1556-1574`），面板显示真实断开态与本地栏，关闭后双击重连恢复。
 - **原生工具窗（D49 + 2026-12-24 晚；2026-12-25 尺寸/定位/DPI 更新见 §18.2）**：所有工具窗（含无模式 Find/SessionsManager/QuickCommands）以 native titlebar 为唯一标题栏，内容 full-bleed（无 scrim/居中圆角卡片/重复内层标题/×）；仅内嵌 in-shell 卡片保留旧样式；工具窗 root 顶部统一 8px 留白。无模式 Find/SessionsManager/QuickCommands 仍为 `WindowKind::Normal`（不抢 owner 主窗），但固定尺寸、不可拉伸/最小化/最大化；尺寸按内容适配（`tool_window.rs` 为准，见 §18.2）。子页/子对话框在 native 窗内 full-bleed 并保留紧凑子页标题（不是第二层标题栏）。详见 §17.1。
@@ -202,7 +202,7 @@
 
 ## 7. Sessions 面板
 
-- 形态（2026-12-24 晚；**2026-12-26 更新会话行**）：只显示树；顶部 `SAVED SESSIONS` 工具栏与底部 `New Folder` 按钮已移除。根行即 Saved Sessions 文件夹（chevron + `folder` SVG 图标，标题本地化），会话行用 `terminal` SVG 图标；按 `depth` 缩进（`6 + 10 × depth`）；`selected` 行 `accent_soft`，hover `hover_bg`；会话行保持单行，**只保留图标 + 会话名**（不再显示 `user@host` connection detail，§20.5；文件夹行仍保留计数徽标）。
+- 形态（2026-12-24 晚；**2026-12-26 更新会话行；2026-12-27 §23 更新层级**）：只显示树；顶部 `SAVED SESSIONS` 工具栏与底部 `New Folder` 按钮已移除。根行即 Saved Sessions 文件夹（chevron + `folder` SVG 图标，标题本地化），会话行用 `terminal` SVG 图标；按 `depth` 缩进（`4 + 8 × depth`）并为每一级祖先画 1px 连续引导线（§23）；`selected` 行 `accent_soft`，hover `hover_bg`；会话行保持单行，**只保留图标 + 会话名**（不再显示 `user@host` connection detail，§20.5；文件夹行仍保留计数徽标）。
 - 树数据：`session_tree_rows` 扁平列表按显示顺序，Host 投影是唯一来源。
 - 交互：单击文件夹 → `toggle_saved_folder(id)`；单击会话 → `select_saved_session_by_id(id)`；双击会话 → `activate_saved_session_tree_node(id)`；未知行类型只读展示。
 - **拖拽（2026-12-25，§18.3）**：会话行可拖到任意文件夹行（含根 Saved Sessions 与折叠文件夹）；拖起显示跟随光标的 pill 预览，目标文件夹行 `accent_soft` 高亮；drop 发 Host `move_saved_session_to_folder([session_id, folder_id])`，不乐观改树。Sessions Manager 同样支持；只支持 session → folder，不支持文件夹拖拽/排序。
@@ -210,7 +210,7 @@
   - 空白（`SessionsRoot`）：New Folder… / New Session… / Refresh / Expand All / Collapse All；Refresh/Expand All/Collapse All 均发真实 Host `UiCall`，不本地改树；
   - 文件夹：New Session Here… / New Folder Here… / Connect All / Rename… / Delete… / Edit Folder Defaults…（`open_folder_editor`）/ Expand All / Collapse All；
   - 会话：Connect / Open in New Tab / Rename… / Duplicate / Update from Active Session / Delete… / Edit…。
-- **新建文件夹（2026-12-25，§19.2）**：空白/根 `New Folder…`、文件夹 `New Folder Here…`（dock 与 Sessions Manager 的 New Folder 入口相同）不再弹只输名字的 TextPrompt，改发 Host `open_new_folder_editor([] / [parent_id])`，打开 Folder Editor 新建模式（名称 + Appearance/Terminal/Logging 三组默认项）；保存校验通过后 Host 创建 `.folder.toml` 并展开父目录；取消不创建。旧 `TextPromptKind::NewFolder` 代码保留但不再由这些入口使用。
+- **新建文件夹（2026-12-25，§19.2）**：空白/根 `New Folder…`、文件夹 `New Folder Here…`（dock 与 Sessions Manager 的 New Folder 入口相同）不再弹只输名字的 TextPrompt，改发 Host `open_new_folder_editor([] / [parent_id])`，打开 Folder Editor 新建模式（名称 + Appearance/Terminal/Logging 三组默认项）；保存校验通过后 Host 创建 `.folder.toml` 并展开父目录；取消不创建。旧 `TextPromptKind::NewFolder` 代码保留但不再由这些入口使用。**2026-12-27（manager-return）**：从 Sessions Manager 的 New Folder / New Folder Here 新建时，保存成功后返回同一个 Sessions Manager，清搜索/展开/选中并滚动定位新文件夹；取消/Esc/X/校验失败只重开管理器；主菜单 New Folder 不触发（§22.2、status §2.13）。
 - 空态：只有单行 `暂无会话数据`（en-US `No session data`），无第二行说明；不放假行。
 - 仍缺：Sessions 树搜索（Sessions Manager 已有搜索与 Connect All）。
 
@@ -244,6 +244,7 @@
 | `SYNC` | `flags.input_sync_active` | `accent_soft` 底、`accent` 文字；`input_sync_target_count > 0` 时附数字 |
 | `● REC` | `flags.logging_active` | `accent_soft` 底、`critical` 文字 |
 | `AI 控制中 — 退出` | `mcp_controlling` | **2026-12-26**：真实按钮 chip（Role Button，accent 边 + `accent_soft` 底，右侧 accent close 图标），点击发 Host `exit_mcp_control`；也是 ChromeStop `StatusMcpExit`（F6 可到）。见 §21.2；未实机 |
+| 数据流动 `↑` `↓` | `terminal_input_activity` / `terminal_output_activity` | **2026-12-27**：始终显示的紧凑只读指示器（`view/dataflow.rs`）：两个 12px 图标并排，`upload` ↑ = 发送输入，`download` ↓ = 接收输出；对应方向在 Host 500ms 保持窗口内有真实非空字节流动时点 `accent`，空闲为 `text_muted` 45% 透明，可同时点亮。只取当前投影窗口活动终端的两个 Host 布尔（500ms 后 Host tick 置脏一次自动变暗；新标签 / Quick Connect / SFTP / 无会话恒暗，不沿用别的 tab）。GPUI 无定时器、无动画，`reduce_motion` 下为同一静态开关；`Role::Status` + 动态 aria_label / hover tooltip（`无数据流动` / `正在发送输入` / `正在接收输出` / `正在发送输入并接收输出`；en-US 为原 msgid）。只读，不新增 ChromeStop / 设置 / 命令 |
 | 尺寸 `C×R` | `cols > 0 && rows > 0` | 文本，不伪造 80×24 |
 | encoding | 非空 | Host 文本 |
 | backend | 非空 | Host 文本（如 `native SSH`） |
@@ -829,6 +830,7 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 
 > 状态：以下对应源码在工作树中（HEAD `fb50bfe`，未提交/未 push）；**只做源码/编译确认，未运行测试、未实机/截图**。只记录 editor-ux 已确认的两项行为。
 > **2026-12-26 注记**：General 之后又加入会话图标与备注；Appearance 改为页面级 Inherit、Authentication 改用 Settings 风格、Appearance 顶部有 Host 预览（§20.10–§20.11）；§19.1 的“General 只含 Folder/Name/Host/Port”与“逐字段继承”为当时描述。
+> **2026-12-27 注记**：从 Sessions Manager 发起的 New Folder / New Folder Here 保存或取消后会返回原 Sessions Manager 并（若创建成功）清搜索/展开/选中/滚动定位新文件夹；主菜单入口与 dock 入口不触发该返回（§22.2）。
 
 ### 19.1 Session Editor：Username 移入 Authentication
 
@@ -857,17 +859,17 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 
 - 数据链：`yshell-config` 的 `LayoutProfile.left_split_ratio`（LeftTop 占比）/ `right_split_ratio`（RightTop 占比）/ `bottom_split_ratio`（BottomLeft 占比）→ Host `runtime/panels.rs::PanelLayoutView` → `runtime/projection.rs::LayoutProjection` → `yshell-gpui-wire::projection::LayoutProjection` → GPUI `terminal_frame.rs::state_from_projection` → `view/state.rs::ShellState`。比例字段在配置/布局模型中原有；本轮补进 `PanelLayoutView` 与投影/wire，并在 GPUI 渲染与拖动中使用。
 - 渲染：左 dock 列的 LeftTop/LeftBottom 同时可见时按 `left_split_ratio` 上下分（LeftTop 占该比例）；右 dock 列 RightTop/RightBottom 同时可见时按 `right_split_ratio` 上下分；底部行 BottomLeft/BottomRight 同时可见时按 `bottom_split_ratio` 左右分（BottomLeft 占比）。同侧只开一个槽位时该 pane 占满整列/整行。默认比例 0.5 / 0.5 / 0.62；Host 与 wire 默认值一致；GPUI 读入时把非有限或 0 回退默认并 clamp 到 0.20..0.80。
-- 三条分隔条（仅同侧双槽同时可见时挂载）：左/右侧上下之间是水平 5px 条（`SplitResizeSide::Left/Right`，`CursorStyle::ResizeRow`）；底部左右之间是垂直 5px 条（`SplitResizeSide::Bottom`，`CursorStyle::ResizeColumn`）。条本身 accent 色，hover 淡入，按下保持全亮，静止透明但保留命中区；带 `Role::Button`、aria label 与 tooltip。
-- 拖动：mouse down 记录起始比例与 GPUI 实测 body 几何；每次移动把窗口指针换算成 body 相对坐标 → 目标比例（clamp 0.20..0.80，扣除 GPUI 5px 分隔条）→ 换算成 Host `panel_split_preview([side, 0, pointer])` 的整数 pointer（仅变化时发；Host 只改内存预览，投影回写比例并实时重渲染）；松手发 `panel_split_commit`；Esc 或左键丢失则把起始比例以 `panel_split_preview` 写回并 `panel_split_commit`。手势与 dock 宽高拖拽、panel drag、workspace splitter 等互斥分流。Host `preview_panel_split_pixels` 对 Left/Right 用 `pointer / (panel_area_height - 4)`，Bottom 用 `(pointer - center_x) / center_w`；`commit_panel_layout` 持久化。
+- 三条内部分隔条（仅同侧双槽同时可见时挂载）：左/右侧上下之间是水平 11px 透明命中带、底部左右之间是垂直 11px 透明命中带（`SPLIT_HANDLE_THICKNESS=11`；`SplitResizeSide::Left/Right` → `CursorStyle::ResizeRow`，`Bottom` → `ResizeColumn`）；命中带内居中画 2px 圆角 accent 线（`RESIZE_HANDLE_LINE_THICKNESS=2.0`），内线在 hover 时 opacity 0.48、拖动 0.8，静止经 `HandleFadeState` 120ms 纯 opacity 淡出（命中带透明但始终可 hover/拖动）；带 `Role::Button`、aria label 与 tooltip（左/右侧“拖动以调整上下窗格高度”，底部“拖动以调整左右窗格宽度”，i18n 词条）。外圈 dock 宽/高拖拽条命中带仍 5px（`DOCK_HANDLE_THICKNESS=5`），示意线同为 2px，hover opacity 0.45 / 拖动 0.8。详见 §22.9。
+- 拖动：mouse down 记录起始比例与 GPUI 实测 body 几何；每次移动把窗口指针换算成 body 相对坐标 → 目标比例（clamp 0.20..0.80，扣除 GPUI 11px 分隔条命中带）→ 换算成 Host `panel_split_preview([side, 0, pointer])` 的整数 pointer（仅变化时发；Host 只改内存预览，投影回写比例并实时重渲染）；松手发 `panel_split_commit`；Esc 或左键丢失则把起始比例以 `panel_split_preview` 写回并 `panel_split_commit`。手势与 dock 宽高拖拽、panel drag、workspace splitter 等互斥分流。Host `preview_panel_split_pixels` 对 Left/Right 用 `pointer / (panel_area_height - 4)`，Bottom 用 `(pointer - center_x) / center_w`；`commit_panel_layout` 持久化。
 - 指针换算的边界：GPUI 按自己实测的 body 尺寸计算比例，再按 Host 默认 `DEFAULT_PANEL_AREA = 1440×794`（`STRIPE_WIDTH=36`、Host 4px 手柄，bottom 另用 Host 投影的 left/right effective width）换算成 Host pointer。**GPUI 当前未调用 Host `panel_area_resized`**（Host 方法存在，但 GPUI 无调用点），Host 端仍按默认 1440×794 计算；窗口/panel area 与默认值不一致时的比例往返**未实机验证**，是已知边界。
-- 手柄淡入淡出（6 个：3 条 dock 宽高拖拽条 + 3 条内部分隔条）：统一 `view/dock_resize.rs::HandleFadeState`（`ResizeHandleKey` 6 项）。hover 淡入为 **120ms 纯 opacity**（实现用 GPUI `ease_out_quint` 的一次性动画）；按下直接置全亮（`press()` → `Visible`，不播放淡入）；离开/松手（未 hover）时淡出。静止 opacity 0 但元素始终挂载、hitbox 保留；拖动中指针离开条也保持可见。`reduce_motion=true` 时不走动画，直接按 hover/pressed 显隐（opacity 1/0 静态）。未挂载的手柄按每次 render 的 mounted 标志清理 hover/fade（`prune_unmounted`）。
+- 手柄淡入淡出（6 个：3 条 dock 宽高拖拽条 + 3 条内部分隔条）：统一 `view/dock_resize.rs::HandleFadeState`（`ResizeHandleKey` 6 项）。hover 淡入为 **120ms 纯 opacity**（实现用 GPUI `ease_out_quint` 的一次性动画）；按下直接置全亮（`press()` → `Visible`，不播放淡入）；离开/松手（未 hover）时淡出。静止 opacity 0 但元素始终挂载、hitbox 保留；拖动中指针离开条也保持可见。`reduce_motion=true` 时不走动画，直接按 hover/pressed 显隐（opacity 1/0 静态）。未挂载的手柄按每次 render 的 mounted 标志清理 hover/fade（`prune_unmounted`）。**2026-12-27 更新**：可见示意线改为 2px 圆角居中内线（分屏 hover opacity 0.48 / 拖动 0.8；外圈调宽/高条 hover 0.45 / 拖动 0.8），透明命中带仍可 hover/拖动。
 - 既有宽高拖拽仍走 `panel_width_preview([side,width])` / `panel_width_commit`（§18.2）；本轮只统一了手柄外观与 fade，Host 仍是尺寸权威（既有 clamp：left 200..420 / right 240..480 / bottom 140..520）。
 
 ### 20.2 拖动 PANE 的落点预览改为目标槽完整矩形
 
-- 唯一拖源不变：仍是工具条 28×28 显隐按钮（`view/panel_drag.rs`）；拖起后 `visibility_drop_target` 仍只按 28×28 按钮命中。
-- 悬停有效目标时，除原有 28×28 accent 描边（`panel-drag-target-frame`）与跟随指针的浮动 chip（`panel-drag-chip`）外，新增 `panel-drag-slot-preview`：按 `slot_preview_rect(state, body_width, body_height, target.slot)` 画目标 `DockSlot` 的**完整矩形**，`theme.accent.opacity(0.14)` 填充 + 2px accent 边框，`rounded_md`。overlay 纯绘制、无 hitbox。
-- 目标槽矩形与实际渲染同源：stripe 36；左列宽 `max(状态宽度,160)`、右列 `max(…,180)`、bottom `max(…,120)`；已显示一侧的 5px dock 手柄计入；同侧已存在可见 sibling 时显示该 sibling 布局下目标槽应得的一半（左/右 Top 按 split ratio、BottomLeft 按 ratio，均扣除 5px 分隔条），否则显示整列/整行。隐藏/未开启的 dock 仍按持久布局宽度与当前可见侧列计算“开启后会占”的矩形（不是不画）。焦点模式下无目标（不预览）。
+- 唯一拖源不变：仍是工具条 28×28 显隐按钮（`view/panel_drag.rs`）。**2026-12-27 更新**：`visibility_drop_target` 先优先精确 28×28 按钮/空槽占位（与旧一致），否则接受指针落在任意非源槽的 `slot_preview_rect` 整槽预览区域（整槽既是提示也是落点）；多个 preview 重叠时取面积更小/更具体的槽（如可见 Top 预览整列、隐藏 Bottom 预览下半时，下半命中隐藏 Bottom、上半命中 Top），面积相等（两侧都隐藏）取 canonical 工具条按钮最近的槽；源槽永不命中；返回 target 仍带 slot 与最近 canonical 按钮。详见 §22.3。
+- 悬停有效目标时，除原有 28×28 accent 描边（`panel-drag-target-frame`）与跟随指针的浮动 chip（`panel-drag-chip`）外，新增 `panel-drag-slot-preview`：按 `slot_preview_rect(state, body_width, body_height, target.slot)` 画目标 `DockSlot` 的**完整矩形**，`theme.accent.opacity(0.14)` 填充 + 2px accent 边框，`rounded_md`。**2026-12-27**：`panel-drag-target-frame` 只在指针确实落在返回 target 的 28×28 按钮内（`target.contains(rel_x, rel_y)`）时绘制，整槽其他位置只画整槽预览；overlay 纯绘制、无 hitbox。
+- 目标槽矩形与实际渲染同源：stripe 36；左列宽 `max(状态宽度,160)`、右列 `max(…,180)`、bottom `max(…,120)`；已显示一侧的 5px dock 手柄计入；同侧已存在可见 sibling 时显示该 sibling 布局下目标槽应得的一半（左/右 Top 按 split ratio、BottomLeft 按 ratio，均扣除 11px 分隔条命中带），否则显示整列/整行。隐藏/未开启的 dock 仍按持久布局宽度与当前可见侧列计算“开启后会占”的矩形（不是不画）。焦点模式下无目标（不预览）。
 - Esc 取消 / 无效释放仍是原有逻辑（无 Host 改槽、原反馈保留）；释放到有效目标仍发 `panel_action([source_panel_id, "move-<slot>"])`，不乐观改槽。
 
 ### 20.3 Pane 头部关闭 × 改为 `pane_close_button`
@@ -908,15 +910,16 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 ### 20.9 预览字体统一固定为默认字体与 16px
 
 - Host `crates/yshell-app/src/runtime/theme.rs::preview_terminal_font()`：用 `OnceLock<FontSelection>` 缓存 `resolve_font(&TerminalProfile::default()).0`，字号用 `resolve_font_size(None)`；默认字体为 bundled DejaVu Sans Mono、不解析用户/草稿自定义字体或 fallback 路径；默认字号为 `yshell-terminal/src/render.rs::DEFAULT_FONT_SIZE = 16.0`（不是 13）。因此预览的字体/字号不随 Settings 的字体/字号草稿、Session Editor 草稿或用户配置变化。
-- 三处预览帧都调用它：Settings Appearance（`settings_appearance_preview_frame`）、Session Editor Appearance（`session_editor_preview_frame`）、Theme Manager（`theme_manager_preview_frame`）。调色板仍按各自来源实时（Settings/Theme Manager 各自 draft，Session Editor 编辑草稿解析后的配色）；真实终端的字体/字号与渲染不变。三处预览渲染器/DPR/区域尺寸的既有行为保持（Session Editor 预览区见 §20.11）。
+- 三处预览帧都调用它：Settings Appearance（`settings_appearance_preview_frame`）、Session Editor Appearance（`session_editor_preview_frame`）、Theme Manager（`theme_manager_preview_frame`）。调色板仍按各自来源实时（Settings/Theme Manager 各自 draft，Session Editor 编辑草稿解析后的配色）；真实终端的字体/字号与渲染不变。三处预览渲染器/DPR/区域尺寸的既有行为保持（Session Editor 预览区见 §20.11）。**2026-12-27 更新**：Settings Appearance 页现在实际内嵌显示 126px 的 `settings-appearance-preview` 预览框（§22.4），三处预览（Settings / Session Editor / Theme Manager）都已显示。
 
 ### 20.10 Session / Folder Editor：共享 Settings 风格 + 页级 Inherit + 选择器
 
 - 新共享 `crates/yshell-gpui/src/view/settings_style.rs`：`group` / `divider` / `switch_control` / `label_column` / `toggle_row` / `choice_track` / `choice_row` / `choice_column_row` / `step_button` / `stepper_row` / `input_row`，镜像 Settings 的配置行/分段 pill/toggle/input/stepper 视觉；Session Editor 与 Folder Editor 都使用。旧的逐字段 radio dots / Inherit-Explicit-Reset 分段不再渲染。
-- Session Editor：General 字段为 Folder（只读，有则显示）/ Name / Host / Port / 会话图标（Icon：Host 4 个预设的 segmented track + 自定义文本）/ Notes 备注；焦点顺序 Name → Host → Port → IconCustom（仅 icon_index==3 预设时）→ Notes。Authentication 用 Settings 风格重排：继承条 → Username → Auth method segmented → 当前方法字段（Password / Private key 竖向 segmented pill 列表 + Passphrase / SSH agent 说明 / Keyboard-interactive 等）；登录脚本的 tokens、Tunnel 的 enabled 用开关（`settings_style::switch_control` 内联开关；页面继承开关行用 `toggle_row`）；只读/密码掩码/校验/保存调用不变。Appearance / Terminal 的值为左 label+描述、右控件；ThemeText 只在 Appearance 且非 Inherit 进入焦点；Proxy 列表用右侧竖向 segmented pill（No Proxy + Host 托管代理）。
+- Session Editor：General 字段为 Folder（只读，有则显示）/ Name / Host / Port / 会话图标（**2026-12-27 起：16 个内置图标网格 + 独立 Custom image 入口，见 §24**）/ Notes 备注；焦点顺序 Name → Host → Port → IconCustom（仅 icon_index==3 自定义图片时）→ Notes。Authentication 用 Settings 风格重排：继承条 → Username → Auth method segmented → 当前方法字段（Password / Private key 竖向 segmented pill 列表 + Passphrase / SSH agent 说明 / Keyboard-interactive 等）；登录脚本的 tokens、Tunnel 的 enabled 用开关（`settings_style::switch_control` 内联开关；页面继承开关行用 `toggle_row`）；只读/密码掩码/校验/保存调用不变。Appearance / Terminal 的值为左 label+描述、右控件；ThemeText 只在 Appearance 且非 Inherit 进入焦点；Proxy 列表用右侧竖向 segmented pill（No Proxy + Host 托管代理）。
 - Session Editor Appearance 改为**页面级 Inherit**：投影 `editor_inherit_terminal_style`（GPUI `SessionEditorView.inherit_terminal_style`）。整页 Inherit ↔ Custom：Inherit 时整页值行置灰只读、Appearance 字段不进焦点；切 Custom 时 Host 把整页所有字段设为显式，初值取当前有效继承值（`set_all_explicit`）；编辑任意字段/选项自动把整页转为 Custom；切回 Inherit 调 `reset_all_editor_theme`（全部回父级）。旧逐字段 `editor_theme_field_action` / `update_editor_theme_field` API 保留兼容（Host 在显式标志清空时把页面 Inherit 打开）。GPUI 删除逐字段 Inherit/Explicit pill。保存仍按显式标志写 `session.terminal`。
 - Folder Editor：Host `FolderEditorState` 新增 `inherit_appearance` / `inherit_terminal` / `inherit_logging`，Host 方法 `set_folder_editor_inherit([section, inherit])`（`section` = `appearance` / `terminal` / `logging`）；`AppProjection` / wire `ShellProjection` 新增 3 个 bool，GPUI `FolderEditorView` 读入。每页一个继承开关行（Settings `toggle_row`），行内没有 Inherit/Explicit/Reset 分段；Inherit 时值行只读（展示 Host 有效值与来源；**行仍可被 Tab 聚焦显示 focus ring，但编辑/选择被忽略**——与 Session Editor Appearance 的“字段不入焦点”不同）；Custom 时可编辑，编辑/选择任意字段自动把该页所有字段显式；保存仍按显式标志推导 `folder.terminal` / `folder.logging` override。新建模式 / 保存 / 取消 / 错误 / 旧逐字段 API 兼容保留。
-- 兼容边界：Folder Editor 旧 schema 没有 per-section explicit 标记；保存后重开时按“值是否等于父级解析值”推断——**Custom 但值等于父级**的页重开会显示为 Inherit；**Custom Appearance + Inherit Terminal** 保存时 `folder_editor_draft_overrides` 会因 Appearance 显式而把整个 `TerminalProfile`（含 parent 的 scrollback 值）物化进 `folder.terminal`，值不变但无法区分“显式等于继承”。要严格保持需后续在 `FolderProfile` 增加标记；当前未做。
+- 页级 Custom 标记（**2026-12-27，folder-inherit**）：`FolderExplicitSections { appearance, terminal, logging }`（`yshell-config` 公开并 re-export）与 `FolderProfile.explicit_sections`；`.folder.toml` 的 `FolderMetaFile` 同名字段读写；`#[serde(default, skip_serializing_if = "FolderExplicitSections::is_default")]`。`open_folder_editor`：stored marker=true 时强制该页所有 draft fields explicit（值等于父级也保持 Custom）；false 沿用旧值差推断。`save_folder_editor` / `save_new_folder_editor` 校验成功后写 `!inherit_*`；Reset/逐字段回 inherit 使页开关回 Inherit，保存时 marker 写 false 保持旧行为；Appearance 页 Custom 不会把 Terminal/Logging marker 标 true；继承解析/生效值逻辑未改。旧文件缺字段读全 false，默认不写 `[explicit_sections]`，有 Custom 才写表。详见 §22.1。
+- 兼容语义：旧配置（无 marker）仍按值差推断（“Custom 但值等于父级”仍读成 Inherit）；`folder_editor_draft_overrides` 在 Custom Appearance + Inherit Terminal 时仍会把父级 scrollback 值物化进 `folder.terminal`，但新保存的 marker 让重开按页保留 Inherit/Custom，不再只靠值区分；严格保持旧数据需重新保存为带 marker 的配置。
 - 选择器：Session Editor Appearance 的 Color scheme / Font family 改宽下拉（当前值 + chevron；`Role::Button`；点击 / Enter / Space 打开），浮层 `anchored + deferred` 窗口坐标、`context_menu_origin` 夹取；宽 320px、行高 30px、最多可见 8 行并滚动、hover 高亮、当前项 `accent_soft` + `SEMIBOLD` + 勾选；字体 picker 顶部带搜索框（忽略大小写过滤 Host 选项，空结果提示）；↑/↓ 移动、Enter 选择高亮、Esc 关闭、外部点击关闭（独立 scrim）。选择只发 Host `select_editor_scheme_index([i])` / `select_editor_font_index([i])`，不乐观改选中值，等 Host 投影。离开 Appearance、切回 Inherit、保存 pending、打开 login-step / tunnel 子对话框、discard 层或关闭编辑器时自动收起。纯函数/状态 `EditorThemePicker`、`picker_searchable`、`picker_filtered_options`、`picker_initial_highlight` 在 `session_editor.rs`。Folder Editor 的 scheme/font 用同规则的 `FolderThemePicker`（`folder_editor.rs`，宽 320 / 行 30 / 最多 8 行滚动 / 字体搜索 / `context_menu_origin` / 仅 Host 选择调用）；Log format 等短选项用 Settings 风格 segmented pill（`choice_track`），无 radio dots。
 
 ### 20.11 Session Editor Appearance 预览
@@ -941,6 +944,7 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 - **折叠本地栏**：Host 投影 `local_collapsed=true` 时，非 stacked 布局在左侧显示 `SFTP_COLLAPSED_RAIL_WIDTH=36px` 的整高 icon-only 轨：只有 `chevron-right`（14px），不显示文字；整条是 `Role::Button` 可点，hover `theme.hover_bg`，aria/tooltip 为“展开本地文件面板”，点击发 `toggle_local_collapsed([])`。Stacked 布局在顶部显示 30px 行：chevron + 单行 `whitespace_nowrap`/`truncate` 的“本地文件”（`Local files`），整行可点；展开后改由 pane header 的 collapse 按钮折叠。代码见 `collapsed_local_column`。
 - **右键菜单锚点**：dock 行/空白菜单的 `anchor_x/anchor_y` 直接取 `MouseDownEvent::position` 的窗口坐标（不是局部/行坐标），viewport 为 `window.viewport_size()`；`sftp_row_menu_origin` 调共享 `context_menu_origin((x,y), (220, h), viewport)`，8px 边距内夹取。菜单宽 `SFTP_ROW_MENU_WIDTH=220`；高度估算 `sftp_row_menu_height`：卡片 padding 8、每项 26、项间另 2、带 `separator_before` 的项 +7（分隔线高度及其上下间距），避免贴近底边时把卡片挂出/错误翻转。菜单仍 deferred+anchored、纯 opacity 淡入/淡出 ghost、Esc/外点关闭、先关菜单再执行动作。
 - 常量/单测：`SFTP_SCROLLBAR_HEIGHT=10`、`SFTP_SCROLLBAR_THICKNESS=6`、`SFTP_SCROLLBAR_INSET=4`、`SFTP_SCROLLBAR_MIN_THUMB=28`、`SFTP_COLLAPSED_RAIL_WIDTH=36`、`SFTP_ROW_MENU_WIDTH=220`。源码内有新增单测（滚动条 thumb/hit 几何、折叠栏、菜单高度/原点、结构守卫等），**本轮未运行**；仅编译、未实机。
+- **2026-12-27**：SFTP 未就绪 footer 文案改为单句（不重复拼接 upload hint），见 §22.5。
 
 ---
 
@@ -984,3 +988,152 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 ### 21.5 未验证 / 边界
 
 - 本轮（mcp-ui、tray-host、sftp3）仅编译，未运行任何测试（含新增 Host/config/tray bridge/projection/settings/sftp 单测）、未实机/截图、未 commit。Windows 托盘尚未在真实桌面验证；无 TaskbarCreated 重注册；无开机自启、无多实例托盘管理；托盘菜单中文硬编码；MCP consent 仅主窗、不弹独立 OS 窗，未实机；`tools/list` 静态 17 工具描述不需 consent，只读 `tools/call` 不需控制，写入/输出/截图等需先获控制（按 Host `mcp_require_control`；排查结论，未实机）；v1 仍只要求 Windows；`mcp_view/control/auto-approve` 默认 false。
+
+---
+
+## 22. 2026-12-27 实测修复（folder-inherit / manager-return / PANE 整槽命中 / Settings 内嵌预览 / SFTP 未就绪文案 / terminal-preserve / DPI 实测备注 / 手柄命中 / 本地化补漏 / dataflow）
+
+> 状态：工作树未提交（HEAD `587a342` + 未提交改动）；**本轮改动仍仅编译、未运行测试、未实机/截图**（按用户只编译不跑测试；lead 正在跑全量 fmt/check/clippy）。以下为源码核对记录，不代表已验收。此前 §20.10 的“没有 per-section explicit 标记/按值反推会丢 Custom”已由 §22.1 修复；§20.2 的“落点命中仍仅 28×28 按钮”已由 §22.3 更新；§20.9 的 Settings 预览现在实际显示（§22.4）。
+
+### 22.1 Folder Editor 页级 Custom 标记（folder-inherit）
+
+- `FolderExplicitSections { appearance, terminal, logging }`（`crates/yshell-config/src/schema.rs` 公开，`lib.rs` re-export）；`FolderProfile.explicit_sections` 字段带 `#[serde(default, skip_serializing_if = "FolderExplicitSections::is_default")]`；`.folder.toml` 的 `FolderMetaFile` 同名字段读写（`sessions.rs`）。旧 `.folder.toml` 无该字段读为全 false；全 false（Inherit）时不写 `[explicit_sections]`，有 Custom 才写该表。
+- `open_folder_editor`（`runtime/folder_editor.rs`）：stored marker 为 true 时强制该页所有 draft fields `explicit=true`（即使值等于父级，页开关显示 Custom）；`appearance` 覆盖 color_scheme/font_family/font_size/backup_font，`terminal` 覆盖 scrollback_lines/max_cells，`logging` 覆盖 enabled/format/directory；marker=false 仍沿用旧值差推断（own == parent → inherit，own != parent → explicit）。
+- `save_folder_editor` / `save_new_folder_editor` 校验成功后把 marker 设为 `!inherit_*`（`folder_editor_explicit_sections()`）；`reset_all_folder_editor` 与逐字段回 Inherit（`SetInherit`/`Reset`）使页开关回 Inherit，保存时 marker 写 false 保持旧行为；Appearance 页 Custom 不会把 Terminal/Logging marker 标 true；继承解析/生效值逻辑未改。
+- 兼容语义：`folder_editor_draft_overrides` 仍会因 Appearance 显式而把整个 `TerminalProfile`（含 parent 的 scrollback 值）物化进 `folder.terminal`（Custom Appearance + Inherit Terminal 时值仍写入 terminal override），但 marker 让重开时仍显示该页 Inherit，不再靠值区分；旧配置（无 marker）仍按值差推断，“Custom 但值等于父级”仍读成 Inherit，新保存不受此限。
+- 测试：5 个新 Host 单测（`runtime/tests/theme.rs` 的 new/edit/logging-equal/legacy-compat/reset）只写未跑。
+
+### 22.2 Sessions Manager 新建文件夹返回并定位（manager-return）
+
+- 仅来自 SessionsManager tool window 的 `NewFolder` / `NewFolderIn`（顶部、空白菜单、文件夹右键 New Folder Here）在 `handle_tool_action` 经 `arm_folder_manager_return` 设置 `SharedUi.pending_folder_manager_return`（`PendingFolderManagerReturn { owner, parent_id, before_folder_ids, phase, phase_since, sent_at }`）；主菜单 New Folder 不触发；owner 主窗 `remove_main_window` / `handle_gpui_window_closed` 清 pending；同一时刻只有一个 pending，新 action 替换旧的。
+- 纯函数 `advance_pending_folder_manager_return` + pump 每 tick 的 `advance_folder_manager_return`：`AwaitingEditor` 等 `folder_editor_visible && folder_editor_is_new`（已有编辑模式不误认），`open_new_folder_editor:` error 清 pending 立即重开，6s（`FOLDER_RETURN_EDITOR_OPEN_TIMEOUT`）超时清 pending 重开；`EditorOpen` 等 `folder_editor_visible=false`，若 `folder_editor_status_kind_text=="folder-defaults-created"` 取 `folder_editor_status_param_1_text` 为新名字，否则（取消/Esc/X/校验失败草稿取消）只重开管理器、不动搜索/选择；搜索为空且能立即用 `locate_created_folder` 定位时直接 `select_saved_session_by_id`/已选中则重开，否则需要时发 Host `update_session_search([])` + `expand_all_saved_folders([])` 进入 `LocatingCreated` 等待投影，再 `SelectFolder` 等 owner 投影搜索空、editor 关且新 folder 行 `selected`；`ReopenManager` 只发一次 `open_tool_window(SessionsManager)`。
+- `locate_created_folder(tree, created_name, parent_id, before_folder_ids)`（`view/sessions_manager.rs`）按父级、Host 验证名与 id 不在 before 的唯一新增文件夹匹配，不选已有/歧义行；`LocatingCreated`/`SelectingCreated` 阶段各 4s（`FOLDER_RETURN_FINISH_TIMEOUT`）兜底重开 manager，但可能尚未选中新行且 Host 往返未必完成。
+- 管理器初始游标/滚动：`open_seeded` 以 `initial_cursor(tree)`（优先 Host selected）初始 cursor，`SessionsManagerScrollState.queue_reveal` 只对 selected 行排队；行出现在可见树时 `reveal_pending` 调一次 `handle.scroll_to_item(index)`，普通打开无 Host selection 不强制滚动；若 manager 已被手动重开，`sessions_manager_focus_selected_row` 将本地 cursor 移到 Host selected 行并 queue reveal；`open_tool_window` 对已有窗口只 activate。`build_tool_window` 初始投影优先 owner `cached_projections`，缺失再回退 latest。未改 wire/Host close 协议。
+- 测试：`main.rs` 9 个状态机/armed/error/timeout 测试与 `sessions_manager.rs` 8 个 locate/cursor/reveal/clear 等辅助测试只写未跑。
+
+### 22.3 PANE 整槽拖放命中（lead）
+
+- 拖源不变（工具条 28×28 显隐按钮）。`visibility_drop_target`：先精确命中 28×28 按钮/空槽占位（与旧一致）；否则接受指针落在任意非源槽的 `slot_preview_rect` 整槽预览区域（整槽现在同时是提示与落点，不再“仅提示”）；多个 preview 重叠取面积更小/更具体的槽（例如可见 Top 预览整列、隐藏 Bottom 预览下半时，下半命中隐藏 Bottom、上半命中 Top）；面积相等（两侧都隐藏）取 canonical 工具条按钮最近的槽；源槽永不命中；返回 target 仍带 slot 与最近 canonical 按钮。
+- `panel_drag_overlay` 整槽 `accent` 0.14 填充 + 2px 边框保持；`panel-drag-target-frame` 的 28×28 描边只在 `target.contains(rel_x, rel_y)`（指针确实落在返回 target 的按钮内）时绘制，整槽其他位置只画整槽预览；chip、hover fade、Esc/失败释放弃权不变；overlay 纯绘制、无 hitbox。
+- 测试 `drop_hit_testing_is_button_sized_not_positional_bands` 改名 `drop_hit_testing_accepts_the_whole_slot_preview_and_keeps_button_hits`，覆盖整槽/重叠/都隐藏/源槽/外部 miss；只写未跑。
+
+### 22.4 Settings → Appearance 内嵌终端预览
+
+- wire `ShellProjection` 新增 `settings_appearance_preview: Option<ThemePreviewFrame>` + `settings_appearance_preview_background: [u8; 3]`（结构体 `#[serde(default)]`，缺字段默认 None / [0,0,0]），来自 Host 已有 `AppProjection.settings_appearance_preview` / `settings_appearance_preview_background`（`settings_appearance_preview_frame()` 在 Appearance 可见时渲染，字体/字号用 §20.9 的固定默认值）；GPUI `SettingsView.preview` / `preview_background` 映射。
+- Appearance 页在 Terminal styles 组（`Manage terminal styles...` 行）下方新增 divider + `Preview` / `预览` 小标题 + 高 126px 的 `settings-appearance-preview` 框（`SETTINGS_APPEARANCE_PREVIEW_HEIGHT=126`）；Host frame 经既有 `theme_manager_dialog::theme_preview_image` RGBA→BGRA 转 `img(...object_fit(ObjectFit::Contain))`，底色 `rgb_color(view.preview_background)`；无 frame 回退底色 + `settings_tr("No preview frame from the host.")`（中文“主机尚未提供预览。”）；不本地绘制示例文本。Settings 控件尺寸未改。三处预览（Settings / Session Editor / Theme Manager）现已都实际显示。
+- wire contract 新增 sample/assert/wrong-type/empty-defaults 覆盖；Settings 映射测试补 preview 字段；只写未跑。
+
+### 22.5 SFTP 未就绪底部单句文案
+
+- `sftp_panel.rs::footer_hint`：`!available && shows_local_directory()` 时不再把“SFTP 未就绪，本地文件仍可使用。”与 upload hint“SFTP未就绪，无法上传。”拼接，改为单句：EN `SFTP is not ready. Local files are still available, but uploads are unavailable.` / ZH `SFTP 未就绪，本地文件仍可使用，但无法上传。`（`sftp_tr` 加该词条）；隐藏本地栏仍用 download hint；listing error 优先不变；测试改为整句断言且“SFTP 未就绪”只出现一次（未跑）。
+
+### 22.6 断线未关闭标签保留终端屏幕（terminal-preserve，用户需求）
+
+- 用户原话：“会话已经断开的tab如果没有关闭，无论重连的是否还是原来那个会话，都不要清空屏幕”。
+- **同会话重连**（`reconnect_active_session`；`reconnect_tab_session` → `reconnect_session_by_key` → `reconnect_active_session`）：不再调 `reset_terminal_view`，改 `SessionRuntime::keep_terminal_screen_for_reattach(reason)`：只重置 `terminal_parser`、清 `reported_cwd`、`frame_id += 1`；`terminal_grid`（内容/光标/回滚缓冲/终端模式）、`viewport_offset`、`selection`、`selection_anchor`、`selection_drag_moved` 保留。`disconnect_shell` 仍只丢 shell + 清 reported_cwd；新 shell 输出接在旧画面上。
+- **异会话复用已断开的旧 Terminal 标签**：`PreservedTerminalScreen { terminal_grid, viewport_offset, selection, selection_anchor, selection_drag_moved }`（只显示状态；不带 parser/日志/连接/SFTP/隧道/MCP 水位）；`SessionRuntime::snapshot_terminal_screen_for_rebind(&self)` 是 **clone 只读快照**（lead 加固：不 move，激活在成功换绑前少数可失败步骤失败时旧 runtime 屏幕不丢）；`restore_terminal_screen(screen)` 把旧 grid 接到新 runtime：以新会话 `terminal_limits` / `wrap_wide_lines` 为准（旧 scrollback 可能按新上限裁剪）、按新 runtime 已按视口 seed 的 PTY 尺寸 resize、清 reported_cwd、用新 parser、对 viewport/selection 做 clamp、bump frame、置 `carried_terminal_screen=true`。
+- 调用点：`adopt_reused_tab_terminal_screen(runtime, reuse_tab_id)` 在 `activate_runtime_session_inner` 配置限额之后、**打开新 shell / poll 首屏输出之前**；`local_terminal::attach_local_runtime` 也在 resize/poll 首屏之前（提前算 `reuse_tab_id`）；`rebind_runtime_tab` 只回收旧会话并原地换绑，不再 capture/restore。覆盖 saved session、Quick Connect、密码/主机密钥重试后激活、本地终端等复用路径；New Tab 首次接入/新开 tab/关闭 tab 不承接；旧 SFTP tab 的隐藏 grid 不承接（旧 Terminal→新 SFTP runtime 仍保留该隐藏快照，SFTP 视图不显示）；`mode_switch::switch_tab_to_terminal` 仅在 `take_carried_terminal_screen()` 为 true 的第一次切回跳过清屏（`cfg(test)` 与 `cfg(not(test))` 两分支都 gate），普通 SFTP→Terminal 仍保持既有清屏。
+- 已知边界：旧 shell 的终端模式（alt screen / bracketed paste / cursor keys 等）会随 grid 保留；新会话 limits/wrap 优先（旧 scrollback 可能按新上限裁剪）；激活失败时旧屏因 clone 快照不丢；`reset_terminal_view` 仍被 `clear_visible_terminal`（Clear Terminal、普通模式切换清屏等）既有清屏路径调用，重连/复用换绑不再调用它。
+- 测试：`reconnecting_clears_the_terminal_view` 改为 `reconnecting_keeps_the_terminal_screen_cursor_and_viewport`；tabs/local/terminal tests 新增多个（异会话保留、首屏接续、New Tab 空白、关闭不携带、旧 SFTP 不承接、Terminal→SFTP→Terminal 一次保留、本地终端承接等）只写未跑。
+
+### 22.7 DPI / 尺寸实测结论（不改代码）
+
+- 用户反馈控件/按钮偏小并问是否未适配系统缩放。lead 实测（2026-12-27）：该机 `GetDpiForWindow(gterm)=96`、注册表 AppliedDPI=96、屏幕 2560×1440 @100%；GPUI 使用 `window.scale_factor()`，终端/预览按 scale 渲染；**不是缩放链路失效，是 100% 下基准紧凑**（tab strip 34、dock header 32、menu item 28、Settings choice 24、正文 13px 等）。用户明确选择“暂不动尺寸”；本轮无尺寸改动；不写成视觉观感已解决；其他缩放倍率/多屏未验证。
+
+### 22.8 仍未验证
+
+- 上述修复仅编译（lead 正在跑全量 fmt/check/clippy），未运行任何测试（含新增 Folder/Session Manager/panel_drag/wire/settings/terminal-preserve 单测）、未实机/截图、未 commit/push；未重建发布物。DPI/尺寸结论来自 lead 单机实测（96 DPI/100%）与用户决定，docs 未复测。
+
+### 22.9 分屏/调宽手柄命中带加宽 + 示意线弱化（lead；用户反馈“右侧上下分屏还是拖不动、示意线太明显”）
+
+- 背景：实测 `587a342` 在 100% DPI 下拖拽逻辑本身正常（精确点在右侧 5px 线中心 y 可写 `right_split_ratio`，偏 1px 就完全落空）；问题为 5px 命中带太窄 + 悬停时 5px 全亮 accent 实线太抢眼。
+- `view/dock_resize.rs`：`SPLIT_HANDLE_THICKNESS` 5→**11px**（三处内部上下/左右分屏的透明命中带）；新增 `RESIZE_HANDLE_LINE_THICKNESS = 2.0`（所有调宽/分屏手柄的可见线厚）；`DOCK_HANDLE_THICKNESS` 仍 **5px**（外圈停靠栏调宽带宽度不变）。split geometry / `ratio_at` / `slot_preview_rect` 的间隔用 11（`view/panel_drag.rs` 预览与拖拽数学同步更新）。
+- `view/shell.rs`：`split_resize_handle` 与 `dock_resize_handle` 的命中元素改为透明 flex 居中容器 + 2px 圆角内线；内线颜色 accent：分屏悬停 opacity 0.48 / 拖动 0.8；外圈调宽悬停 0.45 / 拖动 0.8。`HandleFadeState` 120ms 纯 opacity 淡入淡出 / `reduce_motion` 立即开关保持；透明命中区仍可 hover；cursor `ResizeRow`/`ResizeColumn` 不变；tooltips/aria：split 已有 i18n 词条“拖动以调整上下窗格高度”/“拖动以调整左右窗格宽度”，dock 的 `Drag to resize the dock` / `Drag to resize the bottom dock` 经 `shell_tr` 新增中文“拖动以调整停靠栏宽度”/“拖动以调整底部停靠栏高度”。拖拽流程 Host `panel_split_preview([side,0,pointer])` / `panel_split_commit` / Esc 还原保持。
+- 测试更新：`dock_resize.rs` 常量断言（split 11 / dock 5 / line 2）、分屏中点 735（左边）/687（底边）等按 11 计算；`panel_drag.rs` slot preview 测试按 `SPLIT_HANDLE_THICKNESS` 11 计算；只写未跑。
+
+### 22.10 GPUI 中文本地化补漏（i18n-audit + lead shell 补漏；用户反馈“好多地方没翻译”）
+
+- 审计范围：GPUI view 源码字面量缺失 key 修复前 2→0（审计 34 个 view 文件据 i18n-audit 汇报）；`i18n.rs::EXTRA` 本轮新增一批词条（当前源码计数净增约 37 条，含 dataflow 4 条与 lead shell 补漏；未改协议/模型，en-US 保持原 msgid）。
+- 修复代表：原生 picker 标题/筛选器（私钥文件 / 会话图标 / 字体文件 / 所有文件）；私钥状态 fragment（encrypted unlocked/locked、not encrypted、passphrase stored/provided/missing/not-required 等）；Host 认证/连接失败固定原因（requires interactive authentication、host key confirmation、connection failed 等）；主题/字体/文件错误句子（未知配色方案 ID、font file not found/dir/inside Windows Fonts、数值范围等，新增 `language::localize_theme_field_error` 统一处理 `appearance.*`/`terminal.*`/`logging.*: <message>`）；Host key prompt 正文用投影字段重建中文（Copy Details 内容同样中文）；Host Connect All 实时汇总与固定失败原因本地化；私钥未列状态 kind 回退 `language::localize_status`（覆盖 `private-key-public-copied`、`private-key-dialog-failed` 等 5 kind）；测试结果/部署摘要/移除警告/导入失败前缀；SFTP properties 值 Directory/File/Symlink/Other；Logging Stop 模式 Automatic/Manual/Off（保留英文模型 helper）；Session/Folder Editor 主题字段和 logging format `raw`/`sanitized` 显示；窗口退出确认 Host consequences bullets/note（`window_manager::consequence_bullet_display` / `consequence_note_display`）；工具窗口关闭过渡标题本地化；标签/筛选器等。
+- lead 在 `shell.rs` 补 5 处：分屏空态 `The Host has not sent a terminal snapshot for this pane yet.` → “Host 尚未为此窗格发送终端快照。”（`i18n::EXTRA`）；Quick Connect Host 解析错误中文 helper（invalid host/port 带引号参数映射，未知 error 原文保留）；Quick Connect `last_used` 相对时间中文（刚刚 / 1 分钟前 / N 分钟前 / 1 小时前 / N 小时前 / 昨天 / N 天前，未知原文保留）；Tunnels 行名前缀按 `kind_id` 本地化（本地/远端/动态；无 kind/unknown/id fallback 原样）；Close Tabs 确认的 bullets/note 改用 `window_manager` display helpers；`Dynamic`→“动态”。新增 shell 单测（错误/相对时间/隧道名 zh+en passthrough）只写未跑。
+- 本地化边界（不夸大为“全部 100% 英文清零”）：协议/技术/品牌/用户内容不译（SSH/SFTP/MCP/API/ANSI/UTF-8、算法/指纹、字体名、命令示例、路径/地址/配置键、用户会话/主题名、SSH server 原文）；原始错误详情保留；folder_editor 某些 `folder-defaults-out-of-range` 的 Host 范围参数 `0 and 5000000` / 普通数字错误仍可能显示 raw 英文（既有测试约束）。本轮审计修复高确定性可见缺口并保留 raw detail 边界。
+- 新增/更新本地化测试（只写未跑）约 12 组：i18n audit keys、host key prompt body、private key sentences、connect all summary、settings rejections、logging mode、sftp property kind、folder logging format/font error、window_manager quit consequences、session theme field/lookup errors、shell quick connect/tunnel helper 等。
+
+### 22.11 状态栏当前终端数据流动指示器（dataflow，已实现）
+
+- 需求（用户）：“像 Xshell 看到当前 tab 正在上传输入还是接收输出”。
+- Host `SessionRuntime`：记录 `last_input_activity`（`write_terminal_input` 成功且写入非空字节：键盘/粘贴/输入同步/MCP/登录脚本/本地 PTY；0 字节、写失败、无 shell、VT parser 自动应答不算）/ `last_output_activity`（`poll_shell_output` 收到非空输出字节并进入解析；空轮询不算）；`TERMINAL_ACTIVITY_HOLD=500ms`，`terminal_dataflow_at(now)` 以 `<500ms` 保持窗口返回方向旗标。投影只对当前投影窗口的活动标签为 Terminal 的会话计算（新标签/Quick Connect/SFTP/无会话恒 false，切 tab 不串）。
+- Host `AppProjection` / wire `ShellProjection` / GPUI `StatusInfo` 新增 `terminal_input_activity: bool` / `terminal_output_activity: bool`（wire `#[serde(default)]`，旧 payload 缺省 false）。`poll_all_terminal_outputs_dirty` 每 tick 调 `sync_terminal_activity_dirty`，仅在起亮/到期变化置脏一次（首见窗口键建基线不置脏；持续输出保持亮不再额外投影；空闲只是小 map 比较）；GPUI 无 timer/动画。
+- GPUI 状态栏右侧位置：选区→SYNC→REC→MCP→**数据流 ↑/↓**→C×R/编码/后端（`shell.rs::status_bar`）；`view/dataflow.rs` 新模块：`upload` ↑ / `download` ↓ 现有 SVG 12px、`gap 3px`；活跃方向 `theme.accent` 全亮；空闲 `theme.text_muted` + 容器 opacity 0.45；两向可同时亮；容器 id `status-dataflow`、`Role::Status`、aria + tooltip（中文：无数据流动 / 正在发送输入 / 正在接收输出 / 正在发送输入并接收输出；en 原 msgid），无新增 ChromeStop（只读信息，不进 F6）；`reduce_motion` 下同一静态帧（Host 500ms 保持是状态窗口不是视觉过渡）；New Tab/Quick Connect/SFTP/无活动双暗。main-shell §9 与设计语言 §5.4/§17 已同步。
+- Host/wire/GPUI 测试只写未跑：Host IO 字节/衰减/0字节/切 tab、tick 起亮/静默/到期（`session_runtime.rs` + `runtime/tests/terminal.rs`）、wire decode/roundtrip/wrong type/empty defaults（`terminal_dataflow_activity_fields_decode_and_roundtrip`）、terminal_frame 映射（`projection_maps_terminal_dataflow_flags_to_status_with_idle_defaults`）、`view/dataflow.rs` 4 单测（四状态 en/zh、方向点亮、accent/muted、图标资源）。
+
+> 本节 22.9–22.11 与 §22.1–§22.8 同属 2026-12-27 工作树改动：**仅编译、未运行测试/未实机/未 commit**（lead 正在跑全量 fmt/check/clippy）；22.9–22.11 的新增单测只写未跑。状态见 status §2.13/§2.15。
+
+---
+
+## 23. 2026-12-27 会话树层级与横向占用
+
+> 状态：用户要求本轮**禁止编译、禁止测试**，以下只记录源码与设计改动；未编译、未运行任何测试、未实机/未截图、未提交。不写成已交付或已验收。
+
+### 23.1 统一规则
+
+- Sessions dock 与 Sessions Manager 的保存会话树共用 `view/session_tree.rs`：内容起点为 `4 + 8 × depth`（原 dock `6 + 10 × depth`、Manager `8 + 16 × depth`），每加深一级只增加 8px。dock 树容器左右内边距从 8 收到 6px；Manager 列表内边距保持 4px。会话行仍只保留图标 + 名字。
+- 对 `depth > 0` 的行，每一级祖先在行内 `left = 9 + 8 × level` 画一条贯穿整行的 1px 竖线（对齐父级 chevron 的缩进栏）；颜色为 `text_muted` 32% 透明度（不新增颜色 token）。树行之间不再留纵向 gap，竖线在相邻行之间连续；选中、hover、焦点、拖放反馈与重命名不改变。
+- Manager 文件夹行的折叠/展开标记从 Unicode `▾/▸` 改为 `chevron-down`/`chevron-right` SVG（12px），与 dock 一致；文件夹行、会话行与未知只读行都使用同一套缩进和引导线。
+- 不新增 Host 状态、不改变交互/右键/拖拽/Host 调用与行顺序；仅调整视觉层级与横向占用。
+
+### 23.2 实现位置与未验证
+
+- 共享：`crates/yshell-gpui/src/view/session_tree.rs`（缩进、引导线、颜色）；`view/mod.rs` 声明模块。
+- 两处调用：`view/shell.rs::sessions_body`（dock）与 `view/sessions_manager.rs` 的树列表（Manager）；引导线只覆盖祖先层级，根行不画。
+- 按要求本轮不运行编译、fmt/check/clippy 或任何测试；未实机验证，未截图。上述规则仅源码落地，后续需按项目规则补编译、测试与实机截图验收。
+
+---
+
+## 24. 2026-12-27 内置会话图标族与选择器
+
+> 状态：本轮按用户要求**禁止编译、禁止测试**；以下只记录源码与设计改动，未编译、未运行任何测试、未实机/未截图、未提交，不写成已交付或已验收。
+
+### 24.1 图标族（16 个内置选项）
+
+- 新增 15 个 `ui/icons/svg/session-*.svg`，默认项继续使用已有 `terminal`，合计 **16 个内置选项**；加上已有图标，嵌入资产总数为 **49**。全部保持 20×20 viewBox、1.5px 圆头/圆角描边、单色白墨 alpha mask、无 `<text>`，与现有 v2 chrome 图标同一画法。
+
+| 索引 | 持久化 id | GPUI 资产 | 标签 (en → zh) |
+|---|---|---|---|
+| 0 | `terminal`（空值也为默认） | `terminal` | Default → 默认 |
+| 1 | `server` | `session-server` | Server → 服务器 |
+| 2 | `database` | `session-database` | Database → 数据库 |
+| 4 | `cloud` | `session-cloud` | Cloud → 云 |
+| 5 | `container` | `session-container` | Container → 容器 |
+| 6 | `network` | `session-network` | Network → 网络 |
+| 7 | `firewall` | `session-firewall` | Firewall → 防火墙 |
+| 8 | `storage` | `session-storage` | Storage → 存储 |
+| 9 | `backup` | `session-backup` | Backup → 备份 |
+| 10 | `monitor` | `session-monitor` | Monitor → 监控 |
+| 11 | `proxy` | `session-proxy` | Proxy → 代理 |
+| 12 | `bastion` | `session-bastion` | Bastion → 堡垒机 |
+| 13 | `workstation` | `session-workstation` | Workstation → 工作站 |
+| 14 | `web` | `session-web` | Web → Web |
+| 15 | `mail` | `session-mail` | Mail → 邮件 |
+| 16 | `vpn` | `session-vpn` | VPN → VPN |
+| 3 | 自定义图片路径 | 选择器/树/标签回退 `link` | Custom image → 自定义图片 |
+
+- 语义：服务器为双盘位机架；数据库为圆柱叠层；容器为等轴立方体；网络为三节点互连；防火墙为错缝砖墙；存储为硬盘盘片；备份为时钟+回环箭头；监控为脉冲屏；代理为双向箭头；堡垒机为城垛塔楼+拱门；工作站为笔记本；Web 为浏览器窗口；邮件为信封；VPN 为挂锁。
+- 旧 Slint 值 `globe` / `home` / `code` / `folder` / `link` 保留原图标映射；任意其它非空值按自定义图片路径处理，树/标签仍回退 `link`（自定义图片本身未在树内渲染，保持既有边界）。
+
+### 24.2 选择与持久化
+
+- `SessionProfile.icon` 仍保存稳定 id，不新增配置字段。Host `runtime/session_icon.rs` 的 `SESSION_ICON_PRESETS` 是内置索引/ id /资产名唯一来源：`0` 默认、`3` 留给自定义图片、`1`/`2`/`4..=16` 为内置预设。`editor_icon_index` 按 id 回填；未知非空值仍回填 3；`update_editor_icon_index` 写对应 id，0 清空，3 保留已选路径或清空等待 Browse；无效索引沿用落到默认。`editor_icon_custom_text` 仅 index 3 显示。
+- Session Editor General：左侧标题 + 22px **实际图标预览** + “Shown in the session list.”；右侧为 **8×2 网格**（30px 方形瓦片、18px 图标、4px 间距、`control_bg` 轨道）；选中 `accent_soft` 底 + 1px `accent` 描边 + accent 图标，未选中 `text_secondary`；hover 用 `control_hover_bg`；每格有角色/aria + 本地化原生 tooltip。保存中禁用。
+- **Custom image** 为网格下方的独立按钮（`link` 图标 + 文案；选中同款 accent_soft/描边），点击发既有 `update_editor_icon_index([3])`，仍展开既有自定义路径输入 + 原生 Browse + 提示；Reset to default 仍在底部。网格不新增 Tab 停靠点（与原 segmented track 一致），只有 index 3 时自定义路径进入焦点。
+- GPUI 侧索引上限 16；标签 `Default/Server/Database/…/VPN` 用 `editor_tr` 本地化（Server/Database 等新增中文）；点击只发 `update_editor_icon_index`，选中态仍等 Host 投影，不乐观切换。
+
+### 24.3 树 / Manager / 标签实际显示
+
+- Sessions dock 与 Sessions Manager 的会话行改用 Host 投影 `row.icon_name`（未知/空值回退 `terminal`），不再固定画 terminal；选中/焦点着色规则不变；文件夹仍用 folder 图标。拖拽 pill 预览同步使用该会话图标。
+- 主标签条与分屏叶标签条改用 `TabItem` / `SplitTab` 的 `icon_name`（从既有 Host 投影 `tabs[].icon_name` / 叶 `tabs[].icon_name` 透传，空/未知回退 `terminal`）；New Tab 仍显示 `plus`；SFTP 的 `upload` 等有效投影名按原样显示。图标尺寸沿用 14px（seed 编辑器网格 18px），host 未报值时回退。
+- `view/icons.rs::known_icon_name` 统一把 Host 图标名收敛到已嵌入资产，避免空值/旧投影触发 debug 断言。
+
+### 24.4 未验证 / 边界
+
+- 用户明确**禁止编译、禁止测试**：本轮未运行编译、fmt/check/clippy、任何单测/合同测试、未实机、未截图、未 commit/push。只静态核对了 SVG XML 结构/数量与源码缺口；资产嵌入表、Host 索引映射、Session Editor 网格、树/Manager/Tab 渲染与测试预期均未编译验证。后续需按项目规则补编译、测试（含更新过的 index 4/16 与图标数量断言）、实机看图标辨识度/主题对比/选择器布局。

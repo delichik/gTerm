@@ -32,7 +32,7 @@
   - `terminal_frame.rs`：`ShellProjection` → `ShellState`；Host 快照 → `yshell-terminal` 渲染 → `RenderImage`。
   - `terminal_input.rs` / `terminal_pointer.rs`：纯逻辑（无 GPUI 依赖），保持可单测。
   - `view/{shell.rs,state.rs,menu.rs,theme.rs,icons.rs}`：视图/状态/菜单模型/tokens/图标；`menu.rs` 保持纯模型可单测。
-  - `assets.rs`：`ui/icons/svg/*.svg` 通过 `include_bytes!` 嵌入（34 个，20×20 viewBox、1.5 stroke、单色 alpha mask；theme tint）。
+  - `assets.rs`：`ui/icons/svg/*.svg` 通过 `include_bytes!` 嵌入（49 个，其中 15 个 `session-*.svg`；20×20 viewBox、1.5 stroke、单色 alpha mask；theme tint）。
 - Token 优先：颜色/间距/字号/圆角走 `view/theme.rs`；改 token 必须跑 `view::theme::tests`（对比度/层级/派生 accent），并同步 `docs/design/gpui-design-language.md`。
 - 新动作：优先 `ShellAction` + `ShellAction::suggested_host_call`（Host 方法必须在 `crates/yshell-app/src/host/runtime_dispatch.rs` 真实存在）；bool/剪贴板/QC 提交等由 `main.rs::host_call_for_action` 特判（`ConfirmCloseTabs` 必须 JSON bool，不能字符串）。
 - 每次 `UiCall` 后 Host 投影是权威：不要乐观隐藏/切换 Host 状态（例如关闭确认等 `close_tabs_confirm_visible` 清除；提交 QC 等 Host 投影关闭）。

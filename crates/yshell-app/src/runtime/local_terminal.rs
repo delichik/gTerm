@@ -104,8 +104,19 @@ impl AppRuntime {
         let tab_id_text = tab_id.as_str().to_owned();
         let session_key = session_id.as_str().to_owned();
         let display_name = runtime.display_name.clone();
+        // 复用已断开的 Terminal 标签的身份要在 poll 首屏输出之前确定：旧屏幕
+        // 必须先接进新 runtime，本地 shell 的首屏才会接在旧画面上，而不是
+        // 写进一张随后被覆盖的空网格。
+        let reuse_tab_id = self.reusable_active_tab_id();
 
-        // 本地 PTY 已按 spawn 配置创建；这里同步渲染网格与 runtime 期望尺寸。
+        // 本地 PTY 已按 spawn 配置创建。先只 seed 期望尺寸与网格（不触发 shell
+        // poll，否则本地首屏会先写进空网格、随后被承接的旧屏幕覆盖），按新会话
+        // 配置好限额/宽行模式并承接旧网格，最后才 resize shell 并消费首屏输出。
+        runtime.ssh_config.pty.size = size;
+        runtime.terminal_grid.resize(size.columns, size.rows);
+        // 先按新会话配置好限额/宽行模式，承接的旧网格才不会被默认配置重塑。
+        self.configure_runtime_terminal_limits(&mut runtime);
+        self.adopt_reused_tab_terminal_screen(&mut runtime, reuse_tab_id.as_deref());
         let _ = runtime.resize_shell_pty(size.columns, size.rows);
         // 立即消费 shell 的首屏输出（提示符/banner），第一帧就有内容。
         let _ = runtime.poll_shell_output();
@@ -113,7 +124,6 @@ impl AppRuntime {
         // N5/D17：创建时冻结外观；日志/回滚上限与 SSH 会话同一路径。
         self.capture_runtime_appearance(&mut runtime);
         self.configure_runtime_logging(&mut runtime);
-        self.configure_runtime_terminal_limits(&mut runtime);
         let logging_notice = runtime.take_logging_notice();
 
         let open_events = self
@@ -135,7 +145,6 @@ impl AppRuntime {
         runtime.log_runtime_event("Local terminal tab opened. PTY shell is attached.");
 
         self.sessions.insert(session_key.clone(), runtime);
-        let reuse_tab_id = self.reusable_active_tab_id();
         self.attach_or_bind_runtime_tab(reuse_tab_id.as_deref(), &tab_id_text, &session_key, false);
         self.active_tab_id = Some(reuse_tab_id.unwrap_or(tab_id_text));
         self.active_session_id = Some(session_key.clone());

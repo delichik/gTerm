@@ -482,7 +482,7 @@ fn session_tree_row_includes_icon_name_from_profile() {
         .into_iter()
         .find(|row| row.id == profile_id)
         .expect("tree row");
-    assert_eq!(row.icon_name, "globe");
+    assert_eq!(row.icon_name, "session-server");
 }
 
 /// Nested saved-session tree used by the drag-to-folder move tests.

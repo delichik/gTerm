@@ -135,6 +135,32 @@ impl Default for ConfigDocument {
     }
 }
 
+/// Page-level Custom markers persisted by the Folder Editor.
+///
+/// Each flag records that the user switched that editor page off Inherit, so
+/// reopening the editor keeps the page Custom even when the stored values
+/// happen to equal the inherited ones. The flags are optional in TOML
+/// (`#[serde(default)]`, omitted when all false) and never take part in
+/// inheritance resolution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderExplicitSections {
+    /// Appearance page (theme reference + fonts) is an explicit override.
+    pub appearance: bool,
+    /// Terminal page (scrollback limits) is an explicit override.
+    pub terminal: bool,
+    /// Logging page is an explicit override.
+    pub logging: bool,
+}
+
+impl FolderExplicitSections {
+    /// `true` when no page is marked Custom (the default state).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        !self.appearance && !self.terminal && !self.logging
+    }
+}
+
 /// A folder node in the saved-session tree.
 ///
 /// Folders may override the inheritable profiles for every session below them.
@@ -155,6 +181,10 @@ pub struct FolderProfile {
     /// Appearance override for this folder and its descendants.
     #[serde(default)]
     pub appearance: Option<AppearanceProfile>,
+    /// Folder Editor page-level Custom markers. Optional and backward
+    /// compatible: older configs without the table load as all-`false`.
+    #[serde(default, skip_serializing_if = "FolderExplicitSections::is_default")]
+    pub explicit_sections: FolderExplicitSections,
     /// Inline auth configuration inherited by sessions below this folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthProfile>,
@@ -189,6 +219,7 @@ impl FolderProfile {
             terminal: None,
             logging: None,
             appearance: None,
+            explicit_sections: FolderExplicitSections::default(),
             auth: None,
             auth_profile_id: None,
             proxy_profile_id: None,

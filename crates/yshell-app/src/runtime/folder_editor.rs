@@ -8,7 +8,10 @@
 //! parent-resolved values first, so adding a theme override at a folder never
 //! changes the effective scrollback/logging of its subtree.
 
-use yshell_config::{FolderProfile, LoggingProfile, SessionProfile, TerminalProfile, ThemeCatalog};
+use yshell_config::{
+    FolderExplicitSections, FolderProfile, LoggingProfile, SessionProfile, TerminalProfile,
+    ThemeCatalog,
+};
 
 use super::panels::{
     SETTINGS_SCROLLBACK_LINES_MAX, SETTINGS_SCROLLBACK_LINES_MIN,
@@ -175,6 +178,7 @@ impl AppRuntime {
         let folder_path = self.folder_path_label(folder_id);
         let own_terminal = folder.terminal.clone();
         let own_logging = folder.logging.clone();
+        let stored_sections = folder.explicit_sections;
         let parent_terminal = self.folder_editor_parent_terminal(folder_id);
         let parent_logging = self.folder_editor_parent_logging(folder_id);
         // Inherit hints come from the levels above the edited folder.
@@ -189,27 +193,41 @@ impl AppRuntime {
             &self.config_document.terminal,
             &self.config_document.logging,
         );
-        let theme_draft =
+        let mut theme_draft =
             ThemeDraft::from_resolved(&parent_terminal, own_terminal.as_ref(), &self.theme_catalog);
-        let appearance_explicit = theme_draft.has_explicit_field();
-        // Per-section Inherit is inferred from the stored values exactly like
-        // the per-field tri-state: an own value equal to the parent-resolved
-        // value is inherited, a different value is a local override.
-        let lines_explicit = own_terminal
-            .as_ref()
-            .is_some_and(|own| own.scrollback_lines != parent_terminal.scrollback_lines);
-        let cells_explicit = own_terminal
-            .as_ref()
-            .is_some_and(|own| own.scrollback_max_cells != parent_terminal.scrollback_max_cells);
-        let enabled_explicit = own_logging
-            .as_ref()
-            .is_some_and(|own| own.enabled != parent_logging.enabled);
-        let format_explicit = own_logging
-            .as_ref()
-            .is_some_and(|own| own.format != parent_logging.format);
-        let directory_explicit = own_logging
-            .as_ref()
-            .is_some_and(|own| own.directory != parent_logging.directory);
+        if stored_sections.appearance {
+            // A persisted page-level Custom marker keeps every field of that
+            // page explicit even when its value equals the parent's.
+            theme_draft.color_scheme.explicit = true;
+            theme_draft.font_family.explicit = true;
+            theme_draft.font_size.explicit = true;
+            theme_draft.backup_font.explicit = true;
+        }
+        let appearance_explicit = stored_sections.appearance || theme_draft.has_explicit_field();
+        // Per-section Inherit: a persisted page-level Custom marker wins; legacy
+        // profiles without the marker keep the value-difference inference
+        // (an own value equal to the parent-resolved value is inherited, a
+        // different value is a local override).
+        let lines_explicit = stored_sections.terminal
+            || own_terminal
+                .as_ref()
+                .is_some_and(|own| own.scrollback_lines != parent_terminal.scrollback_lines);
+        let cells_explicit = stored_sections.terminal
+            || own_terminal.as_ref().is_some_and(|own| {
+                own.scrollback_max_cells != parent_terminal.scrollback_max_cells
+            });
+        let enabled_explicit = stored_sections.logging
+            || own_logging
+                .as_ref()
+                .is_some_and(|own| own.enabled != parent_logging.enabled);
+        let format_explicit = stored_sections.logging
+            || own_logging
+                .as_ref()
+                .is_some_and(|own| own.format != parent_logging.format);
+        let directory_explicit = stored_sections.logging
+            || own_logging
+                .as_ref()
+                .is_some_and(|own| own.directory != parent_logging.directory);
         let terminal_explicit = lines_explicit || cells_explicit;
         let logging_explicit = enabled_explicit || format_explicit || directory_explicit;
         let current_terminal = own_terminal.as_ref().unwrap_or(&parent_terminal);
@@ -465,6 +483,17 @@ impl AppRuntime {
         self.folder_editor.inherit_appearance = !appearance_explicit;
         self.folder_editor.inherit_terminal = !terminal_explicit;
         self.folder_editor.inherit_logging = !logging_explicit;
+    }
+
+    /// Page-level Custom markers derived from the current section switches.
+    /// Saving persists them so a page explicitly switched off Inherit stays
+    /// Custom even when its values equal the parent's.
+    fn folder_editor_explicit_sections(&self) -> FolderExplicitSections {
+        FolderExplicitSections {
+            appearance: !self.folder_editor.inherit_appearance,
+            terminal: !self.folder_editor.inherit_terminal,
+            logging: !self.folder_editor.inherit_logging,
+        }
     }
 
     /// Switching one field to Custom materialises every sibling of that section
@@ -828,12 +857,14 @@ impl AppRuntime {
         let Ok((terminal, logging)) = self.folder_editor_draft_overrides() else {
             return Ok(self.projection());
         };
+        let explicit_sections = self.folder_editor_explicit_sections();
         let folder = self
             .config_document
             .find_folder_mut(&folder_id)
             .expect("folder was checked above");
         folder.terminal = terminal;
         folder.logging = logging;
+        folder.explicit_sections = explicit_sections;
         self.config_store
             .session_tree()
             .save_folder_meta(&self.config_document.folders, &folder_id)
@@ -890,10 +921,12 @@ impl AppRuntime {
         let Ok((terminal, logging)) = self.folder_editor_draft_overrides() else {
             return Ok(self.projection());
         };
+        let explicit_sections = self.folder_editor_explicit_sections();
         let new_folder_id = self.next_folder_id(&folder_name);
         let mut folder = FolderProfile::new(new_folder_id, folder_name.clone());
         folder.terminal = terminal;
         folder.logging = logging;
+        folder.explicit_sections = explicit_sections;
         let parent_label = parent_id
             .as_deref()
             .and_then(|parent| self.config_document.find_folder(parent))

@@ -143,10 +143,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, AnyElement, Bounds, ClipboardItem, Context,
-    Div, FontWeight, KeyDownEvent, MouseButton, PathPromptOptions, Pixels, Rgba, Role,
-    ScrollHandle, SharedString, Stateful, Toggled, Window,
+    anchored, deferred, div, img, point, prelude::*, px, AnyElement, Bounds, ClipboardItem,
+    Context, Div, FontWeight, KeyDownEvent, MouseButton, ObjectFit, PathPromptOptions, Pixels,
+    Rgba, Role, ScrollHandle, SharedString, Stateful, Toggled, Window,
 };
+use yshell_gpui_wire::projection::ThemePreviewFrame;
 use yshell_gpui_wire::ShellProjection;
 
 use crate::terminal_input::quick_connect_prefer_text;
@@ -215,6 +216,9 @@ const FONT_MENU_ROW_HEIGHT: f32 = 32.0;
 const FONT_MENU_MAX_VISIBLE_ROWS: usize = 8;
 const FONT_MENU_SEARCH_HEIGHT: f32 = 36.0;
 const FONT_MENU_PADDING: f32 = 8.0;
+/// Inline terminal preview height on Settings → Appearance (same as Session
+/// Editor's Appearance preview box; the Host renders the fixed-size frame).
+const SETTINGS_APPEARANCE_PREVIEW_HEIGHT: f32 = 126.0;
 
 /// One Settings choice row: label + description left, segmented control right.
 /// The segmented track is the single choice-control style shared by every
@@ -238,6 +242,8 @@ fn settings_tr(en: &'static str) -> &'static str {
     match en {
         // Section tabs (one-line subtitle under the heading).
         "Confirmation prompts, diagnostics and language." => "确认提示、诊断与语言。",
+        "Preview" => "预览",
+        "No preview frame from the host." => "主机尚未提供预览。",
         "App theme, accent colour and terminal typography." => "应用主题、强调色与终端排版。",
         "Selection, mouse, paste and scrollback behaviour." => "选择、鼠标、粘贴与回滚缓冲行为。",
         "Master password actions and stored security items." => "主密码操作与已存储的安全项。",
@@ -587,6 +593,11 @@ pub struct SettingsView {
     pub font_size_text: String,
     pub backup_font_text: String,
     pub appearance_status_text: String,
+    /// Host-rendered terminal preview for the Appearance page
+    /// (`settings_appearance_preview`; RGBA8, converted to BGRA only on paint).
+    pub preview: Option<ThemePreviewFrame>,
+    /// Surface RGB behind the Appearance preview (`settings_appearance_preview_background`).
+    pub preview_background: [u8; 3],
     /// Persisted `[ui] reduce_motion` preference (`settings_reduce_motion`),
     /// applied to `gpui::App::set_reduce_motion` by the Shell.
     pub reduce_motion: bool,
@@ -663,6 +674,18 @@ impl std::fmt::Debug for SettingsView {
             .field("font_size_text", &self.font_size_text)
             .field("backup_font_text", &self.backup_font_text)
             .field("appearance_status_text", &self.appearance_status_text)
+            .field(
+                "preview",
+                &self.preview.as_ref().map(|frame| {
+                    (
+                        frame.width,
+                        frame.height,
+                        frame.cell_width,
+                        frame.cell_height,
+                    )
+                }),
+            )
+            .field("preview_background", &self.preview_background)
             .field("reduce_motion", &self.reduce_motion)
             .field("middle_click_index", &self.middle_click_index)
             .field("right_click_index", &self.right_click_index)
@@ -745,6 +768,8 @@ impl SettingsView {
             font_size_text: projection.settings_appearance_font_size_text.clone(),
             backup_font_text: projection.settings_appearance_backup_font_text.clone(),
             appearance_status_text: projection.settings_appearance_status_text.clone(),
+            preview: projection.settings_appearance_preview.clone(),
+            preview_background: projection.settings_appearance_preview_background,
             reduce_motion: projection.settings_reduce_motion,
             middle_click_index: projection.settings_terminal_middle_click_index,
             right_click_index: projection.settings_terminal_right_click_index,
@@ -3143,12 +3168,15 @@ fn settings_status_display(text: &str) -> String {
             settings_tr("Defaults apply to new SFTP tabs.").to_owned()
         }
         "Saved the SFTP defaults." => settings_tr("Saved the SFTP defaults.").to_owned(),
+        "Choose the editor executable before saving." => {
+            settings_tr("Choose the editor executable before saving.").to_owned()
+        }
         "Choose a valid folder for the default download directory." => {
             settings_tr("Choose a valid folder for the default download directory.").to_owned()
         }
         "Set" => settings_tr("Set").to_owned(),
         "Not set" => settings_tr("Not set").to_owned(),
-        other => other.to_owned(),
+        other => crate::view::language::localize_theme_field_error(other),
     }
 }
 
@@ -3335,7 +3363,10 @@ mod font_picker {
     /// double NUL. Only renderer-supported font files are offered.
     fn filter_wide() -> Vec<u16> {
         let mut wide: Vec<u16> = Vec::new();
-        for part in ["Font files (*.ttf;*.otf)", "*.ttf;*.otf"] {
+        for part in [
+            super::settings_tr("Font files (*.ttf;*.otf)"),
+            "*.ttf;*.otf",
+        ] {
             wide.extend(part.encode_utf16());
             wide.push(0);
         }
@@ -6164,7 +6195,29 @@ impl ShellView {
                     ),
             )
             .child(styles_button);
-        page = page.child(settings_group(theme).child(styles_row));
+        page = page.child(
+            settings_group(theme)
+                .child(styles_row)
+                .child(settings_divider(theme))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_none()
+                        .w_full()
+                        .px_3()
+                        .py_2p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(settings_tr("Preview")),
+                        )
+                        .child(Self::settings_appearance_preview_box(view, theme)),
+                ),
+        );
 
         // Font size stepper: valid Host draft -> +/-1 clamped to 6..=72; an
         // unparseable or out-of-range draft disables both buttons and is
@@ -6405,6 +6458,41 @@ impl ShellView {
             );
         }
         page
+    }
+
+    /// Inline terminal preview on Settings → Appearance, painted from the
+    /// Host-rendered `settings_appearance_preview` frame (RGBA8 → BGRA8 img)
+    /// over `settings_appearance_preview_background`. Without a frame the box
+    /// falls back to the Host surface colour plus a short notice; nothing is
+    /// drawn locally.
+    fn settings_appearance_preview_box(view: &SettingsView, theme: &Theme) -> Stateful<Div> {
+        let surface = super::theme_manager_dialog::rgb_color(view.preview_background);
+        let preview = div()
+            .id("settings-appearance-preview")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .h(px(SETTINGS_APPEARANCE_PREVIEW_HEIGHT))
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .bg(surface);
+        match view
+            .preview
+            .as_ref()
+            .and_then(super::theme_manager_dialog::theme_preview_image)
+        {
+            Some(image) => preview.child(img(image).size_full().object_fit(ObjectFit::Contain)),
+            None => preview.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(settings_tr("No preview frame from the host.")),
+            ),
+        }
     }
 
     // --- Terminal -----------------------------------------------------------
@@ -7780,6 +7868,14 @@ mod tests {
         p.settings_appearance_font_size_text = "14".to_owned();
         p.settings_appearance_backup_font_text = "C:\\fonts\\fallback.ttf".to_owned();
         p.settings_appearance_status_text = APPEARANCE_STATUS_SAVED.to_owned();
+        p.settings_appearance_preview = Some(ThemePreviewFrame {
+            width: 2,
+            height: 1,
+            cell_width: 8,
+            cell_height: 16,
+            rgba: vec![1, 2, 3, 255, 4, 5, 6, 255],
+        });
+        p.settings_appearance_preview_background = [0x10, 0x20, 0x30];
         p.settings_terminal_middle_click_index = 1;
         p.settings_terminal_right_click_index = 2;
         p.settings_terminal_multi_line_paste_index = 1;
@@ -7918,6 +8014,17 @@ mod tests {
         assert_eq!(view.font_size_text, "14");
         assert_eq!(view.backup_font_text, "C:\\fonts\\fallback.ttf");
         assert_eq!(view.appearance_status_text, APPEARANCE_STATUS_SAVED);
+        assert_eq!(
+            view.preview,
+            Some(ThemePreviewFrame {
+                width: 2,
+                height: 1,
+                cell_width: 8,
+                cell_height: 16,
+                rgba: vec![1, 2, 3, 255, 4, 5, 6, 255],
+            })
+        );
+        assert_eq!(view.preview_background, [0x10, 0x20, 0x30]);
         assert!(view.reduce_motion);
         // Terminal.
         assert_eq!(view.middle_click_index, 1);
@@ -11626,5 +11733,57 @@ mod appearance_font_reduce_motion_tests {
         assert!(dialog.move_mcp_caret(Motion::Home, false));
         assert!(dialog.append_mcp_text("5"));
         assert_eq!(dialog.mcp_text(McpField::Port), "51876");
+    }
+}
+
+#[cfg(test)]
+mod i18n_audit_tests {
+    use super::*;
+    use crate::view::i18n::set_active_language;
+    use crate::view::language::Language;
+
+    #[test]
+    fn host_settings_rejections_localize_and_keep_raw_details() {
+        set_active_language(Language::ZhCn);
+        assert_eq!(
+            settings_status_display("Choose the editor executable before saving."),
+            "保存前请选择编辑器可执行文件。"
+        );
+        assert_eq!(
+            settings_status_display("appearance.font_size: font size must be between 6 and 72"),
+            "字体大小：必须在 6 到 72 之间。"
+        );
+        assert_eq!(
+            settings_status_display("appearance.color_scheme: unknown color scheme id"),
+            "配色方案：未知的配色方案 ID。"
+        );
+        assert_eq!(
+            settings_status_display(
+                "appearance.font_family: font file `C:\\fonts\\bad.txt` must be a .ttf or .otf file"
+            ),
+            "字体：字体文件 `C:\\fonts\\bad.txt` 必须是 .ttf 或 .otf 文件。"
+        );
+        assert_eq!(
+            settings_status_display(
+                "appearance.backup_font: font file `C:\\missing.ttf` was not found"
+            ),
+            "备用字体：找不到字体文件 `C:\\missing.ttf`。"
+        );
+        // Unknown raw Host detail still passes through unchanged.
+        assert_eq!(
+            settings_status_display("font size: out of range"),
+            "font size: out of range"
+        );
+
+        set_active_language(Language::EnUs);
+        assert_eq!(
+            settings_status_display("Choose the editor executable before saving."),
+            "Choose the editor executable before saving."
+        );
+        assert_eq!(
+            settings_status_display("appearance.font_size: font size must be between 6 and 72"),
+            "appearance.font_size: font size must be between 6 and 72"
+        );
+        set_active_language(Language::ZhCn);
     }
 }

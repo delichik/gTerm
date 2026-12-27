@@ -13,6 +13,9 @@ use super::panels::{
     SETTINGS_SCROLLBACK_LINES_MAX, SETTINGS_SCROLLBACK_LINES_MIN,
     SETTINGS_SCROLLBACK_MAX_CELLS_MAX, SETTINGS_SCROLLBACK_MAX_CELLS_MIN,
 };
+use super::session_icon::{
+    session_icon_id_for_index, session_icon_index_for_id, CUSTOM_SESSION_ICON_INDEX,
+};
 use super::theme::{
     appearance_font_preset_labels, color_scheme_id_at, parse_scrollback, resolve_palette,
     scheme_display_name, theme_field_rows, ThemeDraft, ThemeFieldAction, ThemeFieldDraft,
@@ -1324,7 +1327,8 @@ pub(crate) struct SessionEditorDraft {
     /// 被编辑会话当前引用的 auth profile id（保留自定义 id，保存时原地更新）。
     pub(crate) auth_profile_id: Option<String>,
     // --- session-editor：General（Icon / Notes）--------------------------------
-    /// Icon 引用：空 = Default，`server` / `database` = 预设，其余按自定义图片路径。
+    /// Icon 引用：空 = Default，内置预设 id（`server` / `database` / `cloud` …），
+    /// 其余按自定义图片路径。
     pub(crate) icon: String,
     /// Notes 草稿（保存进 `SessionProfile.notes` / `FolderProfile.notes`）。
     pub(crate) notes: String,
@@ -1674,25 +1678,23 @@ pub(crate) struct LoginScriptRun {
 
 impl AppRuntime {
     // --- General：Icon / Notes -------------------------------------------
-    /// Icon 下拉下标：0 Default / 1 预设 Server / 2 预设 Database / 3 自定义图片。
+    /// Icon 选择下标：内置预设见 `session_icon::SESSION_ICON_PRESETS`；3 保留
+    /// 给自定义图片，默认项是 0。
     pub(crate) fn editor_icon_index(&self) -> i32 {
-        match self.editor.icon.trim() {
-            "" => {
-                if self.editor.icon_selected_custom {
-                    3
-                } else {
-                    0
-                }
-            }
-            "server" => 1,
-            "database" => 2,
-            _ => 3,
+        let value = self.editor.icon.trim();
+        if value.is_empty() {
+            return if self.editor.icon_selected_custom {
+                CUSTOM_SESSION_ICON_INDEX
+            } else {
+                0
+            };
         }
+        session_icon_index_for_id(value).unwrap_or(CUSTOM_SESSION_ICON_INDEX)
     }
 
     /// 自定义图片路径（仅自定义项非空）。
     pub(crate) fn editor_icon_custom_text(&self) -> String {
-        if self.editor_icon_index() == 3 {
+        if self.editor_icon_index() == CUSTOM_SESSION_ICON_INDEX {
             self.editor.icon.clone()
         } else {
             String::new()
@@ -1721,14 +1723,16 @@ impl AppRuntime {
 
     pub fn update_editor_icon_index(&mut self, index: i32) -> AppProjection {
         let current = self.editor.icon.clone();
-        self.editor.icon_selected_custom = index == 3;
+        let was_custom = self.editor_icon_index() == CUSTOM_SESSION_ICON_INDEX;
+        self.editor.icon_selected_custom = index == CUSTOM_SESSION_ICON_INDEX;
         self.editor.icon = match index {
-            1 => "server".to_owned(),
-            2 => "database".to_owned(),
+            0 => String::new(),
             // 自定义：保留已经 Browse 到的路径，新选自定义时先留空等 Browse。
-            3 if self.editor_icon_index() == 3 => current,
-            3 => String::new(),
-            _ => String::new(),
+            CUSTOM_SESSION_ICON_INDEX if was_custom => current,
+            CUSTOM_SESSION_ICON_INDEX => String::new(),
+            preset => session_icon_id_for_index(preset)
+                .unwrap_or_default()
+                .to_owned(),
         };
         self.projection()
     }
@@ -3157,6 +3161,16 @@ mod session_editor_tests {
         assert_eq!(runtime.editor_icon_custom_text(), "C:/icons/edge.png");
         runtime.reset_editor_icon();
         assert_eq!(runtime.editor_icon_index(), 0);
+
+        // 新内置图标走同一索引/配置 id 契约，索引 16 是该内置集合的最后一项。
+        runtime.update_editor_icon_index(4);
+        assert_eq!(runtime.editor_icon_index(), 4);
+        assert_eq!(runtime.editor.icon, "cloud");
+        runtime.update_editor_icon_index(16);
+        assert_eq!(runtime.editor_icon_index(), 16);
+        assert_eq!(runtime.editor.icon, "vpn");
+        assert!(runtime.editor_icon_custom_text().is_empty());
+        runtime.reset_editor_icon();
     }
 
     #[test]

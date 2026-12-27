@@ -524,6 +524,15 @@ pub fn folder_value_display(field: &FolderTriStateField) -> String {
     } else {
         field.value.clone()
     };
+    let value = if field.key == KEY_LOGGING_FORMAT {
+        match value.trim() {
+            "raw" => i18n::t("raw").to_owned(),
+            "sanitized" => i18n::t("sanitized").to_owned(),
+            _ => value,
+        }
+    } else {
+        value
+    };
     if value.trim().is_empty() {
         "—".to_owned()
     } else {
@@ -570,7 +579,21 @@ pub fn folder_status_display(view: &FolderEditorView) -> String {
         "folder-defaults-out-of-range" => {
             folder_fmt("{0} must be between {1}.", &[&folder_field_name(p1), p2])
         }
-        "folder-defaults-invalid-field" => folder_fmt("{0}: {1}", &[&folder_field_name(p1), p2]),
+        "folder-defaults-invalid-field" => {
+            if p2.starts_with("font file `") {
+                let combined = format!("{p1}: {p2}");
+                let localized = crate::view::language::localize_theme_field_error(&combined);
+                if localized != combined {
+                    localized
+                } else {
+                    folder_fmt("{0}: {1}", &[&folder_field_name(p1), p2])
+                }
+            } else {
+                // Raw Host detail for the generic numeric-field rejections is
+                // kept verbatim for compatibility with the existing tests.
+                folder_fmt("{0}: {1}", &[&folder_field_name(p1), p2])
+            }
+        }
         "folder-defaults-logging-toggle-invalid" => {
             folder_fmt("Session logging: `{0}` is not `on` or `off`.", &[p1])
         }
@@ -5727,5 +5750,78 @@ mod text_edit_model_tests {
             folder_key_intent(&view, &state, "space", Some(" "), false, mods),
             FolderKeyIntent::PickerOpen
         );
+    }
+}
+
+#[cfg(test)]
+mod i18n_audit_tests {
+    use super::*;
+    use crate::view::i18n::set_active_language;
+    use crate::view::language::Language;
+
+    fn logging_format_field(state: &str, value: &str, selected: i32) -> FolderTriStateField {
+        FolderTriStateField {
+            key: KEY_LOGGING_FORMAT.to_owned(),
+            kind: "choice".to_owned(),
+            state: state.to_owned(),
+            value: value.to_owned(),
+            options: vec!["raw".to_owned(), "sanitized".to_owned()],
+            selected,
+            ..FolderTriStateField::default()
+        }
+    }
+
+    #[test]
+    fn logging_format_choice_value_localizes_raw_and_sanitized() {
+        set_active_language(Language::ZhCn);
+        assert_eq!(
+            folder_value_display(&logging_format_field("inherit", "raw", 0)),
+            "原始格式"
+        );
+        assert_eq!(
+            folder_value_display(&logging_format_field("inherit", "sanitized", 1)),
+            "净化文本"
+        );
+        assert_eq!(
+            folder_value_display(&logging_format_field("explicit", "raw", 1)),
+            "净化文本"
+        );
+        assert_eq!(
+            folder_value_display(&logging_format_field("inherit", "future", 0)),
+            "future"
+        );
+
+        set_active_language(Language::EnUs);
+        assert_eq!(
+            folder_value_display(&logging_format_field("inherit", "raw", 0)),
+            "raw"
+        );
+        assert_eq!(
+            folder_value_display(&logging_format_field("inherit", "sanitized", 1)),
+            "sanitized"
+        );
+        set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn folder_font_field_error_localizes_the_host_message() {
+        set_active_language(Language::ZhCn);
+        let view = FolderEditorView {
+            status_kind_text: "folder-defaults-invalid-field".to_owned(),
+            status_param_1_text: "appearance.font_family".to_owned(),
+            status_param_2_text: "font file `C:\\fonts\\bad.txt` must be a .ttf or .otf file"
+                .to_owned(),
+            ..FolderEditorView::default()
+        };
+        assert_eq!(
+            folder_status_display(&view),
+            "字体：字体文件 `C:\\fonts\\bad.txt` 必须是 .ttf 或 .otf 文件。"
+        );
+        set_active_language(Language::EnUs);
+        assert!(
+            folder_status_display(&view).contains("must be a .ttf or .otf file"),
+            "en-US keeps the Host sentence"
+        );
+        set_active_language(Language::ZhCn);
     }
 }
