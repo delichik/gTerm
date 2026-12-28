@@ -100,10 +100,15 @@
 //!   flight so a second dialog cannot open. On non-Windows targets the button
 //!   stays disabled with an inline hint. `request_editor_icon_browse` is not
 //!   used: that Host flag is polled only by the Slint shell.
-//! * Text inputs are append/backspace buffers (same model as v1 / Quick
-//!   Connect): no caret movement, selection or Home/End/Delete; notes and
-//!   Login Keys are edited as single-line text (use the raw `{Enter}` escape
-//!   in Keys). Ctrl+A / Ctrl+C / Ctrl+X are swallowed; Ctrl+V pastes.
+//! * All Session Editor text inputs share [`text_edit`]: clicking places the
+//!   caret at the clicked character, dragging selects, and Left/Right,
+//!   Home/End, Shift+Left/Right, Ctrl+A/C/X/V, Backspace/Delete and typing
+//!   over a selection work at the buffer caret. Notes and Login Keys stay
+//!   single-line by the Host contract (use the raw `{Enter}` escape in Keys).
+//! * Multi-option enum selectors (session type, auth method, serial
+//!   parameters, Telnet echo, private key, proxy, encoding, icon, tunnel kind,
+//!   scheme fallback) render as Settings-style dropdowns; pure booleans stay
+//!   as the shared Settings switches / SSH-algorithm checkboxes.
 //! * Proxy / keys / terminal-style manager windows and SFTP/Advanced editor
 //!   sections are not part of the six GPUI editor sections.
 //!
@@ -135,13 +140,14 @@
 //!   * `ShellView::handle_session_editor_key(ev, window, cx)`
 //!   * `ShellView::set_state` calls `session_editor.sync(&state.editor)`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    anchored, deferred, div, img, prelude::*, px, AnyElement, Context, Div, FontWeight,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Rgba, Role, ScrollEvent,
-    ScrollHandle, SharedString, Stateful, Window,
+    anchored, deferred, div, img, prelude::*, px, AnyElement, Bounds, Context, DispatchPhase, Div,
+    FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Rgba, Role, ScrollEvent, ScrollHandle, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::projection::ThemePreviewFrame;
 use yshell_gpui_wire::ShellProjection;
@@ -169,6 +175,36 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Unknown" => "未知",
         "Auth method" => "认证方式",
         "Close Session Editor" => "关闭会话编辑器",
+        "Default" => "默认",
+        "Custom image" => "自定义图片",
+        "No key selected" => "未选择私钥",
+        "No Proxy" => "无代理",
+        "Legacy key" => "旧版密钥",
+        "Character Encoding" => "字符编码",
+        "Tokens" => "展开变量",
+        "Optional notes for this session" => "可选备注",
+        "Type special keys as {{…}} (case-insensitive); double the braces for a literal brace." => {
+            "特殊按键写作 {{…}}（不区分大小写），双写花括号表示字面括号。"
+        }
+        "Waits this long before the next step runs." => "下一步执行前等待的时间。",
+        "Session name, protocol and connection settings." => {
+            "名称、协议与连接参数。"
+        }
+        "Login credentials and authentication." => "登录凭据与认证方式。",
+        "Steps sent after connecting." => "连接后自动发送的步骤。",
+        "Proxy used by this session." => "此会话使用的代理。",
+        "Port forwards started on connect." => "连接时启动的端口转发。",
+        "Terminal appearance for this session." => "此会话的终端外观。",
+        "No managed private keys yet. Import one in Private Keys." => {
+            "尚无托管私钥，请先在私钥管理器中导入。"
+        }
+        "Managed in Private Keys." => "在私钥管理器中管理。",
+        "Legacy key path with a saved passphrase. Select a managed key to migrate this session." => {
+            "旧版密钥（已保存口令）。选择托管私钥以迁移。"
+        }
+        "Legacy key path. Select a managed key to migrate this session." => {
+            "旧版密钥。选择托管私钥以迁移。"
+        }
         "Folder not found" => "未找到文件夹",
         "Folder: {0}" => "文件夹：{0}",
         "Enter a session name before saving." => "请先输入会话名称再保存。",
@@ -178,7 +214,7 @@ fn editor_tr(en: &'static str) -> &'static str {
             "请输入密码，或切换到其他认证方式。"
         }
         "Enter a response for keyboard-interactive authentication, or keep the stored response." => {
-            "请输入键盘交互认证的响应，或保留已保存的响应。"
+            "请输入认证响应，或保留已保存的响应。"
         }
         "Saving…" => "正在保存…",
         "Save did not complete. Check the fields and try again." => {
@@ -191,25 +227,25 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Stored password" => "已保存密码",
         "Saved response" => "已保存响应",
         "Leave blank to keep it." => "留空以保留。",
-        "Stored as the saved keyboard-interactive response." => "保存为键盘交互的已保存响应。",
-        "Stored for this session when you save." => "保存时为此会话存储。",
+        "Stored as the saved keyboard-interactive response." => "保存为已保存响应。",
+        "Stored for this session when you save." => "保存后对此会话生效。",
         "Keyboard-interactive challenges are answered when you connect. The value above is stored as the saved response." => {
-            "键盘交互挑战会在连接时回答。上方的值将保存为已保存响应。"
+            "连接时回答挑战；上方内容将保存为响应。"
         }
         "No managed private keys yet. Import an OpenSSH private key in the Private Keys manager, then pick it here." => {
-            "尚无托管私钥。请在私钥管理器中导入 OpenSSH 私钥，然后在此选择。"
+            "尚无托管私钥，请先在私钥管理器中导入。"
         }
         "A passphrase is already stored for the legacy key. Leave blank to keep it." => {
-            "旧版密钥已保存口令。留空以保留。"
+            "旧版密钥已保存口令，留空以保留。"
         }
         "Optional. Leave blank to be asked when the key is needed." => {
-            "可选。留空则会在需要密钥时询问。"
+            "可选，留空则在需要密钥时询问。"
         }
         "SSH agent authentication. No password or key is stored for this session; the agent must hold the key when you connect." => {
-            "SSH 代理认证。此会话不保存密码或密钥；连接时 SSH 代理必须持有该密钥。"
+            "使用 SSH 代理中的密钥，不保存密码或密钥。"
         }
         "The Host reported an unknown authentication method. Choose a method above." => {
-            "Host 报告了未知的认证方式。请在上方选择一种方式。"
+            "无法识别认证方式，请重新选择。"
         }
         // ---- section names / navigation ----------------------------------
         "General" => "通用",
@@ -219,7 +255,7 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Tunnels" => "隧道",
         "Appearance" => "外观",
         "Preview" => "预览",
-        "No preview frame from the host." => "主机尚未提供预览。",
+        "No preview frame from the host." => "暂无预览。",
         "Terminal Style" => "终端样式",
         "SSH connection" => "SSH 连接",
         "Telnet connection" => "Telnet 连接",
@@ -233,25 +269,25 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Override for this session" => "本会话覆盖",
         "Using parent: Folder «{0}» / Global" => "使用父级：文件夹「{0}」/ 全局",
         "Using parent: Global" => "使用父级：全局",
-        "Using parent style: {0}" => "正在使用上级样式：{0}",
+        "Using parent style: {0}" => "上级样式：{0}",
         "Using {0} login step(s) from the parent. Editing will turn off Inherit for this session." => {
-            "使用父级的 {0} 个登录步骤。编辑后将关闭本会话的继承。"
+            "使用父级的 {0} 个登录步骤；编辑后将关闭继承。"
         }
         "Using {0} tunnel(s) from the parent. Editing will turn off Inherit for this session." => {
-            "使用父级的 {0} 条隧道。编辑后将关闭本会话的继承。"
+            "使用父级的 {0} 条隧道；编辑后将关闭继承。"
         }
         "No parent authentication is defined; defaults apply while inheriting." => {
-            "父级未定义认证；开启继承时使用默认设置。"
+            "父级未定义认证，使用默认设置。"
         }
         "Parent authentication: {0}" => "父级认证：{0}",
         "No parent login script is defined." => "父级未定义登录脚本。",
         "No parent proxy is defined; inherited sessions use No Proxy." => {
-            "父级未定义代理；继承时使用“无代理”。"
+            "父级未定义代理，继承时使用“无代理”。"
         }
         "Parent proxy: {0}" => "父级代理：{0}",
         "No parent tunnels are defined." => "父级未定义隧道。",
         "No parent terminal style is defined; built-in defaults apply." => {
-            "父级未定义终端样式；使用内置默认值。"
+            "父级未定义终端样式，使用内置默认。"
         }
         "Source: {0}" => "来源：{0}",
         "Built-in default" => "内置默认",
@@ -262,10 +298,10 @@ fn editor_tr(en: &'static str) -> &'static str {
         // ---- proxy -------------------------------------------------------
         "No proxy" => "无代理",
         "No managed proxies yet. Add one in Proxies, or keep No Proxy." => {
-            "尚无托管代理。请在“代理”中添加，或保持“无代理”。"
+            "尚无托管代理，可在“代理”中添加。"
         }
         "Choose a managed proxy profile or choose No Proxy." => {
-            "请选择一个托管代理配置，或选择“无代理”。"
+            "选择代理配置，或选择“无代理”。"
         }
         "Legacy proxy" => "旧版代理",
         "Profiles are managed in Proxies." => "配置在“代理”中管理。",
@@ -298,7 +334,7 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Type" => "类型",
         "Optional" => "可选",
         "Tunnels are saved with the session and start when it connects." => {
-            "隧道随会话保存，连接时自动启动。"
+            "随会话保存，连接时启动。"
         }
         "Tunnel listen host must not be empty." => "监听主机不能为空。",
         "Tunnel listen port must be a whole number between 1 and 65535." => {
@@ -326,32 +362,32 @@ fn editor_tr(en: &'static str) -> &'static str {
         "VPN" => "VPN",
         "Custom image path" => "自定义图片路径",
         "Pick an image file with the system file picker. The chosen path fills the custom image field and is saved with the session." => {
-            "使用系统文件选择器选择图片。所选路径会填入自定义图片字段，并随会话保存。"
+            "选择图片，路径将随会话保存。"
         }
         "No system file picker is available on this platform. Enter the image path directly." => {
-            "此平台没有可用的系统文件选择器。请直接输入图片路径。"
+            "无法打开文件选择器，请直接输入路径。"
         }
-        "Notes are saved with the session." => "备注随会话保存。",
+        "Notes are saved with the session." => "可选，随会话保存。",
         "Shown in the session list." => "显示在会话列表中。",
         "Host name or IP address." => "主机名或 IP 地址。",
         "SSH port (1-65535)." => "SSH 端口（1-65535）。",
-        "Override the parent defaults on this page." => "在本页覆盖父级默认值。",
+        "Override the parent defaults on this page." => "本页覆盖父级默认值。",
         "Login user name." => "登录用户名。",
-        "Choose how this session authenticates." => "选择此会话的认证方式。",
-        "Managed proxy profile used for this session." => "此会话使用的托管代理配置。",
+        "Choose how this session authenticates." => "选择认证方式。",
+        "Managed proxy profile used for this session." => "此会话使用的代理。",
         "Leave blank to keep the saved password." => "留空以保留已保存的密码。",
         "Search fonts" => "搜索字体",
         "No matches." => "没有匹配项。",
         "No color schemes are available." => "没有可用的配色方案。",
         // ---- auth test / save --------------------------------------------
         "Run Auth Test to validate the current editor fields without saving." => {
-            "运行认证测试可在不保存的情况下校验编辑器当前字段。"
+            "测试当前填写内容，不会保存。"
         }
         "Saved session loaded. Run Auth Test to check the current form before saving." => {
-            "已将已保存会话载入编辑器。保存前可运行认证测试校验当前表单。"
+            "已载入会话。可先测试再保存。"
         }
-        "Auth test succeeded for {0}." => "对 {0} 的认证测试成功。",
-        "Auth test succeeded for {0}. Startup: {1}" => "对 {0} 的认证测试成功。启动：{1}",
+        "Auth test succeeded for {0}." => "认证测试成功：{0}。",
+        "Auth test succeeded for {0}. Startup: {1}" => "认证测试成功：{0}。启动：{1}",
         "Auth test failed: {0}" => "认证测试失败：{0}",
         "Unknown error" => "未知错误",
         "Saving and connecting…" => "正在保存并连接…",
@@ -360,7 +396,7 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Value" => "值",
         "Folder defaults" => "文件夹默认值",
         "Reset every Appearance / Terminal override to Inherit." => {
-            "将全部外观 / 终端覆盖项恢复为继承。"
+            "全部恢复为继承。"
         }
         "Named theme (built-in or user)" => "命名配色方案（内置或用户）",
         "System mono preset, bundled DejaVu, or an imported file" => {
@@ -373,7 +409,7 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Per session" => "按会话生效",
         "Cells kept per session" => "每会话保留的单元格数",
         "Managed proxy profiles come from the Host's proxy list." => {
-            "托管代理配置来自 Host 的代理列表。"
+            "来自托管代理列表。"
         }
         "No options are available." => "没有可用选项。",
         "Add Wait" => "添加等待",
@@ -1685,6 +1721,19 @@ impl EditorSection {
         }
     }
 
+    /// One-line description shown under the section title (same hierarchy as
+    /// the Settings dialog's content header).
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::General => "Session name, protocol and connection settings.",
+            Self::Authentication => "Login credentials and authentication.",
+            Self::LoginScript => "Steps sent after connecting.",
+            Self::Proxy => "Proxy used by this session.",
+            Self::Tunnels => "Port forwards started on connect.",
+            Self::Appearance => "Terminal appearance for this session.",
+        }
+    }
+
     /// Embedded icon name used by the sidebar.
     pub fn icon(self) -> &'static str {
         match self {
@@ -2054,9 +2103,9 @@ impl EditorTunnelField {
     }
 }
 
-/// Choice row added by the SSH / Telnet / serial session-type support. Each
-/// row is one keyboard focus stop: Left/Up and Right/Down cycle the Host
-/// value, Space/Enter advances it.
+/// Dropdown choice added by the SSH / Telnet / serial session-type support.
+/// Each row is one keyboard focus stop: Space/Enter opens the dropdown;
+/// while closed, Left/Up and Right/Down still cycle the Host value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorChoiceControl {
     /// Session type picker (General, new drafts only).
@@ -2136,13 +2185,13 @@ pub enum EditorFocus {
     ThemeText(String),
     /// Tri-state choice / toggle row keyed by `field.key`.
     ThemeChoice(String),
-    /// Session type / Telnet echo / serial parameter choice row (one focus
-    /// stop per row; Left/Right/Up/Down cycle, Space/Enter advance).
+    /// Session type / Telnet echo / serial parameter dropdown row (one focus
+    /// stop per row; Space/Enter opens it, closed arrows cycle the Host value).
     Choice(EditorChoiceControl),
     /// Serial local echo / DTR / RTS / HEX display switch.
     Toggle(EditorToggleControl),
-    /// General character-encoding list (one focus stop; Up/Down move the
-    /// highlighted row, Space/Enter selects it).
+    /// General character-encoding dropdown (one focus stop; arrows /
+    /// Space / Enter open its option popup).
     Encoding,
     /// Enabled SSH algorithm row keyed by category + name: Space/Enter
     /// disables it, Alt+Up/Down moves it, Up/Down moves row focus.
@@ -2186,13 +2235,24 @@ pub enum EditorKeyIntent {
     MoveSelected(i32),
     /// Open the edit sub-dialog for the selected row (F2).
     EditSelected,
-    /// Cycle the tunnel kind, the focused choice row (session type / Telnet
-    /// echo / serial parameter), or move the encoding list highlight.
+    /// Cycle the tunnel kind or the focused choice row (session type / Telnet
+    /// echo / serial parameter) while its dropdown is closed.
     CycleOption(i32),
     /// Toggle the focused switch / checkbox (login tokens, tunnel enabled,
-    /// serial switches, SSH algorithm rows) or activate a focusable choice /
-    /// encoding row (Space/Enter picks the next or highlighted option).
+    /// serial switches, SSH algorithm rows).
     ToggleControl,
+    /// Open the focused enum dropdown (Enter / Space on its trigger).
+    DropdownOpen,
+    /// Move the open dropdown's highlighted option by `delta`.
+    DropdownMove(i32),
+    /// Commit the highlighted option through its existing Host UI call.
+    DropdownConfirm,
+    /// Close the open dropdown without changing the Host draft.
+    DropdownClose,
+    /// Close the open dropdown and move focus to the next stop (Tab).
+    DropdownCloseFocusNext,
+    /// Close the open dropdown and move focus to the previous stop (Shift+Tab).
+    DropdownCloseFocusPrev,
     /// Append literal text to the focused text input.
     Append(String),
     Backspace,
@@ -2388,6 +2448,7 @@ pub fn editor_initial_focus(view: &SessionEditorView) -> Option<EditorFocus> {
 /// group, so headers must be counted when mapping an option to the
 /// `ScrollHandle::scroll_to_item` index.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn editor_encoding_scroll_child_index(
     view: &SessionEditorView,
     option_index: usize,
@@ -2497,6 +2558,33 @@ pub fn focus_is_tunnel_kind(view: &SessionEditorView, focus: &EditorFocus) -> bo
     view.is_ssh()
         && view.tunnel_dialog_visible
         && matches!(focus, EditorFocus::Tunnel(EditorTunnelField::Kind))
+}
+
+/// Which enum dropdown a keyboard-focusable trigger opens. Choice rows,
+/// the encoding selector and the tunnel-kind selector keep their existing
+/// focus stops; selectors that are click-only (auth method, key, proxy, icon)
+/// pass their kind directly from the click listener.
+#[must_use]
+pub fn editor_choice_kind_for_focus(
+    focus: &EditorFocus,
+) -> Option<EditorChoiceDropdownKind> {
+    match focus {
+        EditorFocus::Choice(control) => Some(match control {
+            EditorChoiceControl::SessionType => EditorChoiceDropdownKind::SessionType,
+            EditorChoiceControl::SerialDataBits => EditorChoiceDropdownKind::SerialDataBits,
+            EditorChoiceControl::SerialParity => EditorChoiceDropdownKind::SerialParity,
+            EditorChoiceControl::SerialStopBits => EditorChoiceDropdownKind::SerialStopBits,
+            EditorChoiceControl::SerialFlowControl => EditorChoiceDropdownKind::SerialFlowControl,
+            EditorChoiceControl::SerialNewline => EditorChoiceDropdownKind::SerialNewline,
+            EditorChoiceControl::SerialHexNewline => EditorChoiceDropdownKind::SerialHexNewline,
+            EditorChoiceControl::TelnetLocalEcho => {
+                EditorChoiceDropdownKind::TelnetLocalEcho
+            }
+        }),
+        EditorFocus::Encoding => Some(EditorChoiceDropdownKind::Encoding),
+        EditorFocus::Tunnel(EditorTunnelField::Kind) => Some(EditorChoiceDropdownKind::TunnelKind),
+        _ => None,
+    }
 }
 
 impl SessionEditorState {
@@ -2850,6 +2938,25 @@ impl SessionEditorState {
         }
     }
 
+    /// Move the focused control's caret to a char index while keeping the
+    /// selection anchor (pointer drag). Local only; no Host call.
+    pub fn set_focus_caret_to(&mut self, view: &SessionEditorView, index: usize) -> bool {
+        let focus = self.focus.clone();
+        if !focus_is_text(view, &focus) {
+            return false;
+        }
+        let Some(value) = self.focus_text(view, &focus) else {
+            return false;
+        };
+        self.seed_text_caret(view);
+        let pos = index.min(text_edit::char_len(&value));
+        if self.text_caret.pos == pos {
+            return false;
+        }
+        self.text_caret.pos = pos;
+        true
+    }
+
     /// Selected text of the focused control (Ctrl+C), if any. Masked secret
     /// fields (password / passphrase) never copy.
     #[must_use]
@@ -2979,6 +3086,33 @@ pub fn editor_key_intent(
     // 2. While a save is in flight every key is swallowed (including Esc) so
     //    no close request can race the Host's save.
     if state.save_pending {
+        return EditorKeyIntent::Ignore;
+    }
+
+    // 2a. An open enum dropdown owns the keyboard: Up/Down (and Left/Right)
+    //     move the highlighted option, Enter commits through the owning Host
+    //     call, Esc closes only the popup, and Tab / Shift+Tab close it while
+    //     moving focus to the next / previous existing focus stop.
+    if state.choice_dropdown.is_some() {
+        if is_escape {
+            return EditorKeyIntent::DropdownClose;
+        }
+        if is_tab {
+            return if mods.shift {
+                EditorKeyIntent::DropdownCloseFocusPrev
+            } else {
+                EditorKeyIntent::DropdownCloseFocusNext
+            };
+        }
+        if is_enter || is_space {
+            return EditorKeyIntent::DropdownConfirm;
+        }
+        if is_up || is_left {
+            return EditorKeyIntent::DropdownMove(-1);
+        }
+        if is_down || is_right {
+            return EditorKeyIntent::DropdownMove(1);
+        }
         return EditorKeyIntent::Ignore;
     }
 
@@ -3141,9 +3275,6 @@ pub fn editor_key_intent(
         if is_escape {
             return EditorKeyIntent::CancelTunnelDialog;
         }
-        if is_enter {
-            return EditorKeyIntent::SaveTunnelDialog;
-        }
         if is_tab {
             return if mods.shift {
                 EditorKeyIntent::FocusPrev
@@ -3152,13 +3283,19 @@ pub fn editor_key_intent(
             };
         }
         if focus_is_tunnel_kind(view, focus) {
+            if is_enter || is_space {
+                return EditorKeyIntent::DropdownOpen;
+            }
             if is_left || is_up {
                 return EditorKeyIntent::CycleOption(-1);
             }
-            if is_right || is_down || is_space {
+            if is_right || is_down {
                 return EditorKeyIntent::CycleOption(1);
             }
             return EditorKeyIntent::Ignore;
+        }
+        if is_enter {
+            return EditorKeyIntent::SaveTunnelDialog;
         }
         if matches!(focus, EditorFocus::Tunnel(EditorTunnelField::Enabled)) {
             return if is_space {
@@ -3206,13 +3343,14 @@ pub fn editor_key_intent(
     if is_enter && matches!(focus, EditorFocus::ThemeChoice(_)) {
         return EditorKeyIntent::PickerOpen;
     }
-    // New non-text controls: Enter/Space activate them instead of saving.
-    // Choice rows cycle their Host value with the arrow keys; the encoding
-    // list moves its highlight; switches / algorithm rows toggle in place.
+    // Non-text controls: Enter/Space open dropdown triggers instead of
+    // saving; closed choice / tunnel-kind arrows still cycle the Host value,
+    // encoding arrows open its dropdown, and switches / algorithm rows toggle
+    // in place.
     match focus {
         EditorFocus::Choice(_) => {
             if is_space || is_enter {
-                return EditorKeyIntent::ToggleControl;
+                return EditorKeyIntent::DropdownOpen;
             }
             if is_left || is_up {
                 return EditorKeyIntent::CycleOption(-1);
@@ -3222,14 +3360,8 @@ pub fn editor_key_intent(
             }
         }
         EditorFocus::Encoding => {
-            if is_space || is_enter {
-                return EditorKeyIntent::ToggleControl;
-            }
-            if is_up {
-                return EditorKeyIntent::CycleOption(-1);
-            }
-            if is_down {
-                return EditorKeyIntent::CycleOption(1);
+            if is_space || is_enter || is_up || is_down || is_left || is_right {
+                return EditorKeyIntent::DropdownOpen;
             }
         }
         EditorFocus::Toggle(_)
@@ -4654,6 +4786,413 @@ fn editor_proxy_detail_display(text: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Whether `kind`'s owning page / sub-dialog is currently active. A dropdown is
+/// only kept open (and its row only built) while its real Host-owned context
+/// is still visible.
+fn editor_choice_dropdown_context(
+    view: &SessionEditorView,
+    kind: EditorChoiceDropdownKind,
+) -> bool {
+    let main_dialog_clear = !(view.is_ssh() && view.login_step_dialog_visible)
+        && !(view.is_ssh() && view.tunnel_dialog_visible);
+    match kind {
+        EditorChoiceDropdownKind::TunnelKind => {
+            view.is_ssh() && view.tunnel_dialog_visible
+        }
+        EditorChoiceDropdownKind::AuthMethod | EditorChoiceDropdownKind::PrivateKey => {
+            main_dialog_clear && view.is_ssh() && view.section() == EditorSection::Authentication
+        }
+        EditorChoiceDropdownKind::Proxy => {
+            main_dialog_clear && view.is_ssh() && view.section() == EditorSection::Proxy
+        }
+        EditorChoiceDropdownKind::SchemeFallback => {
+            main_dialog_clear
+                && view.section() == EditorSection::Appearance
+                && !view.inherit_terminal_style
+                && !view.appearance_has_scheme_field()
+        }
+        EditorChoiceDropdownKind::SessionType
+        | EditorChoiceDropdownKind::Encoding
+        | EditorChoiceDropdownKind::Icon => {
+            main_dialog_clear && view.section() == EditorSection::General
+        }
+        EditorChoiceDropdownKind::SerialDataBits
+        | EditorChoiceDropdownKind::SerialParity
+        | EditorChoiceDropdownKind::SerialStopBits
+        | EditorChoiceDropdownKind::SerialFlowControl
+        | EditorChoiceDropdownKind::SerialNewline
+        | EditorChoiceDropdownKind::SerialHexNewline => {
+            main_dialog_clear
+                && view.section() == EditorSection::General
+                && view.is_serial()
+        }
+        EditorChoiceDropdownKind::TelnetLocalEcho => {
+            main_dialog_clear
+                && view.section() == EditorSection::General
+                && view.is_telnet()
+        }
+    }
+}
+
+/// Clamp a stored dropdown highlight into the current projected option list.
+/// Used both when rendering and when committing, so a projection that shrinks
+/// the list can never leave the confirm path looking up an out-of-range index.
+#[must_use]
+fn editor_choice_dropdown_highlight(highlight: usize, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        highlight.min(len - 1)
+    }
+}
+
+/// Build the current trigger / option model for one Session Editor enum
+/// dropdown. Every option carries the exact Host option index used by the
+/// existing UI call; nothing is optimistically selected here.
+#[must_use]
+pub fn editor_choice_dropdown_model(
+    view: &SessionEditorView,
+    kind: EditorChoiceDropdownKind,
+    pending: bool,
+) -> Option<EditorChoiceDropdownModel> {
+    if !editor_choice_dropdown_context(view, kind) {
+        return None;
+    }
+    let option = |index: usize, label: String, selected: bool| EditorChoiceDropdownOption {
+        label,
+        host_index: index,
+        selected,
+        group: None,
+        icon: None,
+    };
+    let fixed_options = |labels: &[&'static str], selected: Option<i32>| {
+        labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                option(
+                    index,
+                    editor_tr(*label).to_owned(),
+                    i32::try_from(index).ok() == selected,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let model = match kind {
+        EditorChoiceDropdownKind::SessionType => {
+            if view.session_type_locked {
+                return None;
+            }
+            let options = view
+                .session_type_options
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| {
+                    option(
+                        index,
+                        editor_label_tr(&candidate.label),
+                        i32::try_from(index).ok() == Some(view.session_type_index),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Session type").to_owned(),
+                trigger_label: view.session_type_label(),
+                enabled: !pending && !options.is_empty(),
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::AuthMethod => {
+            let current = view.auth_method();
+            let options = EditorAuthMethod::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(index, method)| {
+                    option(
+                        index,
+                        editor_tr(method.label()).to_owned(),
+                        method == current,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Auth method").to_owned(),
+                trigger_label: editor_tr(current.label()).to_owned(),
+                enabled: !pending,
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::SerialDataBits => {
+            let options = fixed_options(&["5", "6", "7", "8"], None);
+            let selected_text = view.serial_data_bits_text.trim();
+            let selected_index = options
+                .iter()
+                .position(|candidate| candidate.label == selected_text);
+            let mut options = options;
+            if let Some(index) = selected_index {
+                options[index].selected = true;
+            }
+            EditorChoiceDropdownModel {
+                title: editor_tr("Data bits").to_owned(),
+                trigger_label: if selected_text.is_empty() {
+                    "—".to_owned()
+                } else {
+                    selected_text.to_owned()
+                },
+                enabled: !pending,
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::SerialParity => {
+            let labels = ["None", "Odd", "Even"];
+            let options = fixed_options(&labels, Some(view.serial_parity_index));
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Parity").to_owned(),
+                trigger_label: selected_index
+                    .map(|index| editor_tr(labels[index]).to_owned())
+                    .unwrap_or_else(|| "—".to_owned()),
+                enabled: !pending,
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::SerialStopBits => {
+            let labels = ["One", "Two"];
+            let options = fixed_options(&labels, Some(view.serial_stop_bits_index));
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Stop bits").to_owned(),
+                trigger_label: selected_index
+                    .map(|index| editor_tr(labels[index]).to_owned())
+                    .unwrap_or_else(|| "—".to_owned()),
+                enabled: !pending,
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::SerialFlowControl => {
+            let labels = ["None", "Software", "Hardware"];
+            let options = fixed_options(&labels, Some(view.serial_flow_control_index));
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Flow control").to_owned(),
+                trigger_label: selected_index
+                    .map(|index| editor_tr(labels[index]).to_owned())
+                    .unwrap_or_else(|| "—".to_owned()),
+                enabled: !pending,
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::SerialNewline => {
+            let labels = ["CR", "LF", "CRLF"];
+            let options = fixed_options(&labels, Some(view.serial_newline_index));
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Send newline").to_owned(),
+                trigger_label: selected_index
+                    .map(|index| labels[index].to_owned())
+                    .unwrap_or_else(|| "—".to_owned()),
+                enabled: !pending,
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::SerialHexNewline => {
+            let labels = ["CR", "LF", "CRLF"];
+            let options = fixed_options(&labels, Some(view.serial_hex_send_newline_index));
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("HEX send newline").to_owned(),
+                trigger_label: selected_index
+                    .map(|index| labels[index].to_owned())
+                    .unwrap_or_else(|| "—".to_owned()),
+                enabled: !pending,
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::TelnetLocalEcho => {
+            let labels = ["Auto", "Force local", "Disabled"];
+            let options = fixed_options(&labels, Some(view.telnet_local_echo_index));
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Local echo").to_owned(),
+                trigger_label: selected_index
+                    .map(|index| editor_tr(labels[index]).to_owned())
+                    .unwrap_or_else(|| "—".to_owned()),
+                enabled: !pending,
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::PrivateKey => {
+            let options = view
+                .key_options
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| {
+                    option(
+                        index,
+                        candidate.display_label().to_owned(),
+                        i32::try_from(index).ok() == Some(view.selected_key_index),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Private key").to_owned(),
+                trigger_label: selected_index
+                    .map(|index| options[index].label.clone())
+                    .unwrap_or_else(|| editor_tr("No key selected").to_owned()),
+                enabled: !pending && !options.is_empty(),
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::Proxy => {
+            let options = view
+                .proxy_option_rows()
+                .into_iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    let label = if index == 0 {
+                        editor_tr("No Proxy").to_owned()
+                    } else {
+                        label
+                    };
+                    option(
+                        index,
+                        label,
+                        i32::try_from(index).ok() == Some(view.proxy_option_index),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Proxy").to_owned(),
+                trigger_label: selected_index
+                    .map(|index| options[index].label.clone())
+                    .unwrap_or_else(|| editor_tr("No Proxy").to_owned()),
+                enabled: !pending && !options.is_empty(),
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::Encoding => {
+            let options = view
+                .encoding_options
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| {
+                    let selected = candidate.id == view.encoding_text
+                        || i32::try_from(index).ok() == Some(view.encoding_index);
+                    EditorChoiceDropdownOption {
+                        label: candidate.label.clone(),
+                        host_index: index,
+                        selected,
+                        group: Some(editor_label_tr(&candidate.group)),
+                        icon: None,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Character Encoding").to_owned(),
+                trigger_label: view.encoding_label(),
+                enabled: !pending && !options.is_empty(),
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::Icon => {
+            let mut options: Vec<EditorChoiceDropdownOption> = SESSION_ICON_OPTIONS
+                .iter()
+                .map(|&(index, asset_name, label)| EditorChoiceDropdownOption {
+                    label: editor_tr(label).to_owned(),
+                    host_index: usize::try_from(index).unwrap_or(0),
+                    selected: view.icon_index == index,
+                    group: None,
+                    icon: Some(asset_name),
+                })
+                .collect();
+            options.push(EditorChoiceDropdownOption {
+                label: editor_tr("Custom image").to_owned(),
+                host_index: usize::try_from(CUSTOM_ICON_INDEX).unwrap_or(0),
+                selected: view.icon_index == CUSTOM_ICON_INDEX,
+                group: None,
+                icon: Some(icon_option_asset(CUSTOM_ICON_INDEX)),
+            });
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Session icon").to_owned(),
+                trigger_label: editor_tr(icon_option_label(view.icon_index)).to_owned(),
+                enabled: !pending,
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::TunnelKind => {
+            let current = EditorTunnelKind::from_text(&view.tunnel_dialog_kind_text);
+            let options = EditorTunnelKind::ALL
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| {
+                    option(
+                        index,
+                        editor_tr(candidate.label()).to_owned(),
+                        *candidate == current,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            EditorChoiceDropdownModel {
+                title: editor_tr("Type").to_owned(),
+                trigger_label: editor_tr(current.label()).to_owned(),
+                enabled: !pending,
+                options,
+                selected_index,
+            }
+        }
+        EditorChoiceDropdownKind::SchemeFallback => {
+            let len = view.scheme_options.len();
+            let current = if view.scheme_index >= 0
+                && usize::try_from(view.scheme_index).ok().is_some_and(|index| index < len)
+            {
+                usize::try_from(view.scheme_index).unwrap_or(0)
+            } else {
+                0
+            };
+            let options = view
+                .scheme_options
+                .iter()
+                .enumerate()
+                .map(|(index, label)| option(index, label.clone(), index == current))
+                .collect::<Vec<_>>();
+            let selected_index = options.iter().position(|candidate| candidate.selected);
+            let trigger_label = if options.is_empty() {
+                editor_tr("No color schemes are available.").to_owned()
+            } else {
+                options[current].label.clone()
+            };
+            EditorChoiceDropdownModel {
+                title: editor_tr("Color scheme").to_owned(),
+                trigger_label,
+                enabled: !pending && !options.is_empty(),
+                options,
+                selected_index,
+            }
+        }
+    };
+    Some(model)
+}
+
 // ---------------------------------------------------------------------------
 // Local input state (buffers, active field, save pending / failure)
 // ---------------------------------------------------------------------------
@@ -4679,6 +5218,65 @@ pub struct EditorThemePicker {
     pub anchor_y: f32,
     pub viewport_width: f32,
     pub viewport_height: f32,
+}
+
+/// One multi-option enum selector rendered as a dropdown in the Session
+/// Editor. The trigger mirrors the Settings input row; the popup is anchored
+/// in window space and reuses the same visual tokens as the Settings-style
+/// Appearance picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorChoiceDropdownKind {
+    SessionType,
+    AuthMethod,
+    SerialDataBits,
+    SerialParity,
+    SerialStopBits,
+    SerialFlowControl,
+    SerialNewline,
+    SerialHexNewline,
+    TelnetLocalEcho,
+    PrivateKey,
+    Proxy,
+    Encoding,
+    Icon,
+    TunnelKind,
+    SchemeFallback,
+}
+
+/// Open enum dropdown state (local UI only). The Host projection remains the
+/// source of truth for the current value and option list.
+#[derive(Debug, Clone)]
+pub struct EditorChoiceDropdown {
+    pub kind: EditorChoiceDropdownKind,
+    pub highlight: usize,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    pub scroll: ScrollHandle,
+}
+
+/// One option of a Session Editor enum dropdown. `host_index` is the option
+/// index passed to the owning Host UI call (not the row position when the
+/// option list is grouped or reordered, e.g. session icons).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorChoiceDropdownOption {
+    pub label: String,
+    pub host_index: usize,
+    pub selected: bool,
+    pub group: Option<String>,
+    pub icon: Option<&'static str>,
+}
+
+/// Derived view of one enum dropdown: title, current trigger label, options
+/// and whether the trigger is enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorChoiceDropdownModel {
+    pub title: String,
+    pub trigger_label: String,
+    pub options: Vec<EditorChoiceDropdownOption>,
+    pub selected_index: Option<usize>,
+    pub enabled: bool,
 }
 
 /// Whether the dropdown shows a search box (font presets can be numerous).
@@ -4771,24 +5369,27 @@ pub struct SessionEditorState {
     pub icon_custom: String,
     /// The focused control; only a visible text focus receives keyboard input.
     pub focus: EditorFocus,
-    /// Highlighted row of the General character-encoding list while that list
-    /// owns keyboard focus (local roving highlight; the Host selection only
-    /// changes after Space/Enter emits `select_editor_encoding_index`).
+    /// Legacy local encoding highlight kept for compatibility with the old
+    /// list renderer and its tests; the current UI uses the dropdown popup's
+    /// highlight and still commits through `select_editor_encoding_index`.
     pub encoding_highlight: usize,
     /// GPUI scroll handle tracked by the main section content column
     /// (`session-editor-content`); used to reveal the SSH algorithm region.
     content_scroll: ScrollHandle,
-    /// GPUI scroll handle tracked by the General encoding list; used to reveal
-    /// the highlighted encoding row.
+    /// Legacy GPUI scroll handle for the old General encoding list renderer.
     encoding_scroll: ScrollHandle,
     /// Local draft of the focused tri-state text / number / hex row.
     pub theme_text: Option<ThemeTextDraft>,
     /// Open Appearance dropdown picker (scheme / font-family).
     pub theme_picker: Option<EditorThemePicker>,
+    /// Open enum dropdown (session type, auth method, serial/Dropdown rows...).
+    pub choice_dropdown: Option<EditorChoiceDropdown>,
     /// Caret + selection of the focused single-line text control (char
     /// indices into the focused buffer; seeded at the end on first edit/paint
     /// and when entering a control).
     pub text_caret: Caret,
+    /// A left-button drag is extending the focused text selection.
+    pub text_dragging: bool,
     /// Focus target `text_caret` belongs to; switching focus re-seeds at end.
     text_caret_focus: Option<EditorFocus>,
     /// Login Script step sub-dialog buffers.
@@ -4872,7 +5473,9 @@ impl Default for SessionEditorState {
             encoding_scroll: ScrollHandle::new(),
             theme_text: None,
             theme_picker: None,
+            choice_dropdown: None,
             text_caret: Caret::default(),
+            text_dragging: false,
             text_caret_focus: None,
             login: LoginStepBuffers::default(),
             tunnel: TunnelBuffers::default(),
@@ -5009,6 +5612,8 @@ impl SessionEditorState {
             self.tunnel_dialog_open = view.tunnel_dialog_visible;
             self.theme_text = None;
             self.theme_picker = None;
+            self.choice_dropdown = None;
+            self.text_dragging = false;
             self.row_menu = None;
             self.row_menu_closing = None;
             self.focus = EditorFocus::None;
@@ -5058,6 +5663,8 @@ impl SessionEditorState {
             self.rendered_inherit_auth = view.inherit_auth;
             self.theme_text = None;
             self.theme_picker = None;
+            self.choice_dropdown = None;
+            self.text_dragging = false;
             self.rendered_session_type = view.session_type_text.clone();
             self.pending_action = None;
             self.action_error = None;
@@ -5111,6 +5718,7 @@ impl SessionEditorState {
         self.normalize_focus(view);
         self.prune_row_menu(view);
         self.prune_theme_picker(view);
+        self.prune_choice_dropdown(view);
     }
 
     /// Clear every buffer and transient flag (modal closed).
@@ -5128,7 +5736,9 @@ impl SessionEditorState {
         self.encoding_highlight = 0;
         self.theme_text = None;
         self.theme_picker = None;
+        self.choice_dropdown = None;
         self.text_caret = Caret::default();
+        self.text_dragging = false;
         self.text_caret_focus = None;
         self.login = LoginStepBuffers::default();
         self.tunnel = TunnelBuffers::default();
@@ -5197,6 +5807,22 @@ impl SessionEditorState {
         }
     }
 
+    /// Drop an open enum dropdown once its owning layer, disabled state or
+    /// projected option list no longer matches the latest projection.
+    fn prune_choice_dropdown(&mut self, view: &SessionEditorView) {
+        let Some(dropdown) = self.choice_dropdown.as_ref() else {
+            return;
+        };
+        let keep = !self.save_pending
+            && view.visible
+            && !view.discard_visible()
+            && editor_choice_dropdown_model(view, dropdown.kind, self.save_pending)
+                .is_some_and(|model| model.enabled && !model.options.is_empty());
+        if !keep {
+            self.choice_dropdown = None;
+        }
+    }
+
     // ---- focus management -------------------------------------------------
 
     /// Move focus to `focus`, initializing / dropping the tri-state text draft.
@@ -5207,6 +5833,8 @@ impl SessionEditorState {
     fn apply_focus(&mut self, view: &SessionEditorView, focus: EditorFocus) {
         if self.focus != focus {
             self.text_caret_focus = None;
+            self.text_dragging = false;
+            self.choice_dropdown = None;
             if matches!(&focus, EditorFocus::Encoding) {
                 self.encoding_highlight = usize::try_from(view.encoding_index)
                     .ok()
@@ -5235,8 +5863,7 @@ impl SessionEditorState {
         self.focus = focus;
     }
 
-    /// Highlighted row of the visible encoding list, clamped to the current
-    /// Host catalog (stale highlights never point past the list).
+    /// Legacy local encoding highlight clamped to the current Host catalog.
     #[must_use]
     pub fn encoding_highlight_index(&self, view: &SessionEditorView) -> usize {
         if view.encoding_options.is_empty() {
@@ -5246,7 +5873,7 @@ impl SessionEditorState {
             .min(view.encoding_options.len().saturating_sub(1))
     }
 
-    /// Move the local encoding highlight (pointer click on one row).
+    /// Set the legacy local encoding highlight directly.
     pub fn set_encoding_highlight(&mut self, view: &SessionEditorView, index: usize) {
         if view.encoding_options.is_empty() {
             return;
@@ -5260,8 +5887,9 @@ impl SessionEditorState {
         &self.content_scroll
     }
 
-    /// Handle tracked by the General character-encoding list.
+    /// Legacy handle tracked by the old General character-encoding list.
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn encoding_scroll_handle(&self) -> &ScrollHandle {
         &self.encoding_scroll
     }
@@ -5821,17 +6449,16 @@ fn editor_button(
         .justify_center()
         .px_3()
         .rounded_md()
-        .text_xs();
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD);
     button = match kind {
         EditorButtonKind::Primary => button
             .bg(theme.accent)
-            .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.accent_text),
         EditorButtonKind::Secondary => button.bg(theme.control_bg).text_color(theme.text_secondary),
         EditorButtonKind::Critical => button
-            .bg(theme.critical)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.accent_text),
+            .bg(theme.critical.opacity(0.12))
+            .text_color(theme.critical),
     };
     if enabled {
         button = button
@@ -5841,7 +6468,7 @@ fn editor_button(
                 EditorButtonKind::Secondary => style
                     .bg(theme.control_hover_bg)
                     .text_color(theme.text_primary),
-                EditorButtonKind::Critical => style.opacity(0.9),
+                EditorButtonKind::Critical => style.bg(theme.critical.opacity(0.2)),
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -6057,43 +6684,6 @@ pub fn editor_protocol_connection_title(view: &SessionEditorView) -> &'static st
     }
 }
 
-/// A form row: fixed-width label column (with a critical `*` for required
-/// fields) and a flexible control column.
-fn editor_form_row(
-    label: &'static str,
-    required: bool,
-    control: impl IntoElement,
-    theme: &Theme,
-) -> Div {
-    let label = editor_tr(label);
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .w_full()
-        .flex_none()
-        .child(
-            div()
-                .w(px(104.0))
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(label),
-                )
-                .when(required, |el| {
-                    el.child(div().text_xs().text_color(theme.critical).child("*"))
-                }),
-        )
-        .child(div().flex_1().min_w_0().child(control))
-}
-
 /// A block with a label above its body (used for the key list / legacy hint).
 fn editor_labeled_block(label: &'static str, body: impl IntoElement, theme: &Theme) -> Div {
     let label = editor_tr(label);
@@ -6112,20 +6702,17 @@ fn editor_labeled_block(label: &'static str, body: impl IntoElement, theme: &The
         .child(body)
 }
 
-/// Critical wash banner with a warning icon (missing key, unknown method).
+/// One-line critical status/validation note (same lightweight scale as
+/// Settings' inline errors; no boxed banner).
 fn editor_warning(theme: &Theme, text: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .flex_row()
         .items_start()
-        .gap_2()
+        .gap_1p5()
         .w_full()
         .flex_none()
-        .p_2()
-        .rounded_md()
-        .bg(theme.critical.opacity(0.10))
-        .border_1()
-        .border_color(theme.critical.opacity(0.45))
+        .px_1()
         .child(
             div()
                 .flex_none()
@@ -6141,20 +6728,16 @@ fn editor_warning(theme: &Theme, text: impl Into<SharedString>) -> Div {
         )
 }
 
-/// Neutral informational banner with a shield icon (agent / keyboard hints).
+/// One-line muted informational note (optionally with a small shield icon).
 fn editor_note(theme: &Theme, text: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .flex_row()
         .items_start()
-        .gap_2()
+        .gap_1p5()
         .w_full()
         .flex_none()
-        .p_2()
-        .rounded_md()
-        .bg(theme.surface_bg)
-        .border_1()
-        .border_color(theme.border)
+        .px_1()
         .child(
             div()
                 .flex_none()
@@ -6165,15 +6748,144 @@ fn editor_note(theme: &Theme, text: impl Into<SharedString>) -> Div {
                 .flex_1()
                 .min_w_0()
                 .text_xs()
-                .text_color(theme.text_secondary)
+                .text_color(theme.text_muted)
                 .child(text.into()),
         )
 }
 
-/// One single-line input box. The caller wires `on_focus` (which sets the
-/// matching `EditorFocus`); the focused field shows the accent focus border
-/// and caret. Secret fields render one bullet per character and expose only
-/// the masked string as their accessibility value — never the plaintext.
+/// Settings-style dropdown trigger (same 30px input height, radius, input
+/// background/border, 13px value and chevron as the Appearance picker).
+#[allow(clippy::too_many_arguments)]
+fn editor_dropdown_trigger(
+    id: SharedString,
+    aria_label: SharedString,
+    value: impl Into<SharedString>,
+    icon_name: Option<&'static str>,
+    enabled: bool,
+    focused: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_open: impl Fn(
+        &mut ShellView,
+        &MouseDownEvent,
+        &mut Window,
+        &mut Context<ShellView>,
+    ) + 'static,
+) -> Stateful<Div> {
+    let value: SharedString = value.into();
+    let mut trigger = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(aria_label)
+        .aria_value(value.clone())
+        .aria_disabled(!enabled)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .h(px(30.0))
+        .px_2p5()
+        .rounded_md()
+        .border_1()
+        .border_color(if focused && enabled {
+            theme.focus_ring
+        } else {
+            theme.input_border
+        })
+        .bg(if enabled {
+            theme.input_bg
+        } else {
+            theme.control_bg
+        })
+        .text_size(px(13.0))
+        .text_color(if enabled {
+            theme.text_primary
+        } else {
+            theme.text_muted
+        });
+    if let Some(icon_name) = icon_name {
+        trigger = trigger.child(icons::icon(
+            icon_name,
+            icons::ICON_SM,
+            if enabled {
+                theme.text_secondary
+            } else {
+                theme.text_disabled
+            },
+        ));
+    }
+    trigger = trigger
+        .child(div().flex_1().min_w_0().truncate().child(value))
+        .child(icons::icon(
+            "chevron-down",
+            14.0,
+            if enabled {
+                theme.text_secondary
+            } else {
+                theme.text_disabled
+            },
+        ));
+    if enabled {
+        trigger = trigger
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    on_open(this, ev, window, cx);
+                }),
+            );
+    } else {
+        trigger = trigger.opacity(0.5).cursor_not_allowed();
+    }
+    trigger
+}
+
+/// Left padding of the single-line input (matches Settings' `px_2p5` input).
+const EDITOR_INPUT_PAD_X: f32 = 10.0;
+
+/// Map a window-space pointer x to a char index in the displayed input value.
+/// The field paints the same `.SystemUIFont` 14px text that is measured here;
+/// `closest_index_for_x` already snaps to the nearest character boundary, so
+/// clicking the left/right half of a glyph lands before/after it.
+fn editor_input_index_at_x(
+    display: &str,
+    window: &Window,
+    bounds: Bounds<Pixels>,
+    pointer_x: f32,
+) -> usize {
+    if display.is_empty() {
+        return 0;
+    }
+    let offset = pointer_x - (bounds.origin.x.as_f32() + EDITOR_INPUT_PAD_X);
+    let run = gpui::TextRun {
+        len: display.len(),
+        font: gpui::Font::default(),
+        color: gpui::hsla(0.0, 0.0, 0.0, 1.0),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let layout = window.text_system().layout_line(
+        SharedString::from(display.to_owned()),
+        px(14.0),
+        &[run],
+        None,
+    );
+    let mut byte = layout.closest_index_for_x(px(offset)).min(display.len());
+    while byte > 0 && !display.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    display[..byte].chars().count()
+}
+
+/// One single-line input box. Clicking places the caret at the clicked
+/// character and dragging extends the selection; the focused field shows the
+/// accent focus border, selection wash and caret. Secret fields render one
+/// bullet per character and expose only the masked string as their
+/// accessibility value — never the plaintext.
 #[allow(clippy::too_many_arguments)]
 fn editor_focus_input(
     id: SharedString,
@@ -6193,8 +6905,16 @@ fn editor_focus_input(
     } else {
         value.to_owned()
     };
-    let focus_left = focus_target.clone();
-    let focus_right = focus_target;
+    let focus_right = focus_target.clone();
+    let bounds_store: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+    let bounds_for_click = bounds_store.clone();
+    let display_for_click = display.clone();
+    let focus_for_click = focus_target.clone();
+    let entity_for_move = cx.entity();
+    let bounds_for_move = bounds_store.clone();
+    let display_for_move = display.clone();
+    let focus_for_move = focus_target;
+    let entity_for_up = cx.entity();
     let mut el = div()
         .id(id)
         .role(if masked {
@@ -6213,10 +6933,11 @@ fn editor_focus_input(
         .items_center()
         .gap_1()
         .w_full()
-        .min_h(px(32.0))
-        .px_3()
+        .min_h(px(30.0))
+        .px_2p5()
         .py_1()
         .rounded_md()
+        .relative()
         .bg(theme.input_bg)
         .border_1()
         .border_color(if active {
@@ -6227,10 +6948,23 @@ fn editor_focus_input(
         .cursor_text()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _ev, _window, cx| {
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                this.session_editor_focus_from_click(focus_left.clone(), cx);
-                cx.notify();
+                let bounds = *bounds_for_click.borrow();
+                let index = bounds.map_or(0, |bounds| {
+                    editor_input_index_at_x(
+                        &display_for_click,
+                        window,
+                        bounds,
+                        ev.position.x.as_f32(),
+                    )
+                });
+                this.session_editor_text_mouse_down(
+                    focus_for_click.clone(),
+                    index,
+                    window,
+                    cx,
+                );
             }),
         )
         .on_mouse_down(
@@ -6285,6 +7019,71 @@ fn editor_focus_input(
                 .child(SharedString::from(display)),
         );
     }
+    let bounds_for_probe = bounds_store;
+    let drag_canvas = gpui::canvas(
+        move |bounds, _window, _cx| {
+            *bounds_for_probe.borrow_mut() = Some(bounds);
+        },
+        move |_bounds, _size, window, _cx| {
+            if active {
+                let entity = entity_for_move.clone();
+                let display = display_for_move.clone();
+                let focus = focus_for_move.clone();
+                let bounds_store = bounds_for_move.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let Some(bounds) = *bounds_store.borrow() else {
+                        return;
+                    };
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        entity.update(cx, |this, cx| {
+                            if this.session_editor.focus == focus
+                                && this.session_editor.text_dragging
+                            {
+                                this.session_editor.text_dragging = false;
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
+                    let index =
+                        editor_input_index_at_x(&display, window, bounds, ev.position.x.as_f32());
+                    entity.update(cx, |this, cx| {
+                        if this.session_editor.focus != focus
+                            || !this.session_editor.text_dragging
+                            || this.session_editor.save_pending
+                        {
+                            return;
+                        }
+                        let view = this.state().editor.clone();
+                        if this.session_editor.set_focus_caret_to(&view, index) {
+                            cx.notify();
+                        }
+                    });
+                });
+                let entity = entity_for_up.clone();
+                let focus = focus_for_move.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                    if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                        return;
+                    }
+                    entity.update(cx, |this, cx| {
+                        if this.session_editor.focus == focus
+                            && this.session_editor.text_dragging
+                        {
+                            this.session_editor.text_dragging = false;
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+    el = el.child(drag_canvas);
     el
 }
 
@@ -6332,56 +7131,6 @@ fn editor_tag(label: impl Into<SharedString>, active: bool, theme: &Theme) -> Di
         .child(label.into())
 }
 
-/// Settings-style inline switch with its label (tokens / enabled). The Host
-/// owns the state; clicking emits `on_click` (the caller dispatches the toggle
-/// call). Matches the Settings switch track/knob/colours: 32x18, accent when
-/// on, knob right.
-#[allow(clippy::too_many_arguments)]
-fn editor_toggle_pill(
-    id: SharedString,
-    label: impl Into<SharedString>,
-    aria_label: impl Into<SharedString>,
-    checked: bool,
-    enabled: bool,
-    theme: &Theme,
-    cx: &mut Context<ShellView>,
-    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
-) -> Stateful<Div> {
-    let label: SharedString = label.into();
-    let mut el = div()
-        .id(id)
-        .role(Role::Switch)
-        .aria_label(aria_label.into())
-        .aria_toggled(if checked {
-            gpui::Toggled::True
-        } else {
-            gpui::Toggled::False
-        })
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .flex_none()
-        .text_size(px(13.0))
-        .text_color(theme.text_primary);
-    if enabled {
-        el = el
-            .cursor_pointer()
-            .hover(move |style| style.text_color(theme.text_primary))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
-    } else {
-        el = el.opacity(0.5).cursor_not_allowed();
-    }
-    el.child(label)
-        .child(super::settings_style::switch_control(theme, checked))
-}
-
 /// Convert a projected sRGB triple into a GPUI colour (scheme swatches).
 fn rgba_from_rgb(color: [u8; 3]) -> Rgba {
     Rgba {
@@ -6390,45 +7139,6 @@ fn rgba_from_rgb(color: [u8; 3]) -> Rgba {
         b: f32::from(color[2]) / 255.0,
         a: 1.0,
     }
-}
-
-/// A small chevron button for the choice cyclers / section toolbars.
-#[allow(clippy::too_many_arguments)]
-fn editor_chevron_button(
-    id: SharedString,
-    icon_name: &'static str,
-    aria_label: impl Into<SharedString>,
-    enabled: bool,
-    theme: &Theme,
-    cx: &mut Context<ShellView>,
-    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
-) -> Stateful<Div> {
-    let mut el = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(aria_label.into())
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(26.0))
-        .rounded(px(4.0))
-        .text_color(theme.text_secondary);
-    if enabled {
-        el = el
-            .cursor_pointer()
-            .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
-    } else {
-        el = el.opacity(0.35).cursor_not_allowed();
-    }
-    el.child(icons::icon(icon_name, 14.0, theme.text_secondary))
 }
 
 /// Square checkbox used by the SSH algorithm allowlist. Host-owned state:
@@ -6535,55 +7245,6 @@ fn editor_arrow_button(
     el.child(glyph)
 }
 
-/// One segmented-control option (tunnel kind / icon preset).
-#[allow(clippy::too_many_arguments)]
-fn editor_segment(
-    id: SharedString,
-    label: impl Into<SharedString>,
-    selected: bool,
-    enabled: bool,
-    theme: &Theme,
-    cx: &mut Context<ShellView>,
-    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
-) -> Stateful<Div> {
-    let label: SharedString = label.into();
-    let mut el = div()
-        .id(id)
-        .role(Role::ListItem)
-        .aria_label(label.clone())
-        .aria_selected(selected)
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(24.0))
-        .px_2p5()
-        .rounded(px(4.0))
-        .text_xs()
-        .text_color(if selected {
-            theme.text_primary
-        } else {
-            theme.text_secondary
-        })
-        .when(selected, |el| {
-            el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
-        });
-    if enabled {
-        el = el
-            .cursor_pointer()
-            .hover(move |style| style.text_color(theme.text_primary))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
-    } else {
-        el = el.opacity(0.5).cursor_not_allowed();
-    }
-    el.child(label)
-}
-
 /// Full-window scrim: `theme.scrim`, centered card, `occlude()` so nothing
 /// behind the modal can be hovered or clicked. Left click requests close
 /// through the Host; right/middle clicks are only swallowed.
@@ -6669,84 +7330,6 @@ fn icon_option_label(index: i32) -> &'static str {
     icon_option(index)
         .map(|(_, _, label)| label)
         .unwrap_or("Default")
-}
-
-/// Compact 8 × 2 icon grid for the built-in session icons. Selection is
-/// Host-owned: a click sends `update_editor_icon_index` and the projected
-/// `icon_index` decides which tile is highlighted.
-fn session_editor_icon_grid(
-    selected: i32,
-    enabled: bool,
-    theme: &Theme,
-    cx: &mut Context<ShellView>,
-) -> Div {
-    let mut grid = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .flex_none()
-        .p(px(4.0))
-        .rounded_md()
-        .bg(theme.control_bg);
-    for row_options in SESSION_ICON_OPTIONS.chunks_exact(8) {
-        let mut row = div().flex().flex_row().gap_1().flex_none();
-        for &(index, asset_name, _) in row_options {
-            let label = SharedString::from(editor_tr(icon_option_label(index)));
-            let selected_tile = selected == index;
-            let tint = if selected_tile {
-                theme.accent
-            } else {
-                theme.text_secondary
-            };
-            let hover_bg = if selected_tile {
-                theme.accent_soft
-            } else {
-                theme.control_hover_bg
-            };
-            let mut tile = div()
-                .id(SharedString::from(format!(
-                    "session-editor-icon-option-{index}"
-                )))
-                .role(Role::ListItem)
-                .aria_label(label.clone())
-                .aria_selected(selected_tile)
-                .aria_disabled(!enabled)
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(30.0))
-                .rounded(px(4.0))
-                // Reserve the 1px border so selecting an icon changes only
-                // its colour and never shifts the glyph.
-                .border_1()
-                .border_color(if selected_tile {
-                    theme.accent
-                } else {
-                    theme.accent.alpha(0.0)
-                })
-                .when(selected_tile, |el| el.bg(theme.accent_soft))
-                .child(icons::icon(asset_name, icons::ICON_LG, tint));
-            if enabled {
-                tile = tile
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.session_editor_select_icon_index(index, window, cx);
-                        }),
-                    );
-            } else {
-                tile = tile.opacity(0.5).cursor_not_allowed();
-            }
-            let tile = accessibility::with_tooltip(tile, label, theme);
-            row = row.child(tile);
-        }
-        grid = grid.child(row);
-    }
-    grid
 }
 
 /// Small × close button for sub-dialog headers (same idiom as the editor
@@ -6835,6 +7418,65 @@ impl ShellView {
         cx.notify();
     }
 
+    /// One Settings-style row whose right-hand control is an enum dropdown
+    /// trigger. `focus` is the existing keyboard stop (if this selector was
+    /// already reachable by Tab); clicking a click-only selector leaves the
+    /// current focus stop untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn session_editor_dropdown_row(
+        &self,
+        view: &SessionEditorView,
+        kind: EditorChoiceDropdownKind,
+        focus: Option<EditorFocus>,
+        title: impl Into<SharedString>,
+        description: impl Into<SharedString>,
+        trigger_icon: Option<&'static str>,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let title: SharedString = title.into();
+        let description: SharedString = description.into();
+        let Some(model) = editor_choice_dropdown_model(
+            view,
+            kind,
+            self.session_editor.save_pending,
+        ) else {
+            return div();
+        };
+        let focused = focus
+            .as_ref()
+            .is_some_and(|target| self.session_editor.focus == *target);
+        let focus_for_click = focus.clone();
+        let trigger = editor_dropdown_trigger(
+            SharedString::from(format!("session-editor-dropdown-{kind:?}")),
+            SharedString::from(model.title.clone()),
+            SharedString::from(model.trigger_label.clone()),
+            trigger_icon,
+            model.enabled,
+            focused,
+            theme,
+            cx,
+            move |this, ev, window, cx| {
+                this.session_editor_choice_trigger_clicked(
+                    kind,
+                    focus_for_click.clone(),
+                    ev,
+                    window,
+                    cx,
+                );
+            },
+        );
+        let row = super::settings_style::input_row(
+            title,
+            description,
+            false,
+            trigger,
+            false,
+            theme,
+        );
+        editor_focus_frame(focused, theme, row)
+    }
+
     /// Append typed / pasted text to the focused control and send the full new
     /// value to the Host. Secret buffers are sent too (the Host owns the
     /// draft) but never logged or rendered.
@@ -6907,7 +7549,34 @@ impl ShellView {
         self.session_editor_set_focus(&view, focus, cx);
     }
 
-    /// Focus the General character-encoding list on the clicked row.
+    /// Left click / drag in a Session Editor text box: hand keyboard focus to
+    /// the native window root, focus the logical field, place the caret at the
+    /// clicked character and start a drag selection from that anchor.
+    fn session_editor_text_mouse_down(
+        &mut self,
+        focus: EditorFocus,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        let view = self.state().editor.clone();
+        self.focus_terminal(window, cx);
+        self.session_editor.set_focus(&view, focus.clone());
+        let len = self
+            .session_editor
+            .focus_text(&view, &focus)
+            .map_or(0, |text| text_edit::char_len(&text));
+        self.session_editor.text_caret = Caret::at(index.min(len));
+        self.session_editor.text_caret_focus = Some(focus);
+        self.session_editor.text_dragging = focus_is_text(&view, &self.session_editor.focus);
+        cx.notify();
+    }
+
+    /// Focus the General character-encoding trigger and remember the clicked
+    /// option index for the legacy local highlight.
     fn session_editor_focus_encoding(&mut self, index: usize, cx: &mut Context<Self>) {
         let view = self.state().editor.clone();
         if self.session_editor.save_pending {
@@ -6918,9 +7587,9 @@ impl ShellView {
         cx.notify();
     }
 
-    /// Cycle one protocol choice row by `delta` (Left/Up = -1, Right/Down = +1,
-    /// Space/Enter = +1) and send its existing Host call. Only visible rows
-    /// act; pending saves are ignored exactly like every other editor action.
+    /// Cycle one closed protocol dropdown by `delta` (Left/Up = -1,
+    /// Right/Down = +1) and send its existing Host call. Only visible rows act;
+    /// pending saves are ignored exactly like every other editor action.
     fn session_editor_cycle_choice(
         &mut self,
         control: EditorChoiceControl,
@@ -6989,8 +7658,8 @@ impl ShellView {
         self.session_editor_emit(action, window, cx);
     }
 
-    /// Move the local encoding-list highlight by `delta` (Up/Down). The Host
-    /// selection is untouched until Space/Enter commits the highlighted row.
+    /// Legacy local encoding-highlight movement; the dropdown popup now owns
+    /// highlight movement and this remains for compatibility with old tests.
     fn session_editor_move_encoding_highlight(
         &mut self,
         view: &SessionEditorView,
@@ -7014,7 +7683,7 @@ impl ShellView {
         cx.notify();
     }
 
-    /// Commit the highlighted encoding row through
+    /// Legacy commit of the local encoding highlight through
     /// `select_editor_encoding_index`.
     fn session_editor_select_encoding_highlight(
         &mut self,
@@ -7193,6 +7862,7 @@ impl ShellView {
                 viewport_height * 0.28,
             )
         });
+        self.session_editor.choice_dropdown = None;
         self.session_editor.theme_picker = Some(EditorThemePicker {
             key,
             query: String::new(),
@@ -7404,6 +8074,360 @@ impl ShellView {
                 }
                 list = list.child(row);
             }
+        }
+        card = card.child(list);
+        deferred(anchored().position(gpui::point(px(x), px(y))).child(card))
+            .with_priority(13)
+            .into_any_element()
+    }
+
+    /// Open one enum dropdown at the click anchor (or a viewport-centred
+    /// fallback when opened from the keyboard). The Host projection remains
+    /// the only source of the current value; nothing is flipped locally.
+    fn session_editor_open_choice_dropdown(
+        &mut self,
+        kind: EditorChoiceDropdownKind,
+        anchor: Option<(f32, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        let view = self.state().editor.clone();
+        let Some(model) =
+            editor_choice_dropdown_model(&view, kind, self.session_editor.save_pending)
+        else {
+            return;
+        };
+        if !model.enabled || model.options.is_empty() {
+            return;
+        }
+        let highlight = model
+            .selected_index
+            .unwrap_or(0)
+            .min(model.options.len().saturating_sub(1));
+        let viewport = window.viewport_size();
+        let viewport_width = viewport.width.as_f32();
+        let viewport_height = viewport.height.as_f32();
+        let (anchor_x, anchor_y) = anchor.unwrap_or_else(|| {
+            (
+                viewport_width / 2.0 - THEME_PICKER_WIDTH / 2.0,
+                viewport_height * 0.28,
+            )
+        });
+        self.session_editor.theme_picker = None;
+        self.session_editor.choice_dropdown = Some(EditorChoiceDropdown {
+            kind,
+            highlight,
+            anchor_x,
+            anchor_y,
+            viewport_width,
+            viewport_height,
+            scroll: ScrollHandle::new(),
+        });
+        cx.notify();
+    }
+
+    /// Click on an enum trigger: focus the owning control when it is one of
+    /// the existing keyboard stops (keeping the same Tab order), then open
+    /// the dropdown below the click point.
+    fn session_editor_choice_trigger_clicked(
+        &mut self,
+        kind: EditorChoiceDropdownKind,
+        focus: Option<EditorFocus>,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_editor.save_pending {
+            return;
+        }
+        let view = self.state().editor.clone();
+        self.focus_terminal(window, cx);
+        if let Some(focus) = focus {
+            self.session_editor.set_focus(&view, focus);
+        }
+        self.session_editor_open_choice_dropdown(
+            kind,
+            Some((
+                ev.position.x.as_f32() - THEME_PICKER_WIDTH / 2.0,
+                ev.position.y.as_f32() + 16.0,
+            )),
+            window,
+            cx,
+        );
+    }
+
+    /// Commit the highlighted option of the open enum dropdown through its
+    /// existing Host UI call, close the popup, and wait for the projection.
+    fn session_editor_confirm_choice_dropdown(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dropdown) = self.session_editor.choice_dropdown.take() else {
+            return;
+        };
+        if self.session_editor.save_pending {
+            cx.notify();
+            return;
+        }
+        let view = self.state().editor.clone();
+        let Some(model) = editor_choice_dropdown_model(&view, dropdown.kind, false) else {
+            cx.notify();
+            return;
+        };
+        let highlight = editor_choice_dropdown_highlight(dropdown.highlight, model.options.len());
+        let Some(option) = model.options.get(highlight) else {
+            cx.notify();
+            return;
+        };
+        let Ok(index) = i32::try_from(option.host_index) else {
+            cx.notify();
+            return;
+        };
+        match dropdown.kind {
+            EditorChoiceDropdownKind::SessionType => {
+                self.session_editor_emit(select_editor_session_type_action(index), window, cx);
+            }
+            EditorChoiceDropdownKind::AuthMethod => {
+                if let Some(method) = EditorAuthMethod::ALL.get(option.host_index) {
+                    self.session_editor_set_auth_method(*method, window, cx);
+                }
+            }
+            EditorChoiceDropdownKind::SerialDataBits => {
+                if let Some(bits) = ["5", "6", "7", "8"].get(option.host_index) {
+                    self.session_editor_emit(update_editor_serial_data_bits_action(bits), window, cx);
+                }
+            }
+            EditorChoiceDropdownKind::SerialParity => {
+                self.session_editor_emit(select_editor_serial_parity_action(index), window, cx);
+            }
+            EditorChoiceDropdownKind::SerialStopBits => {
+                self.session_editor_emit(select_editor_serial_stop_bits_action(index), window, cx);
+            }
+            EditorChoiceDropdownKind::SerialFlowControl => {
+                self.session_editor_emit(
+                    select_editor_serial_flow_control_action(index),
+                    window,
+                    cx,
+                );
+            }
+            EditorChoiceDropdownKind::SerialNewline => {
+                self.session_editor_emit(select_editor_serial_newline_action(index), window, cx);
+            }
+            EditorChoiceDropdownKind::SerialHexNewline => {
+                self.session_editor_emit(
+                    select_editor_serial_hex_send_newline_action(index),
+                    window,
+                    cx,
+                );
+            }
+            EditorChoiceDropdownKind::TelnetLocalEcho => {
+                self.session_editor_emit(
+                    select_editor_telnet_local_echo_action(index),
+                    window,
+                    cx,
+                );
+            }
+            EditorChoiceDropdownKind::PrivateKey => {
+                self.session_editor_select_key(index, window, cx);
+            }
+            EditorChoiceDropdownKind::Proxy => {
+                self.session_editor_choose_proxy(index, window, cx);
+            }
+            EditorChoiceDropdownKind::Encoding => {
+                self.session_editor_focus_encoding(option.host_index, cx);
+                self.session_editor_emit(select_editor_encoding_action(index), window, cx);
+            }
+            EditorChoiceDropdownKind::Icon => {
+                self.session_editor_select_icon_index(index, window, cx);
+            }
+            EditorChoiceDropdownKind::TunnelKind => {
+                if let Some(kind) = EditorTunnelKind::ALL.get(option.host_index) {
+                    self.session_editor_set_tunnel_kind(*kind, window, cx);
+                }
+            }
+            EditorChoiceDropdownKind::SchemeFallback => {
+                self.session_editor_select_scheme(index, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Window-anchored enum option popup. Shares the Appearance picker's
+    /// tokens: 320px wide, 30px rows, 4px option radius, accent-soft highlight,
+    /// check on the projected current option, max 8 visible rows and an
+    /// independent scroller that follows the keyboard highlight.
+    fn session_editor_choice_dropdown(
+        &self,
+        view: &SessionEditorView,
+        dropdown: &EditorChoiceDropdown,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> AnyElement {
+        let Some(model) =
+            editor_choice_dropdown_model(view, dropdown.kind, self.session_editor.save_pending)
+        else {
+            return div().into_any_element();
+        };
+        let mut content_height = 0.0f32;
+        let mut previous_group: Option<&str> = None;
+        for candidate in &model.options {
+            let group = candidate.group.as_deref();
+            if group.is_some() && group != previous_group {
+                content_height += 22.0;
+            }
+            previous_group = group;
+            content_height += THEME_PICKER_ROW_HEIGHT;
+        }
+        let body_height = content_height
+            .min((THEME_PICKER_MAX_ROWS as f32) * THEME_PICKER_ROW_HEIGHT)
+            .max(THEME_PICKER_ROW_HEIGHT);
+        let total_height = body_height + THEME_PICKER_PADDING * 2.0;
+        let (x, y) = context_menu_origin(
+            (dropdown.anchor_x, dropdown.anchor_y),
+            (THEME_PICKER_WIDTH, total_height),
+            (dropdown.viewport_width, dropdown.viewport_height),
+        );
+        let highlight = editor_choice_dropdown_highlight(
+            dropdown.highlight,
+            model.options.len(),
+        );
+        let mut child_index = 0usize;
+        let mut seen_group: Option<&str> = None;
+        for (position, candidate) in model.options.iter().enumerate() {
+            let group = candidate.group.as_deref();
+            if group.is_some() && group != seen_group {
+                child_index += 1;
+            }
+            seen_group = group;
+            if position == highlight {
+                break;
+            }
+            child_index += 1;
+        }
+        dropdown.scroll.scroll_to_item(child_index);
+        let mut card = div()
+            .id(SharedString::from(format!(
+                "session-editor-choice-dropdown-{}",
+                dropdown.kind as usize
+            )))
+            .role(Role::Menu)
+            .aria_label(SharedString::from(model.title.clone()))
+            .occlude()
+            .flex()
+            .flex_col()
+            .w(px(THEME_PICKER_WIDTH))
+            .max_h(px(total_height + 2.0))
+            .p(px(THEME_PICKER_PADDING))
+            .rounded_md()
+            .border_1()
+            .border_color(theme.menu_border)
+            .bg(theme.menu_bg)
+            .shadow_lg()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            );
+        let list = div()
+            .id("session-editor-choice-dropdown-list")
+            .flex()
+            .flex_col()
+            .w_full()
+            .flex_none()
+            .max_h(px(body_height))
+            .overflow_y_scroll()
+            .track_scroll(&dropdown.scroll)
+            .on_scroll(cx.listener(|_this, _ev: &ScrollEvent, _window, cx| {
+                cx.stop_propagation();
+            }));
+        let mut list = list;
+        let mut rendered_group: Option<&str> = None;
+        for (position, candidate) in model.options.iter().enumerate() {
+            let group = candidate.group.as_deref();
+            if let Some(group) = group {
+                if rendered_group != Some(group) {
+                    rendered_group = Some(group);
+                    list = list.child(
+                        div()
+                            .flex_none()
+                            .h(px(22.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(group.to_owned())),
+                    );
+                }
+            }
+            let label = SharedString::from(candidate.label.clone());
+            let selected = candidate.selected;
+            let highlighted = position == highlight;
+            let mut row = div()
+                .id(SharedString::from(format!(
+                    "session-editor-choice-dropdown-option-{position}"
+                )))
+                .role(Role::ListItem)
+                .aria_label(label.clone())
+                .aria_selected(selected)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .flex_none()
+                .h(px(THEME_PICKER_ROW_HEIGHT))
+                .px_2p5()
+                .rounded(px(4.0))
+                .text_size(px(13.0))
+                .text_color(if selected {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                })
+                .when(selected || highlighted, |el| {
+                    el.bg(theme.accent_soft).text_color(theme.text_primary)
+                })
+                .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(open) = this.session_editor.choice_dropdown.as_mut() {
+                            open.highlight = position;
+                        }
+                        this.session_editor_confirm_choice_dropdown(window, cx);
+                    }),
+                );
+            if let Some(icon_name) = candidate.icon {
+                row = row.child(icons::icon(
+                    icon_name,
+                    icons::ICON_SM,
+                    if selected {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    },
+                ));
+            }
+            row = row.child(div().min_w_0().truncate().child(label));
+            if selected {
+                row = row.child(div().flex_none().child(icons::icon(
+                    "check",
+                    12.0,
+                    theme.accent,
+                )));
+            }
+            list = list.child(row);
         }
         card = card.child(list);
         deferred(anchored().position(gpui::point(px(x), px(y))).child(card))
@@ -7982,6 +9006,56 @@ impl ShellView {
     ) {
         match intent {
             EditorKeyIntent::Ignore => {}
+            EditorKeyIntent::DropdownOpen => {
+                let focus = self.session_editor.focus.clone();
+                if let Some(kind) = editor_choice_kind_for_focus(&focus) {
+                    self.session_editor_open_choice_dropdown(kind, None, window, cx);
+                }
+            }
+            EditorKeyIntent::DropdownMove(delta) => {
+                let view = self.state().editor.clone();
+                let Some(dropdown) = self.session_editor.choice_dropdown.as_ref() else {
+                    return;
+                };
+                let kind = dropdown.kind;
+                let highlight = dropdown.highlight;
+                let Some(model) = editor_choice_dropdown_model(&view, kind, false) else {
+                    self.session_editor.choice_dropdown = None;
+                    cx.notify();
+                    return;
+                };
+                let len = model.options.len();
+                let next = if len == 0 {
+                    0
+                } else {
+                    let current = i32::try_from(editor_choice_dropdown_highlight(highlight, len))
+                        .unwrap_or(0);
+                    let next = (current + delta).rem_euclid(i32::try_from(len).unwrap_or(1));
+                    usize::try_from(next).unwrap_or(0)
+                };
+                if let Some(dropdown) = self.session_editor.choice_dropdown.as_mut() {
+                    dropdown.highlight = next;
+                }
+                cx.notify();
+            }
+            EditorKeyIntent::DropdownConfirm => {
+                self.session_editor_confirm_choice_dropdown(window, cx);
+            }
+            EditorKeyIntent::DropdownClose => {
+                if self.session_editor.choice_dropdown.take().is_some() {
+                    cx.notify();
+                }
+            }
+            EditorKeyIntent::DropdownCloseFocusNext
+            | EditorKeyIntent::DropdownCloseFocusPrev => {
+                self.session_editor.choice_dropdown = None;
+                let view = self.state().editor.clone();
+                let forward = matches!(intent, EditorKeyIntent::DropdownCloseFocusNext);
+                if let Some(next) = next_focus(&view, &self.session_editor.focus, forward) {
+                    self.session_editor.set_focus(&view, next);
+                }
+                cx.notify();
+            }
             EditorKeyIntent::PickerOpen => self.session_editor_open_theme_picker(None, window, cx),
             EditorKeyIntent::PickerMove(delta) => {
                 let view = self.state().editor.clone();
@@ -8252,101 +9326,36 @@ impl ShellView {
         }
     }
 
-    /// Header: title (New/Edit Session), folder + dirty meta line, close ×.
-    fn session_editor_header(
+    /// Settings-style content header: current section title (16px semibold)
+    /// over one short muted description. The session title/folder/dirty meta
+    /// lives in the left navigation header.
+    fn session_editor_content_header(
         &self,
         view: &SessionEditorView,
         theme: &Theme,
-        cx: &mut Context<ShellView>,
     ) -> Div {
-        let title = editor_tr(view.title());
-        let folder_line = session_editor_folder_line(view);
-        let mut meta = div().flex().flex_row().items_center().gap_2().min_w_0();
-        let has_folder = folder_line.is_some();
-        if let Some(folder) = folder_line {
-            meta = meta
-                .child(
-                    div()
-                        .flex_none()
-                        .child(icons::icon("folder", 13.0, theme.text_muted)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from(folder)),
-                );
-        }
-        if view.is_dirty {
-            meta = meta.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .flex_none()
-                    .child(div().size(px(6.0)).rounded_full().bg(theme.caution))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.caution)
-                            .child(editor_tr("Unsaved changes")),
-                    ),
-            );
-        }
-        let has_meta = has_folder || view.is_dirty;
-
+        let section = view.section();
         div()
             .flex_none()
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
+            .flex_col()
+            .gap_1()
             .w_full()
             .px_5()
             .pt_4()
             .pb_3()
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(title),
-                    )
-                    .when(has_meta, |el| el.child(meta)),
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(editor_tr(section.label())),
             )
             .child(
                 div()
-                    .id("session-editor-close")
-                    .role(Role::Button)
-                    .aria_label(editor_tr("Close Session Editor"))
-                    .size(px(24.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
+                    .text_xs()
                     .text_color(theme.text_muted)
-                    .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.session_editor_request_close(window, cx);
-                        }),
-                    )
-                    .child("×"),
+                    .child(editor_tr(section.description())),
             )
     }
 
@@ -8422,44 +9431,16 @@ impl ShellView {
                 ))
                 .child(super::settings_style::divider(theme));
         } else if !view.session_type_options.is_empty() {
-            let type_options: Vec<(SharedString, bool)> = view
-                .session_type_options
-                .iter()
-                .enumerate()
-                .map(|(index, option)| {
-                    (
-                        SharedString::from(editor_label_tr(&option.label)),
-                        i32::try_from(index).ok() == Some(view.session_type_index),
-                    )
-                })
-                .collect();
             common = common
-                .child(editor_focus_frame(
-                    *focus == EditorFocus::Choice(EditorChoiceControl::SessionType),
+                .child(self.session_editor_dropdown_row(
+                    view,
+                    EditorChoiceDropdownKind::SessionType,
+                    Some(EditorFocus::Choice(EditorChoiceControl::SessionType)),
+                    editor_tr("Session type"),
+                    editor_tr("Choose the protocol for this session."),
+                    None,
                     theme,
-                    super::settings_style::choice_row(
-                        "session-editor-type",
-                        editor_tr("Session type"),
-                        editor_tr("Choose the protocol for this session."),
-                        &type_options,
-                        !pending,
-                        false,
-                        theme,
-                        cx,
-                        Rc::new(|this, index, window, cx| {
-                            if let Ok(index) = i32::try_from(index) {
-                                this.session_editor_focus_from_click(
-                                    EditorFocus::Choice(EditorChoiceControl::SessionType),
-                                    cx,
-                                );
-                                this.session_editor_emit(
-                                    select_editor_session_type_action(index),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    ),
+                    cx,
                 ))
                 .child(super::settings_style::divider(theme));
         }
@@ -8553,221 +9534,76 @@ impl ShellView {
                 ))
                 .child(super::settings_style::divider(theme));
 
-            let data_bits_options: Vec<(SharedString, bool)> = ["5", "6", "7", "8"]
-                .iter()
-                .map(|bits| {
-                    (
-                        SharedString::from(*bits),
-                        view.serial_data_bits_text.trim() == *bits,
-                    )
-                })
-                .collect();
             group = group
-                .child(editor_focus_frame(
-                    *focus == EditorFocus::Choice(EditorChoiceControl::SerialDataBits),
+                .child(self.session_editor_dropdown_row(
+                    view,
+                    EditorChoiceDropdownKind::SerialDataBits,
+                    Some(EditorFocus::Choice(EditorChoiceControl::SerialDataBits)),
+                    editor_tr("Data bits"),
+                    editor_tr("Number of data bits per character."),
+                    None,
                     theme,
-                    super::settings_style::choice_row(
-                        "session-editor-serial-data-bits",
-                        editor_tr("Data bits"),
-                        editor_tr("Number of data bits per character."),
-                        &data_bits_options,
-                        !pending,
-                        false,
-                        theme,
-                        cx,
-                        Rc::new(|this, index, window, cx| {
-                            if let Some(bits) = ["5", "6", "7", "8"].get(index) {
-                                this.session_editor_focus_from_click(
-                                    EditorFocus::Choice(EditorChoiceControl::SerialDataBits),
-                                    cx,
-                                );
-                                this.session_editor_emit(
-                                    update_editor_serial_data_bits_action(bits),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    ),
+                    cx,
                 ))
                 .child(super::settings_style::divider(theme));
-
-            let choice_labels = |labels: &'static [&'static str]| -> Vec<(SharedString, bool)> {
-                labels
-                    .iter()
-                    .map(|label| (SharedString::from(editor_tr(label)), false))
-                    .collect()
-            };
-            // The transport only implements none / odd / even, which is also
-            // the Host index order (indices 0..=2); Mark/Space are not offered
-            // as selectable rows.
-            let mut parity_options = choice_labels(&["None", "Odd", "Even"]);
-            for (index, option) in parity_options.iter_mut().enumerate() {
-                option.1 = i32::try_from(index).ok() == Some(view.serial_parity_index);
-            }
             group = group
-                .child(editor_focus_frame(
-                    *focus == EditorFocus::Choice(EditorChoiceControl::SerialParity),
+                .child(self.session_editor_dropdown_row(
+                    view,
+                    EditorChoiceDropdownKind::SerialParity,
+                    Some(EditorFocus::Choice(EditorChoiceControl::SerialParity)),
+                    editor_tr("Parity"),
+                    editor_tr("Parity bit used for each character."),
+                    None,
                     theme,
-                    super::settings_style::choice_row(
-                        "session-editor-serial-parity",
-                        editor_tr("Parity"),
-                        editor_tr("Parity bit used for each character."),
-                        &parity_options,
-                        !pending,
-                        false,
-                        theme,
-                        cx,
-                        Rc::new(|this, index, window, cx| {
-                            if let Ok(index) = i32::try_from(index) {
-                                this.session_editor_focus_from_click(
-                                    EditorFocus::Choice(EditorChoiceControl::SerialParity),
-                                    cx,
-                                );
-                                this.session_editor_emit(
-                                    select_editor_serial_parity_action(index),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    ),
+                    cx,
                 ))
                 .child(super::settings_style::divider(theme));
-
-            let mut stop_options = choice_labels(&["One", "Two"]);
-            for (index, option) in stop_options.iter_mut().enumerate() {
-                option.1 = i32::try_from(index).ok() == Some(view.serial_stop_bits_index);
-            }
             group = group
-                .child(editor_focus_frame(
-                    *focus == EditorFocus::Choice(EditorChoiceControl::SerialStopBits),
+                .child(self.session_editor_dropdown_row(
+                    view,
+                    EditorChoiceDropdownKind::SerialStopBits,
+                    Some(EditorFocus::Choice(EditorChoiceControl::SerialStopBits)),
+                    editor_tr("Stop bits"),
+                    editor_tr("Stop bits at the end of each character."),
+                    None,
                     theme,
-                    super::settings_style::choice_row(
-                        "session-editor-serial-stop-bits",
-                        editor_tr("Stop bits"),
-                        editor_tr("Stop bits at the end of each character."),
-                        &stop_options,
-                        !pending,
-                        false,
-                        theme,
-                        cx,
-                        Rc::new(|this, index, window, cx| {
-                            if let Ok(index) = i32::try_from(index) {
-                                this.session_editor_focus_from_click(
-                                    EditorFocus::Choice(EditorChoiceControl::SerialStopBits),
-                                    cx,
-                                );
-                                this.session_editor_emit(
-                                    select_editor_serial_stop_bits_action(index),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    ),
+                    cx,
                 ))
                 .child(super::settings_style::divider(theme));
-
-            let mut flow_options = choice_labels(&["None", "Software", "Hardware"]);
-            for (index, option) in flow_options.iter_mut().enumerate() {
-                option.1 = i32::try_from(index).ok() == Some(view.serial_flow_control_index);
-            }
             group = group
-                .child(editor_focus_frame(
-                    *focus == EditorFocus::Choice(EditorChoiceControl::SerialFlowControl),
+                .child(self.session_editor_dropdown_row(
+                    view,
+                    EditorChoiceDropdownKind::SerialFlowControl,
+                    Some(EditorFocus::Choice(EditorChoiceControl::SerialFlowControl)),
+                    editor_tr("Flow control"),
+                    editor_tr("Flow control used by the serial connection."),
+                    None,
                     theme,
-                    super::settings_style::choice_row(
-                        "session-editor-serial-flow-control",
-                        editor_tr("Flow control"),
-                        editor_tr("Flow control used by the serial connection."),
-                        &flow_options,
-                        !pending,
-                        false,
-                        theme,
-                        cx,
-                        Rc::new(|this, index, window, cx| {
-                            if let Ok(index) = i32::try_from(index) {
-                                this.session_editor_focus_from_click(
-                                    EditorFocus::Choice(EditorChoiceControl::SerialFlowControl),
-                                    cx,
-                                );
-                                this.session_editor_emit(
-                                    select_editor_serial_flow_control_action(index),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    ),
+                    cx,
                 ))
                 .child(super::settings_style::divider(theme));
-
-            let mut newline_options = choice_labels(&["CR", "LF", "CRLF"]);
-            for (index, option) in newline_options.iter_mut().enumerate() {
-                option.1 = i32::try_from(index).ok() == Some(view.serial_newline_index);
-            }
             group = group
-                .child(editor_focus_frame(
-                    *focus == EditorFocus::Choice(EditorChoiceControl::SerialNewline),
+                .child(self.session_editor_dropdown_row(
+                    view,
+                    EditorChoiceDropdownKind::SerialNewline,
+                    Some(EditorFocus::Choice(EditorChoiceControl::SerialNewline)),
+                    editor_tr("Send newline"),
+                    editor_tr("Line ending sent for Enter."),
+                    None,
                     theme,
-                    super::settings_style::choice_row(
-                        "session-editor-serial-newline",
-                        editor_tr("Send newline"),
-                        editor_tr("Line ending sent for Enter."),
-                        &newline_options,
-                        !pending,
-                        false,
-                        theme,
-                        cx,
-                        Rc::new(|this, index, window, cx| {
-                            if let Ok(index) = i32::try_from(index) {
-                                this.session_editor_focus_from_click(
-                                    EditorFocus::Choice(EditorChoiceControl::SerialNewline),
-                                    cx,
-                                );
-                                this.session_editor_emit(
-                                    select_editor_serial_newline_action(index),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    ),
+                    cx,
                 ))
                 .child(super::settings_style::divider(theme));
-
-            let mut hex_newline_options = choice_labels(&["CR", "LF", "CRLF"]);
-            for (index, option) in hex_newline_options.iter_mut().enumerate() {
-                option.1 = i32::try_from(index).ok() == Some(view.serial_hex_send_newline_index);
-            }
             group = group
-                .child(editor_focus_frame(
-                    *focus == EditorFocus::Choice(EditorChoiceControl::SerialHexNewline),
+                .child(self.session_editor_dropdown_row(
+                    view,
+                    EditorChoiceDropdownKind::SerialHexNewline,
+                    Some(EditorFocus::Choice(EditorChoiceControl::SerialHexNewline)),
+                    editor_tr("HEX send newline"),
+                    editor_tr("Line ending appended to HEX sends."),
+                    None,
                     theme,
-                    super::settings_style::choice_row(
-                        "session-editor-serial-hex-newline",
-                        editor_tr("HEX send newline"),
-                        editor_tr("Line ending appended to HEX sends."),
-                        &hex_newline_options,
-                        !pending,
-                        false,
-                        theme,
-                        cx,
-                        Rc::new(|this, index, window, cx| {
-                            if let Ok(index) = i32::try_from(index) {
-                                this.session_editor_focus_from_click(
-                                    EditorFocus::Choice(EditorChoiceControl::SerialHexNewline),
-                                    cx,
-                                );
-                                this.session_editor_emit(
-                                    select_editor_serial_hex_send_newline_action(index),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    ),
+                    cx,
                 ))
                 .child(super::settings_style::divider(theme));
 
@@ -8913,45 +9749,18 @@ impl ShellView {
 
             if view.is_telnet() {
                 // --- Telnet local echo: Auto / Force local / Disabled ---------
-                let echo_options: Vec<(SharedString, bool)> = ["Auto", "Force local", "Disabled"]
-                    .iter()
-                    .enumerate()
-                    .map(|(index, label)| {
-                        (
-                            SharedString::from(editor_tr(label)),
-                            i32::try_from(index).ok() == Some(view.telnet_local_echo_index),
-                        )
-                    })
-                    .collect();
                 group = group
-                    .child(editor_focus_frame(
-                        *focus == EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho),
-                        theme,
-                        super::settings_style::choice_row(
-                            "session-editor-telnet-local-echo",
-                            editor_tr("Local echo"),
-                            editor_tr(
-                                "Auto follows the server; Force local always echoes typed characters.",
-                            ),
-                            &echo_options,
-                            !pending,
-                            false,
-                            theme,
-                            cx,
-                            Rc::new(|this, index, window, cx| {
-                                if let Ok(index) = i32::try_from(index) {
-                                    this.session_editor_focus_from_click(
-                                        EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho),
-                                        cx,
-                                    );
-                                    this.session_editor_emit(
-                                        select_editor_telnet_local_echo_action(index),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            }),
+                    .child(self.session_editor_dropdown_row(
+                        view,
+                        EditorChoiceDropdownKind::TelnetLocalEcho,
+                        Some(EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho)),
+                        editor_tr("Local echo"),
+                        editor_tr(
+                            "Auto follows the server; Force local always echoes typed characters.",
                         ),
+                        None,
+                        theme,
+                        cx,
                     ))
                     .child(super::settings_style::divider(theme));
             }
@@ -8985,133 +9794,15 @@ impl ShellView {
         theme: &Theme,
         cx: &mut Context<ShellView>,
     ) -> Div {
-        let encoding_focused = self.session_editor.focus == EditorFocus::Encoding;
-        let highlight = self.session_editor.encoding_highlight_index(view);
-        let pending = self.session_editor.save_pending;
-        let encoding_scroll = self.session_editor.encoding_scroll_handle().clone();
-        if encoding_focused {
-            // Queue the minimal scroll for this frame's highlighted row before
-            // the list is laid out (the group headers are direct children too,
-            // hence the helper-mapped child index).
-            if let Some(index) = editor_encoding_scroll_child_index(view, highlight) {
-                encoding_scroll.scroll_to_item(index);
-            }
-        }
-        let mut list = div()
-            .id("session-editor-encoding-list")
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .w_full()
-            .max_h(px(176.0))
-            .overflow_y_scroll()
-            .track_scroll(&encoding_scroll)
-            // The list updates its own offset in the bubble phase before this
-            // listener runs (same element, registered later by GPUI's scroll
-            // listener). Consume the wheel here so the outer content column
-            // never scrolls as well, including when the inner list is already
-            // at its top/bottom edge.
-            .on_scroll(cx.listener(|_this, _ev: &ScrollEvent, _window, cx| {
-                cx.stop_propagation();
-            }))
-            .p_1()
-            .rounded_md()
-            .bg(theme.control_bg);
-        let mut current_group = "";
-        for (index, option) in view.encoding_options.iter().enumerate() {
-            if option.group != current_group {
-                current_group = option.group.as_str();
-                list = list.child(
-                    div()
-                        .px_2()
-                        .pt_1()
-                        .pb_0p5()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from(editor_label_tr(&option.group))),
-                );
-            }
-            let selected = option.id == view.encoding_text
-                || i32::try_from(index).ok() == Some(view.encoding_index);
-            let mut row = div()
-                .id(SharedString::from(format!(
-                    "session-editor-encoding-{index}"
-                )))
-                .role(Role::ListItem)
-                .aria_label(SharedString::from(option.label.clone()))
-                .aria_selected(selected)
-                .aria_disabled(pending)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .w_full()
-                .flex_none()
-                .h(px(24.0))
-                .px_2()
-                .rounded(px(4.0))
-                .text_xs()
-                .text_color(if selected {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                })
-                .when(selected, |el| {
-                    el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
-                })
-                // Always keep the 1px border slot: focus only changes its
-                // colour, so the row label and check icon never shift.
-                .border_1()
-                .border_color(editor_focus_border_color(
-                    encoding_focused && index == highlight,
-                    theme,
-                ))
-                .when(encoding_focused && index == highlight && !selected, |el| {
-                    el.bg(theme.hover_bg)
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(SharedString::from(option.label.clone())),
-                );
-            if selected {
-                row = row.child(icons::icon("check", 12.0, theme.accent));
-            }
-            if pending {
-                row = row.opacity(0.5).cursor_not_allowed();
-            } else {
-                row = row
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(theme.text_primary))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            if let Ok(action_index) = i32::try_from(index) {
-                                this.session_editor_focus_encoding(index, cx);
-                                this.session_editor_emit(
-                                    select_editor_encoding_action(action_index),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    );
-            }
-            list = list.child(row);
-        }
-        super::settings_style::input_row(
+        self.session_editor_dropdown_row(
+            view,
+            EditorChoiceDropdownKind::Encoding,
+            Some(EditorFocus::Encoding),
             editor_tr("Character Encoding"),
-            SharedString::from(editor_fmt(
-                "Current: {0}",
-                &[view.encoding_label().as_str()],
-            )),
-            false,
-            list,
-            false,
+            editor_tr("Used for this connection's output and input."),
+            None,
             theme,
+            cx,
         )
     }
 
@@ -9127,7 +9818,6 @@ impl ShellView {
         let method = view.auth_method();
         let focus = &self.session_editor.focus;
         let active = |field: EditorField| *focus == EditorFocus::Field(field);
-        let pending = self.session_editor.save_pending;
         let mut notices: Vec<Div> = Vec::new();
         let mut col = div().flex().flex_col().gap_3().w_full().flex_none();
         col = col.child(self.session_editor_inherit_bar(
@@ -9165,30 +9855,16 @@ impl ShellView {
             ))
             .child(super::settings_style::divider(theme));
 
-        // --- Auth method: one Settings-style choice row --------------------
-        let method_options: Vec<(SharedString, bool)> = EditorAuthMethod::ALL
-            .into_iter()
-            .map(|option| {
-                (
-                    SharedString::from(editor_tr(option.label())),
-                    option == method,
-                )
-            })
-            .collect();
-        group = group.child(super::settings_style::choice_row(
-            "session-editor-method",
+        // --- Auth method: one Settings-style dropdown row -------------------
+        group = group.child(self.session_editor_dropdown_row(
+            view,
+            EditorChoiceDropdownKind::AuthMethod,
+            None,
             editor_tr("Auth method"),
             editor_tr("Choose how this session authenticates."),
-            &method_options,
-            !pending,
-            false,
+            None,
             theme,
             cx,
-            Rc::new(|this, index, window, cx| {
-                if let Some(option) = EditorAuthMethod::ALL.get(index) {
-                    this.session_editor_set_auth_method(*option, window, cx);
-                }
-            }),
         ));
 
         // --- Password / keyboard-interactive saved response ----------------
@@ -9220,18 +9896,20 @@ impl ShellView {
                 theme,
                 cx,
             );
-            group = group.child(editor_focus_frame(
-                active(EditorField::Password),
-                theme,
-                super::settings_style::input_row(
-                    editor_tr("Password"),
-                    description,
-                    !has_stored,
-                    password_field,
-                    false,
+            group = group
+                .child(super::settings_style::divider(theme))
+                .child(editor_focus_frame(
+                    active(EditorField::Password),
                     theme,
-                ),
-            ));
+                    super::settings_style::input_row(
+                        editor_tr("Password"),
+                        description,
+                        !has_stored,
+                        password_field,
+                        false,
+                        theme,
+                    ),
+                ));
             if keyboard {
                 notices.push(editor_note(
                     theme,
@@ -9252,58 +9930,34 @@ impl ShellView {
                     ),
                 ));
             }
-            if view.key_options.is_empty() {
-                notices.push(
-                    div()
-                        .w_full()
-                        .px_3()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(editor_tr(
-                            "No managed private keys yet. Import an OpenSSH private key in the Private Keys manager, then pick it here.",
-                        )),
-                );
+            let key_description = if view.key_options.is_empty() {
+                editor_tr("No managed private keys yet. Import one in Private Keys.")
             } else {
-                let key_options: Vec<(SharedString, bool)> = view
-                    .key_options
-                    .iter()
-                    .enumerate()
-                    .map(|(index, option)| {
-                        (
-                            SharedString::from(option.display_label().to_owned()),
-                            view.selected_key_index == index as i32,
-                        )
-                    })
-                    .collect();
-                group = group.child(super::settings_style::divider(theme)).child(
-                    super::settings_style::choice_column_row(
-                        "session-editor-key",
-                        editor_tr("Private key"),
-                        editor_tr("Keys are managed in Private Keys."),
-                        &key_options,
-                        !pending,
-                        false,
-                        theme,
-                        cx,
-                        Rc::new(|this, index, window, cx| {
-                            if let Ok(index) = i32::try_from(index) {
-                                this.session_editor_select_key(index, window, cx);
-                            }
-                        }),
-                    ),
-                );
-                if let Some(selected) = view.selected_key() {
-                    let detail = selected.detail.trim();
-                    if !detail.is_empty() {
-                        notices.push(
-                            div()
-                                .w_full()
-                                .px_3()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(detail.to_owned())),
-                        );
-                    }
+                editor_tr("Managed in Private Keys.")
+            };
+            group = group.child(super::settings_style::divider(theme)).child(
+                self.session_editor_dropdown_row(
+                    view,
+                    EditorChoiceDropdownKind::PrivateKey,
+                    None,
+                    editor_tr("Private key"),
+                    key_description,
+                    None,
+                    theme,
+                    cx,
+                ),
+            );
+            if let Some(selected) = view.selected_key() {
+                let detail = selected.detail.trim();
+                if !detail.is_empty() {
+                    notices.push(
+                        div()
+                            .w_full()
+                            .px_3()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(detail.to_owned())),
+                    );
                 }
             }
 
@@ -10076,14 +10730,10 @@ impl ShellView {
                 .flex()
                 .flex_row()
                 .items_start()
-                .gap_2()
+                .gap_1p5()
                 .w_full()
                 .flex_none()
-                .p_2()
-                .rounded_md()
-                .bg(theme.success.opacity(0.10))
-                .border_1()
-                .border_color(theme.success.opacity(0.45))
+                .px_1()
                 .child(
                     div()
                         .flex_none()
@@ -10094,7 +10744,7 @@ impl ShellView {
                         .flex_1()
                         .min_w_0()
                         .text_xs()
-                        .text_color(theme.text_primary)
+                        .text_color(theme.success)
                         .child(SharedString::from(message)),
                 ),
             EditorAuthTestKind::Hint | EditorAuthTestKind::Loaded => {
@@ -10113,18 +10763,89 @@ impl ShellView {
     ) -> Stateful<Div> {
         let active = view.section();
         let pending = self.session_editor.save_pending;
+        let title = editor_tr(view.title());
         let mut nav = div()
             .id("session-editor-nav")
             .flex()
             .flex_col()
             .gap_1()
             .flex_none()
-            .w(px(148.0))
+            .w(px(188.0))
             .h_full()
             .p_3()
             .border_r_1()
             .border_color(theme.border)
-            .bg(theme.surface_bg);
+            .bg(theme.window_bg)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .pt_1()
+                    .pb_3()
+                    .child(icons::icon(
+                        "terminal",
+                        icons::ICON_MD,
+                        theme.text_secondary,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(SharedString::from(title)),
+                    ),
+            );
+        let folder_line = session_editor_folder_line(view);
+        if folder_line.is_some() || view.is_dirty {
+            let mut meta = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .pb_2()
+                .min_w_0();
+            if let Some(folder) = folder_line {
+                meta = meta
+                    .child(div().flex_none().child(icons::icon(
+                        "folder",
+                        12.0,
+                        theme.text_muted,
+                    )))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(folder)),
+                    );
+            }
+            if view.is_dirty {
+                meta = meta
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(5.0))
+                            .rounded_full()
+                            .bg(theme.caution),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme.caution)
+                            .child(editor_tr("Unsaved changes")),
+                    );
+            }
+            nav = nav.child(meta);
+        }
         for section in EditorSection::ALL
             .into_iter()
             .filter(|section| view.section_visible(*section))
@@ -10145,12 +10866,12 @@ impl ShellView {
                 .gap_2()
                 .w_full()
                 .flex_none()
-                .h(px(32.0))
-                .px_2p5()
+                .h(px(30.0))
+                .px_2()
                 .rounded_md()
-                .text_xs()
+                .text_size(px(13.0))
                 .text_color(if selected {
-                    theme.accent
+                    theme.text_primary
                 } else {
                     theme.text_secondary
                 })
@@ -10161,11 +10882,13 @@ impl ShellView {
                 item = item
                     .cursor_pointer()
                     .hover(move |style| {
-                        style.bg(if selected {
-                            theme.accent_soft
-                        } else {
-                            theme.hover_bg
-                        })
+                        style
+                            .bg(if selected {
+                                theme.accent_soft
+                            } else {
+                                theme.hover_bg
+                            })
+                            .text_color(theme.text_primary)
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -10178,14 +10901,20 @@ impl ShellView {
             nav = nav.child(
                 item.child(icons::icon(
                     section.icon(),
-                    14.0,
+                    icons::ICON_SM,
                     if selected {
                         theme.accent
                     } else {
-                        theme.text_muted
+                        theme.text_secondary
                     },
                 ))
-                .child(div().min_w_0().truncate().child(label)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(label),
+                ),
             );
         }
         nav
@@ -10251,7 +10980,7 @@ impl ShellView {
             .rounded_md()
             .border_1()
             .border_color(theme.border)
-            .bg(theme.input_bg)
+            .bg(theme.surface_bg)
             .overflow_hidden();
         if view.login_steps.is_empty() {
             list = list.child(
@@ -10381,38 +11110,20 @@ impl ShellView {
         theme: &Theme,
         cx: &mut Context<ShellView>,
     ) -> Div {
-        let pending = self.session_editor.save_pending;
         let mut col = div().flex().flex_col().gap_3().w_full().flex_none();
         col =
             col.child(self.session_editor_inherit_bar(view, EditorInheritScope::Proxy, theme, cx));
         let rows = view.proxy_option_rows();
-        let options: Vec<(SharedString, bool)> = rows
-            .iter()
-            .enumerate()
-            .map(|(index, raw_label)| {
-                let label: SharedString = if index == 0 {
-                    SharedString::from(editor_tr("No Proxy"))
-                } else {
-                    SharedString::from(raw_label.clone())
-                };
-                (label, view.proxy_option_index == index as i32)
-            })
-            .collect();
         col = col.child(super::settings_style::group(theme).child(
-            super::settings_style::choice_column_row(
-                "session-editor-proxy",
+            self.session_editor_dropdown_row(
+                view,
+                EditorChoiceDropdownKind::Proxy,
+                None,
                 editor_tr("Proxy"),
                 editor_tr("Managed proxy profile used for this session."),
-                &options,
-                !pending,
-                false,
+                None,
                 theme,
                 cx,
-                Rc::new(|this, index, window, cx| {
-                    if let Ok(index) = i32::try_from(index) {
-                        this.session_editor_choose_proxy(index, window, cx);
-                    }
-                }),
             ),
         ));
         if rows.len() <= 1 {
@@ -10526,7 +11237,7 @@ impl ShellView {
             .rounded_md()
             .border_1()
             .border_color(theme.border)
-            .bg(theme.input_bg)
+            .bg(theme.surface_bg)
             .overflow_hidden();
         if view.tunnels.is_empty() {
             list = list.child(
@@ -10766,78 +11477,16 @@ impl ShellView {
         theme: &Theme,
         cx: &mut Context<ShellView>,
     ) -> Div {
-        let pending = self.session_editor.save_pending;
-        let len = view.scheme_options.len() as i32;
-        let current = if view.scheme_index >= 0 && view.scheme_index < len {
-            view.scheme_index
-        } else {
-            0
-        };
-        let label = if len == 0 {
-            editor_tr("No color schemes are available.").to_owned()
-        } else {
-            view.scheme_options
-                .get(current as usize)
-                .cloned()
-                .unwrap_or_default()
-        };
-        let left_index = if len > 0 {
-            (current - 1).rem_euclid(len)
-        } else {
-            0
-        };
-        let right_index = if len > 0 {
-            (current + 1).rem_euclid(len)
-        } else {
-            0
-        };
-        let enabled = !pending && len > 0;
-        let row = div()
-            .id("session-editor-scheme-row")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .w_full()
-            .flex_none()
-            .h(px(34.0))
-            .px_1()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.input_border)
-            .bg(theme.input_bg)
-            .child(editor_chevron_button(
-                SharedString::from("session-editor-scheme-prev"),
-                "chevron-left",
-                editor_tr("Previous"),
-                enabled,
-                theme,
-                cx,
-                move |this, window, cx| this.session_editor_select_scheme(left_index, window, cx),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.0))
-                    .text_color(if len == 0 {
-                        theme.text_muted
-                    } else {
-                        theme.text_primary
-                    })
-                    .child(SharedString::from(label)),
-            )
-            .child(editor_chevron_button(
-                SharedString::from("session-editor-scheme-next"),
-                "chevron-right",
-                editor_tr("Next"),
-                enabled,
-                theme,
-                cx,
-                move |this, window, cx| this.session_editor_select_scheme(right_index, window, cx),
-            ));
-        super::settings_style::input_row(editor_tr("Color scheme"), "", false, row, false, theme)
+        self.session_editor_dropdown_row(
+            view,
+            EditorChoiceDropdownKind::SchemeFallback,
+            None,
+            editor_tr("Color scheme"),
+            "",
+            None,
+            theme,
+            cx,
+        )
     }
 
     /// One Settings-style Appearance / Terminal value row: label + hint (+
@@ -10927,7 +11576,7 @@ impl ShellView {
             div()
                 .w_full()
                 .h(px(30.0))
-                .px_2()
+                .px_2p5()
                 .flex()
                 .items_center()
                 .rounded_md()
@@ -11090,143 +11739,25 @@ impl ShellView {
         cx: &mut Context<ShellView>,
     ) -> Stateful<Div> {
         let pending = self.session_editor.save_pending;
-        let grid = session_editor_icon_grid(view.icon_index, !pending, theme, cx);
+        let trigger_icon = icon_option_asset(view.icon_index);
         let mut block = div()
             .id("session-editor-icon-block")
             .flex()
             .flex_col()
             .w_full()
             .flex_none()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .justify_between()
-                    .gap_4()
-                    .w_full()
-                    .flex_none()
-                    .px_3()
-                    .py_2p5()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(theme.text_primary)
-                                            .child(editor_tr("Session icon")),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .size(px(22.0))
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(theme.input_border)
-                                            .bg(theme.control_bg)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icons::icon(
-                                                icon_option_asset(view.icon_index),
-                                                icons::ICON_SM,
-                                                theme.text_primary,
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_muted)
-                                    .child(editor_tr("Shown in the session list.")),
-                            ),
-                    )
-                    .child(grid),
-            );
+            .child(self.session_editor_dropdown_row(
+                view,
+                EditorChoiceDropdownKind::Icon,
+                None,
+                editor_tr("Session icon"),
+                editor_tr("Shown in the session list."),
+                Some(trigger_icon),
+                theme,
+                cx,
+            ))
+            .child(super::settings_style::divider(theme));
         let selected_custom = view.icon_index == CUSTOM_ICON_INDEX;
-        let custom_label = SharedString::from(editor_tr("Custom image"));
-        let custom_icon_tint = if selected_custom {
-            theme.accent
-        } else {
-            theme.text_secondary
-        };
-        let custom_hover_bg = if selected_custom {
-            theme.accent_soft
-        } else {
-            theme.control_hover_bg
-        };
-        let mut custom_option = div()
-            .id("session-editor-icon-custom-option")
-            .role(Role::Button)
-            .aria_label(custom_label.clone())
-            .aria_disabled(pending)
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .h(px(28.0))
-            .px_2()
-            .rounded_md()
-            .bg(if selected_custom {
-                theme.accent_soft
-            } else {
-                theme.control_bg
-            })
-            .border_1()
-            .border_color(if selected_custom {
-                theme.accent
-            } else {
-                theme.accent.alpha(0.0)
-            })
-            .text_xs()
-            .text_color(if selected_custom {
-                theme.text_primary
-            } else {
-                theme.text_secondary
-            })
-            .child(icons::icon("link", icons::ICON_SM, custom_icon_tint))
-            .child(custom_label.clone());
-        if !pending {
-            custom_option = custom_option
-                .cursor_pointer()
-                .hover(move |style| style.bg(custom_hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.session_editor_select_icon_index(CUSTOM_ICON_INDEX, window, cx);
-                    }),
-                );
-        } else {
-            custom_option = custom_option.opacity(0.5).cursor_not_allowed();
-        }
-        block = block.child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .w_full()
-                .flex_none()
-                .px_3()
-                .pb_2p5()
-                .child(accessibility::with_tooltip(
-                    custom_option,
-                    custom_label,
-                    theme,
-                )),
-        );
         if selected_custom {
             let browse_enabled = icon_browse_enabled(
                 pending || self.session_editor.icon_pick_in_flight,
@@ -11385,6 +11916,7 @@ impl ShellView {
         };
 
         let mut form = div().flex().flex_col().gap_3().w_full().flex_none();
+        let mut group = super::settings_style::group(theme);
         let name_input = editor_focus_input(
             SharedString::from("session-editor-login-step-name"),
             SharedString::from(editor_tr("Name")),
@@ -11397,7 +11929,20 @@ impl ShellView {
             theme,
             cx,
         );
-        form = form.child(editor_form_row("Name", false, name_input, theme));
+        group = group
+            .child(editor_focus_frame(
+                *focus == EditorFocus::Login(EditorLoginStepField::Name),
+                theme,
+                super::settings_style::input_row(
+                    editor_tr("Name"),
+                    editor_tr("Optional"),
+                    false,
+                    name_input,
+                    false,
+                    theme,
+                ),
+            ))
+            .child(super::settings_style::divider(theme));
         if kind == EditorLoginStepKind::Keys {
             let keys_input = editor_focus_input(
                 SharedString::from("session-editor-login-step-keys"),
@@ -11411,29 +11956,41 @@ impl ShellView {
                 theme,
                 cx,
             );
-            form = form.child(editor_form_row("Keys", true, keys_input, theme));
-            form = form.child(editor_note(
+            group = group.child(editor_focus_frame(
+                *focus == EditorFocus::Login(EditorLoginStepField::Keys),
                 theme,
-                editor_tr(
-                    "Type special keys as {{…}} (case-insensitive); double the braces for a literal brace.",
+                super::settings_style::input_row(
+                    editor_tr("Keys"),
+                    editor_tr("Type special keys as {{…}} (case-insensitive); double the braces for a literal brace."),
+                    true,
+                    keys_input,
+                    false,
+                    theme,
                 ),
             ));
-            let tokens = editor_toggle_pill(
+            let tokens_focused = *focus == EditorFocus::Login(EditorLoginStepField::Tokens);
+            let tokens = super::settings_style::toggle_row(
                 SharedString::from("session-editor-login-step-tokens"),
-                editor_tr("Expand session tokens ({{host}}, {{username}})"),
+                SharedString::from(editor_tr(
+                    "Expand session tokens ({{host}}, {{username}})",
+                )),
                 editor_tr("Tokens"),
+                "",
                 view.login_step_tokens,
+                tokens_focused,
                 !pending,
                 theme,
                 cx,
-                |this, window, cx| {
+                Rc::new(|this, window, cx| {
                     let view = this.state().editor.clone();
                     this.session_editor
                         .set_focus(&view, EditorFocus::Login(EditorLoginStepField::Tokens));
                     this.session_editor_toggle_login_tokens(window, cx);
-                },
+                }),
             );
-            form = form.child(editor_form_row("Tokens", false, tokens, theme));
+            group = group
+                .child(super::settings_style::divider(theme))
+                .child(editor_focus_frame(tokens_focused, theme, tokens));
         } else {
             let millis_input = editor_focus_input(
                 SharedString::from("session-editor-login-step-millis"),
@@ -11447,12 +12004,20 @@ impl ShellView {
                 theme,
                 cx,
             );
-            form = form.child(editor_form_row("Wait (ms)", true, millis_input, theme));
-            form = form.child(editor_note(
+            group = group.child(editor_focus_frame(
+                *focus == EditorFocus::Login(EditorLoginStepField::Millis),
                 theme,
-                editor_tr("Waits this long before the next step runs."),
+                super::settings_style::input_row(
+                    editor_tr("Wait (ms)"),
+                    editor_tr("Waits this long before the next step runs."),
+                    true,
+                    millis_input,
+                    false,
+                    theme,
+                ),
             ));
         }
+        form = form.child(group);
         if let Some(text) = &error_text {
             form = form.child(
                 div()
@@ -11600,12 +12165,11 @@ impl ShellView {
                         .gap_2()
                         .w_full()
                         .flex_none()
-                        .child(icons::icon("code", 18.0, theme.accent))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(18.0))
+                                .text_size(px(16.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
                                 .child(title),
@@ -11692,6 +12256,7 @@ impl ShellView {
         };
 
         let mut form = div().flex().flex_col().gap_3().w_full().flex_none();
+        let mut group = super::settings_style::group(theme);
         let name_input = editor_focus_input(
             SharedString::from("session-editor-tunnel-name"),
             SharedString::from(editor_tr("Name")),
@@ -11704,29 +12269,31 @@ impl ShellView {
             theme,
             cx,
         );
-        form = form.child(editor_form_row("Name", false, name_input, theme));
-
-        let mut track = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_0p5()
-            .flex_none()
-            .p(px(2.0))
-            .rounded_md()
-            .bg(theme.control_bg);
-        for option in EditorTunnelKind::ALL {
-            track = track.child(editor_segment(
-                SharedString::from(format!("session-editor-tunnel-kind-{}", option.id())),
-                editor_tr(option.label()),
-                option == kind,
-                !pending,
+        group = group
+            .child(editor_focus_frame(
+                *focus == EditorFocus::Tunnel(EditorTunnelField::Name),
+                theme,
+                super::settings_style::input_row(
+                    editor_tr("Name"),
+                    editor_tr("Optional"),
+                    false,
+                    name_input,
+                    false,
+                    theme,
+                ),
+            ))
+            .child(super::settings_style::divider(theme))
+            .child(self.session_editor_dropdown_row(
+                view,
+                EditorChoiceDropdownKind::TunnelKind,
+                Some(EditorFocus::Tunnel(EditorTunnelField::Kind)),
+                editor_tr("Type"),
+                "",
+                None,
                 theme,
                 cx,
-                move |this, window, cx| this.session_editor_set_tunnel_kind(option, window, cx),
-            ));
-        }
-        form = form.child(editor_form_row("Type", false, track, theme));
+            ))
+            .child(super::settings_style::divider(theme));
 
         let bind_host_input = editor_focus_input(
             SharedString::from("session-editor-tunnel-bind-host"),
@@ -11740,7 +12307,18 @@ impl ShellView {
             theme,
             cx,
         );
-        form = form.child(editor_form_row("Bind host", true, bind_host_input, theme));
+        group = group.child(editor_focus_frame(
+            *focus == EditorFocus::Tunnel(EditorTunnelField::BindHost),
+            theme,
+            super::settings_style::input_row(
+                editor_tr("Bind host"),
+                "",
+                true,
+                bind_host_input,
+                false,
+                theme,
+            ),
+        ));
         let bind_port_input = editor_focus_input(
             SharedString::from("session-editor-tunnel-bind-port"),
             SharedString::from(editor_tr("Bind port")),
@@ -11753,7 +12331,20 @@ impl ShellView {
             theme,
             cx,
         );
-        form = form.child(editor_form_row("Bind port", true, bind_port_input, theme));
+        group = group
+            .child(super::settings_style::divider(theme))
+            .child(editor_focus_frame(
+                *focus == EditorFocus::Tunnel(EditorTunnelField::BindPort),
+                theme,
+                super::settings_style::input_row(
+                    editor_tr("Bind port"),
+                    "",
+                    true,
+                    bind_port_input,
+                    false,
+                    theme,
+                ),
+            ));
         if !kind.is_dynamic() {
             let target_host_input = editor_focus_input(
                 SharedString::from("session-editor-tunnel-target-host"),
@@ -11787,33 +12378,45 @@ impl ShellView {
                 .w_full()
                 .child(div().flex_1().min_w_0().child(target_host_input))
                 .child(div().w(px(96.0)).flex_none().child(target_port_input));
-            form = form.child(editor_form_row("Destination", true, destination, theme));
+            group = group
+                .child(super::settings_style::divider(theme))
+                .child(editor_focus_frame(
+                    *focus == EditorFocus::Tunnel(EditorTunnelField::TargetHost)
+                        || *focus == EditorFocus::Tunnel(EditorTunnelField::TargetPort),
+                    theme,
+                    super::settings_style::input_row(
+                        editor_tr("Destination"),
+                        "",
+                        true,
+                        destination,
+                        false,
+                        theme,
+                    ),
+                ));
         }
 
-        let enabled_toggle = editor_toggle_pill(
+        let enabled_focused = *focus == EditorFocus::Tunnel(EditorTunnelField::Enabled);
+        let enabled_toggle = super::settings_style::toggle_row(
             SharedString::from("session-editor-tunnel-enabled"),
-            editor_tr(if view.tunnel_enabled {
-                "Enabled"
-            } else {
-                "Disabled"
-            }),
+            SharedString::from(editor_tr("On connect")),
             editor_tr("On connect"),
+            editor_tr("Tunnels are saved with the session and start when it connects."),
             view.tunnel_enabled,
+            enabled_focused,
             !pending,
             theme,
             cx,
-            |this, window, cx| {
+            Rc::new(|this, window, cx| {
                 let view = this.state().editor.clone();
                 this.session_editor
                     .set_focus(&view, EditorFocus::Tunnel(EditorTunnelField::Enabled));
                 this.session_editor_toggle_tunnel_enabled(window, cx);
-            },
+            }),
         );
-        form = form.child(editor_form_row("On connect", false, enabled_toggle, theme));
-        form = form.child(editor_note(
-            theme,
-            editor_tr("Tunnels are saved with the session and start when it connects."),
-        ));
+        group = group
+            .child(super::settings_style::divider(theme))
+            .child(editor_focus_frame(enabled_focused, theme, enabled_toggle));
+        form = form.child(group);
         if let Some(text) = &error_text {
             form = form.child(
                 div()
@@ -11936,12 +12539,11 @@ impl ShellView {
                         .gap_2()
                         .w_full()
                         .flex_none()
-                        .child(icons::icon("connect", 18.0, theme.accent))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(18.0))
+                                .text_size(px(16.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
                                 .child(title),
@@ -12023,11 +12625,11 @@ impl ShellView {
 
         let view = self.state().editor.clone();
         let title = editor_tr(view.title());
-        let header = self.session_editor_header(&view, theme, cx);
+        let section = view.section();
+        let header = self.session_editor_content_header(&view, theme);
         let nav = self.session_editor_nav(&view, theme, cx);
         let footer = self.session_editor_footer(&view, theme, cx);
 
-        let section = view.section();
         let content_scroll = self.session_editor.content_scroll_handle().clone();
         if let Some(index) = editor_content_scroll_target(&view, &self.session_editor.focus) {
             // Queue the content-column scroll before layout; the algorithm
@@ -12036,15 +12638,15 @@ impl ShellView {
             content_scroll.scroll_to_item(index);
         }
         let mut content = div()
-            .id("session-editor-content")
+            .id("session-editor-content-body")
             .flex()
             .flex_col()
             .gap_3()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
             .px_5()
-            .py_4()
+            .pb_4()
             .overflow_y_scroll()
             .track_scroll(&content_scroll);
         // Auth Test feedback stays visible after a run from any section; in
@@ -12070,15 +12672,17 @@ impl ShellView {
             content = content.child(self.session_editor_ssh_algorithms_block(&view, theme, cx));
         }
 
-        let body = div()
-            .id("session-editor-body")
+        let content_column = div()
+            .id("session-editor-content")
             .flex()
-            .flex_row()
+            .flex_col()
             .flex_1()
-            .min_h_0()
-            .w_full()
-            .child(nav)
-            .child(content);
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(header)
+            .child(content)
+            .child(footer);
 
         let card = div()
             .id("session-editor-card")
@@ -12086,7 +12690,7 @@ impl ShellView {
             .aria_label(title)
             .occlude()
             .flex()
-            .flex_col()
+            .flex_row()
             .max_w_full()
             .max_h_full()
             .overflow_hidden()
@@ -12119,9 +12723,8 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(self.tool_kind.is_none(), |el| el.child(header))
-            .child(body)
-            .child(footer);
+            .child(nav)
+            .child(content_column);
 
         // Native Session Editor window (task-91 BUG-E1): nested sub-dialogs are
         // pages of the same native window, not scrim + floating cards on top of
@@ -12140,6 +12743,21 @@ impl ShellView {
                 None
             };
             if let Some(nested) = nested {
+                let mut nested = nested;
+                if let Some(dropdown) = self.session_editor.choice_dropdown.clone() {
+                    if self.session_editor.theme_picker.is_none()
+                        && self.session_editor.row_menu.is_none()
+                    {
+                        nested = nested
+                            .child(session_editor_choice_dropdown_scrim(&dropdown, cx))
+                            .child(self.session_editor_choice_dropdown(
+                                &view,
+                                &dropdown,
+                                theme,
+                                cx,
+                            ));
+                    }
+                }
                 return Some(nested);
             }
         }
@@ -12214,6 +12832,18 @@ impl ShellView {
                 layer = layer
                     .child(session_editor_row_menu_scrim(&menu, cx))
                     .child(self.session_editor_row_menu(&view, &menu, theme, None, cx));
+            }
+        }
+        // Enum dropdown popup (session type / auth method / serial parameters /
+        // tunnel kind / icon / encoding / key / proxy / scheme fallback). The
+        // full-window click-catcher closes only the popup on an outside click.
+        if let Some(dropdown) = self.session_editor.choice_dropdown.clone() {
+            if self.session_editor.theme_picker.is_none()
+                && self.session_editor.row_menu.is_none()
+            {
+                layer = layer
+                    .child(session_editor_choice_dropdown_scrim(&dropdown, cx))
+                    .child(self.session_editor_choice_dropdown(&view, &dropdown, theme, cx));
             }
         }
         // Appearance dropdown picker popup (window-anchored deferred layer
@@ -12562,6 +13192,57 @@ fn session_editor_theme_picker_scrim(
                 cx.stop_propagation();
                 if this.session_editor.theme_picker.is_some() {
                     this.session_editor.theme_picker = None;
+                    cx.notify();
+                }
+            }),
+        )
+        .on_scroll(cx.listener(|_this, _ev: &ScrollEvent, _window, cx| {
+            cx.stop_propagation();
+        }));
+    deferred(
+        anchored()
+            .position(gpui::point(px(0.0), px(0.0)))
+            .child(scrim),
+    )
+    .with_priority(12)
+    .into_any_element()
+}
+
+/// Transparent full-window click-catcher behind an open enum dropdown. Any
+/// click outside the popup closes only the dropdown; wheel scrolling is
+/// swallowed so the page behind does not move. Deferred + anchored in window
+/// coordinates so the tool-window root inset / clip cannot shift it.
+fn session_editor_choice_dropdown_scrim(
+    dropdown: &EditorChoiceDropdown,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let scrim = div()
+        .id("session-editor-choice-dropdown-scrim")
+        .w(px(dropdown.viewport_width.max(1.0)))
+        .h(px(dropdown.viewport_height.max(1.0)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                if this.session_editor.choice_dropdown.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                if this.session_editor.choice_dropdown.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|this, _ev, _window, cx| {
+                cx.stop_propagation();
+                if this.session_editor.choice_dropdown.take().is_some() {
                     cx.notify();
                 }
             }),
@@ -16768,14 +17449,15 @@ mod tests {
             EditorKeyIntent::Save | EditorKeyIntent::CloseRequest
         ));
 
-        // Kind focus: Left/Up cycle backwards, Right/Down/Space forwards.
+        // Kind focus: Enter/Space open the dropdown; arrows still cycle the
+        // Host value directly when the popup is closed.
         state.set_focus(&view, EditorFocus::Tunnel(EditorTunnelField::Kind));
         for (key, expected) in [
             ("left", EditorKeyIntent::CycleOption(-1)),
             ("up", EditorKeyIntent::CycleOption(-1)),
             ("right", EditorKeyIntent::CycleOption(1)),
             ("down", EditorKeyIntent::CycleOption(1)),
-            ("space", EditorKeyIntent::CycleOption(1)),
+            ("space", EditorKeyIntent::DropdownOpen),
         ] {
             assert_eq!(
                 intent_for(&view, &state, key, None),
@@ -18181,15 +18863,16 @@ mod i18n_audit_tests {
         let mut state = opened_state(&telnet);
         let mods = plain();
 
-        // Choice row: Enter/Space advance, arrows cycle both ways, Tab leaves.
+        // Choice row: Enter/Space open the dropdown, arrows still cycle both
+        // ways when closed, Tab leaves.
         state.focus = EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho);
         assert_eq!(
             intent_for(&telnet, &state, "space", Some(" ")),
-            EditorKeyIntent::ToggleControl
+            EditorKeyIntent::DropdownOpen
         );
         assert_eq!(
             intent_for(&telnet, &state, "enter", None),
-            EditorKeyIntent::ToggleControl
+            EditorKeyIntent::DropdownOpen
         );
         assert_eq!(
             intent_for(&telnet, &state, "left", None),
@@ -18212,23 +18895,24 @@ mod i18n_audit_tests {
             EditorKeyIntent::FocusNext
         );
 
-        // Encoding list: Up/Down move the highlight, Enter/Space commit it.
+        // Encoding dropdown: arrows / Enter / Space all open it; the popup
+        // then owns highlight movement, Enter commit and Esc close.
         state.focus = EditorFocus::Encoding;
         assert_eq!(
             intent_for(&telnet, &state, "up", None),
-            EditorKeyIntent::CycleOption(-1)
+            EditorKeyIntent::DropdownOpen
         );
         assert_eq!(
             intent_for(&telnet, &state, "down", None),
-            EditorKeyIntent::CycleOption(1)
+            EditorKeyIntent::DropdownOpen
         );
         assert_eq!(
             intent_for(&telnet, &state, "space", Some(" ")),
-            EditorKeyIntent::ToggleControl
+            EditorKeyIntent::DropdownOpen
         );
         assert_eq!(
             intent_for(&telnet, &state, "enter", None),
-            EditorKeyIntent::ToggleControl
+            EditorKeyIntent::DropdownOpen
         );
 
         // Serial switch: Enter/Space toggle, Up/Down move row focus.
@@ -19043,5 +19727,145 @@ mod i18n_audit_tests {
             "invalid SSH algorithms: SSH KEX algorithm \"ancient-kex\" is not supported by this build"
         );
         set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn key_intent_open_enum_dropdown_moves_confirms_and_closes() {
+        let view = edit_view();
+        let mut state = opened_state(&view);
+        state.choice_dropdown = Some(EditorChoiceDropdown {
+            kind: EditorChoiceDropdownKind::AuthMethod,
+            highlight: 0,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
+            viewport_width: 800.0,
+            viewport_height: 720.0,
+            scroll: ScrollHandle::new(),
+        });
+        assert_eq!(
+            intent_for(&view, &state, "up", None),
+            EditorKeyIntent::DropdownMove(-1)
+        );
+        assert_eq!(
+            intent_for(&view, &state, "left", None),
+            EditorKeyIntent::DropdownMove(-1)
+        );
+        assert_eq!(
+            intent_for(&view, &state, "down", None),
+            EditorKeyIntent::DropdownMove(1)
+        );
+        assert_eq!(
+            intent_for(&view, &state, "right", None),
+            EditorKeyIntent::DropdownMove(1)
+        );
+        assert_eq!(
+            intent_for(&view, &state, "enter", None),
+            EditorKeyIntent::DropdownConfirm
+        );
+        assert_eq!(
+            intent_for(&view, &state, "space", Some(" ")),
+            EditorKeyIntent::DropdownConfirm
+        );
+        assert_eq!(
+            intent_for(&view, &state, "escape", None),
+            EditorKeyIntent::DropdownClose
+        );
+        assert_eq!(
+            intent_for(&view, &state, "tab", None),
+            EditorKeyIntent::DropdownCloseFocusNext
+        );
+        assert_eq!(
+            editor_key_intent(
+                &view,
+                &state,
+                "tab",
+                None,
+                false,
+                key_mods(false, false, true, false)
+            ),
+            EditorKeyIntent::DropdownCloseFocusPrev
+        );
+        assert_eq!(
+            intent_for(&view, &state, "a", Some("a")),
+            EditorKeyIntent::Ignore
+        );
+    }
+
+    #[test]
+    fn enum_dropdown_models_follow_projection_and_host_indices() {
+        let mut serial = protocol_view("serial", false);
+        serial.section_text = "general".to_owned();
+        serial.serial_parity_index = 2;
+        let parity = editor_choice_dropdown_model(
+            &serial,
+            EditorChoiceDropdownKind::SerialParity,
+            false,
+        )
+        .expect("serial parity dropdown is visible on the serial General page");
+        assert_eq!(parity.options.len(), 3);
+        assert_eq!(parity.selected_index, Some(2));
+        assert_eq!(parity.trigger_label, editor_tr("Even"));
+        assert_eq!(parity.options[2].host_index, 2);
+        assert!(parity.options[2].selected);
+        let clamped = editor_choice_dropdown_highlight(99, parity.options.len());
+        assert_eq!(clamped, 2);
+        assert_eq!(
+            parity.options.get(clamped).map(|candidate| candidate.host_index),
+            Some(2)
+        );
+
+        let mut icon = edit_view();
+        icon.section_text = "general".to_owned();
+        icon.icon_index = CUSTOM_ICON_INDEX;
+        let icons =
+            editor_choice_dropdown_model(&icon, EditorChoiceDropdownKind::Icon, false)
+                .expect("icon dropdown is visible on General");
+        let custom = icons.options.last().expect("custom image option");
+        assert_eq!(custom.host_index as i32, CUSTOM_ICON_INDEX);
+        assert_eq!(icons.selected_index, Some(icons.options.len() - 1));
+
+        let locked = protocol_view("ssh", true);
+        assert!(editor_choice_dropdown_model(
+            &locked,
+            EditorChoiceDropdownKind::SessionType,
+            false
+        )
+        .is_none());
+
+        let mut scheme = SessionEditorView::default();
+        scheme.section_text = "appearance".to_owned();
+        scheme.scheme_options = vec!["First".to_owned(), "Second".to_owned()];
+        scheme.scheme_index = 99;
+        let fallback = editor_choice_dropdown_model(
+            &scheme,
+            EditorChoiceDropdownKind::SchemeFallback,
+            false,
+        )
+        .expect("scheme fallback is visible on Appearance");
+        assert_eq!(fallback.trigger_label, "First");
+        assert_eq!(fallback.selected_index, Some(0));
+        assert!(fallback.options[0].selected);
+        scheme.scheme_index = -1;
+        let negative = editor_choice_dropdown_model(
+            &scheme,
+            EditorChoiceDropdownKind::SchemeFallback,
+            false,
+        )
+        .expect("scheme fallback is visible on Appearance");
+        assert_eq!(negative.trigger_label, "First");
+        assert_eq!(negative.selected_index, Some(0));
+        scheme.scheme_options.clear();
+        let empty = editor_choice_dropdown_model(
+            &scheme,
+            EditorChoiceDropdownKind::SchemeFallback,
+            false,
+        )
+        .expect("scheme fallback still renders an empty disabled trigger");
+        assert_eq!(
+            empty.trigger_label,
+            editor_tr("No color schemes are available.")
+        );
+        assert_eq!(empty.selected_index, None);
+        assert!(!empty.enabled);
     }
 }

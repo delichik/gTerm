@@ -88,13 +88,13 @@
 //! * Tab / Shift+Tab: next / previous focusable (all field rows, then Reset
 //!   All, Close, Save; wrapping). In new-folder mode the name input is the
 //!   first stop, Reset All is hidden, and the buttons read Cancel / Create.
-//! * Up / Down: previous / next focus on non-choice rows; on a choice row
-//!   (scheme, font, log format) Up/Left cycles to the previous option and
-//!   Down/Right to the next option (wrapping), dispatching the Host select
-//!   call.
-//! * Space: on a choice row toggles Inherit ↔ Explicit; on the logging toggle
-//!   row flips logging through `folder_editor_field_toggled`; on an explicit
-//!   text row types a space; on a focused button activates it.
+//!   While a choice dropdown is open, Tab closes it and moves focus on.
+//! * Up / Down: previous / next focus on field rows; a choice row
+//!   (scheme, font, log format) opens its dropdown on Enter / Space, and the
+//!   open list moves its highlight with Up / Down and commits with Enter.
+//! * Space: on the logging toggle row flips logging through
+//!   `folder_editor_field_toggled`; on an explicit text row types a space; on
+//!   a focused button activates it; on a focused choice row opens its list.
 //! * Enter: Save from any row / Save button; Close from the Close button;
 //!   deliberately ignored on the focused Reset All button (Enter never
 //!   triggers the bulk reset; Reset All is click or Space-only, and is not a
@@ -115,8 +115,9 @@
 //! * menu entry: `menu::build_sessions_context_menu` (`Edit Folder Defaults…`).
 //!
 //! The visual idioms (28 px buttons, focus ring, accent-soft selected
-//! segments, surface/input tokens, palette swatches) mirror the existing v2
-//! `session_editor.rs` without editing or duplicating that module.
+//! dropdown rows, surface/input tokens, palette swatches) mirror the Settings
+//! field controls and the existing v2 `session_editor.rs` without editing or
+//! duplicating those modules.
 
 use std::time::{Duration, Instant};
 
@@ -124,8 +125,8 @@ use std::rc::Rc;
 
 use gpui::{
     anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, ScrollEvent, SharedString, Stateful,
-    Window,
+    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, ScrollEvent, ScrollHandle,
+    SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::{ShellProjection, TriStateFieldData};
 
@@ -167,13 +168,13 @@ const FOLDER_CREATE_ERROR_PREFIX: &str = "save_new_folder_editor";
 const FOLDER_SAVE_ERROR_EN: &str = "Could not save the folder defaults";
 const FOLDER_CREATE_ERROR_EN: &str = "Could not create the folder";
 
-/// Appearance dropdown picker geometry (logical pixels), matching the Session
-/// Editor picker.
+/// Choice dropdown picker geometry (logical pixels), matching the Settings
+/// field dropdown (32 px option rows, 8 px padding).
 const FOLDER_THEME_PICKER_WIDTH: f32 = 320.0;
-const FOLDER_THEME_PICKER_ROW_HEIGHT: f32 = 30.0;
+const FOLDER_THEME_PICKER_ROW_HEIGHT: f32 = 32.0;
 const FOLDER_THEME_PICKER_MAX_ROWS: usize = 8;
-const FOLDER_THEME_PICKER_SEARCH_HEIGHT: f32 = 38.0;
-const FOLDER_THEME_PICKER_PADDING: f32 = 6.0;
+const FOLDER_THEME_PICKER_SEARCH_HEIGHT: f32 = 36.0;
+const FOLDER_THEME_PICKER_PADDING: f32 = 8.0;
 
 /// Localized Chinese for Folder Editor strings the shared `i18n` catalog does
 /// not cover. Catalog-backed strings fall through to `i18n::t` (and unknown
@@ -190,20 +191,14 @@ fn folder_tr(en: &'static str) -> &'static str {
             "保存未完成。请检查字段后重试。"
         }
         "Could not save the folder defaults: {0}" => "无法保存文件夹默认值：{0}",
-        "Named theme (built-in or user)" => "命名主题（内置或用户）",
-        "System mono preset, bundled DejaVu, or an imported file" => {
-            "系统等宽字体预设、内置 DejaVu 或导入的字体文件"
-        }
-        "Override for this folder" => "此文件夹覆盖",
+        "Editing `{0}`." => "正在编辑 `{0}`。",
+        "Saved defaults for `{0}`." => "已保存 `{0}` 的默认值。",
+        "Overrides cleared." => "已清除覆盖项。",
         "Value" => "值",
-        "Per session" => "按会话生效",
-        "No options are available." => "没有可用选项。",
-        "No settings reported by the Host." => "Host 未报告任何设置。",
+        "No options." => "无选项。",
+        "No settings." => "没有设置项。",
         // New-folder mode (the Folder Editor creates the folder on Save).
         "Folder name" => "文件夹名称",
-        "Set a name and any defaults. The folder is created when you save." => {
-            "设置名称和默认项，保存后创建文件夹。"
-        }
         "Folder name must not be empty." => "请输入文件夹名称。",
         "This name is reserved. Choose another." => "该名称不可用，请换一个。",
         "A folder name cannot contain / \\ : * ? \" < > |." => {
@@ -215,10 +210,11 @@ fn folder_tr(en: &'static str) -> &'static str {
         "Created folder `{0}`." => "已创建文件夹 `{0}`。",
         "New Folder — {0}" => "新建文件夹 — {0}",
         "Inherit from parent" => "从父级继承",
-        "Follow the parent and global defaults for this section." => "本页跟随父级及全局默认值。",
-        "Override the parent defaults for this section." => "在本页覆盖父级默认值。",
         "Search fonts" => "搜索字体",
         "No matches." => "没有匹配项。",
+        "Unknown color scheme." => "未知配色方案。",
+        "Session logging value is invalid." => "会话日志值无效。",
+        "Logging format is invalid." => "日志格式无效。",
         _ => i18n::t(en),
     }
 }
@@ -242,6 +238,9 @@ fn folder_fmt(en: &'static str, args: &[&str]) -> String {
 pub struct FolderTriStateField {
     pub key: String,
     pub label: String,
+    /// Host hint mirrored from the projection; the editor no longer renders
+    /// per-row explanations.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub hint: String,
     /// `text` | `number` | `hex` | `toggle` | `choice`.
     pub kind: String,
@@ -250,7 +249,9 @@ pub struct FolderTriStateField {
     /// Draft / resolved value as Host text.
     pub value: String,
     /// `builtin` | `global` | `folder` | `scheme` | `local-folder` | `local-session`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub source_kind: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub source_param: String,
     /// Choice labels (`kind == "choice"`); empty otherwise.
     pub options: Vec<String>,
@@ -443,25 +444,6 @@ fn folder_label_for_key(key: &str) -> Option<&'static str> {
     }
 }
 
-fn folder_hint_for_key(key: &str) -> Option<&'static str> {
-    match key {
-        KEY_COLOR_SCHEME => Some("Named theme (built-in or user)"),
-        "appearance.foreground"
-        | "appearance.background"
-        | "appearance.cursor"
-        | "appearance.selection" => Some("Hex color"),
-        KEY_FONT_FAMILY => Some("System mono preset, bundled DejaVu, or an imported file"),
-        KEY_FONT_SIZE => Some("Logical pixels"),
-        KEY_BACKUP_FONT => Some("One optional font file tried before the bundled CJK face"),
-        KEY_SCROLLBACK_LINES => Some("Per session"),
-        KEY_SCROLLBACK_MAX_CELLS => Some("Cells kept per session"),
-        KEY_LOGGING_ENABLED => Some("Write sessions to disk"),
-        KEY_LOGGING_FORMAT => Some("Raw keeps escape sequences"),
-        KEY_LOGGING_DIRECTORY => Some("Log output directory"),
-        _ => None,
-    }
-}
-
 /// Localized row label by stable key, falling back to the Host label / key.
 pub fn folder_field_label(field: &FolderTriStateField) -> String {
     if let Some(en) = folder_label_for_key(&field.key) {
@@ -475,36 +457,11 @@ pub fn folder_field_label(field: &FolderTriStateField) -> String {
     }
 }
 
-/// Localized hint by stable key, falling back to the Host hint.
-pub fn folder_field_hint(field: &FolderTriStateField) -> String {
-    if let Some(en) = folder_hint_for_key(&field.key) {
-        return folder_tr(en).to_owned();
-    }
-    field.hint.trim().to_owned()
-}
-
 /// Localized field name for status templates; unknown keys stay verbatim.
 pub fn folder_field_name(key: &str) -> String {
     match folder_label_for_key(key) {
         Some(en) => folder_tr(en).to_owned(),
         None => key.to_owned(),
-    }
-}
-
-/// "Where this value comes from" line: explicit rows say the override lives
-/// in this folder; inherited rows localize the Host `source_kind`/`param`.
-pub fn folder_source_label(field: &FolderTriStateField) -> String {
-    if field.is_explicit() {
-        return folder_tr("Override for this folder").to_owned();
-    }
-    match field.source_kind.as_str() {
-        "builtin" => folder_tr("Built-in default").to_owned(),
-        "global" => folder_tr("From global settings").to_owned(),
-        "folder" => folder_fmt("From folder: {0}", &[&field.source_param]),
-        "scheme" => folder_fmt("From color scheme: {0}", &[&field.source_param]),
-        "local-folder" => folder_tr("Set in this folder").to_owned(),
-        "local-session" => folder_tr("Set for this session").to_owned(),
-        _ => String::new(),
     }
 }
 
@@ -525,11 +482,7 @@ pub fn folder_value_display(field: &FolderTriStateField) -> String {
         field.value.clone()
     };
     let value = if field.key == KEY_LOGGING_FORMAT {
-        match value.trim() {
-            "raw" => i18n::t("raw").to_owned(),
-            "sanitized" => i18n::t("sanitized").to_owned(),
-            _ => value,
-        }
+        folder_option_label(&field.key, &value)
     } else {
         value
     };
@@ -538,6 +491,20 @@ pub fn folder_value_display(field: &FolderTriStateField) -> String {
     } else {
         value
     }
+}
+
+/// User-facing label of one Host-projected choice option. Logging formats use
+/// the same friendly labels as the row value; other choices keep the Host
+/// label verbatim.
+fn folder_option_label(key: &str, label: &str) -> String {
+    if key == KEY_LOGGING_FORMAT {
+        match label.trim() {
+            "raw" => return i18n::t("raw").to_owned(),
+            "sanitized" => return i18n::t("sanitized").to_owned(),
+            _ => {}
+        }
+    }
+    label.to_owned()
 }
 
 /// Host status kinds that represent field validation errors (rendered in the
@@ -565,14 +532,13 @@ pub fn folder_status_display(view: &FolderEditorView) -> String {
     let p1 = view.status_param_1_text.as_str();
     let p2 = view.status_param_2_text.as_str();
     match kind {
-        "folder-defaults-editing" => folder_fmt(
-            "Editing defaults for `{0}`. Changes apply to terminals opened afterwards.",
-            &[p1],
-        ),
-        "folder-defaults-reset" => {
-            folder_tr("Cleared every override for this folder; Save persists the reset.").to_owned()
+        "folder-defaults-editing" | "folder-defaults-opened" => {
+            folder_fmt("Editing `{0}`.", &[p1])
         }
-        "folder-defaults-unknown-scheme" => folder_fmt("Unknown color scheme id `{0}`.", &[p1]),
+        "folder-defaults-reset" => {
+            folder_tr("Overrides cleared.").to_owned()
+        }
+        "folder-defaults-unknown-scheme" => folder_tr("Unknown color scheme.").to_owned(),
         "folder-defaults-not-number" => {
             folder_fmt("{0} must be a whole number.", &[&folder_field_name(p1)])
         }
@@ -595,17 +561,14 @@ pub fn folder_status_display(view: &FolderEditorView) -> String {
             }
         }
         "folder-defaults-logging-toggle-invalid" => {
-            folder_fmt("Session logging: `{0}` is not `on` or `off`.", &[p1])
+            folder_tr("Session logging value is invalid.").to_owned()
         }
         "folder-defaults-logging-format-invalid" => {
-            folder_tr("Format: format must be `raw` or `sanitized`.").to_owned()
+            folder_tr("Logging format is invalid.").to_owned()
         }
-        "folder-defaults-saved-detail" => folder_fmt(
-            "Saved folder defaults for `{0}`. New terminals use them; open ones keep their theme.",
-            &[p1],
-        ),
-        "folder-defaults-saved" => folder_fmt("Saved folder defaults for `{0}`.", &[p1]),
-        "folder-defaults-opened" => folder_fmt("Opened folder defaults for `{0}`.", &[p1]),
+        "folder-defaults-saved-detail" | "folder-defaults-saved" => {
+            folder_fmt("Saved defaults for `{0}`.", &[p1])
+        }
         "folder-defaults-created" => folder_fmt("Created folder `{0}`.", &[p1]),
         "folder-defaults-new-name-required" => {
             folder_tr("Folder name must not be empty.").to_owned()
@@ -795,43 +758,14 @@ pub fn folder_field_state_action(
                 return None;
             }
             if field.is_choice() {
-                // Never send the inherited display name as a scheme / font
-                // value: select the Host-projected option by index instead.
+                // Never send an inherited display label as a choice value:
+                // select the Host-projected option by index instead.
                 choice_selected_index(field).map(|index| folder_select_action(&field.key, index))
             } else {
                 Some(folder_field_action(&field.key, "explicit"))
             }
         }
     }
-}
-
-/// Cycle a choice row's option index by `delta`, wrapping. `None` when the
-/// row is not a choice or has no options.
-fn cycle_choice_index(field: &FolderTriStateField, delta: i32) -> Option<i32> {
-    if !field.is_choice() {
-        return None;
-    }
-    let len = i32::try_from(field.options.len()).ok()?;
-    if len <= 0 {
-        return None;
-    }
-    let current = if field.selected < 0 || field.selected >= len {
-        if delta >= 0 {
-            -1
-        } else {
-            len
-        }
-    } else {
-        field.selected
-    };
-    Some((current + delta).rem_euclid(len))
-}
-
-/// Cycling a choice row always goes through `folder_editor_field_selected`,
-/// which marks the row explicit on the Host.
-pub fn folder_choice_cycle_action(field: &FolderTriStateField, delta: i32) -> Option<ShellAction> {
-    let index = cycle_choice_index(field, delta)?;
-    Some(folder_select_action(&field.key, index))
 }
 
 // ---------------------------------------------------------------------------
@@ -930,10 +864,7 @@ pub enum FolderKeyIntent {
     ResetAll,
     FocusNext,
     FocusPrev,
-    /// Cycle the focused choice row by `delta`.
-    CycleOption(i32),
-    /// Space on a focused row: choice → toggle Inherit/Explicit; logging
-    /// toggle → flip logging; text → type a space (via `Append`).
+    /// Space on a focused logging toggle row: flip logging through the Host.
     ToggleRow,
     Append(String),
     Backspace,
@@ -949,17 +880,17 @@ pub enum FolderKeyIntent {
     /// Ctrl+X: cut the focused row's selection.
     CutSelection,
     Paste,
-    /// Appearance scheme / font dropdown: move the highlighted row.
+    /// Open choice dropdown: move the highlighted row.
     PickerMove(i32),
-    /// Appearance dropdown: commit the highlighted row.
+    /// Choice dropdown: commit the highlighted row.
     PickerConfirm,
-    /// Appearance dropdown: close without choosing.
+    /// Choice dropdown: close without choosing.
     PickerClose,
     /// Font picker: append search text.
     PickerType(String),
     /// Font picker: remove the last search character.
     PickerBackspace,
-    /// Focused scheme / font row: open the dropdown picker.
+    /// Focused choice row: open its dropdown picker.
     PickerOpen,
 }
 
@@ -1025,12 +956,20 @@ pub fn folder_key_intent(
         return FolderKeyIntent::Ignore;
     }
 
-    // 1b. An open Appearance dropdown picker owns the keyboard: Up/Down move
-    //     the highlighted row, Enter commits, Esc / outside clicks close;
-    //     font pickers also accept printable search text.
+    // 1b. An open choice dropdown picker owns the keyboard: Up/Down move the
+    //     highlighted row, Enter commits, Esc / outside clicks close, Tab
+    //     closes and moves focus on; font pickers also accept printable search
+    //     text.
     if let Some(picker) = state.theme_picker.as_ref() {
         if is_escape {
             return FolderKeyIntent::PickerClose;
+        }
+        if is_tab {
+            return if mods.shift {
+                FolderKeyIntent::FocusPrev
+            } else {
+                FolderKeyIntent::FocusNext
+            };
         }
         if is_enter {
             return FolderKeyIntent::PickerConfirm;
@@ -1041,7 +980,7 @@ pub fn folder_key_intent(
         if is_down {
             return FolderKeyIntent::PickerMove(1);
         }
-        if is_backspace {
+        if is_backspace && folder_picker_searchable(&picker.key) {
             return FolderKeyIntent::PickerBackspace;
         }
         if mods.control || mods.alt || mods.platform {
@@ -1113,7 +1052,6 @@ pub fn folder_key_intent(
         if let FolderFocus::Row(field_key) = &state.focus {
             if view.field(field_key).is_some_and(|field| {
                 field.is_choice()
-                    && folder_picker_key(field_key)
                     && !view.inherit(folder_editor_section_of(field_key))
             }) {
                 return FolderKeyIntent::PickerOpen;
@@ -1179,26 +1117,14 @@ pub fn folder_key_intent(
                     }
                     return FolderKeyIntent::Ignore;
                 }
-                if folder_picker_key(field_key) {
-                    if is_space_key(key, key_char) {
-                        return FolderKeyIntent::PickerOpen;
-                    }
-                    if is_up {
-                        return FolderKeyIntent::FocusPrev;
-                    }
-                    if is_down {
-                        return FolderKeyIntent::FocusNext;
-                    }
-                    return FolderKeyIntent::Ignore;
-                }
-                if is_left || is_up {
-                    return FolderKeyIntent::CycleOption(-1);
-                }
-                if is_right || is_down {
-                    return FolderKeyIntent::CycleOption(1);
-                }
                 if is_space_key(key, key_char) {
-                    return FolderKeyIntent::ToggleRow;
+                    return FolderKeyIntent::PickerOpen;
+                }
+                if is_up {
+                    return FolderKeyIntent::FocusPrev;
+                }
+                if is_down {
+                    return FolderKeyIntent::FocusNext;
                 }
                 return FolderKeyIntent::Ignore;
             }
@@ -1289,27 +1215,27 @@ pub struct FolderTextDraft {
     pub value: String,
 }
 
-/// Open Folder Editor dropdown picker for the Appearance scheme / font rows
-/// (local UI state only). The Host projection stays authoritative for the
-/// current selection and option list.
-#[derive(Debug, Clone, PartialEq)]
+/// Open Folder Editor dropdown picker for a choice row (color scheme, font
+/// family, logging format). Local UI state only: the Host projection stays
+/// authoritative for the current selection and option list.
+#[derive(Debug, Clone)]
 pub struct FolderThemePicker {
     pub key: String,
     pub query: String,
     pub highlight: usize,
+    /// Host-projected selection when the picker last reconciled; a moved
+    /// selection re-anchors the highlight on the new selected option.
+    pub selected: i32,
     pub anchor_x: f32,
     pub anchor_y: f32,
     pub viewport_width: f32,
     pub viewport_height: f32,
+    /// Keeps the keyboard-highlighted option scrolled into view inside the
+    /// capped-height option list.
+    pub scroll: ScrollHandle,
 }
 
-/// Whether a choice row uses the dropdown picker (scheme / font family with
-/// potentially many options) instead of the short segmented pill track.
-fn folder_picker_key(key: &str) -> bool {
-    matches!(key, KEY_COLOR_SCHEME | KEY_FONT_FAMILY)
-}
-
-/// Font-family pickers show a search box; colour schemes do not.
+/// Only font-family pickers show a search box.
 fn folder_picker_searchable(key: &str) -> bool {
     key == KEY_FONT_FAMILY
 }
@@ -1332,6 +1258,39 @@ fn folder_picker_initial_highlight(field: &FolderTriStateField, filtered: &[usiz
         .unwrap_or(0)
 }
 
+/// Reconcile an open picker with a changed Host-projected option list. A
+/// still-valid highlight position is kept; an out-of-range highlight is
+/// re-anchored on the Host-selected option (or the first match). A stale font
+/// search that no longer matches any option is cleared and re-anchored so the
+/// open list stays usable. Returns `false` when there is nothing to show and
+/// the picker should close.
+fn folder_picker_reconcile(
+    picker: &mut FolderThemePicker,
+    field: &FolderTriStateField,
+) -> bool {
+    if field.options.is_empty() {
+        return false;
+    }
+    let selected_changed = picker.selected != field.selected;
+    picker.selected = field.selected;
+    let mut filtered = folder_picker_filtered_options(field, &picker.query);
+    if filtered.is_empty() {
+        if picker.query.is_empty() {
+            return false;
+        }
+        picker.query.clear();
+        filtered = folder_picker_filtered_options(field, "");
+        if filtered.is_empty() {
+            return false;
+        }
+        picker.highlight = folder_picker_initial_highlight(field, &filtered);
+    } else if selected_changed || picker.highlight >= filtered.len() {
+        picker.highlight = folder_picker_initial_highlight(field, &filtered);
+    }
+    picker.scroll.scroll_to_item(picker.highlight);
+    true
+}
+
 /// Local state for the Host-driven Folder Editor modal. Host rows are always
 /// read from the projection; this only keeps the focused text draft (so a
 /// late echo of an older prefix cannot roll back typing), the focus target
@@ -1349,7 +1308,7 @@ pub struct FolderEditorState {
     /// Caret + selection of the focused text / number draft (char indices
     /// into `text_draft.value`).
     pub text_caret: Caret,
-    /// Open Appearance scheme / font dropdown picker.
+    /// Open choice row dropdown picker.
     pub theme_picker: Option<FolderThemePicker>,
     /// A `save_folder_editor` call is in flight: controls, Close and every
     /// key are ignored until the Host projection answers (or timeout).
@@ -1492,16 +1451,19 @@ impl FolderEditorState {
                 self.text_caret = Caret::default();
             }
         }
-        if let Some(picker) = &self.theme_picker {
+        if let Some(mut picker) = self.theme_picker.take() {
             let keep = !self.save_pending
                 && view.field(&picker.key).is_some_and(|field| {
                     field.is_choice()
-                        && folder_picker_key(&picker.key)
                         && !field.options.is_empty()
                         && !view.inherit(folder_editor_section_of(&picker.key))
                 });
-            if !keep {
-                self.theme_picker = None;
+            if keep {
+                if let Some(field) = view.field(&picker.key) {
+                    if folder_picker_reconcile(&mut picker, field) {
+                        self.theme_picker = Some(picker);
+                    }
+                }
             }
         }
         self.normalize_focus(view);
@@ -2048,97 +2010,6 @@ fn folder_button(
     accessibility::with_tooltip(button.child(label), SharedString::from(label), theme)
 }
 
-/// A small chevron button for choice cycling (prev / next).
-#[cfg_attr(not(test), allow(dead_code))]
-fn folder_chevron(
-    id: SharedString,
-    icon_name: &'static str,
-    aria_label: &'static str,
-    enabled: bool,
-    theme: &Theme,
-    cx: &mut Context<ShellView>,
-    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
-) -> Stateful<Div> {
-    let mut el = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(aria_label)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(26.0))
-        .rounded(px(4.0))
-        .text_color(theme.text_secondary);
-    if enabled {
-        el = el
-            .cursor_pointer()
-            .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
-    } else {
-        el = el.opacity(0.35).cursor_not_allowed();
-    }
-    el.child(icons::icon(icon_name, 14.0, theme.text_secondary))
-}
-
-/// One segment of the tri-state Inherit / Explicit / Reset control. The
-/// active segment is accent-soft; inactive actionable segments get a hover
-/// surface and a click handler; no-op / pending segments stay inert.
-#[cfg_attr(not(test), allow(dead_code))]
-fn folder_segment(
-    id: SharedString,
-    label: &'static str,
-    selected: bool,
-    enabled: bool,
-    theme: &Theme,
-    cx: &mut Context<ShellView>,
-    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
-) -> Stateful<Div> {
-    let label = folder_tr(label);
-    let mut el = div()
-        .id(id)
-        // E4c: selectable choice chip -> ListItem (UIA SelectionItem).
-        .role(Role::ListItem)
-        .aria_label(label)
-        .aria_selected(selected)
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(22.0))
-        .px_2()
-        .rounded(px(4.0))
-        .text_xs()
-        .text_color(if selected {
-            theme.text_primary
-        } else {
-            theme.text_secondary
-        })
-        .when(selected, |el| {
-            el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
-        });
-    if enabled && !selected {
-        el = el
-            .cursor_pointer()
-            .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
-    } else if !selected {
-        el = el.opacity(0.45).cursor_not_allowed();
-    }
-    el.child(label)
-}
-
 /// Switch-like toggle pill for the explicit `logging.enabled` row (Enabled /
 /// Disabled). Clicking flips logging through the Host; the checked state is
 /// rendered from the Host projection only.
@@ -2367,7 +2238,7 @@ impl ShellView {
         self.folder_editor_emit(folder_inherit_action(section, inherit), window, cx);
     }
 
-    /// Open the Appearance scheme / font dropdown picker for the focused row.
+    /// Open the choice dropdown picker for the focused row.
     /// Trigger clicks pass the window-space point below the wide selector;
     /// keyboard open uses a viewport-centred fallback. Highlight starts on the
     /// Host-projected selected option (never an optimistic selection).
@@ -2383,7 +2254,6 @@ impl ShellView {
         };
         if self.folder_editor.save_pending
             || !view.visible
-            || !folder_picker_key(&key)
             || view.inherit(folder_editor_section_of(&key))
         {
             return;
@@ -2396,6 +2266,8 @@ impl ShellView {
         }
         let filtered = folder_picker_filtered_options(field, "");
         let highlight = folder_picker_initial_highlight(field, &filtered);
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_item(highlight);
         let viewport = window.viewport_size();
         let viewport_width = viewport.width.as_f32();
         let viewport_height = viewport.height.as_f32();
@@ -2409,10 +2281,12 @@ impl ShellView {
             key,
             query: String::new(),
             highlight,
+            selected: field.selected,
             anchor_x,
             anchor_y,
             viewport_width,
             viewport_height,
+            scroll,
         });
         cx.notify();
     }
@@ -2437,7 +2311,7 @@ impl ShellView {
     }
 
     /// Deferred window-anchored dropdown popup for the open Folder Editor
-    /// picker: Host options only (30px rows, hover highlight, current row
+    /// picker: Host options only (32px rows, hover highlight, current row
     /// marked selected, empty state, font search box), clamped into viewport.
     fn folder_editor_theme_picker(
         &self,
@@ -2536,6 +2410,7 @@ impl ShellView {
             .flex_none()
             .max_h(px(body_height))
             .overflow_y_scroll()
+            .track_scroll(&picker.scroll)
             .on_scroll(cx.listener(|_this, _ev: &ScrollEvent, _window, cx| {
                 cx.stop_propagation();
             }));
@@ -2552,12 +2427,13 @@ impl ShellView {
             );
         } else {
             for (position, option_index) in filtered.iter().enumerate() {
-                let Some(label) = field.options.get(*option_index) else {
+                let Some(option_label) = field.options.get(*option_index) else {
                     continue;
                 };
                 let selected = i32::try_from(*option_index).ok() == Some(field.selected);
                 let highlighted = picker.highlight == position;
-                let label = SharedString::from(label.clone());
+                let label =
+                    SharedString::from(folder_option_label(&picker.key, option_label));
                 let host_index = *option_index;
                 let mut row = div()
                     .id(SharedString::from(format!(
@@ -2645,9 +2521,8 @@ impl ShellView {
         }
     }
 
-    /// Space / click on a row control: choice rows toggle Inherit ↔ Explicit
-    /// (never sending a display label as a scheme id); the logging toggle row
-    /// flips logging through `folder_editor_field_toggled`.
+    /// Space on the logging toggle row flips logging through
+    /// `folder_editor_field_toggled`.
     fn folder_editor_toggle_control(
         &mut self,
         key: &str,
@@ -2661,52 +2536,13 @@ impl ShellView {
         let Some(field) = view.field(key).cloned() else {
             return;
         };
-        if field.is_choice() {
-            // Inherit is per page now: an inherited (read-only) section ignores
-            // the key. While Custom, Space on a choice row steps to the next
-            // Host option through the row's real select call.
-            if view.inherit(folder_editor_section_of(key)) {
-                return;
-            }
-            self.folder_editor_cycle_choice(key, 1, window, cx);
-        } else if field.is_toggle() {
+        if field.is_toggle() {
             self.folder_editor.focus = FolderFocus::Row(key.to_owned());
             self.folder_editor_emit(folder_toggle_action(key), window, cx);
         } else {
             self.folder_editor.focus = FolderFocus::Row(key.to_owned());
             cx.notify();
         }
-    }
-
-    /// Cycle a choice row by `delta`, focusing it. Always selects the new
-    /// Host option index (which marks the row explicit).
-    fn folder_editor_cycle_choice(
-        &mut self,
-        key: &str,
-        delta: i32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.folder_editor.save_pending {
-            return;
-        }
-        let view = self.state().folder_editor.clone();
-        let Some(field) = view.field(key).cloned() else {
-            return;
-        };
-        let Some(action) = folder_choice_cycle_action(&field, delta) else {
-            return;
-        };
-        if self
-            .folder_editor
-            .text_draft
-            .as_ref()
-            .is_some_and(|draft| draft.key == key)
-        {
-            self.folder_editor.text_draft = None;
-        }
-        self.folder_editor.focus = FolderFocus::Row(key.to_owned());
-        self.folder_editor_emit(action, window, cx);
     }
 
     fn folder_editor_focus_edit(
@@ -2866,6 +2702,7 @@ impl ShellView {
                                 .rem_euclid(i32::try_from(len).unwrap_or(1))
                                 as usize;
                         }
+                        picker.scroll.scroll_to_item(picker.highlight);
                         cx.notify();
                     }
                 }
@@ -2901,6 +2738,7 @@ impl ShellView {
                 if let Some(picker) = self.folder_editor.theme_picker.as_mut() {
                     picker.query.push_str(&text);
                     picker.highlight = 0;
+                    picker.scroll.scroll_to_item(0);
                     cx.notify();
                 }
             }
@@ -2908,6 +2746,7 @@ impl ShellView {
                 if let Some(picker) = self.folder_editor.theme_picker.as_mut() {
                     picker.query.pop();
                     picker.highlight = 0;
+                    picker.scroll.scroll_to_item(0);
                     cx.notify();
                 }
             }
@@ -2918,18 +2757,17 @@ impl ShellView {
                 if self.folder_editor.save_pending {
                     return;
                 }
+                let mut changed = self.folder_editor.theme_picker.take().is_some();
                 let view = self.state().folder_editor.clone();
                 let forward = matches!(intent, FolderKeyIntent::FocusNext);
                 if let Some(next) = folder_next_focus(&view, &self.folder_editor.focus, forward) {
                     if self.folder_editor.focus != next {
                         self.folder_editor.focus = next;
-                        cx.notify();
+                        changed = true;
                     }
                 }
-            }
-            FolderKeyIntent::CycleOption(delta) => {
-                if let FolderFocus::Row(key) = self.folder_editor.focus.clone() {
-                    self.folder_editor_cycle_choice(&key, delta, window, cx);
+                if changed {
+                    cx.notify();
                 }
             }
             FolderKeyIntent::ToggleRow => {
@@ -3023,7 +2861,7 @@ fn folder_scrim(card: Stateful<Div>, theme: &Theme, cx: &mut Context<ShellView>)
         .child(card)
 }
 
-/// Transparent full-window click-catcher behind the open Appearance dropdown
+/// Transparent full-window click-catcher behind the open choice dropdown
 /// picker. Any click outside the popup closes it without touching the editor
 /// behind; wheel scrolling is swallowed. Deferred + anchored in window
 /// coordinates so the tool-window root inset / clip cannot shift it.
@@ -3121,7 +2959,6 @@ impl ShellView {
             &view,
             "appearance",
             "Appearance",
-            "Colors and font for new terminals opened in this folder and its subfolders.",
             &view.appearance_fields,
             theme,
             cx,
@@ -3130,7 +2967,6 @@ impl ShellView {
             &view,
             "terminal",
             "Terminal",
-            "Scrollback limits applied when a terminal is created for this folder.",
             &view.terminal_fields,
             theme,
             cx,
@@ -3139,7 +2975,6 @@ impl ShellView {
             &view,
             "logging",
             "Logging",
-            "Session logging defaults for this folder.",
             &view.logging_fields,
             theme,
             cx,
@@ -3170,7 +3005,7 @@ impl ShellView {
                     .bg(theme.overlay_bg)
                     .shadow_lg()
             })
-            // Clicks inside the card (fields, segments, buttons) must never
+            // Clicks inside the card (fields, dropdowns, buttons) must never
             // count as a scrim click. Button listeners run first in the bubble
             // phase; this then stops the event before it reaches the scrim.
             .on_mouse_down(
@@ -3357,24 +3192,14 @@ impl ShellView {
         );
         let mut col = div().flex().flex_col().gap_2().w_full().flex_none();
         if show_heading {
-            col = col
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(folder_tr(view.title())),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(folder_tr(
-                            "Set a name and any defaults. The folder is created when you save.",
-                        )),
-                );
+            col = col.child(
+                div()
+                    .w_full()
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(folder_tr(view.title())),
+            );
         }
         col.child(
             div()
@@ -3395,31 +3220,25 @@ impl ShellView {
         )
     }
 
-    /// One group (Appearance / Terminal / Logging): heading, Host hint, one
-    /// page-level Inherit switch (Settings-style toggle row) and one
-    /// Settings-style value row per Host-projected field.
+    /// One group (Appearance / Terminal / Logging): heading, one page-level
+    /// Inherit switch (Settings-style toggle row) and one Settings-style value
+    /// row per Host-projected field.
     fn folder_editor_group(
         &self,
         view: &FolderEditorView,
         section: &'static str,
         title: &'static str,
-        hint: &'static str,
         fields: &[FolderTriStateField],
         theme: &Theme,
         cx: &mut Context<ShellView>,
     ) -> Div {
         let pending = self.folder_editor.save_pending;
         let inherit = view.inherit(section);
-        let detail = if inherit {
-            folder_tr("Follow the parent and global defaults for this section.")
-        } else {
-            folder_tr("Override the parent defaults for this section.")
-        };
         let toggle = super::settings_style::toggle_row(
             SharedString::from(format!("folder-editor-inherit-{section}")),
             SharedString::from(folder_tr("Inherit from parent")),
             folder_tr("Inherit from parent"),
-            SharedString::from(detail),
+            "",
             inherit,
             false,
             !pending,
@@ -3439,7 +3258,7 @@ impl ShellView {
                     .py_2p5()
                     .text_xs()
                     .text_color(theme.text_muted)
-                    .child(folder_tr("No settings reported by the Host.")),
+                    .child(folder_tr("No settings.")),
             );
         } else {
             for field in fields {
@@ -3448,7 +3267,7 @@ impl ShellView {
                     .child(self.folder_editor_row(view, field, theme, cx));
             }
         }
-        let mut col = div()
+        let col = div()
             .flex()
             .flex_col()
             .gap_2()
@@ -3461,24 +3280,15 @@ impl ShellView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_primary)
                     .child(folder_tr(title)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child(folder_tr(hint)),
             );
-        col = col.child(card);
-        col
+        col.child(card)
     }
 
-    /// One Settings-style value row: label + hint (+ source line / palette
-    /// swatches) on the left, concrete value control on the right. Inherit is
-    /// per page (Appearance / Terminal / Logging), so there is no per-field
-    /// Inherit/Explicit/Reset control: while the section inherits the row is
-    /// read-only and shows the effective value; while Custom the control is
-    /// editable.
+    /// One Settings-style value row: label (+ palette swatches) on the left,
+    /// concrete value control on the right. Inherit is per page (Appearance /
+    /// Terminal / Logging), so there is no per-field Inherit/Explicit/Reset
+    /// control: while the section inherits the row is read-only and shows the
+    /// effective value; while Custom the control is editable.
     fn folder_editor_row(
         &self,
         view: &FolderEditorView,
@@ -3500,51 +3310,8 @@ impl ShellView {
                 .child(row_label.clone()),
         );
 
-        let source_text = folder_source_label(field);
-        let mut source_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .when(!source_text.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(11.0))
-                        .text_color(if explicit {
-                            theme.accent
-                        } else {
-                            theme.text_muted
-                        })
-                        .child(SharedString::from(source_text)),
-                )
-            });
-        if !field.swatches.is_empty() {
-            let mut swatches = div().flex().flex_row().items_center().gap_1().flex_none();
-            for rgb in field.swatches.iter().take(8) {
-                swatches = swatches.child(
-                    div()
-                        .size(px(11.0))
-                        .rounded(px(2.0))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(gpui::Rgba {
-                            r: rgb[0] as f32 / 255.0,
-                            g: rgb[1] as f32 / 255.0,
-                            b: rgb[2] as f32 / 255.0,
-                            a: 1.0,
-                        }),
-                );
-            }
-            source_row = source_row.child(swatches);
-        }
-
         let value_el: Div = if !explicit {
-            // Inherited: the Host-resolved value and source are read-only.
+            // Inherited: the Host-resolved value is read-only.
             let display = folder_value_display(field);
             let empty = display == "—";
             div()
@@ -3567,21 +3334,29 @@ impl ShellView {
                         })
                         .child(SharedString::from(display)),
                 )
-        } else if field.is_choice() && folder_picker_key(&key) {
-            // Scheme / font family: wide dropdown trigger opening the
-            // scrollable (searchable for fonts) picker popup.
+        } else if field.is_choice() {
+            // Every choice row (scheme / font family / logging format) uses
+            // the dropdown trigger opening the scrollable (searchable for
+            // fonts) picker popup.
             let enabled = !pending && !field.options.is_empty();
             let current_label = if field.options.is_empty() {
-                folder_tr("No options are available.").to_owned()
+                folder_tr("No options.").to_owned()
             } else {
                 folder_value_display(field)
             };
+            let picker_open = self
+                .folder_editor
+                .theme_picker
+                .as_ref()
+                .is_some_and(|picker| picker.key == key);
             let focus_key = key.clone();
             let mut trigger = div()
                 .id(SharedString::from(format!("folder-editor-{key}-value")))
-                .role(Role::Button)
+                .role(Role::ComboBox)
                 .aria_label(row_label.clone())
                 .aria_value(SharedString::from(current_label.clone()))
+                .aria_expanded(picker_open)
+                .aria_disabled(!enabled)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -3592,7 +3367,7 @@ impl ShellView {
                 .px_2()
                 .rounded_md()
                 .border_1()
-                .border_color(if focused && enabled {
+                .border_color(if (focused || picker_open) && enabled {
                     theme.focus_ring
                 } else {
                     theme.input_border
@@ -3614,7 +3389,7 @@ impl ShellView {
             if enabled {
                 trigger = trigger
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme.hover_bg))
+                    .hover(|style| style.border_color(theme.focus_ring))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -3630,41 +3405,10 @@ impl ShellView {
                             );
                         }),
                     );
+            } else {
+                trigger = trigger.opacity(0.5).cursor_not_allowed();
             }
             div().w_full().flex_none().child(trigger)
-        } else if field.is_choice() {
-            // Short option sets (log format): Settings-style segmented pill
-            // track; selected = accent_soft + SEMIBOLD. No radio dots.
-            let enabled = !pending && !field.options.is_empty();
-            let options: Vec<(SharedString, bool)> = field
-                .options
-                .iter()
-                .enumerate()
-                .map(|(index, label)| {
-                    (
-                        SharedString::from(label.clone()),
-                        field.selected == index as i32,
-                    )
-                })
-                .collect();
-            let track_key = key.clone();
-            let track = super::settings_style::choice_track(
-                &format!("folder-editor-{key}"),
-                &options,
-                enabled,
-                theme,
-                cx,
-                Rc::new(move |this, index, window, cx| {
-                    if let Ok(index) = i32::try_from(index) {
-                        this.folder_editor_emit(
-                            folder_select_action(&track_key, index),
-                            window,
-                            cx,
-                        );
-                    }
-                }),
-            );
-            div().flex().flex_row().items_center().w_full().child(track)
         } else if field.is_toggle() {
             let checked = field.value.trim() == "on";
             let toggle_key = key.clone();
@@ -3712,18 +3456,32 @@ impl ShellView {
                 .child(SharedString::from(display))
         };
 
-        let hint = folder_field_hint(field);
         let mut left = header;
-        if !hint.is_empty() {
+        if !field.swatches.is_empty() {
+            let mut swatches = div().flex().flex_row().items_center().gap_1().flex_none();
+            for rgb in field.swatches.iter().take(8) {
+                swatches = swatches.child(
+                    div()
+                        .size(px(11.0))
+                        .rounded(px(2.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(gpui::Rgba {
+                            r: rgb[0] as f32 / 255.0,
+                            g: rgb[1] as f32 / 255.0,
+                            b: rgb[2] as f32 / 255.0,
+                            a: 1.0,
+                        }),
+                );
+            }
             left = left.child(
                 div()
                     .w_full()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(hint)),
+                    .flex_none()
+                    .pt_0p5()
+                    .child(swatches),
             );
         }
-        left = left.child(source_row);
         let mut row = div()
             .id(SharedString::from(format!("folder-editor-row-{key}")))
             .flex()
@@ -4100,6 +3858,8 @@ mod tests {
         assert_eq!(scheme.options, ["gTerm Default", "Solarized"]);
         assert_eq!(scheme.selected, 0);
         assert_eq!(scheme.swatches, [[1, 2, 3], [4, 5, 6]]);
+        assert_eq!(scheme.source_kind, "builtin");
+        assert_eq!(scheme.source_param, "");
         assert_eq!(
             view.all_fields()
                 .map(|row| row.key.as_str())
@@ -4177,73 +3937,26 @@ mod tests {
     }
 
     #[test]
-    fn labels_hints_sources_and_field_names_localize_with_host_fallbacks() {
+    fn labels_and_field_names_localize_with_host_fallbacks() {
         let view = open_view();
         assert_eq!(
             folder_field_label(view.field(KEY_SCROLLBACK_LINES).unwrap()),
             "回滚缓冲行数"
         );
         assert_eq!(
-            folder_field_hint(view.field(KEY_SCROLLBACK_LINES).unwrap()),
-            "按会话生效"
-        );
-        assert_eq!(
             folder_field_label(view.field(KEY_LOGGING_ENABLED).unwrap()),
             "会话日志"
         );
-        assert_eq!(
-            folder_field_hint(view.field(KEY_LOGGING_FORMAT).unwrap()),
-            "原始格式保留转义序列"
-        );
-        assert_eq!(
-            folder_field_hint(view.field(KEY_COLOR_SCHEME).unwrap()),
-            "命名主题（内置或用户）"
-        );
-        assert_eq!(
-            folder_field_hint(view.field(KEY_FONT_FAMILY).unwrap()),
-            "系统等宽字体预设、内置 DejaVu 或导入的字体文件"
-        );
-        assert_eq!(
-            folder_field_hint(view.field(KEY_COLOR_SCHEME).unwrap()),
-            folder_tr("Named theme (built-in or user)")
-        );
         let mut custom = row("x.custom", "text", "inherit", "");
         custom.label = "Custom label".to_owned();
-        custom.hint = "Custom hint".to_owned();
         assert_eq!(folder_field_label(&custom), "Custom label");
-        assert_eq!(folder_field_hint(&custom), "Custom hint");
         custom.label.clear();
-        custom.hint.clear();
         assert_eq!(folder_field_label(&custom), "x.custom");
-        assert_eq!(folder_field_hint(&custom), "");
         assert_eq!(
             folder_field_name(KEY_SCROLLBACK_MAX_CELLS),
             "回滚缓冲内存上限"
         );
         assert_eq!(folder_field_name("x.custom"), "x.custom");
-
-        // Source line: explicit rows say the override is at this folder;
-        // inherited rows localize the Host source kind / parameter.
-        let mut explicit = view.field(KEY_FONT_SIZE).unwrap().clone();
-        explicit.source_kind = "builtin".to_owned();
-        assert_eq!(folder_source_label(&explicit), "此文件夹覆盖");
-        let mut field = row("x.source", "text", "inherit", "v");
-        field.source_kind = "builtin".to_owned();
-        assert_eq!(folder_source_label(&field), "内置默认值");
-        field.source_kind = "global".to_owned();
-        assert_eq!(folder_source_label(&field), "来自全局设置");
-        field.source_kind = "folder".to_owned();
-        field.source_param = "Ops".to_owned();
-        assert_eq!(folder_source_label(&field), "来自文件夹：Ops");
-        field.source_kind = "scheme".to_owned();
-        field.source_param = "Solarized".to_owned();
-        assert_eq!(folder_source_label(&field), "来自配色方案：Solarized");
-        field.source_kind = "local-folder".to_owned();
-        assert_eq!(folder_source_label(&field), "在此文件夹中设置");
-        field.source_kind = "local-session".to_owned();
-        assert_eq!(folder_source_label(&field), "为此会话设置");
-        field.source_kind = "unknown".to_owned();
-        assert_eq!(folder_source_label(&field), "");
     }
 
     #[test]
@@ -4251,19 +3964,13 @@ mod tests {
         let editing = status_view("folder-defaults-editing", "Prod", "", "fallback");
         assert_eq!(
             folder_status_display(&editing),
-            "正在编辑 `Prod` 的默认值。更改将应用于之后打开的终端。"
+            "正在编辑 `Prod`。"
         );
         let reset = status_view("folder-defaults-reset", "", "", "fallback");
-        assert_eq!(
-            folder_status_display(&reset),
-            "已清除此文件夹的所有覆盖项；保存后重置才会生效。"
-        );
+        assert_eq!(folder_status_display(&reset), "已清除覆盖项。");
         let unknown_scheme =
             status_view("folder-defaults-unknown-scheme", "ghost", "msg", "fallback");
-        assert_eq!(
-            folder_status_display(&unknown_scheme),
-            "未知配色方案 id `ghost`。"
-        );
+        assert_eq!(folder_status_display(&unknown_scheme), "未知配色方案。");
         let not_number = status_view(
             "folder-defaults-not-number",
             KEY_SCROLLBACK_LINES,
@@ -4301,27 +4008,22 @@ mod tests {
         );
         assert_eq!(
             folder_status_display(&toggle),
-            "会话日志：`maybe` 不是 `on` 或 `off`。"
+            "会话日志值无效。"
         );
         let format = status_view("folder-defaults-logging-format-invalid", "", "", "fallback");
-        assert_eq!(
-            folder_status_display(&format),
-            "格式：格式必须是 `raw` 或 `sanitized`。"
-        );
+        assert_eq!(folder_status_display(&format), "日志格式无效。");
         let saved_detail = status_view("folder-defaults-saved-detail", "Prod", "", "fallback");
-        let detail = folder_status_display(&saved_detail);
-        assert!(detail.contains("已保存 `Prod` 的文件夹默认值"), "{detail}");
-        assert!(detail.contains("新终端将使用这些默认值"), "{detail}");
+        assert_eq!(
+            folder_status_display(&saved_detail),
+            "已保存 `Prod` 的默认值。"
+        );
         let saved = status_view("folder-defaults-saved", "Prod", "", "fallback");
         assert_eq!(
             folder_status_display(&saved),
-            "已保存 `Prod` 的文件夹默认值。"
+            "已保存 `Prod` 的默认值。"
         );
         let opened = status_view("folder-defaults-opened", "Prod", "", "fallback");
-        assert_eq!(
-            folder_status_display(&opened),
-            "已打开 `Prod` 的文件夹默认值。"
-        );
+        assert_eq!(folder_status_display(&opened), "正在编辑 `Prod`。");
         // Unknown / empty kinds fall back to the Host English status text.
         let unknown = status_view("folder-defaults-other", "x", "y", "Host fallback text");
         assert_eq!(folder_status_display(&unknown), "Host fallback text");
@@ -4382,7 +4084,7 @@ mod tests {
         );
         assert_call(&folder_save_action(), "save_folder_editor", vec![]);
         assert_call(&folder_close_action(), "close_folder_editor", vec![]);
-        // The index of a select / cycle call is a JSON integer, not a string.
+        // The index of a select call is a JSON integer, not a string.
         assert_call(
             &folder_select_action(KEY_LOGGING_FORMAT, 1),
             "folder_editor_field_selected",
@@ -4486,77 +4188,6 @@ mod tests {
     }
 
     #[test]
-    fn choice_cycling_wraps_and_dispatches_a_json_integer_index() {
-        let view = open_view();
-        // 2-option scheme selected 0: both directions select index 1.
-        let scheme = view.field(KEY_COLOR_SCHEME).unwrap();
-        for delta in [-1, 1] {
-            assert_call(
-                &folder_choice_cycle_action(scheme, delta).unwrap(),
-                "folder_editor_field_selected",
-                vec![HostArg::Str(KEY_COLOR_SCHEME.to_owned()), HostArg::Int(1)],
-            );
-        }
-        let three = with_options(
-            row("x.choice", "choice", "explicit", "b"),
-            &["a", "b", "c"],
-            1,
-        );
-        assert_call(
-            &folder_choice_cycle_action(&three, -1).unwrap(),
-            "folder_editor_field_selected",
-            vec![HostArg::Str("x.choice".to_owned()), HostArg::Int(0)],
-        );
-        assert_call(
-            &folder_choice_cycle_action(&three, 1).unwrap(),
-            "folder_editor_field_selected",
-            vec![HostArg::Str("x.choice".to_owned()), HostArg::Int(2)],
-        );
-        let last = with_options(
-            row("x.choice", "choice", "explicit", "c"),
-            &["a", "b", "c"],
-            2,
-        );
-        assert_call(
-            &folder_choice_cycle_action(&last, 1).unwrap(),
-            "folder_editor_field_selected",
-            vec![HostArg::Str("x.choice".to_owned()), HostArg::Int(0)],
-        );
-        let none_selected = with_options(
-            row("x.choice", "choice", "inherit", "a"),
-            &["a", "b", "c"],
-            -1,
-        );
-        assert_call(
-            &folder_choice_cycle_action(&none_selected, 1).unwrap(),
-            "folder_editor_field_selected",
-            vec![HostArg::Str("x.choice".to_owned()), HostArg::Int(0)],
-        );
-        assert_call(
-            &folder_choice_cycle_action(&none_selected, -1).unwrap(),
-            "folder_editor_field_selected",
-            vec![HostArg::Str("x.choice".to_owned()), HostArg::Int(2)],
-        );
-        // Font family and log format go through the same generic select call.
-        assert_call(
-            &folder_choice_cycle_action(view.field(KEY_FONT_FAMILY).unwrap(), 1).unwrap(),
-            "folder_editor_field_selected",
-            vec![HostArg::Str(KEY_FONT_FAMILY.to_owned()), HostArg::Int(1)],
-        );
-        assert_call(
-            &folder_choice_cycle_action(view.field(KEY_LOGGING_FORMAT).unwrap(), 1).unwrap(),
-            "folder_editor_field_selected",
-            vec![HostArg::Str(KEY_LOGGING_FORMAT.to_owned()), HostArg::Int(1)],
-        );
-        // Non-choice rows / empty option lists never cycle.
-        assert!(folder_choice_cycle_action(view.field(KEY_FONT_SIZE).unwrap(), 1).is_none());
-        assert!(folder_choice_cycle_action(view.field(KEY_LOGGING_ENABLED).unwrap(), 1).is_none());
-        let mut no_options = scheme.clone();
-        no_options.options.clear();
-        assert!(folder_choice_cycle_action(&no_options, 1).is_none());
-    }
-
-    #[test]
     fn focusables_walk_rows_then_buttons_and_tab_wraps() {
         let view = open_view();
         let focusables = folder_focusables(&view);
@@ -4651,8 +4282,8 @@ mod tests {
         state.sync(&view);
         assert_eq!(state.focus, FolderFocus::Row(KEY_COLOR_SCHEME.to_owned()));
 
-        // Appearance scheme row uses the dropdown picker: arrows navigate the
-        // rows, Space / Enter open the picker, Left / Right do nothing.
+        // Choice rows use the dropdown picker: arrows navigate the rows,
+        // Space / Enter open the picker, Left / Right do nothing.
         assert_eq!(intent(&view, &state, "left", None), FolderKeyIntent::Ignore);
         assert_eq!(
             intent(&view, &state, "arrowup", None),
@@ -4731,30 +4362,34 @@ mod tests {
             FolderKeyIntent::Ignore
         );
 
-        // Short segmented choice rows (logging format) still cycle with the
-        // arrows, toggle state with Space and save with Enter.
+        // Logging format uses the same choice dropdown as scheme / font:
+        // Left / Right do nothing, Up / Down move focus and Space / Enter open
+        // the picker.
         state.focus = FolderFocus::Row(KEY_LOGGING_FORMAT.to_owned());
         assert_eq!(
             intent(&view, &state, "left", None),
-            FolderKeyIntent::CycleOption(-1)
+            FolderKeyIntent::Ignore
         );
         assert_eq!(
             intent(&view, &state, "arrowup", None),
-            FolderKeyIntent::CycleOption(-1)
+            FolderKeyIntent::FocusPrev
         );
         assert_eq!(
             intent(&view, &state, "right", None),
-            FolderKeyIntent::CycleOption(1)
+            FolderKeyIntent::Ignore
         );
         assert_eq!(
             intent(&view, &state, "arrowdown", None),
-            FolderKeyIntent::CycleOption(1)
+            FolderKeyIntent::FocusNext
         );
         assert_eq!(
             intent(&view, &state, "space", Some(" ")),
-            FolderKeyIntent::ToggleRow
+            FolderKeyIntent::PickerOpen
         );
-        assert_eq!(intent(&view, &state, "enter", None), FolderKeyIntent::Save);
+        assert_eq!(
+            intent(&view, &state, "enter", None),
+            FolderKeyIntent::PickerOpen
+        );
 
         // Explicit number row: typing, space, backspace, arrows and paste.
         state.focus = FolderFocus::Row(KEY_FONT_SIZE.to_owned());
@@ -5131,6 +4766,77 @@ mod tests {
     }
 
     #[test]
+    fn open_picker_reconciles_highlight_with_changed_projection_options() {
+        let view = open_view();
+        let mut state = FolderEditorState::default();
+        state.sync(&view);
+        let open_picker =
+            |key: &str, query: &str, highlight: usize, selected: i32| FolderThemePicker {
+                key: key.to_owned(),
+                query: query.to_owned(),
+                highlight,
+                selected,
+                anchor_x: 0.0,
+                anchor_y: 0.0,
+                viewport_width: 900.0,
+                viewport_height: 700.0,
+                scroll: ScrollHandle::new(),
+            };
+
+        // A still-valid local highlight survives an unchanged projection.
+        state.theme_picker = Some(open_picker(KEY_LOGGING_FORMAT, "", 1, 0));
+        state.sync(&view);
+        assert_eq!(
+            state.theme_picker.as_ref().map(|picker| picker.highlight),
+            Some(1)
+        );
+
+        // When the Host shrinks the option list, an out-of-range highlight is
+        // re-anchored on the Host-selected option instead of leaving Enter a
+        // no-op.
+        let mut shrunk = view.clone();
+        let format = field_mut(&mut shrunk, KEY_LOGGING_FORMAT);
+        format.options = vec!["raw".to_owned()];
+        format.selected = 0;
+        state.sync(&shrunk);
+        let picker = state.theme_picker.as_ref().expect("picker stays open");
+        assert_eq!(picker.key, KEY_LOGGING_FORMAT);
+        assert_eq!(picker.highlight, 0);
+        assert!(picker.query.is_empty());
+
+        // Empty Host options close the local picker instead of leaving an
+        // unusable popup open.
+        let mut empty = shrunk.clone();
+        field_mut(&mut empty, KEY_LOGGING_FORMAT).options.clear();
+        state.sync(&empty);
+        assert!(state.theme_picker.is_none());
+
+        // A moved Host selection re-anchors the highlight on the newly
+        // selected option even though the old highlight position is in range.
+        state.theme_picker = Some(open_picker(KEY_LOGGING_FORMAT, "", 0, 0));
+        let mut moved_selection = view.clone();
+        field_mut(&mut moved_selection, KEY_LOGGING_FORMAT).selected = 1;
+        state.sync(&moved_selection);
+        let picker = state.theme_picker.as_ref().expect("picker stays open");
+        assert_eq!(picker.highlight, 1);
+        assert_eq!(picker.selected, 1);
+
+        // Font search: a changed option list that no longer matches the local
+        // query clears the stale filter and re-anchors on the Host-selected
+        // row so the open list is usable again.
+        state.theme_picker = Some(open_picker(KEY_FONT_FAMILY, "cons", 0, 0));
+        let mut changed_fonts = view.clone();
+        let font = field_mut(&mut changed_fonts, KEY_FONT_FAMILY);
+        font.options = vec!["DejaVu Sans Mono".to_owned(), "Menlo".to_owned()];
+        font.selected = 0;
+        state.sync(&changed_fonts);
+        let picker = state.theme_picker.as_ref().expect("picker stays open");
+        assert_eq!(picker.key, KEY_FONT_FAMILY);
+        assert!(picker.query.is_empty());
+        assert_eq!(picker.highlight, 0);
+    }
+
+    #[test]
     fn save_pending_resolves_from_projection_status_worker_error_and_timeout() {
         let view = open_view();
         let baseline = "Ready";
@@ -5234,7 +4940,10 @@ mod tests {
         assert_eq!(folder_tr("Edit Folder Defaults"), "编辑文件夹");
         assert_eq!(folder_tr("Close Folder Defaults"), "关闭文件夹默认值");
         assert_eq!(folder_tr("Saving…"), "正在保存…");
-        assert_eq!(folder_tr("Override for this folder"), "此文件夹覆盖");
+        assert_eq!(folder_tr("Editing `{0}`."), "正在编辑 `{0}`。");
+        assert_eq!(folder_tr("Overrides cleared."), "已清除覆盖项。");
+        assert_eq!(folder_tr("No options."), "无选项。");
+        assert_eq!(folder_tr("No settings."), "没有设置项。");
         // Catalog-backed strings still resolve through `i18n::t`.
         assert_eq!(folder_tr("Reset All"), "全部重置");
         assert_eq!(folder_tr("Save"), "保存");
@@ -5242,12 +4951,6 @@ mod tests {
         assert_eq!(folder_tr("Appearance"), "外观");
         assert_eq!(folder_tr("Terminal"), "终端");
         assert_eq!(folder_tr("Logging"), "日志");
-        assert_eq!(
-            folder_tr(
-                "Colors and font for new terminals opened in this folder and its subfolders."
-            ),
-            "在此文件夹及其子文件夹中新建终端时使用的颜色与字体。"
-        );
         // Unknown strings stay verbatim; no translation is invented.
         assert_eq!(
             folder_tr("a GPUI-only folder string"),
@@ -5465,10 +5168,6 @@ mod tests {
             )),
             "Host fallback"
         );
-        assert_eq!(
-            folder_tr("Set a name and any defaults. The folder is created when you save."),
-            "设置名称和默认项，保存后创建文件夹。"
-        );
         assert_eq!(folder_tr("Folder name"), "文件夹名称");
     }
 }
@@ -5674,7 +5373,7 @@ mod text_edit_model_tests {
             FolderKeyIntent::MoveCaret(Motion::WordRight, false)
         );
         assert_eq!(intent("b", ctrl), FolderKeyIntent::Ignore);
-        // Choice rows keep their own controls: arrows cycle, clipboard is inert.
+        // Choice rows use their dropdown controls: clipboard is inert.
         let mut choice_view = view.clone();
         choice_view.terminal_fields.push(FolderTriStateField {
             key: KEY_COLOR_SCHEME.to_owned(),
@@ -5698,7 +5397,8 @@ mod text_edit_model_tests {
         let choice_intent = |key: &str, mods: FolderKeyMods| {
             folder_key_intent(&choice_view, &state, key, None, false, mods)
         };
-        // Scheme / font rows open the dropdown picker instead of cycling.
+        // Choice rows (scheme / font / logging format) open the dropdown
+        // picker instead of cycling.
         assert_eq!(choice_intent("left", plain_mods()), FolderKeyIntent::Ignore);
         assert_eq!(
             choice_intent("right", plain_mods()),
@@ -5717,20 +5417,29 @@ mod text_edit_model_tests {
             choice_intent("delete", plain_mods()),
             FolderKeyIntent::Ignore
         );
-        // Short option sets (logging format) keep the segmented-pill arrows.
+        // Logging format uses the same dropdown: Space / Enter open it and
+        // Left / Right do nothing.
         state.focus = FolderFocus::Row(KEY_LOGGING_FORMAT.to_owned());
         assert_eq!(
             folder_key_intent(&choice_view, &state, "left", None, false, plain_mods()),
-            FolderKeyIntent::CycleOption(-1)
+            FolderKeyIntent::Ignore
         );
         assert_eq!(
             folder_key_intent(&choice_view, &state, "right", None, false, plain_mods()),
-            FolderKeyIntent::CycleOption(1)
+            FolderKeyIntent::Ignore
+        );
+        assert_eq!(
+            folder_key_intent(&choice_view, &state, "space", None, false, plain_mods()),
+            FolderKeyIntent::PickerOpen
+        );
+        assert_eq!(
+            folder_key_intent(&choice_view, &state, "enter", None, false, plain_mods()),
+            FolderKeyIntent::PickerOpen
         );
     }
 
     #[test]
-    fn appearance_picker_filters_fonts_and_owns_the_keyboard() {
+    fn choice_picker_filters_fonts_and_owns_the_keyboard() {
         let view = FolderEditorView {
             appearance_fields: vec![FolderTriStateField {
                 key: KEY_FONT_FAMILY.to_owned(),
@@ -5751,16 +5460,34 @@ mod text_edit_model_tests {
         assert_eq!(folder_picker_initial_highlight(&field, &filtered), 0);
         assert!(folder_picker_searchable(KEY_FONT_FAMILY));
         assert!(!folder_picker_searchable(KEY_COLOR_SCHEME));
+        assert!(!folder_picker_searchable(KEY_LOGGING_FORMAT));
+        let format = FolderTriStateField {
+            key: KEY_LOGGING_FORMAT.to_owned(),
+            kind: "choice".to_owned(),
+            state: "explicit".to_owned(),
+            value: "raw".to_owned(),
+            options: vec!["raw".to_owned(), "sanitized".to_owned()],
+            selected: 0,
+            ..FolderTriStateField::default()
+        };
+        let format_options = folder_picker_filtered_options(&format, "");
+        assert_eq!(format_options, vec![0, 1]);
+        assert_eq!(
+            folder_picker_initial_highlight(&format, &format_options),
+            0
+        );
 
         let mut state = FolderEditorState::default();
         state.theme_picker = Some(FolderThemePicker {
             key: KEY_FONT_FAMILY.to_owned(),
             query: String::new(),
             highlight: 0,
+            selected: 0,
             anchor_x: 40.0,
             anchor_y: 60.0,
             viewport_width: 900.0,
             viewport_height: 700.0,
+            scroll: ScrollHandle::new(),
         });
         let mods = plain_mods();
         let with_picker = |key: &str, key_char: Option<&str>| {
@@ -5768,6 +5495,21 @@ mod text_edit_model_tests {
         };
         assert_eq!(with_picker("down", None), FolderKeyIntent::PickerMove(1));
         assert_eq!(with_picker("up", None), FolderKeyIntent::PickerMove(-1));
+        assert_eq!(with_picker("tab", None), FolderKeyIntent::FocusNext);
+        assert_eq!(
+            folder_key_intent(
+                &view,
+                &state,
+                "tab",
+                None,
+                false,
+                FolderKeyMods {
+                    shift: true,
+                    ..mods
+                }
+            ),
+            FolderKeyIntent::FocusPrev
+        );
         assert_eq!(with_picker("enter", None), FolderKeyIntent::PickerConfirm);
         assert_eq!(with_picker("escape", None), FolderKeyIntent::PickerClose);
         assert_eq!(
@@ -5787,6 +5529,32 @@ mod text_edit_model_tests {
         assert_eq!(
             folder_key_intent(&view, &state, "space", Some(" "), false, mods),
             FolderKeyIntent::PickerOpen
+        );
+
+        // Non-searchable pickers (scheme / logging format) ignore Backspace
+        // and printable text; Backspace only edits the font search query.
+        state.theme_picker = Some(FolderThemePicker {
+            key: KEY_LOGGING_FORMAT.to_owned(),
+            query: String::new(),
+            highlight: 1,
+            selected: 0,
+            anchor_x: 40.0,
+            anchor_y: 60.0,
+            viewport_width: 900.0,
+            viewport_height: 700.0,
+            scroll: ScrollHandle::new(),
+        });
+        assert_eq!(
+            folder_key_intent(&view, &state, "backspace", None, false, mods),
+            FolderKeyIntent::Ignore
+        );
+        assert_eq!(
+            folder_key_intent(&view, &state, "r", Some("r"), false, mods),
+            FolderKeyIntent::Ignore
+        );
+        assert_eq!(
+            state.theme_picker.as_ref().map(|picker| picker.highlight),
+            Some(1)
         );
     }
 }
@@ -5828,6 +5596,13 @@ mod i18n_audit_tests {
             folder_value_display(&logging_format_field("inherit", "future", 0)),
             "future"
         );
+        assert_eq!(folder_option_label(KEY_LOGGING_FORMAT, "raw"), "原始格式");
+        assert_eq!(
+            folder_option_label(KEY_LOGGING_FORMAT, "sanitized"),
+            "净化文本"
+        );
+        assert_eq!(folder_option_label(KEY_LOGGING_FORMAT, "future"), "future");
+        assert_eq!(folder_option_label(KEY_COLOR_SCHEME, "raw"), "raw");
 
         set_active_language(Language::EnUs);
         assert_eq!(
@@ -5838,6 +5613,7 @@ mod i18n_audit_tests {
             folder_value_display(&logging_format_field("inherit", "sanitized", 1)),
             "sanitized"
         );
+        assert_eq!(folder_option_label(KEY_LOGGING_FORMAT, "raw"), "raw");
         set_active_language(Language::ZhCn);
     }
 
