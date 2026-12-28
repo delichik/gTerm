@@ -14,7 +14,8 @@
   INSTALLFOLDER\themes\ — see resolve_shipped_themes_dir() in
   crates/yshell-config.
 -->
-<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
   <Product Id="*"
            Name="gTerm"
            Language="1033"
@@ -58,6 +59,25 @@
     <Property Id="INSTALLDESKTOPSHORTCUT" Value="1" Secure="yes" />
     <Property Id="INSTALLSTARTMENUSHORTCUT" Value="1" Secure="yes" />
     <Property Id="ADDTOPATH" Secure="yes" />
+
+    <!-- Uninstall data choice. The checkbox on GTermUninstallDlg binds to
+         GTERM_KEEP_USER_DATA (checked by default). Next copies that choice to
+         GTERM_DELETE_USER_DATA, so clearing the checkbox passes a non-empty
+         value through elevation instead of relying on an empty property
+         overriding the Property table default. Deletion is opt-in. -->
+    <Property Id="GTERM_KEEP_USER_DATA" Value="1" Secure="yes" />
+    <Property Id="GTERM_DELETE_USER_DATA" Value="0" Secure="yes" />
+
+    <!-- Private (lowercase) property set only in the execute sequence. It must
+         be computed before util:RemoveFolderEx's WixRemoveFoldersEx action,
+         which runs before CostInitialize. AppSearch is always present here
+         (INSTALLFOLDER RegistrySearch) and runs before CostInitialize. The
+         lowercase name keeps the path out of command-line property overrides;
+         PersonalFolder is the installer-provided current-user Documents path. -->
+    <SetProperty Id="gtermremovedatadir"
+                 Value="[PersonalFolder]gTerm"
+                 After="AppSearch"
+                 Sequence="execute"><![CDATA[REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND GTERM_DELETE_USER_DATA = "1"]]></SetProperty>
 
     <!-- Launch gTerm checkbox on ExitDialog (requires WixUtilExtension). -->
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch gTerm" />
@@ -110,7 +130,30 @@
         </Control>
       </Dialog>
 
-      <!-- Wizard navigation: Welcome -> License -> InstallDir -> GTermOptions -> VerifyReady -> Exit -->
+      <!-- Uninstall asks whether to keep data before VerifyReadyDlg/ProgressDlg. -->
+      <Dialog Id="GTermUninstallDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Uninstall gTerm" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="Remove gTerm from this computer." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control Id="KeepUserDataCheckBox" Type="CheckBox" X="24" Y="68" Width="322" Height="17" Property="GTERM_KEEP_USER_DATA" CheckBoxValue="1" Text="Keep my settings and session data" />
+        <Control Id="DeleteDataText" Type="Text" X="28" Y="96" Width="318" Height="32" NoPrefix="yes" Text="If you clear this, gTerm deletes its default data folder for this Windows account:" />
+        <Control Id="DeleteDataPath" Type="Text" X="28" Y="130" Width="318" Height="17" NoPrefix="yes" Text="[PersonalFolder]gTerm" />
+        <Control Id="CustomDataText" Type="Text" X="28" Y="158" Width="318" Height="32" NoPrefix="yes" Text="Custom folders selected with --config-dir are not deleted." />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
+          <!-- App & Features / msiexec /x enters this dialog directly; there is
+               no maintenance type page to go back to in that flow. -->
+          <Condition Action="disable">Preselected = "1"</Condition>
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)" />
+      </Dialog>
+
+      <!-- Wizard navigation: Welcome -> License -> InstallDir -> GTermOptions -> VerifyReady -> Exit
+           Uninstall: MaintenanceType (Remove) -> GTermUninstall -> VerifyReady -> Progress. -->
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="LicenseAgreementDlg">NOT Installed</Publish>
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg">Installed AND PATCH</Publish>
 
@@ -132,13 +175,33 @@
       <Publish Dialog="GTermOptionsDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
 
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="GTermOptionsDlg" Order="1">NOT Installed</Publish>
-      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2">Installed AND NOT PATCH</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="GTermUninstallDlg" Order="2">Installed AND NOT PATCH AND WixUI_InstallMode = "Remove"</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="3"><![CDATA[Installed AND NOT PATCH AND WixUI_InstallMode <> "Remove"]]></Publish>
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2">Installed AND PATCH</Publish>
 
       <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg">1</Publish>
       <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg">1</Publish>
       <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
-      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="GTermUninstallDlg">1</Publish>
+
+      <Publish Dialog="GTermUninstallDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg">1</Publish>
+      <!-- The direct /x (Apps & Features) flow skips MaintenanceTypeDlg, so
+           set the mode VerifyReadyDlg needs to show its Remove button. The
+           maintenance flow already set it on MaintenanceTypeDlg's Remove. -->
+      <Publish Dialog="GTermUninstallDlg" Control="Next" Property="WixUI_InstallMode" Value="Remove" Order="1">1</Publish>
+      <Publish Dialog="GTermUninstallDlg" Control="Next" Property="GTERM_DELETE_USER_DATA" Value="1" Order="2"><![CDATA[GTERM_KEEP_USER_DATA <> "1"]]></Publish>
+      <Publish Dialog="GTermUninstallDlg" Control="Next" Property="GTERM_DELETE_USER_DATA" Value="0" Order="3">GTERM_KEEP_USER_DATA = "1"</Publish>
+      <Publish Dialog="GTermUninstallDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="4">1</Publish>
+      <Publish Dialog="GTermUninstallDlg" Control="Cancel" Event="SpawnDialog" Value="CancelDlg">1</Publish>
+
+      <!-- Windows Settings / msiexec /x preselects REMOVE=ALL, which normally
+           suppresses MaintenanceWelcomeDlg. Show the data-choice page as the
+           first full-UI step in that direct flow. A non-preselected Remove
+           still starts at MaintenanceWelcomeDlg -> MaintenanceTypeDlg, so the
+           page is not shown twice. Upgrades never prompt or delete data. -->
+      <InstallUISequence>
+        <Show Dialog="GTermUninstallDlg" Before="ProgressDlg">REMOVE="ALL" AND Preselected = "1" AND NOT UPGRADINGPRODUCTCODE</Show>
+      </InstallUISequence>
 
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication" Order="998">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed</Publish>
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999">1</Publish>
@@ -156,6 +219,12 @@
                            Name="InstallDir"
                            Type="string"
                            Value="[INSTALLFOLDER]" />
+            <!-- Only removes gtermremovedatadir when the component is being
+                 uninstalled. That private property is filled above only for
+                 REMOVE=ALL, an explicit delete opt-in, and never on upgrade. -->
+            <util:RemoveFolderEx Id="RemoveDefaultUserData"
+                                 Property="gtermremovedatadir"
+                                 On="uninstall" />
           </Component>
           <!-- Role executables spawned by the Host entry: the GPUI GUI Shell,
                SessionWorker and MCP daemon. Installed beside gterm.exe in the

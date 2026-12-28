@@ -243,7 +243,7 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
     let object = work.join("gterm.wixobj");
     let mut compile = Command::new(&candle);
     compile
-        .args(["-nologo", "-arch"])
+        .args(["-nologo", "-ext", "WixUtilExtension", "-arch"])
         .arg(ctx.arch.wix())
         .arg("-out")
         .arg(&object)
@@ -854,6 +854,137 @@ mod tests {
         assert!(
             !rendered.contains('@'),
             "rendered gterm.wxs must not leave unresolved @PLACEHOLDER@ markers"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_uninstall_asks_to_keep_data_and_only_deletes_on_explicit_opt_out() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+
+        let dialog_start = wxs
+            .find("Dialog Id=\"GTermUninstallDlg\"")
+            .expect("uninstall must show GTermUninstallDlg before removing files");
+        let dialog_end = wxs[dialog_start..]
+            .find("</Dialog>")
+            .map(|offset| dialog_start + offset)
+            .expect("GTermUninstallDlg must be closed");
+        let dialog = &wxs[dialog_start..dialog_end];
+        assert!(
+            dialog.contains("Type=\"CheckBox\"")
+                && dialog.contains("Property=\"GTERM_KEEP_USER_DATA\"")
+                && dialog.contains("CheckBoxValue=\"1\""),
+            "uninstall dialog must bind a default-checked keep-data checkbox"
+        );
+        assert!(
+            dialog.contains("Keep my settings and session data"),
+            "uninstall dialog must clearly offer to keep settings and session data"
+        );
+        assert!(
+            dialog.contains("[PersonalFolder]gTerm"),
+            "uninstall dialog must show the default data folder that clearing the box deletes"
+        );
+        assert!(
+            wxs.contains("Property Id=\"GTERM_KEEP_USER_DATA\" Value=\"1\" Secure=\"yes\""),
+            "keeping data must be the default and survive elevation"
+        );
+        assert!(
+            wxs.contains("Property Id=\"GTERM_DELETE_USER_DATA\" Value=\"0\" Secure=\"yes\""),
+            "the deletion opt-in must default off and survive elevation"
+        );
+
+        assert!(
+            wxs.contains(
+                "Dialog=\"MaintenanceTypeDlg\" Control=\"RemoveButton\" Event=\"NewDialog\" Value=\"GTermUninstallDlg\""
+            ),
+            "MaintenanceTypeDlg Remove must enter the keep-data dialog"
+        );
+        assert!(
+            !wxs.contains(
+                "Dialog=\"MaintenanceTypeDlg\" Control=\"RemoveButton\" Event=\"NewDialog\" Value=\"VerifyReadyDlg\""
+            ),
+            "Remove must not bypass the data-choice dialog"
+        );
+        assert!(
+            wxs.contains(
+                "Dialog=\"GTermUninstallDlg\" Control=\"Next\" Property=\"GTERM_DELETE_USER_DATA\" Value=\"1\" Order=\"2\"><![CDATA[GTERM_KEEP_USER_DATA <> \"1\"]]>"
+            ),
+            "clearing the default-checked Keep box must opt into deletion on Next"
+        );
+        assert!(
+            wxs.contains(
+                "Dialog=\"GTermUninstallDlg\" Control=\"Next\" Property=\"GTERM_DELETE_USER_DATA\" Value=\"0\" Order=\"3\">GTERM_KEEP_USER_DATA = \"1\""
+            ),
+            "keeping the box checked must turn the deletion opt-in back off on Next"
+        );
+        assert!(
+            wxs.contains(
+                "Dialog=\"GTermUninstallDlg\" Control=\"Next\" Event=\"NewDialog\" Value=\"VerifyReadyDlg\" Order=\"4\""
+            ),
+            "the keep-data dialog must continue to VerifyReadyDlg"
+        );
+        assert!(
+            wxs.contains(
+                "Dialog=\"GTermUninstallDlg\" Control=\"Next\" Property=\"WixUI_InstallMode\" Value=\"Remove\" Order=\"1\""
+            ),
+            "direct /x uninstall must put VerifyReadyDlg into Remove mode so its Remove button is shown"
+        );
+        assert!(
+            wxs.contains(
+                "<Show Dialog=\"GTermUninstallDlg\" Before=\"ProgressDlg\">REMOVE=\"ALL\" AND Preselected = \"1\" AND NOT UPGRADINGPRODUCTCODE</Show>"
+            ),
+            "Apps & Features / msiexec /x preselects REMOVE=ALL and skips maintenance dialogs; the data choice must be shown before ProgressDlg in that direct flow"
+        );
+        assert!(
+            wxs.contains(
+                "Dialog=\"VerifyReadyDlg\" Control=\"Back\" Event=\"NewDialog\" Value=\"GTermUninstallDlg\""
+            ) && wxs.contains(
+                "Installed AND NOT PATCH AND WixUI_InstallMode = \"Remove\""
+            ),
+            "VerifyReady Back must return to the keep-data dialog in Remove mode"
+        );
+        assert!(
+            wxs.contains("Dialog=\"GTermUninstallDlg\" Control=\"Cancel\" Event=\"SpawnDialog\" Value=\"CancelDlg\"")
+                && wxs.contains("Dialog=\"GTermUninstallDlg\" Control=\"Back\" Event=\"NewDialog\" Value=\"MaintenanceTypeDlg\""),
+            "uninstall data choice must keep Back and Cancel paths"
+        );
+        assert!(
+            dialog.contains("<Condition Action=\"disable\">Preselected = \"1\"</Condition>"),
+            "the direct /x flow has no maintenance type page to go Back to"
+        );
+
+        assert!(
+            wxs.contains("xmlns:util=\"http://schemas.microsoft.com/wix/UtilExtension\"")
+                && wxs.contains("<util:RemoveFolderEx Id=\"RemoveDefaultUserData\"")
+                && wxs.contains("Property=\"gtermremovedatadir\"")
+                && wxs.contains("On=\"uninstall\""),
+            "MSI must use Util RemoveFolderEx for uninstall-only default data removal"
+        );
+        let action_start = wxs
+            .find("SetProperty Id=\"gtermremovedatadir\"")
+            .expect("execute sequence must compute the private uninstall data path");
+        let action_end = wxs[action_start..]
+            .find("</SetProperty>")
+            .map(|offset| action_start + offset)
+            .expect("SetProperty must be closed");
+        let action = &wxs[action_start..action_end];
+        assert!(
+            action.contains("Value=\"[PersonalFolder]gTerm\""),
+            "cleanup must target only the current user's default Documents\\gTerm folder"
+        );
+        assert!(
+            action.contains("After=\"AppSearch\"")
+                && action.contains("Sequence=\"execute\"")
+                && action.contains("REMOVE=\"ALL\"")
+                && action.contains("NOT UPGRADINGPRODUCTCODE")
+                && action.contains("GTERM_DELETE_USER_DATA = \"1\""),
+            "cleanup path must be set in the execute sequence only for opted-in full uninstall, never upgrade replacement"
+        );
+        assert!(
+            !wxs.contains("<Property Id=\"gtermremovedatadir\"")
+                && !action.contains("Secure=\"yes\""),
+            "computed uninstall path must stay a private execute-sequence property, not a command-line override"
         );
     }
 
