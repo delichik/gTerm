@@ -230,7 +230,6 @@ const FONT_MENU_PADDING: f32 = 8.0;
 /// Editor's Appearance preview box; the Host renders the fixed-size frame).
 const SETTINGS_APPEARANCE_PREVIEW_HEIGHT: f32 = 126.0;
 
-
 // ---------------------------------------------------------------------------
 // Local localization
 // ---------------------------------------------------------------------------
@@ -1215,6 +1214,8 @@ pub enum SettingsEdit {
     /// the Settings dialog open underneath); Settings changes no value and
     /// buffers no theme state.
     ManageTerminalStyles,
+    /// Open the native Keyboard Shortcuts tool window (Shell-local action).
+    OpenShortcuts,
     FontSize(String),
     TerminalAutoCopy(bool),
     TerminalMiddleClick(i32),
@@ -1277,6 +1278,7 @@ impl SettingsEdit {
     pub fn to_action(&self) -> ShellAction {
         use HostArg::{Bool, Int, Str};
         let (method, args): (&'static str, Vec<HostArg>) = match self {
+            SettingsEdit::OpenShortcuts => return ShellAction::OpenShortcuts,
             SettingsEdit::ConfirmCloseSession(value) => {
                 ("set_confirm_close_session", vec![Bool(*value)])
             }
@@ -1638,6 +1640,7 @@ pub enum SettingsFocus {
     NewPageQuickConnect,
     DebugLogging,
     Language,
+    Shortcuts,
     // Appearance
     AppearanceMode,
     Accent(usize),
@@ -1703,6 +1706,7 @@ fn settings_focus_stops(dialog: &SettingsDialogState, view: &SettingsView) -> Ve
                 NewPageQuickConnect,
                 DebugLogging,
                 Language,
+                Shortcuts,
             ]);
         }
         SettingsTab::Appearance => {
@@ -2774,12 +2778,14 @@ impl SettingsDialogState {
                 self.focus = stop;
                 self.number_focus = None;
                 self.focus_mcp_field(McpField::Port);
+                self.apply_focus_flags(stop);
                 return;
             }
             Some(SettingsFocus::McpApiKey) => {
                 self.focus = stop;
                 self.number_focus = None;
                 self.focus_mcp_field(McpField::ApiKey);
+                self.apply_focus_flags(stop);
                 return;
             }
             Some(
@@ -2790,6 +2796,7 @@ impl SettingsDialogState {
                 self.focus = Some(focus);
                 if let Some(field) = SettingsNumberField::from_focus(focus) {
                     self.focus_number_field(field);
+                    self.apply_focus_flags(Some(focus));
                     return;
                 }
             }
@@ -3654,10 +3661,7 @@ impl SettingsDialogState {
             let host = field.host_text(view).trim().to_owned();
             let focused = self.number_focus == Some(field);
             let draft = self.number_draft_mut(field);
-            if draft.dirty
-                && field.valid_text(&draft.text)
-                && draft.text.trim() == host
-            {
+            if draft.dirty && field.valid_text(&draft.text) && draft.text.trim() == host {
                 draft.dirty = false;
             }
             if !focused && !draft.dirty && draft.text != host {
@@ -3673,10 +3677,7 @@ impl SettingsDialogState {
         let Some(field) = self.number_focus else {
             return false;
         };
-        let filtered: String = text
-            .chars()
-            .filter(|ch| ch.is_ascii_digit())
-            .collect();
+        let filtered: String = text.chars().filter(|ch| ch.is_ascii_digit()).collect();
         if filtered.is_empty() {
             return false;
         }
@@ -3799,10 +3800,7 @@ fn is_choice_stop(stop: SettingsFocus) -> bool {
 /// Localized `(label, Host index)` options for a Settings dropdown. Menu
 /// ordering and the numeric Host index come from the projection/Host schema;
 /// nothing here changes a setting.
-fn settings_choice_options(
-    stop: SettingsFocus,
-    view: &SettingsView,
-) -> Option<Vec<(String, i32)>> {
+fn settings_choice_options(stop: SettingsFocus, view: &SettingsView) -> Option<Vec<(String, i32)>> {
     let static_options = |options: &[(&'static str, i32)]| -> Vec<(String, i32)> {
         options
             .iter()
@@ -3823,9 +3821,7 @@ fn settings_choice_options(
         SettingsFocus::RightClick => {
             static_options(&[("Context menu", 0), ("Paste", 1), ("Do nothing", 2)])
         }
-        SettingsFocus::MultiLinePaste => {
-            static_options(&[("Ask", 0), ("Paste", 1), ("Block", 2)])
-        }
+        SettingsFocus::MultiLinePaste => static_options(&[("Ask", 0), ("Paste", 1), ("Block", 2)]),
         SettingsFocus::WideLineMode => static_options(&[("Truncate", 0), ("Wrap", 1)]),
         SettingsFocus::SftpConflict => {
             static_options(&[("Ask", 0), ("Replace", 1), ("Skip", 2), ("Stop", 3)])
@@ -3834,12 +3830,7 @@ fn settings_choice_options(
             .sftp_editor_options
             .iter()
             .enumerate()
-            .map(|(index, label)| {
-                (
-                    label.clone(),
-                    i32::try_from(index).unwrap_or(i32::MAX),
-                )
-            })
+            .map(|(index, label)| (label.clone(), i32::try_from(index).unwrap_or(i32::MAX)))
             .collect(),
         SettingsFocus::McpListen => static_options(&[("Local", 0), ("LAN", 1)]),
         _ => return None,
@@ -3905,9 +3896,7 @@ fn number_field_error(field: SettingsNumberField, text: &str) -> Option<String> 
         return None;
     }
     let message = match field {
-        SettingsNumberField::FontSize => {
-            settings_tr("Enter a whole number from 6 to 72.")
-        }
+        SettingsNumberField::FontSize => settings_tr("Enter a whole number from 6 to 72."),
         SettingsNumberField::ScrollbackLines => {
             settings_tr("Enter a whole number from 100 to 1,000,000.")
         }
@@ -4842,9 +4831,7 @@ impl ShellView {
             SettingsTab::Security => Self::settings_security_page(theme, &view, focus, cx),
             SettingsTab::Mcp => Self::settings_mcp_page(theme, &view, &self.settings_dialog, cx),
             SettingsTab::Advanced => Self::settings_advanced_page(theme, &view),
-            SettingsTab::Sftp => {
-                Self::settings_sftp_page(theme, &view, &self.settings_dialog, cx)
-            }
+            SettingsTab::Sftp => Self::settings_sftp_page(theme, &view, &self.settings_dialog, cx),
             SettingsTab::Plugins => self.plugins_page(theme, cx),
         };
         let body = div()
@@ -5292,6 +5279,9 @@ impl ShellView {
             F::TerminalStyles => {
                 self.apply_settings_edit(terminal_styles_manager_edit(), window, cx);
             }
+            F::Shortcuts => {
+                self.apply_settings_edit(SettingsEdit::OpenShortcuts, window, cx);
+            }
             F::FontSize | F::ScrollbackLines | F::ScrollbackMaxCells => {
                 if let Some(field) = SettingsNumberField::from_focus(stop) {
                     self.settings_dialog.focus_number_field(field);
@@ -5452,18 +5442,12 @@ fn settings_choice_layout(
     focused: bool,
     theme: &Theme,
 ) -> Div {
-    let mut label = div()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .flex_1()
-        .min_w_0()
-        .child(
-            div()
-                .text_size(px(13.0))
-                .text_color(theme.text_primary)
-                .child(settings_tr(title)),
-        );
+    let mut label = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
+        div()
+            .text_size(px(13.0))
+            .text_color(theme.text_primary)
+            .child(settings_tr(title)),
+    );
     if !description.is_empty() {
         label = label.child(
             div()
@@ -5491,18 +5475,12 @@ fn settings_choice_layout(
 
 /// Read-only key/value row (no hover, no click, no Host call).
 fn settings_readonly_row(title: &'static str, value: &str, note: &str, theme: &Theme) -> Div {
-    let mut label = div()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .flex_1()
-        .min_w_0()
-        .child(
-            div()
-                .text_size(px(13.0))
-                .text_color(theme.text_primary)
-                .child(settings_tr(title)),
-        );
+    let mut label = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
+        div()
+            .text_size(px(13.0))
+            .text_color(theme.text_primary)
+            .child(settings_tr(title)),
+    );
     if !note.trim().is_empty() {
         label = label.child(
             div()
@@ -5880,18 +5858,12 @@ impl ShellView {
             row = row.border_1().border_color(theme.focus_ring);
         }
         row.child({
-            let mut label = div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(theme.text_primary)
-                        .child(settings_tr(title)),
-                );
+            let mut label = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(theme.text_primary)
+                    .child(settings_tr(title)),
+            );
             if !description.is_empty() {
                 label = label.child(
                     div()
@@ -5963,11 +5935,8 @@ impl ShellView {
                     if this.settings_dialog.choice_menu_open == Some(stop) {
                         this.settings_dialog.close_choice_menu();
                     } else {
-                        this.settings_dialog.open_choice_menu(
-                            stop,
-                            selected,
-                            &options_for_click,
-                        );
+                        this.settings_dialog
+                            .open_choice_menu(stop, selected, &options_for_click);
                     }
                     cx.notify();
                 }),
@@ -6025,18 +5994,12 @@ impl ShellView {
             .flex_none()
             .px_3()
             .py_2p5();
-        let mut label = div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .flex_1()
-            .min_w_0()
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(theme.text_primary)
-                    .child(settings_tr(title)),
-            );
+        let mut label = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
+            div()
+                .text_size(px(13.0))
+                .text_color(theme.text_primary)
+                .child(settings_tr(title)),
+        );
         if !description.is_empty() {
             label = label.child(
                 div()
@@ -6046,15 +6009,15 @@ impl ShellView {
             );
         }
         row = row.child(label).child(settings_button(
-                SharedString::from(format!("{id}-button")),
-                settings_tr(button_label),
-                false,
-                Some(stop),
-                focus,
-                theme,
-                cx,
-                on_click,
-            ));
+            SharedString::from(format!("{id}-button")),
+            settings_tr(button_label),
+            false,
+            Some(stop),
+            focus,
+            theme,
+            cx,
+            on_click,
+        ));
         row
     }
 
@@ -6790,8 +6753,13 @@ impl ShellView {
         let draft = dialog.number_draft(field);
         let active = dialog.number_focus == Some(field);
         let error = number_field_error(field, &draft.text);
-        let mut control = div().flex().flex_col().items_end().gap_1().flex_none().child(
-            Self::settings_number_input_field(
+        let mut control = div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_1()
+            .flex_none()
+            .child(Self::settings_number_input_field(
                 SharedString::from(format!("{id}-input")),
                 field,
                 &draft.text,
@@ -6799,8 +6767,7 @@ impl ShellView {
                 active,
                 theme,
                 cx,
-            ),
-        );
+            ));
         if let Some(error) = error {
             control = control.child(settings_inline_error(&error, theme));
         }
@@ -6905,6 +6872,20 @@ impl ShellView {
             theme,
             cx,
         ));
+        group = group.child(settings_divider(theme));
+        group = group.child(Self::settings_action_row(
+            "settings-keyboard-shortcuts",
+            "Keyboard Shortcuts",
+            "",
+            "Open",
+            SettingsFocus::Shortcuts,
+            focus,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.apply_settings_edit(SettingsEdit::OpenShortcuts, window, cx);
+            },
+        ));
 
         div()
             .flex()
@@ -6927,8 +6908,7 @@ impl ShellView {
         let font_focused = dialog.appearance_font_focus;
         let font_menu_open = dialog.font_menu_open;
         let font_anchor = dialog.font_menu_anchor.clone();
-        let font_browse_busy =
-            dialog.font_browse_in_flight || dialog.backup_browse_in_flight;
+        let font_browse_busy = dialog.font_browse_in_flight || dialog.backup_browse_in_flight;
         let save_pending = dialog.save_pending;
         let font_pick_error = dialog.font_pick_error.as_deref();
         let focus = dialog.focus;
@@ -7170,9 +7150,7 @@ impl ShellView {
                             .text_xs()
                             .text_color(theme.text_muted)
                             .whitespace_normal()
-                            .child(settings_tr(
-                                "Preview and edit terminal colour schemes.",
-                            )),
+                            .child(settings_tr("Preview and edit terminal colour schemes.")),
                     ),
             )
             .child(styles_button);
@@ -7974,66 +7952,64 @@ impl ShellView {
             .px_3()
             .py_2p5()
             .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(theme.text_primary)
-                                .child(settings_tr("Port")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(settings_tr(
-                                "1–65535. Press Enter or Apply to save.",
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
+                                    .child(settings_tr("Port")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(settings_tr("1–65535. Press Enter or Apply to save.")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .flex_none()
+                            .child(settings_input_field(
+                                "settings-mcp-port-input",
+                                McpField::Port,
+                                &port_draft,
+                                port_caret,
+                                "Enter a port (1–65535)",
+                                port_active,
+                                150.0,
+                                theme,
+                                cx,
+                            ))
+                            .child(settings_button(
+                                SharedString::from("settings-mcp-port-apply"),
+                                "Apply",
+                                false,
+                                Some(SettingsFocus::McpPortApply),
+                                focus,
+                                theme,
+                                cx,
+                                |this, window, cx| {
+                                    this.commit_mcp_port_from_field(window, cx);
+                                },
                             )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .flex_none()
-                        .child(settings_input_field(
-                            "settings-mcp-port-input",
-                            McpField::Port,
-                            &port_draft,
-                            port_caret,
-                            "Enter a port (1–65535)",
-                            port_active,
-                            150.0,
-                            theme,
-                            cx,
-                        ))
-                        .child(settings_button(
-                            SharedString::from("settings-mcp-port-apply"),
-                            "Apply",
-                            false,
-                            Some(SettingsFocus::McpPortApply),
-                            focus,
-                            theme,
-                            cx,
-                            |this, window, cx| {
-                                this.commit_mcp_port_from_field(window, cx);
-                            },
-                        )),
-                ),
-        );
+                    ),
+            );
         if let Some(error) = port_error.as_deref() {
             port_row = port_row.child(settings_inline_error(error, theme));
         } else if port_pending {
@@ -8062,9 +8038,7 @@ impl ShellView {
                 "Optional; recommended for LAN. Editing or generating replaces the key immediately.",
             )
         } else {
-            settings_tr(
-                "Optional; recommended for LAN. Enable MCP to generate or copy the key.",
-            )
+            settings_tr("Optional; recommended for LAN. Enable MCP to generate or copy the key.")
         };
         let mut key_right = div().flex().flex_col().items_end().gap_1().flex_none();
         if key_editing {
@@ -8310,44 +8284,46 @@ impl ShellView {
             McpStatusTone::Neutral => theme.text_muted,
         };
         let mut status_group = settings_group(theme);
-        status_group =
-            status_group.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .flex_none()
-                    .px_3()
-                    .py_2p5()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(theme.text_primary)
-                                    .child(settings_tr("Status")),
-                            )
-                            .child(div().text_xs().text_color(theme.text_muted).child(
-                                settings_tr("Listening status."),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .max_w(px(300.0))
-                            .truncate()
-                            .text_size(px(13.0))
-                            .text_color(status_color)
-                            .child(SharedString::from(status_label)),
-                    ),
-            );
+        status_group = status_group.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .flex_none()
+                .px_3()
+                .py_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(theme.text_primary)
+                                .child(settings_tr("Status")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(settings_tr("Listening status.")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(300.0))
+                        .truncate()
+                        .text_size(px(13.0))
+                        .text_color(status_color)
+                        .child(SharedString::from(status_label)),
+                ),
+        );
         status_group = status_group.child(settings_divider(theme));
 
         // Host config snippet: read-only monospace block; the dialog body
@@ -8425,10 +8401,7 @@ impl ShellView {
 
     /// Read-only diagnostics and runtime paths. Terminal settings (including
     /// scrollback limits and reset) now live on the Terminal tab.
-    fn settings_advanced_page(
-        theme: &Theme,
-        view: &SettingsView,
-    ) -> Div {
+    fn settings_advanced_page(theme: &Theme, view: &SettingsView) -> Div {
         // Read-only diagnostics. The debug-logging state and the absolute log
         // directory path both come straight from the Host projection
         // (`settings_debug_logging_enabled` / `settings_debug_log_dir_text`).
@@ -8944,7 +8917,13 @@ mod tests {
         let cases = [
             (N::FontSize, "6", "72", "5", "73"),
             (N::ScrollbackLines, "100", "1000000", "99", "1000001"),
-            (N::ScrollbackMaxCells, "100000", "100000000", "99999", "100000001"),
+            (
+                N::ScrollbackMaxCells,
+                "100000",
+                "100000000",
+                "99999",
+                "100000001",
+            ),
         ];
         for (field, min, max, low, high) in cases {
             assert!(field.valid_text(min), "{field:?} accepts its minimum");
@@ -9232,10 +9211,7 @@ mod tests {
         view.sftp_editor_index = 0;
         dialog.observe_view(&view);
         assert_eq!(dialog.choice_menu_open, Some(SettingsFocus::SftpEditor));
-        assert_eq!(
-            dialog.choice_menu_options,
-            vec![("only".to_owned(), 0)]
-        );
+        assert_eq!(dialog.choice_menu_options, vec![("only".to_owned(), 0)]);
         assert_eq!(dialog.choice_menu_highlight, 0);
         assert_eq!(dialog.choice_menu_highlight_value(), Some(0));
 
@@ -9294,10 +9270,7 @@ mod tests {
         );
         assert_eq!(dialog.choice_menu_highlight_value(), Some(0));
         // Routing never changes the Host-projected selection by itself.
-        assert_eq!(
-            choice_selected_index(SettingsFocus::MiddleClick, &view),
-            1
-        );
+        assert_eq!(choice_selected_index(SettingsFocus::MiddleClick, &view), 1);
         dialog.close_choice_menu();
         assert_eq!(dialog.choice_menu_open, None);
         assert_eq!(dialog.focus, Some(SettingsFocus::MiddleClick));
@@ -11201,10 +11174,7 @@ mod tests {
         // Set + locked: `已设置 · 已锁定` and the locked note.
         view.master_password_locked = true;
         assert_eq!(security_master_status_label(&view), "已设置 · 已锁定");
-        assert_eq!(
-            security_master_note(&view),
-            "已锁定。请验证主密码后解锁。"
-        );
+        assert_eq!(security_master_note(&view), "已锁定。请验证主密码后解锁。");
 
         // A projected Host status text (`Set` / `Not set`) is localized and
         // kept alongside the locked badge; unknown Host text passes through.
@@ -11321,6 +11291,7 @@ mod tests {
                 NewPageQuickConnect,
                 DebugLogging,
                 Language,
+                Shortcuts,
                 Close,
                 Save
             ]
@@ -11401,12 +11372,7 @@ mod tests {
         for index in 0..3 {
             expected.push(Accent(index));
         }
-        expected.extend([
-            ReduceMotion,
-            TerminalStyles,
-            FontSize,
-            FontFamily,
-        ]);
+        expected.extend([ReduceMotion, TerminalStyles, FontSize, FontFamily]);
         if font_picker::AVAILABLE {
             expected.extend([FontBrowse, BackupFontBrowse, BackupFontClear]);
         }
@@ -11419,13 +11385,7 @@ mod tests {
         for index in 0..3 {
             pending.push(Accent(index));
         }
-        pending.extend([
-            ReduceMotion,
-            FontSize,
-            FontFamily,
-            Close,
-            Save,
-        ]);
+        pending.extend([ReduceMotion, FontSize, FontFamily, Close, Save]);
         assert_eq!(stops_for(SettingsTab::Appearance, &view, true), pending);
         // Without a backup font the Clear button is not a stop.
         let mut no_backup = focus_chain_view();
@@ -11543,7 +11503,7 @@ mod tests {
         assert_eq!(dialog.focus, None);
         // Forward walks General → … → Save → first (ConfirmClose) and wraps.
         let mut seen = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..8 {
             dialog.focus_step(true);
             seen.push(dialog.focus);
         }
@@ -11555,6 +11515,7 @@ mod tests {
                 Some(NewPageQuickConnect),
                 Some(DebugLogging),
                 Some(Language),
+                Some(Shortcuts),
                 Some(Close),
                 Some(Save)
             ]
@@ -12163,7 +12124,10 @@ mod appearance_font_reduce_motion_tests {
             route_settings_key(&mut dialog, &plain_key("enter", None)),
             SettingsKeyAction::OpenChoiceMenu
         );
-        assert_eq!(dialog.choice_menu_open, None, "routing only; the Shell opens it");
+        assert_eq!(
+            dialog.choice_menu_open, None,
+            "routing only; the Shell opens it"
+        );
         let options = settings_choice_options(SettingsFocus::Language, &view)
             .expect("language options come from the Host projection");
         let selected = dialog.language_index;
@@ -12452,8 +12416,7 @@ mod appearance_font_reduce_motion_tests {
         assert_eq!(font_picker_unavailable_hint_for(true), None);
         let hint = font_picker_unavailable_hint_for(false).expect("fallback hint");
         assert!(
-            hint.contains("unavailable on this system")
-                && hint.contains("font presets"),
+            hint.contains("unavailable on this system") && hint.contains("font presets"),
             "{hint}"
         );
         i18n::set_active_language(Language::EnUs);

@@ -1648,6 +1648,9 @@ pub enum ShellAction {
     OpenSessionsManager,
     /// Edit/Terminal menu > Find...: open the local in-shell Find dialog.
     OpenFind,
+    /// Tools > Keyboard Shortcuts...: open the native modeless Keyboard
+    /// Shortcuts tool window (Shell-local, no Host call).
+    OpenShortcuts,
     /// Terminal context menu > Open Link: open the detected http(s) URL under
     /// the right-click pointer in the system browser. Shell-local (GPUI
     /// `App::open_url`); no Host call. Only present when the context menu was
@@ -2000,6 +2003,7 @@ impl ShellAction {
             | ShellAction::OpenSettings
             | ShellAction::OpenSessionsManager
             | ShellAction::OpenFind
+            | ShellAction::OpenShortcuts
             | ShellAction::OpenTerminalLink { .. }
             | ShellAction::CancelNewFolder
             | ShellAction::EditSavedSession { .. }
@@ -2247,6 +2251,9 @@ pub struct ShellState {
     pub left_effective_width: f32,
     /// Host-computed effective right dock width (0 when collapsed).
     pub right_effective_width: f32,
+    /// Effective keyboard shortcut table (built-in Xshell 8 defaults + Host
+    /// `keymap_overrides`). `docs/design/shortcuts.md`.
+    pub keymap: crate::view::shortcuts::ResolvedKeymap,
 }
 
 impl Default for ShellState {
@@ -2297,6 +2304,9 @@ impl Default for ShellState {
             bottom_dock_height: metrics::BOTTOM_DOCK_H,
             left_split_ratio: 0.5,
             right_split_ratio: 0.5,
+            keymap: crate::view::shortcuts::ResolvedKeymap::from_overrides(
+                &std::collections::BTreeMap::new(),
+            ),
             bottom_split_ratio: 0.62,
             left_effective_width: 0.0,
             right_effective_width: 0.0,
@@ -2823,6 +2833,7 @@ impl ShellState {
             | ShellAction::OpenSettings
             | ShellAction::OpenSessionsManager
             | ShellAction::OpenFind
+            | ShellAction::OpenShortcuts
             | ShellAction::OpenTerminalLink { .. }
             | ShellAction::OpenLogging
             | ShellAction::NewFolder

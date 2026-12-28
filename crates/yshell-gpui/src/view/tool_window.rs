@@ -107,6 +107,9 @@ pub enum ToolWindowKind {
     /// move-to-group picker). The Quick Commands dock itself stays a dock
     /// panel in the main window; its modal cards are hosted here.
     QuickCommands,
+    /// Tools > Keyboard Shortcuts... — Shell-local native modeless window
+    /// (overview, search, record, clear, conflict replacement, reset).
+    Shortcuts,
     /// SFTP dock's view-local new-folder / rename prompt and destructive
     /// delete confirmation (`sftp_panel.local_dialog`; seeded from the owner
     /// main view and handed back when it finishes).
@@ -115,7 +118,7 @@ pub enum ToolWindowKind {
 
 impl ToolWindowKind {
     /// Every tool surface hosted in its own native OS window.
-    pub const ALL: [ToolWindowKind; 19] = [
+    pub const ALL: [ToolWindowKind; 20] = [
         ToolWindowKind::Settings,
         ToolWindowKind::Logging,
         ToolWindowKind::Find,
@@ -134,6 +137,7 @@ impl ToolWindowKind {
         ToolWindowKind::CloseTabsConfirm,
         ToolWindowKind::SftpDialog,
         ToolWindowKind::QuickCommands,
+        ToolWindowKind::Shortcuts,
         ToolWindowKind::SftpLocalPrompt,
     ];
 
@@ -159,6 +163,7 @@ impl ToolWindowKind {
             ToolWindowKind::CloseTabsConfirm => "gTerm - Close Tabs",
             ToolWindowKind::SftpDialog => "gTerm - SFTP",
             ToolWindowKind::QuickCommands => "gTerm - Quick Commands",
+            ToolWindowKind::Shortcuts => "gTerm - Keyboard Shortcuts",
             ToolWindowKind::SftpLocalPrompt => "gTerm - SFTP Prompt",
         }
     }
@@ -243,6 +248,10 @@ impl ToolWindowKind {
             // Compact Quick Commands card window: the dock body (toolbar +
             // inline card + list) fits without the former 760×720 empty area.
             ToolWindowKind::QuickCommands => (480.0, 560.0),
+            ToolWindowKind::Shortcuts => (
+                super::shortcuts_window::SHORTCUTS_WINDOW_WIDTH,
+                super::shortcuts_window::SHORTCUTS_WINDOW_HEIGHT,
+            ),
             // New-folder / rename prompt (compact) or delete confirmation with
             // a bounded path list (tallest) share this window kind.
             ToolWindowKind::SftpLocalPrompt => (520.0, 340.0),
@@ -278,7 +287,8 @@ impl ToolWindowKind {
             // Fixed-size modeless kinds return above; listed for exhaustiveness.
             ToolWindowKind::Find
             | ToolWindowKind::SessionsManager
-            | ToolWindowKind::QuickCommands => self.window_size(),
+            | ToolWindowKind::QuickCommands
+            | ToolWindowKind::Shortcuts => self.window_size(),
         }
     }
 
@@ -399,6 +409,7 @@ impl ToolWindowKind {
             ToolWindowKind::Settings
             | ToolWindowKind::Find
             | ToolWindowKind::SessionsManager
+            | ToolWindowKind::Shortcuts
             | ToolWindowKind::About
             | ToolWindowKind::TextPrompt
             | ToolWindowKind::ConfirmPrompt
@@ -433,6 +444,7 @@ impl ToolWindowKind {
             ToolWindowKind::Logging => Some("close_logging_dialog"),
             ToolWindowKind::Find
             | ToolWindowKind::SessionsManager
+            | ToolWindowKind::Shortcuts
             | ToolWindowKind::Auth
             | ToolWindowKind::About
             | ToolWindowKind::TextPrompt
@@ -491,6 +503,7 @@ impl ToolWindowKind {
             ToolWindowKind::Settings
                 | ToolWindowKind::Find
                 | ToolWindowKind::SessionsManager
+                | ToolWindowKind::Shortcuts
                 | ToolWindowKind::About
                 | ToolWindowKind::TextPrompt
                 | ToolWindowKind::ConfirmPrompt
@@ -529,7 +542,10 @@ impl ToolWindowKind {
     pub fn is_modal(self) -> bool {
         !matches!(
             self,
-            ToolWindowKind::Find | ToolWindowKind::SessionsManager | ToolWindowKind::QuickCommands
+            ToolWindowKind::Find
+                | ToolWindowKind::SessionsManager
+                | ToolWindowKind::QuickCommands
+                | ToolWindowKind::Shortcuts
         )
     }
 
@@ -569,6 +585,7 @@ impl ToolWindowKind {
             ToolWindowKind::CloseTabsConfirm => !view.close_tabs_confirm_active(),
             ToolWindowKind::SftpDialog => !view.sftp_dialog_active(),
             ToolWindowKind::QuickCommands => !view.quick_commands_modal_active(),
+            ToolWindowKind::Shortcuts => !view.shortcuts_dialog_visible(),
             ToolWindowKind::SftpLocalPrompt => !view.sftp_local_prompt_open(),
         }
     }
@@ -877,6 +894,10 @@ impl ShellView {
                 this.sessions_manager.open_seeded(&host_query, &tree);
                 this.ime.set_accepts_text(false);
             }
+            ToolWindowKind::Shortcuts => {
+                this.shortcuts_dialog.open();
+                this.ime.set_accepts_text(false);
+            }
             // Host-driven tools are already "open" in the projection seed;
             // `build_tool_window` runs `set_state` once the entity exists so
             // their local buffers sync exactly like the in-shell first frame.
@@ -975,6 +996,7 @@ impl ShellView {
             ToolWindowKind::CloseTabsConfirm => self.close_tabs_confirm_active(),
             ToolWindowKind::SftpDialog => self.sftp_dialog_active(),
             ToolWindowKind::QuickCommands => self.quick_commands_modal_active(),
+            ToolWindowKind::Shortcuts => self.shortcuts_dialog_visible(),
             ToolWindowKind::SftpLocalPrompt => self.sftp_local_prompt_active(),
         }
     }
@@ -1073,6 +1095,7 @@ impl ShellView {
                     .p_3()
                     .child(self.quick_commands_body(theme, None, cx)),
             ),
+            ToolWindowKind::Shortcuts => self.shortcuts_dialog_overlay(theme, cx),
             ToolWindowKind::SftpLocalPrompt => self.sftp_subdialog_overlay(theme, cx),
         };
         // The overlay element tree is fully built by now; the scope is only
@@ -1306,7 +1329,7 @@ mod tests {
 
     #[test]
     fn tool_window_kinds_are_converted_and_have_distinct_native_metadata() {
-        assert_eq!(ToolWindowKind::ALL.len(), 19);
+        assert_eq!(ToolWindowKind::ALL.len(), 20);
         let mut titles: Vec<&str> = ToolWindowKind::ALL
             .iter()
             .map(|kind| kind.title())
@@ -1364,6 +1387,10 @@ mod tests {
             "gTerm - Quick Commands"
         );
         assert_eq!(
+            ToolWindowKind::Shortcuts.title(),
+            "gTerm - Keyboard Shortcuts"
+        );
+        assert_eq!(
             ToolWindowKind::SftpLocalPrompt.title(),
             "gTerm - SFTP Prompt"
         );
@@ -1397,6 +1424,7 @@ mod tests {
             (ToolWindowKind::CloseTabsConfirm, None),
             (ToolWindowKind::SftpDialog, None),
             (ToolWindowKind::QuickCommands, None),
+            (ToolWindowKind::Shortcuts, None),
             (ToolWindowKind::SftpLocalPrompt, None),
         ];
         assert_eq!(expected.len(), ToolWindowKind::ALL.len());
@@ -1423,6 +1451,7 @@ mod tests {
                 ToolWindowKind::Settings
                 | ToolWindowKind::Find
                 | ToolWindowKind::SessionsManager
+                | ToolWindowKind::Shortcuts
                 | ToolWindowKind::About
                 | ToolWindowKind::TextPrompt
                 | ToolWindowKind::ConfirmPrompt
@@ -1439,6 +1468,7 @@ mod tests {
             ToolWindowKind::Settings,
             ToolWindowKind::Find,
             ToolWindowKind::SessionsManager,
+            ToolWindowKind::Shortcuts,
             ToolWindowKind::About,
             ToolWindowKind::TextPrompt,
             ToolWindowKind::ConfirmPrompt,
@@ -1452,6 +1482,7 @@ mod tests {
                 ToolWindowKind::Settings
                     | ToolWindowKind::Find
                     | ToolWindowKind::SessionsManager
+                    | ToolWindowKind::Shortcuts
                     | ToolWindowKind::About
                     | ToolWindowKind::TextPrompt
                     | ToolWindowKind::ConfirmPrompt
@@ -2113,6 +2144,7 @@ mod tests {
                 ToolWindowKind::Find,
                 ToolWindowKind::SessionsManager,
                 ToolWindowKind::QuickCommands,
+                ToolWindowKind::Shortcuts,
             ]
         );
         for kind in ToolWindowKind::ALL {

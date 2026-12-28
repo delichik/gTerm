@@ -125,8 +125,8 @@ use std::rc::Rc;
 
 use gpui::{
     anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, ScrollEvent, ScrollHandle,
-    SharedString, Stateful, Window,
+    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, ScrollEvent, ScrollHandle, SharedString,
+    Stateful, Window,
 };
 use yshell_gpui_wire::{ShellProjection, TriStateFieldData};
 
@@ -532,12 +532,8 @@ pub fn folder_status_display(view: &FolderEditorView) -> String {
     let p1 = view.status_param_1_text.as_str();
     let p2 = view.status_param_2_text.as_str();
     match kind {
-        "folder-defaults-editing" | "folder-defaults-opened" => {
-            folder_fmt("Editing `{0}`.", &[p1])
-        }
-        "folder-defaults-reset" => {
-            folder_tr("Overrides cleared.").to_owned()
-        }
+        "folder-defaults-editing" | "folder-defaults-opened" => folder_fmt("Editing `{0}`.", &[p1]),
+        "folder-defaults-reset" => folder_tr("Overrides cleared.").to_owned(),
         "folder-defaults-unknown-scheme" => folder_tr("Unknown color scheme.").to_owned(),
         "folder-defaults-not-number" => {
             folder_fmt("{0} must be a whole number.", &[&folder_field_name(p1)])
@@ -1051,8 +1047,7 @@ pub fn folder_key_intent(
     if is_enter {
         if let FolderFocus::Row(field_key) = &state.focus {
             if view.field(field_key).is_some_and(|field| {
-                field.is_choice()
-                    && !view.inherit(folder_editor_section_of(field_key))
+                field.is_choice() && !view.inherit(folder_editor_section_of(field_key))
             }) {
                 return FolderKeyIntent::PickerOpen;
             }
@@ -1264,10 +1259,7 @@ fn folder_picker_initial_highlight(field: &FolderTriStateField, filtered: &[usiz
 /// search that no longer matches any option is cleared and re-anchored so the
 /// open list stays usable. Returns `false` when there is nothing to show and
 /// the picker should close.
-fn folder_picker_reconcile(
-    picker: &mut FolderThemePicker,
-    field: &FolderTriStateField,
-) -> bool {
+fn folder_picker_reconcile(picker: &mut FolderThemePicker, field: &FolderTriStateField) -> bool {
     if field.options.is_empty() {
         return false;
     }
@@ -2432,8 +2424,7 @@ impl ShellView {
                 };
                 let selected = i32::try_from(*option_index).ok() == Some(field.selected);
                 let highlighted = picker.highlight == position;
-                let label =
-                    SharedString::from(folder_option_label(&picker.key, option_label));
+                let label = SharedString::from(folder_option_label(&picker.key, option_label));
                 let host_index = *option_index;
                 let mut row = div()
                     .id(SharedString::from(format!(
@@ -3267,20 +3258,14 @@ impl ShellView {
                     .child(self.folder_editor_row(view, field, theme, cx));
             }
         }
-        let col = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .child(folder_tr(title)),
-            );
+        let col = div().flex().flex_col().gap_2().w_full().flex_none().child(
+            div()
+                .w_full()
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child(folder_tr(title)),
+        );
         col.child(card)
     }
 
@@ -3474,13 +3459,7 @@ impl ShellView {
                         }),
                 );
             }
-            left = left.child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .pt_0p5()
-                    .child(swatches),
-            );
+            left = left.child(div().w_full().flex_none().pt_0p5().child(swatches));
         }
         let mut row = div()
             .id(SharedString::from(format!("folder-editor-row-{key}")))
@@ -3962,10 +3941,7 @@ mod tests {
     #[test]
     fn status_display_localizes_every_folder_defaults_kind_and_falls_back() {
         let editing = status_view("folder-defaults-editing", "Prod", "", "fallback");
-        assert_eq!(
-            folder_status_display(&editing),
-            "正在编辑 `Prod`。"
-        );
+        assert_eq!(folder_status_display(&editing), "正在编辑 `Prod`。");
         let reset = status_view("folder-defaults-reset", "", "", "fallback");
         assert_eq!(folder_status_display(&reset), "已清除覆盖项。");
         let unknown_scheme =
@@ -4006,10 +3982,7 @@ mod tests {
             "",
             "fallback",
         );
-        assert_eq!(
-            folder_status_display(&toggle),
-            "会话日志值无效。"
-        );
+        assert_eq!(folder_status_display(&toggle), "会话日志值无效。");
         let format = status_view("folder-defaults-logging-format-invalid", "", "", "fallback");
         assert_eq!(folder_status_display(&format), "日志格式无效。");
         let saved_detail = status_view("folder-defaults-saved-detail", "Prod", "", "fallback");
@@ -4018,10 +3991,7 @@ mod tests {
             "已保存 `Prod` 的默认值。"
         );
         let saved = status_view("folder-defaults-saved", "Prod", "", "fallback");
-        assert_eq!(
-            folder_status_display(&saved),
-            "已保存 `Prod` 的默认值。"
-        );
+        assert_eq!(folder_status_display(&saved), "已保存 `Prod` 的默认值。");
         let opened = status_view("folder-defaults-opened", "Prod", "", "fallback");
         assert_eq!(folder_status_display(&opened), "正在编辑 `Prod`。");
         // Unknown / empty kinds fall back to the Host English status text.
@@ -4366,10 +4336,7 @@ mod tests {
         // Left / Right do nothing, Up / Down move focus and Space / Enter open
         // the picker.
         state.focus = FolderFocus::Row(KEY_LOGGING_FORMAT.to_owned());
-        assert_eq!(
-            intent(&view, &state, "left", None),
-            FolderKeyIntent::Ignore
-        );
+        assert_eq!(intent(&view, &state, "left", None), FolderKeyIntent::Ignore);
         assert_eq!(
             intent(&view, &state, "arrowup", None),
             FolderKeyIntent::FocusPrev
@@ -5472,10 +5439,7 @@ mod text_edit_model_tests {
         };
         let format_options = folder_picker_filtered_options(&format, "");
         assert_eq!(format_options, vec![0, 1]);
-        assert_eq!(
-            folder_picker_initial_highlight(&format, &format_options),
-            0
-        );
+        assert_eq!(folder_picker_initial_highlight(&format, &format_options), 0);
 
         let mut state = FolderEditorState::default();
         state.theme_picker = Some(FolderThemePicker {

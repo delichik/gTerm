@@ -34,10 +34,11 @@
 //!   (`sync_native_tool_ownership`). Quick Connect, About, window/close
 //!   confirmations, Quick Commands dialogs and the SFTP sub-dialogs remain
 //!   in-shell in the main window.
-//! * Plain Ctrl+Q never quits mid-modal: a per-window `intercept_keystrokes`
-//!   guard swallows it while the focused window's view reports a modal/prompt
-//!   (`ShellView::ctrl_q_blocked`). Quick Connect, the dock keyboard owner and
-//!   the ordinary terminal keep the normal app Quit binding.
+//! * Plain Ctrl+Q is an ordinary keymap command (`app.quit`, App scope,
+//!   docs/design/shortcuts.md) resolved by the main window's single key router.
+//!   There is no GPUI `KeyBinding` / `intercept_keystrokes` pre-dispatch guard:
+//!   modal/popup handlers consume the key before the router, tool windows own
+//!   their own keys, and Quick Connect / Dock keep the existing pass-through.
 //! * All other keyboard / IME / clipboard / pointer behaviour of a main window
 //!   is the existing single-window implementation, now per window. Before any
 //!   input the binary tells the Host `focus_window([id])` so Host tab/session
@@ -815,6 +816,9 @@ fn build_main_window(
     // forwarded to a Host session.
     let input_state = Rc::new(Cell::new(TerminalInputState {
         focused: false,
+        // The unified keymap routes terminal copy/paste (Xshell 8 defaults);
+        // the terminal adapter must not also claim Ctrl+C/V behind it.
+        clipboard_shortcuts: false,
         ..Default::default()
     }));
     let close_request_pending = Rc::new(Cell::new(false));
@@ -858,15 +862,6 @@ fn build_main_window(
             this.set_key_handler(Rc::new(move |ev, _window, cx| {
                 let keystroke = &ev.keystroke;
                 let modifiers = keystroke.modifiers;
-                // Ctrl+Q is the application quit binding.
-                if modifiers.control
-                    && !modifiers.alt
-                    && !modifiers.shift
-                    && !modifiers.platform
-                    && keystroke.key == "q"
-                {
-                    return;
-                }
                 let key = GpuiKey {
                     key: keystroke.key.as_str(),
                     key_char: keystroke.key_char.as_deref(),
@@ -962,15 +957,12 @@ fn build_main_window(
                         let (_, cell_height) = main_window.painter.cell_size();
                         cell_height as f32 / main_window.painter.scale()
                     });
-                let lines = wheel_for_scroll
-                    .borrow_mut()
-                    .take_lines(delta, line_height);
+                let lines = wheel_for_scroll.borrow_mut().take_lines(delta, line_height);
                 if lines == 0 {
                     return;
                 }
                 focus_host_window(host_id, &worker_for_scroll, &shared_for_scroll);
-                if let Some((method, args)) = (TerminalInputAction::Scroll { lines }).to_ui_call()
-                {
+                if let Some((method, args)) = (TerminalInputAction::Scroll { lines }).to_ui_call() {
                     send_ui_call(&worker_for_scroll, method, args);
                 }
             }));
@@ -1220,6 +1212,15 @@ fn handle_main_action(
         // actions to this handler whenever one is attached).
         ShellAction::OpenFind => {
             open_tool_window(app, ToolWindowKind::Find, worker, shared, Some(host_id));
+        }
+        ShellAction::OpenShortcuts => {
+            open_tool_window(
+                app,
+                ToolWindowKind::Shortcuts,
+                worker,
+                shared,
+                Some(host_id),
+            );
         }
         ShellAction::OpenSessionsManager => {
             open_tool_window(
@@ -1932,6 +1933,9 @@ fn handle_tool_action(
         }
         ShellAction::OpenFind => {
             open_other_tool(app, kind, ToolWindowKind::Find, owner, worker, shared);
+        }
+        ShellAction::OpenShortcuts => {
+            open_other_tool(app, kind, ToolWindowKind::Shortcuts, owner, worker, shared);
         }
         ShellAction::OpenSessionsManager => {
             open_other_tool(
@@ -3161,18 +3165,6 @@ fn handle_gpui_window_closed(
     }
 }
 
-/// Plain `Ctrl+Q` — control only (no Alt / Shift / Win) on the Q key. This is
-/// the app-level Quit binding the focused-window modal guard may swallow.
-#[must_use]
-fn is_plain_ctrl_q(keystroke: &gpui::Keystroke) -> bool {
-    let modifiers = keystroke.modifiers;
-    modifiers.control
-        && !modifiers.alt
-        && !modifiers.shift
-        && !modifiers.platform
-        && keystroke.key.eq_ignore_ascii_case("q")
-}
-
 fn run() {
     let config_dir = config_dir_from_args().unwrap_or_else(default_config_dir);
     let (worker, events) = host_worker::spawn(config_dir);
@@ -3203,47 +3195,6 @@ fn run() {
                 })
                 .detach();
             }
-            cx.bind_keys([gpui::KeyBinding::new("ctrl-q", Quit, None)]);
-            {
-                // Stage D / S1: plain Ctrl+Q must never quit the app mid-modal.
-                // GPUI dispatches key bindings BEFORE the root `on_key_down`
-                // listeners (vendor gpui `Window::dispatch_key_event`), so the
-                // modal branches' `cx.stop_propagation()` is too late to stop
-                // the global `Quit` binding. This pre-dispatch interceptor asks
-                // the **focused window's own view** whether a modal/prompt owns
-                // its keyboard (`ShellView::ctrl_q_blocked`) and swallows
-                // Ctrl+Q only then. The ordinary terminal, Quick Connect and
-                // the SFTP/Transfers dock keyboard owner keep Ctrl+Q -> Quit;
-                // the main window is also normal while a dialog sits in its own
-                // native tool window.
-                let shared_for_ctrl_q = shared.clone();
-                cx.intercept_keystrokes(move |ev, window, cx| {
-                    if !is_plain_ctrl_q(&ev.keystroke) {
-                        return;
-                    }
-                    let gpui_id = window.window_handle().window_id();
-                    let view = {
-                        let state = shared_for_ctrl_q.borrow();
-                        state
-                            .gpui_to_host
-                            .get(&gpui_id)
-                            .and_then(|host_id| state.main_windows.get(host_id))
-                            .map(|main| main.view.clone())
-                            .or_else(|| {
-                                state
-                                    .gpui_to_tool
-                                    .get(&gpui_id)
-                                    .and_then(|kind| state.tool_windows.get(kind))
-                                    .map(|slot| slot.view.clone())
-                            })
-                    };
-                    if view.is_some_and(|view| view.read(cx).ctrl_q_blocked()) {
-                        cx.stop_propagation();
-                    }
-                })
-                .detach();
-            }
-
             open_main_window(cx, host_worker::WINDOW_ID, &shared);
 
             let shared_for_pump = shared.clone();
@@ -3533,6 +3484,7 @@ mod tests {
             ShellAction::OpenSettings,
             ShellAction::OpenFind,
             ShellAction::OpenSessionsManager,
+            ShellAction::OpenShortcuts,
             ShellAction::CloseWindow,
         ] {
             assert!(
@@ -3541,59 +3493,6 @@ mod tests {
             );
             assert_eq!(action.suggested_host_call(), None);
         }
-    }
-
-    fn test_keystroke(
-        key: &str,
-        control: bool,
-        alt: bool,
-        shift: bool,
-        platform: bool,
-    ) -> gpui::Keystroke {
-        gpui::Keystroke {
-            key: key.to_owned(),
-            key_char: None,
-            modifiers: gpui::Modifiers {
-                control,
-                alt,
-                shift,
-                platform,
-                function: false,
-            },
-        }
-    }
-
-    /// Stage D / S1 Ctrl+Q guard: the interceptor swallows only plain Ctrl+Q
-    /// (control, no Alt/Shift/Win, key Q case-insensitive). Every other chord
-    /// leaves the normal key path and the global Quit binding untouched.
-    #[test]
-    fn ctrl_q_guard_matches_only_plain_ctrl_q() {
-        assert!(is_plain_ctrl_q(&test_keystroke(
-            "q", true, false, false, false
-        )));
-        assert!(is_plain_ctrl_q(&test_keystroke(
-            "Q", true, false, false, false
-        )));
-        // Modifier combinations are not the app quit chord.
-        assert!(!is_plain_ctrl_q(&test_keystroke(
-            "q", true, true, false, false
-        )));
-        assert!(!is_plain_ctrl_q(&test_keystroke(
-            "q", true, false, true, false
-        )));
-        assert!(!is_plain_ctrl_q(&test_keystroke(
-            "q", true, false, false, true
-        )));
-        assert!(!is_plain_ctrl_q(&test_keystroke(
-            "q", false, false, false, false
-        )));
-        // A different key is never swallowed by the guard.
-        assert!(!is_plain_ctrl_q(&test_keystroke(
-            "w", true, false, false, false
-        )));
-        assert!(!is_plain_ctrl_q(&test_keystroke(
-            "tab", true, false, false, false
-        )));
     }
 
     /// Last-tab close notification from the Host projection: one

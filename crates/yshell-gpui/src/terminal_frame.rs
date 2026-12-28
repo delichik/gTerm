@@ -666,6 +666,8 @@ pub fn state_from_projection(
     // previous (possibly locally toggled) value. They are never fabricated.
     let mut state = previous.clone();
     state.window_title = projection.window_title().to_owned();
+    state.keymap =
+        crate::view::shortcuts::ResolvedKeymap::from_overrides(&projection.keymap_overrides);
     state.set_tabs(tabs, active);
     state.docks = docks;
     // D40 six-slot layout: `layout.stripe_buttons[]` reports each dockable
@@ -1082,6 +1084,10 @@ pub fn terminal_input_state(
         application_cursor: false,
         viewport_rows: painter.rows(),
         scrollback_shortcuts: false,
+        // Copy/paste are Terminal-scope keymap bindings now (Xshell 8
+        // defaults Ctrl+Insert / Shift+Insert); the raw key handler must not
+        // duplicate the old Ctrl+C / Ctrl+V behavior behind the router.
+        clipboard_shortcuts: false,
     }
 }
 
@@ -1701,6 +1707,7 @@ mod tests {
         assert_eq!(state.viewport_rows, 0);
         assert!(!state.find_visible);
         assert!(!state.scrollback_shortcuts);
+        assert!(!state.clipboard_shortcuts);
 
         // Snapshot selection also counts (snapshot is fetched after projection).
         let projection_no_selection = ShellProjection::from_value(serde_json::json!({})).unwrap();
@@ -1719,6 +1726,41 @@ mod tests {
         let state = terminal_input_state(&projection_no_selection, &painter, true);
         assert!(!state.has_selection);
         assert_eq!(state.viewport_rows, 2);
+    }
+
+    #[test]
+    fn keymap_overrides_project_into_the_resolved_keymap() {
+        let projection = ShellProjection::from_value(serde_json::json!({
+            "keymap_overrides": {
+                "find.open@app": "ctrl-alt-shift-f",
+                "find.open@window": ""
+            }
+        }))
+        .unwrap();
+        let state = crate::view::shortcuts::KeyChord::parse("ctrl-alt-shift-f").unwrap();
+        let cleared = crate::view::shortcuts::KeyChord::parse("ctrl-f").unwrap();
+        let old = crate::view::shortcuts::KeyChord::parse("ctrl-shift-f").unwrap();
+        let mapped = state_from_projection(&projection, &crate::view::ShellState::default());
+        assert_eq!(
+            mapped
+                .keymap
+                .lookup(crate::view::shortcuts::ShortcutScope::App, &state)
+                .map(|binding| binding.spec.id),
+            Some("find.open@app")
+        );
+        assert!(mapped
+            .keymap
+            .lookup(crate::view::shortcuts::ShortcutScope::App, &old)
+            .is_none());
+        assert!(mapped
+            .keymap
+            .lookup(crate::view::shortcuts::ShortcutScope::Window, &cleared)
+            .is_none());
+        let binding = mapped
+            .keymap
+            .binding_by_id("find.open@window")
+            .expect("window slot remains listed");
+        assert_eq!(binding.state, crate::view::shortcuts::BindingState::Cleared);
     }
 
     #[test]

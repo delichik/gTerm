@@ -32,6 +32,8 @@ pub mod settings_dialog;
 pub mod settings_style;
 pub mod sftp_panel;
 pub mod shell;
+pub mod shortcuts;
+pub mod shortcuts_window;
 pub mod split_workspace;
 pub mod state;
 pub mod sync_input;

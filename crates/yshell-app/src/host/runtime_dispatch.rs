@@ -1210,6 +1210,25 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "set_keymap_binding" => {
+            let a0 = arg_str(&args, 0)?;
+            let a1 = arg_str(&args, 1)?;
+            runtime
+                .set_keymap_binding(&a0, &a1)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "reset_keymap_binding" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .reset_keymap_binding(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "reset_keymap_bindings" => runtime
+            .reset_keymap_bindings()
+            .map(|p| projection_json(&p))
+            .map_err(|e| e.to_string()),
         "open_master_password_dialog" => {
             let a0 = arg_str(&args, 0)?;
             Ok(projection_json(&runtime.open_master_password_dialog(&a0)))
@@ -2630,6 +2649,74 @@ mod tests {
                     dispatch(&mut reopened, "ui_language", json!([])).expect("ui_language"),
                     json!("system")
                 );
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    #[test]
+    fn keymap_dispatch_arms_project_and_reset_overrides() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+                let set = dispatch(
+                    &mut runtime,
+                    "set_keymap_binding",
+                    json!(["find.open@app", "ctrl-alt-shift-f"]),
+                )
+                .expect("set_keymap_binding dispatch");
+                assert_eq!(
+                    set["keymap_overrides"]["find.open@app"],
+                    json!("ctrl-alt-shift-f")
+                );
+                // Empty chord is an explicit clear, projected as "".
+                let clear = dispatch(
+                    &mut runtime,
+                    "set_keymap_binding",
+                    json!(["find.open@window", ""]),
+                )
+                .expect("clear binding dispatch");
+                assert_eq!(clear["keymap_overrides"]["find.open@window"], json!(""));
+
+                let reset_one = dispatch(
+                    &mut runtime,
+                    "reset_keymap_binding",
+                    json!(["find.open@app"]),
+                )
+                .expect("reset_keymap_binding dispatch");
+                assert!(reset_one["keymap_overrides"].get("find.open@app").is_none());
+                assert_eq!(
+                    reset_one["keymap_overrides"]["find.open@window"],
+                    json!(""),
+                    "one reset keeps other overrides"
+                );
+
+                let reset_all = dispatch(&mut runtime, "reset_keymap_bindings", json!([]))
+                    .expect("reset_keymap_bindings dispatch");
+                assert_eq!(reset_all["keymap_overrides"], json!({}));
+                assert!(runtime.config_document.ui.keymap.is_empty());
+
+                // Strict argument shapes: invalid id/chord or missing args are
+                // honest errors and never mutate the stored map.
+                assert!(dispatch(
+                    &mut runtime,
+                    "set_keymap_binding",
+                    json!(["bad id", "ctrl-f"])
+                )
+                .is_err());
+                assert!(dispatch(
+                    &mut runtime,
+                    "set_keymap_binding",
+                    json!(["find.open@app", "ctrl shift f"])
+                )
+                .is_err());
+                assert!(dispatch(&mut runtime, "set_keymap_binding", json!(["only-id"])).is_err());
+                assert!(dispatch(&mut runtime, "reset_keymap_binding", json!([7])).is_err());
+                assert!(runtime.config_document.ui.keymap.is_empty());
             })
             .expect("spawn test thread")
             .join()

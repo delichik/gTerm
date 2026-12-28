@@ -159,7 +159,7 @@ pub fn item_tooltip(item: &MenuItem) -> Option<SharedString> {
     if hint.is_empty() {
         return None;
     }
-    match item.shortcut {
+    match item.shortcut.as_deref() {
         Some(shortcut) if !hint.contains(shortcut) => {
             Some(SharedString::from(format!("{hint} ({shortcut})")))
         }
@@ -454,7 +454,7 @@ pub fn menu_row_a11y(
         },
         label: SharedString::from(item.localized_label()),
         description: item_tooltip(item),
-        key_shortcut: item.shortcut.map(SharedString::from),
+        key_shortcut: item.shortcut.clone().map(SharedString::from),
         toggled: match item.checked {
             Some(true) => Some(Toggled::True),
             Some(false) => Some(Toggled::False),
@@ -1134,7 +1134,8 @@ mod tests {
             .unwrap();
         let tip = item_tooltip(save).unwrap();
         assert!(tip.contains(&i18n::t(save.hint)));
-        assert!(tip.ends_with("(Ctrl+S)"));
+        // Primary App-scope label wins over the non-terminal legacy alias.
+        assert!(tip.ends_with("(Ctrl+Shift+S)"));
 
         let disabled = super::super::menu::build_top_menu(TopMenu::Edit, &state)
             .into_iter()
@@ -1409,8 +1410,8 @@ mod tests {
         let row = menu_row_a11y(&file[new_local], new_local, new_local, &file).unwrap();
         assert_eq!(row.role, Role::MenuItem);
         assert_eq!(row.label.as_ref(), i18n::t("New Local Terminal"));
-        assert_eq!(row.key_shortcut.as_deref(), Some("Ctrl+Shift+T"));
-        assert!(row.description.as_ref().unwrap().contains("Ctrl+Shift+T"));
+        assert_eq!(row.key_shortcut.as_deref(), Some("Ctrl+Alt+T"));
+        assert!(row.description.as_ref().unwrap().contains("Ctrl+Alt+T"));
         assert!(row.selected);
         assert_eq!(row.toggled, None);
 

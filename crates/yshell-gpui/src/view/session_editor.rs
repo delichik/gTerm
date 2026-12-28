@@ -2566,9 +2566,7 @@ pub fn focus_is_tunnel_kind(view: &SessionEditorView, focus: &EditorFocus) -> bo
 /// focus stops; selectors that are click-only (auth method, key, proxy, icon)
 /// pass their kind directly from the click listener.
 #[must_use]
-pub fn editor_choice_kind_for_focus(
-    focus: &EditorFocus,
-) -> Option<EditorChoiceDropdownKind> {
+pub fn editor_choice_kind_for_focus(focus: &EditorFocus) -> Option<EditorChoiceDropdownKind> {
     match focus {
         EditorFocus::Choice(control) => Some(match control {
             EditorChoiceControl::SessionType => EditorChoiceDropdownKind::SessionType,
@@ -2578,9 +2576,7 @@ pub fn editor_choice_kind_for_focus(
             EditorChoiceControl::SerialFlowControl => EditorChoiceDropdownKind::SerialFlowControl,
             EditorChoiceControl::SerialNewline => EditorChoiceDropdownKind::SerialNewline,
             EditorChoiceControl::SerialHexNewline => EditorChoiceDropdownKind::SerialHexNewline,
-            EditorChoiceControl::TelnetLocalEcho => {
-                EditorChoiceDropdownKind::TelnetLocalEcho
-            }
+            EditorChoiceControl::TelnetLocalEcho => EditorChoiceDropdownKind::TelnetLocalEcho,
         }),
         EditorFocus::Encoding => Some(EditorChoiceDropdownKind::Encoding),
         EditorFocus::Tunnel(EditorTunnelField::Kind) => Some(EditorChoiceDropdownKind::TunnelKind),
@@ -4797,9 +4793,7 @@ fn editor_choice_dropdown_context(
     let main_dialog_clear = !(view.is_ssh() && view.login_step_dialog_visible)
         && !(view.is_ssh() && view.tunnel_dialog_visible);
     match kind {
-        EditorChoiceDropdownKind::TunnelKind => {
-            view.is_ssh() && view.tunnel_dialog_visible
-        }
+        EditorChoiceDropdownKind::TunnelKind => view.is_ssh() && view.tunnel_dialog_visible,
         EditorChoiceDropdownKind::AuthMethod | EditorChoiceDropdownKind::PrivateKey => {
             main_dialog_clear && view.is_ssh() && view.section() == EditorSection::Authentication
         }
@@ -4823,14 +4817,10 @@ fn editor_choice_dropdown_context(
         | EditorChoiceDropdownKind::SerialFlowControl
         | EditorChoiceDropdownKind::SerialNewline
         | EditorChoiceDropdownKind::SerialHexNewline => {
-            main_dialog_clear
-                && view.section() == EditorSection::General
-                && view.is_serial()
+            main_dialog_clear && view.section() == EditorSection::General && view.is_serial()
         }
         EditorChoiceDropdownKind::TelnetLocalEcho => {
-            main_dialog_clear
-                && view.section() == EditorSection::General
-                && view.is_telnet()
+            main_dialog_clear && view.section() == EditorSection::General && view.is_telnet()
         }
     }
 }
@@ -4873,7 +4863,7 @@ pub fn editor_choice_dropdown_model(
             .map(|(index, label)| {
                 option(
                     index,
-                    editor_tr(*label).to_owned(),
+                    editor_tr(label).to_owned(),
                     i32::try_from(index).ok() == selected,
                 )
             })
@@ -5164,7 +5154,9 @@ pub fn editor_choice_dropdown_model(
         EditorChoiceDropdownKind::SchemeFallback => {
             let len = view.scheme_options.len();
             let current = if view.scheme_index >= 0
-                && usize::try_from(view.scheme_index).ok().is_some_and(|index| index < len)
+                && usize::try_from(view.scheme_index)
+                    .ok()
+                    .is_some_and(|index| index < len)
             {
                 usize::try_from(view.scheme_index).unwrap_or(0)
             } else {
@@ -6453,9 +6445,7 @@ fn editor_button(
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD);
     button = match kind {
-        EditorButtonKind::Primary => button
-            .bg(theme.accent)
-            .text_color(theme.accent_text),
+        EditorButtonKind::Primary => button.bg(theme.accent).text_color(theme.accent_text),
         EditorButtonKind::Secondary => button.bg(theme.control_bg).text_color(theme.text_secondary),
         EditorButtonKind::Critical => button
             .bg(theme.critical.opacity(0.12))
@@ -6766,12 +6756,7 @@ fn editor_dropdown_trigger(
     focused: bool,
     theme: &Theme,
     cx: &mut Context<ShellView>,
-    on_open: impl Fn(
-        &mut ShellView,
-        &MouseDownEvent,
-        &mut Window,
-        &mut Context<ShellView>,
-    ) + 'static,
+    on_open: impl Fn(&mut ShellView, &MouseDownEvent, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
     let value: SharedString = value.into();
     let mut trigger = div()
@@ -6960,12 +6945,7 @@ fn editor_focus_input(
                         ev.position.x.as_f32(),
                     )
                 });
-                this.session_editor_text_mouse_down(
-                    focus_for_click.clone(),
-                    index,
-                    window,
-                    cx,
-                );
+                this.session_editor_text_mouse_down(focus_for_click.clone(), index, window, cx);
             }),
         )
         .on_mouse_down(
@@ -7071,9 +7051,7 @@ fn editor_focus_input(
                         return;
                     }
                     entity.update(cx, |this, cx| {
-                        if this.session_editor.focus == focus
-                            && this.session_editor.text_dragging
-                        {
+                        if this.session_editor.focus == focus && this.session_editor.text_dragging {
                             this.session_editor.text_dragging = false;
                             cx.notify();
                         }
@@ -7437,11 +7415,9 @@ impl ShellView {
     ) -> Div {
         let title: SharedString = title.into();
         let description: SharedString = description.into();
-        let Some(model) = editor_choice_dropdown_model(
-            view,
-            kind,
-            self.session_editor.save_pending,
-        ) else {
+        let Some(model) =
+            editor_choice_dropdown_model(view, kind, self.session_editor.save_pending)
+        else {
             return div();
         };
         let focused = focus
@@ -7467,14 +7443,8 @@ impl ShellView {
                 );
             },
         );
-        let row = super::settings_style::input_row(
-            title,
-            description,
-            false,
-            trigger,
-            false,
-            theme,
-        );
+        let row =
+            super::settings_style::input_row(title, description, false, trigger, false, theme);
         editor_focus_frame(focused, theme, row)
     }
 
@@ -8199,7 +8169,11 @@ impl ShellView {
             }
             EditorChoiceDropdownKind::SerialDataBits => {
                 if let Some(bits) = ["5", "6", "7", "8"].get(option.host_index) {
-                    self.session_editor_emit(update_editor_serial_data_bits_action(bits), window, cx);
+                    self.session_editor_emit(
+                        update_editor_serial_data_bits_action(bits),
+                        window,
+                        cx,
+                    );
                 }
             }
             EditorChoiceDropdownKind::SerialParity => {
@@ -8226,11 +8200,7 @@ impl ShellView {
                 );
             }
             EditorChoiceDropdownKind::TelnetLocalEcho => {
-                self.session_editor_emit(
-                    select_editor_telnet_local_echo_action(index),
-                    window,
-                    cx,
-                );
+                self.session_editor_emit(select_editor_telnet_local_echo_action(index), window, cx);
             }
             EditorChoiceDropdownKind::PrivateKey => {
                 self.session_editor_select_key(index, window, cx);
@@ -8292,10 +8262,7 @@ impl ShellView {
             (THEME_PICKER_WIDTH, total_height),
             (dropdown.viewport_width, dropdown.viewport_height),
         );
-        let highlight = editor_choice_dropdown_highlight(
-            dropdown.highlight,
-            model.options.len(),
-        );
+        let highlight = editor_choice_dropdown_highlight(dropdown.highlight, model.options.len());
         let mut child_index = 0usize;
         let mut seen_group: Option<&str> = None;
         for (position, candidate) in model.options.iter().enumerate() {
@@ -8422,11 +8389,11 @@ impl ShellView {
             }
             row = row.child(div().min_w_0().truncate().child(label));
             if selected {
-                row = row.child(div().flex_none().child(icons::icon(
-                    "check",
-                    12.0,
-                    theme.accent,
-                )));
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .child(icons::icon("check", 12.0, theme.accent)),
+                );
             }
             list = list.child(row);
         }
@@ -9047,8 +9014,7 @@ impl ShellView {
                     cx.notify();
                 }
             }
-            EditorKeyIntent::DropdownCloseFocusNext
-            | EditorKeyIntent::DropdownCloseFocusPrev => {
+            EditorKeyIntent::DropdownCloseFocusNext | EditorKeyIntent::DropdownCloseFocusPrev => {
                 self.session_editor.choice_dropdown = None;
                 let view = self.state().editor.clone();
                 let forward = matches!(intent, EditorKeyIntent::DropdownCloseFocusNext);
@@ -9330,11 +9296,7 @@ impl ShellView {
     /// Settings-style content header: current section title (16px semibold)
     /// over one short muted description. The session title/folder/dirty meta
     /// lives in the left navigation header.
-    fn session_editor_content_header(
-        &self,
-        view: &SessionEditorView,
-        theme: &Theme,
-    ) -> Div {
+    fn session_editor_content_header(&self, view: &SessionEditorView, theme: &Theme) -> Div {
         let section = view.section();
         div()
             .flex_none()
@@ -10814,11 +10776,11 @@ impl ShellView {
                 .min_w_0();
             if let Some(folder) = folder_line {
                 meta = meta
-                    .child(div().flex_none().child(icons::icon(
-                        "folder",
-                        12.0,
-                        theme.text_muted,
-                    )))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(icons::icon("folder", 12.0, theme.text_muted)),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -10909,13 +10871,7 @@ impl ShellView {
                         theme.text_secondary
                     },
                 ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(label),
-                ),
+                .child(div().flex_1().min_w_0().truncate().child(label)),
             );
         }
         nav
@@ -11972,9 +11928,7 @@ impl ShellView {
             let tokens_focused = *focus == EditorFocus::Login(EditorLoginStepField::Tokens);
             let tokens = super::settings_style::toggle_row(
                 SharedString::from("session-editor-login-step-tokens"),
-                SharedString::from(editor_tr(
-                    "Expand session tokens ({{host}}, {{username}})",
-                )),
+                SharedString::from(editor_tr("Expand session tokens ({{host}}, {{username}})")),
                 editor_tr("Tokens"),
                 "",
                 view.login_step_tokens,
@@ -12751,12 +12705,9 @@ impl ShellView {
                     {
                         nested = nested
                             .child(session_editor_choice_dropdown_scrim(&dropdown, cx))
-                            .child(self.session_editor_choice_dropdown(
-                                &view,
-                                &dropdown,
-                                theme,
-                                cx,
-                            ));
+                            .child(
+                                self.session_editor_choice_dropdown(&view, &dropdown, theme, cx),
+                            );
                     }
                 }
                 return Some(nested);
@@ -12839,8 +12790,7 @@ impl ShellView {
         // tunnel kind / icon / encoding / key / proxy / scheme fallback). The
         // full-window click-catcher closes only the popup on an outside click.
         if let Some(dropdown) = self.session_editor.choice_dropdown.clone() {
-            if self.session_editor.theme_picker.is_none()
-                && self.session_editor.row_menu.is_none()
+            if self.session_editor.theme_picker.is_none() && self.session_editor.row_menu.is_none()
             {
                 layer = layer
                     .child(session_editor_choice_dropdown_scrim(&dropdown, cx))
@@ -15687,7 +15637,7 @@ mod tests {
         );
         view.auth_test_kind_text = "loaded".to_owned();
         assert_eq!(view.auth_test_kind(), EditorAuthTestKind::Loaded);
-        assert!(view.auth_test_message().contains("认证测试"));
+        assert!(view.auth_test_message().contains("已载入会话"));
         view.auth_test_kind_text = "success".to_owned();
         view.auth_test_host_text = "prod.example.com".to_owned();
         view.auth_test_startup_text = "Linux".to_owned();
@@ -19797,12 +19747,9 @@ mod i18n_audit_tests {
         let mut serial = protocol_view("serial", false);
         serial.section_text = "general".to_owned();
         serial.serial_parity_index = 2;
-        let parity = editor_choice_dropdown_model(
-            &serial,
-            EditorChoiceDropdownKind::SerialParity,
-            false,
-        )
-        .expect("serial parity dropdown is visible on the serial General page");
+        let parity =
+            editor_choice_dropdown_model(&serial, EditorChoiceDropdownKind::SerialParity, false)
+                .expect("serial parity dropdown is visible on the serial General page");
         assert_eq!(parity.options.len(), 3);
         assert_eq!(parity.selected_index, Some(2));
         assert_eq!(parity.trigger_label, editor_tr("Even"));
@@ -19811,16 +19758,18 @@ mod i18n_audit_tests {
         let clamped = editor_choice_dropdown_highlight(99, parity.options.len());
         assert_eq!(clamped, 2);
         assert_eq!(
-            parity.options.get(clamped).map(|candidate| candidate.host_index),
+            parity
+                .options
+                .get(clamped)
+                .map(|candidate| candidate.host_index),
             Some(2)
         );
 
         let mut icon = edit_view();
         icon.section_text = "general".to_owned();
         icon.icon_index = CUSTOM_ICON_INDEX;
-        let icons =
-            editor_choice_dropdown_model(&icon, EditorChoiceDropdownKind::Icon, false)
-                .expect("icon dropdown is visible on General");
+        let icons = editor_choice_dropdown_model(&icon, EditorChoiceDropdownKind::Icon, false)
+            .expect("icon dropdown is visible on General");
         let custom = icons.options.last().expect("custom image option");
         assert_eq!(custom.host_index as i32, CUSTOM_ICON_INDEX);
         assert_eq!(icons.selected_index, Some(icons.options.len() - 1));
@@ -19837,31 +19786,22 @@ mod i18n_audit_tests {
         scheme.section_text = "appearance".to_owned();
         scheme.scheme_options = vec!["First".to_owned(), "Second".to_owned()];
         scheme.scheme_index = 99;
-        let fallback = editor_choice_dropdown_model(
-            &scheme,
-            EditorChoiceDropdownKind::SchemeFallback,
-            false,
-        )
-        .expect("scheme fallback is visible on Appearance");
+        let fallback =
+            editor_choice_dropdown_model(&scheme, EditorChoiceDropdownKind::SchemeFallback, false)
+                .expect("scheme fallback is visible on Appearance");
         assert_eq!(fallback.trigger_label, "First");
         assert_eq!(fallback.selected_index, Some(0));
         assert!(fallback.options[0].selected);
         scheme.scheme_index = -1;
-        let negative = editor_choice_dropdown_model(
-            &scheme,
-            EditorChoiceDropdownKind::SchemeFallback,
-            false,
-        )
-        .expect("scheme fallback is visible on Appearance");
+        let negative =
+            editor_choice_dropdown_model(&scheme, EditorChoiceDropdownKind::SchemeFallback, false)
+                .expect("scheme fallback is visible on Appearance");
         assert_eq!(negative.trigger_label, "First");
         assert_eq!(negative.selected_index, Some(0));
         scheme.scheme_options.clear();
-        let empty = editor_choice_dropdown_model(
-            &scheme,
-            EditorChoiceDropdownKind::SchemeFallback,
-            false,
-        )
-        .expect("scheme fallback still renders an empty disabled trigger");
+        let empty =
+            editor_choice_dropdown_model(&scheme, EditorChoiceDropdownKind::SchemeFallback, false)
+                .expect("scheme fallback still renders an empty disabled trigger");
         assert_eq!(
             empty.trigger_label,
             editor_tr("No color schemes are available.")

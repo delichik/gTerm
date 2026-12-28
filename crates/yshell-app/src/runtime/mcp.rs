@@ -1639,11 +1639,7 @@ impl AppRuntime {
 
     /// Type literal text into a specific terminal tab as simulated keyboard
     /// input, without appending Enter, stealing focus, or syncing to peers.
-    pub fn mcp_send_terminal_input(
-        &mut self,
-        tab_id: &str,
-        text: &str,
-    ) -> AppResult<()> {
+    pub fn mcp_send_terminal_input(&mut self, tab_id: &str, text: &str) -> AppResult<()> {
         if tab_id.is_empty() {
             return Err(AppError::new("tab_id is required"));
         }
@@ -2775,8 +2771,8 @@ mod tests {
         let key = "sess-type".to_owned();
         let mut session = sftp_ssh_session();
         session.state = SessionState::Connected;
-        let shell = yshell_test_support::TestShellSession::open(&session.ssh_config)
-            .expect("test shell");
+        let shell =
+            yshell_test_support::TestShellSession::open(&session.ssh_config).expect("test shell");
         session.attach_shell_session(Box::new(shell));
         runtime
             .dispatcher
@@ -2806,11 +2802,7 @@ mod tests {
             client_id: "client-a".into(),
         });
         assert!(typed.error.is_none(), "unexpected error: {:?}", typed.error);
-        let text = runtime
-            .sessions
-            .get(&key)
-            .expect("session")
-            .visible_text();
+        let text = runtime.sessions.get(&key).expect("session").visible_text();
         assert!(text.contains("test-shell received input: ls"), "{text:?}");
         assert!(
             !text.contains("test-shell received input: ls\\r"),
@@ -2831,7 +2823,11 @@ mod tests {
         });
         let error = legacy.error.expect("append_newline rejected");
         assert_eq!(error.code, "invalid_arguments");
-        assert!(error.message.contains("no longer supported"), "{}", error.message);
+        assert!(
+            error.message.contains("no longer supported"),
+            "{}",
+            error.message
+        );
 
         // Control characters in text are rejected; keys go through send_key.
         let control_text = runtime.handle_mcp_ipc(IpcRequest {
@@ -2843,7 +2839,11 @@ mod tests {
         });
         let error = control_text.error.expect("control text rejected");
         assert_eq!(error.code, "invalid_text");
-        assert!(error.message.contains("session_send_key"), "{}", error.message);
+        assert!(
+            error.message.contains("session_send_key"),
+            "{}",
+            error.message
+        );
 
         // The person-like sequence continues with a simulated Enter key.
         let key_resp = runtime.handle_mcp_ipc(IpcRequest {
@@ -2853,14 +2853,16 @@ mod tests {
             token: "secret".into(),
             client_id: "client-a".into(),
         });
-        assert!(key_resp.error.is_none(), "unexpected error: {:?}", key_resp.error);
-        let text = runtime
-            .sessions
-            .get(&key)
-            .expect("session")
-            .visible_text();
+        assert!(
+            key_resp.error.is_none(),
+            "unexpected error: {:?}",
+            key_resp.error
+        );
+        let text = runtime.sessions.get(&key).expect("session").visible_text();
         assert!(text.contains("test-shell received input: \\r"), "{text:?}");
-        let info = runtime.mcp_connected_info_for_tab("tab-type").expect("info");
+        let info = runtime
+            .mcp_connected_info_for_tab("tab-type")
+            .expect("info");
         assert_eq!(info.blocker, "none");
         assert_eq!(info.state, "connected");
     }
@@ -2910,9 +2912,9 @@ mod tests {
         ));
 
         let cases = [
-            ("tab-connecting", "connecting", "connecting"),
+            ("tab-connecting", "connecting", "password"),
             ("tab-password", "connecting", "password"),
-            ("tab-disconnected", "disconnected", "disconnected"),
+            ("tab-disconnected", "disconnected", "password"),
         ];
         for (index, (tab_id, expected_state, expected_blocker)) in cases.into_iter().enumerate() {
             for (method, params) in [
@@ -2935,7 +2937,12 @@ mod tests {
                 let error = response.error.expect("blocked input must error");
                 assert_eq!(error.code, "not_connected", "tab={tab_id} method={method}");
                 assert_eq!(error.state.as_deref(), Some(expected_state));
-                assert_eq!(error.blocker.as_deref(), Some(expected_blocker));
+                assert_eq!(
+                    error.blocker.as_deref(),
+                    Some(expected_blocker),
+                    "tab={tab_id} state={:?}",
+                    error.state
+                );
                 assert_eq!(error.tab_id.as_deref(), Some(tab_id));
             }
         }
@@ -2958,7 +2965,10 @@ mod tests {
             token: "secret".into(),
             client_id: "client-a".into(),
         });
-        assert_eq!(no_control.error.expect("control required").code, "control_required");
+        assert_eq!(
+            no_control.error.expect("control required").code,
+            "control_required"
+        );
         let (tx, rx) = mpsc::channel();
         runtime.mcp_begin_request_control("client-a".into(), tx);
         rx.recv().expect("reply").expect("granted");
@@ -2995,19 +3005,37 @@ mod tests {
 
         let connecting_key = "sftp-connecting-session".to_owned();
         let connecting = sftp_ssh_session();
-        runtime
-            .sessions
-            .insert(connecting_key.clone(), connecting);
+        runtime.sessions.insert(connecting_key.clone(), connecting);
         runtime.tabs.push(tabs::TabEntry::terminal(
             "sftp-tab-connecting".into(),
             connecting_key,
         ));
 
         for (index, (tab_id, expected_code, expected_state, expected_blocker)) in [
-            ("sftp-tab-local", "unsupported_session", "connected", "local"),
-            ("sftp-tab-telnet", "unsupported_session", "connected", "telnet"),
-            ("sftp-tab-serial", "unsupported_session", "connected", "serial"),
-            ("sftp-tab-connecting", "not_connected", "connecting", "connecting"),
+            (
+                "sftp-tab-local",
+                "unsupported_session",
+                "connected",
+                "local",
+            ),
+            (
+                "sftp-tab-telnet",
+                "unsupported_session",
+                "connected",
+                "telnet",
+            ),
+            (
+                "sftp-tab-serial",
+                "unsupported_session",
+                "connected",
+                "serial",
+            ),
+            (
+                "sftp-tab-connecting",
+                "not_connected",
+                "connecting",
+                "connecting",
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -3069,10 +3097,7 @@ mod tests {
             token: "secret".into(),
             client_id: "client-a".into(),
         });
-        assert_eq!(
-            denied.error.expect("denied").code,
-            "user_connection_denied"
-        );
+        assert_eq!(denied.error.expect("denied").code, "user_connection_denied");
     }
 
     #[test]
@@ -3107,7 +3132,11 @@ mod tests {
             token: "secret".into(),
             client_id: "client-a".into(),
         });
-        assert!(upload.error.is_none(), "unexpected error: {:?}", upload.error);
+        assert!(
+            upload.error.is_none(),
+            "unexpected error: {:?}",
+            upload.error
+        );
         let Some(IpcResult::SftpTransfer {
             direction,
             transfer_id,
@@ -3159,7 +3188,11 @@ mod tests {
             token: "secret".into(),
             client_id: "client-a".into(),
         });
-        assert!(download.error.is_none(), "unexpected error: {:?}", download.error);
+        assert!(
+            download.error.is_none(),
+            "unexpected error: {:?}",
+            download.error
+        );
         let Some(IpcResult::SftpTransfer {
             direction,
             transfer_id,

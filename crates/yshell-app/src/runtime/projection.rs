@@ -631,6 +631,7 @@ impl AppRuntime {
                 .clone(),
             settings_language_text: self.config_document.ui.language.clone(),
             settings_reduce_motion: self.config_document.ui.reduce_motion,
+            keymap_overrides: self.config_document.ui.keymap.clone(),
             settings_debug_logging_enabled: self.config_document.ui.debug_logging,
             settings_confirm_close_session: self.config_document.ui.confirm_close_session,
             settings_confirm_quit_app: self.config_document.ui.confirm_quit_app,
@@ -2524,6 +2525,10 @@ pub struct AppProjection {
     /// Settings open transition (and any GPUI built-in animation) becomes a
     /// single static frame.
     pub settings_reduce_motion: bool,
+    /// Keyboard shortcut overrides (`[ui.keymap]`): stable binding id ->
+    /// canonical chord string, or `""` for an explicitly cleared binding.
+    #[serde(default)]
+    pub keymap_overrides: std::collections::BTreeMap<String, String>,
     /// Whether process debug logs are written under `{config_dir}/logs`.
     pub settings_debug_logging_enabled: bool,
     /// Whether closing a session with an active connection asks for confirmation.

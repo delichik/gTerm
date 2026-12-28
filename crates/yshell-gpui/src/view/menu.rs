@@ -60,9 +60,9 @@ pub struct MenuItem {
     /// rendered; dynamic labels (built with [`MenuItem::dynamic`]) are already
     /// localized and shown verbatim.
     pub label: Cow<'static, str>,
-    /// Optional shortcut hint. Only shown for entries whose keyboard shortcut
-    /// is actually wired in this GPUI shell (currently none in these menus).
-    pub shortcut: Option<&'static str>,
+    /// Optional shortcut label derived from the keymap table (never a hand
+    /// written literal; see `MenuItem::shortcut_for`).
+    pub shortcut: Option<String>,
     pub enabled: bool,
     /// Check state for toggles; `None` for ordinary command items.
     pub checked: Option<bool>,
@@ -138,8 +138,10 @@ impl MenuItem {
         }
     }
 
-    fn shortcut(mut self, shortcut: &'static str) -> Self {
-        self.shortcut = Some(shortcut);
+    /// Attach the current label for `command_id` from the resolved keymap.
+    /// A command with no active binding (unset/cleared) shows no shortcut.
+    fn shortcut_for(mut self, state: &ShellState, command_id: &str) -> Self {
+        self.shortcut = state.keymap.primary_label(command_id);
         self
     }
 
@@ -316,6 +318,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(ShellAction::NewSession),
                 "Create a new saved session.",
             )
+            .shortcut_for(state, "session.new")
             .icon("plus"),
             MenuItem::new(
                 "Sessions...",
@@ -332,6 +335,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(ShellAction::NewWindow),
                 "Open a new gTerm window.",
             )
+            .shortcut_for(state, "window.new")
             .icon("plus"),
             // Stage E / E6: real local terminal tab through the Host's local
             // PTY pipeline (`open_local_terminal`); no Shell-side fake PTY.
@@ -341,7 +345,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(ShellAction::NewLocalTerminal),
                 "Open a local shell tab in this window.",
             )
-            .shortcut("Ctrl+Shift+T")
+            .shortcut_for(state, "terminal.new_local")
             .icon("terminal"),
             MenuItem::new(
                 "Save Active Session",
@@ -353,7 +357,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     "Open a session before saving it."
                 },
             )
-            .shortcut("Ctrl+S")
+            .shortcut_for(state, "session.save")
             .icon("file"),
             MenuItem::separator(),
             MenuItem::new(
@@ -362,9 +366,11 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(ShellAction::OpenSettings),
                 "Open Settings.",
             )
-            .shortcut("Ctrl+,")
+            .shortcut_for(state, "settings.open")
             .icon("settings"),
-            MenuItem::new("Quit", true, Some(ShellAction::Quit), "Quit gTerm.").icon("power"),
+            MenuItem::new("Quit", true, Some(ShellAction::Quit), "Quit gTerm.")
+                .shortcut_for(state, "app.quit")
+                .icon("power"),
         ],
         TopMenu::Edit => vec![
             MenuItem::new(
@@ -377,6 +383,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     "Select text in the terminal first."
                 },
             )
+            .shortcut_for(state, "terminal.copy")
             .icon("copy"),
             MenuItem::new(
                 "Paste",
@@ -388,6 +395,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     "Open a session first."
                 },
             )
+            .shortcut_for(state, "terminal.paste")
             .icon("paste"),
             MenuItem::new(
                 "Paste as Bracketed",
@@ -402,19 +410,22 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 } else {
                     "Open a session first."
                 },
-            ),
+            )
+            .shortcut_for(state, "terminal.paste_bracketed"),
             MenuItem::new(
                 "Select All",
                 flags.has_active_session,
                 Some(ShellAction::SelectAllTerminal),
                 "Select all text in the active terminal.",
-            ),
+            )
+            .shortcut_for(state, "terminal.select_all"),
             MenuItem::new(
                 "Clear Terminal",
                 flags.has_active_session,
                 Some(ShellAction::ClearTerminal),
                 "Clear the visible terminal screen.",
             )
+            .shortcut_for(state, "terminal.clear_screen")
             .icon("clear"),
             MenuItem::new(
                 "Clear Scrollback",
@@ -426,6 +437,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     "Scrollback is empty."
                 },
             )
+            .shortcut_for(state, "terminal.clear_scrollback")
             .icon("trash"),
             MenuItem::separator(),
             MenuItem::new(
@@ -434,7 +446,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(ShellAction::OpenFind),
                 "Find text in the active terminal.",
             )
-            .shortcut("Ctrl+F")
+            .shortcut_for(state, "find.open")
             .icon("search"),
         ],
         TopMenu::Session => {
@@ -446,6 +458,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     Some(ShellAction::OpenSessionsManager),
                     "Open the Sessions Manager.",
                 )
+                .shortcut_for(state, "sessions_manager.open")
                 .icon("session-server"),
                 MenuItem::new(
                     "Connect",
@@ -468,6 +481,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                         ConnectionToolbarAction::Disconnect.disabled_reason(state)
                     },
                 )
+                .shortcut_for(state, "session.disconnect")
                 .icon("close"),
                 MenuItem::new(
                     "Reconnect",
@@ -479,7 +493,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                         ConnectionToolbarAction::Reconnect.disabled_reason(state)
                     },
                 )
-                .shortcut("F5")
+                .shortcut_for(state, "session.reconnect")
                 .icon("refresh"),
                 MenuItem::separator(),
                 MenuItem::new(
@@ -490,6 +504,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                         .map(|tab_id| ShellAction::DuplicateActiveTab { tab_id }),
                     "Duplicate the active session into a new tab.",
                 )
+                .shortcut_for(state, "tab.duplicate")
                 .icon("copy"),
                 MenuItem::new(
                     "Edit Session...",
@@ -501,6 +516,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                         "Select a saved session first."
                     },
                 )
+                .shortcut_for(state, "saved.edit")
                 .icon("edit"),
                 MenuItem::separator(),
                 MenuItem::check(
@@ -508,7 +524,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     state.panel_active(DockPanel::Tunnels),
                     ShellAction::TogglePanel(DockPanel::Tunnels),
                     "Show or hide the Tunnels panel.",
-                ),
+                )
+                .shortcut_for(state, "panel.tunnels.toggle"),
             ]
             .into_iter()
             .chain(sync_input_menu_items(state))
@@ -521,30 +538,32 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 ShellAction::TogglePanel(DockPanel::Sessions),
                 "Show or hide the Sessions panel.",
             )
-            .shortcut("Ctrl+B"),
+            .shortcut_for(state, "panel.sessions.toggle"),
             MenuItem::check(
                 "Tunnels",
                 state.panel_active(DockPanel::Tunnels),
                 ShellAction::TogglePanel(DockPanel::Tunnels),
                 "Show or hide the Tunnels panel.",
-            ),
+            )
+            .shortcut_for(state, "panel.tunnels.toggle"),
             // D40: both are real dock panels (bottom-left SFTP / bottom-right
             // Transfers). Their check state follows the Host-reported active
             // state, and the wired Ctrl+Shift+S chord toggles the SFTP dock
-            // (see `shortcut_action`, mirroring Slint's `shortcut-open-sftp`).
+            // (derived from the keymap's `panel.sftp.toggle` App binding).
             MenuItem::check(
                 "File Transfer (SFTP)",
                 state.panel_active(DockPanel::Sftp),
                 ShellAction::TogglePanel(DockPanel::Sftp),
                 "Show or hide the SFTP file transfer panel.",
             )
-            .shortcut("Ctrl+Shift+S"),
+            .shortcut_for(state, "panel.sftp.toggle"),
             MenuItem::check(
                 "Transfers",
                 state.panel_active(DockPanel::Transfers),
                 ShellAction::TogglePanel(DockPanel::Transfers),
                 "Transfer queue with pause/resume/retry.",
-            ),
+            )
+            .shortcut_for(state, "panel.transfers.toggle"),
             // Stage D / S6: Quick Commands was reachable only from the dock
             // stripe / panel menu; this checkable View entry routes through the
             // same Host `toggle_panel_visible(["quick_commands"])` call and
@@ -554,7 +573,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 state.panel_active(DockPanel::QuickCommands),
                 ShellAction::TogglePanel(DockPanel::QuickCommands),
                 quick_commands_panel_hint(),
-            ),
+            )
+            .shortcut_for(state, "panel.quick_commands.toggle"),
             MenuItem::separator(),
             {
                 // Real split entries: enablement comes from the Host
@@ -573,6 +593,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     split_enabled.then(|| split_workspace_action("right")),
                     hint,
                 )
+                .shortcut_for(state, "view.split_right")
             },
             {
                 let split_enabled = state.split.can_split_for_menu(flags.tab_menu_split_enabled);
@@ -587,6 +608,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     split_enabled.then(|| split_workspace_action("down")),
                     hint,
                 )
+                .shortcut_for(state, "view.split_down")
             },
             {
                 let close_enabled = state
@@ -603,6 +625,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     close_enabled.then(|| close_split_pane_action(state.split.focused_pane_id())),
                     hint,
                 )
+                .shortcut_for(state, "view.close_pane")
                 .icon("close")
             },
             MenuItem::separator(),
@@ -612,13 +635,14 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(ShellAction::ToggleFullScreen),
                 "Toggle the window's full-screen state.",
             )
-            .shortcut("F11"),
+            .shortcut_for(state, "view.toggle_fullscreen"),
             MenuItem::check(
                 "Focus Mode",
                 state.focus_mode,
                 ShellAction::ToggleFocusMode,
                 "Hide tool docks while keeping the workspace and status bar.",
-            ),
+            )
+            .shortcut_for(state, "view.focus_mode"),
         ],
         TopMenu::Tools => vec![
             MenuItem::new(
@@ -627,6 +651,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(super::host_keys_dialog::open_known_hosts_manager_action()),
                 "Manage saved host keys, grouped by host:port.",
             )
+            .shortcut_for(state, "tools.known_hosts.open")
             .icon("shield"),
             MenuItem::new(
                 "Private Keys...",
@@ -634,6 +659,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(super::private_keys_dialog::open_private_keys_manager_action()),
                 "Generate, import, export, deploy, remove or test keys; set passphrases.",
             )
+            .shortcut_for(state, "tools.private_keys.open")
             .icon("shield"),
             MenuItem::new(
                 "Proxies...",
@@ -641,6 +667,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(super::proxies_dialog::open_proxies_manager_action()),
                 "Manage proxy profiles: create, edit, duplicate, test and remove.",
             )
+            .shortcut_for(state, "tools.proxies.open")
             .icon("session-proxy"),
             MenuItem::new(
                 "Terminal Styles...",
@@ -648,6 +675,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(super::theme_manager_dialog::theme_manager_open_action()),
                 "Manage terminal styles: preview, set default, clone, edit and delete.",
             )
+            .shortcut_for(state, "tools.terminal_styles.open")
             .icon("edit"),
             MenuItem::new(
                 "Logging...",
@@ -655,12 +683,25 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(ShellAction::OpenLogging),
                 "Open the session logging dialog.",
             )
+            .shortcut_for(state, "tools.logging.open")
             .icon("file"),
+            MenuItem::new(
+                "Keyboard Shortcuts...",
+                true,
+                Some(ShellAction::OpenShortcuts),
+                "View and change keyboard shortcuts.",
+            )
+            .shortcut_for(state, "tools.shortcuts.open")
+            .icon("info"),
         ],
-        TopMenu::Help => vec![
-            MenuItem::new("About gTerm", true, Some(ShellAction::About), "About gTerm.")
-                .icon("info"),
-        ],
+        TopMenu::Help => vec![MenuItem::new(
+            "About gTerm",
+            true,
+            Some(ShellAction::About),
+            "About gTerm.",
+        )
+        .shortcut_for(state, "help.about.open")
+        .icon("info")],
     }
 }
 
@@ -686,6 +727,7 @@ pub fn build_tab_context_menu(tab_id: &str, state: &ShellState) -> Vec<MenuItem>
             Some(ShellAction::CloseTab { tab_id: it.clone() }),
             "Close this tab.",
         )
+        .shortcut_for(state, "tab.close")
         .icon("close"),
         MenuItem::new(
             "Close Others",
@@ -774,6 +816,7 @@ pub fn build_tab_context_menu(tab_id: &str, state: &ShellState) -> Vec<MenuItem>
             Some(ShellAction::DuplicateActiveTab { tab_id: it.clone() }),
             "Duplicate this tab into a new tab.",
         )
+        .shortcut_for(state, "tab.duplicate")
         .icon("copy"),
     );
     items.push(
@@ -840,9 +883,8 @@ pub fn build_tab_context_menu(tab_id: &str, state: &ShellState) -> Vec<MenuItem>
             MenuItem::new(
                 "Close Current Pane",
                 close_enabled,
-                close_enabled.then(|| {
-                    close_split_pane_action(state.split.close_pane_for_tab(tab_id))
-                }),
+                close_enabled
+                    .then(|| close_split_pane_action(state.split.close_pane_for_tab(tab_id))),
                 hint,
             )
             .icon("close"),
@@ -945,6 +987,7 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
                 "Select text in the terminal first."
             },
         )
+        .shortcut_for(state, "terminal.copy")
         .icon("copy"),
         MenuItem::new(
             "Paste",
@@ -956,6 +999,7 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
                 "Open a session first."
             },
         )
+        .shortcut_for(state, "terminal.paste")
         .icon("paste"),
         MenuItem::new(
             "Copy Current Line",
@@ -995,6 +1039,7 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
                 "Connect the terminal first."
             },
         )
+        .shortcut_for(state, "terminal.paste_bracketed")
         .icon("paste"),
         MenuItem::separator(),
         MenuItem::new(
@@ -1002,7 +1047,8 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             flags.has_active_session,
             Some(ShellAction::SelectAllTerminal),
             "Select all terminal text.",
-        ),
+        )
+        .shortcut_for(state, "terminal.select_all"),
         MenuItem::new(
             "Select Screen",
             flags.has_active_session,
@@ -1022,6 +1068,7 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             Some(ShellAction::ClearTerminal),
             "Clear the visible terminal screen.",
         )
+        .shortcut_for(state, "terminal.clear_screen")
         .icon("clear"),
         MenuItem::new(
             "Clear Scrollback",
@@ -1033,6 +1080,7 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
                 "Scrollback is empty."
             },
         )
+        .shortcut_for(state, "terminal.clear_scrollback")
         .icon("trash"),
         MenuItem::separator(),
         MenuItem::new(
@@ -1041,6 +1089,7 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             Some(ShellAction::OpenFind),
             "Find text in the active terminal.",
         )
+        .shortcut_for(state, "find.open")
         .icon("search"),
         MenuItem::new(
             "Start Logging",
@@ -1081,7 +1130,7 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
         let can_open = flags.active_tab_can_switch_to_sftp || sftp_active;
         MenuItem {
             label: Cow::Borrowed("Transfer Files"),
-            shortcut: Some("Ctrl+Shift+S"),
+            shortcut: state.keymap.primary_label("panel.sftp.toggle"),
             enabled: can_open,
             checked: Some(sftp_active),
             icon: None,
@@ -1120,7 +1169,7 @@ pub fn build_terminal_context_menu_with_link(
                 }),
                 "Open this link in the system browser.",
             )
-            .shortcut("Ctrl+Shift+O")
+            .shortcut_for(state, "link.open")
             .icon("link"),
         );
         items.insert(1, MenuItem::separator());
@@ -1572,54 +1621,13 @@ pub fn build_quick_connect_choice_menu(field_id: &str, state: &ShellState) -> Ve
         .collect()
 }
 
-/// Keyboard shortcuts that are actually wired in the GPUI shell. Only the
-/// subset shown in the menu `shortcut` column is handled here; no fake hints.
-/// `key` is GPUI's `Keystroke::key` (lower-case for letters in practice, but
-/// matched case-insensitively), modifiers are the raw booleans.
-#[must_use]
-pub fn shortcut_action(
-    key: &str,
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
-    platform: bool,
-    state: &ShellState,
-) -> Option<ShellAction> {
-    let plain_ctrl = ctrl && !shift && !alt && !platform;
-    let ctrl_shift = ctrl && shift && !alt && !platform;
-    let no_modifiers = !ctrl && !shift && !alt && !platform;
-    let key = key.to_ascii_lowercase();
-    match key.as_str() {
-        // Stage E / E6: File > New Local Terminal — the Host spawns the
-        // platform default shell through `open_local_terminal`.
-        "t" if ctrl_shift => Some(ShellAction::NewLocalTerminal),
-        // Slint's `shortcut-open-sftp` ("Ctrl+Shift+S"): toggle the D40 SFTP
-        // dock panel (View > File Transfer (SFTP) shows the same chord).
-        "s" if ctrl_shift => Some(ShellAction::TogglePanel(DockPanel::Sftp)),
-        "s" if plain_ctrl && state.flags.has_active_session => Some(ShellAction::SaveActiveSession),
-        "," | "comma" if plain_ctrl => Some(ShellAction::OpenSettings),
-        "b" if plain_ctrl => Some(ShellAction::TogglePanel(DockPanel::Sessions)),
-        "f" if plain_ctrl => Some(ShellAction::OpenFind),
-        // B6 keyboard access to the tab strip: Ctrl+Tab cycles forward,
-        // Ctrl+Shift+Tab backward through the projected tab order (wrapping)
-        // via the real Host-backed `SelectTab` action. No optimistic state.
-        "tab" if plain_ctrl => cycle_tab_action(state, 1),
-        "tab" if ctrl_shift => cycle_tab_action(state, -1),
-        "f5" if no_modifiers && state.connection_toolbar.reconnect_enabled => {
-            Some(ShellAction::ReconnectActiveSession)
-        }
-        "f11" if no_modifiers => Some(ShellAction::ToggleFullScreen),
-        _ => None,
-    }
-}
-
 /// Next/previous tab selection for Ctrl+Tab / Ctrl+Shift+Tab.
 ///
 /// `delta` is `+1` (forward) or `-1` (backward); the order is the Host's
 /// projected `tabs` order and wraps at both ends. With fewer than two tabs
 /// there is nothing to cycle, so the chord is not claimed (returns `None`) and
 /// keeps its previous fall-through behaviour.
-fn cycle_tab_action(state: &ShellState, delta: isize) -> Option<ShellAction> {
+pub(crate) fn cycle_tab_action(state: &ShellState, delta: isize) -> Option<ShellAction> {
     if state.tabs.len() < 2 {
         return None;
     }
@@ -1768,7 +1776,7 @@ mod tests {
         assert!(sftp.enabled);
         assert_eq!(sftp.checked, Some(state.panel_active(DockPanel::Sftp)));
         assert_eq!(sftp.action, Some(ShellAction::TogglePanel(DockPanel::Sftp)));
-        assert_eq!(sftp.shortcut, Some("Ctrl+Shift+S"));
+        assert_eq!(sftp.shortcut.as_deref(), Some("Ctrl+Alt+F"));
         let transfers = find("Transfers");
         assert!(transfers.enabled);
         assert_eq!(
@@ -2040,7 +2048,7 @@ mod tests {
         assert!(!tf.enabled);
         assert!(tf.action.is_none());
         assert_eq!(tf.checked, Some(false));
-        assert_eq!(tf.shortcut, Some("Ctrl+Shift+S"));
+        assert_eq!(tf.shortcut.as_deref(), Some("Ctrl+Alt+F"));
         assert_eq!(
             tf.hint,
             "Connect an SSH terminal before transferring files."
@@ -2078,69 +2086,6 @@ mod tests {
         assert!(tf.enabled);
         assert_eq!(tf.checked, Some(true));
         assert_eq!(tf.action, Some(ShellAction::TogglePanel(DockPanel::Sftp)));
-    }
-
-    #[test]
-    fn wired_shortcuts_only_fire_when_enabled_and_unmodified() {
-        let mut state = state_with_tabs();
-        // Ctrl+O no longer opens Quick Connect; New Connection is toolbar-only.
-        assert_eq!(
-            shortcut_action("o", true, false, false, false, &state),
-            None
-        );
-        assert_eq!(
-            shortcut_action(",", true, false, false, false, &state),
-            Some(ShellAction::OpenSettings)
-        );
-        assert_eq!(
-            shortcut_action("b", true, false, false, false, &state),
-            Some(ShellAction::TogglePanel(DockPanel::Sessions))
-        );
-        assert_eq!(
-            shortcut_action("f11", false, false, false, false, &state),
-            Some(ShellAction::ToggleFullScreen)
-        );
-        // Save/F5 need an active session; alpha is connected so F5 is disabled.
-        assert_eq!(
-            shortcut_action("s", true, false, false, false, &state),
-            None
-        );
-        state.flags.has_active_session = true;
-        state.flags.active_session_connected = true;
-        assert_eq!(
-            shortcut_action("s", true, false, false, false, &state),
-            Some(ShellAction::SaveActiveSession)
-        );
-        assert_eq!(
-            shortcut_action("f5", false, false, false, false, &state),
-            None
-        );
-        // F5 follows the Host toolbar reconnect flag, not the old connected
-        // snapshot (a local shell may still report active_session_connected).
-        state.flags.active_session_connected = false;
-        state.connection_toolbar.reconnect_enabled = true;
-        assert_eq!(
-            shortcut_action("f5", false, false, false, false, &state),
-            Some(ShellAction::ReconnectActiveSession)
-        );
-        // Ctrl+Shift+S toggles the D40 SFTP dock panel regardless of session
-        // state (mirrors Slint's `shortcut-open-sftp`); Ctrl+Shift+Alt+S is not
-        // ours.
-        assert_eq!(
-            shortcut_action("s", true, true, false, false, &state),
-            Some(ShellAction::TogglePanel(DockPanel::Sftp))
-        );
-        assert_eq!(shortcut_action("s", true, true, true, false, &state), None);
-        // Modified chords are not ours; the terminal/global key handling sees them.
-        assert_eq!(shortcut_action("o", true, true, false, false, &state), None);
-        assert_eq!(
-            shortcut_action("f11", false, false, true, false, &state),
-            None
-        );
-        assert_eq!(
-            shortcut_action("o", false, false, false, false, &state),
-            None
-        );
     }
 
     #[test]
@@ -2941,18 +2886,16 @@ mod tests {
     #[test]
     fn ctrl_tab_cycles_through_the_projected_tab_order_and_wraps() {
         let state = state_with_tabs();
-        let next = |key: &str, ctrl_shift: bool, state: &ShellState| {
-            shortcut_action(key, true, ctrl_shift, false, false, state)
-        };
+        let next = |delta: isize, state: &ShellState| cycle_tab_action(state, delta);
         // Forward: alpha (active) -> beta; Shift backward: alpha -> gamma.
         assert_eq!(
-            next("tab", false, &state),
+            next(1, &state),
             Some(ShellAction::SelectTab {
                 tab_id: "tab-b".to_owned()
             })
         );
         assert_eq!(
-            next("tab", true, &state),
+            next(-1, &state),
             Some(ShellAction::SelectTab {
                 tab_id: "tab-c".to_owned()
             })
@@ -2961,7 +2904,7 @@ mod tests {
         let mut last = state.clone();
         last.active_tab = Some("tab-c".to_owned());
         assert_eq!(
-            next("tab", false, &last),
+            next(1, &last),
             Some(ShellAction::SelectTab {
                 tab_id: "tab-a".to_owned()
             })
@@ -2970,43 +2913,110 @@ mod tests {
         let mut none = state.clone();
         none.active_tab = None;
         assert_eq!(
-            next("tab", false, &none),
+            next(1, &none),
             Some(ShellAction::SelectTab {
                 tab_id: "tab-a".to_owned()
             })
         );
         assert_eq!(
-            next("tab", true, &none),
+            next(-1, &none),
             Some(ShellAction::SelectTab {
                 tab_id: "tab-c".to_owned()
             })
         );
-        // Modifier guards: Alt/Shift/Windows variants and plain Tab are not
-        // this shortcut; plain Ctrl+Tab with a single tab is left unclaimed.
-        assert_eq!(
-            shortcut_action("tab", true, false, true, false, &state),
-            None
-        );
-        assert_eq!(
-            shortcut_action("tab", true, false, false, true, &state),
-            None
-        );
-        assert_eq!(
-            shortcut_action("tab", false, false, false, false, &state),
-            None
-        );
         let mut single = state_with_tabs();
         single.tabs.truncate(1);
         single.active_tab = Some("tab-a".to_owned());
-        assert_eq!(
-            shortcut_action("tab", true, false, false, false, &single),
-            None
-        );
+        assert_eq!(next(1, &single), None);
         // No tab-related actions were invented: cycling only selects.
         assert!(matches!(
-            next("tab", false, &state),
+            next(1, &state),
             Some(ShellAction::SelectTab { .. })
         ));
+    }
+
+    #[test]
+    fn menu_shortcuts_are_derived_from_keymap_and_overrides() {
+        use crate::view::shortcuts::{KeyChord, ResolvedKeymap};
+        use std::collections::BTreeMap;
+
+        let shortcut = |items: &[MenuItem], label: &str| {
+            items
+                .iter()
+                .find(|item| item.label == label)
+                .and_then(|item| item.shortcut.clone())
+        };
+        let mut state = state_with_tabs();
+        let file = build_top_menu(TopMenu::File, &state);
+        assert_eq!(shortcut(&file, "New Session...").as_deref(), Some("Alt+N"));
+        assert_eq!(
+            shortcut(&file, "New Local Terminal").as_deref(),
+            Some("Ctrl+Alt+T")
+        );
+        assert_eq!(
+            shortcut(&file, "Save Active Session").as_deref(),
+            Some("Ctrl+Shift+S"),
+            "the App-scope label wins over the non-terminal Ctrl+S alias"
+        );
+        assert_eq!(shortcut(&file, "Settings...").as_deref(), Some("Ctrl+,"));
+        assert_eq!(shortcut(&file, "Quit").as_deref(), Some("Ctrl+Q"));
+
+        let edit = build_top_menu(TopMenu::Edit, &state);
+        assert_eq!(shortcut(&edit, "Copy").as_deref(), Some("Ctrl+Insert"));
+        assert_eq!(shortcut(&edit, "Paste").as_deref(), Some("Shift+Insert"));
+        assert_eq!(shortcut(&edit, "Find...").as_deref(), Some("Ctrl+Shift+F"));
+        let term = build_terminal_context_menu(&state);
+        assert_eq!(
+            shortcut(&term, "Copy").as_deref(),
+            Some("Ctrl+Insert"),
+            "terminal context menu derives from the Terminal-scope binding"
+        );
+        let view = build_top_menu(TopMenu::View, &state);
+        assert_eq!(
+            shortcut(&view, "File Transfer (SFTP)").as_deref(),
+            Some("Ctrl+Alt+F")
+        );
+        assert_eq!(shortcut(&view, "Full Screen").as_deref(), Some("Alt+Enter"));
+        let tools = build_top_menu(TopMenu::Tools, &state);
+        assert_eq!(shortcut(&tools, "Keyboard Shortcuts..."), None);
+        let shortcuts_row = tools
+            .iter()
+            .find(|item| item.label == "Keyboard Shortcuts...")
+            .expect("Tools has the Keyboard Shortcuts entry");
+        assert!(shortcuts_row.enabled);
+        assert_eq!(shortcuts_row.action, Some(ShellAction::OpenShortcuts));
+
+        // Custom chord + explicit clear come from the resolved keymap. A
+        // cleared command shows no shortcut at all (no stale literal).
+        let mut overrides = BTreeMap::new();
+        overrides.insert("find.open@app".to_owned(), "ctrl-alt-f".to_owned());
+        overrides.insert("find.open@window".to_owned(), String::new());
+        overrides.insert("session.reconnect@app".to_owned(), String::new());
+        state.keymap = ResolvedKeymap::from_overrides(&overrides);
+        let edit = build_top_menu(TopMenu::Edit, &state);
+        assert_eq!(shortcut(&edit, "Find...").as_deref(), Some("Ctrl+Alt+F"));
+        let session = build_top_menu(TopMenu::Session, &state);
+        assert_eq!(shortcut(&session, "Reconnect"), None);
+        // The cleared Find command no longer owns Ctrl+F in the Window scope.
+        assert!(state
+            .keymap
+            .lookup(
+                crate::view::shortcuts::ShortcutScope::Window,
+                &KeyChord::parse("ctrl-f").unwrap()
+            )
+            .is_none());
+        // A user-assigned command without a default now appears in its menu.
+        let mut assigned = BTreeMap::new();
+        assigned.insert(
+            "view.focus_mode@app".to_owned(),
+            "ctrl-alt-shift-m".to_owned(),
+        );
+        state.keymap = ResolvedKeymap::from_overrides(&assigned);
+        let view = build_top_menu(TopMenu::View, &state);
+        assert_eq!(
+            shortcut(&view, "Focus Mode").as_deref(),
+            Some("Ctrl+Shift+Alt+M")
+        );
     }
 
     /// Build a `ShellState` with a real Host-shaped two-pane split: tab-a in
@@ -3407,7 +3417,7 @@ mod tests {
         assert!(!items[0].separator);
         // Keyboard open shortcut hint (wired in `ShellView::on_key_down`:
         // Ctrl/Cmd+Shift+O opens the hovered / right-clicked / only visible link).
-        assert_eq!(items[0].shortcut, Some("Ctrl+Shift+O"));
+        assert_eq!(items[0].shortcut.as_deref(), Some("Ctrl+Shift+O"));
         assert_eq!(
             items[0].action,
             Some(ShellAction::OpenTerminalLink {

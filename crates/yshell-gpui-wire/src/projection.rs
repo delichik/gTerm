@@ -2482,6 +2482,11 @@ pub struct ShellProjection {
     /// `settings_reduce_motion`: persisted `[ui] reduce_motion` preference
     /// (Host `set_reduce_motion([bool])`; false / absent means motion allowed).
     pub settings_reduce_motion: bool,
+    /// `keymap_overrides`: keyboard shortcut user overrides copied from Host
+    /// `[ui.keymap]` (stable binding id -> canonical chord string, or `""` for
+    /// an explicit clear). Missing field/empty map = built-in defaults.
+    #[serde(default)]
+    pub keymap_overrides: std::collections::BTreeMap<String, String>,
 
     // Settings → Terminal interaction / scrollback.
     /// `settings_terminal_middle_click_index`: `0` paste / `1` do nothing.
@@ -3406,6 +3411,7 @@ impl Default for ShellProjection {
             settings_appearance_preview: Default::default(),
             settings_appearance_preview_background: Default::default(),
             settings_reduce_motion: Default::default(),
+            keymap_overrides: Default::default(),
             settings_terminal_middle_click_index: Default::default(),
             settings_terminal_right_click_index: Default::default(),
             settings_terminal_multi_line_paste_index: Default::default(),

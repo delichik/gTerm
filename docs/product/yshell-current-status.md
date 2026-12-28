@@ -296,6 +296,18 @@ gTerm 是原生 SSH / 终端 / SFTP / 隧道桌面客户端；**Host 是权威**
 - **卸载（已核对工作树 `packaging/windows/gterm.wxs`、`xtask/src/installers.rs`；未构建 MSI、未运行卸载、未实机）**：Windows MSI 交互式卸载保留 Maintenance 流程，选择 Remove 进入 `GTermUninstallDlg`：复选框“Keep my settings and session data”默认勾选，显示默认数据目录 `[PersonalFolder]gTerm`（标准 `%USERPROFILE%\Documents\gTerm`）并说明 `--config-dir` 自定义目录不删；结果默认保留设置与会话数据。应用和功能/`msiexec /x` 直接预选 `REMOVE=ALL` 时通过 `InstallUISequence` 在 ProgressDlg 前显示同一询问页并设置 Remove 模式（Back 禁用）；非预选 Remove 仍走 MaintenanceWelcome → MaintenanceTypeDlg → 询问页。只有清空复选框（`GTERM_DELETE_USER_DATA=1`）且真正完整卸载（`REMOVE=ALL` 且非升级替换 `UPGRADINGPRODUCTCODE`）才用 `util:RemoveFolderEx` 删除该默认数据目录；**升级不清理**；其它 Windows 账号数据不删；`/qn` 不弹窗、默认保留，自动化须显式 `GTERM_DELETE_USER_DATA=1`。边界：提升安装上下文解析 `PersonalFolder`，Documents 被重定向（如 OneDrive）或换管理员账号卸载时可能与字面路径不同、遗留数据；只有 Windows MSI 有该交互/清理，deb/rpm、DMG、portable 没有该询问，按常规卸载并保留用户数据。不写成已实测卸载通过。
 - **未验证/边界**：本轮已运行 cargo check --offline --workspace --all-targets 与 cargo build --offline --workspace 并通过，未运行测试或 cargo fmt；上述改动（含新增单测）均未执行、未实机/未截图/未验收、未重建发布物。待验证包括真实滚轮/触控板/DPI 行高折算与即时跟手、Settings 数字框与下拉的渲染/键盘/翻转/保存、Session Editor 下拉/鼠标拖选/提示精简、菜单前导槽与工具条 Top-only 隐藏线/角按钮固定底部、MCP 18 工具/无 `session_run`/不回车/连接中拒绝且无部分发送/SSH-only SFTP/覆盖策略/权限/队列真实状态/边界文案、MSI 交互式保留与清除/取消/升级不清理/`/qn`/自定义目录/重定向 Documents。未验证前不写成已实现/已交付/已验证。
 
+### 2.19 2026-12-28/29 快捷键系统重设计（Xshell 8 默认键位；代码已落地；静态门禁/编译/测试通过；未实机/未截图/未验收）
+
+> 状态：按 [`docs/design/shortcuts.md`](../design/shortcuts.md) 完成代码；`cargo xtask check` PASS（fmt + clippy -D warnings）、`cargo xtask test` 全绿（GPUI 1165/0/1、`yshell-app --lib` 712/0/0、wire 51+5/0、gpui-host/config 相关测试通过）；已 `cargo build` GPUI 与 Host bins。**未实机、未截图、未验收、未重建发布物**；不写成已交付。历史 §3/§16/§25 中旧快捷键默认值与 `Ctrl+Q` 拦截描述以本节及 shortcuts.md 为准。
+
+- **模型**：新增 `crates/yshell-gpui/src/view/shortcuts.rs`：`ShortcutScope`（App/Window/Terminal/Dock）、`KeyChord` 解析/规范化/显示/终端安全判定、`CommandSpec`/`BindingSpec` 表（Xshell 8 默认 + gTerm 补充 + 无默认可分配槽）、继承默认/自定义/已清除三态、同范围冲突、主标签派生。单测覆盖默认表、清除、冲突、终端优先与录制规则。
+- **Xshell 8 默认（详见 shortcuts.md §3）**：Alt+1~9 切标签、Ctrl+Tab/Ctrl+Shift+Tab、Shift+Alt+N 新标签、Ctrl+Shift+F4 关标签、Shift+Alt+T 复制标签、Alt+N 新建会话、Ctrl+Shift+S（+终端外 Ctrl+S）保存、Ctrl+Shift+R 重连、Alt+C/Ctrl+Alt+] 断开、Ctrl+Alt+N 新窗口、Alt+Enter 全屏、Ctrl+Alt+T 本地终端、Ctrl+Alt+F SFTP、Alt+M 聚焦会话面板、Ctrl+Insert/Shift+Insert 终端复制/粘贴、Ctrl+Shift+A/B/L 清屏/清除回滚、六组 Shift 滚动；Xshell 有而 gTerm 当前无对应功能（字号缩放/Break/布局/快捷命令槽/Compose/地址栏等）不绑定；Xshell 全局热键不复制。
+- **路由与显示**：`ShellView::on_key_down` 接入单一键位路由（终端聚焦：Terminal→terminal-safe App→终端编码；Dock：Dock→App→Window；chrome：App→Window）；移除 `menu::shortcut_action`、GPUI `ctrl-q` `KeyBinding` 与 `intercept_keystrokes` 补丁，`Ctrl+Q` 改为 `app.quit` 命令（模态/弹层先消费；Quick Connect/Dock 沿用放行；工具窗不执行主窗命令）；F10/F6/Shift+F6/Alt 顶菜单访问/Alt 单击手势由键位表驱动；AltGr/死键先于快捷键。`terminal_input` 旧剪贴板分支在 GPUI 产品中关闭，终端复制/粘贴/滚动由 Terminal scope 绑定派发。`MenuItem.shortcut` 改为 `Option<String>`，由 `state.keymap.primary_label(command)` 派生并同步菜单栏 aria/tooltip；新增 Tools → Keyboard Shortcuts…（`ShellAction::OpenShortcuts`）。
+- **持久化/投影**：`[ui.keymap]` 覆盖表（绑定 ID → 规范化 chord，`""` 为显式清除）；Host `set_keymap_binding` / `reset_keymap_binding` / `reset_keymap_bindings`；`AppProjection.keymap_overrides` → `ShellProjection.keymap_overrides` → `ShellState.keymap`；Host runtime/schema/wire 合同测试新增。
+- **快捷键工具窗**：新增原生无模式 `ToolWindowKind::Shortcuts`（20 个工具窗；`gTerm - Keyboard Shortcuts`，880×600 固定尺寸/native titlebar/full-bleed）；`view/shortcuts_window.rs` 完成搜索、范围筛选、↑↓/Home/End/PageUp/PageDown、Tab 焦点循环、录制（Esc 取消、冲突先确认替换）、清除、单条/全部恢复默认（全部内联确认）、aria；Settings General 新增 “Keyboard Shortcuts / Open” 入口（`SettingsEdit::OpenShortcuts`）。复用共享单行 `text_edit` 编辑搜索框。
+- **顺带修正的既有测试/小缺陷**：Settings 数字/MCP 焦点切换时同步旧焦点标志（修复 2 个偏差断言）；Session Editor loaded 提示断言与 MCP blocked 状态/blocker 断言按现行文案/语义对齐；`cargo fmt --all` 重新规范了若干 D68 工作树文件的既有格式。
+- **边界**：未做真实窗口/截图/验收；快捷键工具窗、录制、Settings 入口和状态栏/终端交互未实机验证；工具窗只提供纯状态/结构单测，无 GPU 渲染测试；没有真实 E2E 输入或独立 verifier 复测。
+
 ## 3. Stage E 后历史缺口与 Stage F 剩余（**以 §2.6/§2.7 为当前状态**）
 
 > **Stage F 更新（2026-12-24）**：下面紧接着的表是 Stage E 时点的缺口清单，保留历史；Stage F 已补/改变的项目以 §2.6 为准。Stage F 后仍未完成/剩余（不夸大；Q9 已 identity-2 完成；A1 已 identity-3 完成含 Settings）：
@@ -389,6 +401,7 @@ gTerm 是原生 SSH / 终端 / SFTP / 隧道桌面客户端；**Host 是权威**
 
 | # | 决策 |
 |---|---|
+| **D74（最新）** | **快捷键系统重设计（2026-12-28/29，用户决定；代码已落地；静态门禁/编译/自动测试通过；未实机/未截图/未验收）**：模型/优先级/Xshell 8 默认/清除与改键/快捷键工具窗见 [`docs/design/shortcuts.md`](../design/shortcuts.md)；全部快捷键只在当前获得焦点的 gTerm 窗口内生效（无系统热键/键盘钩子）；终端优先（普通 Ctrl+字母 不抢终端；Ctrl+Insert/Shift+Insert 为 Xshell 8 终端复制/粘贴；Ctrl+C 始终 ^C）；`Ctrl+Q` 由主窗键位路由派发；`[ui.keymap]` 用户覆盖（缺省=默认、空串=显式清除）由 Host 落盘并投影；Tools 与 Settings 入口打开原生无模式“gTerm - Keyboard Shortcuts”工具窗（搜索/录制/清除/冲突替换/恢复默认）。详见 §2.19；旧默认值与 Ctrl+Q 拦截实现作废，用户可用工具窗自行加回非默认键位。 |
 | D1–D3 | D50：当前版本只发布/启动 GPUI `gterm-ui-gpui`，Slint `gterm-ui` 已移出编译/发布/启动链（源码暂留）；MSRV 1.92；发布路径不用系统 `ssh`/`sftp`/Fake 后端；不自行造 OS 拖放平台层 |
 | D4 | 文件对话框用 rfd/原生选择器，失败降级路径输入；Session Editor Icon Browse 用原生 Win32 选择器（Stage A） |
 | D5–D8 | 多窗/标签迁窗/窗口关闭确认/布局全局在 Stage B 已迁；Stage D 加 dont-ask-again checkbox；Stage E 加真实独立进程二启、19 原生窗口、关闭 orphan 修复；空副窗自动关闭；不做自动开窗/OS 拖出 |

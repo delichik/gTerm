@@ -358,6 +358,12 @@ pub struct TerminalInputState {
     /// Home/End). `false` forwards them as modified terminal keys like
     /// `remote_shell.rs`.
     pub scrollback_shortcuts: bool,
+    /// Legacy clipboard chords inside the terminal adapter (Ctrl+C selection
+    /// copy / Ctrl+V paste / Shift+Insert). The GPUI main window disables this
+    /// because copy/paste now come from the unified keymap's Terminal-scope
+    /// bindings (`docs/design/shortcuts.md`); pure adapter tests keep the
+    /// historical default so the Slint-era behavior stays covered.
+    pub clipboard_shortcuts: bool,
 }
 
 impl Default for TerminalInputState {
@@ -369,6 +375,7 @@ impl Default for TerminalInputState {
             application_cursor: false,
             viewport_rows: 24,
             scrollback_shortcuts: false,
+            clipboard_shortcuts: true,
         }
     }
 }
@@ -546,33 +553,39 @@ pub fn map_key(state: &TerminalInputState, key: &GpuiKey<'_>) -> TerminalInputAc
         return TerminalInputAction::None;
     }
 
-    // --- Clipboard shortcuts ----------------------------------------------
-    let char_key = key.key_char.and_then(single_lowercase);
-    let lowered_key = char_key.or_else(|| single_lowercase(key.key));
-    let is_control_char_c = key.key_char == Some("\u{3}");
-    // GPUI's Windows backend strips control characters from `key_char`
-    // (`process_key` in gpui_platform_windows), so Ctrl+C, Ctrl+Shift+C and
-    // Ctrl+V normally arrive with `key_char == None` and only the logical key
-    // name ("c"/"v"). Match either the produced character or the key name.
-    let letter_is = |target: char| lowered_key == Some(target) || named == target.to_string();
-    if key.ctrl && key.shift && letter_is('c') {
-        return TerminalInputAction::CopySelection;
-    }
-    if key.ctrl && !key.shift && (letter_is('c') || is_control_char_c) {
-        if state.has_selection {
+    // --- Clipboard shortcuts (legacy adapter path) -------------------------
+    // The GPUI window now resolves Terminal-scope keymap bindings before this
+    // adapter (Xshell 8: Ctrl+Insert copy, Shift+Insert paste) and disables the
+    // legacy block below; Ctrl+C/V reach the PTY as raw control keys. Pure
+    // adapter tests keep `clipboard_shortcuts = true`.
+    if state.clipboard_shortcuts {
+        let char_key = key.key_char.and_then(single_lowercase);
+        let lowered_key = char_key.or_else(|| single_lowercase(key.key));
+        let is_control_char_c = key.key_char == Some("\u{3}");
+        // GPUI's Windows backend strips control characters from `key_char`
+        // (`process_key` in gpui_platform_windows), so Ctrl+C, Ctrl+Shift+C and
+        // Ctrl+V normally arrive with `key_char == None` and only the logical key
+        // name ("c"/"v"). Match either the produced character or the key name.
+        let letter_is = |target: char| lowered_key == Some(target) || named == target.to_string();
+        if key.ctrl && key.shift && letter_is('c') {
             return TerminalInputAction::CopySelection;
         }
-        // No selection: forward as ^C regardless of how GPUI named it.
-        return TerminalInputAction::SendKey {
-            text: "c".to_owned(),
-            ctrl: true,
-            alt: false,
-            shift: false,
-            meta: false,
-        };
-    }
-    if (key.ctrl && letter_is('v')) || (key.shift && is_insert(&named)) {
-        return TerminalInputAction::Paste;
+        if key.ctrl && !key.shift && (letter_is('c') || is_control_char_c) {
+            if state.has_selection {
+                return TerminalInputAction::CopySelection;
+            }
+            // No selection: forward as ^C regardless of how GPUI named it.
+            return TerminalInputAction::SendKey {
+                text: "c".to_owned(),
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: false,
+            };
+        }
+        if (key.ctrl && letter_is('v')) || (key.shift && is_insert(&named)) {
+            return TerminalInputAction::Paste;
+        }
     }
 
     // --- Optional local scrollback chords (bootstrap-only behaviour) -------
@@ -1226,6 +1239,57 @@ mod tests {
         let mut cp = key("c");
         cp.ctrl = true;
         assert_eq!(map_key(&s, &cp), TerminalInputAction::None);
+    }
+
+    #[test]
+    fn keymap_owned_clipboard_leaves_ctrl_c_and_v_to_the_terminal() {
+        let mut s = state();
+        s.clipboard_shortcuts = false;
+        s.has_selection = true;
+
+        let mut copy = key("c");
+        copy.ctrl = true;
+        assert_eq!(
+            map_key(&s, &copy),
+            TerminalInputAction::SendKey {
+                text: "c".into(),
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: false
+            },
+            "Ctrl+C with a selection is no longer copied by the legacy adapter"
+        );
+
+        let mut paste = key("v");
+        paste.ctrl = true;
+        assert_eq!(
+            map_key(&s, &paste),
+            TerminalInputAction::SendKey {
+                text: "v".into(),
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: false
+            },
+            "Ctrl+V is raw terminal input; Shift+Insert is the keymap Paste binding"
+        );
+
+        // Ctrl+Insert / Shift+Insert are resolved by the unified keymap in the
+        // GPUI window; with the legacy adapter clipboard block disabled they
+        // fall through to the ordinary named/control-key encoder.
+        let mut insert_copy = key("insert");
+        insert_copy.ctrl = true;
+        assert!(matches!(
+            map_key(&s, &insert_copy),
+            TerminalInputAction::SendKey { .. }
+        ));
+        let mut insert_paste = key("insert");
+        insert_paste.shift = true;
+        assert!(matches!(
+            map_key(&s, &insert_paste),
+            TerminalInputAction::SendKey { .. }
+        ));
     }
 
     #[test]

@@ -10060,6 +10060,55 @@ fn sftp_local_directory_visibility_and_download_settings_decode_with_safe_defaul
     assert_eq!(decoded, projection);
 }
 
+#[test]
+fn keymap_overrides_decode_map_roundtrip_and_reject_wrong_types() {
+    use std::collections::BTreeMap;
+
+    let empty = ShellProjection::from_json("{}").expect("empty projection decodes");
+    assert!(empty.keymap_overrides.is_empty());
+
+    let projection = ShellProjection::from_value(json!({
+        "keymap_overrides": {
+            "find.open@app": "ctrl-alt-f",
+            "find.open@window": "",
+            "session.save@app": ""
+        }
+    }))
+    .expect("keymap overrides decode");
+    let mut expected = BTreeMap::new();
+    expected.insert("find.open@app".to_owned(), "ctrl-alt-f".to_owned());
+    expected.insert("find.open@window".to_owned(), String::new());
+    expected.insert("session.save@app".to_owned(), String::new());
+    assert_eq!(projection.keymap_overrides, expected);
+    // Explicit clears stay present as empty strings; missing ids stay absent.
+    assert_eq!(
+        projection.keymap_overrides.get("find.open@window"),
+        Some(&String::new())
+    );
+    assert!(!projection.keymap_overrides.contains_key("tab.close@app"));
+
+    let encoded = serde_json::to_value(&projection).expect("encode keymap overrides");
+    assert_eq!(
+        encoded["keymap_overrides"]["find.open@app"],
+        json!("ctrl-alt-f")
+    );
+    assert_eq!(encoded["keymap_overrides"]["find.open@window"], json!(""));
+    let decoded = ShellProjection::from_value(encoded).expect("keymap overrides round-trip");
+    assert_eq!(decoded.keymap_overrides, expected);
+
+    for bad in [
+        json!({"keymap_overrides": "ctrl-alt-f"}),
+        json!({"keymap_overrides": ["ctrl-alt-f"]}),
+        json!({"keymap_overrides": {"find.open@app": 7}}),
+        json!({"keymap_overrides": {"find.open@app": null}}),
+    ] {
+        assert!(
+            ShellProjection::from_value(bad.clone()).is_err(),
+            "wrong shape must error: {bad}"
+        );
+    }
+}
+
 /// Status-bar terminal data-flow indicator (uplink input / downlink output).
 ///
 /// The Host `AppProjection` computes both booleans for the projected window's

@@ -9,7 +9,7 @@ use crate::{
     error::AppError, error::AppResult, session_runtime::SessionRuntime,
     session_runtime::SessionSource,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use yshell_config::{
     DockSlot, LayoutProfile, MiddleClickAction, MultiLinePastePolicy, PanelId, PanelSide,
     RightClickAction, TerminalProfile, WideLineMode,
@@ -198,6 +198,91 @@ impl AppRuntime {
     pub fn set_reduce_motion(&mut self, enabled: bool) -> AppResult<AppProjection> {
         if self.config_document.ui.reduce_motion != enabled {
             self.config_document.ui.reduce_motion = enabled;
+            self.config_store
+                .save(&self.config_document)
+                .map_err(AppError::from_error)?;
+        }
+        Ok(self.projection())
+    }
+
+    /// Normalize a keyboard shortcut binding id from a UI call. Ids are
+    /// stable point-separated command keys plus an optional `@scope` suffix.
+    fn normalize_keymap_binding_id(id: &str) -> AppResult<String> {
+        let id = id.trim();
+        if id.is_empty()
+            || id.len() > 96
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'))
+        {
+            return Err(AppError::new(format!(
+                "invalid keyboard shortcut binding id `{id}`"
+            )));
+        }
+        Ok(id.to_owned())
+    }
+
+    /// Normalize a chord override (`""` = clear, otherwise a canonical
+    /// `ctrl-shift-f`-style string). The Host owns the exact spelling; the
+    /// Shell validates chord names and ignores unparseable values.
+    fn normalize_keymap_chord(chord: &str) -> AppResult<String> {
+        let chord = chord.trim().to_ascii_lowercase().replace('+', "-");
+        if chord.is_empty() {
+            return Ok(String::new());
+        }
+        if chord.len() > 64
+            || !chord
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(AppError::new(format!(
+                "invalid keyboard shortcut chord `{chord}`"
+            )));
+        }
+        Ok(chord)
+    }
+
+    /// Persist one keyboard shortcut override (`[ui.keymap]`): an empty chord
+    /// is an explicit clear (not "inherit"); a non-empty chord replaces the
+    /// default. `docs/design/shortcuts.md` §5.
+    pub fn set_keymap_binding(
+        &mut self,
+        binding_id: &str,
+        chord: &str,
+    ) -> AppResult<AppProjection> {
+        let binding_id = Self::normalize_keymap_binding_id(binding_id)?;
+        let chord = Self::normalize_keymap_chord(chord)?;
+        if self
+            .config_document
+            .ui
+            .keymap
+            .get(&binding_id)
+            .map(String::as_str)
+            != Some(chord.as_str())
+        {
+            self.config_document.ui.keymap.insert(binding_id, chord);
+            self.config_store
+                .save(&self.config_document)
+                .map_err(AppError::from_error)?;
+        }
+        Ok(self.projection())
+    }
+
+    /// Remove one override so the binding inherits its built-in default again.
+    pub fn reset_keymap_binding(&mut self, binding_id: &str) -> AppResult<AppProjection> {
+        let binding_id = Self::normalize_keymap_binding_id(binding_id)?;
+        if self.config_document.ui.keymap.remove(&binding_id).is_some() {
+            self.config_store
+                .save(&self.config_document)
+                .map_err(AppError::from_error)?;
+        }
+        Ok(self.projection())
+    }
+
+    /// Drop every keyboard shortcut override (restore all built-in defaults).
+    pub fn reset_keymap_bindings(&mut self) -> AppResult<AppProjection> {
+        if !self.config_document.ui.keymap.is_empty() {
+            self.config_document.ui.keymap = BTreeMap::new();
             self.config_store
                 .save(&self.config_document)
                 .map_err(AppError::from_error)?;

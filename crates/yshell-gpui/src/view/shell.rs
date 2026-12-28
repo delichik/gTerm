@@ -67,7 +67,7 @@ use super::mcp_control;
 use super::menu::{
     build_encoding_menu, build_panel_context_menu, build_quick_connect_choice_menu,
     build_sessions_context_menu, build_tab_context_menu, build_terminal_context_menu_with_link,
-    build_top_menu, quick_connect_option_label, shortcut_action, MenuItem, SessionMenuTarget,
+    build_top_menu, cycle_tab_action, quick_connect_option_label, MenuItem, SessionMenuTarget,
     TopMenu,
 };
 use super::motion;
@@ -78,6 +78,8 @@ use super::session_tree;
 use super::sessions_manager::SessionsManagerState;
 use super::settings_dialog::SettingsDialogState;
 use super::sftp_panel::SftpPanelState;
+use super::shortcuts::{KeyChord, ShortcutScope};
+use super::shortcuts_window::ShortcutsWindowState;
 use super::split_workspace::{self, SplitArea, SplitDragState, SplitHandle, SplitLeaf};
 use super::state::{
     metrics, CloseTabsConfirmState, ConnectionToolbarAction, DockPanel, DockSlot, HostArg,
@@ -1590,6 +1592,12 @@ pub struct ShellView {
     pub(crate) private_keys: PrivateKeysState,
     /// Local Find dialog state (open/query/pending).
     pub(crate) find_dialog: FindDialogState,
+    /// Native modeless Keyboard Shortcuts tool-window state (search/filter/
+    /// selection/recording/conflict; docs/design/shortcuts.md §6).
+    pub(crate) shortcuts_dialog: ShortcutsWindowState,
+    /// Pending "show and focus" for a dock panel whose visibility toggle is
+    /// still travelling through the Host (`Alt+M` on a hidden Sessions panel).
+    pub(crate) pending_dock_focus: Option<DockPanel>,
     /// Local Sessions Manager modal state (open, search buffer + echo guard,
     /// keyboard focus/cursor, session-action pending guard). Rows / statuses
     /// are Host-projected (`ShellState::session_tree` /
@@ -1867,6 +1875,8 @@ impl ShellView {
             theme_manager_scroll: ThemeManagerScrollState::default(),
             private_keys: PrivateKeysState::default(),
             find_dialog: FindDialogState::default(),
+            shortcuts_dialog: ShortcutsWindowState::default(),
+            pending_dock_focus: None,
             sessions_manager: SessionsManagerState::default(),
             logging_dialog: LoggingDialogState::default(),
             dock_focus: None,
@@ -1894,45 +1904,6 @@ impl ShellView {
 
     pub fn state(&self) -> &ShellState {
         &self.state
-    }
-
-    /// Stage D / S1: whether a modal / prompt in **this** view owns the
-    /// keyboard, so the app-level Ctrl+Q Quit binding must be swallowed for
-    /// this window. A main window does not count a dialog hosted in its own
-    /// native tool window (and stays usable); a tool window is itself a dialog
-    /// surface and never quits the app on Ctrl+Q. Quick Connect and the
-    /// SFTP/Transfers dock keyboard ownership intentionally still let Ctrl+Q
-    /// through to the normal Quit binding. Used by the binary's per-window
-    /// `intercept_keystrokes` guard (GPUI runs bindings before `on_key_down`,
-    /// so `stop_propagation` in the modal key handlers is too late).
-    #[must_use]
-    pub fn ctrl_q_blocked(&self) -> bool {
-        // The Host-driven MCP consent dialog is modal over the shell: while it
-        // is visible a plain Ctrl+Q must not quit the app before the user has
-        // resolved the pending control request.
-        if self.state.mcp_consent_visible {
-            return true;
-        }
-        if self.plugin_prompt_active() {
-            return true;
-        }
-        let local = super::tool_window::LocalPromptFlags {
-            quit_prompt: self.window_close_quit_prompt.is_some(),
-            panel_gesture: self.panel_gesture_active(),
-            settings_open: self.settings_dialog.open,
-            find_open: self.find_dialog.open,
-            sessions_manager_open: self.sessions_manager.open,
-            text_prompt: self.text_prompt.is_some(),
-            confirm_prompt: self.confirm_prompt.is_some(),
-            about: self.about_visible,
-            popup: self.popup.is_some(),
-        };
-        super::tool_window::modal_blocks_ctrl_q(
-            &self.state,
-            self.tool_kind,
-            &self.native_tool_windows,
-            &local,
-        )
     }
 
     /// Which top-level menu, if any, is currently open.
@@ -2124,17 +2095,37 @@ impl ShellView {
         let pure_alt =
             modifiers.alt && !modifiers.control && !modifiers.shift && !modifiers.platform;
         let menu_allowed = self.menu_mnemonics_allowed();
-        let active = pure_alt && menu_allowed;
-        if active {
+        // Both the Alt letter access keys and the plain-Alt tap gesture come
+        // from the unified keymap (and can be cleared/rebound in the shortcut
+        // window). Alt tap is a pseudo chord, so it is looked up separately.
+        let alt_tap_bound = KeyChord::parse(super::shortcuts::ALT_TAP)
+            .and_then(|chord| self.state.keymap.lookup(ShortcutScope::App, &chord))
+            .is_some();
+        let alt_letter_bound = super::shortcuts::COMMANDS
+            .iter()
+            .filter(|command| command.id.starts_with("menu."))
+            .any(|command| {
+                self.state
+                    .keymap
+                    .primary_chord(command.id)
+                    .is_some_and(|chord| {
+                        chord.alt
+                            && !chord.ctrl
+                            && !chord.shift
+                            && !chord.meta
+                            && chord.key.len() == 1
+                    })
+            });
+        if pure_alt && menu_allowed && (alt_tap_bound || alt_letter_bound) {
             cx.stop_propagation();
         }
-        self.alt_mnemonics_held = active;
+        self.alt_mnemonics_held = pure_alt && menu_allowed && alt_letter_bound;
         // S4: tap-and-release arming. A pure Alt press that is released
         // without any other keydown in between arms the menu bar; Alt+<key>
         // chords and popups never do. `alt_mnemonics_held` above still drives
         // the existing Alt+<letter> path; the arm state additionally keeps the
         // chips visible and lets a plain letter open the top-level menu.
-        let arm_allowed = menu_allowed && self.popup.is_none();
+        let arm_allowed = menu_allowed && self.popup.is_none() && alt_tap_bound;
         if self.menu_bar.on_modifiers(pure_alt, arm_allowed) {
             cx.notify();
         }
@@ -2543,6 +2534,15 @@ impl ShellView {
                         self.panel_focus = stops.first().cloned();
                     }
                 }
+            }
+        }
+        // Alt+M on a hidden Sessions panel asks the Host to show it; once the
+        // projection confirms visibility, hand it the keyboard and focus its
+        // first traversal stop (docs/design/shortcuts.md §3.1).
+        if let Some(panel) = self.pending_dock_focus {
+            if self.state.panel_visible(panel) {
+                self.pending_dock_focus = None;
+                self.focus_dock_panel(panel, cx);
             }
         }
         // Leaving the terminal (QC overlay, close-confirm modal, New/empty
@@ -3749,6 +3749,17 @@ impl ShellView {
                 }
                 return;
             }
+            ShellAction::OpenShortcuts => {
+                self.popup = None;
+                // Native modeless Keyboard Shortcuts window (binary-owned
+                // lifecycle). Settings forwards the same action from inside
+                // its own tool window.
+                if let Some(handler) = &self.action_handler {
+                    let handler = handler.clone();
+                    handler(ShellAction::OpenShortcuts, window, cx);
+                }
+                return;
+            }
             // Terminal context menu "Open Link" (shown only when the
             // right-click landed on a detected http(s) URL). Local-only: GPUI
             // hands the URL to the OS default browser; the Host is not
@@ -4766,6 +4777,480 @@ impl ShellView {
         }
     }
 
+    /// Normalize a GPUI keydown to the keymap's logical chord. AltGr-produced
+    /// characters, dead keys and pure modifier presses never become app
+    /// shortcuts (they must reach the terminal / IME path).
+    fn keymap_chord_for_event(ev: &KeyDownEvent) -> Option<KeyChord> {
+        let modifiers = ev.keystroke.modifiers;
+        if modifiers.function {
+            return None;
+        }
+        if modifiers.control
+            && modifiers.alt
+            && (ev.prefer_character_input
+                || ev
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty()))
+        {
+            return None;
+        }
+        KeyChord::from_key(
+            &ev.keystroke.key,
+            modifiers.control,
+            modifiers.shift,
+            modifiers.alt,
+            modifiers.platform,
+        )
+    }
+
+    /// Whether a shortcut command is currently enabled. Manual menus and key
+    /// dispatch share this single predicate (docs/design/shortcuts.md §2.2).
+    fn shortcut_command_enabled(&self, command_id: &str) -> bool {
+        let flags = &self.state.flags;
+        if let Some(slot) = command_id.strip_prefix("tab.select.") {
+            if let Ok(number) = slot.parse::<usize>() {
+                return (1..=9).contains(&number) && self.state.tabs.get(number - 1).is_some();
+            }
+        }
+        match command_id {
+            "tab.next" | "tab.prev" => self.state.tabs.len() >= 2,
+            "tab.new"
+            | "session.new"
+            | "sessions_manager.open"
+            | "window.new"
+            | "view.toggle_fullscreen"
+            | "view.focus_mode"
+            | "settings.open"
+            | "app.quit"
+            | "panel.sessions.toggle"
+            | "panel.sessions.focus"
+            | "panel.tunnels.toggle"
+            | "panel.sftp.toggle"
+            | "panel.transfers.toggle"
+            | "panel.quick_commands.toggle"
+            | "terminal.new_local"
+            | "find.open"
+            | "tools.known_hosts.open"
+            | "tools.private_keys.open"
+            | "tools.proxies.open"
+            | "tools.terminal_styles.open"
+            | "tools.logging.open"
+            | "tools.shortcuts.open"
+            | "help.about.open" => true,
+            "tab.close" => self.state.active_tab().is_some(),
+            "tab.duplicate" => self.state.active_tab().is_some() && flags.has_active_session,
+            "session.save" => flags.has_active_session,
+            "session.disconnect" => self.state.connection_toolbar.disconnect_enabled,
+            "session.reconnect" => self.state.connection_toolbar.reconnect_enabled,
+            "saved.edit" => flags.has_saved_selection,
+            "view.split_right" | "view.split_down" => self
+                .state
+                .split
+                .can_split_for_menu(flags.tab_menu_split_enabled),
+            "view.close_pane" => self
+                .state
+                .split
+                .can_close_pane_for_menu(flags.tab_menu_close_pane_enabled),
+            "terminal.copy" => flags.terminal_has_selection,
+            "terminal.paste"
+            | "terminal.select_all"
+            | "terminal.clear_screen"
+            | "terminal.clear_screen_and_scrollback" => flags.has_active_session,
+            "terminal.paste_bracketed" => {
+                flags.has_active_session && flags.active_session_connected
+            }
+            "terminal.clear_scrollback" => flags.terminal_has_scrollback,
+            "terminal.scroll.line_up"
+            | "terminal.scroll.line_down"
+            | "terminal.scroll.page_up"
+            | "terminal.scroll.page_down"
+            | "terminal.scroll.top"
+            | "terminal.scroll.bottom"
+            | "dock.refresh" => true,
+            "nav.focus_next" | "nav.focus_prev" | "nav.menu_arm_f10" | "nav.menu_arm_alt_tap" => {
+                self.menu_mnemonics_allowed()
+            }
+            "menu.file" | "menu.edit" | "menu.session" | "menu.view" | "menu.tools"
+            | "menu.help" => self.menu_mnemonics_allowed(),
+            "link.open" => self.keyboard_open_link_target().is_some(),
+            _ => false,
+        }
+    }
+
+    /// Execute one keymap command. The caller already resolved the binding in
+    /// the active context; a registered command always consumes the chord even
+    /// when it is currently disabled (it just performs no action).
+    fn execute_shortcut_command(
+        &mut self,
+        command_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let known = super::shortcuts::command_spec(command_id).is_some();
+        if !known {
+            return false;
+        }
+        if !self.shortcut_command_enabled(command_id) {
+            return true;
+        }
+        let call =
+            |method: &'static str, args: Vec<HostArg>| ShellAction::HostUiCall { method, args };
+        let action = match command_id {
+            "session.new" => Some(ShellAction::NewSession),
+            "sessions_manager.open" => Some(ShellAction::OpenSessionsManager),
+            "saved.edit" => Some(ShellAction::EditSelectedSavedSession),
+            "window.new" => Some(ShellAction::NewWindow),
+            "view.toggle_fullscreen" => Some(ShellAction::ToggleFullScreen),
+            "view.focus_mode" => Some(ShellAction::ToggleFocusMode),
+            "view.split_right" => Some(call(
+                "split_workspace",
+                vec![HostArg::Str("right".to_owned())],
+            )),
+            "view.split_down" => Some(call(
+                "split_workspace",
+                vec![HostArg::Str("down".to_owned())],
+            )),
+            "view.close_pane" => Some(call(
+                "close_split_pane",
+                self.state
+                    .split
+                    .focused_pane_id()
+                    .and_then(|id| i64::try_from(id).ok())
+                    .map(|id| vec![HostArg::Int(id)])
+                    .unwrap_or_default(),
+            )),
+            "settings.open" => Some(ShellAction::OpenSettings),
+            "app.quit" => Some(ShellAction::Quit),
+            "panel.sessions.toggle" => Some(ShellAction::TogglePanel(DockPanel::Sessions)),
+            "panel.tunnels.toggle" => Some(ShellAction::TogglePanel(DockPanel::Tunnels)),
+            "panel.sftp.toggle" => Some(ShellAction::TogglePanel(DockPanel::Sftp)),
+            "panel.transfers.toggle" => Some(ShellAction::TogglePanel(DockPanel::Transfers)),
+            "panel.quick_commands.toggle" => {
+                Some(ShellAction::TogglePanel(DockPanel::QuickCommands))
+            }
+            "tab.new" => Some(ShellAction::NewTab),
+            "tab.close" => self.state.active_tab().map(|tab| ShellAction::CloseTab {
+                tab_id: tab.id.clone(),
+            }),
+            "tab.duplicate" => self
+                .state
+                .active_tab()
+                .map(|tab| ShellAction::DuplicateActiveTab {
+                    tab_id: tab.id.clone(),
+                }),
+            "tab.next" => cycle_tab_action(&self.state, 1),
+            "tab.prev" => cycle_tab_action(&self.state, -1),
+            "session.save" => Some(ShellAction::SaveActiveSession),
+            "session.disconnect" => Some(ShellAction::DisconnectActiveSession),
+            "session.reconnect" => Some(ShellAction::ReconnectActiveSession),
+            "terminal.new_local" => Some(ShellAction::NewLocalTerminal),
+            "terminal.copy" => Some(ShellAction::CopyTerminalSelection),
+            "terminal.paste" => Some(ShellAction::PasteClipboard),
+            "terminal.paste_bracketed" => Some(ShellAction::PasteBracketed),
+            "terminal.select_all" => Some(ShellAction::SelectAllTerminal),
+            "terminal.clear_screen" => Some(ShellAction::ClearTerminal),
+            "terminal.clear_scrollback" => Some(ShellAction::ClearScrollback),
+            "terminal.clear_screen_and_scrollback" => {
+                self.dispatch(ShellAction::ClearTerminal, window, cx);
+                Some(ShellAction::ClearScrollback)
+            }
+            "terminal.scroll.line_up" => {
+                Some(call("scroll_active_terminal_fast", vec![HostArg::Int(1)]))
+            }
+            "terminal.scroll.line_down" => {
+                Some(call("scroll_active_terminal_fast", vec![HostArg::Int(-1)]))
+            }
+            "terminal.scroll.page_up" | "terminal.scroll.page_down" => {
+                let rows = self.state.status.rows;
+                let page = if rows == 0 {
+                    10
+                } else {
+                    i32::from(rows.saturating_sub(1)).max(1)
+                };
+                let lines = if command_id == "terminal.scroll.page_up" {
+                    page
+                } else {
+                    -page
+                };
+                Some(call(
+                    "scroll_active_terminal_fast",
+                    vec![HostArg::Int(i64::from(lines))],
+                ))
+            }
+            "terminal.scroll.top" => Some(call(
+                "scroll_active_terminal_fast",
+                vec![HostArg::Int(i64::from(i32::MAX))],
+            )),
+            "terminal.scroll.bottom" => {
+                Some(call("scroll_active_terminal_to_bottom_fast", Vec::new()))
+            }
+            "find.open" => Some(ShellAction::OpenFind),
+            "tools.known_hosts.open" => {
+                Some(super::host_keys_dialog::open_known_hosts_manager_action())
+            }
+            "tools.private_keys.open" => {
+                Some(super::private_keys_dialog::open_private_keys_manager_action())
+            }
+            "tools.proxies.open" => Some(super::proxies_dialog::open_proxies_manager_action()),
+            "tools.terminal_styles.open" => {
+                Some(super::theme_manager_dialog::theme_manager_open_action())
+            }
+            "tools.logging.open" => Some(ShellAction::OpenLogging),
+            "tools.shortcuts.open" => Some(ShellAction::OpenShortcuts),
+            "help.about.open" => Some(ShellAction::About),
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.dispatch(action, window, cx);
+            return true;
+        }
+        // Local-only commands without a ShellAction.
+        if let Some(slot) = command_id.strip_prefix("tab.select.") {
+            if let Ok(number) = slot.parse::<usize>() {
+                if let Some(tab) = self.state.tabs.get(number - 1) {
+                    let action = ShellAction::SelectTab {
+                        tab_id: tab.id.clone(),
+                    };
+                    self.dispatch(action, window, cx);
+                    return true;
+                }
+            }
+            return true;
+        }
+        match command_id {
+            "panel.sessions.focus" => {
+                if self.state.panel_visible(DockPanel::Sessions) {
+                    self.focus_dock_panel(DockPanel::Sessions, cx);
+                    cx.notify();
+                } else {
+                    self.pending_dock_focus = Some(DockPanel::Sessions);
+                    self.dispatch(ShellAction::TogglePanel(DockPanel::Sessions), window, cx);
+                }
+                true
+            }
+            "dock.refresh" => {
+                if self.dock_focus == Some(DockPanel::Sftp) {
+                    let sftp = self.state.sftp.clone();
+                    let pane = if self.sftp_panel.focused_pane == super::sftp_panel::SftpPane::Local
+                        && sftp.shows_local_directory()
+                        && !sftp.local.collapsed
+                    {
+                        super::sftp_panel::SftpPane::Local
+                    } else {
+                        super::sftp_panel::SftpPane::Remote
+                    };
+                    self.dispatch(super::sftp_panel::refresh_action(pane), window, cx);
+                }
+                true
+            }
+            "link.open" => {
+                if let Some(url) = self.keyboard_open_link_target() {
+                    self.popup = None;
+                    self.context_link = None;
+                    cx.open_url(&url);
+                }
+                true
+            }
+            "nav.focus_next" => {
+                self.menu_bar.disarm();
+                self.cycle_chrome_region(1, window, cx);
+                true
+            }
+            "nav.focus_prev" => {
+                self.menu_bar.disarm();
+                self.cycle_chrome_region(-1, window, cx);
+                true
+            }
+            "nav.menu_arm_f10" => {
+                self.menu_bar.toggle_f10();
+                self.chrome_focus = None;
+                self.ime.set_accepts_text(false);
+                cx.notify();
+                true
+            }
+            "nav.menu_arm_alt_tap" => true,
+            "menu.file" => {
+                self.open_top_menu_from_keyboard(TopMenu::File, cx);
+                true
+            }
+            "menu.edit" => {
+                self.open_top_menu_from_keyboard(TopMenu::Edit, cx);
+                true
+            }
+            "menu.session" => {
+                self.open_top_menu_from_keyboard(TopMenu::Session, cx);
+                true
+            }
+            "menu.view" => {
+                self.open_top_menu_from_keyboard(TopMenu::View, cx);
+                true
+            }
+            "menu.tools" => {
+                self.open_top_menu_from_keyboard(TopMenu::Tools, cx);
+                true
+            }
+            "menu.help" => {
+                self.open_top_menu_from_keyboard(TopMenu::Help, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolve and execute one binding in exactly `scope` (or `App` when
+    /// `scope == App`). Does not claim anything when no binding is active.
+    fn run_shortcut_scope(
+        &mut self,
+        scope: ShortcutScope,
+        chord: &KeyChord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let binding = self.state.keymap.lookup(scope, chord);
+        let Some(command_id) = binding.map(|binding| binding.spec.command.to_owned()) else {
+            return false;
+        };
+        self.execute_shortcut_command(&command_id, window, cx)
+    }
+
+    /// Resolve and execute an App-scope binding allowed to fire while the
+    /// terminal owns the keyboard (terminal-safe chords only).
+    fn run_terminal_safe_shortcut(
+        &mut self,
+        chord: &KeyChord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let binding = self.state.keymap.lookup_terminal_safe(chord);
+        let Some(command_id) = binding.map(|binding| binding.spec.command.to_owned()) else {
+            return false;
+        };
+        self.execute_shortcut_command(&command_id, window, cx)
+    }
+
+    /// Route a main-window key in the active context after modal/popup/overlay
+    /// handlers have declined it. Terminal scope runs first and only
+    /// terminal-safe App bindings may preempt raw terminal input; while a dock
+    /// owns the keyboard, Dock bindings win over App then Window bindings; on
+    /// the chrome, App wins over Window. Returns true when the chord was
+    /// claimed (including disabled commands).
+    fn run_main_window_keymap(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(chord) = Self::keymap_chord_for_event(ev) else {
+            return false;
+        };
+        if self.dock_focus.is_some() {
+            return self.run_shortcut_scope(ShortcutScope::Dock, &chord, window, cx)
+                || self.run_shortcut_scope(ShortcutScope::App, &chord, window, cx)
+                || self.run_shortcut_scope(ShortcutScope::Window, &chord, window, cx);
+        }
+        if self.terminal_content_owns_keyboard() {
+            return self.run_shortcut_scope(ShortcutScope::Terminal, &chord, window, cx)
+                || self.run_terminal_safe_shortcut(&chord, window, cx);
+        }
+        self.run_shortcut_scope(ShortcutScope::App, &chord, window, cx)
+            || self.run_shortcut_scope(ShortcutScope::Window, &chord, window, cx)
+    }
+
+    /// The stable `menu.*` command id for a top-level menu.
+    fn top_menu_command_id(menu: TopMenu) -> &'static str {
+        match menu {
+            TopMenu::File => "menu.file",
+            TopMenu::Edit => "menu.edit",
+            TopMenu::Session => "menu.session",
+            TopMenu::View => "menu.view",
+            TopMenu::Tools => "menu.tools",
+            TopMenu::Help => "menu.help",
+        }
+    }
+
+    /// Map a keymap command id back to its top-level menu (if it is one).
+    fn top_menu_for_command_id(command_id: &str) -> Option<TopMenu> {
+        TopMenu::ALL
+            .into_iter()
+            .find(|menu| Self::top_menu_command_id(*menu) == command_id)
+    }
+
+    /// Top-level menu whose active App binding is exactly `chord`.
+    fn top_menu_for_access_chord(&self, chord: &KeyChord) -> Option<TopMenu> {
+        let binding = self.state.keymap.lookup(ShortcutScope::App, chord)?;
+        if !binding.spec.command.starts_with("menu.") {
+            return None;
+        }
+        Self::top_menu_for_command_id(binding.spec.command)
+    }
+
+    /// While the menu bar is F10-armed, a plain letter opens the menu whose
+    /// active binding is `Alt+<letter>` (derived from the keymap, not a fixed
+    /// top-menu mnemonic table).
+    fn menu_for_armed_letter(&self, key: &str, key_char: Option<&str>) -> Option<TopMenu> {
+        let letter = key_char
+            .filter(|text| text.chars().count() == 1)
+            .unwrap_or(key);
+        let chord = KeyChord::from_key(letter, false, false, true, false)?;
+        self.top_menu_for_access_chord(&chord)
+    }
+
+    /// The single-letter Alt access key currently bound to `menu`, if any
+    /// (drives title chips / aria labels; a rebound non-Alt-Letter binding
+    /// returns `None`).
+    fn menu_access_letter(&self, menu: TopMenu) -> Option<char> {
+        let chord = self
+            .state
+            .keymap
+            .primary_chord(Self::top_menu_command_id(menu))?;
+        if chord.alt && !chord.ctrl && !chord.shift && !chord.meta && chord.key.len() == 1 {
+            chord
+                .key
+                .chars()
+                .next()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+        } else {
+            None
+        }
+    }
+
+    /// `aria-keyshortcuts` for one top-level menu title, derived from the
+    /// keymap (e.g. `"F10 Alt+F"`; cleared/rebound bindings update it).
+    fn menu_aria_keyshortcuts(&self, menu: TopMenu) -> String {
+        let mut keys = Vec::new();
+        if let Some(label) = self.state.keymap.primary_label("nav.menu_arm_f10") {
+            keys.push(label);
+        }
+        if let Some(label) = self
+            .state
+            .keymap
+            .primary_label(Self::top_menu_command_id(menu))
+        {
+            keys.push(label);
+        }
+        keys.join(" ")
+    }
+
+    /// `aria-keyshortcuts` for the whole menu bar (F10 + each menu access key).
+    fn menu_bar_aria_keyshortcuts(&self) -> String {
+        let mut keys = Vec::new();
+        if let Some(label) = self.state.keymap.primary_label("nav.menu_arm_f10") {
+            keys.push(label);
+        }
+        for menu in TopMenu::ALL {
+            if let Some(label) = self
+                .state
+                .keymap
+                .primary_label(Self::top_menu_command_id(menu))
+            {
+                keys.push(label);
+            }
+        }
+        keys.join(" ")
+    }
+
     /// Root key handler. While Quick Connect is open it owns the keyboard so
     /// typed text cannot leak into a terminal session behind the overlay; the
     /// app-level Ctrl+Q chord is passed through to the global key binding.
@@ -4779,6 +5264,14 @@ impl ShellView {
         // chord; record it before any branch so releasing Alt afterwards never
         // arms the menu bar. (A bare Alt tap has no keydown and arms on release.)
         self.menu_bar.note_key_while_alt();
+        // Keyboard Shortcuts native tool window owns every keydown while its
+        // surface is active (search field, list, buttons, recording). It never
+        // falls through to main-window shortcuts or the terminal.
+        if self.surface_active(ToolWindowKind::Shortcuts) {
+            self.handle_shortcuts_key(ev, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         // Plugin prompt overlay is the topmost surface: while it is visible in
         // this window it owns every keydown (Esc cancels, Enter submits, Tab
         // moves fields/items/buttons, typing edits the focused field).
@@ -5126,27 +5619,38 @@ impl ShellView {
             !modifiers.alt && !modifiers.control && !modifiers.shift && !modifiers.platform;
         let key = ev.keystroke.key.as_str();
         if self.menu_mnemonics_allowed() {
-            if pure_unmodified && key.eq_ignore_ascii_case("f10") {
-                self.menu_bar.toggle_f10();
-                self.chrome_focus = None;
-                self.ime.set_accepts_text(false);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if !modifiers.alt
-                && !modifiers.control
-                && !modifiers.platform
-                && key.eq_ignore_ascii_case("f6")
-            {
-                // F6 is handled before the dock owner below: it is the keyboard
-                // way out of a focused SFTP / Transfers dock as well as the way
-                // into the chrome ring from the terminal.
-                let delta = if modifiers.shift { -1 } else { 1 };
-                self.menu_bar.disarm();
-                self.cycle_chrome_region(delta, window, cx);
-                cx.stop_propagation();
-                return;
+            // F10 / F6 / Shift+F6 come from the unified keymap (App scope) and
+            // can be cleared or rebound in the Keyboard Shortcuts window.
+            if let Some(chord) = Self::keymap_chord_for_event(ev) {
+                let command = self
+                    .state
+                    .keymap
+                    .lookup(ShortcutScope::App, &chord)
+                    .map(|binding| binding.spec.command);
+                match command {
+                    Some("nav.menu_arm_f10") => {
+                        self.menu_bar.toggle_f10();
+                        self.chrome_focus = None;
+                        self.ime.set_accepts_text(false);
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    Some("nav.focus_next") | Some("nav.focus_prev") => {
+                        // Handled before the dock owner below so F6 leaves a
+                        // focused SFTP / Transfers dock and enters chrome.
+                        let delta = if command == Some("nav.focus_prev") {
+                            -1
+                        } else {
+                            1
+                        };
+                        self.menu_bar.disarm();
+                        self.cycle_chrome_region(delta, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {}
+                }
             }
         }
         if self.menu_mnemonics_allowed() && self.menu_bar.armed() {
@@ -5174,10 +5678,10 @@ impl ShellView {
                 cx.notify();
                 true
             } else if pure_unmodified {
-                if let Some(menu) = self
-                    .menu_bar
-                    .take_armed_letter(key, ev.keystroke.key_char.as_deref())
+                if let Some(menu) =
+                    self.menu_for_armed_letter(key, ev.keystroke.key_char.as_deref())
                 {
+                    self.menu_bar.disarm();
                     self.open_top_menu_from_keyboard(menu, cx);
                     self.chrome_focus = Some(accessibility::ChromeStop::TopMenu(menu));
                     true
@@ -5233,18 +5737,12 @@ impl ShellView {
         // and modal / Quick Connect states are excluded, so typing AltGr
         // characters in the terminal keeps its existing path.
         if self.menu_mnemonics_allowed() {
-            let modifiers = ev.keystroke.modifiers;
-            if let Some(menu) = accessibility::closed_menu_mnemonic(
-                ev.keystroke.key.as_str(),
-                ev.keystroke.key_char.as_deref(),
-                modifiers.alt,
-                modifiers.control,
-                modifiers.shift,
-                modifiers.platform,
-            ) {
-                self.open_top_menu_from_keyboard(menu, cx);
-                cx.stop_propagation();
-                return;
+            if let Some(chord) = Self::keymap_chord_for_event(ev) {
+                if let Some(menu) = self.top_menu_for_access_chord(&chord) {
+                    self.open_top_menu_from_keyboard(menu, cx);
+                    cx.stop_propagation();
+                    return;
+                }
             }
         }
         // D40 SFTP / Transfers dock keyboard ownership. While a dock owns the
@@ -5255,33 +5753,11 @@ impl ShellView {
         if let Some(panel) = self.dock_focus.filter(|_| self.tool_kind.is_none()) {
             let still_visible = self.state.panel_visible(panel);
             if still_visible {
-                let modifiers = ev.keystroke.modifiers;
-                if modifiers.control
-                    && !modifiers.alt
-                    && !modifiers.shift
-                    && !modifiers.platform
-                    && ev.keystroke.key.eq_ignore_ascii_case("q")
-                {
+                // Dock scope wins first (F5 refresh), then terminal-safe App
+                // and Window bindings; the dock's own handlers consume the rest.
+                if self.run_main_window_keymap(ev, window, cx) {
+                    cx.stop_propagation();
                     return;
-                }
-                let is_f5 = !modifiers.control
-                    && !modifiers.alt
-                    && !modifiers.shift
-                    && !modifiers.platform
-                    && ev.keystroke.key.eq_ignore_ascii_case("f5");
-                if !is_f5 {
-                    if let Some(action) = shortcut_action(
-                        ev.keystroke.key.as_str(),
-                        modifiers.control,
-                        modifiers.shift,
-                        modifiers.alt,
-                        modifiers.platform,
-                        &self.state,
-                    ) {
-                        self.dispatch(action, window, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
                 }
                 match panel {
                     DockPanel::Sftp => {
@@ -5312,56 +5788,11 @@ impl ShellView {
         if self.tool_kind.is_some() {
             return;
         }
-        // Wired menu shortcuts (Ctrl+S/B/,, F5, F11); Ctrl+O no longer opens
-        // Quick Connect (New Connection lives in the connection toolbar). Only
-        // the subset shown in the menu shortcut column is handled; everything
-        // else falls through to the terminal key handler / global Ctrl+Q binding.
-        let modifiers = ev.keystroke.modifiers;
-        if let Some(action) = shortcut_action(
-            ev.keystroke.key.as_str(),
-            modifiers.control,
-            modifiers.shift,
-            modifiers.alt,
-            modifiers.platform,
-            &self.state,
-        ) {
-            self.dispatch(action, window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        // Ctrl+Shift+O (Cmd+Shift+O): open the link under the pointer (or the
-        // last right-clicked / only visible link). Local Shell action through
-        // GPUI's `open_url` — no Host call. Only claimed when there is a
-        // deterministic link target; otherwise the chord falls through.
-        if (modifiers.control || modifiers.platform)
-            && modifiers.shift
-            && !modifiers.alt
-            && ev.keystroke.key.eq_ignore_ascii_case("o")
-        {
-            if let Some(url) = self.keyboard_open_link_target() {
-                self.popup = None;
-                self.context_link = None;
-                cx.open_url(&url);
-                cx.stop_propagation();
-                return;
-            }
-        }
-        // Ctrl+Alt+] (connection notice hint): escape a connected remote
-        // terminal to a local shell through the same action as the toolbar
-        // Disconnect button. Handled before the terminal key handler so `]`/ESC
-        // never reaches the session; not claimed when there is nothing to
-        // disconnect or any modal / Quick Connect / text input / menu / dock /
-        // tool-window state owns the keyboard.
-        if let Some(action) = super::state::local_shell_escape_action(
-            ev.keystroke.key.as_str(),
-            modifiers.control,
-            modifiers.alt,
-            modifiers.shift,
-            modifiers.platform,
-            &self.state,
-            self.local_shell_escape_allowed(),
-        ) {
-            self.dispatch(action, window, cx);
+        // Unified main-window keymap (docs/design/shortcuts.md §2.5):
+        // terminal scope -> terminal-safe App bindings -> PTY fallthrough, or
+        // App -> Window on the chrome. All labels/overrides come from the same
+        // table; there is no GPUI global Ctrl+Q binding any more.
+        if self.run_main_window_keymap(ev, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -8024,7 +8455,7 @@ impl ShellView {
             .accessibility_id("open-tabs")
             .role(Role::TabList)
             .aria_label(shell_tr("Open tabs"))
-            // B6: keyboard access to the tab strip is wired (shortcut_action
+            // B6: keyboard access to the tab strip is wired (keymap App binding
             // cycles with Ctrl+Tab / Ctrl+Shift+Tab via the real SelectTab
             // action); advertise it on the TabList for UIA consumers.
             .aria_keyshortcuts(SharedString::from("Ctrl+Tab Ctrl+Shift+Tab"))
@@ -12595,8 +13026,33 @@ impl ShellView {
             let armed_selected = armed_menu == Some(menu);
             let title = menu.title();
             let title_label = i18n::t(title);
-            let mnemonic = accessibility::top_menu_mnemonic(menu);
-            let access_key = SharedString::from(format!("F10 Alt+{mnemonic}"));
+            let menu_command = Self::top_menu_command_id(menu);
+            let menu_chord = state.keymap.primary_chord(menu_command);
+            // Letter chip + Alt+<letter> only while the keymap still binds an
+            // Alt+letter chord to this menu (cleared/rebound hides it).
+            let mnemonic = menu_chord.and_then(|chord| {
+                if chord.alt && !chord.ctrl && !chord.shift && !chord.meta && chord.key.len() == 1 {
+                    chord
+                        .key
+                        .chars()
+                        .next()
+                        .filter(|ch| ch.is_ascii_alphanumeric())
+                } else {
+                    None
+                }
+            });
+            let mut access_keys = Vec::new();
+            if let Some(label) = state.keymap.primary_label("nav.menu_arm_f10") {
+                access_keys.push(label);
+            }
+            if let Some(label) = state.keymap.primary_label(menu_command) {
+                access_keys.push(label);
+            }
+            let access_key = SharedString::from(access_keys.join(" "));
+            let menu_tooltip = SharedString::from(match state.keymap.primary_label(menu_command) {
+                Some(label) => format!("{title_label} ({label})"),
+                None => title_label.to_owned(),
+            });
             let title_a11y_entity = cx.entity();
             let mut title_el = div()
                 .id(SharedString::from(format!("menu-title-{title}")))
@@ -12689,14 +13145,12 @@ impl ShellView {
             // While Alt is held the title shows its access-key letter next to
             // the localized label; the tooltip always carries `Title (Alt+X)`.
             if alt_hints {
-                title_el = title_el.child(accessibility::mnemonic_badge(theme, mnemonic));
+                if let Some(mnemonic) = mnemonic {
+                    title_el = title_el.child(accessibility::mnemonic_badge(theme, mnemonic));
+                }
             }
             title_el = title_el.child(title_label);
-            titles = titles.child(accessibility::with_tooltip(
-                title_el,
-                accessibility::menu_title_tooltip(menu),
-                theme,
-            ));
+            titles = titles.child(accessibility::with_tooltip(title_el, menu_tooltip, theme));
         }
         // A subtle right-hand caption gives the window a finished top edge
         // without duplicating the native titlebar text.
@@ -12705,7 +13159,19 @@ impl ShellView {
             .accessibility_id("menu-bar")
             .role(Role::MenuBar)
             .aria_label(shell_tr("Application menu"))
-            .aria_keyshortcuts("F10 Alt+F Alt+E Alt+S Alt+V Alt+T Alt+H")
+            .aria_keyshortcuts({
+                let mut keys = Vec::new();
+                if let Some(label) = state.keymap.primary_label("nav.menu_arm_f10") {
+                    keys.push(label);
+                }
+                for menu in TopMenu::ALL {
+                    if let Some(label) = state.keymap.primary_label(Self::top_menu_command_id(menu))
+                    {
+                        keys.push(label);
+                    }
+                }
+                SharedString::from(keys.join(" "))
+            })
             .flex()
             .flex_row()
             .items_center()
@@ -13243,9 +13709,8 @@ impl ShellView {
                 .items_center()
                 .justify_center();
             if let Some(icon_name) = item.icon {
-                leading = leading.child(
-                    icons::icon(icon_name, icons::ICON_SM, leading_color).flex_none(),
-                );
+                leading = leading
+                    .child(icons::icon(icon_name, icons::ICON_SM, leading_color).flex_none());
             } else if let Some(checked) = item.checked {
                 leading = leading
                     .text_color(if enabled {
@@ -13266,12 +13731,12 @@ impl ShellView {
             if let Some(letter) = mnemonics.get(index).copied().flatten() {
                 row = row.child(accessibility::mnemonic_badge(theme, letter));
             }
-            if let Some(shortcut) = item.shortcut {
+            if let Some(shortcut) = item.shortcut.as_deref() {
                 row = row.child(
                     div()
                         .flex_none()
                         .text_color(theme.text_muted)
-                        .child(shortcut),
+                        .child(SharedString::from(shortcut.to_owned())),
                 );
             }
             if interactive && enabled {

@@ -1370,12 +1370,11 @@ mod tests {
                         },
                     ),
                     METHOD_SFTP_UPLOAD | METHOD_SFTP_DOWNLOAD => {
-                        let direction =
-                            if req.method.as_str() == METHOD_SFTP_UPLOAD {
-                                "upload"
-                            } else {
-                                "download"
-                            };
+                        let direction = if req.method.as_str() == METHOD_SFTP_UPLOAD {
+                            "upload"
+                        } else {
+                            "download"
+                        };
                         IpcResponse::ok(
                             req.id,
                             IpcResult::SftpTransfer {

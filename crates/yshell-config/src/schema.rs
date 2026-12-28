@@ -1369,6 +1369,12 @@ pub struct UiProfile {
     /// hidden. `None` (or an empty value) uses the system Downloads folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sftp_download_directory: Option<String>,
+    /// Keyboard shortcut user overrides (`[ui.keymap]`): stable binding id ->
+    /// canonical chord string, or `""` for an explicitly cleared binding.
+    /// Missing ids inherit the built-in default; unknown/invalid entries are
+    /// ignored by the Shell (docs/design/shortcuts.md §5).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keymap: BTreeMap<String, String>,
 }
 
 impl Default for UiProfile {
@@ -1402,6 +1408,7 @@ impl Default for UiProfile {
             sftp_max_parallel_transfers: default_sftp_max_parallel_transfers(),
             sftp_show_local_directory: true,
             sftp_download_directory: None,
+            keymap: BTreeMap::new(),
         }
     }
 }

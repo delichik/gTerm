@@ -32,6 +32,7 @@
 | [`product/release-and-ci.md`](product/release-and-ci.md) | 当前 CI / Release / Dev build 事实（GPUI-only；Slint 已移出编译/发布/启动；根 workspace/xtask/dist） | 改发布、打包、CI 或判断发布物时 |
 | [`design/gpui-design-language.md`](design/gpui-design-language.md) | **GPUI v2 视觉/交互唯一设计依据**：tokens、层级、字体、间距、圆角、图标、菜单/modal/chips、禁用规则 | 任何 GPUI UI 设计 / 视觉 / 交互改动前 |
 | [`design/main-shell.md`](design/main-shell.md) | **GPUI 主壳结构与交互规范**：主壳/菜单/标签/Dock/Settings/多窗/分屏/管理器与 Phase 记录、验收清单 | 改主壳布局 / 交互 / 文案 / 验收时 |
+| [`design/shortcuts.md`](design/shortcuts.md) | **快捷键系统唯一设计依据**：命令/键位模型、上下文优先级、Xshell 8 默认键位、清除与改键、快捷键工具窗 | 改快捷键、键位、菜单快捷键显示或快捷键工具窗时 |
 | [`design/design-history.md`](design/design-history.md) | **设计史核对**：git 历史里的 WinUI/Fluent 最后视觉线及用户本轮 D41/D43 决定；D40 六槽位工具条/五面板/独立工具窗/中文等历史 IA 哪些必须继承 | 讨论“现在应该是什么设计” / 与历史对齐时 |
 | [`architecture/overview.md`](architecture/overview.md) | 当前实际架构：Host / SessionWorker / MCP daemon / Shell、IPC、GPUI 数据流、重连、shutdown | 改接线、协议、生命周期、排查问题前 |
 | [`migration/gpui-migration-plan.md`](migration/gpui-migration-plan.md) | 迁移阶段、功能对齐矩阵、验收方式、未验证项与风险 | 排期、认领任务、判断“做没做/怎么验”时 |
@@ -70,6 +71,7 @@
 | 知道现在能做什么、不能做什么 | status §1–§4 |
 | 加 / 改一个主壳菜单项、右键菜单、状态 chip | `design/main-shell.md` → `design/gpui-design-language.md` → `agents/frontend.md` |
 | 改颜色 / 间距 / 字号 / 图标 / modal 样式 | `design/gpui-design-language.md` + `crates/yshell-gpui/src/view/theme.rs`、`ui/icons/seg/` |
+| 改 / 清除 / 录制快捷键，或改菜单快捷键显示 | `design/shortcuts.md` |
 | 改 Host 接线、重连、shutdown、投影字段 | `architecture/overview.md` → `agents/backend.md` |
 | 安排下一批迁移 / 做功能对齐评估 | `migration/gpui-migration-plan.md` |
 | 设计新页面 / 连接工具栏 / 编码 / Telnet / 串口 / SSH 算法 | `product/yshell-current-status.md` §2.17 → `design/main-shell.md` §25 → `design/gpui-design-language.md` §20 → `migration/gpui-migration-plan.md` §8 |

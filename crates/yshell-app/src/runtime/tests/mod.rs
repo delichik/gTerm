@@ -24,6 +24,7 @@ mod session_auth;
 mod sessions;
 mod sessions_manager;
 mod sftp;
+mod shortcuts;
 mod tabs;
 mod terminal;
 mod theme;
