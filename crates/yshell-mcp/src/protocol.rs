@@ -11,7 +11,6 @@ pub const METHOD_REQUEST_CONTROL: &str = "request_control";
 pub const METHOD_RELEASE_CONTROL: &str = "release_control";
 pub const METHOD_SESSION_INPUT: &str = "session_input";
 pub const METHOD_SESSION_OUTPUT: &str = "session_output";
-pub const METHOD_SESSION_RUN: &str = "session_run";
 pub const METHOD_SESSION_SEND_KEY: &str = "session_send_key";
 pub const METHOD_SESSION_STATUS: &str = "session_status";
 pub const METHOD_SESSION_SCROLL: &str = "session_scroll";
@@ -19,9 +18,11 @@ pub const METHOD_SESSION_SCREENSHOT: &str = "session_screenshot";
 pub const METHOD_CONNECT_SAVED: &str = "connect_saved";
 pub const METHOD_DISCONNECT_SESSION: &str = "disconnect_session";
 pub const METHOD_DUPLICATE_SESSION: &str = "duplicate_session";
+pub const METHOD_SFTP_UPLOAD: &str = "sftp_upload";
+pub const METHOD_SFTP_DOWNLOAD: &str = "sftp_download";
 
 /// Product boundaries shown in Settings and returned by `get_mcp_info`.
-pub const MCP_BOUNDARIES_TEXT: &str = "Can: list saved profiles and open terminal tabs; after you approve control, read/write terminals, inspect terminal status/scrollback/screenshots, run commands and wait for output, send keys (e.g. Ctrl+C), disconnect or duplicate tabs.\nCannot: fill passwords or accept host keys (do that in the gTerm GUI); control SFTP or tunnels; run without the GUI; let multiple agents hold control at once.";
+pub const MCP_BOUNDARIES_TEXT: &str = "Can: list saved profiles and open terminal tabs; after you approve control, interact with connected terminals like a person with simulated keys (type literal text character by character with session_input, then press keys such as enter, tab, arrows, or Ctrl+C with session_send_key), inspect terminal status/scrollback/screenshots, upload and download files over SFTP on connected SSH tabs, disconnect or duplicate tabs.\nCannot: fill passwords or accept host keys (do that in the gTerm GUI); type into a session that is still connecting or blocked by a password/host-key prompt; have session_input press Enter, run, or wait for a command (use session_send_key for keys); control tunnels or transfer files on local/telnet/serial tabs; run without the GUI; let multiple agents hold control at once.";
 
 /// Host-facing HTTP MCP client config snippet (any MCP client) for the
 /// endpoint actually configured in Settings.
@@ -83,7 +84,19 @@ impl IpcResponse {
             error: Some(IpcErrorBody {
                 code: code.into(),
                 message: message.into(),
+                state: None,
+                blocker: None,
+                tab_id: None,
             }),
+        }
+    }
+
+    #[must_use]
+    pub fn err_body(id: u64, error: IpcErrorBody) -> Self {
+        Self {
+            id,
+            result: None,
+            error: Some(error),
         }
     }
 }
@@ -113,13 +126,6 @@ pub enum IpcResult {
     SessionOutput {
         text: String,
         mode: String,
-    },
-    SessionRun {
-        text: String,
-        timed_out: bool,
-        state: String,
-        blocker: String,
-        tab_id: String,
     },
     TabOpened {
         tab_id: String,
@@ -163,12 +169,32 @@ pub enum IpcResult {
         cursor_in_viewport: bool,
         alternate_screen: bool,
     },
+    SftpTransfer {
+        tab_id: String,
+        direction: String,
+        transfer_id: String,
+        status: String,
+        local_path: String,
+        remote_path: String,
+        overwrite: bool,
+        policy: String,
+        completed: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcErrorBody {
     pub code: String,
     pub message: String,
+    /// Authoritative Host connection state for `not_connected` /
+    /// `unsupported_session` errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Connection blocker (`password`, `host_key`, `connecting`, `local`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

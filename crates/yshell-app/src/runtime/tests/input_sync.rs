@@ -317,7 +317,7 @@ fn ai_input_opts_the_target_session_out_of_sync() {
     let before_other = target_text(&runtime, &sessions[2]);
     // MCP/AI 写入 tab1：tab1 自动退出同步，且这次输入不广播给其它成员。
     runtime
-        .mcp_send_terminal_input(&tabs[1], "ai-command", true)
+        .mcp_send_terminal_input(&tabs[1], "ai-command")
         .expect("ai input");
     let projection = runtime.projection();
     assert!(!runtime.input_sync.is_member(&tabs[1]));

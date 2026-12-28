@@ -19,8 +19,8 @@ use crate::protocol::{
     IpcRequest, IpcResponse, IpcResult, OutputMode, MCP_BOUNDARIES_TEXT, METHOD_CONNECT_SAVED,
     METHOD_DISCONNECT_SESSION, METHOD_DUPLICATE_SESSION, METHOD_GET_MCP_INFO, METHOD_GET_SESSION,
     METHOD_LIST_SAVED, METHOD_LIST_SESSIONS, METHOD_RELEASE_CONTROL, METHOD_REQUEST_CONTROL,
-    METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_RUN, METHOD_SESSION_SCREENSHOT,
-    METHOD_SESSION_SCROLL, METHOD_SESSION_SEND_KEY, METHOD_SESSION_STATUS,
+    METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_SCREENSHOT, METHOD_SESSION_SCROLL,
+    METHOD_SESSION_SEND_KEY, METHOD_SESSION_STATUS, METHOD_SFTP_DOWNLOAD, METHOD_SFTP_UPLOAD,
 };
 
 const MAX_HEADER_LINES: usize = 128;
@@ -481,13 +481,13 @@ fn dispatch_jsonrpc(state: &McpHttpState, client_id: &str, message: &Value) -> V
                         "isError": false
                     }
                 }),
-                Err(message) => json!({
+                Err(error) => json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
                         "content": [{
                             "type": "text",
-                            "text": json!({ "error": message }).to_string()
+                            "text": error.to_json().to_string()
                         }],
                         "isError": true
                     }
@@ -502,12 +502,65 @@ fn dispatch_jsonrpc(state: &McpHttpState, client_id: &str, message: &Value) -> V
     }
 }
 
+/// Structured MCP tool error. Protocol-level failures keep `code`, and
+/// connection failures add the Host-authoritative `state` / `blocker` / `tab_id`.
+#[derive(Debug, Clone)]
+struct ToolError {
+    code: String,
+    message: String,
+    state: Option<String>,
+    blocker: Option<String>,
+    tab_id: Option<String>,
+}
+
+impl ToolError {
+    fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            state: None,
+            blocker: None,
+            tab_id: None,
+        }
+    }
+
+    fn from_ipc(error: crate::protocol::IpcErrorBody) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+            state: error.state,
+            blocker: error.blocker,
+            tab_id: error.tab_id,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "error".to_owned(),
+            Value::String(format!("{}: {}", self.code, self.message)),
+        );
+        object.insert("message".to_owned(), Value::String(self.message.clone()));
+        object.insert("code".to_owned(), Value::String(self.code.clone()));
+        if let Some(state) = &self.state {
+            object.insert("state".to_owned(), Value::String(state.clone()));
+        }
+        if let Some(blocker) = &self.blocker {
+            object.insert("blocker".to_owned(), Value::String(blocker.clone()));
+        }
+        if let Some(tab_id) = &self.tab_id {
+            object.insert("tab_id".to_owned(), Value::String(tab_id.clone()));
+        }
+        Value::Object(object)
+    }
+}
+
 fn dispatch_tool(
     state: &McpHttpState,
     client_id: &str,
     name: &str,
     arguments: &Value,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, ToolError> {
     let method = match name {
         "get_mcp_info" => METHOD_GET_MCP_INFO,
         "list_saved_sessions" => METHOD_LIST_SAVED,
@@ -520,12 +573,18 @@ fn dispatch_tool(
         "session_status" => METHOD_SESSION_STATUS,
         "session_scroll" => METHOD_SESSION_SCROLL,
         "session_screenshot" => METHOD_SESSION_SCREENSHOT,
-        "session_run" => METHOD_SESSION_RUN,
         "session_send_key" => METHOD_SESSION_SEND_KEY,
         "connect_saved" => METHOD_CONNECT_SAVED,
         "disconnect_session" => METHOD_DISCONNECT_SESSION,
         "duplicate_session" => METHOD_DUPLICATE_SESSION,
-        other => return Err(format!("unknown tool: {other}")),
+        "sftp_upload" => METHOD_SFTP_UPLOAD,
+        "sftp_download" => METHOD_SFTP_DOWNLOAD,
+        other => {
+            return Err(ToolError::new(
+                "unknown_tool",
+                format!("unknown tool: {other}"),
+            ))
+        }
     };
 
     if name == "session_output" {
@@ -534,13 +593,19 @@ fn dispatch_tool(
             .and_then(Value::as_str)
             .unwrap_or_default();
         if OutputMode::parse(mode).is_none() {
-            return Err(format!("invalid mode `{mode}`"));
+            return Err(ToolError::new(
+                "invalid_arguments",
+                format!("invalid mode `{mode}`"),
+            ));
         }
     }
     if name == "session_screenshot" {
         if let Some(format) = arguments.get("format").and_then(Value::as_str) {
             if !matches!(format, "ansi" | "png") {
-                return Err(format!("invalid screenshot format `{format}`"));
+                return Err(ToolError::new(
+                    "invalid_arguments",
+                    format!("invalid screenshot format `{format}`"),
+                ));
             }
         }
     }
@@ -554,10 +619,10 @@ fn dispatch_tool(
     };
     let response = (state.on_request)(request);
     if let Some(error) = response.error {
-        return Err(format!("{}: {}", error.code, error.message));
+        return Err(ToolError::from_ipc(error));
     }
     let Some(result) = response.result else {
-        return Err("empty MCP result".to_owned());
+        return Err(ToolError::new("empty_result", "empty MCP result"));
     };
     Ok(result_content(&result))
 }
@@ -869,7 +934,7 @@ pub fn tool_descriptors() -> Vec<Value> {
     vec![
         tool(
             "get_mcp_info",
-            "gTerm MCP status, product boundaries, and endpoint config hint. No control required. Terminal sessions only — not SFTP/tunnels; passwords and host keys stay in the GUI.",
+            "gTerm MCP status, product boundaries, and endpoint config hint. No control required. Covers terminal sessions and SFTP file transfer on connected SSH tabs (not tunnels); passwords and host keys stay in the GUI.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
@@ -879,7 +944,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "list_sessions",
-            "List open terminal tabs. Each entry includes state and blocker (none|password|host_key|connecting|…). SFTP tabs are out of scope.",
+            "List open terminal tabs. Each entry includes state and blocker (none|password|host_key|connecting|…). Wait for state=\"connected\", connected=true, and blocker=\"none\" before sending input or keys. SFTP view tabs are out of scope.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
@@ -907,42 +972,23 @@ pub fn tool_descriptors() -> Vec<Value> {
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
-            "session_run",
-            "Primary primitive: optionally send text (append newline by default), then wait until quiet, regex match, or timeout. Set cancel_on_timeout=true to send Ctrl+C if timeout_ms is reached. Returns JSON text/timed_out/state/blocker. Requires control.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "tab_id": { "type": "string" },
-                    "text": { "type": "string" },
-                    "append_newline": { "type": "boolean", "default": true },
-                    "timeout_ms": { "type": "integer", "minimum": 100, "default": 15000 },
-                    "until_quiet_ms": { "type": "integer", "minimum": 0, "default": 400 },
-                    "until_regex": { "type": "string" },
-                    "cancel_on_timeout": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Send Ctrl+C to abort the running remote command if timeout_ms is reached."
-                    }
-                },
-                "required": ["tab_id"]
-            }),
-        ),
-        tool(
             "session_input",
-            "Send text to a terminal tab without waiting (advanced). Prefer session_run. Requires control. Does not steal focus sync broadcast.",
+            "Type literal text into a terminal tab as simulated keyboard input, one character at a time, encoded with the target session's current encoding/key mode. This never appends Enter and never runs or waits for a command; to act like a person, call session_input with the text, then call session_send_key with \"enter\" (or \"tab\", arrows, \"ctrl+c\", ...). Control characters are rejected in text; unmappable characters reject the whole batch and send nothing. First check get_session/list_sessions: only a connected session (blocker=\"none\") accepts input; connecting, password/host-key prompts, disconnected, and failed sessions return a structured not_connected error with state/blocker. Requires control; does not steal focus or broadcast input.",
             json!({
                 "type": "object",
                 "properties": {
                     "tab_id": { "type": "string" },
-                    "text": { "type": "string" },
-                    "append_newline": { "type": "boolean", "default": true }
+                    "text": {
+                        "type": "string",
+                        "description": "Literal text to type; do not include newlines or other control characters."
+                    }
                 },
                 "required": ["tab_id", "text"]
             }),
         ),
         tool(
             "session_output",
-            "One-shot terminal read (advanced; no wait). Prefer session_run for running commands. Modes: visible = always the live bottom screen (ignores session_scroll offset); viewport = currently displayed scrolled viewport at viewport_offset (matches session_scroll and session_screenshot; equals visible only when viewport_offset is 0); since_input = lines since last input watermark; last_line = last buffer line; last_n = trailing n buffer lines (default 20). Requires control.",
+            "One-shot terminal read (no wait; never runs commands). Read the screen after typing with session_input and pressing keys with session_send_key. Modes: visible = always the live bottom screen (ignores session_scroll offset); viewport = currently displayed scrolled viewport at viewport_offset (matches session_scroll and session_screenshot; equals visible only when viewport_offset is 0); since_input = lines since last input watermark; last_line = last buffer line; last_n = trailing n buffer lines (default 20). Requires control.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1002,7 +1048,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         ),
         tool(
             "session_send_key",
-            "Send a key to a tab: enter, tab, escape, backspace, up/down/left/right, f1-f12, insert, space, or ctrl+c / ctrl+d / alt+…. Requires control.",
+            "Press one simulated key on a terminal tab: enter, tab, escape, backspace, up/down/left/right, home/end, pageup/pagedown, f1-f12, insert, space, or chords such as ctrl+c / ctrl+d / alt+…. Use this after session_input to submit typed text or to control the remote program; it never types text on its own. Check connection state first: only connected sessions (blocker=\"none\") accept keys; connecting, password/host-key prompts, disconnected, and failed sessions return a structured not_connected error with state/blocker. Requires control.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1040,6 +1086,42 @@ pub fn tool_descriptors() -> Vec<Value> {
                 "type": "object",
                 "properties": { "tab_id": { "type": "string" } },
                 "required": ["tab_id"]
+            }),
+        ),
+        tool(
+            "sftp_upload",
+            "Upload one local file to an explicit absolute remote path over SFTP on a connected SSH tab. Requires control. Only real connected SSH sessions are accepted; local, telnet, serial, provider, and not-connected tabs are rejected with structured errors (code/state/blocker/tab_id). Wait for get_session state=\"connected\" and blocker=\"none\" first. The existing SFTP worker/transfer queue handles the transfer: this tool returns a transfer_id and its real queue status (queued/running; not a completion claim) plus the local/remote paths, and completion is visible in the gTerm Transfers drawer. Existing remote files are never overwritten unless overwrite=true (default false uses the SFTP skip policy).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "local_path": { "type": "string", "description": "Existing local file path to upload." },
+                    "remote_path": { "type": "string", "description": "Absolute remote destination file path." },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly allow replacing an existing remote file. Default false never overwrites."
+                    }
+                },
+                "required": ["tab_id", "local_path", "remote_path"]
+            }),
+        ),
+        tool(
+            "sftp_download",
+            "Download one remote file from an explicit absolute remote path to an explicit local path over SFTP on a connected SSH tab. Requires control. Only real connected SSH sessions are accepted; local, telnet, serial, provider, and not-connected tabs are rejected with structured errors (code/state/blocker/tab_id). Wait for get_session state=\"connected\" and blocker=\"none\" first. The existing SFTP worker/transfer queue handles the transfer: this tool returns a transfer_id and its real queue status (queued/running; not a completion claim) plus the remote/local paths, and completion is visible in the gTerm Transfers drawer. Existing local files are never overwritten unless overwrite=true (default false uses the SFTP skip policy).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "remote_path": { "type": "string", "description": "Absolute remote source file path." },
+                    "local_path": { "type": "string", "description": "Local destination file path." },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly allow replacing an existing local file. Default false never overwrites."
+                    }
+                },
+                "required": ["tab_id", "remote_path", "local_path"]
             }),
         ),
     ]
@@ -1122,18 +1204,26 @@ fn result_json(result: &IpcResult) -> Value {
         IpcResult::ConnectedSessions { sessions } => json!({ "sessions": sessions }),
         IpcResult::SessionInfo { session } => json!({ "session": session }),
         IpcResult::SessionOutput { text, mode } => json!({ "text": text, "mode": mode }),
-        IpcResult::SessionRun {
-            text,
-            timed_out,
-            state,
-            blocker,
+        IpcResult::SftpTransfer {
             tab_id,
+            direction,
+            transfer_id,
+            status,
+            local_path,
+            remote_path,
+            overwrite,
+            policy,
+            completed,
         } => json!({
-            "text": text,
-            "timed_out": timed_out,
-            "state": state,
-            "blocker": blocker,
             "tab_id": tab_id,
+            "direction": direction,
+            "transfer_id": transfer_id,
+            "status": status,
+            "local_path": local_path,
+            "remote_path": remote_path,
+            "overwrite": overwrite,
+            "policy": policy,
+            "completed": completed,
         }),
         IpcResult::TabOpened {
             tab_id,
@@ -1266,6 +1356,57 @@ mod tests {
                             IpcResult::SessionOutput {
                                 text: "terminal output ok".to_owned(),
                                 mode,
+                            },
+                        )
+                    }
+                    METHOD_SESSION_INPUT => IpcResponse::err_body(
+                        req.id,
+                        crate::protocol::IpcErrorBody {
+                            code: "not_connected".to_owned(),
+                            message: "wait for the connection to complete".to_owned(),
+                            state: Some("connecting".to_owned()),
+                            blocker: Some("password".to_owned()),
+                            tab_id: Some("t1".to_owned()),
+                        },
+                    ),
+                    METHOD_SFTP_UPLOAD | METHOD_SFTP_DOWNLOAD => {
+                        let direction =
+                            if req.method.as_str() == METHOD_SFTP_UPLOAD {
+                                "upload"
+                            } else {
+                                "download"
+                            };
+                        IpcResponse::ok(
+                            req.id,
+                            IpcResult::SftpTransfer {
+                                tab_id: req
+                                    .params
+                                    .get("tab_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("t1")
+                                    .to_owned(),
+                                direction: direction.to_owned(),
+                                transfer_id: "sftp-transfer-1".to_owned(),
+                                status: "running".to_owned(),
+                                local_path: req
+                                    .params
+                                    .get("local_path")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                remote_path: req
+                                    .params
+                                    .get("remote_path")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                overwrite: req
+                                    .params
+                                    .get("overwrite")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                policy: "skip".to_owned(),
+                                completed: false,
                             },
                         )
                     }
@@ -1788,6 +1929,143 @@ mod tests {
             .expect("screenshot desc");
         assert!(screenshot_desc.contains("cursor_visible"));
         assert!(screenshot_desc.contains("cursor_in_viewport"));
+
+        assert!(tools
+            .iter()
+            .all(|entry| entry["name"].as_str() != Some("session_run")));
+        let input_tool = find_tool("session_input");
+        let input_desc = input_tool["description"].as_str().expect("input desc");
+        assert!(input_desc.contains("never appends Enter"));
+        assert!(input_desc.contains("session_send_key"));
+        assert!(input_desc.contains("not_connected"));
+        assert!(input_tool["inputSchema"]["properties"]
+            .get("append_newline")
+            .is_none());
+        assert!(!output_desc.contains("session_run"));
+        let key_desc = find_tool("session_send_key")["description"]
+            .as_str()
+            .expect("key desc");
+        assert!(key_desc.contains("session_input"));
+        assert!(key_desc.contains("not_connected"));
+
+        let upload = find_tool("sftp_upload");
+        let upload_desc = upload["description"].as_str().expect("upload desc");
+        assert!(upload_desc.contains("transfer_id"));
+        assert!(upload_desc.contains("overwrite=true"));
+        let upload_required = upload["inputSchema"]["required"]
+            .as_array()
+            .expect("upload required");
+        assert!(upload_required.iter().any(|v| v.as_str() == Some("tab_id")));
+        assert!(upload_required
+            .iter()
+            .any(|v| v.as_str() == Some("local_path")));
+        assert!(upload_required
+            .iter()
+            .any(|v| v.as_str() == Some("remote_path")));
+        let download = find_tool("sftp_download");
+        let download_desc = download["description"].as_str().expect("download desc");
+        assert!(download_desc.contains("Only real connected SSH"));
+        assert!(download_desc.contains("overwrite=true"));
+    }
+
+    #[test]
+    fn sftp_tools_forward_sftp_transfer_results_and_structured_connection_errors() {
+        let (port, shutdown, _holder, server) = spawn_test_server("secret-key");
+        let auth = [("Authorization", "Bearer secret-key")];
+        let (status, headers, _) = http_exchange(
+            port,
+            "POST",
+            "/mcp",
+            &auth,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}).to_string(),
+        );
+        assert_eq!(status, 200);
+        let session_id = headers
+            .get("mcp-session-id")
+            .expect("Mcp-Session-Id header")
+            .clone();
+        let session_headers = [
+            ("Authorization", "Bearer secret-key"),
+            ("Mcp-Session-Id", session_id.as_str()),
+        ];
+        let (status, _, _) = http_exchange(
+            port,
+            "POST",
+            "/mcp",
+            &session_headers,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"request_control","arguments":{}}}).to_string(),
+        );
+        assert_eq!(status, 200);
+
+        let (status, _, body) = http_exchange(
+            port,
+            "POST",
+            "/mcp",
+            &session_headers,
+            &json!({
+                "jsonrpc":"2.0",
+                "id":3,
+                "method":"tools/call",
+                "params":{
+                    "name":"sftp_upload",
+                    "arguments":{
+                        "tab_id":"t1",
+                        "local_path":"C:/tmp/a.txt",
+                        "remote_path":"/home/u/a.txt",
+                        "overwrite":false
+                    }
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(status, 200);
+        let upload_json: Value = serde_json::from_str(&body).expect("upload json");
+        assert_eq!(upload_json["result"]["isError"], Value::Bool(false));
+        let payload: Value = serde_json::from_str(
+            upload_json["result"]["content"][0]["text"]
+                .as_str()
+                .expect("upload payload text"),
+        )
+        .expect("upload payload json");
+        assert_eq!(payload["transfer_id"], "sftp-transfer-1");
+        assert_eq!(payload["status"], "running");
+        assert_eq!(payload["completed"], false);
+        assert_eq!(payload["policy"], "skip");
+        assert_eq!(payload["local_path"], "C:/tmp/a.txt");
+        assert_eq!(payload["remote_path"], "/home/u/a.txt");
+
+        let (status, _, body) = http_exchange(
+            port,
+            "POST",
+            "/mcp",
+            &session_headers,
+            &json!({
+                "jsonrpc":"2.0",
+                "id":4,
+                "method":"tools/call",
+                "params":{
+                    "name":"session_input",
+                    "arguments":{"tab_id":"t1","text":"pwd"}
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(status, 200);
+        let input_json: Value = serde_json::from_str(&body).expect("input json");
+        assert_eq!(input_json["result"]["isError"], Value::Bool(true));
+        let error: Value = serde_json::from_str(
+            input_json["result"]["content"][0]["text"]
+                .as_str()
+                .expect("error payload text"),
+        )
+        .expect("error payload json");
+        assert_eq!(error["code"], "not_connected");
+        assert_eq!(error["state"], "connecting");
+        assert_eq!(error["blocker"], "password");
+        assert_eq!(error["tab_id"], "t1");
+
+        shutdown.store(true, Ordering::SeqCst);
+        server.join().expect("server");
     }
 
     #[test]

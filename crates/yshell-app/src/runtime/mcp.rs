@@ -1,5 +1,7 @@
 //! MCP control lock, consent, and per-tab terminal I/O for the GUI bridge.
 
+use std::fs;
+use std::path::PathBuf;
 use std::sync::mpsc;
 
 use base64::Engine as _;
@@ -11,11 +13,14 @@ use yshell_mcp::{
     METHOD_DISCONNECT_SESSION, METHOD_DUPLICATE_SESSION, METHOD_GET_MCP_INFO, METHOD_GET_SESSION,
     METHOD_LIST_CONNECTED, METHOD_LIST_SAVED, METHOD_LIST_SESSIONS, METHOD_RELEASE_CONTROL,
     METHOD_REQUEST_CONTROL, METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_SCREENSHOT,
-    METHOD_SESSION_SCROLL, METHOD_SESSION_SEND_KEY, METHOD_SESSION_STATUS,
+    METHOD_SESSION_SCROLL, METHOD_SESSION_SEND_KEY, METHOD_SESSION_STATUS, METHOD_SFTP_DOWNLOAD,
+    METHOD_SFTP_UPLOAD,
 };
+use yshell_sftp::{OverwritePolicy, TransferStatus, TreeTransferOptions};
 
 use crate::error::{AppError, AppResult};
 use crate::session_runtime::SessionRuntime;
+use crate::sftp_jobs::SftpJobSpec;
 
 use super::*;
 
@@ -398,6 +403,9 @@ impl AppRuntime {
         Err(IpcErrorBody {
             code: "user_connection_denied".into(),
             message: "AI control of user-created connections is disabled in Settings → MCP".into(),
+            state: None,
+            blocker: None,
+            tab_id: None,
         })
     }
 
@@ -532,7 +540,6 @@ impl AppRuntime {
     ///
     /// `request_control` must use [`Self::mcp_begin_request_control`] from the
     /// IPC worker instead — blocking here would freeze the consent dialog.
-    /// `session_run` is handled on the IPC worker (wait loop).
     pub fn handle_mcp_ipc(&mut self, request: IpcRequest) -> IpcResponse {
         if !self.verify_mcp_endpoint_token(&request.token) {
             return IpcResponse::err(request.id, "unauthorized", "invalid MCP endpoint token");
@@ -588,6 +595,8 @@ impl AppRuntime {
             METHOD_CONNECT_SAVED => self.mcp_connect_saved_ipc(request),
             METHOD_DISCONNECT_SESSION => self.mcp_disconnect_ipc(request),
             METHOD_DUPLICATE_SESSION => self.mcp_duplicate_ipc(request),
+            METHOD_SFTP_UPLOAD => self.mcp_sftp_upload_ipc(request),
+            METHOD_SFTP_DOWNLOAD => self.mcp_sftp_download_ipc(request),
             other => IpcResponse::err(
                 request.id,
                 "method_not_found",
@@ -610,10 +619,16 @@ impl AppRuntime {
             McpControlPhase::Controlling { .. } => Err(IpcErrorBody {
                 code: "control_held".into(),
                 message: "another client holds AI control".into(),
+                state: None,
+                blocker: None,
+                tab_id: None,
             }),
             _ => Err(IpcErrorBody {
                 code: "control_required".into(),
                 message: "call request_control and wait for user approval first".into(),
+                state: None,
+                blocker: None,
+                tab_id: None,
             }),
         }
     }
@@ -740,6 +755,166 @@ impl AppRuntime {
             return None;
         }
         tab.session_id().map(str::to_owned)
+    }
+
+    /// Host-authoritative gate for MCP keyboard input: only a terminal tab
+    /// whose runtime session is actually `Connected` and has no pending
+    /// password/host-key blocker may receive simulated keys or typed text.
+    /// A connected local shell is an ordinary terminal and stays usable; the
+    /// SSH-only restriction belongs to the SFTP transfer tools below.
+    fn mcp_require_connected_terminal(&self, tab_id: &str) -> Result<(), IpcErrorBody> {
+        if tab_id.is_empty() {
+            return Err(IpcErrorBody {
+                code: "invalid_arguments".into(),
+                message: "tab_id is required".into(),
+                state: None,
+                blocker: None,
+                tab_id: None,
+            });
+        }
+        let Some(tab) = self.tabs.iter().find(|tab| tab.tab_id == tab_id) else {
+            return Err(IpcErrorBody {
+                code: "not_found".into(),
+                message: format!("terminal tab `{tab_id}` was not found"),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        };
+        if !matches!(tab.kind, tabs::TabKind::Terminal { .. }) {
+            return Err(IpcErrorBody {
+                code: "not_found".into(),
+                message: format!("terminal tab `{tab_id}` was not found"),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        }
+        let Some(session_id) = tab.session_id() else {
+            return Err(IpcErrorBody {
+                code: "not_found".into(),
+                message: format!("terminal tab `{tab_id}` has no runtime session"),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        };
+        let Some(session) = self.sessions.get(session_id) else {
+            return Err(IpcErrorBody {
+                code: "not_found".into(),
+                message: "runtime session is missing".into(),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        };
+        let state = session_state_id(session.state).to_owned();
+        let blocker = self.mcp_blocker_for_session(session_id, session.state);
+        if session.state != SessionState::Connected || blocker != "none" {
+            return Err(IpcErrorBody {
+                code: "not_connected".into(),
+                message: format!(
+                    "tab `{tab_id}` is not connected (state={state}, blocker={blocker}); wait for the connection to complete before sending input or keys"
+                ),
+                state: Some(state),
+                blocker: Some(blocker),
+                tab_id: Some(tab_id.to_owned()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Effective SSH config for an already connected, non-provider SSH tab.
+    fn mcp_ssh_sftp_config_for_tab(
+        &self,
+        tab_id: &str,
+    ) -> Result<yshell_ssh::SshConnectionConfig, IpcErrorBody> {
+        if tab_id.is_empty() {
+            return Err(IpcErrorBody {
+                code: "invalid_arguments".into(),
+                message: "tab_id is required".into(),
+                state: None,
+                blocker: None,
+                tab_id: None,
+            });
+        }
+        let Some(tab) = self.tabs.iter().find(|tab| tab.tab_id == tab_id) else {
+            return Err(IpcErrorBody {
+                code: "not_found".into(),
+                message: format!("terminal tab `{tab_id}` was not found"),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        };
+        if !matches!(tab.kind, tabs::TabKind::Terminal { .. }) {
+            return Err(IpcErrorBody {
+                code: "unsupported_session".into(),
+                message: format!(
+                    "SFTP is only available for connected SSH terminal tabs; tab `{tab_id}` is not a terminal tab"
+                ),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        }
+        let Some(session_id) = tab.session_id() else {
+            return Err(IpcErrorBody {
+                code: "not_found".into(),
+                message: format!("terminal tab `{tab_id}` has no runtime session"),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        };
+        let Some(session) = self.sessions.get(session_id) else {
+            return Err(IpcErrorBody {
+                code: "not_found".into(),
+                message: "runtime session is missing".into(),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        };
+        let state = session_state_id(session.state).to_owned();
+        let provider = matches!(
+            &session.source,
+            crate::session_runtime::SessionSource::Provider { .. }
+        );
+        if session.is_local()
+            || session.transport_kind != crate::session_runtime::TransportKind::Ssh
+            || provider
+        {
+            let blocker = if session.is_local() {
+                "local".to_owned()
+            } else if provider {
+                "provider".to_owned()
+            } else {
+                session.transport_kind.id().to_owned()
+            };
+            return Err(IpcErrorBody {
+                code: "unsupported_session".into(),
+                message: format!(
+                    "SFTP is only available for connected SSH sessions; tab `{tab_id}` is {blocker} (state={state})"
+                ),
+                state: Some(state),
+                blocker: Some(blocker),
+                tab_id: Some(tab_id.to_owned()),
+            });
+        }
+        let blocker = self.mcp_blocker_for_session(session_id, session.state);
+        if session.state != SessionState::Connected || blocker != "none" {
+            return Err(IpcErrorBody {
+                code: "not_connected".into(),
+                message: format!(
+                    "tab `{tab_id}` is not connected (state={state}, blocker={blocker}); wait for the SSH connection to complete before using SFTP"
+                ),
+                state: Some(state),
+                blocker: Some(blocker),
+                tab_id: Some(tab_id.to_owned()),
+            });
+        }
+        Ok(self.effective_ssh_config(&session.ssh_config))
     }
 
     fn mcp_get_session_ipc(&mut self, request: IpcRequest) -> IpcResponse {
@@ -972,7 +1147,7 @@ impl AppRuntime {
 
     fn mcp_session_input_ipc(&mut self, request: IpcRequest) -> IpcResponse {
         if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
+            return IpcResponse::err_body(request.id, error);
         }
         let tab_id = request
             .params
@@ -980,19 +1155,27 @@ impl AppRuntime {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         if let Err(error) = self.mcp_allow_control_tab(tab_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
+            return IpcResponse::err_body(request.id, error);
+        }
+        if let Err(error) = self.mcp_require_connected_terminal(tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
+        if request.params.get("append_newline").is_some() {
+            return IpcResponse::err(
+                request.id,
+                "invalid_arguments",
+                "append_newline is no longer supported: session_input only types literal text and never presses Enter. Call session_send_key with key=\"enter\" after typing.",
+            );
         }
         let text = request
             .params
             .get("text")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        let append_newline = request
-            .params
-            .get("append_newline")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        match self.mcp_send_terminal_input(tab_id, text, append_newline) {
+        if let Err((code, message)) = mcp_validate_typed_text(text) {
+            return IpcResponse::err(request.id, code, message);
+        }
+        match self.mcp_send_terminal_input(tab_id, text) {
             Ok(()) => IpcResponse::ok(request.id, IpcResult::Ok),
             Err(error) => IpcResponse::err(request.id, "input_failed", error.to_string()),
         }
@@ -1045,7 +1228,7 @@ impl AppRuntime {
 
     fn mcp_session_send_key_ipc(&mut self, request: IpcRequest) -> IpcResponse {
         if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
+            return IpcResponse::err_body(request.id, error);
         }
         let tab_id = request
             .params
@@ -1053,7 +1236,10 @@ impl AppRuntime {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         if let Err(error) = self.mcp_allow_control_tab(tab_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
+            return IpcResponse::err_body(request.id, error);
+        }
+        if let Err(error) = self.mcp_require_connected_terminal(tab_id) {
+            return IpcResponse::err_body(request.id, error);
         }
         let key = request
             .params
@@ -1187,28 +1373,291 @@ impl AppRuntime {
         }
     }
 
-    /// Send bytes to a specific terminal tab without focus steal or N9 sync fan-out.
+    fn mcp_sftp_upload_ipc(&mut self, request: IpcRequest) -> IpcResponse {
+        if let Err(error) = self.mcp_require_control(&request.client_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
+        let params = &request.params;
+        let tab_id = params
+            .get("tab_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if let Err(error) = self.mcp_allow_control_tab(&tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
+        let config = match self.mcp_ssh_sftp_config_for_tab(&tab_id) {
+            Ok(config) => config,
+            Err(error) => return IpcResponse::err_body(request.id, error),
+        };
+        let local_raw = params
+            .get("local_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let remote_raw = params
+            .get("remote_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if local_raw.is_empty() {
+            return IpcResponse::err(request.id, "invalid_arguments", "local_path is required");
+        }
+        if remote_raw.is_empty() {
+            return IpcResponse::err(request.id, "invalid_arguments", "remote_path is required");
+        }
+        let overwrite = match params.get("overwrite") {
+            None => false,
+            Some(value) => match value.as_bool() {
+                Some(flag) => flag,
+                None => {
+                    return IpcResponse::err(
+                        request.id,
+                        "invalid_arguments",
+                        "overwrite must be a boolean",
+                    )
+                }
+            },
+        };
+        let remote_path = match normalize_remote_path(&remote_raw) {
+            Ok(path) => path,
+            Err(error) => {
+                return IpcResponse::err(request.id, "invalid_arguments", error.to_string())
+            }
+        };
+        if remote_raw.ends_with('/') || remote_path == "/" || remote_path.ends_with('/') {
+            return IpcResponse::err(
+                request.id,
+                "invalid_arguments",
+                "remote_path must be a file path, not a directory",
+            );
+        }
+        let local_path = PathBuf::from(&local_raw);
+        let metadata = match fs::metadata(&local_path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                return IpcResponse::err(
+                    request.id,
+                    "local_path_unavailable",
+                    format!(
+                        "local path `{}` is not readable: {error}",
+                        local_path.display()
+                    ),
+                )
+            }
+        };
+        if !metadata.is_file() {
+            return IpcResponse::err(
+                request.id,
+                "invalid_arguments",
+                format!(
+                    "local_path `{}` must be a regular file for sftp_upload",
+                    local_path.display()
+                ),
+            );
+        }
+        let policy = if overwrite {
+            OverwritePolicy::Overwrite
+        } else {
+            OverwritePolicy::Skip
+        };
+        let spec = SftpJobSpec::UploadFile {
+            config,
+            local: local_path.clone(),
+            remote: remote_path.clone(),
+            options: TreeTransferOptions {
+                overwrite: policy,
+                follow_symlinks: false,
+            },
+        };
+        let local_text = local_path.display().to_string();
+        self.mcp_queue_sftp_transfer(
+            request,
+            tab_id,
+            "upload",
+            local_text,
+            remote_path,
+            overwrite,
+            spec,
+        )
+    }
+
+    fn mcp_sftp_download_ipc(&mut self, request: IpcRequest) -> IpcResponse {
+        if let Err(error) = self.mcp_require_control(&request.client_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
+        let params = &request.params;
+        let tab_id = params
+            .get("tab_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if let Err(error) = self.mcp_allow_control_tab(&tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
+        let config = match self.mcp_ssh_sftp_config_for_tab(&tab_id) {
+            Ok(config) => config,
+            Err(error) => return IpcResponse::err_body(request.id, error),
+        };
+        let remote_raw = params
+            .get("remote_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let local_raw = params
+            .get("local_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if remote_raw.is_empty() {
+            return IpcResponse::err(request.id, "invalid_arguments", "remote_path is required");
+        }
+        if local_raw.is_empty() {
+            return IpcResponse::err(request.id, "invalid_arguments", "local_path is required");
+        }
+        let overwrite = match params.get("overwrite") {
+            None => false,
+            Some(value) => match value.as_bool() {
+                Some(flag) => flag,
+                None => {
+                    return IpcResponse::err(
+                        request.id,
+                        "invalid_arguments",
+                        "overwrite must be a boolean",
+                    )
+                }
+            },
+        };
+        let remote_path = match normalize_remote_path(&remote_raw) {
+            Ok(path) => path,
+            Err(error) => {
+                return IpcResponse::err(request.id, "invalid_arguments", error.to_string())
+            }
+        };
+        if remote_raw.ends_with('/') || remote_path == "/" || remote_path.ends_with('/') {
+            return IpcResponse::err(
+                request.id,
+                "invalid_arguments",
+                "remote_path must be a file path, not a directory",
+            );
+        }
+        if local_raw.ends_with('/') || local_raw.ends_with('\\') {
+            return IpcResponse::err(
+                request.id,
+                "invalid_arguments",
+                "local_path must be a file path, not a directory",
+            );
+        }
+        let local_path = PathBuf::from(&local_raw);
+        if fs::metadata(&local_path).is_ok_and(|metadata| metadata.is_dir()) {
+            return IpcResponse::err(
+                request.id,
+                "invalid_arguments",
+                format!(
+                    "local_path `{}` is a directory; pass a destination file path",
+                    local_path.display()
+                ),
+            );
+        }
+        let policy = if overwrite {
+            OverwritePolicy::Overwrite
+        } else {
+            OverwritePolicy::Skip
+        };
+        let spec = SftpJobSpec::DownloadFile {
+            config,
+            remote: remote_path.clone(),
+            local: local_path.clone(),
+            options: TreeTransferOptions {
+                overwrite: policy,
+                follow_symlinks: false,
+            },
+        };
+        let local_text = local_path.display().to_string();
+        self.mcp_queue_sftp_transfer(
+            request,
+            tab_id,
+            "download",
+            local_text,
+            remote_path,
+            overwrite,
+            spec,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_queue_sftp_transfer(
+        &mut self,
+        request: IpcRequest,
+        tab_id: String,
+        direction: &'static str,
+        local_path: String,
+        remote_path: String,
+        overwrite: bool,
+        spec: SftpJobSpec,
+    ) -> IpcResponse {
+        let policy = if overwrite {
+            OverwritePolicy::Overwrite
+        } else {
+            OverwritePolicy::Skip
+        };
+        let transfer_id = match self.submit_sftp_spec(spec) {
+            Ok(transfer_id) => transfer_id,
+            Err(error) => {
+                return IpcResponse::err(request.id, "sftp_queue_failed", error.to_string())
+            }
+        };
+        let status = self
+            .transfer_queue
+            .tasks
+            .iter()
+            .find(|task| task.id == transfer_id)
+            .map(|task| mcp_transfer_status_id(task.status).to_owned())
+            .unwrap_or_else(|| "queued".to_owned());
+        let completed = status == "completed";
+        IpcResponse::ok(
+            request.id,
+            IpcResult::SftpTransfer {
+                tab_id,
+                direction: direction.to_owned(),
+                transfer_id,
+                status,
+                local_path,
+                remote_path,
+                overwrite,
+                policy: overwrite_policy_id(policy).to_owned(),
+                completed,
+            },
+        )
+    }
+
+    /// Type literal text into a specific terminal tab as simulated keyboard
+    /// input, without appending Enter, stealing focus, or syncing to peers.
     pub fn mcp_send_terminal_input(
         &mut self,
         tab_id: &str,
         text: &str,
-        append_newline: bool,
     ) -> AppResult<()> {
         if tab_id.is_empty() {
             return Err(AppError::new("tab_id is required"));
         }
-        let mut payload = text.to_owned();
-        if append_newline && !payload.ends_with('\n') {
-            payload.push('\n');
+        self.mcp_require_connected_terminal(tab_id)
+            .map_err(|error| AppError::new(error.message))?;
+        if let Err((_, message)) = mcp_validate_typed_text(text) {
+            return Err(AppError::new(message));
         }
-        if payload.is_empty() {
-            return Ok(());
-        }
-        let bytes = self.encode_mcp_text_input(tab_id, &payload)?;
+        let bytes = self.encode_mcp_text_input(tab_id, text)?;
         self.mcp_write_terminal_bytes(tab_id, &bytes)
     }
 
-    /// Encodes MCP terminal *text* with the target runtime's current encoding.
+    /// Encodes MCP terminal *text* one character at a time with the target
+    /// runtime's current encoding (the same simulated-key text path).
     ///
     /// Text containing characters that the encoding cannot represent is
     /// rejected as a whole (nothing is sent) with an explicit status/error; the
@@ -1226,14 +1675,30 @@ impl AppRuntime {
                 .get_mut(&session_key)
                 .ok_or_else(|| AppError::new("runtime session is missing"))?;
             if runtime.is_local() || !runtime.supports_encoding() {
-                (payload.as_bytes().to_vec(), Vec::new(), String::new())
+                let mut bytes = Vec::new();
+                for ch in payload.chars() {
+                    let mut buffer = [0u8; 4];
+                    bytes.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+                }
+                (bytes, Vec::new(), String::new())
             } else {
+                let encoding_label = runtime.encoding.label().to_owned();
                 let unmappable = runtime.unmappable_text_input(payload);
                 if unmappable.is_empty() {
-                    let (bytes, _) = runtime.encode_text_input(payload);
-                    (bytes, unmappable, String::new())
+                    let mut bytes = Vec::new();
+                    let mut missing_all = Vec::new();
+                    for ch in payload.chars() {
+                        let (encoded, missing) = runtime.encode_text_input(&ch.to_string());
+                        bytes.extend_from_slice(&encoded);
+                        missing_all.extend(missing);
+                    }
+                    if missing_all.is_empty() {
+                        (bytes, Vec::new(), encoding_label)
+                    } else {
+                        (Vec::new(), missing_all, encoding_label)
+                    }
                 } else {
-                    (Vec::new(), unmappable, runtime.encoding.label().to_owned())
+                    (Vec::new(), unmappable, encoding_label)
                 }
             }
         };
@@ -1259,6 +1724,8 @@ impl AppRuntime {
         if tab_id.is_empty() {
             return Err(AppError::new("tab_id is required"));
         }
+        self.mcp_require_connected_terminal(tab_id)
+            .map_err(|error| AppError::new(error.message))?;
         let bytes = self.mcp_encode_key_input(tab_id, key)?;
         self.mcp_write_terminal_bytes(tab_id, &bytes)
     }
@@ -1303,6 +1770,11 @@ impl AppRuntime {
         if bytes.is_empty() {
             return Ok(());
         }
+        // Host-authoritative connection gate: never write into a handshaking,
+        // blocked, disconnected, or failed session. A connected local shell
+        // is an ordinary terminal and remains writable.
+        self.mcp_require_connected_terminal(tab_id)
+            .map_err(|error| AppError::new(error.message))?;
         let session_key = self
             .tabs
             .iter()
@@ -1367,6 +1839,42 @@ impl AppRuntime {
             .get(&session_key)
             .ok_or_else(|| AppError::new("runtime session is missing"))?;
         Ok(session.mcp_output_text(mode, n))
+    }
+}
+
+/// Validates literal text for simulated typing. Control characters (Enter,
+/// Tab, Esc, Ctrl+C, ...) are not text: they must be sent as keys through
+/// `session_send_key` so `session_input` can never submit/execute a command.
+fn mcp_validate_typed_text(text: &str) -> Result<(), (&'static str, String)> {
+    if text.is_empty() {
+        return Err((
+            "invalid_text",
+            "text must not be empty; type literal text with session_input and press keys with session_send_key"
+                .to_owned(),
+        ));
+    }
+    for ch in text.chars() {
+        if ch.is_control() || ('\u{e000}'..='\u{f8ff}').contains(&ch) {
+            return Err((
+                "invalid_text",
+                format!(
+                    "text contains control/key character U+{:04X}; session_input types literal text only and never presses Enter. Use session_send_key for enter, tab, escape, backspace, arrows, ctrl+c, and other keys",
+                    u32::from(ch)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn mcp_transfer_status_id(status: TransferStatus) -> &'static str {
+    match status {
+        TransferStatus::Queued => "queued",
+        TransferStatus::Running => "running",
+        TransferStatus::Paused => "paused",
+        TransferStatus::Completed => "completed",
+        TransferStatus::Failed => "failed",
+        TransferStatus::Cancelled => "cancelled",
     }
 }
 
@@ -1521,6 +2029,35 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    fn mcp_runtime_with_control() -> (tempfile::TempDir, AppRuntime) {
+        let dir = tempdir().expect("tempdir");
+        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
+        runtime.mcp_endpoint_token = Some("secret".into());
+        runtime.set_mcp_enabled(true).expect("enable");
+        runtime.set_mcp_auto_approve_control(true).expect("auto");
+        let (tx, rx) = mpsc::channel();
+        runtime.mcp_begin_request_control("client-a".into(), tx);
+        rx.recv().expect("reply").expect("granted");
+        runtime
+            .set_mcp_view_user_connections(true)
+            .expect("view user connections");
+        runtime
+            .set_mcp_control_user_connections(true)
+            .expect("control user connections");
+        (dir, runtime)
+    }
+
+    fn sftp_ssh_session() -> SessionRuntime {
+        SessionRuntime::from_quick_connect(
+            yshell_config::QuickConnectTarget {
+                username: Some("u".into()),
+                host: "example.test".into(),
+                port: 22,
+            },
+            1,
+        )
+    }
+
     #[test]
     fn disabled_mcp_rejects_control() {
         let dir = tempdir().expect("tempdir");
@@ -1553,15 +2090,46 @@ mod tests {
         let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
         runtime.mcp_endpoint_token = Some("secret".into());
         runtime.set_mcp_enabled(true).expect("enable");
-        let response = runtime.handle_mcp_ipc(IpcRequest {
-            id: 2,
-            method: METHOD_SESSION_INPUT.to_owned(),
-            params: serde_json::json!({ "tab_id": "missing", "text": "pwd" }),
-            token: "secret".into(),
-            client_id: "client-a".into(),
-        });
-        let error = response.error.expect("error");
-        assert_eq!(error.code, "control_required");
+        for (id, method, params) in [
+            (
+                2,
+                METHOD_SESSION_INPUT,
+                serde_json::json!({ "tab_id": "missing", "text": "pwd" }),
+            ),
+            (
+                3,
+                METHOD_SESSION_SEND_KEY,
+                serde_json::json!({ "tab_id": "missing", "key": "enter" }),
+            ),
+            (
+                4,
+                METHOD_SFTP_UPLOAD,
+                serde_json::json!({
+                    "tab_id": "missing",
+                    "local_path": "C:/tmp/in.bin",
+                    "remote_path": "/tmp/in.bin"
+                }),
+            ),
+            (
+                5,
+                METHOD_SFTP_DOWNLOAD,
+                serde_json::json!({
+                    "tab_id": "missing",
+                    "remote_path": "/tmp/out.bin",
+                    "local_path": "C:/tmp/out.bin"
+                }),
+            ),
+        ] {
+            let response = runtime.handle_mcp_ipc(IpcRequest {
+                id,
+                method: method.to_owned(),
+                params,
+                token: "secret".into(),
+                client_id: "client-a".into(),
+            });
+            let error = response.error.expect("error");
+            assert_eq!(error.code, "control_required", "method={method}");
+        }
     }
 
     #[test]
@@ -2036,21 +2604,23 @@ mod tests {
             1,
         );
         session.set_encoding(yshell_config::Encoding::Gbk);
+        session.state = SessionState::Connected;
         runtime.sessions.insert(key.clone(), session);
         runtime
             .tabs
             .push(tabs::TabEntry::terminal("tab-gbk".into(), key.clone()));
 
-        // Plain MCP text is encoded in the target session's GBK charset, not UTF-8.
+        // Plain MCP text is encoded character by character in the target
+        // session's GBK charset, not UTF-8, and no newline is added.
         let bytes = runtime
-            .encode_mcp_text_input("tab-gbk", "中文\n")
+            .encode_mcp_text_input("tab-gbk", "中文")
             .expect("encode GBK text");
-        assert_eq!(bytes, vec![0xD6, 0xD0, 0xCE, 0xC4, b'\n']);
+        assert_eq!(bytes, vec![0xD6, 0xD0, 0xCE, 0xC4]);
 
         // Unmappable characters reject the whole payload (nothing is sent) and
         // leave an explicit status + error.
         let error = runtime
-            .encode_mcp_text_input("tab-gbk", "ok😀\n")
+            .encode_mcp_text_input("tab-gbk", "ok😀")
             .expect_err("emoji cannot be encoded in GBK");
         assert!(error.message.contains("GBK"), "{}", error.message);
         assert!(
@@ -2095,6 +2665,7 @@ mod tests {
             1,
         );
         session.set_encoding(yshell_config::Encoding::Gbk);
+        session.state = SessionState::Connected;
         runtime.sessions.insert(key.clone(), session);
         runtime
             .tabs
@@ -2199,44 +2770,428 @@ mod tests {
     }
 
     #[test]
-    fn session_run_quiet_timeout_on_seeded_grid() {
-        let dir = tempdir().expect("tempdir");
-        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
-        runtime.mcp_endpoint_token = Some("secret".into());
-        runtime.set_mcp_enabled(true).expect("enable");
-        runtime.set_mcp_auto_approve_control(true).expect("auto");
+    fn mcp_input_types_literal_text_without_enter_and_keys_submit_separately() {
+        let (_dir, mut runtime) = mcp_runtime_with_control();
+        let key = "sess-type".to_owned();
+        let mut session = sftp_ssh_session();
+        session.state = SessionState::Connected;
+        let shell = yshell_test_support::TestShellSession::open(&session.ssh_config)
+            .expect("test shell");
+        session.attach_shell_session(Box::new(shell));
+        runtime
+            .dispatcher
+            .dispatch(SessionCommand::OpenSession {
+                tab_id: yshell_core::TabId::new("tab-type"),
+                session_id: session.session_id().clone(),
+            })
+            .expect("open session in dispatcher");
+        runtime
+            .dispatcher
+            .dispatch(SessionCommand::SetSessionState {
+                session_id: session.session_id().clone(),
+                state: SessionState::Connected,
+            })
+            .expect("set connected state in dispatcher");
+        runtime.sessions.insert(key.clone(), session);
+        runtime
+            .tabs
+            .push(tabs::TabEntry::terminal("tab-type".into(), key.clone()));
+
+        // session_input types literal text only: no Enter is appended.
+        let typed = runtime.handle_mcp_ipc(IpcRequest {
+            id: 1,
+            method: METHOD_SESSION_INPUT.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-type", "text": "ls" }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        assert!(typed.error.is_none(), "unexpected error: {:?}", typed.error);
+        let text = runtime
+            .sessions
+            .get(&key)
+            .expect("session")
+            .visible_text();
+        assert!(text.contains("test-shell received input: ls"), "{text:?}");
+        assert!(
+            !text.contains("test-shell received input: ls\\r"),
+            "session_input must not append Enter: {text:?}"
+        );
+
+        // Old callers asking for the removed auto-newline get a clear error.
+        let legacy = runtime.handle_mcp_ipc(IpcRequest {
+            id: 2,
+            method: METHOD_SESSION_INPUT.to_owned(),
+            params: serde_json::json!({
+                "tab_id": "tab-type",
+                "text": "ls",
+                "append_newline": true
+            }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        let error = legacy.error.expect("append_newline rejected");
+        assert_eq!(error.code, "invalid_arguments");
+        assert!(error.message.contains("no longer supported"), "{}", error.message);
+
+        // Control characters in text are rejected; keys go through send_key.
+        let control_text = runtime.handle_mcp_ipc(IpcRequest {
+            id: 3,
+            method: METHOD_SESSION_INPUT.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-type", "text": "ls\n" }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        let error = control_text.error.expect("control text rejected");
+        assert_eq!(error.code, "invalid_text");
+        assert!(error.message.contains("session_send_key"), "{}", error.message);
+
+        // The person-like sequence continues with a simulated Enter key.
+        let key_resp = runtime.handle_mcp_ipc(IpcRequest {
+            id: 4,
+            method: METHOD_SESSION_SEND_KEY.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-type", "key": "enter" }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        assert!(key_resp.error.is_none(), "unexpected error: {:?}", key_resp.error);
+        let text = runtime
+            .sessions
+            .get(&key)
+            .expect("session")
+            .visible_text();
+        assert!(text.contains("test-shell received input: \\r"), "{text:?}");
+        let info = runtime.mcp_connected_info_for_tab("tab-type").expect("info");
+        assert_eq!(info.blocker, "none");
+        assert_eq!(info.state, "connected");
+    }
+
+    #[test]
+    fn mcp_input_and_keys_require_connected_terminal_with_structured_error() {
+        let (_dir, mut runtime) = mcp_runtime_with_control();
+
+        let connecting_key = "sess-connecting".to_owned();
+        let connecting = sftp_ssh_session();
+        assert_eq!(connecting.state, SessionState::Connecting);
+        runtime.sessions.insert(connecting_key.clone(), connecting);
+        runtime.tabs.push(tabs::TabEntry::terminal(
+            "tab-connecting".into(),
+            connecting_key,
+        ));
+
+        let password_key = "sess-password".to_owned();
+        let password = sftp_ssh_session();
+        runtime
+            .sessions
+            .insert(password_key.clone(), password.clone());
+        runtime.tabs.push(tabs::TabEntry::terminal(
+            "tab-password".into(),
+            password_key.clone(),
+        ));
+        runtime.pending_password_prompt = Some(connection::PendingPasswordPrompt {
+            profile_id: "p-password".into(),
+            host: password.ssh_config.host.clone(),
+            port: password.ssh_config.port,
+            username: password.ssh_config.username().to_owned(),
+            auth_method: connection::PendingPasswordAuthMethod::Password,
+            reuse_tab_id: Some("tab-password".into()),
+            view_mode: crate::session_runtime::SessionViewMode::Terminal,
+        });
+
+        let disconnected_key = "sess-disconnected".to_owned();
+        let mut disconnected = sftp_ssh_session();
+        disconnected.state = SessionState::Disconnected;
+        runtime
+            .sessions
+            .insert(disconnected_key.clone(), disconnected);
+        runtime.tabs.push(tabs::TabEntry::terminal(
+            "tab-disconnected".into(),
+            disconnected_key,
+        ));
+
+        let cases = [
+            ("tab-connecting", "connecting", "connecting"),
+            ("tab-password", "connecting", "password"),
+            ("tab-disconnected", "disconnected", "disconnected"),
+        ];
+        for (index, (tab_id, expected_state, expected_blocker)) in cases.into_iter().enumerate() {
+            for (method, params) in [
+                (
+                    METHOD_SESSION_INPUT,
+                    serde_json::json!({ "tab_id": tab_id, "text": "echo hi" }),
+                ),
+                (
+                    METHOD_SESSION_SEND_KEY,
+                    serde_json::json!({ "tab_id": tab_id, "key": "enter" }),
+                ),
+            ] {
+                let response = runtime.handle_mcp_ipc(IpcRequest {
+                    id: 10 + index as u64,
+                    method: method.to_owned(),
+                    params,
+                    token: "secret".into(),
+                    client_id: "client-a".into(),
+                });
+                let error = response.error.expect("blocked input must error");
+                assert_eq!(error.code, "not_connected", "tab={tab_id} method={method}");
+                assert_eq!(error.state.as_deref(), Some(expected_state));
+                assert_eq!(error.blocker.as_deref(), Some(expected_blocker));
+                assert_eq!(error.tab_id.as_deref(), Some(tab_id));
+            }
+        }
+    }
+
+    #[test]
+    fn sftp_tools_reject_non_ssh_disconnected_and_unauthorized_tabs() {
+        let (_dir, mut runtime) = mcp_runtime_with_control();
+
+        // Control is required before anything else.
+        runtime.exit_mcp_control();
+        let no_control = runtime.handle_mcp_ipc(IpcRequest {
+            id: 1,
+            method: METHOD_SFTP_UPLOAD.to_owned(),
+            params: serde_json::json!({
+                "tab_id": "tab-local",
+                "local_path": "C:/tmp/in.bin",
+                "remote_path": "/tmp/in.bin"
+            }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        assert_eq!(no_control.error.expect("control required").code, "control_required");
         let (tx, rx) = mpsc::channel();
         runtime.mcp_begin_request_control("client-a".into(), tx);
         rx.recv().expect("reply").expect("granted");
 
-        let key = "sess-run".to_owned();
-        let mut session = SessionRuntime::from_quick_connect(
-            yshell_config::QuickConnectTarget {
-                username: Some("u".into()),
-                host: "example.test".into(),
-                port: 22,
-            },
-            1,
-        );
-        session.state = SessionState::Connected;
-        session.terminal_grid.resize(40, 2);
-        for (col, ch) in "ready".chars().enumerate() {
-            if let Some(cell) = session.terminal_grid.cells.get_mut(col) {
-                cell.grapheme = ch.to_string();
+        let local_key = "sftp-local-session".to_owned();
+        let mut local = sftp_ssh_session();
+        local.state = SessionState::Connected;
+        local.source = crate::session_runtime::SessionSource::Local;
+        local.transport_kind = crate::session_runtime::TransportKind::Local;
+        runtime.sessions.insert(local_key.clone(), local);
+        runtime
+            .tabs
+            .push(tabs::TabEntry::terminal("sftp-tab-local".into(), local_key));
+
+        let telnet_key = "sftp-telnet-session".to_owned();
+        let mut telnet = sftp_ssh_session();
+        telnet.state = SessionState::Connected;
+        telnet.transport_kind = crate::session_runtime::TransportKind::Telnet;
+        runtime.sessions.insert(telnet_key.clone(), telnet);
+        runtime.tabs.push(tabs::TabEntry::terminal(
+            "sftp-tab-telnet".into(),
+            telnet_key,
+        ));
+
+        let serial_key = "sftp-serial-session".to_owned();
+        let mut serial = sftp_ssh_session();
+        serial.state = SessionState::Connected;
+        serial.transport_kind = crate::session_runtime::TransportKind::Serial;
+        runtime.sessions.insert(serial_key.clone(), serial);
+        runtime.tabs.push(tabs::TabEntry::terminal(
+            "sftp-tab-serial".into(),
+            serial_key,
+        ));
+
+        let connecting_key = "sftp-connecting-session".to_owned();
+        let connecting = sftp_ssh_session();
+        runtime
+            .sessions
+            .insert(connecting_key.clone(), connecting);
+        runtime.tabs.push(tabs::TabEntry::terminal(
+            "sftp-tab-connecting".into(),
+            connecting_key,
+        ));
+
+        for (index, (tab_id, expected_code, expected_state, expected_blocker)) in [
+            ("sftp-tab-local", "unsupported_session", "connected", "local"),
+            ("sftp-tab-telnet", "unsupported_session", "connected", "telnet"),
+            ("sftp-tab-serial", "unsupported_session", "connected", "serial"),
+            ("sftp-tab-connecting", "not_connected", "connecting", "connecting"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cases = [
+                (
+                    METHOD_SFTP_UPLOAD,
+                    serde_json::json!({
+                        "tab_id": tab_id,
+                        "local_path": "C:/tmp/in.bin",
+                        "remote_path": "/tmp/in.bin"
+                    }),
+                ),
+                (
+                    METHOD_SFTP_DOWNLOAD,
+                    serde_json::json!({
+                        "tab_id": tab_id,
+                        "remote_path": "/tmp/out.bin",
+                        "local_path": "C:/tmp/out.bin"
+                    }),
+                ),
+            ];
+            for (method, params) in cases {
+                let response = runtime.handle_mcp_ipc(IpcRequest {
+                    id: 20 + index as u64,
+                    method: method.to_owned(),
+                    params,
+                    token: "secret".into(),
+                    client_id: "client-a".into(),
+                });
+                let error = response.error.expect("SFTP rejection");
+                assert_eq!(error.code, expected_code, "tab={tab_id} method={method}");
+                assert_eq!(error.state.as_deref(), Some(expected_state));
+                assert_eq!(error.blocker.as_deref(), Some(expected_blocker));
+                assert_eq!(error.tab_id.as_deref(), Some(tab_id));
             }
         }
+
+        // Capability/permission checks come before the connection check.
+        let connected_key = "sftp-connected-session".to_owned();
+        let mut connected = sftp_ssh_session();
+        connected.state = SessionState::Connected;
+        runtime.sessions.insert(connected_key.clone(), connected);
+        runtime.tabs.push(tabs::TabEntry::terminal(
+            "sftp-tab-user".into(),
+            connected_key,
+        ));
+        runtime
+            .set_mcp_control_user_connections(false)
+            .expect("control user connections off");
+        let denied = runtime.handle_mcp_ipc(IpcRequest {
+            id: 90,
+            method: METHOD_SFTP_UPLOAD.to_owned(),
+            params: serde_json::json!({
+                "tab_id": "sftp-tab-user",
+                "local_path": "C:/tmp/in.bin",
+                "remote_path": "/tmp/in.bin"
+            }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        assert_eq!(
+            denied.error.expect("denied").code,
+            "user_connection_denied"
+        );
+    }
+
+    #[test]
+    fn sftp_tools_queue_real_worker_jobs_without_claiming_completion() {
+        let (_dir, mut runtime) = mcp_runtime_with_control();
+        let file_dir = tempdir().expect("tempdir");
+        let local_file = file_dir.path().join("upload.txt");
+        fs::write(&local_file, b"hello sftp").expect("write local upload");
+
+        let key = "sftp-queue-session".to_owned();
+        let mut session = sftp_ssh_session();
+        session.state = SessionState::Connected;
         runtime.sessions.insert(key.clone(), session);
         runtime
             .tabs
-            .push(tabs::TabEntry::terminal("tab-run".into(), key));
+            .push(tabs::TabEntry::terminal("sftp-tab-queue".into(), key));
 
-        let out = runtime
-            .mcp_read_terminal_output("tab-run", OutputMode::Visible, None)
-            .expect("visible");
-        assert!(out.contains("ready"));
-        let info = runtime.mcp_connected_info_for_tab("tab-run").expect("info");
-        assert_eq!(info.blocker, "none");
-        assert_eq!(info.state, "connected");
+        let (job_tx, job_rx) = mpsc::channel::<crate::sftp_jobs::SftpJob>();
+        runtime.sftp_jobs = Some(crate::sftp_jobs::SftpJobHandle::with_limiter(
+            job_tx,
+            std::sync::Arc::new(crate::sftp_jobs::TransferLimiter::new(1)),
+        ));
+
+        let upload = runtime.handle_mcp_ipc(IpcRequest {
+            id: 1,
+            method: METHOD_SFTP_UPLOAD.to_owned(),
+            params: serde_json::json!({
+                "tab_id": "sftp-tab-queue",
+                "local_path": local_file.display().to_string(),
+                "remote_path": "/home/u/upload.txt"
+            }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        assert!(upload.error.is_none(), "unexpected error: {:?}", upload.error);
+        let Some(IpcResult::SftpTransfer {
+            direction,
+            transfer_id,
+            status,
+            local_path,
+            remote_path,
+            overwrite,
+            policy,
+            completed,
+            ..
+        }) = upload.result
+        else {
+            panic!("expected SftpTransfer result");
+        };
+        assert_eq!(direction, "upload");
+        assert_eq!(status, "running");
+        assert!(!completed);
+        assert!(!overwrite);
+        assert_eq!(policy, "skip");
+        assert_eq!(local_path, local_file.display().to_string());
+        assert_eq!(remote_path, "/home/u/upload.txt");
+        let upload_job = job_rx.try_recv().expect("upload job queued");
+        assert_eq!(upload_job.id, transfer_id);
+        match upload_job.spec {
+            SftpJobSpec::UploadFile {
+                local,
+                remote,
+                options,
+                ..
+            } => {
+                assert_eq!(local, local_file);
+                assert_eq!(remote, "/home/u/upload.txt");
+                assert_eq!(options.overwrite, OverwritePolicy::Skip);
+                assert!(!options.follow_symlinks);
+            }
+            other => panic!("expected UploadFile spec, got {other:?}"),
+        }
+
+        let local_dest = file_dir.path().join("download.txt");
+        let download = runtime.handle_mcp_ipc(IpcRequest {
+            id: 2,
+            method: METHOD_SFTP_DOWNLOAD.to_owned(),
+            params: serde_json::json!({
+                "tab_id": "sftp-tab-queue",
+                "remote_path": "/home/u/remote.txt",
+                "local_path": local_dest.display().to_string(),
+                "overwrite": true
+            }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        assert!(download.error.is_none(), "unexpected error: {:?}", download.error);
+        let Some(IpcResult::SftpTransfer {
+            direction,
+            transfer_id,
+            status,
+            overwrite,
+            policy,
+            completed,
+            ..
+        }) = download.result
+        else {
+            panic!("expected SftpTransfer result");
+        };
+        assert_eq!(direction, "download");
+        assert_eq!(status, "running");
+        assert!(!completed);
+        assert!(overwrite);
+        assert_eq!(policy, "overwrite");
+        let download_job = job_rx.try_recv().expect("download job queued");
+        assert_eq!(download_job.id, transfer_id);
+        match download_job.spec {
+            SftpJobSpec::DownloadFile {
+                remote,
+                local,
+                options,
+                ..
+            } => {
+                assert_eq!(remote, "/home/u/remote.txt");
+                assert_eq!(local, local_dest);
+                assert_eq!(options.overwrite, OverwritePolicy::Overwrite);
+                assert!(!options.follow_symlinks);
+            }
+            other => panic!("expected DownloadFile spec, got {other:?}"),
+        }
     }
 
     #[test]
