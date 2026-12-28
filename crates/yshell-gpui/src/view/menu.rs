@@ -66,6 +66,9 @@ pub struct MenuItem {
     pub enabled: bool,
     /// Check state for toggles; `None` for ordinary command items.
     pub checked: Option<bool>,
+    /// Optional embedded icon name shown in the shared leading slot. Checkable
+    /// rows keep their check mark instead, so a row never sets both.
+    pub icon: Option<&'static str>,
     /// Host/local action emitted when the enabled item is clicked.
     pub action: Option<ShellAction>,
     /// Short reason shown for a disabled item (and as a tooltip for all items).
@@ -85,6 +88,7 @@ impl MenuItem {
             shortcut: None,
             enabled,
             checked: None,
+            icon: None,
             action,
             hint,
             separator: false,
@@ -97,6 +101,7 @@ impl MenuItem {
             shortcut: None,
             enabled: true,
             checked: Some(checked),
+            icon: None,
             action: Some(action),
             hint,
             separator: false,
@@ -115,6 +120,7 @@ impl MenuItem {
             shortcut: None,
             enabled: true,
             checked: None,
+            icon: None,
             action: Some(action),
             hint,
             separator: false,
@@ -137,12 +143,24 @@ impl MenuItem {
         self
     }
 
+    /// Attach a known embedded icon to the shared leading slot. Must be a name
+    /// registered in `assets::ICONS`; `None` keeps an empty placeholder.
+    fn icon(mut self, icon: &'static str) -> Self {
+        debug_assert!(
+            crate::assets::icon_names().any(|name| name == icon),
+            "unknown menu icon `{icon}`; add it to assets::ICONS"
+        );
+        self.icon = Some(icon);
+        self
+    }
+
     fn separator() -> Self {
         Self {
             label: Cow::Borrowed(""),
             shortcut: None,
             enabled: false,
             checked: None,
+            icon: None,
             action: None,
             hint: "",
             separator: true,
@@ -173,6 +191,7 @@ fn sync_input_menu_items(state: &ShellState) -> Vec<MenuItem> {
             shortcut: None,
             enabled: toggle_enabled,
             checked: Some(member),
+            icon: None,
             action: toggle_enabled.then(super::sync_input::toggle_focused_member_action),
             hint: super::sync_input::focused_member_hint(toggle_enabled),
             separator: false,
@@ -182,6 +201,7 @@ fn sync_input_menu_items(state: &ShellState) -> Vec<MenuItem> {
             shortcut: None,
             enabled: pause_enabled,
             checked: None,
+            icon: Some("pause"),
             action: pause_enabled.then(|| super::sync_input::start_mode_action("pause")),
             hint: if pause_enabled {
                 "Pause broadcasting while keeping the sync group."
@@ -197,6 +217,7 @@ fn sync_input_menu_items(state: &ShellState) -> Vec<MenuItem> {
             shortcut: None,
             enabled: resume_enabled,
             checked: None,
+            icon: Some("play"),
             action: resume_enabled.then(|| super::sync_input::start_mode_action("resume")),
             hint: if resume_enabled {
                 "Resume broadcasting to the sync group."
@@ -210,6 +231,7 @@ fn sync_input_menu_items(state: &ShellState) -> Vec<MenuItem> {
             shortcut: None,
             enabled: stop_enabled,
             checked: None,
+            icon: Some("close"),
             action: stop_enabled.then(super::sync_input::stop_action),
             hint: if stop_enabled {
                 "Stop input sync and clear the sync group."
@@ -293,13 +315,15 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 true,
                 Some(ShellAction::NewSession),
                 "Create a new saved session.",
-            ),
+            )
+            .icon("plus"),
             MenuItem::new(
                 "Sessions...",
                 true,
                 Some(ShellAction::OpenSessionsManager),
                 "Open the Sessions Manager.",
-            ),
+            )
+            .icon("session-server"),
             // Task-48 / D47: opens a real native OS GPUI window with the Host's
             // own allocated window id (no fake second-window indicator).
             MenuItem::new(
@@ -307,7 +331,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 true,
                 Some(ShellAction::NewWindow),
                 "Open a new gTerm window.",
-            ),
+            )
+            .icon("plus"),
             // Stage E / E6: real local terminal tab through the Host's local
             // PTY pipeline (`open_local_terminal`); no Shell-side fake PTY.
             MenuItem::new(
@@ -316,7 +341,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(ShellAction::NewLocalTerminal),
                 "Open a local shell tab in this window.",
             )
-            .shortcut("Ctrl+Shift+T"),
+            .shortcut("Ctrl+Shift+T")
+            .icon("terminal"),
             MenuItem::new(
                 "Save Active Session",
                 flags.has_active_session,
@@ -327,7 +353,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     "Open a session before saving it."
                 },
             )
-            .shortcut("Ctrl+S"),
+            .shortcut("Ctrl+S")
+            .icon("file"),
             MenuItem::separator(),
             MenuItem::new(
                 "Settings...",
@@ -335,8 +362,9 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(ShellAction::OpenSettings),
                 "Open Settings.",
             )
-            .shortcut("Ctrl+,"),
-            MenuItem::new("Quit", true, Some(ShellAction::Quit), "Quit gTerm."),
+            .shortcut("Ctrl+,")
+            .icon("settings"),
+            MenuItem::new("Quit", true, Some(ShellAction::Quit), "Quit gTerm.").icon("power"),
         ],
         TopMenu::Edit => vec![
             MenuItem::new(
@@ -348,7 +376,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 } else {
                     "Select text in the terminal first."
                 },
-            ),
+            )
+            .icon("copy"),
             MenuItem::new(
                 "Paste",
                 flags.has_active_session,
@@ -358,7 +387,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 } else {
                     "Open a session first."
                 },
-            ),
+            )
+            .icon("paste"),
             MenuItem::new(
                 "Paste as Bracketed",
                 flags.has_active_session && flags.active_session_connected,
@@ -384,7 +414,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 flags.has_active_session,
                 Some(ShellAction::ClearTerminal),
                 "Clear the visible terminal screen.",
-            ),
+            )
+            .icon("clear"),
             MenuItem::new(
                 "Clear Scrollback",
                 flags.terminal_has_scrollback,
@@ -394,7 +425,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 } else {
                     "Scrollback is empty."
                 },
-            ),
+            )
+            .icon("trash"),
             MenuItem::separator(),
             MenuItem::new(
                 "Find...",
@@ -402,7 +434,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 Some(ShellAction::OpenFind),
                 "Find text in the active terminal.",
             )
-            .shortcut("Ctrl+F"),
+            .shortcut("Ctrl+F")
+            .icon("search"),
         ],
         TopMenu::Session => {
             let active_tab_id = state.active_tab().map(|tab| tab.id.clone());
@@ -412,7 +445,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     true,
                     Some(ShellAction::OpenSessionsManager),
                     "Open the Sessions Manager.",
-                ),
+                )
+                .icon("session-server"),
                 MenuItem::new(
                     "Connect",
                     flags.has_saved_selection,
@@ -422,7 +456,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     } else {
                         "Select a saved session first."
                     },
-                ),
+                )
+                .icon("connect"),
                 MenuItem::new(
                     "Disconnect",
                     state.connection_toolbar.disconnect_enabled,
@@ -432,7 +467,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     } else {
                         ConnectionToolbarAction::Disconnect.disabled_reason(state)
                     },
-                ),
+                )
+                .icon("close"),
                 MenuItem::new(
                     "Reconnect",
                     state.connection_toolbar.reconnect_enabled,
@@ -443,7 +479,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                         ConnectionToolbarAction::Reconnect.disabled_reason(state)
                     },
                 )
-                .shortcut("F5"),
+                .shortcut("F5")
+                .icon("refresh"),
                 MenuItem::separator(),
                 MenuItem::new(
                     "Duplicate Tab",
@@ -452,7 +489,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                         .clone()
                         .map(|tab_id| ShellAction::DuplicateActiveTab { tab_id }),
                     "Duplicate the active session into a new tab.",
-                ),
+                )
+                .icon("copy"),
                 MenuItem::new(
                     "Edit Session...",
                     flags.has_saved_selection,
@@ -462,7 +500,8 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     } else {
                         "Select a saved session first."
                     },
-                ),
+                )
+                .icon("edit"),
                 MenuItem::separator(),
                 MenuItem::check(
                     "Tunnels",
@@ -564,6 +603,7 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                     close_enabled.then(|| close_split_pane_action(state.split.focused_pane_id())),
                     hint,
                 )
+                .icon("close")
             },
             MenuItem::separator(),
             MenuItem::new(
@@ -586,38 +626,41 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
                 true,
                 Some(super::host_keys_dialog::open_known_hosts_manager_action()),
                 "Manage saved host keys, grouped by host:port.",
-            ),
+            )
+            .icon("shield"),
             MenuItem::new(
                 "Private Keys...",
                 true,
                 Some(super::private_keys_dialog::open_private_keys_manager_action()),
                 "Generate, import, export, deploy, remove or test keys; set passphrases.",
-            ),
+            )
+            .icon("shield"),
             MenuItem::new(
                 "Proxies...",
                 true,
                 Some(super::proxies_dialog::open_proxies_manager_action()),
                 "Manage proxy profiles: create, edit, duplicate, test and remove.",
-            ),
+            )
+            .icon("session-proxy"),
             MenuItem::new(
                 "Terminal Styles...",
                 true,
                 Some(super::theme_manager_dialog::theme_manager_open_action()),
                 "Manage terminal styles: preview, set default, clone, edit and delete.",
-            ),
+            )
+            .icon("edit"),
             MenuItem::new(
                 "Logging...",
                 true,
                 Some(ShellAction::OpenLogging),
                 "Open the session logging dialog.",
-            ),
+            )
+            .icon("file"),
         ],
-        TopMenu::Help => vec![MenuItem::new(
-            "About gTerm",
-            true,
-            Some(ShellAction::About),
-            "About gTerm.",
-        )],
+        TopMenu::Help => vec![
+            MenuItem::new("About gTerm", true, Some(ShellAction::About), "About gTerm.")
+                .icon("info"),
+        ],
     }
 }
 
@@ -642,7 +685,8 @@ pub fn build_tab_context_menu(tab_id: &str, state: &ShellState) -> Vec<MenuItem>
             true,
             Some(ShellAction::CloseTab { tab_id: it.clone() }),
             "Close this tab.",
-        ),
+        )
+        .icon("close"),
         MenuItem::new(
             "Close Others",
             count > 1,
@@ -696,45 +740,57 @@ pub fn build_tab_context_menu(tab_id: &str, state: &ShellState) -> Vec<MenuItem>
     ));
     items.push(MenuItem::separator());
     if tab.mode != TabMode::New {
-        items.push(MenuItem::new(
-            "Reconnect",
-            state.flags.tab_menu_reconnect_enabled,
-            Some(ShellAction::ReconnectTab { tab_id: it.clone() }),
-            if state.flags.tab_menu_reconnect_enabled {
-                "Reconnect this tab's session."
-            } else {
-                ConnectionToolbarAction::Reconnect.disabled_reason(state)
-            },
-        ));
-        items.push(MenuItem::new(
-            "Disconnect",
-            state.flags.tab_menu_disconnect_enabled,
-            Some(ShellAction::DisconnectTab { tab_id: it.clone() }),
-            if state.flags.tab_menu_disconnect_enabled {
-                "Disconnect this tab's session."
-            } else {
-                ConnectionToolbarAction::Disconnect.disabled_reason(state)
-            },
-        ));
+        items.push(
+            MenuItem::new(
+                "Reconnect",
+                state.flags.tab_menu_reconnect_enabled,
+                Some(ShellAction::ReconnectTab { tab_id: it.clone() }),
+                if state.flags.tab_menu_reconnect_enabled {
+                    "Reconnect this tab's session."
+                } else {
+                    ConnectionToolbarAction::Reconnect.disabled_reason(state)
+                },
+            )
+            .icon("refresh"),
+        );
+        items.push(
+            MenuItem::new(
+                "Disconnect",
+                state.flags.tab_menu_disconnect_enabled,
+                Some(ShellAction::DisconnectTab { tab_id: it.clone() }),
+                if state.flags.tab_menu_disconnect_enabled {
+                    "Disconnect this tab's session."
+                } else {
+                    ConnectionToolbarAction::Disconnect.disabled_reason(state)
+                },
+            )
+            .icon("close"),
+        );
     }
-    items.push(MenuItem::new(
-        "Duplicate Tab",
-        true,
-        Some(ShellAction::DuplicateActiveTab { tab_id: it.clone() }),
-        "Duplicate this tab into a new tab.",
-    ));
-    items.push(MenuItem::new(
-        "Rename...",
-        true,
-        Some(ShellAction::RenameTabPrompt {
-            id: it.clone(),
-            // Same display label as the tab strip: a default `New Tab` title
-            // is prefilled in the active language; custom names and the
-            // empty-title id fallback are unchanged.
-            name: i18n::tab_display_label(&tab.title, &it, tab.mode == TabMode::New),
-        }),
-        "Rename this tab.",
-    ));
+    items.push(
+        MenuItem::new(
+            "Duplicate Tab",
+            true,
+            Some(ShellAction::DuplicateActiveTab { tab_id: it.clone() }),
+            "Duplicate this tab into a new tab.",
+        )
+        .icon("copy"),
+    );
+    items.push(
+        MenuItem::new(
+            "Rename...",
+            true,
+            Some(ShellAction::RenameTabPrompt {
+                id: it.clone(),
+                // Same display label as the tab strip: a default `New Tab` title
+                // is prefilled in the active language; custom names and the
+                // empty-title id fallback are unchanged.
+                name: i18n::tab_display_label(&tab.title, &it, tab.mode == TabMode::New),
+            }),
+            "Rename this tab.",
+        )
+        .icon("edit"),
+    );
     items.push(MenuItem::separator());
     // Real split entries (WP4): the same Host gates the Slint tab menu uses.
     // `tab_menu_split_enabled` / `tab_menu_close_pane_enabled` are projected by
@@ -780,12 +836,17 @@ pub fn build_tab_context_menu(tab_id: &str, state: &ShellState) -> Vec<MenuItem>
         } else {
             close_pane_disabled_hint(state)
         };
-        items.push(MenuItem::new(
-            "Close Current Pane",
-            close_enabled,
-            close_enabled.then(|| close_split_pane_action(state.split.close_pane_for_tab(tab_id))),
-            hint,
-        ));
+        items.push(
+            MenuItem::new(
+                "Close Current Pane",
+                close_enabled,
+                close_enabled.then(|| {
+                    close_split_pane_action(state.split.close_pane_for_tab(tab_id))
+                }),
+                hint,
+            )
+            .icon("close"),
+        );
     }
     // "Move to Pane N" rows: one per other leaf in the current split, carrying
     // the Host pane id (not the display ordinal) to `move_tab_to_pane`. The
@@ -829,6 +890,7 @@ pub fn build_tab_context_menu(tab_id: &str, state: &ShellState) -> Vec<MenuItem>
             shortcut: None,
             enabled: sync_enabled,
             checked: Some(state.flags.tab_menu_receives_key_input_checked),
+            icon: None,
             action: sync_enabled.then(|| super::sync_input::toggle_tab_action(&it)),
             hint: super::sync_input::tab_sync_hint(
                 sync_enabled,
@@ -882,7 +944,8 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             } else {
                 "Select text in the terminal first."
             },
-        ),
+        )
+        .icon("copy"),
         MenuItem::new(
             "Paste",
             flags.has_active_session,
@@ -892,7 +955,8 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             } else {
                 "Open a session first."
             },
-        ),
+        )
+        .icon("paste"),
         MenuItem::new(
             "Copy Current Line",
             flags.has_active_session,
@@ -905,7 +969,8 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             } else {
                 "Open a session first."
             },
-        ),
+        )
+        .icon("copy"),
         MenuItem::new(
             "Copy Screen",
             flags.has_active_session,
@@ -918,7 +983,8 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             } else {
                 "Open a session first."
             },
-        ),
+        )
+        .icon("copy"),
         MenuItem::new(
             "Paste as Bracketed",
             flags.has_active_session && flags.active_session_connected,
@@ -928,7 +994,8 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             } else {
                 "Connect the terminal first."
             },
-        ),
+        )
+        .icon("paste"),
         MenuItem::separator(),
         MenuItem::new(
             "Select All",
@@ -954,7 +1021,8 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             flags.has_active_session,
             Some(ShellAction::ClearTerminal),
             "Clear the visible terminal screen.",
-        ),
+        )
+        .icon("clear"),
         MenuItem::new(
             "Clear Scrollback",
             flags.terminal_has_scrollback,
@@ -964,14 +1032,16 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             } else {
                 "Scrollback is empty."
             },
-        ),
+        )
+        .icon("trash"),
         MenuItem::separator(),
         MenuItem::new(
             "Find...",
             true,
             Some(ShellAction::OpenFind),
             "Find text in the active terminal.",
-        ),
+        )
+        .icon("search"),
         MenuItem::new(
             "Start Logging",
             flags.terminal_logging_start_enabled,
@@ -984,7 +1054,8 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             } else {
                 "Open a session before starting logging."
             },
-        ),
+        )
+        .icon("file"),
         MenuItem::new(
             "Stop Logging",
             flags.terminal_logging_stop_enabled,
@@ -1013,6 +1084,7 @@ pub fn build_terminal_context_menu(state: &ShellState) -> Vec<MenuItem> {
             shortcut: Some("Ctrl+Shift+S"),
             enabled: can_open,
             checked: Some(sftp_active),
+            icon: None,
             action: can_open.then_some(ShellAction::TogglePanel(DockPanel::Sftp)),
             hint: if can_open {
                 "Show or hide the SFTP file transfer panel."
@@ -1048,7 +1120,8 @@ pub fn build_terminal_context_menu_with_link(
                 }),
                 "Open this link in the system browser.",
             )
-            .shortcut("Ctrl+Shift+O"),
+            .shortcut("Ctrl+Shift+O")
+            .icon("link"),
         );
         items.insert(1, MenuItem::separator());
     }
@@ -1079,32 +1152,37 @@ pub fn build_sessions_context_menu(
                 true,
                 Some(ShellAction::NewFolder),
                 "Create a folder under Saved Sessions.",
-            ),
+            )
+            .icon("folder"),
             MenuItem::new(
                 "New Session...",
                 true,
                 Some(ShellAction::NewSession),
                 "Create a new saved session.",
-            ),
+            )
+            .icon("plus"),
             MenuItem::separator(),
             MenuItem::new(
                 "Refresh",
                 true,
                 Some(ShellAction::RefreshSavedSessions),
                 "Refresh saved sessions from disk.",
-            ),
+            )
+            .icon("refresh"),
             MenuItem::new(
                 "Expand All",
                 true,
                 Some(ShellAction::ExpandAllSavedFolders),
                 "Expand every saved-session folder.",
-            ),
+            )
+            .icon("chevron-down"),
             MenuItem::new(
                 "Collapse All",
                 true,
                 Some(ShellAction::CollapseAllSavedFolders),
                 "Collapse every saved-session folder.",
-            ),
+            )
+            .icon("chevron-right"),
         ],
         SessionMenuTarget::Folder { id, name } => {
             // The built-in Saved Sessions root is the tree's own root: the Host
@@ -1119,7 +1197,8 @@ pub fn build_sessions_context_menu(
                         folder_id: id.clone(),
                     }),
                     "Create a new saved session inside this folder.",
-                ),
+                )
+                .icon("plus"),
                 MenuItem::new(
                     "New Folder Here...",
                     true,
@@ -1128,10 +1207,12 @@ pub fn build_sessions_context_menu(
                         parent_name: name.clone(),
                     }),
                     "Create a folder inside this folder.",
-                ),
+                )
+                .icon("folder"),
                 MenuItem::separator(),
                 if is_root {
                     MenuItem::disabled("Rename...", "Built-in root folder cannot be renamed.")
+                        .icon("edit")
                 } else {
                     MenuItem::new(
                         "Rename...",
@@ -1142,9 +1223,11 @@ pub fn build_sessions_context_menu(
                         }),
                         "Rename this folder.",
                     )
+                    .icon("edit")
                 },
                 if is_root {
                     MenuItem::disabled("Delete...", "Built-in root folder cannot be deleted.")
+                        .icon("trash")
                 } else {
                     MenuItem::new(
                         "Delete...",
@@ -1155,6 +1238,7 @@ pub fn build_sessions_context_menu(
                         }),
                         "Delete this folder and its contents.",
                     )
+                    .icon("trash")
                 },
                 // N5 Folder Editor: per-folder Appearance / Terminal / Logging
                 // defaults. Only real folder rows carry it (the built-in root
@@ -1168,20 +1252,23 @@ pub fn build_sessions_context_menu(
                         folder_id: id.clone(),
                     }),
                     "",
-                ),
+                )
+                .icon("edit"),
                 MenuItem::separator(),
                 MenuItem::new(
                     "Expand All",
                     true,
                     Some(ShellAction::ExpandAllSavedFolders),
                     "Expand every saved-session folder.",
-                ),
+                )
+                .icon("chevron-down"),
                 MenuItem::new(
                     "Collapse All",
                     true,
                     Some(ShellAction::CollapseAllSavedFolders),
                     "Collapse every saved-session folder.",
-                ),
+                )
+                .icon("chevron-right"),
             ]
         }
         SessionMenuTarget::Session { id, name } => vec![
@@ -1190,13 +1277,15 @@ pub fn build_sessions_context_menu(
                 true,
                 Some(ShellAction::OpenSavedSession { id: id.clone() }),
                 "Connect this saved session.",
-            ),
+            )
+            .icon("connect"),
             MenuItem::new(
                 "Open in New Tab",
                 true,
                 Some(ShellAction::OpenSavedInNewTab { id: id.clone() }),
                 "Open this saved session in a new tab.",
-            ),
+            )
+            .icon("terminal"),
             MenuItem::separator(),
             MenuItem::new(
                 "Rename...",
@@ -1206,13 +1295,15 @@ pub fn build_sessions_context_menu(
                     name: name.clone(),
                 }),
                 "Rename this saved session.",
-            ),
+            )
+            .icon("edit"),
             MenuItem::new(
                 "Duplicate",
                 true,
                 Some(ShellAction::DuplicateSavedSession { id: id.clone() }),
                 "Duplicate this saved session.",
-            ),
+            )
+            .icon("copy"),
             MenuItem::new(
                 "Update from Active Session",
                 state.flags.has_active_session,
@@ -1222,7 +1313,8 @@ pub fn build_sessions_context_menu(
                 } else {
                     "Open a session before updating a saved session."
                 },
-            ),
+            )
+            .icon("sync"),
             MenuItem::new(
                 "Delete...",
                 true,
@@ -1231,14 +1323,16 @@ pub fn build_sessions_context_menu(
                     name: name.clone(),
                 }),
                 "Delete this saved session.",
-            ),
+            )
+            .icon("trash"),
             MenuItem::separator(),
             MenuItem::new(
                 "Edit...",
                 true,
                 Some(ShellAction::EditSavedSession { id: id.clone() }),
                 "Edit this saved session.",
-            ),
+            )
+            .icon("edit"),
         ],
     }
 }
@@ -1274,18 +1368,21 @@ pub fn build_panel_context_menu(panel: DockPanel, state: &ShellState) -> Vec<Men
             "Move to Left",
             "move-left",
             "Move this panel to the left dock.",
+            "chevron-left",
         ),
         panel_menu_item(
             panel,
             "Move to Right",
             "move-right",
             "Move this panel to the right dock.",
+            "chevron-right",
         ),
         panel_menu_item(
             panel,
             "Move to Bottom",
             "move-bottom",
             "Move this panel to the bottom dock.",
+            "chevron-down",
         ),
         MenuItem::separator(),
         panel_menu_item(
@@ -1293,39 +1390,51 @@ pub fn build_panel_context_menu(panel: DockPanel, state: &ShellState) -> Vec<Men
             "Move to Left Top",
             "move-left-top",
             "Move this panel to the left top slot.",
+            "chevron-left",
         ),
         panel_menu_item(
             panel,
             "Move to Left Bottom",
             "move-left-bottom",
             "Move this panel to the left bottom slot.",
+            "chevron-left",
         ),
         panel_menu_item(
             panel,
             "Move to Bottom Left",
             "move-bottom-left",
             "Move this panel to the bottom left slot.",
+            "chevron-down",
         ),
         panel_menu_item(
             panel,
             "Move to Right Top",
             "move-right-top",
             "Move this panel to the right top slot.",
+            "chevron-right",
         ),
         panel_menu_item(
             panel,
             "Move to Right Bottom",
             "move-right-bottom",
             "Move this panel to the right bottom slot.",
+            "chevron-right",
         ),
         panel_menu_item(
             panel,
             "Move to Bottom Right",
             "move-bottom-right",
             "Move this panel to the bottom right slot.",
+            "chevron-down",
         ),
         MenuItem::separator(),
-        panel_menu_item(panel, toggle_label, "collapse-toggle", toggle_hint),
+        panel_menu_item(
+            panel,
+            toggle_label,
+            "collapse-toggle",
+            toggle_hint,
+            if active { "minus" } else { "plus" },
+        ),
         MenuItem::new(
             "Hide",
             active,
@@ -1335,7 +1444,8 @@ pub fn build_panel_context_menu(panel: DockPanel, state: &ShellState) -> Vec<Men
             } else {
                 "This panel is already hidden."
             },
-        ),
+        )
+        .icon("close"),
     ]
 }
 
@@ -1356,8 +1466,9 @@ fn panel_menu_item(
     label: &'static str,
     action: &'static str,
     hint: &'static str,
+    icon: &'static str,
 ) -> MenuItem {
-    MenuItem::new(label, true, Some(panel_action_call(panel, action)), hint)
+    MenuItem::new(label, true, Some(panel_action_call(panel, action)), hint).icon(icon)
 }
 
 /// Connection toolbar > Character Encoding dropdown.
@@ -1393,6 +1504,7 @@ pub fn build_encoding_menu(state: &ShellState) -> Vec<MenuItem> {
                 shortcut: None,
                 enabled: true,
                 checked: Some(id == selected),
+                icon: None,
                 action: Some(ShellAction::SetActiveConnectionEncoding { id: id.to_owned() }),
                 hint: "Change the character encoding of the active connection.",
                 separator: false,
@@ -1449,6 +1561,7 @@ pub fn build_quick_connect_choice_menu(field_id: &str, state: &ShellState) -> Ve
             shortcut: None,
             enabled: true,
             checked: Some(option.id == field.value),
+            icon: None,
             action: Some(ShellAction::QuickConnectField {
                 field_id: field_id.to_owned(),
                 value: option.id.clone(),
@@ -3511,5 +3624,100 @@ mod tests {
         // port field's option labels (there are none) or unknown fields.
         assert_eq!(quick_connect_option_label("encoding", "", ""), "");
         i18n::set_active_language(Language::ZhCn);
+    }
+
+    #[test]
+    fn menu_icons_are_registered_and_checkable_rows_keep_the_check_slot() {
+        let mut state = state_with_tabs();
+        state.flags.has_saved_selection = true;
+        state.flags.has_active_session = true;
+        state.flags.active_session_connected = true;
+        state.flags.terminal_has_selection = true;
+        state.flags.terminal_has_scrollback = true;
+        state.flags.terminal_logging_start_enabled = true;
+        state.flags.active_tab_can_switch_to_sftp = true;
+
+        let mut menus = Vec::new();
+        for menu in TopMenu::ALL {
+            menus.push(build_top_menu(menu, &state));
+        }
+        menus.push(build_tab_context_menu("tab-a", &state));
+        menus.push(build_terminal_context_menu(&state));
+        menus.push(build_terminal_context_menu_with_link(
+            &state,
+            Some("https://example.com"),
+        ));
+        menus.push(build_sessions_context_menu(
+            &SessionMenuTarget::Root,
+            &state,
+        ));
+        menus.push(build_sessions_context_menu(
+            &SessionMenuTarget::Folder {
+                id: "folder-1".to_owned(),
+                name: "Work".to_owned(),
+            },
+            &state,
+        ));
+        menus.push(build_sessions_context_menu(
+            &SessionMenuTarget::Session {
+                id: "saved-1".to_owned(),
+                name: "Prod".to_owned(),
+            },
+            &state,
+        ));
+        for panel in DockPanel::ALL {
+            menus.push(build_panel_context_menu(panel, &state));
+        }
+        menus.push(build_encoding_menu(&state));
+
+        let known: Vec<&str> = crate::assets::icon_names().collect();
+        let mut icon_count = 0;
+        for items in &menus {
+            for item in items.iter().filter(|item| !item.separator) {
+                if let Some(icon) = item.icon {
+                    assert!(
+                        known.contains(&icon),
+                        "menu row `{}` uses unregistered icon `{icon}`",
+                        item.label
+                    );
+                    assert!(
+                        item.checked.is_none(),
+                        "checkable row `{}` must keep its check slot, not an icon",
+                        item.label
+                    );
+                    icon_count += 1;
+                }
+            }
+        }
+        assert!(icon_count > 0);
+
+        let file = build_top_menu(TopMenu::File, &state);
+        let file_icon = |label: &str| {
+            file.iter()
+                .find(|item| item.label == label)
+                .and_then(|item| item.icon)
+        };
+        assert_eq!(file_icon("New Session..."), Some("plus"));
+        assert_eq!(file_icon("Settings..."), Some("settings"));
+        assert_eq!(file_icon("Quit"), Some("power"));
+
+        let view = build_top_menu(TopMenu::View, &state);
+        for label in [
+            "Sessions",
+            "Tunnels",
+            "File Transfer (SFTP)",
+            "Transfers",
+            "Quick Commands",
+        ] {
+            let row = view
+                .iter()
+                .find(|item| item.label == label)
+                .unwrap_or_else(|| panic!("missing View row `{label}`"));
+            assert!(row.checked.is_some(), "View row `{label}` stays checkable");
+            assert_eq!(
+                row.icon, None,
+                "View row `{label}` keeps the check slot free for ✓"
+            );
+        }
     }
 }

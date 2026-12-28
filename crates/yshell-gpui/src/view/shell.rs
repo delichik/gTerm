@@ -1217,6 +1217,40 @@ const MENU_BAR_H: f32 = 30.0;
 /// Height of the full-window connection toolbar directly below the menu bar.
 const CONNECTION_TOOLBAR_H: f32 = 36.0;
 
+/// One row in a D40 left/right tool stripe, in top-to-bottom paint order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolStripeRow {
+    Top(DockPanel),
+    TopBottomDivider,
+    Bottom(DockPanel),
+    Spacer,
+    CornerDivider,
+    Corner(DockPanel),
+}
+
+/// Resolve the D40 stripe row order without GPUI elements so the layout rules
+/// stay unit-testable: Top group, a divider only when the Bottom group has
+/// buttons (top-only hides it), Bottom group, flexible spacer, then the
+/// optional corner divider and bottom-pinned Corner group.
+fn tool_stripe_rows(
+    top: Vec<DockPanel>,
+    bottom: Vec<DockPanel>,
+    corner: Vec<DockPanel>,
+) -> Vec<ToolStripeRow> {
+    let mut rows = Vec::new();
+    rows.extend(top.into_iter().map(ToolStripeRow::Top));
+    if !bottom.is_empty() {
+        rows.push(ToolStripeRow::TopBottomDivider);
+    }
+    rows.extend(bottom.into_iter().map(ToolStripeRow::Bottom));
+    rows.push(ToolStripeRow::Spacer);
+    if !corner.is_empty() {
+        rows.push(ToolStripeRow::CornerDivider);
+    }
+    rows.extend(corner.into_iter().map(ToolStripeRow::Corner));
+    rows
+}
+
 /// Root-level vertical regions, in paint/flex order. The connection toolbar
 /// spans the whole window between the menu bar and the dock/workspace body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2738,6 +2772,44 @@ impl ShellView {
     /// from a tool window.
     pub(crate) fn tool_owns_text_input(&self, window: &Window) -> bool {
         self.tool_kind.is_some() && self.focus.is_focused(window)
+    }
+
+    /// Main-window (non-native-tool-window) Settings text fields. The normal
+    /// release path hosts Settings in its own native window, where
+    /// `tool_owns_text_input` routes commits; this fallback keeps embedded
+    /// Settings number/MCP fields working with real platform paste and IME
+    /// commits as well.
+    fn settings_inline_text_owns_input(&self, window: &Window) -> bool {
+        self.tool_kind.is_none()
+            && self.settings_dialog.open
+            && self.focus.is_focused(window)
+            && (self.settings_dialog.number_focus.is_some()
+                || self.settings_dialog.mcp_focus.is_some())
+    }
+
+    /// Route platform-committed text (paste / IME result) to an embedded
+    /// Settings field through the same synthetic `ime-commit` keydown used by
+    /// native tool windows and by the plugin prompt path.
+    fn route_settings_committed_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() || !self.settings_inline_text_owns_input(window) {
+            return;
+        }
+        self.ime.set_accepts_text(false);
+        let committed = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: "ime-commit".to_owned(),
+                key_char: Some(text.to_owned()),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        self.on_key_down(&committed, window, cx);
     }
 
     /// Feed platform-committed text (IME commit, `WM_IME_CHAR`, direct
@@ -6325,6 +6397,19 @@ impl EntityInputHandler for ShellView {
             }
             return;
         }
+        // Embedded main-window Settings (fallback when Settings is not in its
+        // native tool window): paste belongs to the focused number/MCP field.
+        if self.settings_inline_text_owns_input(window) {
+            if let Some(text) = item.text() {
+                self.route_settings_committed_text(&text, window, cx);
+            } else {
+                self.ime.set_accepts_text(false);
+            }
+            if had_preedit {
+                cx.notify();
+            }
+            return;
+        }
         // Stage E / E5: a platform-initiated paste inside a tool window routes
         // its text into that tool's focused field (the tool's own Ctrl+V
         // keydown path is unchanged).
@@ -6421,6 +6506,15 @@ impl EntityInputHandler for ShellView {
         if self.serial_hex_owns_text_input(window) {
             self.ime.set_accepts_text(false);
             self.serial_hex_insert(text, cx);
+            if had_preedit {
+                cx.notify();
+            }
+            return;
+        }
+        // Embedded main-window Settings: committed platform text goes to the
+        // focused number/MCP field, never to the terminal adapter behind it.
+        if self.settings_inline_text_owns_input(window) {
+            self.route_settings_committed_text(text, window, cx);
             if had_preedit {
                 cx.notify();
             }
@@ -6619,6 +6713,7 @@ impl EntityInputHandler for ShellView {
             || self.quick_connect_owns_text_input(window)
             || self.saved_rename_owns_text_input(window)
             || self.serial_hex_owns_text_input(window)
+            || self.settings_inline_text_owns_input(window)
     }
 }
 
@@ -8305,9 +8400,10 @@ impl ShellView {
 
     /// Left/right tool stripes (D40). The Host six-slot layout decides which
     /// stripe a panel's icon belongs to (`panel_slot`), in slot order:
-    /// `LeftTop` at the top, spacer, `LeftBottom` above the corner separator,
-    /// `BottomLeft` at the bottom of the left stripe; `RightTop`, spacer,
-    /// `RightBottom`, separator, `BottomRight` on the right stripe. With the
+    /// `LeftTop` / `RightTop` at the top, a 13 px divider only when the
+    /// `LeftBottom` / `RightBottom` group has buttons, that bottom group
+    /// directly below it, the flexible spacer, then the optional corner
+    /// separator and `BottomLeft` / `BottomRight` pinned to the bottom. With the
     /// default fixed slots this is exactly Sessions + corner SFTP on the left,
     /// Tunnels / Quick Commands + corner Transfers on the right. Empty slots
     /// are not fabricated.
@@ -8359,7 +8455,10 @@ impl ShellView {
             .flex()
             .flex_col()
             .items_center()
-            .gap_1()
+            // Slint `tool_dock.slint` stacks the stripe slots with zero
+            // spacing: Top / divider / Bottom read as one button group, and
+            // the corner group sits flush at the bottom.
+            .gap_0()
             .flex_none()
             .w(px(36.0))
             .h_full()
@@ -8368,39 +8467,35 @@ impl ShellView {
             .when(right, |el| el.border_l_1())
             .when(!right, |el| el.border_r_1())
             .border_color(theme.border);
-        for panel in top {
-            stripe = stripe.child(Self::stripe_button(
-                theme,
-                state,
-                panel,
-                Self::stripe_icon(panel),
-                is_focused(panel),
-                cx,
-            ));
-        }
-        stripe = stripe.child(div().flex_1());
-        for panel in bottom {
-            stripe = stripe.child(Self::stripe_button(
-                theme,
-                state,
-                panel,
-                Self::stripe_icon(panel),
-                is_focused(panel),
-                cx,
-            ));
-        }
-        if !corner.is_empty() {
-            stripe = stripe.child(div().w(px(20.0)).h(px(1.0)).bg(theme.border).my_1());
-            for panel in corner {
-                stripe = stripe.child(Self::stripe_button(
+        // 13 px tall / 20 px wide hairline container, matching Slint
+        // `tool_dock.slint`: the 1 px line sits centered in the full-width slot.
+        let divider = || {
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(13.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(20.0)).h(px(1.0)).bg(theme.border))
+        };
+        for row in tool_stripe_rows(top, bottom, corner) {
+            stripe = match row {
+                ToolStripeRow::Top(panel)
+                | ToolStripeRow::Bottom(panel)
+                | ToolStripeRow::Corner(panel) => stripe.child(Self::stripe_button(
                     theme,
                     state,
                     panel,
                     Self::stripe_icon(panel),
                     is_focused(panel),
                     cx,
-                ));
-            }
+                )),
+                ToolStripeRow::TopBottomDivider | ToolStripeRow::CornerDivider => {
+                    stripe.child(divider())
+                }
+                ToolStripeRow::Spacer => stripe.child(div().flex_1()),
+            };
         }
         stripe
     }
@@ -13126,19 +13221,41 @@ impl ShellView {
                 } else {
                     theme.text_disabled
                 });
-            if let Some(checked) = item.checked {
-                row = row.child(
-                    div()
-                        .w(px(12.0))
-                        .flex_none()
-                        .text_color(if enabled {
-                            theme.accent
-                        } else {
-                            theme.text_disabled
-                        })
-                        .child(if checked { "✓" } else { "" }),
+            // Every non-separator row reserves the same 12 px leading slot:
+            // the View > Sessions/Tunnels check column. A checkable row draws
+            // its ✓ (or an empty placeholder for an unchecked toggle); an
+            // ordinary row draws its optional icon in that same slot; rows
+            // with neither keep the empty slot so every label starts at the
+            // same x. Disabled icons stay neutral instead of taking accent.
+            let leading_color = if enabled {
+                if selected {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                }
+            } else {
+                theme.text_disabled
+            };
+            let mut leading = div()
+                .w(px(12.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center();
+            if let Some(icon_name) = item.icon {
+                leading = leading.child(
+                    icons::icon(icon_name, icons::ICON_SM, leading_color).flex_none(),
                 );
+            } else if let Some(checked) = item.checked {
+                leading = leading
+                    .text_color(if enabled {
+                        theme.accent
+                    } else {
+                        theme.text_disabled
+                    })
+                    .child(if checked { "✓" } else { "" });
             }
+            row = row.child(leading);
             row = row.child(
                 div()
                     .flex_1()
@@ -16357,5 +16474,48 @@ mod tests {
         let body_h = viewport_h - MENU_BAR_H - CONNECTION_TOOLBAR_H - metrics::STATUS_H;
         assert_eq!(body_h, 800.0 - 30.0 - 36.0 - 24.0);
         assert_eq!(body_h, 710.0);
+    }
+
+    #[test]
+    fn tool_stripe_rows_keep_top_and_bottom_together_above_the_corner() {
+        let top = vec![DockPanel::Sessions];
+        let bottom = vec![DockPanel::QuickCommands];
+        let corner = vec![DockPanel::Sftp];
+        assert_eq!(
+            tool_stripe_rows(top.clone(), bottom.clone(), corner.clone()),
+            vec![
+                ToolStripeRow::Top(DockPanel::Sessions),
+                ToolStripeRow::TopBottomDivider,
+                ToolStripeRow::Bottom(DockPanel::QuickCommands),
+                ToolStripeRow::Spacer,
+                ToolStripeRow::CornerDivider,
+                ToolStripeRow::Corner(DockPanel::Sftp),
+            ]
+        );
+        // Top-only: the top/bottom divider is hidden (Slint parity).
+        assert_eq!(
+            tool_stripe_rows(top.clone(), Vec::new(), corner.clone()),
+            vec![
+                ToolStripeRow::Top(DockPanel::Sessions),
+                ToolStripeRow::Spacer,
+                ToolStripeRow::CornerDivider,
+                ToolStripeRow::Corner(DockPanel::Sftp),
+            ]
+        );
+        // Bottom-only: the divider still precedes the bottom group, followed
+        // by the flexible spacer (no fabricated top buttons).
+        assert_eq!(
+            tool_stripe_rows(Vec::new(), bottom.clone(), Vec::new()),
+            vec![
+                ToolStripeRow::TopBottomDivider,
+                ToolStripeRow::Bottom(DockPanel::QuickCommands),
+                ToolStripeRow::Spacer,
+            ]
+        );
+        // Empty stripe: only the spacer remains; no divider is fabricated.
+        assert_eq!(
+            tool_stripe_rows(Vec::new(), Vec::new(), Vec::new()),
+            vec![ToolStripeRow::Spacer]
+        );
     }
 }

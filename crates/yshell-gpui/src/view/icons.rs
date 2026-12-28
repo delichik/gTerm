@@ -177,7 +177,7 @@ mod tests {
             assert_eq!(icon_path(name).as_ref(), format!("icons/{name}.svg"));
             count += 1;
         }
-        assert_eq!(count, 49, "all 49 embedded icons must be addressable");
+        assert_eq!(count, 51, "all 51 embedded icons must be addressable");
     }
 
     #[test]
