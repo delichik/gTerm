@@ -3,13 +3,13 @@
 > 更新：2026-12-24 09:45（`spike/gpui-poc`；**Stage E / Phase 20 终审 PASS-with-notes / 已签收（verifier-11 task-91，report-stage-e.md；首轮 FAIL 仅 BUG-E1 → 修复后定向复验 PASS，无剩余产品 BUG）**：Tunnels 真 -L/-R/-D、SFTP 16KiB/park/覆盖/RemoteMove-Delete、i18n 424 模板、a11y F6/UIA/Invoke/ListItem、19 原生 D47 工具窗与 D49 UX 返工（Auth full-bleed 580×320、原生 titlebar only、固定无 min/max/resize、模态禁主窗 vs Find/SessionsManager/QuickCommands 无模式、文本右键菜单、160/140ms 动效受 Reduce motion、文案简洁）、Quick Commands 分组/本地终端、Host 快速 -43/Saved auth、theme/font、IME/AltGr/dead key/text_edit 全单行字段、终端三击整行/滚动条/URL、SessionEditor nested discard/login-step/tunnel full-bleed（BUG-E1 修复）；GPUI **15:24:24 / 640,622,024 / `714FD3A5…`**、Host+worker+mcp+fallback **14:13:05**；GPUI 881/0/1、Host full 594/0/0、xtask test/ci 1978/0/2、xtask check/fixture PASS；Stage E dist `BB037870…` 35,705,006 B verify PASS；docs 152 图 = 132 既有 + 20 Stage E；Stage D/C/B/A 已签收）
 > 地位：主壳布局/交互/文案/启用规则的结构规范；视觉 token 与组件样式以 [`gpui-design-language.md`](gpui-design-language.md) 为唯一设计依据。  
 > 事实来源：`crates/yshell-gpui/src/view/{shell.rs,state.rs,menu.rs,theme.rs,icons.rs}`、`main.rs`、`host_worker.rs`、`terminal_frame.rs`；Host 方法表 `crates/yshell-app/src/host/runtime_dispatch.rs`。  
-> 注意：本文描述当前规范与已落地行为；§16 按 Phase 保留当时的增量记录，旧“未做/待补”若已被后续 Phase 实现，以最新 §16.23–§16.24 与 `docs/product/yshell-current-status.md` 为准。**2026-12-26 增补见 §20（dock2 / appearance2 / editor2 / SFTP 定稿补记）与 §21（mcp-ui / tray-host）；2026-12-27 实测修复见 §22（folder-inherit / manager-return / PANE 整槽命中 / Settings 内嵌预览 / SFTP 未就绪文案 / terminal-preserve / DPI 实测备注）；均为工作树，仅编译，未运行测试/未实机。会话树层级与横向占用见 §23、内置会话图标见 §24（按要求未编译、未测试、未实机）；新连接能力工作面见 §25（代码已落地；编译与静态门禁已通过（2026-12-27），自动测试通过（2503 passed / 0 failed / 2 ignored），未实机/未验收）；最新 2026-12-28 本轮交互整改见 §26（用户决定；本轮源码改动，未编译未测试未实机），§20.8 的 segmented pill/stepper 与 §21.1 的 17 工具/`session_run` 等旧口径以 §26 为准，历史保留**。
+> 注意：本文描述当前规范与已落地行为；§16 按 Phase 保留当时的增量记录，旧“未做/待补”若已被后续 Phase 实现，以最新 §16.23–§16.24 与 `docs/product/yshell-current-status.md` 为准。**2026-12-26 增补见 §20（dock2 / appearance2 / editor2 / SFTP 定稿补记）与 §21（mcp-ui / tray-host）；2026-12-27 实测修复见 §22（folder-inherit / manager-return / PANE 整槽命中 / Settings 内嵌预览 / SFTP 未就绪文案 / terminal-preserve / DPI 实测备注）；均为工作树，仅编译，未运行测试/未实机。会话树层级与横向占用见 §23、内置会话图标见 §24（按要求已编译、未测试、未实机）；新连接能力工作面见 §25（代码已落地；编译与静态门禁已通过（2026-12-27），自动测试通过（2503 passed / 0 failed / 2 ignored），未实机/未验收）；最新 2026-12-28 本轮交互整改见 §26（用户决定；本轮源码改动，已编译未测试未实机），§20.8 的 segmented pill/stepper 与 §21.1 的 17 工具/`session_run` 等旧口径以 §26 为准，历史保留**。
 > **D50（2026-12-24）**：当前版本 GPUI-only；Slint 源码暂留磁盘但已移出编译/发布/启动链（无 feature 开关），无 Slint fallback。D50 后尚未重建新 final/dist、未 verifier 复验；Stage F final 仍为 identity-3。
 > **2026-12-24 晚（已过编译/静态检查；未测试/未实机）**：工具窗 full-bleed/固定尺寸、菜单纯透明度动效、行级操作进右键菜单、Sessions dock 只留树、选区统计 chip、SFTP 本地目录开关/默认下载目录/拖入接线等改动在工作树中；**已通过 `cargo check`/`cargo fmt --check`/`cargo clippy -D warnings`（仅编译/静态检查，未运行任何测试）；未提交、未实机验证、未截图验收**，详见 §17。
 > **2026-12-25 工作树（仅编译，未运行测试/未实机/未截图）**：状态栏移除左下 Host 操作说明、dock 左右/底边拖拽调尺寸、工具窗内容适配尺寸与 DPI/最大化防御、Saved Sessions 会话拖到文件夹、SFTP 跟随终端 cwd、SFTP 底栏常驻提示移除、SFTP 文件表列宽拖动/横向滚动/字号图标、`session-moved` 本地化、菜单栏移除左侧品牌图标；详见 §18 与 status §2.9。**editor-ux**：Session Editor 的 Username 移入 Authentication、新建文件夹改用 Folder Editor 新建模式，详见 §19 与 status §2.10。
 > **2026-12-26 工作树（仅编译，未运行测试/未实机/未截图）**：Dock 配对槽位比例分屏与三条内部分隔条、六个 resize 手柄统一 120ms opacity 淡入淡出、PANE 拖拽整槽落点预览、Pane 头部关闭 × 重做、Top 菜单标题锚点统一、Saved Sessions 会话行只显示图标+名字、原生标题栏明暗跟随应用主题、Settings 字体下拉与统一 segmented pill、三处预览固定默认字体/16px、预览字体与 Session/Folder Editor 配置风格/页级 Inherit/下拉选择器/Appearance 预览；详见 §20 与 status §2.11；SFTP 面板滚动条/折叠栏/菜单锚点等定稿补记见 §20.13。**2026-12-26 晚**：MCP 控制授权/接管 UI、Host Windows 托盘与常驻开关见 §21 与 status §2.12。**2026-12-27 实测修复**：Folder Editor 页级 Custom 标记（`explicit_sections`）、Sessions Manager 新建文件夹返回并定位、PANE 整槽拖放命中、Settings Appearance 内嵌 126px 预览、SFTP 未就绪 footer 单句、断线未关闭标签保留终端屏幕、DPI 96/100% 实测备注（暂不动尺寸）见 §22 与 status §2.13。**2026-12-27 追加（仅编译，未运行测试/未实机）**：分屏/调宽手柄命中带加宽与示意线弱化、GPUI 中文本地化补漏、状态栏终端数据流动 ↑/↓ 指示器（dataflow）见 §22.9–§22.11、§9 与 status §2.13/§2.14。
 > **2026-12-27 新连接能力工作面（D60–D67；代码已落地；编译与静态门禁已通过（2026-12-27），自动测试通过（2503 passed / 0 failed / 2 ignored），未实机/未验收）**：不内置 PowerShell/平台默认本地 shell、快速连接层与连接工具栏（菜单栏正下方、横跨整窗、位于左右 Dock 之上）、Host 目标复用原则、断开回退/重连、旧输出缓冲只承诺不主动清空（不冻历史段）、统一编码/Telnet/串口、保存会话类型扩展、SSH 算法允许列表、移除旧 Quick Connect 入口与 Connect All。**§25 为最新设计口径**；§1–§24 中与 §25 冲突的旧单输入 Quick Connect 卡片（历史 560px 形态）、`Ctrl+O`、Connect All、“已开始使用也替换/只读历史段/冻结画面/跨段”等旧句以 §25 为准，历史 Phase 记录保留；未验证项见 [`gpui-migration-plan.md`](../migration/gpui-migration-plan.md) §8。
-> **2026-12-28 本轮交互整改（用户决定；本轮源码改动，未编译未测试未实机）**：终端滚轮即时跟手、Settings 信息架构/可输入数字框/枚举下拉、Session Editor 一致性与标准单行编辑、菜单前导槽与工具条分组、MCP 移除 `session_run` 并改按键式输入 + 仅 SSH 的 SFTP 上传/下载、Windows MSI 卸载默认保留数据；规则见 §26、[`gpui-design-language.md`](gpui-design-language.md) §21、[`yshell-current-status.md`](../product/yshell-current-status.md) §2.18、[`overview.md`](../architecture/overview.md) 增补。本轮未运行 cargo 编译/检查/测试或 cargo fmt，未实机/未截图/未验收，不写成已交付/已验证。
+> **2026-12-28 本轮交互整改（用户决定；本轮源码改动，已编译未测试未实机）**：终端滚轮即时跟手、Settings 信息架构/可输入数字框/枚举下拉、Session Editor 一致性与标准单行编辑、菜单前导槽与工具条分组、MCP 移除 `session_run` 并改按键式输入 + 仅 SSH 的 SFTP 上传/下载、Windows MSI 卸载默认保留数据；规则见 §26、[`gpui-design-language.md`](gpui-design-language.md) §21、[`yshell-current-status.md`](../product/yshell-current-status.md) §2.18、[`overview.md`](../architecture/overview.md) 增补。本轮已运行 cargo check --offline --workspace --all-targets 与 cargo build --offline --workspace 并通过，未运行测试或 cargo fmt，未实机/未截图/未验收，不写成已交付/已验证。
 
 ---
 
@@ -1327,9 +1327,9 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 - 自动测试已通过；实机/截图待验证（不写成已实现/已验证）：Session Editor 控件键盘可达性、MCP 授权/接管键盘可达、MCP/键盘/同步输入与统一编码协同、串口编辑器端口枚举/刷新（当前在快速连接层提供，编辑器为手动输入）、i18n 新词条实际覆盖等自动测试已通过；实机/截图待验证；New Tab 本地 shell 数据流已按代码接入，自动测试已通过；实机/截图待验证。
 - 打包产物无 PowerShell 资源的实际清点；自动测试已通过（2503 passed / 0 failed / 2 ignored），编译与静态门禁已通过（2026-12-27），仍未实机/未截图/未验收；基本功能测试→实机/截图待执行，清单见 [`gpui-migration-plan.md`](../migration/gpui-migration-plan.md) §8。当前状态：**代码已落地，自动测试通过，未实机/未截图/未验收；不写已验证通过/已交付/已验收**。
 
-## 26. 2026-12-28 本轮交互整改（用户决定；本轮源码改动，未编译未测试未实机）
+## 26. 2026-12-28 本轮交互整改（用户决定；本轮源码改动，已编译未测试未实机）
 
-> 状态：以下记录 2026-12-28 用户决定与对应工作树改动；**本轮按要求未运行 cargo 编译/检查/测试或 cargo fmt，未实机、未截图、未验收、未重建发布物**。各项源码改动已完成并做只读静态复核，以下区分已落地行为与未验证项；不写成已实现/已交付/已验证。与 §20.8（枚举 segmented pill、数字 stepper）、§21.1（17 个静态工具、`session_run`）冲突处以本节为准，历史保留。
+> 状态：以下记录 2026-12-28 用户决定与对应工作树改动；**本轮已运行 cargo check --offline --workspace --all-targets 与 cargo build --offline --workspace 并通过，未运行测试或 cargo fmt，未实机、未截图、未验收、未重建发布物**。各项源码改动已完成并做只读静态复核，以下区分已落地行为与未验证项；不写成已实现/已交付/已验证。与 §20.8（枚举 segmented pill、数字 stepper）、§21.1（17 个静态工具、`session_run`）冲突处以本节为准，历史保留。
 
 ### 26.1 终端滚轮：即时跟手（已核对工作树 `main.rs` / `terminal_input.rs`）
 
@@ -1343,17 +1343,17 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 ### 26.2 Settings 信息架构与控件（已核对工作树：Terminal/General/Advanced 关键渲染与控件状态）
 
 - **Terminal 页承载终端配置**：终端鼠标中键/右键、多行粘贴、超宽行、最大回滚行数、最大单元格数、恢复终端默认值都归 Settings → Terminal；**Advanced 不再放回滚缓冲等终端配置**，只保留诊断/运行时路径等只读信息（工作树 Advanced 的焦点链已无编辑项）。回滚缓冲等终端设置只在 Terminal 页找，不跨 Advanced。
-- **数字项改为可输入文本框**（工作树已核对 `SettingsNumberField` / `SettingsNumberDraft`、数字字段焦点/键盘/选区/校验与 Host 草稿编辑映射、`settings_number_row` 渲染文本框与越界提示；未编译未测试）：字体大小、最大回滚行数、最大单元格数都可直接输入十进制整数，不再用只能 −/+ 的受限 stepper；支持光标移动、选区、全选、复制/剪切/粘贴；范围 6–72 / 100–1,000,000 / 100,000–100,000,000；空/越界显示简短就地提示且不向 Host 提交；合法输入只发既有 Host 草稿调用（`update_settings_appearance_font_size` / `update_settings_scrollback_lines` / `update_settings_scrollback_max_cells` 对应编辑），不乐观、不自行落盘；保存后字体大小应用于已打开终端。Enter 不提交数字草稿（沿用行焦点/保存流程）。
-- **枚举项改为下拉选择器**（工作树已核对 `settings_choice_row` / `choice_menu_*` 下拉状态、高亮/锚点、渲染与 Host 编辑映射；未编译未测试）：语言、外观模式（随系统/浅色/深色）、终端鼠标中键/右键、多行粘贴、超宽行、SFTP 冲突动作、外部编辑器、MCP 监听地址等（工作树共 9 处枚举行）全部由右侧 segmented pill 改为触发框（当前值 + chevron）+ 浮层选项列表；当前项高亮/勾选，↑↓/Enter/Esc/Tab/外点关闭；只在选择时发既有 Host 调用（`set_ui_language`、`update_settings_appearance_mode`、`update_settings_sftp_conflict_action` 等），不乐观切换。旧 segmented pill/stepper 的渲染与焦点停靠不在生产路径。视觉沿用现有字体选择器/编辑器下拉，不新增控件体系。
+- **数字项改为可输入文本框**（工作树已核对 `SettingsNumberField` / `SettingsNumberDraft`、数字字段焦点/键盘/选区/校验与 Host 草稿编辑映射、`settings_number_row` 渲染文本框与越界提示；已编译未测试）：字体大小、最大回滚行数、最大单元格数都可直接输入十进制整数，不再用只能 −/+ 的受限 stepper；支持光标移动、选区、全选、复制/剪切/粘贴；范围 6–72 / 100–1,000,000 / 100,000–100,000,000；空/越界显示简短就地提示且不向 Host 提交；合法输入只发既有 Host 草稿调用（`update_settings_appearance_font_size` / `update_settings_scrollback_lines` / `update_settings_scrollback_max_cells` 对应编辑），不乐观、不自行落盘；保存后字体大小应用于已打开终端。Enter 不提交数字草稿（沿用行焦点/保存流程）。
+- **枚举项改为下拉选择器**（工作树已核对 `settings_choice_row` / `choice_menu_*` 下拉状态、高亮/锚点、渲染与 Host 编辑映射；已编译未测试）：语言、外观模式（随系统/浅色/深色）、终端鼠标中键/右键、多行粘贴、超宽行、SFTP 冲突动作、外部编辑器、MCP 监听地址等（工作树共 9 处枚举行）全部由右侧 segmented pill 改为触发框（当前值 + chevron）+ 浮层选项列表；当前项高亮/勾选，↑↓/Enter/Esc/Tab/外点关闭；只在选择时发既有 Host 调用（`set_ui_language`、`update_settings_appearance_mode`、`update_settings_sftp_conflict_action` 等），不乐观切换。旧 segmented pill/stepper 的渲染与焦点停靠不在生产路径。视觉沿用现有字体选择器/编辑器下拉，不新增控件体系。
 - **文案收敛**：Settings 页只保留必要、简洁的说明，说人话、术语专业；不显示 Host 校验/持久化/投影等实现细节，不写冗长解释；错误/提示给最小必要信息（如 `6–72 像素，保存后应用于已打开的终端。` / `更改立即生效，无需保存。`）。旧兼容文案可留在本地化表但不渲染。
-- **状态**：Terminal 页已实际使用 `settings_choice_row`（Auto-copy on select、中键/右键、多行粘贴、超宽行）与 `settings_number_row`（最大回滚行数/单元格数）+ 恢复终端默认值；General 的 Language 已用 `settings_choice_row`；Advanced 只读显示调试日志状态与日志目录（开关在 General）；9 处枚举均走 `settings_choice_row`，旧 segmented/stepper 渲染不在生产路径。以上为工作树核对；未编译、未测试、未实机、未截图，旧兼容文案/测试的清理以最终工作树为准，不写成已完成/已验收。
+- **状态**：Terminal 页已实际使用 `settings_choice_row`（Auto-copy on select、中键/右键、多行粘贴、超宽行）与 `settings_number_row`（最大回滚行数/单元格数）+ 恢复终端默认值；General 的 Language 已用 `settings_choice_row`；Advanced 只读显示调试日志状态与日志目录（开关在 General）；9 处枚举均走 `settings_choice_row`，旧 segmented/stepper 渲染不在生产路径。以上为工作树核对；已编译、未测试、未实机、未截图，旧兼容文案/测试的清理以最终工作树为准，不写成已完成/已验收。
 
 ### 26.3 Session Editor（已核对工作树：枚举下拉、鼠标拖选、分区一行描述）
 
 - **视觉与 Settings 一致**：沿用 Settings 的配置行/输入框/开关/下拉；工作树已核对把 Session Editor 的枚举控件（会话类型、认证方式、串口参数、Telnet 回显、字符编码、隧道类型、私钥/代理、图标、方案 fallback 等）迁到与 Settings 一致的触发框 + 下拉浮层（`EditorChoiceDropdownKind` / `EditorChoiceDropdown` 状态/模型与 `session_editor_dropdown_row` / `session_editor_choice_dropdown` 渲染；选择只走既有 Host 调用、等投影，不乐观）。六个分区（General/Authentication/Login Script/Proxy/Tunnels/Appearance）新增与 Settings 标题层级一致的一行描述（`SessionEditorSection::description()` 在内容头部渲染）。
 - **单行输入框标准编辑**：支持全选（Ctrl+A / 右键 Select All）、光标移动（方向键/Home/End/单词跳转）、Shift 选区/鼠标拖选、复制/剪切/粘贴；掩码字段继续禁止复制/剪切；不改变既有 IME/校验/保存语义。鼠标拖选已接：文本单行输入框 canvas 按下记录锚点，window mouse move 扩选、mouse up 结束，保存中不扩选（`text_dragging`）。
 - **提示精简**：只留必要说明，删除技术实现与内部流程措辞；错误/禁用原因短句，不新增长 helper。
-- **状态**：枚举下拉、鼠标拖选与分区一行描述已在工作树核对；**其余长提示/实现措辞的清理范围以最终工作树为准**，不写成全部完成；未编译、未测试、未实机。
+- **状态**：枚举下拉、鼠标拖选与分区一行描述已在工作树核对；**其余长提示/实现措辞的清理范围以最终工作树为准**，不写成全部完成；已编译、未测试、未实机。
 
 ### 26.4 菜单前导槽与左右工具条（已核对工作树 `menu.rs` / `shell.rs` / `assets.rs` / `icons.rs`）
 
@@ -1372,7 +1372,7 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 - **队列与结果**：转交既有 SFTP worker / 传输队列（与 GUI Transfers 同一队列）；返回 `transfer_id`、真实队列状态（queued/running/paused/completed/failed/cancelled 等，不是“已完成”承诺）、`local_path`/`remote_path`/`overwrite`/`policy`/`completed`；完成情况在 gTerm Transfers 中查看，调用不等待；入队失败返回 `sftp_queue_failed`。
 - **权限**：沿用 MCP 控制授权与用户连接开关；`sftp_upload`/`sftp_download` 同时受“控制用户连接”和“控制授权”约束（只读查看开关不单独放行写入）。
 - **边界文案**：`MCP_BOUNDARIES_TEXT`、`get_mcp_info`、工具描述/输入 schema 已同步；明确“能：已连接终端按键式交互、查看状态/回滚/截图、已连接 SSH 标签上的 SFTP 上传下载、断开/复制标签；不能：GUI 代填密码/接受主机密钥、向连接未完成/被阻挡的会话输入、输入文本自动回车执行命令、控制隧道、在 local/telnet/serial 上传下载、无 GUI 运行、多 agent 同时控制”。Host `mcp_status_detail` 把边界文案投影为 `settings_mcp_boundaries_text` 供 Settings→MCP 显示。工具总数 17 → **18**；`tools/list` 免 consent 的静态描述仍成立。
-- **状态**：以上均工作树源码改动（含新增协议/HTTP/Host 单测，只写未运行）；本轮未编译、未测试、未实机、未截图。
+- **状态**：以上均工作树源码改动（含新增协议/HTTP/Host 单测，只写未运行）；本轮已编译、未测试、未实机、未截图。
 
 ### 26.6 附：Windows MSI 卸载（非主壳交互；本轮已核对 `packaging/windows/gterm.wxs` / `xtask/src/installers.rs`）
 
@@ -1383,5 +1383,5 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 
 ### 26.7 本轮验证状态与边界（不要当成已完成）
 
-- 本轮按要求**未运行 cargo 编译/检查/测试，也未 cargo fmt**；工作树改动（含新增单测）均未执行，未实机/未截图/未验收、未重建发布物。新增单测只写未跑，不写“通过”。
+- 本轮已运行 cargo check --offline --workspace --all-targets 与 cargo build --offline --workspace 并通过；**未运行测试，也未 cargo fmt**；工作树改动（含新增单测）均未执行，未实机/未截图/未验收、未重建发布物。新增单测只写未跑，不写“通过”。
 - 待验证：真实鼠标滚轮/触控板、DPI 缩放后行高折算、方向/边界/reduce motion 即时跟手与按键/滚动条清余量；Settings 数字框渲染/选区/粘贴/越界提示/Host 草稿保存、枚举下拉键盘与屏幕左右翻转、旧 stepper/segmented 不再渲染；Session Editor 下拉、鼠标拖选、标准编辑与提示文案；主壳/工具窗菜单前导槽对齐与全部图标资产、Top-only 隐藏分割线、角按钮固定底部；MCP `tools/list` 18 工具、无 `session_run`、`session_input` 不回车 + `send_key`、连接中/受阻/本地拒绝且无部分发送、SSH-only SFTP 上传下载、`overwrite=false` Skip 与 `true` Overwrite、权限/队列真实状态、Settings 边界文案；MSI 交互式保留/清除、取消、升级不清理、`/qn` 默认保留、`--config-dir` 不删、重定向 Documents 边界。未验证前不写成已实现/已交付/已验证。
