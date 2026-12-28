@@ -11,10 +11,11 @@
 > **2026-12-27 会话树层级（按用户要求未编译、未测试、未实机/未截图）**：Sessions dock 与 Sessions Manager 统一每级 8px 缩进、每级祖先 1px 连续引导线、Manager 折叠箭头改 SVG；规则见 §18 与 main-shell §23、status §2.14。
 > **2026-12-27 内置会话图标（按用户要求未编译、未测试、未实机/未截图）**：新增 15 个 `session-*` 线性图标（与默认 `terminal` 共 16 个内置选项）、Session Editor 8×2 图标网格 + 独立 Custom image 入口，并让 Sessions dock / Sessions Manager / 主标签条 / 分屏叶标签显示 Host `icon_name`；规则见 §19 与 main-shell §24、status §2.16。
 > **2026-12-27 新连接能力工作面（代码已落地；编译与静态门禁已通过（2026-12-27），自动测试通过（2503 passed / 0 failed / 2 ignored），未实机/未验收）**：连接工具栏、快速连接层、编码下拉、断开/本地 shell 标记等视觉与交互约束见 §20 与 [`main-shell.md`](main-shell.md) §25、status §2.17。不新增重样式，沿用现有 tokens/控件密度/按钮/下拉组件。
+> **2026-12-28 本轮交互整改（用户决定；本轮源码改动，未编译未测试未实机）**：终端滚轮即时跟手（默认无 16ms 平滑队列）、Settings 信息架构与可输入数字框/枚举下拉、Session Editor 与 Settings 一致并支持标准单行编辑、菜单统一前导槽与左右工具条分组、MCP 移除非交互式命令执行并改按键式输入 + 仅 SSH 的 SFTP 上传/下载、Windows MSI 卸载询问是否保留数据（默认保留）；规则见 §21 与 [`main-shell.md`](main-shell.md) §26、[`yshell-current-status.md`](../product/yshell-current-status.md) §2.18、[`overview.md`](../architecture/overview.md) 增补。本轮未运行 cargo 编译/检查/测试或 cargo fmt，未实机、未截图、未验收，不写成已交付/已验证。
 
 ---
 
-> **阅读提示**：本文件 Phase/Stage 历史章节中“未接线/未实现/待做/字体族 chips/目标同尺寸 28×28 蓝框/逐字段继承”等句子是当时阶段快照，不代表当前；最新以 §20（2026-12-27 新连接能力工作面）、§19、§18、§17、§15、§16（2026-12-26/27）、§12–§14 与 [`yshell-current-status.md`](../product/yshell-current-status.md) §2.11–§2.17 为准。§5.3/§6 等处的旧 Quick Connect 卡片句以 §20/main-shell §25 为准。
+> **阅读提示**：本文件 Phase/Stage 历史章节中“未接线/未实现/待做/字体族 chips/目标同尺寸 28×28 蓝框/逐字段继承”等句子是当时阶段快照，不代表当前；最新以 §21（2026-12-28 本轮交互整改）、§20（2026-12-27 新连接能力工作面）、§19、§18、§17、§15、§16（2026-12-26/27）、§12–§14 与 [`yshell-current-status.md`](../product/yshell-current-status.md) §2.11–§2.18 为准。§15/§20 中枚举 segmented pill、数字 stepper 等旧口径以 §21 为准；§5.3/§6 等处的旧 Quick Connect 卡片句以 §20/main-shell §25 为准。
 
 ## 0. 原生窗口 chrome（2026-12-20 用户决定，强制）
 
@@ -525,3 +526,54 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 
 
 - 本工作面已通过自动测试（2026-12-27，`cargo test --offline --workspace --all-features --locked --no-fail-fast`：2503 passed / 0 failed / 2 ignored）以及编译与静态门禁；待基本功能、实机/截图复核，仍未实机/未截图/未验收。当前不写“已实现/已验证通过/已验收”，未验证项见 migration §8、status §2.17。
+
+## 21. 2026-12-28 本轮交互整改（用户决定；本轮源码改动，未编译未测试未实机）
+
+> 状态：以下为用户 2026-12-28 决策与对应工作树改动；**本轮按要求未运行 cargo 编译/检查/测试或 cargo fmt，未实机、未截图、未验收**；各项源码改动已完成并做只读静态复核；不写成已实现/已交付/已验证。与 §15/§20 中“枚举用 segmented pill”“数字用 stepper”“MCP 17 工具/`session_run`”等旧时点描述冲突时，以本节为准（历史保留）。
+
+### 21.1 终端滚轮：即时跟手
+
+- **默认即时跟手**：不再把 16ms 平滑队列/逐行 Host 往返作为默认体验；一次滚轮事件先折算成整行，立即以一次 `scroll_active_terminal_fast`（`TerminalInputAction::Scroll`）发给 Host，不排队补发、不做 momentum/渐出动画。
+- **增量与方向（工作树 `main.rs` / `terminal_input.rs` 已核对）**：`ScrollDelta::Lines(y)` 的 `y` 直接作为行数（Windows 后端已按系统滚轮行数换算，默认 3；不再乘 3）；`ScrollDelta::Pixels` 按活动终端逻辑单元高度折算（`cell_size().height / scale`，非有限/非正高度回退 `WHEEL_PIXELS_PER_LINE = 20.0`）。正方向 = 向上/进入回滚，负方向 = 向下，与 Host 一致。非有限/零增量忽略；小数余量按行结转到后续事件（`WheelScroll` 只保留该余量）；反向立即丢弃旧方向余量；输出钳到 `i32` 范围。
+- **边界**：滚动上下界仍由 Host 的 `scroll_active_terminal_fast` 夹取；Shell 不预判、不伪造位置，到顶到底行为不变。终端按键或滚动条拖拽/点轨道会清掉未凑整的小数余量。
+- **reduce motion**：滚轮即时发送、不带动画/补间，因此不再需要旧“平滑 vs reduce-motion 立即”分支；`[ui] reduce_motion` 仍控制其它 GPUI 动效（弹层/对话框/面板等）。滚轮在两个取值下都是即时跟手。
+- **旧行为**：Slint 时代“每个刻度只取方向 × ±3、16ms timer 逐行 drain、pending ±120 夹取”的平滑队列不再是默认体验（仅作历史）。`terminal_input.rs` 现有 `WheelScroll::take_lines` 与新增单测（只写未运行；旧平滑队列单测已被替换）。
+
+### 21.2 Settings 信息架构与控件
+
+- **信息架构**：Settings → Terminal 承载终端交互（鼠标中键/右键、多行粘贴、超宽行）与回滚缓冲（最大回滚行数、最大单元格数、恢复终端默认值）；Advanced 只保留诊断/运行时路径等只读信息，不再放终端滚动缓冲等终端配置。用户找终端设置只在 Terminal 页，不跨 Advanced。
+- **数字项改为可输入文本框**（本轮决定；已核对工作树数字字段状态/校验/键盘与 Host 草稿映射，`SettingsNumberField` / `SettingsNumberDraft` / `settings_number_row` 等；未编译未测试）：
+  - 字体大小、最大回滚行数、最大单元格数都用可输入的十进制文本框，不用只能受限 −/+ 的 stepper；支持光标移动、选区、全选、复制/剪切/粘贴；只接受整数，范围 6–72 / 100–1,000,000 / 100,000–100,000,000；空或越界给出简短就地提示且不向 Host 提交；合法输入沿用既有 Host 草稿调用，不乐观、不自行落盘。字体大小保存后应用于已打开的终端。
+- **枚举项统一为下拉选择器**（本轮决定；已核对工作树 `settings_choice_row` / `choice_menu_*` 下拉状态、渲染与 Host 编辑映射；未编译未测试）：语言、外观模式（随系统/浅色/深色）、终端鼠标中键/右键、多行粘贴、超宽行、SFTP 冲突动作、外部编辑器、MCP 监听地址等，由右侧 segmented pill 改为下拉（触发框显示当前值与 chevron；浮层当前项高亮/勾选；↑↓/Enter/Esc/Tab/外点关闭；仅选择时发既有 Host 调用，不乐观切换）。工作树已核对这 9 处枚举行（语言、外观模式、终端中键/右键/多行粘贴/超宽行、SFTP 冲突/外部编辑器、MCP 监听）均走 `settings_choice_row`，旧 segmented pill/stepper 的渲染与焦点停靠已不在生产路径。外观沿用既有字体选择器/编辑器下拉视觉，不新增控件体系。
+- **文案收敛**：Settings 页只保留必要、简洁的说明，说人话、术语专业；不暴露 Host 校验/持久化/投影等实现细节，不写冗长解释；错误/提示只给最小必要信息（例：`6–72 像素，保存后应用于已打开的终端。`、`更改立即生效，无需保存。`）。旧兼容文案可留在本地化表但不渲染；工作树已增补简洁用户文案（是否还有长文案以最终工作树为准）。
+
+### 21.3 Session Editor
+
+- **视觉与 Settings 一致**：沿用 Settings 的配置行/输入框/开关/下拉；本轮工作树已核对把 Session Editor 的枚举控件（会话类型、认证方式、串口参数、Telnet 回显、字符编码、隧道类型、私钥/代理、图标、方案 fallback 等）迁到与 Settings 一致的触发框 + 下拉浮层（`EditorChoiceDropdown*` 状态/模型与 `session_editor_dropdown_row` / `session_editor_choice_dropdown` 渲染；选择只发既有 Host 调用、等投影）；六个分区（General/Authentication/Login Script/Proxy/Tunnels/Appearance）新增与 Settings 标题层级一致的一行描述（`SessionEditorSection::description()`）。
+- **单行输入框标准编辑**（已核对工作树）：支持全选（Ctrl+A / 右键 Select All）、光标移动（方向键/Home/End/单词跳转）、Shift 选区与鼠标拖选、复制/剪切/粘贴；掩码字段仍禁止复制/剪切，不泄漏秘密。鼠标拖选已接：文本单行输入框的 canvas 在按下后记录锚点、window mouse move 扩展选区、mouse up 结束；保存中不扩选（`text_dragging`）。不改变既有 IME/校验/保存语义。
+- **提示精简**：只留必要说明，删除技术实现与内部流程措辞；错误/禁用原因短句，不新增长 helper。**状态**：枚举下拉、鼠标拖选与分区一行描述已在工作树核对；其余长提示/实现措辞的清理范围以最终工作树为准；未编译未测试未实机，不写成已完成/已验收。
+
+### 21.4 菜单前导槽与左右工具条
+
+- **统一前导槽（设计规则，覆盖所有弹出/右键菜单）**：每个非分隔菜单行都预留与可勾选项一致的 12px 前导槽；可勾选项画 ✓ / 空占位，普通项放图标或留空，标签起始位置一致；图标与 ✓ 不同时出现；禁用图标用 `text_disabled`，选中/悬停着色沿用现有规则；常见动作补图标。纯选择列表（编码菜单、快捷连接协议选择等）沿用当前项 ✓，不强行补图标。
+  - **本轮工作树核对范围**：主壳 Shell 的 popup 行（`shell.rs` 统一 12px 前导槽）与 `menu.rs` 的 Top/Tab/Terminal/Sessions/Panel 菜单（`MenuItem.icon`，共 64 处图标前导；新增 `info`/`power` 两个内置图标，共 51 个）；其它工具窗/管理器自绘菜单与文本右键等沿用各自既有样式（部分已有图标前导），本轮未统一，不写成“全部菜单已统一”。
+- **左右工具条分组（按 Slint 行为；工作树 `shell.rs::tool_stripe_rows` 已核对）**：上半组（Top：LeftTop/RightTop）与下半组（Bottom：LeftBottom/RightBottom）相邻排列，中间一条 13px 高槽内的 1px 发丝分割线（20px 宽，`theme.border`）；**只有上半组（下半组为空）时隐藏该线**；随后是弹性占位；左下/右下角（BottomLeft/BottomRight）仍固定底部，非空时在其上方保留角分隔线；空槽不伪造按钮。默认布局：左 = Sessions + SFTP，右 = Tunnels/Quick Commands + Transfers。新增 `tool_stripe_rows` 单测只写未运行。
+
+### 21.5 MCP：按键式输入与仅 SSH 的 SFTP 工具
+
+> 状态：下列源码改动已核对工作树（`yshell-mcp` 的 protocol/lib/http、`yshell-app` 的 mcp_server/runtime/mcp）；**未编译未测试未实机**。
+
+- **移除命令执行**：删除 `session_run`（发送命令并等待 quiet/regex/timeout、超时自动 Ctrl+C 等）工具、协议常量 `METHOD_SESSION_RUN`、`IpcResult::SessionRun` 与 Host 侧轮询循环；MCP 不再提供“输入文本并自动回车/等待输出”的命令执行功能，也不再有 `append_newline` 参数。`session_output` 只是读取，不等待、不执行。
+- **文本输入是模拟按键，不默认回车**：`session_input` 逐字符按目标会话当前编码/键盘模式发送字面文本，**永不追加 Enter、不等待输出、不执行命令**。要提交命令或控制远端程序，agent 先 `session_input` 文本，再 `session_send_key`（`enter`/`tab`/`escape`/`backspace`/方向/`home`/`end`/`pageup`/`pagedown`/`f1–f12`/`insert`/`space`/`ctrl+c`/`ctrl+d`/`alt+…` 等）。文本中的控制字符/私用区字符必须走 `send_key`（`session_input` 报 `invalid_text`）；空文本拒绝；不可编码字符整批拒绝且不发送任何字节。显式传 `append_newline` 返回 `invalid_arguments`（提示改用 `session_send_key`）。
+- **连接未完成时拒绝输入**：`session_input`/`session_send_key` 要求目标是真正连接完成的终端（`SessionState::Connected` 且 blocker 为 `none`；已连接的本地终端也可键入）；SFTP 工具还要求非本地、非 provider 的真实 SSH 终端。connecting、等待 password/host-key、disconnected/failed 返回结构化 `not_connected` 错误（含 `state`/`blocker`/`tab_id`），**不发送任何输入/按键**，不会出现只执行后半段；SFTP 对 local/telnet/serial/provider 返回 `unsupported_session`。agent 应先 `get_session`/`list_sessions` 确认 `state="connected"`、`connected=true`、`blocker="none"`。
+- **新增仅 SSH 可用的 SFTP 工具**：`sftp_upload` / `sftp_download`（`METHOD_SFTP_UPLOAD` / `METHOD_SFTP_DOWNLOAD`、`IpcResult::SftpTransfer`）要求先取得控制且目标在允许控制的用户连接范围（沿用 `mcp_require_control` / `mcp_allow_control_tab`）；只接受**已连接、非 provider 的真实 SSH 终端标签**（local/telnet/serial/provider、非终端/SFTP 视图 → `unsupported_session`；未连接 → `not_connected`）。参数必须给 `tab_id` 与关联的显式本地/远端文件路径（远端规范化后必须是文件路径而非目录；upload 的本地路径必须是可读普通文件；download 的本地路径不能是目录）。**覆盖策略**：默认 `overwrite=false` 使用 SFTP `Skip` 策略、从不覆盖已有文件；只有显式 `overwrite=true` 才使用 `Overwrite`。转交现有 SFTP worker/传输队列（与 GUI Transfers 同一队列），返回 `transfer_id`、真实队列状态（如 queued/running/paused/completed/failed/cancelled，不是“已完成”承诺）、`local_path`/`remote_path`/`overwrite`/`policy`/`completed`；完成情况在 gTerm 的 Transfers 中查看，调用本身不等待；入队失败等返回结构化错误。
+- **边界文案同步**：`MCP_BOUNDARIES_TEXT`、`get_mcp_info` 与各工具描述/输入 schema 已同步——能：列会话、按键式交互已连接的终端、查看状态/回滚/截图、在已连接 SSH 标签上上传/下载、断开/复制标签；不能：在 GUI 代填密码或接受主机密钥、向连接未完成/被阻挡的会话输入、靠输入文本自动回车执行命令、控制隧道、在 local/telnet/serial 上传下载、无 GUI 运行、多 agent 同时控制。Host 经 `mcp_status_detail` 投影为 `settings_mcp_boundaries_text` 供 Settings→MCP 显示。工具数由 17 变为 **18**（移除 `session_run`，新增 `sftp_upload`/`sftp_download`）；§16/§21 中“17 个静态工具”与 `session_run` 为历史口径。
+
+### 21.6 Windows MSI 卸载（安装器交互，不属于 GPUI 主壳）
+
+> 状态：本轮已核对 `packaging/windows/gterm.wxs`、`xtask/src/installers.rs` 的对应改动；**未构建 MSI、未运行卸载流程、未实机验证**（安装器边界另见 [`main-shell.md`](main-shell.md) §26.6 与 [`overview.md`](../architecture/overview.md)）。
+
+- **默认保留数据**：Windows MSI 交互式卸载（应用和功能或 `msiexec /x`）保留 Maintenance 流程；选择 Remove 后显示 `GTermUninstallDlg`，其中“Keep my settings and session data”复选框**默认勾选**；说明文字给出默认数据目录，并说明用 `--config-dir` 选的自定义目录不会删除。Back/Cancel 可返回或取消，取消不执行卸载。
+- **显式取消保留才清理**：只有清空复选框（`GTERM_DELETE_USER_DATA=1`）且是真正的完整卸载（`REMOVE=ALL` 且非升级替换 `UPGRADINGPRODUCTCODE`）时，MSI 才删除当前 Windows 账号的默认数据目录（`[PersonalFolder]gTerm`，标准配置下为 `%USERPROFILE%\Documents\gTerm`）；**升级不清理**。自定义 `--config-dir` 目录与其它 Windows 账号的数据不删。
+- **静默卸载**：`/qn` 不显示对话框，默认保留数据；自动化必须显式设置 `GTERM_DELETE_USER_DATA=1` 才清理。
+- **边界**：MSI 在提升的安装上下文中解析 `PersonalFolder`；Documents 被重定向（如 OneDrive）或换管理员账号卸载时，选中的目录可能与字面 `%USERPROFILE%\Documents\gTerm` 不同，可能遗留数据。**只有 Windows MSI** 提供该交互与可选清理；deb/rpm、DMG、portable 归档不提供保留/删除询问，按各平台常规卸载方式移除，用户数据保留（Windows 默认 `%USERPROFILE%\Documents\gTerm`；Linux `$XDG_CONFIG_HOME/yshell` 或 `~/.config/yshell`；macOS `~/Library/Application Support/YShell`）。不写成已实测卸载通过。
