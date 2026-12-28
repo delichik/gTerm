@@ -5879,7 +5879,7 @@ impl ShellView {
         if focus == Some(stop) {
             row = row.border_1().border_color(theme.focus_ring);
         }
-        .child({
+        row.child({
             let mut label = div()
                 .flex()
                 .flex_col()

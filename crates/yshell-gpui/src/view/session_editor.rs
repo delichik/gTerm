@@ -147,7 +147,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     anchored, deferred, div, img, prelude::*, px, AnyElement, Bounds, Context, DispatchPhase, Div,
     FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Rgba, Role, ScrollEvent, ScrollHandle, SharedString, Stateful, Window,
+    MouseUpEvent, ObjectFit, Pixels, Rgba, Role, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    Window,
 };
 use yshell_gpui_wire::projection::ThemePreviewFrame;
 use yshell_gpui_wire::ShellProjection;

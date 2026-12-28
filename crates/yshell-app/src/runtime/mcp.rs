@@ -2880,18 +2880,19 @@ mod tests {
 
         let password_key = "sess-password".to_owned();
         let password = sftp_ssh_session();
-        runtime
-            .sessions
-            .insert(password_key.clone(), password.clone());
+        let password_host = password.ssh_config.host.clone();
+        let password_port = password.ssh_config.port;
+        let password_username = password.ssh_config.username().to_owned();
+        runtime.sessions.insert(password_key.clone(), password);
         runtime.tabs.push(tabs::TabEntry::terminal(
             "tab-password".into(),
             password_key.clone(),
         ));
         runtime.pending_password_prompt = Some(connection::PendingPasswordPrompt {
             profile_id: "p-password".into(),
-            host: password.ssh_config.host.clone(),
-            port: password.ssh_config.port,
-            username: password.ssh_config.username().to_owned(),
+            host: password_host,
+            port: password_port,
+            username: password_username,
             auth_method: connection::PendingPasswordAuthMethod::Password,
             reuse_tab_id: Some("tab-password".into()),
             view_mode: crate::session_runtime::SessionViewMode::Terminal,
