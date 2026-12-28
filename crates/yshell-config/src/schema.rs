@@ -755,6 +755,13 @@ pub enum AuthMethod {
         #[serde(default)]
         passphrase_secret_key: Option<String>,
     },
+    /// Authenticate with a public key held by an installed plugin key provider
+    /// (`key.provider`). Only the provider and key identifiers are persisted;
+    /// the private key never leaves the plugin process.
+    PluginKey {
+        plugin_id: String,
+        key_id: String,
+    },
     Agent,
 }
 
@@ -776,6 +783,21 @@ impl AuthMethod {
             _ => None,
         }
     }
+
+    /// Returns the `(plugin_id, key_id)` pair when this is a plugin key method.
+    #[must_use]
+    pub fn plugin_key(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::PluginKey { plugin_id, key_id } => Some((plugin_id, key_id)),
+            _ => None,
+        }
+    }
+
+    /// Whether this method delegates signing to a plugin key provider.
+    #[must_use]
+    pub fn is_plugin_key(&self) -> bool {
+        matches!(self, Self::PluginKey { .. })
+    }
 }
 
 /// Where the private key material of a [`AuthMethod::PrivateKey`] comes from.
@@ -792,6 +814,11 @@ pub enum PrivateKeySource<'a> {
 pub struct ProxyProfile {
     pub id: String,
     pub name: String,
+    /// When set, the proxy endpoint is opened per connection by the installed
+    /// plugin `plugin_id` (`proxy.provider`); the host/port/credentials fields
+    /// below are ignored for plugin-backed profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
     #[serde(default)]
     pub protocol: ProxyProtocol,
     pub host: String,
@@ -803,6 +830,16 @@ pub struct ProxyProfile {
     pub resolve_dns_by_proxy: bool,
     #[serde(default)]
     pub password_secret_key: Option<String>,
+}
+
+impl ProxyProfile {
+    /// Whether this profile is backed by a plugin proxy provider.
+    #[must_use]
+    pub fn is_plugin_provider(&self) -> bool {
+        self.plugin_id
+            .as_deref()
+            .is_some_and(|plugin_id| !plugin_id.trim().is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1415,6 +1452,8 @@ pub enum PanelId {
     Tunnels,
     QuickCommands,
     Transfers,
+    /// Host-rendered panes contributed by `panel.provider` plugins.
+    Plugins,
 }
 
 impl PanelId {
@@ -1428,6 +1467,7 @@ impl PanelId {
             Self::Tunnels => "tunnels",
             Self::QuickCommands => "quick_commands",
             Self::Transfers => "transfers",
+            Self::Plugins => "plugins",
         }
     }
 }
@@ -2590,6 +2630,7 @@ fn default_panel_slots() -> BTreeMap<PanelId, DockSlot> {
         (PanelId::Transfers, DockSlot::BottomRight),
         (PanelId::Tunnels, DockSlot::RightTop),
         (PanelId::QuickCommands, DockSlot::RightBottom),
+        (PanelId::Plugins, DockSlot::LeftBottom),
     ])
 }
 
@@ -3141,6 +3182,10 @@ fallback_fonts = ["/fonts/only.ttf"]
         assert_eq!(defaulted.ui.layout.left_width, 260);
         assert_eq!(defaulted.ui.layout.right_width, 280);
         assert_eq!(defaulted.ui.layout.narrow_collapsed_side, None);
+        assert_eq!(
+            defaulted.ui.layout.panel_slots.get(&PanelId::Plugins),
+            Some(&DockSlot::LeftBottom)
+        );
 
         let document = ConfigDocument {
             ui: sample_ui(),
@@ -3226,6 +3271,7 @@ collapsed = true
             (PanelId::Tunnels, "tunnels"),
             (PanelId::QuickCommands, "quick_commands"),
             (PanelId::Transfers, "transfers"),
+            (PanelId::Plugins, "plugins"),
         ];
         for (panel, expected) in cases {
             let value = toml::Value::try_from(panel).expect("serialize");
@@ -3507,6 +3553,7 @@ sftp_download_directory = "D:\\Downloads\\yshell"
             ProxyProfile {
                 id: "proxy-folder".to_owned(),
                 name: "Folder proxy".to_owned(),
+                plugin_id: None,
                 protocol: ProxyProtocol::Socks5,
                 host: "proxy.test".to_owned(),
                 port: 1080,

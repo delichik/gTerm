@@ -805,6 +805,7 @@ pub(crate) fn spawn_in_process_tunnel_thread(
     ssh_config: SshConnectionConfig,
     session_key: String,
     events: Sender<crate::connect_jobs::ConnectJobMessage>,
+    plugin_hub: Option<crate::host::plugins::PluginHost>,
 ) -> InProcessTunnelHandle {
     let (command_tx, command_rx) = mpsc::channel::<WorkerTunnelCommand>();
     let alive = Arc::new(AtomicBool::new(true));
@@ -812,8 +813,17 @@ pub(crate) fn spawn_in_process_tunnel_thread(
     let spawned = thread::Builder::new()
         .name("yshell-host-tunnels".into())
         .spawn(move || {
-            let transport = match SshTransport::connect(&ssh_config) {
-                Ok(transport) => transport,
+            // Plugin-backed auth/proxy is resolved on this background thread;
+            // the lease stays alive for the lifetime of the tunnel connection.
+            let cancel = AtomicBool::new(false);
+            let (transport, _proxy_lease) = match crate::connect_jobs::connect_transport(
+                &ssh_config,
+                plugin_hub.as_ref(),
+                false,
+                None,
+                &cancel,
+            ) {
+                Ok(connection) => connection,
                 Err(error) => {
                     let detail = format!(
                         "could not open the session's tunnel connection: {error}"
@@ -1069,6 +1079,11 @@ pub fn connect_via_session_worker(
     // tunnel rows without any new polling hook.
     tunnel_events: Option<Sender<crate::connect_jobs::ConnectJobMessage>>,
 ) -> Result<(WorkerShellSession, SessionWorkerChild, WorkerTunnelHandle), SshError> {
+    if ssh_config.uses_plugin_provider() {
+        return Err(SshError::configuration(
+            "plugin key/proxy connections must run in-process on the Host; the session worker has no plugin channel",
+        ));
+    }
     if !open_shell {
         return Err(SshError::configuration(
             "session worker requires open_shell (SFTP-only stays in-process)",

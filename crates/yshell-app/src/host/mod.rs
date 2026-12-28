@@ -9,6 +9,7 @@ pub mod ensure;
 pub mod job;
 pub mod liveness;
 pub mod lock;
+pub mod plugins;
 pub mod roles;
 pub mod runtime_client;
 pub mod runtime_dispatch;
@@ -28,6 +29,11 @@ pub use ensure::spawn_host;
 pub use ensure::{connect_shell_client, connect_shell_client_attached, ensure_host_process};
 #[allow(unused_imports)] // re-exported for callers / future IPC wiring
 pub use liveness::{current_pid, force_terminate_pid, process_is_alive, terminate_pid};
+pub use plugins::{
+    plugin_data_dir, proxy_config_from_endpoint, scan_installed_plugins, PluginCallError,
+    PluginCallHandle, PluginCommand, PluginEvent, PluginHost, PluginPromptResponder,
+    PluginRunStatus, PluginWriter,
+};
 pub use roles::{
     role_exe, role_exe_name, run_host_headless, run_mcp_daemon, run_session_worker, McpDaemonArgs,
     SessionWorkerArgs,

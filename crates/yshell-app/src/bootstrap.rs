@@ -6672,6 +6672,7 @@ fn panel_id_from_str(id: &str) -> Option<PanelId> {
         "tunnels" => Some(PanelId::Tunnels),
         "quick_commands" => Some(PanelId::QuickCommands),
         "transfers" => Some(PanelId::Transfers),
+        "plugins" => Some(PanelId::Plugins),
         _ => None,
     }
 }

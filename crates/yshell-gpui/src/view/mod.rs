@@ -20,6 +20,7 @@ pub mod mcp_control;
 pub mod menu;
 pub mod motion;
 pub mod panel_drag;
+pub mod plugin_ui;
 pub mod private_keys_dialog;
 pub mod proxies_dialog;
 pub mod quick_commands;

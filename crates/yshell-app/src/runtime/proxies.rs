@@ -18,6 +18,7 @@ use std::{
 };
 
 use yshell_config::{FolderProfile, ProxyProfile, ProxyProtocol, SessionProfile};
+use yshell_plugin_wire::{CAPABILITY_PROXY_PROVIDER, CAPABILITY_VERSION};
 use yshell_ssh::{probe_proxy_connectivity, ProxyConfig, ProxyProbeReport};
 
 use crate::error::{AppError, AppResult};
@@ -238,6 +239,15 @@ impl AppRuntime {
             );
             return self.projection();
         };
+        if profile.is_plugin_provider() {
+            self.set_proxies_status_kind(
+                "proxies-edit-plugin-managed",
+                "This proxy profile is managed by its plugin and cannot be edited here.".to_owned(),
+                profile.name.clone(),
+                profile.plugin_id.clone().unwrap_or_default(),
+            );
+            return self.projection();
+        }
         self.proxies_editor_visible = true;
         self.proxies_editor_error_text.clear();
         self.proxies_editor_session_seq = self.proxies_editor_session_seq.wrapping_add(1);
@@ -270,6 +280,16 @@ impl AppRuntime {
             );
             return self.projection();
         };
+        if profile.is_plugin_provider() {
+            self.set_proxies_status_kind(
+                "proxies-duplicate-plugin-managed",
+                "This proxy profile is managed by its plugin and cannot be duplicated here."
+                    .to_owned(),
+                profile.name.clone(),
+                profile.plugin_id.clone().unwrap_or_default(),
+            );
+            return self.projection();
+        }
         let new_id = self.allocate_proxy_id();
         let mut copy = profile.clone();
         copy.id = new_id.clone();
@@ -485,6 +505,9 @@ impl AppRuntime {
         let profile = ProxyProfile {
             id: id.clone(),
             name,
+            plugin_id: previous
+                .as_ref()
+                .and_then(|profile| profile.plugin_id.clone()),
             protocol: self.proxies_editor_protocol,
             host,
             port,
@@ -883,21 +906,86 @@ impl AppRuntime {
         });
         profiles
             .into_iter()
-            .map(|profile| ProxyRowData {
-                id: profile.id.clone(),
-                name: profile.name.clone(),
-                protocol: proxy_protocol_display(profile.protocol).to_owned(),
-                address: format!("{}:{}", profile.host.trim(), profile.port),
-                username: profile.username.clone().unwrap_or_default(),
-                password_stored: profile.password_secret_key.is_some(),
-                dns_by_proxy: profile.resolve_dns_by_proxy,
-                used_by: used_by
-                    .get(&profile.id)
-                    .map(|names| names.join(", "))
-                    .unwrap_or_default(),
-                selected: selected == Some(profile.id.as_str()),
+            .map(|profile| {
+                let plugin_id = profile
+                    .plugin_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                ProxyRowData {
+                    id: profile.id.clone(),
+                    name: profile.name.clone(),
+                    protocol: if plugin_id.is_some() {
+                        "Plugin".to_owned()
+                    } else {
+                        proxy_protocol_display(profile.protocol).to_owned()
+                    },
+                    address: match plugin_id {
+                        Some(plugin_id) => format!("Plugin: {plugin_id}"),
+                        None => format!("{}:{}", profile.host.trim(), profile.port),
+                    },
+                    username: profile.username.clone().unwrap_or_default(),
+                    password_stored: profile.password_secret_key.is_some(),
+                    dns_by_proxy: profile.resolve_dns_by_proxy,
+                    used_by: used_by
+                        .get(&profile.id)
+                        .map(|names| names.join(", "))
+                        .unwrap_or_default(),
+                    selected: selected == Some(profile.id.as_str()),
+                }
             })
             .collect()
+    }
+
+    /// Creates the managed proxy profile backing a running `proxy.provider`
+    /// plugin so the session editor's existing proxy picker can select it.
+    /// Idempotent; an existing profile (including user-renamed references) is
+    /// left untouched.
+    pub(crate) fn ensure_plugin_proxy_profile(&mut self, plugin_id: &str) {
+        let Some(entry) = self.plugin_state.entries.get(plugin_id) else {
+            return;
+        };
+        let Some(manifest) = entry.manifest.as_ref() else {
+            return;
+        };
+        if !manifest.supports_capability(CAPABILITY_PROXY_PROVIDER, CAPABILITY_VERSION) {
+            return;
+        }
+        let plugin_name = if manifest.name.trim().is_empty() {
+            plugin_id.to_owned()
+        } else {
+            manifest.name.clone()
+        };
+        let profile_id = format!("plugin-proxy-{plugin_id}");
+        if self
+            .config_document
+            .proxy_profiles
+            .contains_key(&profile_id)
+        {
+            return;
+        }
+        let profile = ProxyProfile {
+            id: profile_id.clone(),
+            name: format!("{plugin_name} proxy"),
+            plugin_id: Some(plugin_id.to_owned()),
+            protocol: ProxyProtocol::Socks5,
+            host: String::new(),
+            port: 0,
+            username: None,
+            resolve_dns_by_proxy: true,
+            password_secret_key: None,
+        };
+        self.config_document
+            .proxy_profiles
+            .insert(profile_id.clone(), profile);
+        if let Err(error) = self.save_proxy_config() {
+            self.config_document.proxy_profiles.remove(&profile_id);
+            tracing::warn!(
+                plugin_id,
+                %error,
+                "could not persist the plugin proxy profile"
+            );
+        }
     }
 
     /// Managed profiles offered by the session editor dropdown.
@@ -916,17 +1004,28 @@ impl AppRuntime {
         profiles
             .into_iter()
             .map(|profile| {
-                let mut detail = format!(
-                    "{} · {}:{}",
-                    proxy_protocol_display(profile.protocol),
-                    profile.host,
-                    profile.port
-                );
-                if let Some(username) = profile.username.as_deref() {
-                    detail.push_str(&format!(" · {username}"));
-                }
-                if profile.password_secret_key.is_some() {
-                    detail.push_str(" · password saved");
+                let mut detail = if profile.is_plugin_provider() {
+                    format!(
+                        "Plugin · {}",
+                        profile.plugin_id.as_deref().unwrap_or_default().trim()
+                    )
+                } else {
+                    let mut detail = format!(
+                        "{} · {}:{}",
+                        proxy_protocol_display(profile.protocol),
+                        profile.host,
+                        profile.port
+                    );
+                    if let Some(username) = profile.username.as_deref() {
+                        detail.push_str(&format!(" · {username}"));
+                    }
+                    if profile.password_secret_key.is_some() {
+                        detail.push_str(" · password saved");
+                    }
+                    detail
+                };
+                if profile.is_plugin_provider() {
+                    detail.push_str(" · opened per connection");
                 }
                 ProxyProfileOptionData {
                     id: profile.id.clone(),
@@ -987,6 +1086,13 @@ impl AppRuntime {
         &self,
         profile: &ProxyProfile,
     ) -> AppResult<ProxyConfig> {
+        if profile.is_plugin_provider() {
+            return Err(AppError::new(format!(
+                "proxy `{}` is provided by plugin `{}`; it is opened for each session connection and cannot be tested from the proxy manager",
+                profile.id,
+                profile.plugin_id.as_deref().unwrap_or_default().trim()
+            )));
+        }
         let address = yshell_ssh::format_host_port(&profile.host, profile.port);
         let username = profile
             .username

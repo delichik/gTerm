@@ -7007,6 +7007,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
+ "getrandom 0.2.17",
  "libc",
  "regex",
  "serde",
@@ -7014,6 +7015,7 @@ dependencies = [
  "ssh-key",
  "sys-locale",
  "tempfile",
+ "toml 0.8.23",
  "tracing",
  "windows-sys 0.59.0",
  "winresource",
@@ -7023,6 +7025,7 @@ dependencies = [
  "yshell-local",
  "yshell-logging",
  "yshell-mcp",
+ "yshell-plugin-wire",
  "yshell-secret",
  "yshell-sftp",
  "yshell-ssh",
@@ -7069,6 +7072,7 @@ dependencies = [
  "yshell-encoding",
  "yshell-gpui-host",
  "yshell-gpui-wire",
+ "yshell-plugin-wire",
  "yshell-terminal",
 ]
 
@@ -7087,6 +7091,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "yshell-plugin-wire",
 ]
 
 [[package]]
@@ -7111,6 +7116,14 @@ dependencies = [
 
 [[package]]
 name = "yshell-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "yshell-plugin-wire"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -7146,6 +7159,8 @@ name = "yshell-ssh"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "libc",
+ "libssh2-sys",
  "serde",
  "serde_json",
  "sha2 0.10.9",

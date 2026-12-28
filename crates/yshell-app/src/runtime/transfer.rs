@@ -313,10 +313,20 @@ impl AppRuntime {
             .retry(transfer_id)
             .map_err(AppError::from_error)?;
         if retried {
+            let shared_transport = if spec
+                .as_ref()
+                .is_some_and(|spec| spec.config().uses_plugin_provider())
+            {
+                self.sftp_ready_session_key()
+                    .and_then(|session_key| self.sessions.get(session_key))
+                    .and_then(|runtime| runtime.transport.clone())
+            } else {
+                None
+            };
             let accepted = spec.is_some_and(|spec| {
-                self.sftp_jobs
-                    .as_mut()
-                    .is_some_and(|handle| handle.submit(transfer_id.to_owned(), spec))
+                self.sftp_jobs.as_mut().is_some_and(|handle| {
+                    handle.submit_with_transport(transfer_id.to_owned(), spec, shared_transport)
+                })
             });
             if accepted {
                 // Mark this exact task Running (do not let start_next() pick an

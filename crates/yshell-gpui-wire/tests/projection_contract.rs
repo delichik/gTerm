@@ -284,8 +284,9 @@ fn sample_projection() -> Value {
                 "x": 464, "y": 253, "width": 300, "height": 247},
             "transfers_frame": {"placement": "hidden", "collapsed": false, "visible": false,
                 "x": 0, "y": 0, "width": 0, "height": 0},
-            // Canonical Host order = DOCKABLE_PANELS; ids are PanelId::as_str(),
-            // icons/labels come from panels::panel_stripe_meta.
+            // Legacy five-panel Host payload (before `plugins` joined
+            // DOCKABLE_PANELS); ids are PanelId::as_str(), icons/labels come
+            // from panels::panel_stripe_meta.
             "stripe_buttons": [
                 {"panel_id": "sessions", "slot": "left_top", "icon": "sessions",
                  "label": "Sessions", "active": true},
@@ -508,6 +509,7 @@ fn real_shaped_projection_decodes_and_projects_render_fields() {
     assert!(model.panels.commands);
     assert!(!model.panels.local);
     assert!(!model.panels.transfers);
+    assert!(!model.panels.plugins);
     assert!(model.panels.any_visible());
     // Real Host stripe ids: `quick_commands` (Quick Commands), plus legacy alias.
     assert_eq!(model.panels.get("sessions"), Some(true));
@@ -515,6 +517,7 @@ fn real_shaped_projection_decodes_and_projects_render_fields() {
     assert_eq!(model.panels.get("quick_commands"), Some(true));
     assert_eq!(model.panels.get("commands"), Some(true));
     assert_eq!(model.panels.get("local"), Some(false));
+    assert_eq!(model.panels.get("plugins"), Some(false));
     assert_eq!(model.panels.get("nope"), None);
     // Every real stripe button id resolves to a known panel visibility flag.
     for button in &model.layout.stripe_buttons {
@@ -1916,6 +1919,7 @@ fn dock_visibility_lookup_uses_real_host_panel_ids() {
         commands: true,
         local: false,
         transfers: true,
+        plugins: true,
     };
     assert_eq!(visibility.get("sessions"), Some(false));
     assert_eq!(visibility.get("sftp"), Some(true));
@@ -1926,16 +1930,18 @@ fn dock_visibility_lookup_uses_real_host_panel_ids() {
     // Legacy wire alias (matches the AppProjection field name `commands_visible`):
     assert_eq!(visibility.get("commands"), Some(true));
     assert_eq!(visibility.get("local"), Some(false));
+    assert_eq!(visibility.get("plugins"), Some(true));
     assert_eq!(visibility.get("bogus"), None);
     assert!(visibility.any_visible());
 
-    // Only the 5 DOCKABLE_PANELS get stripe buttons; `local` is fused into SFTP
+    // Only the dockable panels get stripe buttons; `local` is fused into SFTP
     // and is never active on the current Host.
     assert_eq!(visibility.get("local"), Some(false));
     let empty = DockVisibility::default();
     assert!(!empty.any_visible());
     assert_eq!(empty.get("quick_commands"), Some(false));
     assert_eq!(empty.get("commands"), Some(false));
+    assert_eq!(empty.get("plugins"), Some(false));
 }
 
 #[test]

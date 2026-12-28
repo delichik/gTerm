@@ -219,6 +219,7 @@ mod tests {
         ProxyProfile {
             id: id.to_owned(),
             name: name.to_owned(),
+            plugin_id: None,
             protocol: ProxyProtocol::Socks5,
             host: host.to_owned(),
             port: 1080,

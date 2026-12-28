@@ -15,6 +15,7 @@ members = [
     "crates/yshell-gpui",
     "crates/yshell-gpui-host",
     "crates/yshell-gpui-wire",
+    "crates/yshell-plugin-wire",
     "crates/yshell-encoding",
     "crates/yshell-transport",
     "xtask",
@@ -36,6 +37,7 @@ default-members = [
     "crates/yshell-gpui",
     "crates/yshell-gpui-host",
     "crates/yshell-gpui-wire",
+    "crates/yshell-plugin-wire",
     "crates/yshell-encoding",
     "crates/yshell-transport",
 ]

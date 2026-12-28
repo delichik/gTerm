@@ -49,14 +49,17 @@ const STATUS_KIND_SETTERS: [&str; 7] = [
 /// `expanded_status_kinds_localize_zh_and_keep_host_english_verbatim`; the
 /// folder-editor tests cover `status_display_localizes_every_folder_defaults_kind_and_falls_back`
 /// and `new_folder_mode_labels_statuses_and_title_localize`.
-const GPUI_ONLY_STATUS_KINDS: [&str; 19] = [
+const GPUI_ONLY_STATUS_KINDS: [&str; 22] = [
     "connection-encoding-changed",
     "connection-encoding-unavailable",
+    "editor-plugin-key-selected",
     "editor-prefilled",
     "editor-serial-parity-unsupported",
     "folder-defaults-created",
     "quick-connect-serial-ports",
     "quick-connect-serial-ports-failed",
+    "proxies-duplicate-plugin-managed",
+    "proxies-edit-plugin-managed",
     "serial-hex-cleared",
     "serial-operation-failed",
     "serial-operation-unavailable",

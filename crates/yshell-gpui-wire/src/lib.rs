@@ -17,6 +17,10 @@
 pub mod projection;
 pub mod terminal;
 
+/// Re-export of the plugin wire contract: the plugin slice embedded in
+/// [`projection::ShellProjection`] uses these types.
+pub use yshell_plugin_wire;
+
 pub use projection::{
     AppThemeView, AuthKeyOption, AuthPromptQuestion, DockVisibility, EditorEncodingOptionData,
     EditorInheritSourceData, EditorLoginStepRowData, EditorSessionTypeOptionData,

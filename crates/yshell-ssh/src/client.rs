@@ -12,6 +12,27 @@ use crate::proxy::ProxyConfig;
 use crate::pty::PtyConfig;
 use crate::real::RealSshAdapter;
 
+/// Reference to a plugin-provided SSH public key (`key.provider`).
+///
+/// The private key stays inside the plugin process; a connection using this
+/// source authenticates through [`crate::ExternalSigner`] against the public
+/// key returned by the plugin's `key.list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSignerConfig {
+    pub plugin_id: String,
+    pub key_id: String,
+}
+
+/// Reference to a plugin-provided proxy (`proxy.provider`).
+///
+/// A concrete [`ProxyConfig`] is produced by the Host connect worker through
+/// the plugin's `proxy.open` before TCP connect; this reference is never used
+/// by the low-level SSH transport directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyProviderConfig {
+    pub plugin_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshConnectionConfig {
     pub host: String,
@@ -26,6 +47,15 @@ pub struct SshConnectionConfig {
     /// Ordered per-connection SSH algorithm allowlists applied before every
     /// real handshake (including SFTP transports created from this config).
     pub algorithms: SshAlgorithmPolicy,
+    /// Authenticate with the public key of this plugin key provider. When set,
+    /// `auth` supplies only the placeholder username (normally
+    /// [`AuthMethod::Agent`]); the real method is publickey with the external
+    /// signer.
+    pub external_signer: Option<ExternalSignerConfig>,
+    /// Open the proxy endpoint through this plugin proxy provider for each
+    /// connection. The Host connect worker replaces it with a concrete
+    /// [`ProxyConfig`] before connecting.
+    pub proxy_provider: Option<ProxyProviderConfig>,
 }
 
 impl SshConnectionConfig {
@@ -41,7 +71,18 @@ impl SshConnectionConfig {
             tunnels: Vec::new(),
             connect_timeout: Duration::from_secs(30),
             algorithms: SshAlgorithmPolicy::default(),
+            external_signer: None,
+            proxy_provider: None,
         }
+    }
+
+    /// Whether connecting requires Host-side plugin coordination (external SSH
+    /// signer or plugin proxy). These connections run in-process so the Host
+    /// plugin hub is directly reachable; the out-of-process SessionWorker has
+    /// no plugin RPC channel.
+    #[must_use]
+    pub fn uses_plugin_provider(&self) -> bool {
+        self.external_signer.is_some() || self.proxy_provider.is_some()
     }
 
     pub fn username(&self) -> &str {

@@ -458,7 +458,8 @@ impl AppRuntime {
             SessionSource::QuickConnect
             | SessionSource::Manual
             | SessionSource::Draft
-            | SessionSource::Local => self.config_document.terminal.clone(),
+            | SessionSource::Local
+            | SessionSource::Provider { .. } => self.config_document.terminal.clone(),
         }
     }
 
@@ -692,13 +693,14 @@ pub(crate) const SPLIT_RATIO_MAX: f32 = 0.80;
 #[allow(dead_code)]
 pub(crate) const SPLIT_RATIO_GAP_MIN: f32 = 0.05;
 
-/// D40 五个可停靠面板的规范顺序（`PanelId::Local` 融合在 SFTP 内部，不再独立停靠）。
-pub(crate) const DOCKABLE_PANELS: [PanelId; 5] = [
+/// D40 可停靠面板的规范顺序（`PanelId::Local` 融合在 SFTP 内部，不再独立停靠）。
+pub(crate) const DOCKABLE_PANELS: [PanelId; 6] = [
     PanelId::Sessions,
     PanelId::Sftp,
     PanelId::Transfers,
     PanelId::Tunnels,
     PanelId::QuickCommands,
+    PanelId::Plugins,
 ];
 
 /// 面板的当前显示区域：左 / 右 / 下 / 隐藏。
@@ -741,6 +743,7 @@ pub(crate) const fn default_slot(panel: PanelId) -> DockSlot {
         PanelId::Transfers => DockSlot::BottomRight,
         PanelId::Tunnels => DockSlot::RightTop,
         PanelId::QuickCommands => DockSlot::RightBottom,
+        PanelId::Plugins => DockSlot::LeftBottom,
     }
 }
 
@@ -752,6 +755,7 @@ pub(crate) const fn panel_stripe_meta(panel: PanelId) -> (&'static str, &'static
         PanelId::Transfers => ("transfers", "Transfers"),
         PanelId::Tunnels => ("tunnels", "Tunnels"),
         PanelId::QuickCommands => ("commands", "Quick Commands"),
+        PanelId::Plugins => ("plugins", "Plugins"),
     }
 }
 
@@ -1813,12 +1817,14 @@ mod tests {
         assert_eq!(model.slot_of(PanelId::Transfers), DockSlot::BottomRight);
         assert_eq!(model.slot_of(PanelId::Tunnels), DockSlot::RightTop);
         assert_eq!(model.slot_of(PanelId::QuickCommands), DockSlot::RightBottom);
+        assert_eq!(model.slot_of(PanelId::Plugins), DockSlot::LeftBottom);
 
         assert!(model.is_active(PanelId::Sessions));
         assert!(!model.is_active(PanelId::Sftp));
         assert!(!model.is_active(PanelId::Transfers));
         assert!(!model.is_active(PanelId::Tunnels));
         assert!(!model.is_active(PanelId::QuickCommands));
+        assert!(!model.is_active(PanelId::Plugins));
     }
 
     #[test]

@@ -374,6 +374,7 @@ impl AppRuntime {
                 .sessions
                 .get_mut(session_key)
                 .ok_or_else(|| AppError::new("active runtime session is missing"))?;
+            runtime.release_plugin_proxy();
             runtime.disconnect_shell().map_err(AppError::from_error)?;
         }
         let events = self
@@ -591,6 +592,7 @@ impl AppRuntime {
                 .get_mut(&session_key)
                 .ok_or_else(|| AppError::new("active runtime session is missing"))?;
             runtime.log_runtime_event("Reconnecting runtime shell session.");
+            runtime.release_plugin_proxy();
             // Drop any previous shell before reconnecting.
             let _ = runtime.disconnect_shell();
             runtime.shell_session = None;
@@ -694,6 +696,7 @@ impl AppRuntime {
             &effective.auth,
             AuthMethod::KeyboardInteractive { secret, .. } if secret.is_empty()
         );
+        let plugin_hub = self.plugin_hub.clone();
         let submitted = self
             .connect_jobs
             .as_mut()
@@ -707,6 +710,7 @@ impl AppRuntime {
                     config_dir: self.config_dir.clone(),
                     generation: self.host_generation,
                     interactive_keyboard,
+                    plugin_hub,
                 })
             })
             .unwrap_or(false);
@@ -860,6 +864,7 @@ impl AppRuntime {
         shell: Option<Box<dyn yshell_ssh::ShellSession>>,
         mut worker: Option<crate::host::session_ipc::SessionWorkerChild>,
         tunnel: Option<crate::host::session_ipc::WorkerTunnelHandle>,
+        mut proxy_lease: Option<crate::connect_jobs::PluginProxyLease>,
         password_retry: bool,
         is_reconnect: bool,
     ) -> AppResult<AppProjection> {
@@ -903,6 +908,7 @@ impl AppRuntime {
                                 ssh_config,
                                 session_key.to_owned(),
                                 events,
+                                self.plugin_hub.clone(),
                             ),
                         ))
                     }
@@ -921,6 +927,7 @@ impl AppRuntime {
                 return Err(AppError::new("active runtime session is missing"));
             };
             runtime.clear_connection_overlay();
+            runtime.plugin_proxy_lease = proxy_lease.take();
             if let Some(transport) = transport {
                 runtime.attach_transport(transport);
             }
@@ -1135,6 +1142,7 @@ impl AppRuntime {
                                 runtime.connection_in_flight = false;
                                 runtime.connection_error.clear();
                                 runtime.connection_stage.clear();
+                                runtime.release_plugin_proxy();
                                 runtime.log_runtime_event("Connect job was cancelled.");
                             }
                             let _ = self.mark_session_failed_after_connect(&session_key);
@@ -1155,6 +1163,7 @@ impl AppRuntime {
                         shell,
                         worker,
                         tunnel,
+                        proxy_lease,
                     } => {
                         let session_id = self
                             .sessions
@@ -1168,6 +1177,7 @@ impl AppRuntime {
                                 shell,
                                 worker,
                                 tunnel,
+                                proxy_lease,
                                 password_retry,
                                 is_reconnect,
                             ) {
@@ -1206,6 +1216,7 @@ impl AppRuntime {
                             runtime.connection_in_flight = false;
                             runtime.connection_stage = overlay_stage_from_error(&error).to_owned();
                             runtime.connection_error = error.to_string();
+                            runtime.release_plugin_proxy();
                         }
                         if let Some(session_id) = session_id {
                             let _ = self.handle_runtime_shell_open_error(
@@ -1404,6 +1415,7 @@ impl AppRuntime {
                 runtime.connection_in_flight = false;
                 runtime.connection_stage = "failed".to_owned();
                 runtime.connection_error = message.clone();
+                runtime.release_plugin_proxy();
                 runtime.log_runtime_event(&message);
                 runtime.connection_target_text()
             }) else {
@@ -1438,6 +1450,7 @@ impl AppRuntime {
             runtime.connection_in_flight = false;
             runtime.connection_error.clear();
             runtime.connection_stage.clear();
+            runtime.release_plugin_proxy();
             let _ = runtime.disconnect_shell();
             runtime.shell_session = None;
             runtime.log_runtime_event("Connection cancelled from the terminal overlay.");
@@ -2279,7 +2292,9 @@ pub(crate) fn password_prompt_auth_method(
             secret_key.as_str(),
             PendingPasswordAuthMethod::KeyboardInteractive,
         )),
-        ConfigAuthMethod::PrivateKey { .. } | ConfigAuthMethod::Agent => None,
+        ConfigAuthMethod::PrivateKey { .. }
+        | ConfigAuthMethod::PluginKey { .. }
+        | ConfigAuthMethod::Agent => None,
     }
 }
 
@@ -2336,7 +2351,9 @@ impl AuthPromptMethod {
     pub(crate) fn from_config_method(method: &ConfigAuthMethod) -> Self {
         match method {
             ConfigAuthMethod::Password { .. } => Self::Password,
-            ConfigAuthMethod::PrivateKey { .. } | ConfigAuthMethod::Agent => Self::PublicKey,
+            ConfigAuthMethod::PrivateKey { .. }
+            | ConfigAuthMethod::PluginKey { .. }
+            | ConfigAuthMethod::Agent => Self::PublicKey,
             ConfigAuthMethod::KeyboardInteractive { .. } => Self::KeyboardInteractive,
         }
     }
@@ -3311,6 +3328,9 @@ impl AppRuntime {
             let session = self.sessions.get_mut(&session_key).ok_or_else(|| {
                 "The connection target is gone; open the session again.".to_owned()
             })?;
+            // The prompt only offers managed keys / agent / a browsed key
+            // file: switching method must stop using a configured plugin key.
+            session.ssh_config.external_signer = None;
             session.ssh_config.auth = auth;
         }
         // N4：重试期间保持弹窗挂载 —— 连接成功在 `reconnect_active_session` 里关闭，
@@ -3841,6 +3861,7 @@ mod auth_prompt_tests {
                 &session_id,
                 None,
                 Some(shell),
+                None,
                 None,
                 None,
                 false,

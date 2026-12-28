@@ -951,12 +951,17 @@ impl AppRuntime {
             return self.projection();
         };
         if !target.is_manual() {
-            self.set_status_kind(
-                "session-save-manual-unavailable",
-                "Saved sessions are edited in the Sessions editor.".to_owned(),
-                String::new(),
-                String::new(),
-            );
+            let (kind, message) = match &target.kind {
+                crate::session_runtime::RetainedRemoteTargetKind::Provider { .. } => (
+                    "session-save-provider-unavailable",
+                    "Plugin-provided sessions cannot be saved as connection profiles.".to_owned(),
+                ),
+                _ => (
+                    "session-save-manual-unavailable",
+                    "Saved sessions are edited in the Sessions editor.".to_owned(),
+                ),
+            };
+            self.set_status_kind(kind, message, String::new(), String::new());
             return self.projection();
         }
         let profile = match &target.kind {
@@ -994,7 +999,8 @@ impl AppRuntime {
                 profile.encoding = target.encoding;
                 profile
             }
-            crate::session_runtime::RetainedRemoteTargetKind::SavedSession { .. } => {
+            crate::session_runtime::RetainedRemoteTargetKind::SavedSession { .. }
+            | crate::session_runtime::RetainedRemoteTargetKind::Provider { .. } => {
                 return self.projection();
             }
         };
@@ -1092,7 +1098,13 @@ impl AppRuntime {
             Some(SessionSource::QuickConnect) => None,
             Some(SessionSource::SavedSession { profile_id }) => Some(profile_id.clone()),
             // 草稿/本地终端不计入 Quick Connect 历史。
-            Some(SessionSource::Draft | SessionSource::Local | SessionSource::Manual) | None => {
+            Some(
+                SessionSource::Draft
+                | SessionSource::Local
+                | SessionSource::Manual
+                | SessionSource::Provider { .. },
+            )
+            | None => {
                 return;
             }
         };

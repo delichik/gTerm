@@ -413,10 +413,21 @@ pub fn visibility_drop_target(
     if targets.is_empty() {
         return None;
     }
-    // Exact button/placeholder wins before the broad slot region.
+    // Exact button wins before the broad slot region; a rendered button is
+    // preferred over a same-position empty-slot placeholder (possible when the
+    // corner slot is empty while the bottom group is populated).
     if let Some(target) = targets
         .iter()
-        .find(|target| target.slot != source_slot && target.contains(pointer_x, pointer_y))
+        .find(|target| {
+            target.slot != source_slot
+                && !target.placeholder
+                && target.contains(pointer_x, pointer_y)
+        })
+        .or_else(|| {
+            targets
+                .iter()
+                .find(|target| target.slot != source_slot && target.contains(pointer_x, pointer_y))
+        })
     {
         return Some(*target);
     }
@@ -967,8 +978,8 @@ mod tests {
     }
 
     /// Default fixed-slot assignment (no Host `panel_slots` yet): Sessions
-    /// LeftTop, SFTP BottomLeft, Transfers BottomRight, Tunnels RightTop,
-    /// Quick Commands RightBottom -> LeftBottom is the only empty slot.
+    /// LeftTop, Plugins LeftBottom, SFTP BottomLeft, Transfers BottomRight,
+    /// Tunnels RightTop, Quick Commands RightBottom.
     fn default_state() -> ShellState {
         let mut state = ShellState::default();
         state.panel_slots.clear();
@@ -1015,7 +1026,7 @@ mod tests {
         // Body 1280x746 (the E2E client: 800 - menu 30 - status 24).
         let state = default_state();
         let targets = visibility_targets(&state, 1280.0, 746.0);
-        // 5 rendered buttons + 1 placeholder for the empty LeftBottom slot.
+        // All six dockable panels have a stripe button (Plugins fills LeftBottom).
         assert_eq!(targets.len(), 6);
         // Every target is exactly a 28x28 button-sized rect.
         for target in &targets {
@@ -1027,10 +1038,7 @@ mod tests {
         assert!(!lt.placeholder);
         assert_eq!((lt.x, lt.y), (4.0, 8.0));
         let lb = target_for_slot(&targets, DockSlot::LeftBottom);
-        assert!(
-            lb.placeholder,
-            "default LeftBottom is the empty-slot placeholder"
-        );
+        assert!(!lb.placeholder, "default LeftBottom is the Plugins button");
         assert_eq!((lb.x, lb.y), (4.0, 746.0 - 81.0));
         let bl = target_for_slot(&targets, DockSlot::BottomLeft);
         assert!(!bl.placeholder);
@@ -1085,6 +1093,11 @@ mod tests {
                 slot: DockSlot::RightBottom,
                 active: false,
             },
+            crate::view::PanelSlot {
+                panel: DockPanel::Plugins,
+                slot: DockSlot::RightBottom,
+                active: false,
+            },
         ];
         let targets = visibility_targets(&state, 1280.0, 746.0);
         let right_top: Vec<_> = targets
@@ -1134,6 +1147,11 @@ mod tests {
                 slot: DockSlot::RightBottom,
                 active: true,
             },
+            crate::view::PanelSlot {
+                panel: DockPanel::Plugins,
+                slot: DockSlot::RightBottom,
+                active: false,
+            },
         ];
         let targets = visibility_targets(&stacked, 1280.0, 746.0);
         let left_bottom: Vec<_> = targets
@@ -1171,7 +1189,7 @@ mod tests {
         let (cx, cy) = lb.center();
         assert_eq!(
             visibility_drop_target(&state, w, h, cx, cy, source).map(|t| (t.slot, t.placeholder)),
-            Some((DockSlot::LeftBottom, true))
+            Some((DockSlot::LeftBottom, false))
         );
         let (cx, cy) = lt.center();
         assert_eq!(visibility_drop_target(&state, w, h, cx, cy, source), None);
@@ -1353,6 +1371,7 @@ mod tests {
             (DockPanel::Transfers, "transfers"),
             (DockPanel::Tunnels, "tunnels"),
             (DockPanel::QuickCommands, "quick_commands"),
+            (DockPanel::Plugins, "plugins"),
         ] {
             let (method, args) = strip_method(&panel_move_action_call(panel, DockSlot::BottomLeft));
             assert_eq!(method, "panel_action");

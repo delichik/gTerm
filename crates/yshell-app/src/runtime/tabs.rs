@@ -1258,9 +1258,10 @@ impl AppRuntime {
                 },
                 // TAB-4：本地终端的复制/分屏暂不派生同源 SSH 会话（避免误触网络），
                 // 与旧 Draft 一样走 Unsupported；`+` 可再开一个本地标签。
-                SessionSource::Draft | SessionSource::Local | SessionSource::Manual => {
-                    SiblingSplitSource::Unsupported
-                }
+                SessionSource::Draft
+                | SessionSource::Local
+                | SessionSource::Manual
+                | SessionSource::Provider { .. } => SiblingSplitSource::Unsupported,
             })
             .ok_or_else(|| AppError::new("active session runtime is missing"))?;
         match source {
@@ -2380,6 +2381,11 @@ impl AppRuntime {
         if self.tab_is_waiting_for_confirmation(tab_id, tab.session_id().unwrap_or("")) {
             return false;
         }
+        // A plugin-provided session that is resolving must not be reused for
+        // another connection attempt; it stays a local landing page only.
+        if self.tab_has_pending_provider_attempt(tab_id) {
+            return false;
+        }
         if tab.is_new_tab() {
             return true;
         }
@@ -2590,6 +2596,17 @@ impl AppRuntime {
                     }
                 }
                 _ => return None,
+            },
+            SessionSource::Provider {
+                plugin_id,
+                protocol,
+                selection,
+                display_title,
+            } => RetainedRemoteTargetKind::Provider {
+                plugin_id: plugin_id.clone(),
+                protocol: protocol.clone(),
+                selection: selection.clone(),
+                display_title: display_title.clone(),
             },
             SessionSource::Draft | SessionSource::Local => return None,
         };

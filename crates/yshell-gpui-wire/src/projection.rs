@@ -592,6 +592,8 @@ pub struct DockVisibility {
     pub commands: bool,
     pub local: bool,
     pub transfers: bool,
+    /// `plugins_visible`: the Host-rendered plugin-panes dock is active.
+    pub plugins: bool,
 }
 
 impl DockVisibility {
@@ -603,12 +605,19 @@ impl DockVisibility {
             commands: projection.commands_visible,
             local: projection.local_visible,
             transfers: projection.transfers_visible,
+            plugins: projection.plugins_visible,
         }
     }
 
     /// Any dock panel active in its slot.
     pub const fn any_visible(&self) -> bool {
-        self.sessions || self.sftp || self.tunnels || self.commands || self.local || self.transfers
+        self.sessions
+            || self.sftp
+            || self.tunnels
+            || self.commands
+            || self.local
+            || self.transfers
+            || self.plugins
     }
 
     /// Lookup by projection panel id (`sessions` / `sftp` / `tunnels` /
@@ -626,6 +635,7 @@ impl DockVisibility {
             b"quick_commands" | b"commands" => Some(self.commands),
             b"local" => Some(self.local),
             b"transfers" => Some(self.transfers),
+            b"plugins" => Some(self.plugins),
             _ => None,
         }
     }
@@ -2065,6 +2075,7 @@ pub struct ShellProjection {
     /// never be true. Local files are rendered inside the SFTP panel.
     pub local_visible: bool,
     pub transfers_visible: bool,
+    pub plugins_visible: bool,
 
     // --- SFTP workspace (`sftp_*` flat fields + `FileRowData` rows) ---------
     // Copied 1:1 from Host `AppProjection`
@@ -2950,6 +2961,10 @@ pub struct ShellProjection {
     pub keys_deploy_key_label_text: String,
     /// `keys_deploy_error_text`: Deploy error; empty when clean.
     pub keys_deploy_error_text: String,
+
+    /// Host-filled plugin slice (`plugin_ui` in the Host `AppProjection`).
+    /// Missing in older Host payloads → empty projection.
+    pub plugin_ui: yshell_plugin_wire::PluginUiProjection,
 }
 
 impl Default for ShellProjection {
@@ -3232,6 +3247,7 @@ impl Default for ShellProjection {
             sessions_visible: Default::default(),
             local_visible: Default::default(),
             transfers_visible: Default::default(),
+            plugins_visible: Default::default(),
             sftp_available: Default::default(),
             sftp_path_text: Default::default(),
             sftp_column_ratio: Default::default(),
@@ -3556,6 +3572,7 @@ impl Default for ShellProjection {
             keys_deploy_target_index: Default::default(),
             keys_deploy_key_label_text: Default::default(),
             keys_deploy_error_text: Default::default(),
+            plugin_ui: Default::default(),
         }
     }
 }

@@ -654,6 +654,7 @@ pub fn state_from_projection(
             DockPanel::Transfers => Some(visible("transfers")),
             DockPanel::Tunnels => Some(visible("tunnels")),
             DockPanel::QuickCommands => Some(visible("commands")),
+            DockPanel::Plugins => Some(visible("plugins")),
         } {
             // The Host sends per-panel visibility; mirror it rather than the
             // prototype defaults so the view cannot disagree with Host state.
@@ -895,6 +896,7 @@ pub fn state_from_projection(
     // drives the modal consent dialog (no local optimistic clearing).
     state.mcp_controlling = projection.mcp_controlling;
     state.mcp_consent_visible = projection.mcp_consent_visible;
+    state.plugin_ui = projection.plugin_ui.clone();
     state.status = StatusInfo {
         connection: ConnectionState::from_wire(&projection.status_connection_state_text),
         connection_text: projection.status_connection_state_text.clone(),

@@ -2164,6 +2164,83 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
         "connection_overlay_error_text" => {
             Ok(Value::String(runtime.connection_overlay_error_text()))
         }
+        // --- Plugin UI / settings / session provider -------------------------
+        "plugin_set_enabled" => {
+            let id = arg_str(&args, 0)?;
+            let enabled = arg_bool(&args, 1)?;
+            runtime.plugin_set_enabled(&id, enabled)
+        }
+        "plugin_retry" => {
+            let id = arg_str(&args, 0)?;
+            runtime.plugin_retry(&id)
+        }
+        "plugin_setting_update" => {
+            let id = arg_str(&args, 0)?;
+            let key = arg_str(&args, 1)?;
+            let value = match arg_list(&args)?.get(2) {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Bool(flag)) => flag.to_string(),
+                Some(Value::Number(number)) => number.to_string(),
+                _ => return Err("args[2] string required".to_owned()),
+            };
+            runtime.plugin_setting_update(&id, &key, &value)
+        }
+        "plugin_setting_save" => {
+            let id = arg_str(&args, 0)?;
+            runtime.plugin_setting_save(&id)
+        }
+        "plugin_setting_cancel" => {
+            let id = arg_str(&args, 0)?;
+            runtime.plugin_setting_cancel(&id)
+        }
+        "plugin_ui_prompt_submit" => {
+            let prompt_id = arg_str(&args, 0)?;
+            let revision = arg_u64(&args, 1)?;
+            let raw = arg_list(&args)?
+                .get(2)
+                .ok_or_else(|| "args[2] answer_json required".to_owned())?
+                .clone();
+            let answer_json = match raw {
+                Value::String(text) => text,
+                other => other.to_string(),
+            };
+            let window_id = arg_optional_u64(&args, 3)?;
+            runtime.plugin_ui_prompt_submit(&prompt_id, revision, &answer_json, window_id)
+        }
+        "plugin_ui_prompt_cancel" => {
+            let prompt_id = arg_str(&args, 0)?;
+            let revision = arg_u64(&args, 1)?;
+            let window_id = arg_optional_u64(&args, 2)?;
+            runtime.plugin_ui_prompt_cancel(&prompt_id, revision, window_id)
+        }
+        "plugin_ui_asset" => {
+            let asset_id = arg_str(&args, 0)?;
+            let revision = arg_u64(&args, 1)?;
+            runtime.plugin_ui_asset(&asset_id, revision)
+        }
+        "plugin_session_start" => {
+            let plugin_id = arg_str(&args, 0)?;
+            let window_id = arg_u64(&args, 1)?;
+            runtime.plugin_session_start(&plugin_id, window_id)
+        }
+        "plugin_panel_describe" => runtime.plugin_panel_describe(),
+        "plugin_panel_action" => {
+            let plugin_id = arg_str(&args, 0)?;
+            let panel_id = arg_str(&args, 1)?;
+            let action = arg_str(&args, 2)?;
+            let raw = arg_list(&args)?.get(3).cloned().unwrap_or(Value::Null);
+            let payload_json = match raw {
+                Value::Null => String::new(),
+                Value::String(text) => text,
+                other => other.to_string(),
+            };
+            runtime.plugin_panel_action(&plugin_id, &panel_id, &action, &payload_json)
+        }
+        "plugin_panel_open" => {
+            let plugin_id = arg_str(&args, 0)?;
+            let panel_id = arg_str(&args, 1)?;
+            runtime.plugin_panel_open(&plugin_id, &panel_id)
+        }
 
         other => super::dialog_dispatch::dispatch(runtime, other, args),
     }
@@ -2210,6 +2287,18 @@ pub(crate) fn arg_bool(args: &Value, index: usize) -> Result<bool, String> {
 pub(crate) fn arg_u16(args: &Value, index: usize) -> Result<u16, String> {
     let value = arg_u64(args, index)?;
     u16::try_from(value).map_err(|_| format!("args[{index}] u16 required"))
+}
+
+/// Optional unsigned integer argument (`null` / missing means "not provided").
+fn arg_optional_u64(args: &Value, index: usize) -> Result<Option<u64>, String> {
+    match arg_list(args)?.get(index) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .or_else(|| value.as_i64().and_then(|number| u64::try_from(number).ok()))
+            .map(Some)
+            .ok_or_else(|| format!("args[{index}] integer required")),
+    }
 }
 
 /// Optional string argument (`null` / missing means "not provided").
@@ -2266,6 +2355,7 @@ fn panel_id_from_str(id: &str) -> Option<yshell_config::PanelId> {
         "tunnels" => Some(yshell_config::PanelId::Tunnels),
         "quick_commands" => Some(yshell_config::PanelId::QuickCommands),
         "transfers" => Some(yshell_config::PanelId::Transfers),
+        "plugins" => Some(yshell_config::PanelId::Plugins),
         _ => None,
     }
 }

@@ -2260,7 +2260,10 @@ mod tests {
                 // Only Hide is state-disabled (inactive panel); the move and
                 // toggle rows are always actionable Host intents.
                 let expected_enabled = !(item.label == "Hide"
-                    && matches!(panel, DockPanel::Sftp | DockPanel::Transfers));
+                    && matches!(
+                        panel,
+                        DockPanel::Sftp | DockPanel::Transfers | DockPanel::Plugins
+                    ));
                 assert_eq!(
                     item.enabled, expected_enabled,
                     "{} enabled state for {panel:?}",
@@ -2271,7 +2274,14 @@ mod tests {
         // The Host wire ids the `panel_action` dispatch accepts.
         assert_eq!(
             DockPanel::ALL.map(DockPanel::host_id),
-            ["sessions", "sftp", "transfers", "tunnels", "quick_commands"]
+            [
+                "sessions",
+                "sftp",
+                "transfers",
+                "tunnels",
+                "quick_commands",
+                "plugins"
+            ]
         );
     }
 

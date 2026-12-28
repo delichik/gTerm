@@ -321,6 +321,10 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
         "Only manually created connections can be saved here.",
     ),
     (
+        "session-save-provider-unavailable",
+        "Plugin-provided sessions cannot be saved as connection profiles.",
+    ),
+    (
         "connection-encoding-unavailable",
         "Character encoding can only be changed on a connected SSH, Telnet, or serial terminal.",
     ),
@@ -640,6 +644,10 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
         "Selected managed key `{0}` for this session.",
     ),
     (
+        "editor-plugin-key-selected",
+        "Selected plugin key `{0}` for this session.",
+    ),
+    (
         "editor-loaded",
         "Loaded saved session `{0}` into the editor.",
     ),
@@ -952,6 +960,10 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
     ("proxies-deleted", "Deleted proxy profile `{0}`."),
     ("proxies-duplicate-failed", "Duplicate failed: {0}"),
     (
+        "proxies-duplicate-plugin-managed",
+        "This proxy profile is managed by its plugin and cannot be duplicated here.",
+    ),
+    (
         "proxies-duplicate-password-missing",
         "Duplicate saved without its password: {0}",
     ),
@@ -960,6 +972,10 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
         "Select a proxy profile to duplicate.",
     ),
     ("proxies-duplicated", "Duplicated proxy profile as `{0}`."),
+    (
+        "proxies-edit-plugin-managed",
+        "This proxy profile is managed by its plugin and cannot be edited here.",
+    ),
     (
         "proxies-edit-requires-selection",
         "Select a proxy profile to edit.",

@@ -74,9 +74,13 @@ impl AppRuntime {
         let Some(session_key) = self.sftp_tab_session_key(tab_id) else {
             return false;
         };
-        self.sessions
-            .get(&session_key)
-            .is_some_and(|runtime| !runtime.is_local())
+        self.sessions.get(&session_key).is_some_and(|runtime| {
+            !runtime.is_local()
+                && !matches!(
+                    &runtime.source,
+                    crate::session_runtime::SessionSource::Provider { .. }
+                )
+        })
     }
 
     /// Whether `tab_id` owns a live SFTP view right now (either legacy SFTP tab or D40 SFTP Dock open on an SSH tab).
@@ -604,6 +608,15 @@ impl AppRuntime {
             }
             SftpListingPlan::Remote(config) => *config,
         };
+        // Plugin-backed sessions already hold an authenticated transport with
+        // the provider key/proxy resolved; reuse it instead of dialing again.
+        let transport = if config.uses_plugin_provider() {
+            self.sessions
+                .get(session_key)
+                .and_then(|runtime| runtime.transport.clone())
+        } else {
+            None
+        };
         if control.listing_in_flight_for(session_key, &tab_id, &path) {
             return;
         }
@@ -611,6 +624,7 @@ impl AppRuntime {
             session_key: session_key.to_owned(),
             tab_id,
             config,
+            transport,
             path,
         }) {
             self.sftp_listing_pending = false;
@@ -1667,11 +1681,19 @@ impl AppRuntime {
         }
         self.sftp_last_probe = now;
         let config = self.effective_ssh_config(&config);
+        let transport = if config.uses_plugin_provider() {
+            self.sessions
+                .get(&session_key)
+                .and_then(|runtime| runtime.transport.clone())
+        } else {
+            None
+        };
         let path = self.sftp_path.clone();
         if !control.submit(SftpControlRequest::Probe {
             session_key,
             tab_id,
             config,
+            transport,
             path,
             timeout_secs: SFTP_PROBE_TIMEOUT_SECS,
         }) {
@@ -1720,6 +1742,13 @@ impl AppRuntime {
             }
             SftpListingPlan::Remote(config) => *config,
         };
+        let transport = if config.uses_plugin_provider() {
+            self.sessions
+                .get(&session_key)
+                .and_then(|runtime| runtime.transport.clone())
+        } else {
+            None
+        };
         if control.listing_in_flight_for(&session_key, &active_tab_id, &path) {
             // The same listing is already running; a stale result for this
             // (session, tab, path) would be applied, so do not queue a duplicate.
@@ -1730,6 +1759,7 @@ impl AppRuntime {
             session_key,
             tab_id: active_tab_id,
             config,
+            transport,
             path,
         }) {
             self.sftp_listing_pending = false;

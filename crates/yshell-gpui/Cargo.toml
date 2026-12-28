@@ -18,6 +18,7 @@ yshell-terminal = { path = "../yshell-terminal" }
 yshell-encoding = { path = "../yshell-encoding" }
 yshell-gpui-host = { path = "../yshell-gpui-host" }
 yshell-gpui-wire = { path = "../yshell-gpui-wire" }
+yshell-plugin-wire = { path = "../yshell-plugin-wire" }
 
 # Native Win32 open-file dialog for the Session Editor's custom-icon Browse
 # button (`GetOpenFileNameW` in comdlg32). Already in this workspace's

@@ -1018,23 +1018,32 @@ impl AppRuntime {
     ///
     /// 选择即视为迁移：草稿里的 legacy path 标记被清除，保存时只写 `key_id`。
     pub fn select_editor_key(&mut self, index: i32) -> AppProjection {
-        let entries = self.private_key_entries();
-        let Some(entry) = usize::try_from(index)
+        let options = self.editor_key_options();
+        let Some(option) = usize::try_from(index)
             .ok()
-            .and_then(|index| entries.get(index))
+            .and_then(|index| options.get(index))
         else {
             return self.projection();
         };
         self.detach_editor_inherit_auth();
-        self.editor.key_id = Some(entry.id.clone());
+        self.editor.key_id = Some(option.id.clone());
         self.editor.legacy_key_path.clear();
         self.editor.legacy_key_has_passphrase = false;
-        self.set_status_kind(
-            "editor-key-selected",
-            format!("Selected managed key `{}` for this session.", entry.label),
-            entry.label.clone(),
-            String::new(),
-        );
+        if super::plugins::parse_plugin_key_ref(&option.id).is_some() {
+            self.set_status_kind(
+                "editor-plugin-key-selected",
+                format!("Selected plugin key `{}` for this session.", option.label),
+                option.label.clone(),
+                String::new(),
+            );
+        } else {
+            self.set_status_kind(
+                "editor-key-selected",
+                format!("Selected managed key `{}` for this session.", option.label),
+                option.label.clone(),
+                String::new(),
+            );
+        }
         self.projection()
     }
 
@@ -1463,6 +1472,11 @@ impl AppRuntime {
         // 口令按原样保存（不 trim）：首尾空格可能是口令的一部分。
         if self.editor.passphrase.is_empty()
             || self.editor.auth_method != EditorAuthMethod::PrivateKey
+            || self
+                .editor
+                .key_id
+                .as_deref()
+                .is_some_and(|key_id| super::plugins::parse_plugin_key_ref(key_id).is_some())
         {
             return Ok(());
         }
@@ -2408,6 +2422,12 @@ pub(crate) fn parse_port_field(value: &str, invalid_message: &str) -> AppResult<
 
 /// NET-1：代理条目的只读摘要（会话编辑器用；不含口令明文）。
 pub(crate) fn proxy_summary_line(profile: &ProxyProfile) -> String {
+    if profile.is_plugin_provider() {
+        return format!(
+            "Plugin proxy · {}",
+            profile.plugin_id.as_deref().unwrap_or_default().trim()
+        );
+    }
     let mut line = format!(
         "{} · {}:{}",
         proxy_protocol_display(profile.protocol),
@@ -2808,6 +2828,9 @@ impl AppRuntime {
                     "Private key".to_owned()
                 }
             }
+            ConfigAuthMethod::PluginKey { plugin_id, key_id } => {
+                format!("Plugin key · {plugin_id}/{key_id}")
+            }
         }
     }
 
@@ -2893,6 +2916,10 @@ impl AppRuntime {
                     self.editor.legacy_key_path = path.clone();
                     self.editor.legacy_key_has_passphrase = passphrase_secret_key.is_some();
                 }
+            }
+            ConfigAuthMethod::PluginKey { plugin_id, key_id } => {
+                self.editor.auth_method = EditorAuthMethod::PrivateKey;
+                self.editor.key_id = Some(super::plugins::plugin_key_ref(plugin_id, key_id));
             }
         }
     }
@@ -4305,6 +4332,7 @@ mod session_editor_tests {
             ProxyProfile {
                 id: "corp".to_owned(),
                 name: "corp-socks5".to_owned(),
+                plugin_id: None,
                 protocol: ProxyProtocol::Socks5,
                 host: "proxy.example.com".to_owned(),
                 port: 1080,

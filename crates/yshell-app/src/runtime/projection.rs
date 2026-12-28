@@ -124,20 +124,16 @@ impl AppRuntime {
         let (editor_folder_label_text, editor_folder_id_text, editor_folder_known) =
             self.editor_folder_parts();
         let (editor_target_editing, editor_target_session_id_text) = self.editor_target_parts();
-        // SSH-1：会话编辑器 Key 认证的托管密钥清单与选中项。
-        let editor_key_entries = self.private_key_entries();
-        let editor_key_options = editor_key_entries
-            .iter()
-            .map(auth_key_option_data)
-            .collect::<Vec<_>>();
+        // SSH-1 / plugin key.provider：Key 认证的托管密钥与插件公钥清单以及选中项。
+        let editor_key_options = self.editor_key_options();
         let editor_selected_key_index = self
             .editor
             .key_id
             .as_deref()
             .and_then(|key_id| {
-                editor_key_entries
+                editor_key_options
                     .iter()
-                    .position(|entry| entry.id == key_id)
+                    .position(|option| option.id == key_id)
             })
             .map(|index| i32::try_from(index).unwrap_or(i32::MAX))
             .unwrap_or(-1);
@@ -145,7 +141,7 @@ impl AppRuntime {
             .editor
             .key_id
             .as_deref()
-            .is_some_and(|key_id| self.config_document.find_key(key_id).is_none());
+            .is_some_and(|key_id| !editor_key_options.iter().any(|option| option.id == key_id));
         // NET-1：会话编辑器代理下拉（托管条目）+ legacy 只读摘要。
         let editor_proxy_options = self.managed_proxy_options();
         let editor_selected_proxy_index = self.editor_proxy_selected_index(&editor_proxy_options);
@@ -1108,6 +1104,7 @@ impl AppRuntime {
             sessions_visible: self.panel_visible(PanelId::Sessions),
             local_visible: self.panel_visible(PanelId::Local),
             transfers_visible: self.panel_visible(PanelId::Transfers),
+            plugins_visible: self.panel_visible(PanelId::Plugins),
             layout: layout_projection(&panel_view),
             // `YSHELL_VERSION` is set by build.rs to match `xtask dist` labels
             // (`YSHELL_RELEASE_VERSION` or `0.0.0-dev.<sha>`), not Cargo.toml 0.1.0.
@@ -1538,6 +1535,7 @@ impl AppRuntime {
             quit_confirm_details: self.quit_consequences().0,
             quit_confirm_note_text: self.quit_consequences().1,
             // --- managers-dialogs end
+            plugin_ui: self.plugin_ui_projection(),
         }
     }
 
@@ -2095,6 +2093,18 @@ fn auth_key_option_data(entry: &PrivateKeyEntryInfo) -> AuthKeyOptionData {
 }
 
 impl AppRuntime {
+    /// Key choices for the session editor: managed keys first, then public
+    /// keys offered by running `key.provider` plugins.
+    pub(crate) fn editor_key_options(&self) -> Vec<AuthKeyOptionData> {
+        let mut options = self
+            .private_key_entries()
+            .iter()
+            .map(auth_key_option_data)
+            .collect::<Vec<_>>();
+        options.extend(self.plugin_key_options());
+        options
+    }
+
     fn private_keys_projection_parts(&self) -> PrivateKeysProjectionParts {
         let rows = self.private_key_row_data();
         let selected_index = rows
@@ -2985,6 +2995,9 @@ pub struct AppProjection {
     pub sessions_visible: bool,
     pub local_visible: bool,
     pub transfers_visible: bool,
+    /// Host-rendered plugin panes dock (`PanelId::Plugins`) visibility.
+    #[serde(default)]
+    pub plugins_visible: bool,
     /// N3：内容区布局投影（面板框 px 几何 + 断点标志）。
     pub layout: LayoutProjection,
     pub app_version_text: String,
@@ -3349,6 +3362,9 @@ pub struct AppProjection {
     pub quit_confirm_details: Vec<String>,
     pub quit_confirm_note_text: String,
     // --- managers-dialogs end
+    /// Plugin UI projection: cards, active prompt (window-scoped) and panes.
+    #[serde(default)]
+    pub plugin_ui: yshell_plugin_wire::PluginUiProjection,
 }
 
 /// 单个面板框的 px 几何（Slint 侧 `PanelFrameData` 的同构体）。

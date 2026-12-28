@@ -147,7 +147,8 @@ impl AppRuntime {
             SessionSource::QuickConnect
             | SessionSource::Manual
             | SessionSource::Draft
-            | SessionSource::Local => self.config_document.logging.clone(),
+            | SessionSource::Local
+            | SessionSource::Provider { .. } => self.config_document.logging.clone(),
         }
     }
 

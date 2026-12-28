@@ -20,6 +20,7 @@ fn proxy_profile(id: &str, name: &str, host: &str, port: u16) -> ProxyProfile {
     ProxyProfile {
         id: id.to_owned(),
         name: name.to_owned(),
+        plugin_id: None,
         protocol: ProxyProtocol::Socks5,
         host: host.to_owned(),
         port,

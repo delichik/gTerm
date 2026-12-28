@@ -19,6 +19,7 @@ use super::bridge::HostBridgeHandle;
 use super::job::JobObject;
 use super::liveness::{current_pid, now_unix_ms};
 use super::lock::InstanceLock;
+use super::plugins::{self, PluginCommand, PluginHost};
 use super::runtime_dispatch;
 use super::shell_inbox::{ShellCommand, ShellInbox};
 use super::shell_ipc::{
@@ -30,12 +31,16 @@ use super::tray::TrayBridge;
 use super::HostWakeup;
 
 /// Which role a tracked child process plays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ChildRole {
     SessionWorker,
     McpDaemon,
     /// GUI Shell process spawned by the Host entry.
     Shell,
+    /// Supervised plugin process (one generation per spawn).
+    Plugin {
+        id: String,
+    },
 }
 
 /// A Host-owned child process plus the run-state identity it belongs to.
@@ -107,6 +112,8 @@ pub struct HostService {
     connect_job_rx: Option<std::sync::mpsc::Receiver<crate::connect_jobs::ConnectJobMessage>>,
     /// SFTP transfer worker messages drained on Host (D38 remote Shell).
     sftp_job_rx: Option<std::sync::mpsc::Receiver<crate::sftp_jobs::SftpJobMessage>>,
+    /// Plugin hub shared with the runtime; commands/events pumped every tick.
+    plugin_host: PluginHost,
 }
 
 impl HostService {
@@ -170,8 +177,10 @@ impl HostService {
             sftp_control,
         ));
         runtime.set_sftp_parallel_transfer_limit(parallel);
+        let plugin_host = PluginHost::new(&config_dir, wakeup.clone());
+        runtime.attach_plugin_host(plugin_host.clone());
 
-        Ok(Rc::new(RefCell::new(Self {
+        let service = Rc::new(RefCell::new(Self {
             config_dir,
             runtime: Rc::new(RefCell::new(runtime)),
             generation,
@@ -199,7 +208,14 @@ impl HostService {
             mcp_failed_fingerprint: None,
             connect_job_rx: Some(connect_job_rx),
             sftp_job_rx: Some(sftp_job_rx),
-        })))
+            plugin_host,
+        }));
+        {
+            // Trigger loading of enabled plugins and apply their initial state.
+            let mut host = service.borrow_mut();
+            let _ = host.pump_plugins();
+        }
+        Ok(service)
     }
 
     #[must_use]
@@ -269,6 +285,7 @@ impl HostService {
     /// Returns `true` when shutdown was requested (caller should exit).
     pub fn supervisor_tick(&mut self) -> AppResult<bool> {
         self.poll_children();
+        let _ = self.pump_plugins();
         self.drain_shell_inbox()?;
         {
             let mut runtime = self.runtime.borrow_mut();
@@ -389,7 +406,7 @@ impl HostService {
             .retain_mut(|tracked| match tracked.child.try_wait() {
                 Ok(Some(status)) => {
                     exited.push((
-                        tracked.role,
+                        tracked.role.clone(),
                         tracked.session_id.clone(),
                         tracked.pid,
                         status.to_string(),
@@ -399,7 +416,7 @@ impl HostService {
                 Ok(None) => true,
                 Err(error) => {
                     exited.push((
-                        tracked.role,
+                        tracked.role.clone(),
                         tracked.session_id.clone(),
                         tracked.pid,
                         format!("wait failed: {error}"),
@@ -409,7 +426,7 @@ impl HostService {
             });
         for (role, session_id, pid, detail) in exited {
             tracing::info!(
-                role = ?role,
+                role = ?&role,
                 session_id = session_id.as_deref().unwrap_or(""),
                 pid,
                 detail,
@@ -423,6 +440,9 @@ impl HostService {
                 }
                 ChildRole::McpDaemon => {
                     let _ = self.dispatch(HostCommand::McpExited);
+                }
+                ChildRole::Plugin { id } => {
+                    self.plugin_host.on_child_exited(&id, pid, &detail);
                 }
                 ChildRole::Shell => {
                     // `shell_spawn_pending` is still set only while this Shell
@@ -600,36 +620,46 @@ impl HostService {
                             Some(Instant::now() + Duration::from_millis(500));
                         continue;
                     }
-                    let mut runtime = self.runtime.borrow_mut();
-                    let result = runtime_dispatch::dispatch(&mut runtime, &method, args);
-                    if result.is_ok()
-                        && !matches!(
-                            method.as_str(),
-                            "projection"
-                                | "projection_for_window"
-                                | "take_ui_dirty"
-                                | "poll_all_terminal_outputs"
-                                | "reduce_motion"
-                                | "ensure_debug_log_dir"
-                                | "selected_private_key_public_line"
-                                | "generated_private_key_public_line"
-                                | "active_session_logging_path"
-                                | "mcp_enabled"
-                                | "ui_language"
-                                | "main_window_id"
-                                | "window_of_tab"
-                                | "auto_copy_terminal_selection"
-                                | "send_active_terminal_key_fast"
-                                | "scroll_active_terminal_fast"
-                                | "scroll_active_terminal_to_bottom_fast"
-                                | "scroll_active_terminal_to_line_fast"
-                                | "begin_active_terminal_selection_at_fast"
-                                | "update_active_terminal_selection_at_fast"
-                                | "finish_active_terminal_selection_fast"
-                                | "select_word_in_active_terminal_at_fast"
-                        )
-                    {
-                        runtime.mark_ui_dirty();
+                    let is_plugin_call = method.starts_with("plugin_");
+                    let result = {
+                        let mut runtime = self.runtime.borrow_mut();
+                        let result = runtime_dispatch::dispatch(&mut runtime, &method, args);
+                        if result.is_ok()
+                            && !matches!(
+                                method.as_str(),
+                                "projection"
+                                    | "projection_for_window"
+                                    | "take_ui_dirty"
+                                    | "poll_all_terminal_outputs"
+                                    | "reduce_motion"
+                                    | "ensure_debug_log_dir"
+                                    | "selected_private_key_public_line"
+                                    | "generated_private_key_public_line"
+                                    | "active_session_logging_path"
+                                    | "mcp_enabled"
+                                    | "ui_language"
+                                    | "main_window_id"
+                                    | "window_of_tab"
+                                    | "auto_copy_terminal_selection"
+                                    | "plugin_ui_asset"
+                                    | "send_active_terminal_key_fast"
+                                    | "scroll_active_terminal_fast"
+                                    | "scroll_active_terminal_to_bottom_fast"
+                                    | "scroll_active_terminal_to_line_fast"
+                                    | "begin_active_terminal_selection_at_fast"
+                                    | "update_active_terminal_selection_at_fast"
+                                    | "finish_active_terminal_selection_fast"
+                                    | "select_word_in_active_terminal_at_fast"
+                            )
+                        {
+                            runtime.mark_ui_dirty();
+                        }
+                        result
+                    };
+                    if is_plugin_call {
+                        // Apply queued lifecycle commands and drain events before
+                        // replying so the Shell sees the resulting state quickly.
+                        let _ = self.pump_plugins();
                     }
                     let _ = reply.send(result);
                 }
@@ -689,8 +719,9 @@ impl HostService {
                     for worker in pending {
                         let _ = self.adopt_session_worker(worker);
                     }
+                    let plugin_dirty = self.pump_plugins();
                     let _ = reply.send(Ok((
-                        dirty,
+                        dirty || plugin_dirty,
                         self.shell_registry.total_windows(),
                         self.shutdown_requested,
                     )));
@@ -721,6 +752,125 @@ impl HostService {
             }
         }
         Ok(())
+    }
+
+    /// Pump the plugin hub: request timeouts, bounded auto restarts, lifecycle
+    /// commands (spawn/stop) and events applied to the runtime. Returns `true`
+    /// when runtime plugin state changed (UI dirty is marked here).
+    fn pump_plugins(&mut self) -> bool {
+        self.plugin_host.poll_timeouts();
+        self.plugin_host.enqueue_due_restarts();
+        let commands = self.plugin_host.take_commands();
+        for command in commands {
+            match command {
+                PluginCommand::Start { id, manual } => self.start_plugin_process(&id, manual),
+                PluginCommand::Stop { id } => self.stop_plugin_process(&id),
+                PluginCommand::Restart { id, manual } => {
+                    self.stop_plugin_process(&id);
+                    self.start_plugin_process(&id, manual);
+                }
+            }
+        }
+        let events = self.plugin_host.take_events();
+        let mut dirty = false;
+        {
+            let mut runtime = self.runtime.borrow_mut();
+            for event in events {
+                if runtime.apply_plugin_event(event) {
+                    dirty = true;
+                }
+            }
+            if runtime.prune_plugin_state() {
+                dirty = true;
+            }
+            if dirty {
+                runtime.mark_ui_dirty();
+            }
+        }
+        dirty
+    }
+
+    fn start_plugin_process(&mut self, id: &str, manual: bool) {
+        let Some(spec) = self.plugin_host.begin_start(id, manual) else {
+            return;
+        };
+        if let Err(error) = self.spawn_plugin_process(&spec) {
+            tracing::warn!(
+                plugin = %spec.plugin_id,
+                %error,
+                "failed to start plugin process"
+            );
+            self.plugin_host.fail_start(
+                &spec.plugin_id,
+                spec.generation,
+                format!("failed to start plugin: {error}"),
+            );
+        }
+    }
+
+    fn spawn_plugin_process(&mut self, spec: &plugins::PluginStartSpec) -> AppResult<()> {
+        let data_dir = plugins::plugin_data_dir(&self.config_dir, &spec.plugin_id);
+        let (listener, endpoint, token) = plugins::bind_plugin_endpoint()?;
+        let child = plugins::spawn_plugin_process(
+            &self.config_dir,
+            &spec.manifest,
+            &spec.install_dir,
+            &data_dir,
+            &endpoint,
+            &token,
+        )?;
+        let pid = child.id();
+        if pid != current_pid() {
+            let _ = self.track_child_pid(pid);
+        }
+        let Some(alive) = self
+            .plugin_host
+            .attach_process(&spec.plugin_id, spec.generation, pid)
+        else {
+            let _ = super::liveness::force_terminate_pid(pid);
+            return Ok(());
+        };
+        self.children.push(TrackedChild {
+            pid,
+            child,
+            role: ChildRole::Plugin {
+                id: spec.plugin_id.clone(),
+            },
+            session_id: None,
+        });
+        if let Err(error) = plugins::spawn_connection_worker(
+            self.plugin_host.clone(),
+            listener,
+            spec.plugin_id.clone(),
+            spec.generation,
+            token,
+            alive,
+        ) {
+            self.plugin_host.fail_generation(
+                &spec.plugin_id,
+                spec.generation,
+                format!("failed to start plugin connection worker: {error}"),
+            );
+            let _ = super::liveness::force_terminate_pid(pid);
+        }
+        Ok(())
+    }
+
+    fn stop_plugin_process(&mut self, id: &str) {
+        self.plugin_host.mark_stopped(id);
+        self.terminate_plugin_children(id);
+    }
+
+    fn terminate_plugin_children(&mut self, id: &str) {
+        for tracked in &mut self.children {
+            if matches!(&tracked.role, ChildRole::Plugin { id: plugin_id } if plugin_id == id) {
+                let _ = tracked.child.kill();
+                let _ = tracked.child.wait();
+            }
+        }
+        self.children.retain(|tracked| {
+            !matches!(&tracked.role, ChildRole::Plugin { id: plugin_id } if plugin_id == id)
+        });
     }
 
     /// Adopt a SessionWorker already spawned by the connect path.
@@ -974,6 +1124,14 @@ impl HostService {
         self.pending_events.push(HostEvent::ShutdownStarted);
         // 1. MCP daemon first: it holds no session state.
         let _ = self.stop_mcp_daemon();
+        // Stop plugins: cancel in-flight requests, close connections, kill
+        // their child processes (the reaping loop below waits for them).
+        self.plugin_host.shutdown();
+        for tracked in &mut self.children {
+            if matches!(&tracked.role, ChildRole::Plugin { .. }) {
+                let _ = tracked.child.kill();
+            }
+        }
         // 2. Ask workers to disconnect and give them a moment to exit.
         self.runtime.borrow_mut().disconnect_all_sessions();
         let deadline = Instant::now() + Duration::from_secs(3);

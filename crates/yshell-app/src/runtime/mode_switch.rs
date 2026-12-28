@@ -46,9 +46,13 @@ impl AppRuntime {
         if !self.session_has_active_connection(session_key) {
             return false;
         }
-        self.sessions
-            .get(session_key)
-            .is_some_and(|runtime| !runtime.is_local())
+        self.sessions.get(session_key).is_some_and(|runtime| {
+            !runtime.is_local()
+                && !matches!(
+                    &runtime.source,
+                    crate::session_runtime::SessionSource::Provider { .. }
+                )
+        })
     }
 
     /// Whether a tab can switch to Terminal right now.
@@ -81,6 +85,16 @@ impl AppRuntime {
         if !self.session_has_active_connection(&session_key) {
             return Err(AppError::new(
                 "connect the terminal before switching to SFTP",
+            ));
+        }
+        if self.sessions.get(&session_key).is_some_and(|runtime| {
+            matches!(
+                &runtime.source,
+                crate::session_runtime::SessionSource::Provider { .. }
+            )
+        }) {
+            return Err(AppError::new(
+                "SFTP is not available for plugin-provided sessions",
             ));
         }
         // Production requires the shared transport: reconnecting instead would

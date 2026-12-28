@@ -33,6 +33,7 @@ pub(crate) mod mcp;
 mod menus;
 mod mode_switch;
 mod panels;
+mod plugins;
 mod projection;
 mod protocol_connect;
 mod proxies;
@@ -144,6 +145,7 @@ pub(crate) use logging::LoggingDialogState;
 pub(crate) use panels::SettingsTerminalStatus;
 pub use tunnels::TunnelRowData;
 // NET-1：代理管理器页与 session editor 代理选择共用。
+pub use crate::host::plugins::PluginHost;
 pub use projection::AppProjection;
 pub use projection::PanelFrameData;
 pub use projection::SplitHandleData;
@@ -503,6 +505,8 @@ impl AppRuntime {
             settings_sftp_status: settings::SettingsSftpStatus::Hint,
             security_state,
             // --- settings-security end
+            plugin_state: plugins::PluginRuntimeState::load(&config_dir),
+            plugin_hub: None,
         };
         let startup_text = runtime.startup_status();
         let saved_count = runtime.saved_session_count();
@@ -1016,6 +1020,10 @@ pub struct AppRuntime {
     /// D35 master password state machine (card + sub-dialogs + startup unlock).
     pub(crate) security_state: security::SecurityState,
     // --- settings-security end
+    /// Plugin runtime state: cards, settings drafts, prompts, provider attempts.
+    pub(crate) plugin_state: plugins::PluginRuntimeState,
+    /// Shared Host plugin hub (None when the runtime runs without HostService).
+    pub(crate) plugin_hub: Option<crate::host::plugins::PluginHost>,
 }
 
 /// N7：单个窗口持有的标签 UI 归属（标签本身仍在 `AppRuntime::tabs` 登记）。

@@ -27,6 +27,7 @@ use crate::{
     host_key::{HostKeyPolicy, KnownHosts},
     proxy::{connect_via_proxy, ProxyConfig},
     pty::PtySize,
+    signer::{ExternalPublicKey, ExternalSigner, SignerError},
     AuthMethod, PtyConfig,
 };
 
@@ -1789,6 +1790,58 @@ impl SshTransport {
         })
     }
 
+    /// Like [`Self::connect`], but authenticates with a public key whose
+    /// private half is held by an external signer (for example a plugin).
+    ///
+    /// `config.auth` supplies only the username; the real authentication is
+    /// the SSH `publickey` method with `public_key`. TCP connect, the SSH
+    /// handshake and the configured host-key verification all complete before
+    /// the signer is asked for a signature. `public_key.algorithm` must be
+    /// `ssh-ed25519`.
+    ///
+    /// The signer receives the raw SSH challenge and returns the bare
+    /// signature (no SSH string wrapper). Signer cancellation and signer
+    /// failures surface as `SshErrorKind::Configuration` errors, never as
+    /// `AuthProblemKind::InvalidCredentials`.
+    pub fn connect_with_external_signer(
+        config: &SshConnectionConfig,
+        public_key: &ExternalPublicKey,
+        signer: &mut dyn ExternalSigner,
+    ) -> SshResult<Self> {
+        Self::connect_with_external_signer_cancellable(config, public_key, signer, &|| false)
+    }
+
+    /// Like [`Self::connect_with_external_signer`], with a cancellation probe
+    /// consulted before each signature request. Once it returns `true` the
+    /// signer is not called and the connection fails with the same
+    /// non-credential error as [`SignerError::Cancelled`].
+    pub fn connect_with_external_signer_cancellable(
+        config: &SshConnectionConfig,
+        public_key: &ExternalPublicKey,
+        signer: &mut dyn ExternalSigner,
+        cancel: &dyn Fn() -> bool,
+    ) -> SshResult<Self> {
+        config.validate()?;
+        public_key.validate().map_err(|error| {
+            SshError::configuration(format!("invalid external SSH public key: {error}"))
+        })?;
+        let plan = RealSshAdapter.plan_connection(config)?;
+        let mut attempt = RealConnectionAttempt::prepared(plan);
+        let session = connect_authenticated_native_session_with_external_signer(
+            &mut attempt,
+            public_key,
+            signer,
+            cancel,
+        )?;
+        session.set_timeout(session_timeout_ms(config.connect_timeout));
+        Ok(Self {
+            session,
+            connect_timeout: config.connect_timeout,
+            closed: Arc::new(AtomicBool::new(false)),
+            shell_attached: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
     /// Wraps an already-authenticated session (tests / future connection sharing).
     pub fn from_session(session: Session, connect_timeout: Duration) -> Self {
         Self {
@@ -2175,6 +2228,103 @@ fn connect_authenticated_native_session_with_prompter(
     let session = establish_native_session(attempt)?;
     authenticate_native_session_with_prompter(&session, attempt, prompter)?;
     Ok(session)
+}
+
+fn connect_authenticated_native_session_with_external_signer(
+    attempt: &mut RealConnectionAttempt,
+    public_key: &ExternalPublicKey,
+    signer: &mut dyn ExternalSigner,
+    cancel: &dyn Fn() -> bool,
+) -> SshResult<Session> {
+    // Handshake + host-key verification happen here, before any signing.
+    let session = establish_native_session(attempt)?;
+    authenticate_native_session_with_external_signer(
+        &session, attempt, public_key, signer, cancel,
+    )?;
+    Ok(session)
+}
+
+fn authenticate_native_session_with_external_signer(
+    session: &Session,
+    attempt: &mut RealConnectionAttempt,
+    public_key: &ExternalPublicKey,
+    signer: &mut dyn ExternalSigner,
+    cancel: &dyn Fn() -> bool,
+) -> SshResult<()> {
+    let username = attempt.plan.username.clone();
+    let action = RealTransportAction::Authenticate {
+        username: username.clone(),
+        strategy: attempt.plan.auth_strategy.clone(),
+    };
+    let (return_code, signer_error) = crate::signer::userauth_publickey_with_external_signer(
+        session, &username, public_key, signer, cancel,
+    );
+    let outcome = if return_code == 0 {
+        Ok(())
+    } else {
+        Err(ssh2::Error::from_errno(ssh2::ErrorCode::Session(
+            return_code,
+        )))
+    };
+    if let Some(signer_error) = signer_error.as_ref() {
+        if !session.authenticated() {
+            let message = external_signer_failure_message(&username, signer_error);
+            return Err(external_signer_auth_error(attempt, message));
+        }
+    }
+    // No signer failure: the server or transport rejected the request. Use the
+    // normal libssh2 classification for that case (a key the server refuses is
+    // still a credential rejection, not a signer failure).
+    finish_native_auth_call(
+        session,
+        attempt,
+        action,
+        AuthAttemptKind::PublicKey,
+        NativeAuthCall {
+            outcome,
+            cancelled: false,
+            prompt_log: None,
+        },
+        format!(
+            "external signer public-key authentication succeeded as `{username}` using `{}`",
+            public_key.algorithm
+        ),
+    )
+}
+
+/// Human readable message for a failure produced by the external signer itself.
+fn external_signer_failure_message(username: &str, error: &SignerError) -> String {
+    match error {
+        SignerError::Cancelled => format!(
+            "external signer cancelled SSH public-key authentication as `{username}`"
+        ),
+        SignerError::UnsupportedAlgorithm(algorithm) => format!(
+            "external signer failed: SSH public key algorithm `{algorithm}` is not supported for `{username}`"
+        ),
+        SignerError::Failed(detail) => format!(
+            "external signer failed while signing the SSH authentication challenge for `{username}`: {detail}"
+        ),
+    }
+}
+
+/// Records a signer-side failure without classifying it as invalid credentials.
+fn external_signer_auth_error(attempt: &mut RealConnectionAttempt, message: String) -> SshError {
+    tracing::warn!(
+        target: "yshell::ssh",
+        username = %attempt.plan.username,
+        error = %message,
+        elapsed_ms = attempt.started_at.elapsed().as_millis(),
+        "external signer SSH authentication failed"
+    );
+    let action = RealTransportAction::Authenticate {
+        username: attempt.plan.username.clone(),
+        strategy: attempt.plan.auth_strategy.clone(),
+    };
+    attempt.record_action(action, RealTransportActionOutcome::Failed, message.clone());
+    attempt.mark_failed(message.clone());
+    SshError::configuration(message)
+        .with_connection_stage(RealConnectionStage::Authentication.label())
+        .with_auth_methods(attempt.auth_methods)
 }
 
 /// Logs the negotiated transport parameters once the handshake succeeded.

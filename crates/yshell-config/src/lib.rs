@@ -7,6 +7,7 @@ pub mod ids;
 pub mod keys;
 pub mod names;
 pub mod paths;
+pub mod plugins;
 pub mod proxies;
 pub mod quick_connect;
 pub mod schema;
@@ -18,6 +19,11 @@ pub use ids::generate_opaque_id;
 pub use keys::{KeyCatalog, KeyCatalogError, KEYS_DIR_NAME};
 pub use names::{sanitize_entry_name, validate_entry_name, NameError};
 pub use paths::{discover_config_dir, ConfigPathError, ConfigPathResolver, OperatingSystem};
+pub use plugins::{
+    is_valid_plugin_id, validate_plugin_id, PluginRecord, PluginRegistry, PluginSettings,
+    PluginStore, PluginStoreError, PLUGINS_DIR_NAME, PLUGIN_REGISTRY_SCHEMA_VERSION,
+    REGISTRY_FILE_NAME, SETTINGS_DIR_NAME,
+};
 pub use proxies::{ProxyCatalog, ProxyCatalogError, PROXIES_DIR_NAME};
 pub use quick_connect::{parse_quick_connect, QuickConnectError, QuickConnectTarget};
 pub use schema::{

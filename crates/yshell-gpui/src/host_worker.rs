@@ -115,6 +115,10 @@ pub enum HostCommand {
     /// authoritative state is refreshed afterwards with a projection/snapshot
     /// read, never patched from this result.
     UiCall { method: String, args: Value },
+    /// Fetch one prompt image asset: `plugin_ui_asset([asset_id, revision])`.
+    /// Unlike [`HostCommand::UiCall`] the reply value is kept and forwarded to
+    /// the UI as [`HostEvent::PluginUiAsset`]; it is not a projection refresh.
+    PluginUiAsset { asset_id: String, revision: u64 },
     /// Copy the host-owned terminal selection and return its text to the UI
     /// clipboard.
     CopySelection,
@@ -189,6 +193,13 @@ pub enum HostEvent {
     /// notification. The UI opens a native GPUI window for this id.
     WindowOpened {
         window_id: u64,
+    },
+    /// Reply to [`HostCommand::PluginUiAsset`]: `Ok(png_base64)` or an error
+    /// (Host returned null / an unexpected value / the call failed).
+    PluginUiAsset {
+        asset_id: String,
+        revision: u64,
+        result: Result<String, String>,
     },
     /// Answer to [`HostCommand::RequestCloseWindow`].
     CloseWindowDecision {
@@ -434,6 +445,32 @@ fn worker_main(
                             break;
                         }
                         let _ = events.send(HostEvent::Error(format!("{method}: {error}")));
+                    }
+                }
+                Ok(HostCommand::PluginUiAsset { asset_id, revision }) => {
+                    let result = client
+                        .ui_call(
+                            "plugin_ui_asset",
+                            serde_json::json!([asset_id.clone(), revision]),
+                        )
+                        .map_err(|error| format!("plugin_ui_asset: {error}"))
+                        .and_then(|value| match value {
+                            Value::String(base64) if !base64.is_empty() => Ok(base64),
+                            Value::String(_) | Value::Null => {
+                                Err("plugin_ui_asset: image unavailable".to_owned())
+                            }
+                            other => Err(format!(
+                                "plugin_ui_asset: expected PNG base64 string, got {other}"
+                            )),
+                        });
+                    let _ = events.send(HostEvent::PluginUiAsset {
+                        asset_id,
+                        revision,
+                        result,
+                    });
+                    if client.is_closed() {
+                        stop = true;
+                        break;
                     }
                 }
                 Ok(HostCommand::CopySelection) => {
@@ -3386,6 +3423,7 @@ mod tests {
                 HostEvent::CloseWindowNow { window_id } => {
                     format!("CloseWindowNow({window_id})")
                 }
+                HostEvent::PluginUiAsset { .. } => "PluginUiAsset".to_owned(),
                 HostEvent::Clipboard(_) => "Clipboard".to_owned(),
                 HostEvent::Error(message) => format!("Error({message})"),
                 HostEvent::Exited => "Exited".to_owned(),

@@ -584,6 +584,7 @@ fn legacy_per_session_proxy_loads_and_migrates_to_managed_profile() {
         ProxyProfile {
             id: "saved-legacy-proxy".to_owned(),
             name: "Proxy for Legacy Session".to_owned(),
+            plugin_id: None,
             protocol: ProxyProtocol::Socks5,
             host: "127.0.0.1".to_owned(),
             port: 1081,
@@ -609,6 +610,7 @@ fn legacy_per_session_proxy_loads_and_migrates_to_managed_profile() {
         ProxyProfile {
             id: "proxy-1".to_owned(),
             name: "Managed SOCKS".to_owned(),
+            plugin_id: None,
             protocol: ProxyProtocol::Socks5,
             host: "10.0.0.10".to_owned(),
             port: 1080,
@@ -720,6 +722,7 @@ fn saved_session_proxy_profile_is_applied_to_runtime_shell_config() {
         ProxyProfile {
             id: "proxy-1".to_owned(),
             name: "SOCKS".to_owned(),
+            plugin_id: None,
             protocol: ProxyProtocol::Socks5,
             host: "127.0.0.1".to_owned(),
             port: 1080,

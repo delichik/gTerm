@@ -13,6 +13,7 @@ pub mod proxy_socks4;
 pub mod proxy_socks5;
 pub mod pty;
 pub mod real;
+pub mod signer;
 pub mod tunnel;
 
 pub use algorithms::{
@@ -29,7 +30,8 @@ pub use auth::{
 };
 pub use channel::{ChannelKind, ShellSession};
 pub use client::{
-    ExecOutput, ShellAdapter, ShellClient, SshAdapter, SshClient, SshConnectionConfig,
+    ExecOutput, ExternalSignerConfig, ProxyProviderConfig, ShellAdapter, ShellClient, SshAdapter,
+    SshClient, SshConnectionConfig,
 };
 pub use error::{HostKeyProblem, SshError, SshErrorKind, SshResult};
 pub use forwarding::{ForwardingKind, Socks5Auth, TunnelConfig, TunnelState};
@@ -47,6 +49,9 @@ pub use real::{
     RealConnectionSnapshot, RealConnectionStage, RealShellSessionPlaceholder, RealSshAdapter,
     RealTransportAction, RealTransportActionOutcome, RealTransportActionRecord,
     RealTransportExecutionReport, SshTransport,
+};
+pub use signer::{
+    ExternalPublicKey, ExternalSigner, SignerError, SUPPORTED_EXTERNAL_KEY_ALGORITHM,
 };
 pub use ssh2::Session as SshSession;
 pub use tunnel::{

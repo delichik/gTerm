@@ -86,6 +86,11 @@ pub enum SftpJobSpec {
 }
 
 impl SftpJobSpec {
+    /// The SSH connection config carried by this job.
+    pub fn config(&self) -> &SshConnectionConfig {
+        spec_config(self)
+    }
+
     /// The overwrite policy carried by tree-style jobs (None for batch ops).
     pub fn overwrite_policy(&self) -> Option<OverwritePolicy> {
         let options = match self {
@@ -194,6 +199,9 @@ pub struct SftpJob {
     pub gate: Arc<TransferGate>,
     /// Present when this submission continues a parked job.
     pub resume: Option<Arc<JobResumeState>>,
+    /// Authenticated transport reused for plugin-backed sessions (the
+    /// provider's key/proxy was already resolved for this connection).
+    pub shared_transport: Option<yshell_ssh::SshTransport>,
 }
 
 /// State kept for a paused (parked) job so `resume` can continue it from the
@@ -303,6 +311,9 @@ pub enum SftpControlRequest {
         /// dropped by the runtime.
         tab_id: String,
         config: SshConnectionConfig,
+        /// Shared authenticated transport for plugin-backed sessions; when
+        /// present the probe reuses it instead of opening a fresh connection.
+        transport: Option<yshell_ssh::SshTransport>,
         path: String,
         /// I/O timeout for the probe; a dead connection must fail fast.
         timeout_secs: u64,
@@ -312,6 +323,8 @@ pub enum SftpControlRequest {
         session_key: String,
         tab_id: String,
         config: SshConnectionConfig,
+        /// Shared authenticated transport for plugin-backed sessions.
+        transport: Option<yshell_ssh::SshTransport>,
         path: String,
     },
     /// Drops the worker's cached control connections for a session (tab or
@@ -353,6 +366,8 @@ enum ControlClientKind {
 struct ControlClient {
     config: SshConnectionConfig,
     client: SftpClient<RealSftpBackend>,
+    /// Whether `client` wraps a shared authenticated transport.
+    shared: bool,
 }
 
 /// State shared between the runtime handle and the control worker thread.
@@ -520,6 +535,7 @@ fn run_control_request(
             session_key,
             tab_id,
             config,
+            transport,
             path,
             timeout_secs,
         } => {
@@ -532,6 +548,7 @@ fn run_control_request(
                 cache,
                 (session_key.clone(), ControlClientKind::Probe),
                 &probe_config,
+                transport.as_ref(),
                 |client| client.entry_kind(&path),
             );
             let transport_failed =
@@ -548,6 +565,7 @@ fn run_control_request(
             session_key,
             tab_id,
             config,
+            transport,
             path,
         } => {
             // Reconnect/listing-time crash-orphan sweep: remove stale
@@ -559,6 +577,7 @@ fn run_control_request(
                     cache,
                     &(session_key.clone(), ControlClientKind::List),
                     &config,
+                    transport.as_ref(),
                 );
                 if let Some(entry) = cache.get(&(session_key.clone(), ControlClientKind::List)) {
                     let _ = entry.client.sweep_staged_orphans(&path);
@@ -568,6 +587,7 @@ fn run_control_request(
                 cache,
                 (session_key.clone(), ControlClientKind::List),
                 &config,
+                transport.as_ref(),
                 |client| client.list_dir(&path),
             );
             Some(SftpControlMessage::ListingResult {
@@ -593,9 +613,10 @@ fn with_control_client<T>(
     cache: &mut HashMap<(String, ControlClientKind), ControlClient>,
     key: (String, ControlClientKind),
     config: &SshConnectionConfig,
+    transport: Option<&yshell_ssh::SshTransport>,
     operation: impl Fn(&SftpClient<RealSftpBackend>) -> yshell_sftp::SftpResult<T>,
 ) -> yshell_sftp::SftpResult<T> {
-    ensure_control_client(cache, &key, config);
+    ensure_control_client(cache, &key, config, transport);
     let first = {
         let entry = cache.get(&key).expect("control client was just inserted");
         operation(&entry.client)
@@ -607,7 +628,7 @@ fn with_control_client<T>(
             // retry once on a fresh connection before reporting a transport
             // failure, so a stale cache never marks a live session dead.
             cache.remove(&key);
-            ensure_control_client(cache, &key, config);
+            ensure_control_client(cache, &key, config, transport);
             let retry = {
                 let entry = cache.get(&key).expect("control client was just inserted");
                 operation(&entry.client)
@@ -625,16 +646,26 @@ fn ensure_control_client(
     cache: &mut HashMap<(String, ControlClientKind), ControlClient>,
     key: &(String, ControlClientKind),
     config: &SshConnectionConfig,
+    transport: Option<&yshell_ssh::SshTransport>,
 ) {
-    if cache.get(key).is_some_and(|entry| &entry.config != config) {
+    let shared = transport.is_some();
+    if cache
+        .get(key)
+        .is_some_and(|entry| &entry.config != config || entry.shared != shared)
+    {
         cache.remove(key);
     }
     if !cache.contains_key(key) {
+        let client = match transport {
+            Some(transport) => SftpClient::with_shared_transport(transport.clone()),
+            None => SftpClient::with_real_backend(config.clone()),
+        };
         cache.insert(
             key.clone(),
             ControlClient {
                 config: config.clone(),
-                client: SftpClient::with_real_backend(config.clone()),
+                client,
+                shared,
             },
         );
     }
@@ -653,6 +684,9 @@ pub struct SftpJobHandle {
     /// Resume state of jobs that parked at a pause request. Their worker
     /// thread and limiter slot were already released.
     parked: HashMap<String, JobResumeState>,
+    /// Shared authenticated transports for plugin-backed jobs (keyed by job id,
+    /// kept across pause/resume/cancel resubmissions).
+    transports: HashMap<String, yshell_ssh::SshTransport>,
     limiter: Arc<TransferLimiter>,
     /// Off-thread probe/listing worker (Host-owned; absent in the fallback
     /// in-process path and in unit tests).
@@ -669,6 +703,7 @@ impl SftpJobHandle {
             gates: HashMap::new(),
             specs: HashMap::new(),
             parked: HashMap::new(),
+            transports: HashMap::new(),
             limiter,
             control: None,
         }
@@ -686,6 +721,7 @@ impl SftpJobHandle {
             gates: HashMap::new(),
             specs: HashMap::new(),
             parked: HashMap::new(),
+            transports: HashMap::new(),
             limiter,
             control: Some(control),
         }
@@ -703,7 +739,18 @@ impl SftpJobHandle {
 
     /// Submits a job and returns whether the worker accepted it.
     pub fn submit(&mut self, id: impl Into<String>, spec: SftpJobSpec) -> bool {
-        self.submit_with_resume(id, spec, None)
+        self.submit_job(id.into(), spec, None, None)
+    }
+
+    /// Submits a job that reuses an authenticated SSH transport (plugin-backed
+    /// sessions whose provider credentials were resolved on the main connect).
+    pub fn submit_with_transport(
+        &mut self,
+        id: impl Into<String>,
+        spec: SftpJobSpec,
+        transport: Option<yshell_ssh::SshTransport>,
+    ) -> bool {
+        self.submit_job(id.into(), spec, None, transport)
     }
 
     /// Submits a job with an optional resume state (used by [`Self::resume`]
@@ -716,6 +763,18 @@ impl SftpJobHandle {
         resume: Option<Arc<JobResumeState>>,
     ) -> bool {
         let id = id.into();
+        let transport = self.transports.get(&id).cloned();
+        self.submit_job(id, spec, resume, transport)
+    }
+
+    fn submit_job(
+        &mut self,
+        id: String,
+        spec: SftpJobSpec,
+        resume: Option<Arc<JobResumeState>>,
+        shared_transport: Option<yshell_ssh::SshTransport>,
+    ) -> bool {
+        let transport_for_map = shared_transport.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let gate = Arc::new(TransferGate::new());
         let job = SftpJob {
@@ -724,9 +783,18 @@ impl SftpJobHandle {
             cancel: cancel.clone(),
             gate: Arc::clone(&gate),
             resume,
+            shared_transport,
         };
         if self.tx.send(job).is_err() {
             return false;
+        }
+        match transport_for_map {
+            Some(transport) => {
+                self.transports.insert(id.clone(), transport);
+            }
+            None => {
+                self.transports.remove(&id);
+            }
         }
         // Protect this job's staging siblings from the crash-orphan sweeper
         // while it is queued, running or parked.
@@ -832,6 +900,7 @@ impl SftpJobHandle {
         self.cancels.remove(id);
         self.gates.remove(id);
         self.specs.remove(id);
+        self.transports.remove(id);
         self.parked.remove(id);
     }
 }
@@ -1203,7 +1272,10 @@ fn run_job_inner(
     msg_tx: &Sender<SftpJobMessage>,
     resume: Option<&JobResumeState>,
 ) -> SftpJobOutcome {
-    let mut client = SftpClient::with_real_backend(spec_config(&job.spec).clone());
+    let mut client = match job.shared_transport.clone() {
+        Some(transport) => SftpClient::with_shared_transport(transport),
+        None => SftpClient::with_real_backend(spec_config(&job.spec).clone()),
+    };
     // Cancelled while parked: this submission exists only to remove the
     // staging parts the parked copy left behind. No destination is touched.
     if let Some(resume) = resume {
@@ -2645,6 +2717,7 @@ mod tests {
             session_key: "s1".to_owned(),
             tab_id: "t1".to_owned(),
             config: config(),
+            transport: None,
             path: "/srv".to_owned(),
             timeout_secs: 3,
         }));
@@ -2669,6 +2742,7 @@ mod tests {
             session_key: "s1".to_owned(),
             tab_id: "t1".to_owned(),
             config: config(),
+            transport: None,
             path: "/srv".to_owned(),
         }));
         // Dedupe is keyed on the exact (session, tab, path) triple.
@@ -2697,6 +2771,7 @@ mod tests {
             session_key: "s1".to_owned(),
             tab_id: "t1".to_owned(),
             config: config(),
+            transport: None,
             path: "/".to_owned(),
             timeout_secs: 3,
         }));
@@ -3335,6 +3410,7 @@ mod tests {
                 gate
             },
             resume: None,
+            shared_transport: None,
         };
         let failed = || SftpJobOutcome::Failed {
             reason: "connection reset by peer".to_owned(),

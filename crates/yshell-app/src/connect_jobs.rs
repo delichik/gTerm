@@ -17,13 +17,28 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use base64::engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD};
+use base64::Engine as _;
+use yshell_plugin_wire::{
+    ProxyCloseRequest, ProxyOpenRequest, SignRequest, CAPABILITY_KEY_PROVIDER,
+    CAPABILITY_PROXY_PROVIDER, CAPABILITY_VERSION,
+};
 use yshell_ssh::{
-    with_connection_stage_hook, KeyboardInteractiveChallenge, KeyboardInteractivePrompter,
-    KeyboardInteractiveResponse, RealConnectionStage, ShellSession, SshConnectionConfig, SshError,
-    SshTransport,
+    with_connection_stage_hook, ExternalPublicKey, ExternalSigner, ExternalSignerConfig,
+    KeyboardInteractiveChallenge, KeyboardInteractivePrompter, KeyboardInteractiveResponse,
+    RealConnectionStage, ShellSession, SignerError, SshConnectionConfig, SshError, SshErrorKind,
+    SshTransport, SUPPORTED_EXTERNAL_KEY_ALGORITHM,
 };
 
+use crate::host::plugins::{proxy_config_from_endpoint, PluginCallError, PluginHost};
 use crate::host::session_ipc::{self, SessionWorkerChild, WorkerTunnelHandle};
+
+const PLUGIN_KEY_LIST_TIMEOUT: Duration = Duration::from_secs(15);
+const PLUGIN_KEY_SIGN_TIMEOUT: Duration = Duration::from_secs(30);
+const PLUGIN_PROXY_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+const PLUGIN_PROXY_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+static PROXY_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Work item for the connect worker.
 #[derive(Debug, Clone)]
@@ -45,6 +60,9 @@ pub struct ConnectJobSpec {
     /// the single-secret prompter. Set when the effective auth method is
     /// `KeyboardInteractive` with an empty pre-collected secret.
     pub interactive_keyboard: bool,
+    /// Host plugin hub used by `key.provider` / `proxy.provider` connections.
+    /// Such connections always stay in-process (see `should_use_session_worker`).
+    pub plugin_hub: Option<PluginHost>,
 }
 
 /// Transport parameters for a non-SSH interactive connection (Telnet/serial).
@@ -128,11 +146,267 @@ pub enum ConnectJobOutcome {
         /// Out-of-process worker tunnel control handle (`None` for in-process
         /// connects, which have no SessionWorker to forward on).
         tunnel: Option<WorkerTunnelHandle>,
+        /// Plugin proxy lease owned by the live connection. Dropped/closed on
+        /// disconnect, failed attach, session removal or app exit.
+        proxy_lease: Option<PluginProxyLease>,
     },
     Failed {
         error: SshError,
     },
     Cancelled,
+}
+
+/// Owns one plugin `proxy.open` lease. Closing sends `proxy.close` on a
+/// background thread so dropping it from the Host main loop never blocks; the
+/// close is idempotent and also runs from [`Drop`].
+pub struct PluginProxyLease {
+    hub: PluginHost,
+    plugin_id: String,
+    request_id: String,
+    closed: AtomicBool,
+}
+
+impl PluginProxyLease {
+    fn new(hub: PluginHost, plugin_id: String, request_id: String) -> Self {
+        Self {
+            hub,
+            plugin_id,
+            request_id,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Sends `proxy.close` once. Safe to call from the Host main loop: the
+    /// blocking plugin RPC runs on a short-lived background thread.
+    pub fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let hub = self.hub.clone();
+        let plugin_id = self.plugin_id.clone();
+        let request_id = self.request_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name("yshell-plugin-proxy-close".to_owned())
+            .spawn(move || {
+                let _ = hub.proxy_close(
+                    &plugin_id,
+                    &ProxyCloseRequest { request_id },
+                    PLUGIN_PROXY_CLOSE_TIMEOUT,
+                );
+            });
+        if spawned.is_err() {
+            // Thread creation failed: fall back to a bounded direct close.
+            let _ = self.hub.proxy_close(
+                &self.plugin_id,
+                &ProxyCloseRequest {
+                    request_id: self.request_id.clone(),
+                },
+                PLUGIN_PROXY_CLOSE_TIMEOUT,
+            );
+        }
+    }
+}
+
+impl Drop for PluginProxyLease {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl std::fmt::Debug for PluginProxyLease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PluginProxyLease")
+            .field("plugin_id", &self.plugin_id)
+            .field("request_id", &self.request_id)
+            .finish()
+    }
+}
+
+/// [`ExternalSigner`] bridge that forwards raw SSH challenges to the plugin's
+/// `key.sign`. The private key never leaves the plugin process.
+struct PluginExternalSigner {
+    hub: PluginHost,
+    plugin_id: String,
+    key_id: String,
+}
+
+impl ExternalSigner for PluginExternalSigner {
+    fn sign(
+        &mut self,
+        algorithm: &str,
+        data: &[u8],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>, SignerError> {
+        if cancel() {
+            return Err(SignerError::Cancelled);
+        }
+        let request = SignRequest {
+            key_id: self.key_id.clone(),
+            algorithm: algorithm.to_owned(),
+            data_base64: B64.encode(data),
+        };
+        let response = self
+            .hub
+            .key_sign(&self.plugin_id, &request, PLUGIN_KEY_SIGN_TIMEOUT)
+            .map_err(signer_error_from_plugin)?;
+        if cancel() {
+            return Err(SignerError::Cancelled);
+        }
+        let signature = decode_plugin_base64(&response.signature_base64, "key.sign signature")
+            .map_err(SignerError::failed)?;
+        if signature.is_empty() {
+            return Err(SignerError::failed(
+                "plugin key.sign returned an empty signature",
+            ));
+        }
+        Ok(signature)
+    }
+}
+
+fn signer_error_from_plugin(error: PluginCallError) -> SignerError {
+    match error {
+        PluginCallError::Cancelled => SignerError::Cancelled,
+        PluginCallError::Timeout => {
+            SignerError::failed("plugin key.sign timed out while signing the SSH challenge")
+        }
+        other => SignerError::failed(other.to_string()),
+    }
+}
+
+fn decode_plugin_base64(value: &str, field: &str) -> Result<Vec<u8>, String> {
+    let text = value.trim();
+    if text.is_empty() {
+        return Err(format!("{field} is empty"));
+    }
+    B64.decode(text.as_bytes())
+        .or_else(|_| STANDARD_NO_PAD.decode(text.as_bytes()))
+        .map_err(|error| format!("invalid base64 in {field}: {error}"))
+}
+
+fn connect_cancelled_error() -> SshError {
+    SshError::new(SshErrorKind::Timeout, "connect cancelled")
+}
+
+fn plugin_key_error(plugin_id: &str, stage: &str, detail: impl std::fmt::Display) -> SshError {
+    SshError::configuration(format!("plugin `{plugin_id}` {stage} failed: {detail}"))
+        .with_connection_stage(RealConnectionStage::Authentication.label())
+}
+
+fn plugin_proxy_error(plugin_id: &str, stage: &str, detail: impl std::fmt::Display) -> SshError {
+    SshError::configuration(format!("plugin `{plugin_id}` {stage} failed: {detail}"))
+        .with_connection_stage(RealConnectionStage::ProxyNegotiation.label())
+}
+
+fn resolve_plugin_public_key(
+    hub: &PluginHost,
+    signer: &ExternalSignerConfig,
+    cancel: &AtomicBool,
+) -> Result<ExternalPublicKey, SshError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(connect_cancelled_error());
+    }
+    if !hub.supports_capability(
+        &signer.plugin_id,
+        CAPABILITY_KEY_PROVIDER,
+        CAPABILITY_VERSION,
+    ) {
+        return Err(SshError::configuration(format!(
+            "plugin `{}` does not provide SSH keys",
+            signer.plugin_id
+        ))
+        .with_connection_stage(RealConnectionStage::Authentication.label()));
+    }
+    let keys = hub
+        .key_list(&signer.plugin_id, PLUGIN_KEY_LIST_TIMEOUT)
+        .map_err(|error| plugin_key_error(&signer.plugin_id, "key.list", error))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(connect_cancelled_error());
+    }
+    let key = keys
+        .iter()
+        .find(|key| key.id == signer.key_id)
+        .ok_or_else(|| {
+            SshError::configuration(format!(
+                "plugin `{}` does not offer the key `{}`",
+                signer.plugin_id, signer.key_id
+            ))
+            .with_connection_stage(RealConnectionStage::Authentication.label())
+        })?;
+    if key.algorithm != SUPPORTED_EXTERNAL_KEY_ALGORITHM {
+        return Err(SshError::configuration(format!(
+            "plugin `{}` key `{}` uses unsupported algorithm `{}` (expected {SUPPORTED_EXTERNAL_KEY_ALGORITHM})",
+            signer.plugin_id, signer.key_id, key.algorithm
+        ))
+        .with_connection_stage(RealConnectionStage::Authentication.label()));
+    }
+    let blob =
+        decode_plugin_base64(&key.public_key_base64, "key.list public key").map_err(|error| {
+            SshError::configuration(format!(
+                "plugin `{}` key `{}` public key is invalid: {error}",
+                signer.plugin_id, signer.key_id
+            ))
+            .with_connection_stage(RealConnectionStage::Authentication.label())
+        })?;
+    let public_key = ExternalPublicKey::ssh_ed25519(blob);
+    public_key.validate().map_err(|error| {
+        SshError::configuration(format!(
+            "plugin `{}` key `{}` public key is invalid: {error}",
+            signer.plugin_id, signer.key_id
+        ))
+        .with_connection_stage(RealConnectionStage::Authentication.label())
+    })?;
+    Ok(public_key)
+}
+
+fn next_proxy_request_id() -> String {
+    let sequence = PROXY_REQUEST_SEQ
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    format!("yshell-plugin-proxy-{}-{sequence}", std::process::id())
+}
+
+fn open_plugin_proxy(
+    hub: &PluginHost,
+    plugin_id: &str,
+    config: &SshConnectionConfig,
+    cancel: &AtomicBool,
+) -> Result<(yshell_ssh::ProxyConfig, PluginProxyLease), SshError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(connect_cancelled_error());
+    }
+    if !hub.supports_capability(plugin_id, CAPABILITY_PROXY_PROVIDER, CAPABILITY_VERSION) {
+        return Err(SshError::configuration(format!(
+            "plugin `{plugin_id}` does not provide a proxy"
+        ))
+        .with_connection_stage(RealConnectionStage::ProxyNegotiation.label()));
+    }
+    let request_id = next_proxy_request_id();
+    let request = ProxyOpenRequest {
+        target_host: config.host.clone(),
+        target_port: config.port,
+        request_id: request_id.clone(),
+    };
+    let endpoint = hub
+        .proxy_open(plugin_id, &request, PLUGIN_PROXY_OPEN_TIMEOUT)
+        .map_err(|error| plugin_proxy_error(plugin_id, "proxy.open", error))?;
+    if cancel.load(Ordering::SeqCst) {
+        let _ = hub.proxy_close(
+            plugin_id,
+            &ProxyCloseRequest { request_id },
+            PLUGIN_PROXY_CLOSE_TIMEOUT,
+        );
+        return Err(connect_cancelled_error()
+            .with_connection_stage(RealConnectionStage::ProxyNegotiation.label()));
+    }
+    let lease = PluginProxyLease::new(hub.clone(), plugin_id.to_owned(), request_id);
+    match proxy_config_from_endpoint(&endpoint) {
+        Ok(proxy) => Ok((proxy, lease)),
+        Err(error) => {
+            lease.close();
+            Err(plugin_proxy_error(plugin_id, "proxy.open endpoint", error))
+        }
+    }
 }
 
 /// UI-thread handle: submit / cancel / forget connect jobs.
@@ -416,6 +690,7 @@ fn run_connect(
         relay: Arc::clone(keyboard),
         cancel: Arc::clone(&job.cancel),
     };
+    let ssh_config = job.spec.ssh_config.clone();
     let result = with_connection_stage_hook(
         move |stage| {
             let _ = progress_tx.send(ConnectJobMessage::Progress {
@@ -423,22 +698,26 @@ fn run_connect(
                 stage: overlay_stage_id(stage).to_owned(),
             });
         },
-        || connect_for_job(&job.spec, &mut prompter),
+        || connect_for_job(&job.spec, &ssh_config, &mut prompter, &job.cancel),
     );
 
     if job.cancel.load(Ordering::SeqCst) {
-        if let Ok((transport, _)) = result {
+        if let Ok((transport, _, lease)) = result {
             transport.close();
+            if let Some(lease) = lease {
+                lease.close();
+            }
         }
         return ConnectJobOutcome::Cancelled;
     }
 
     match result {
-        Ok((transport, shell)) => ConnectJobOutcome::Succeeded {
+        Ok((transport, shell, proxy_lease)) => ConnectJobOutcome::Succeeded {
             transport: Some(transport),
             shell,
             worker: None,
             tunnel: None,
+            proxy_lease,
         },
         Err(error) => ConnectJobOutcome::Failed { error },
     }
@@ -505,6 +784,12 @@ fn run_protocol_connect(
 }
 
 fn should_use_session_worker(spec: &ConnectJobSpec) -> bool {
+    // Plugin-backed authentication/proxy needs the Host plugin hub on the
+    // connecting thread. The out-of-process SessionWorker has no plugin RPC
+    // channel, so these connections take the real in-process SSH path.
+    if spec.ssh_config.uses_plugin_provider() {
+        return false;
+    }
     if !spec.open_shell {
         return false;
     }
@@ -574,27 +859,133 @@ fn run_connect_out_of_process(
             shell: Some(Box::new(shell)),
             worker: Some(worker),
             tunnel: Some(tunnel),
+            proxy_lease: None,
         },
         Err(error) => ConnectJobOutcome::Failed { error },
     }
 }
 
+/// Connects a real SSH transport, resolving plugin-provided keys and proxies on
+/// the calling background thread. Shared by in-process connect jobs and the
+/// Host-local tunnel forwarder.
+///
+/// `config.auth` must carry the placeholder username when
+/// `config.external_signer` is set.
+pub(crate) fn connect_transport(
+    config: &SshConnectionConfig,
+    hub: Option<&PluginHost>,
+    interactive_keyboard: bool,
+    prompter: Option<&mut dyn KeyboardInteractivePrompter>,
+    cancel: &AtomicBool,
+) -> Result<(SshTransport, Option<PluginProxyLease>), SshError> {
+    let mut effective = config.clone();
+    let lease = match effective.proxy_provider.clone() {
+        Some(provider) => {
+            let Some(hub) = hub else {
+                return Err(SshError::configuration(
+                    "plugin proxy connections require the Host plugin hub",
+                )
+                .with_connection_stage(RealConnectionStage::ProxyNegotiation.label()));
+            };
+            let (proxy, lease) = open_plugin_proxy(hub, &provider.plugin_id, config, cancel)?;
+            effective.proxy = proxy;
+            Some(lease)
+        }
+        None => None,
+    };
+    let connect_result = if let Some(external) = effective.external_signer.clone() {
+        let Some(hub) = hub else {
+            if let Some(lease) = lease {
+                lease.close();
+            }
+            return Err(SshError::configuration(
+                "plugin key authentication requires the Host plugin hub",
+            )
+            .with_connection_stage(RealConnectionStage::Authentication.label()));
+        };
+        if cancel.load(Ordering::SeqCst) {
+            if let Some(lease) = lease {
+                lease.close();
+            }
+            return Err(connect_cancelled_error()
+                .with_connection_stage(RealConnectionStage::Authentication.label()));
+        }
+        let public_key = match resolve_plugin_public_key(hub, &external, cancel) {
+            Ok(public_key) => public_key,
+            Err(error) => {
+                if let Some(lease) = lease {
+                    lease.close();
+                }
+                return Err(error);
+            }
+        };
+        let mut signer = PluginExternalSigner {
+            hub: hub.clone(),
+            plugin_id: external.plugin_id,
+            key_id: external.key_id,
+        };
+        SshTransport::connect_with_external_signer_cancellable(
+            &effective,
+            &public_key,
+            &mut signer,
+            &|| cancel.load(Ordering::SeqCst),
+        )
+    } else if interactive_keyboard {
+        let Some(prompter) = prompter else {
+            if let Some(lease) = lease {
+                lease.close();
+            }
+            return Err(SshError::configuration(
+                "interactive keyboard authentication requires a prompter",
+            )
+            .with_connection_stage(RealConnectionStage::Authentication.label()));
+        };
+        SshTransport::connect_with_interactive_keyboard(&effective, prompter)
+    } else {
+        SshTransport::connect(&effective)
+    };
+    match connect_result {
+        Ok(transport) => Ok((transport, lease)),
+        Err(error) => {
+            if let Some(lease) = lease {
+                lease.close();
+            }
+            Err(error)
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
 fn connect_for_job(
     spec: &ConnectJobSpec,
+    ssh_config: &SshConnectionConfig,
     prompter: &mut BridgeKeyboardPrompter,
-) -> Result<(SshTransport, Option<Box<dyn ShellSession>>), SshError> {
-    let transport = if spec.interactive_keyboard {
-        SshTransport::connect_with_interactive_keyboard(&spec.ssh_config, prompter)?
-    } else {
-        SshTransport::connect(&spec.ssh_config)?
-    };
+    cancel: &AtomicBool,
+) -> Result<
+    (
+        SshTransport,
+        Option<Box<dyn ShellSession>>,
+        Option<PluginProxyLease>,
+    ),
+    SshError,
+> {
+    let (transport, lease) = connect_transport(
+        ssh_config,
+        spec.plugin_hub.as_ref(),
+        spec.interactive_keyboard,
+        Some(prompter),
+        cancel,
+    )?;
     if !spec.open_shell {
-        return Ok((transport, None));
+        return Ok((transport, None, lease));
     }
-    match transport.open_shell(&spec.ssh_config.pty) {
-        Ok(shell) => Ok((transport, Some(shell))),
+    match transport.open_shell(&ssh_config.pty) {
+        Ok(shell) => Ok((transport, Some(shell), lease)),
         Err(error) => {
             transport.close();
+            if let Some(lease) = lease {
+                lease.close();
+            }
             Err(error)
         }
     }

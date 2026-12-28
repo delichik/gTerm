@@ -696,11 +696,20 @@ impl AppRuntime {
         ) {
             self.mark_transfer_progress_unit(&transfer_id, yshell_sftp::ProgressUnit::Items);
         }
+        // Plugin-backed providers already resolved key/proxy on the session's
+        // authenticated transport; reuse it for this transfer connection.
+        let shared_transport = if spec.config().uses_plugin_provider() {
+            self.sftp_ready_session_key()
+                .and_then(|session_key| self.sessions.get(session_key))
+                .and_then(|runtime| runtime.transport.clone())
+        } else {
+            None
+        };
         let Some(handle) = self.sftp_jobs.as_mut() else {
             self.fail_sftp_transfer(&transfer_id, "transfer worker is unavailable".to_owned());
             return Err(AppError::new("transfer worker is unavailable"));
         };
-        if !handle.submit(&transfer_id, spec) {
+        if !handle.submit_with_transport(&transfer_id, spec, shared_transport) {
             self.fail_sftp_transfer(&transfer_id, "transfer worker is unavailable".to_owned());
             return Err(AppError::new("transfer worker is unavailable"));
         }

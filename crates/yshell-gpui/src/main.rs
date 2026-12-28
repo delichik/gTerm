@@ -754,6 +754,16 @@ fn build_main_window(
         .map(|projection| state_from_projection(projection, &ShellState::default()))
         .unwrap_or_default();
     let view: Entity<ShellView> = cx.new(|cx| ShellView::with_state(cx, initial_state));
+    // Plugin prompt ownership: this main window's Host id, plus an initial
+    // `plugin_ui_asset` fetch when the cached projection already shows a prompt
+    // with an image.
+    let asset_request = view.update(cx, |this, _cx| {
+        this.set_host_window_id(host_id);
+        this.take_plugin_asset_request()
+    });
+    if let Some((asset_id, revision)) = asset_request {
+        worker.send(HostCommand::PluginUiAsset { asset_id, revision });
+    }
     // Resolve the chrome theme from Host app-theme fields + live OS light/dark
     // flag; keep observing so an OS theme switch repaints even when idle.
     view.update(cx, |this, cx| this.observe_appearance(window, cx));
@@ -1691,6 +1701,13 @@ fn build_tool_window(
         .projected_visible(&initial_state)
         .then(|| initial_state.clone());
     let view: Entity<ShellView> = cx.new(|cx| ShellView::with_tool(cx, kind, initial_state));
+    let asset_request = view.update(cx, |this, _cx| {
+        this.set_host_window_id(owner.unwrap_or(0));
+        this.take_plugin_asset_request()
+    });
+    if let Some((asset_id, revision)) = asset_request {
+        worker.send(HostCommand::PluginUiAsset { asset_id, revision });
+    }
     view.update(cx, |this, cx| this.observe_appearance(window, cx));
     if let Some(state) = seeded_state {
         view.update(cx, |this, cx| this.set_state(state, cx));
@@ -2110,11 +2127,23 @@ fn sync_tool_windows_from_projection(
                 continue;
             };
             let state = owner_view.read_with(&*cx, |this, _| this.state().clone());
-            let _ = view.update(cx, |this, cx| this.set_state(state, cx));
+            let asset_request = view.update(cx, |this, cx| {
+                this.set_state(state, cx);
+                this.take_plugin_asset_request()
+            });
+            if let Some((asset_id, revision)) = asset_request {
+                worker_of(shared).send(HostCommand::PluginUiAsset { asset_id, revision });
+            }
         } else {
             let prev = view.read_with(&*cx, |this, _| this.state().clone());
             let state = state_from_projection(projection, &prev);
-            let _ = view.update(cx, |this, cx| this.set_state(state, cx));
+            let asset_request = view.update(cx, |this, cx| {
+                this.set_state(state, cx);
+                this.take_plugin_asset_request()
+            });
+            if let Some((asset_id, revision)) = asset_request {
+                worker_of(shared).send(HostCommand::PluginUiAsset { asset_id, revision });
+            }
         }
         // Task-86: content-fit the Auth window to the active prompt (compact
         // password / taller host-key / multi-method) and the modeless Find
@@ -2458,6 +2487,10 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
             let terminal_focused =
                 matches!(state.workspace_content(), WorkspaceContent::Terminal { .. });
             let _ = view.update(cx, |this, cx| this.set_state(state, cx));
+            let asset_request = view.update(cx, |this, _cx| this.take_plugin_asset_request());
+            if let Some((asset_id, revision)) = asset_request {
+                worker_of(shared).send(HostCommand::PluginUiAsset { asset_id, revision });
+            }
 
             // Stage F (Q7): panes the Host still reports in its split layout.
             // Any cached per-leaf frame for another pane is dropped with the
@@ -2790,6 +2823,31 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
         HostEvent::CloseWindowNow { window_id } => {
             let shared_for_close = shared.clone();
             cx.update(|app| close_main_window(app, window_id, &shared_for_close));
+        }
+        HostEvent::PluginUiAsset {
+            asset_id,
+            revision,
+            result,
+        } => {
+            // Broadcast: only the view whose current prompt expects this
+            // `(asset_id, revision)` accepts it (`set_plugin_prompt_image`
+            // ignores stale replies).
+            let views: Vec<Entity<ShellView>> = {
+                let state = shared.borrow();
+                state
+                    .main_windows
+                    .values()
+                    .map(|window| window.view.clone())
+                    .chain(state.tool_windows.values().map(|slot| slot.view.clone()))
+                    .collect()
+            };
+            for view in views {
+                let asset_id = asset_id.clone();
+                let result = result.clone();
+                let _ = view.update(cx, |this, cx| {
+                    this.set_plugin_prompt_image(&asset_id, revision, result, cx);
+                });
+            }
         }
         HostEvent::Clipboard(Some(text)) => {
             cx.update(|cx| {

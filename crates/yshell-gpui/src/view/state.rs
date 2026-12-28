@@ -126,7 +126,7 @@ pub struct PanelSlot {
 
 /// A dock panel that the shell can display.
 ///
-/// `Local` exists in the Host projection but is not one of the five main-shell
+/// `Local` exists in the Host projection but is not one of the six main-shell
 /// panels modelled by the prototype's tool dock, so it is intentionally not a
 /// variant here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -141,17 +141,21 @@ pub enum DockPanel {
     Tunnels,
     /// Quick Commands — fixed slot RightBottom (empty state in this version).
     QuickCommands,
+    /// Host-rendered panes contributed by `panel.provider` plugins — fixed
+    /// slot LeftBottom (hidden by default).
+    Plugins,
 }
 
 impl DockPanel {
-    /// Every panel the five-panel tool dock can host, in prototype order
+    /// Every panel the six-panel tool dock can host, in prototype order
     /// (`PANEL_ORDER` in `docs/prototypes/main-shell/tool-dock.html`).
-    pub const ALL: [DockPanel; 5] = [
+    pub const ALL: [DockPanel; 6] = [
         DockPanel::Sessions,
         DockPanel::Sftp,
         DockPanel::Transfers,
         DockPanel::Tunnels,
         DockPanel::QuickCommands,
+        DockPanel::Plugins,
     ];
 
     /// Panel id used by the Host UI-call protocol (`toggle_panel_visible`).
@@ -164,6 +168,7 @@ impl DockPanel {
             DockPanel::Transfers => "transfers",
             DockPanel::Tunnels => "tunnels",
             DockPanel::QuickCommands => "quick_commands",
+            DockPanel::Plugins => "plugins",
         }
     }
 
@@ -176,6 +181,7 @@ impl DockPanel {
             DockPanel::Transfers => "transfers",
             DockPanel::Tunnels => "tunnels",
             DockPanel::QuickCommands => "commands",
+            DockPanel::Plugins => "plugins",
         }
     }
 
@@ -187,6 +193,7 @@ impl DockPanel {
             DockPanel::Transfers => "Transfers",
             DockPanel::Tunnels => "Tunnels",
             DockPanel::QuickCommands => "Quick Commands",
+            DockPanel::Plugins => "Plugins",
         }
     }
 
@@ -198,6 +205,7 @@ impl DockPanel {
             DockPanel::Transfers => DockSlot::BottomRight,
             DockPanel::Tunnels => DockSlot::RightTop,
             DockPanel::QuickCommands => DockSlot::RightBottom,
+            DockPanel::Plugins => DockSlot::LeftBottom,
         }
     }
 
@@ -210,16 +218,17 @@ impl DockPanel {
             "transfers" => Some(DockPanel::Transfers),
             "tunnels" => Some(DockPanel::Tunnels),
             "commands" | "quick_commands" => Some(DockPanel::QuickCommands),
+            "plugins" => Some(DockPanel::Plugins),
             _ => None,
         }
     }
 }
 
-/// Whether each of the five dock panels is shown.
+/// Whether each of the six dock panels is shown.
 ///
 /// Default visibility follows the existing product layout: Sessions on the
 /// left top, Tunnels on the right top, Quick Commands on the right bottom;
-/// SFTP and Transfers hidden. The Host projection overwrites these flags on
+/// SFTP, Transfers and Plugins hidden. The Host projection overwrites these flags on
 /// every update; they are only the starting point before the first projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DockState {
@@ -228,6 +237,7 @@ pub struct DockState {
     pub transfers: bool,
     pub tunnels: bool,
     pub quick_commands: bool,
+    pub plugins: bool,
 }
 
 impl Default for DockState {
@@ -238,6 +248,7 @@ impl Default for DockState {
             transfers: false,
             tunnels: true,
             quick_commands: true,
+            plugins: false,
         }
     }
 }
@@ -251,6 +262,7 @@ impl DockState {
             DockPanel::Transfers => self.transfers,
             DockPanel::Tunnels => self.tunnels,
             DockPanel::QuickCommands => self.quick_commands,
+            DockPanel::Plugins => self.plugins,
         }
     }
 
@@ -262,6 +274,7 @@ impl DockState {
             DockPanel::Transfers => self.transfers = visible,
             DockPanel::Tunnels => self.tunnels = visible,
             DockPanel::QuickCommands => self.quick_commands = visible,
+            DockPanel::Plugins => self.plugins = visible,
         }
     }
 
@@ -272,9 +285,9 @@ impl DockState {
         next
     }
 
-    /// Any panel hosted on the left dock (Sessions / SFTP).
+    /// Any panel hosted on the left dock (Sessions / Plugins / SFTP).
     pub const fn any_left(&self) -> bool {
-        self.sessions || self.sftp
+        self.sessions || self.sftp || self.plugins
     }
 
     /// Any panel hosted on the right dock (Tunnels / Commands).
@@ -376,7 +389,11 @@ impl DockLayout {
         let right = state.right_dock_visible;
         Self {
             left_top: (left && dock.sessions).then_some(DockPanel::Sessions),
-            left_bottom: (left && dock.sftp).then_some(DockPanel::Sftp),
+            left_bottom: if left && dock.plugins {
+                Some(DockPanel::Plugins)
+            } else {
+                (left && dock.sftp).then_some(DockPanel::Sftp)
+            },
             right_top: (right && dock.tunnels).then_some(DockPanel::Tunnels),
             right_bottom: (right && dock.quick_commands).then_some(DockPanel::QuickCommands),
             bottom_left: dock.sftp.then_some(DockPanel::Sftp),
@@ -2185,6 +2202,10 @@ pub struct ShellState {
     /// (`mcp_consent_visible`). Drives the modal consent dialog; the Host is
     /// authoritative and keeps this true until the dialog is resolved.
     pub mcp_consent_visible: bool,
+    /// Host-projected plugin slice (`plugin_ui`): installed plugin cards, the
+    /// active plugin prompt and open plugin panes. Pure projection; the view
+    /// never invents plugin rows or patches this optimistically.
+    pub plugin_ui: yshell_plugin_wire::PluginUiProjection,
     pub status: StatusInfo,
     /// Host-projected terminal middle-click action index
     /// (`settings_terminal_middle_click_index`): `0` paste, `1` do nothing.
@@ -2265,6 +2286,7 @@ impl Default for ShellState {
             split: SplitWorkspaceState::default(),
             mcp_controlling: false,
             mcp_consent_visible: false,
+            plugin_ui: Default::default(),
             status: StatusInfo::default(),
             terminal_middle_click_index: 0,
             terminal_right_click_index: 0,
@@ -2969,8 +2991,11 @@ mod tests {
         assert_eq!(DockPanel::Transfers.slot(), DockSlot::BottomRight);
         assert_eq!(DockPanel::Tunnels.slot(), DockSlot::RightTop);
         assert_eq!(DockPanel::QuickCommands.slot(), DockSlot::RightBottom);
+        assert_eq!(DockPanel::Plugins.slot(), DockSlot::LeftBottom);
         assert_eq!(DockPanel::QuickCommands.host_id(), "quick_commands");
         assert_eq!(DockPanel::QuickCommands.wire_id(), "commands");
+        assert_eq!(DockPanel::Plugins.host_id(), "plugins");
+        assert_eq!(DockPanel::Plugins.wire_id(), "plugins");
         assert_eq!(
             DockPanel::from_wire_id("commands"),
             Some(DockPanel::QuickCommands)
@@ -2978,6 +3003,23 @@ mod tests {
         assert_eq!(
             DockPanel::from_wire_id("quick_commands"),
             Some(DockPanel::QuickCommands)
+        );
+        assert_eq!(DockPanel::from_wire_id("plugins"), Some(DockPanel::Plugins));
+    }
+
+    #[test]
+    fn plugins_panel_is_hidden_by_default_and_opens_in_left_bottom() {
+        let mut state = ShellState::default();
+        assert!(!state.docks.plugins);
+        assert!(!state.panel_visible(DockPanel::Plugins));
+        assert_eq!(state.panel_slot(DockPanel::Plugins), DockSlot::LeftBottom);
+        assert!(state.apply_local(&ShellAction::TogglePanel(DockPanel::Plugins)));
+        assert!(state.docks.plugins);
+        let layout = state.layout();
+        assert_eq!(layout.left_bottom, Some(DockPanel::Plugins));
+        assert_eq!(
+            layout.left_panels(),
+            vec![DockPanel::Sessions, DockPanel::Plugins]
         );
     }
 
@@ -3772,6 +3814,7 @@ mod tests {
             transfers: false,
             tunnels: false,
             quick_commands: true,
+            plugins: false,
         };
         state.panel_slots = host_slots(&[
             (DockPanel::Sessions, DockSlot::RightTop, true),
@@ -3812,6 +3855,7 @@ mod tests {
             transfers: false,
             tunnels: true,
             quick_commands: true,
+            plugins: false,
         };
         state.panel_slots = host_slots(&[
             (DockPanel::Sessions, DockSlot::LeftTop, false),
@@ -3837,6 +3881,7 @@ mod tests {
             transfers: false,
             tunnels: true,
             quick_commands: true,
+            plugins: false,
         };
         state.panel_slots = host_slots(&[
             (DockPanel::Sessions, DockSlot::BottomLeft, true),
@@ -3865,6 +3910,7 @@ mod tests {
             transfers: false,
             tunnels: true,
             quick_commands: true,
+            plugins: false,
         };
         state.panel_slots = host_slots(&[
             (DockPanel::Sessions, DockSlot::LeftTop, true),
@@ -3898,6 +3944,7 @@ mod tests {
             transfers: false,
             tunnels: true,
             quick_commands: true,
+            plugins: false,
         };
         state.panel_slots = host_slots(&[
             (DockPanel::Sessions, DockSlot::RightTop, true),
@@ -3925,6 +3972,7 @@ mod tests {
             transfers: false,
             tunnels: true,
             quick_commands: false,
+            plugins: false,
         };
         state.panel_slots = host_slots(&[
             (DockPanel::Tunnels, DockSlot::LeftTop, true),
@@ -3957,6 +4005,7 @@ mod tests {
             transfers: false,
             tunnels: true,
             quick_commands: false,
+            plugins: false,
         };
         state.sidebar_visible = false;
         state.panel_slots = host_slots(&[
@@ -4019,6 +4068,7 @@ mod tests {
             state.panel_slot(DockPanel::Transfers),
             DockSlot::BottomRight
         );
+        assert_eq!(state.panel_slot(DockPanel::Plugins), DockSlot::LeftBottom);
     }
 
     #[test]

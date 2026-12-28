@@ -484,7 +484,7 @@ pub fn menu_row_a11y(
 /// connection-toolbar button (New Connection, Disconnect, Reconnect, Save as
 /// Session, Character Encoding); every open tab and the `+` new-tab button —
 /// or, while a real split replaces the single strip, every leaf's own tabs and
-/// its per-leaf `+`; the five tool-stripe buttons (left stripe
+/// its per-leaf `+`; the tool-stripe buttons (left stripe
 /// top→bottom→corner, then right stripe); and finally the status-bar chips
 /// when rendered. The ring deliberately excludes the terminal, the dock panels
 /// (they keep their own focus owner), dialogs (they own Tab/Shift+Tab locally)
@@ -771,6 +771,9 @@ pub enum PanelStop {
     QuickCommandRowDelete(String),
     QuickCommandRowUp(String),
     QuickCommandRowDown(String),
+    /// One Host-rendered plugin pane's Refresh button, addressed by the full
+    /// pane id (`plugin:<plugin>:<panel>`).
+    PluginPaneRefresh(String),
 }
 
 impl PanelStop {
@@ -797,6 +800,7 @@ impl PanelStop {
             | PanelStop::QuickCommandRowUp(_)
             | PanelStop::QuickCommandRowDown(_) => DockPanel::QuickCommands,
             PanelStop::Hide(panel) => *panel,
+            PanelStop::PluginPaneRefresh(_) => DockPanel::Plugins,
             _ => DockPanel::Sessions,
         }
     }
@@ -890,6 +894,18 @@ pub fn panel_stops(panel: DockPanel, state: &ShellState) -> Vec<PanelStop> {
                     }
                 }
             }
+            stops
+        }
+        DockPanel::Plugins => {
+            let mut stops = vec![PanelStop::Hide(panel)];
+            stops.extend(
+                state
+                    .plugin_ui
+                    .panes
+                    .iter()
+                    .filter(|pane| !pane.busy)
+                    .map(|pane| PanelStop::PluginPaneRefresh(pane.id.clone())),
+            );
             stops
         }
         _ => Vec::new(),
@@ -1566,7 +1582,7 @@ mod tests {
     fn chrome_stops_follow_the_rendered_visual_order() {
         // Default (no tabs, stripes visible): six menu titles, all five
         // connection-toolbar buttons (disabled ones remain focusable), the
-        // new-tab button, then the five stripe buttons in left→right order.
+        // new-tab button, then the stripe buttons in left→right order.
         let state = ShellState::default();
         let stops = chrome_stops(&state);
         assert_eq!(
@@ -1579,15 +1595,17 @@ mod tests {
             &ConnectionToolbarAction::ALL.map(ChromeStop::Toolbar)
         );
         assert_eq!(stops[11], ChromeStop::NewTab);
-        assert_eq!(stops.len(), 17);
+        assert_eq!(stops.len(), 18);
         let stripe_stops: Vec<ChromeStop> = stops[12..].to_vec();
-        // Left stripe: Sessions (LeftTop) then the SFTP corner (BottomLeft);
+        // Left stripe: Sessions (LeftTop), Plugins (LeftBottom), then the SFTP
+        // corner (BottomLeft);
         // right stripe: Tunnels (RightTop), Quick Commands (RightBottom), then
         // the Transfers corner (BottomRight).
         assert_eq!(
             stripe_stops,
             vec![
                 ChromeStop::Stripe(DockPanel::Sessions),
+                ChromeStop::Stripe(DockPanel::Plugins),
                 ChromeStop::Stripe(DockPanel::Sftp),
                 ChromeStop::Stripe(DockPanel::Tunnels),
                 ChromeStop::Stripe(DockPanel::QuickCommands),
@@ -1608,7 +1626,7 @@ mod tests {
         assert_eq!(with_tabs[11], ChromeStop::Tab { id: "tab-a".into() });
         assert_eq!(with_tabs[12], ChromeStop::Tab { id: "tab-b".into() });
         assert_eq!(with_tabs[13], ChromeStop::NewTab);
-        assert_eq!(with_tabs.len(), 19);
+        assert_eq!(with_tabs.len(), 20);
     }
 
     #[test]
@@ -1630,7 +1648,7 @@ mod tests {
         split_state.split.active = true;
         split_state.split.leaves = vec![Default::default(), Default::default()];
         let stops = chrome_stops(&split_state);
-        assert_eq!(stops.len(), 6 + 5 + 2 + 5);
+        assert_eq!(stops.len(), 6 + 5 + 2 + 6);
         assert!(stops
             .iter()
             .all(|stop| !matches!(stop, ChromeStop::Tab { .. } | ChromeStop::NewTab)));
@@ -1720,10 +1738,10 @@ mod tests {
     fn chrome_stops_cover_every_split_leaf_tab_strip_and_its_new_tab_button() {
         let stops = chrome_stops(&split_state_with_leaf_tabs());
         // Six titles, five connection-toolbar buttons, then leaf 11: tab-a,
-        // tab-b, +; leaf 22: tab-c, +; then the five stripe buttons in visual
+        // tab-b, +; leaf 22: tab-c, +; then the stripe buttons in visual
         // order.
         assert_eq!(
-            &stops[11..18],
+            &stops[11..19],
             &[
                 ChromeStop::SplitTab {
                     pane_id: 11,
@@ -1740,10 +1758,11 @@ mod tests {
                 },
                 ChromeStop::SplitNewTab { pane_id: 22 },
                 ChromeStop::Stripe(DockPanel::Sessions),
+                ChromeStop::Stripe(DockPanel::Plugins),
                 ChromeStop::Stripe(DockPanel::Sftp),
             ]
         );
-        assert_eq!(stops.len(), 6 + 5 + 5 + 5);
+        assert_eq!(stops.len(), 6 + 5 + 5 + 6);
         // All split tab stops share the TabStrip region: arrows/Tab rove
         // across every leaf's strip in visual order and Home/End hit the ends.
         let first = ChromeStop::SplitTab {
@@ -1913,7 +1932,7 @@ mod tests {
         assert_eq!(current, ChromeStop::Tab { id: "tab-a".into() });
         current = chrome_step_in_region(&stops, &current, -1).unwrap();
         assert_eq!(current, ChromeStop::NewTab);
-        // Stripe roving stays inside the five stripe buttons and wraps.
+        // Stripe roving stays inside the stripe buttons and wraps.
         let mut current = ChromeStop::Stripe(DockPanel::Transfers);
         current = chrome_step_in_region(&stops, &current, 1).unwrap();
         assert_eq!(current, ChromeStop::Stripe(DockPanel::Sessions));

@@ -251,7 +251,7 @@ impl AppRuntime {
 
     /// Binds a protocol runtime to `reuse_tab_id` when given, otherwise creates
     /// the routed target page (reusable focused tab or a fresh new page).
-    fn start_protocol_on_target(
+    pub(crate) fn start_protocol_on_target(
         &mut self,
         runtime: SessionRuntime,
         reuse_tab_id: Option<String>,
@@ -274,7 +274,7 @@ impl AppRuntime {
     /// local shell / old runtime, keeping the old grid) and submits the
     /// background transport job. The connection result always lands in this
     /// tab, whatever the focused tab is when it arrives.
-    fn start_protocol_runtime(
+    pub(crate) fn start_protocol_runtime(
         &mut self,
         mut runtime: SessionRuntime,
         tab_id: String,
@@ -702,6 +702,31 @@ impl AppRuntime {
                 SessionType::Telnet => {}
             }
         }
+        if let RetainedRemoteTargetKind::Provider {
+            plugin_id,
+            protocol,
+            ..
+        } = &target.kind
+        {
+            if let Err(message) = self.plugin_provider_check(plugin_id) {
+                self.set_status_kind(
+                    "session-reconnect-target-invalid",
+                    format!("Plugin session cannot reconnect: {message}"),
+                    plugin_id.clone(),
+                    String::new(),
+                );
+                return Ok(self.projection());
+            }
+            if !yshell_plugin_wire::is_session_protocol(protocol) {
+                self.set_status_kind(
+                    "session-reconnect-target-invalid",
+                    format!("Plugin session cannot reconnect: unsupported protocol `{protocol}`"),
+                    plugin_id.clone(),
+                    String::new(),
+                );
+                return Ok(self.projection());
+            }
+        }
         let (dest_tab, created_new_page) = if self.tab_reusable_for_new_session(tab_id) {
             (tab_id.to_owned(), false)
         } else {
@@ -857,6 +882,19 @@ impl AppRuntime {
                 );
                 self.start_protocol_on_target(runtime, Some(dest_tab), true)
             }
+            RetainedRemoteTargetKind::Provider {
+                plugin_id,
+                protocol,
+                selection,
+                display_title,
+            } => self.reconnect_provider_target(
+                plugin_id,
+                protocol,
+                selection,
+                display_title,
+                &dest_tab,
+                encoding,
+            ),
         }
     }
 

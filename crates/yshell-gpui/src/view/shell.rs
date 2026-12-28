@@ -1625,6 +1625,12 @@ pub struct ShellView {
     /// keyboard focus, duplicate-submit guard). Visibility and the pending
     /// request stay Host-owned (`ShellState::mcp_consent_visible`).
     pub(crate) mcp_consent: mcp_control::McpConsentUi,
+    /// Host window id this view belongs to (the owner's id for a tool window).
+    /// Used for plugin prompt matching and `plugin_session_start`.
+    pub(crate) host_window_id: u64,
+    /// View-local plugin UI state: Settings → Plugins drafts/focus and the
+    /// prompt overlay's local input buffers/image cache.
+    pub(crate) plugin_ui: super::plugin_ui::PluginUiState,
 }
 
 impl EventEmitter<ShellAction> for ShellView {}
@@ -1843,6 +1849,8 @@ impl ShellView {
             window_close_dont_ask: false,
             window_close_quit_prompt: None,
             mcp_consent: mcp_control::McpConsentUi::default(),
+            host_window_id: 0,
+            plugin_ui: super::plugin_ui::PluginUiState::default(),
         };
         // Mirror the Host-projected `[ui] reduce_motion` preference into GPUI
         // so the same value also governs built-in GPUI animations.
@@ -1869,6 +1877,9 @@ impl ShellView {
         // is visible a plain Ctrl+Q must not quit the app before the user has
         // resolved the pending control request.
         if self.state.mcp_consent_visible {
+            return true;
+        }
+        if self.plugin_prompt_active() {
             return true;
         }
         let local = super::tool_window::LocalPromptFlags {
@@ -1930,6 +1941,7 @@ impl ShellView {
             && !self.confirm_prompt_active()
             && !self.about_active()
             && !self.state.mcp_consent_visible
+            && !self.plugin_prompt_active()
     }
 
     /// `Ctrl+Alt+]` escape-to-local-shell may only fire from the main window's
@@ -2227,6 +2239,7 @@ impl ShellView {
         // popup/prompt the same way the other Host-driven modals do.
         let sftp_dialog_visible = state.sftp.subdialog_visible();
         self.state = state;
+        self.sync_plugin_prompt_state();
         // Serial advanced strip: focus only survives while the strip and its
         // HEX block are shown; leaving serial entirely drops the local draft.
         // The draft/focus belongs to one tab id: switching the active tab or
@@ -2622,6 +2635,7 @@ impl ShellView {
             // takes platform text input away from the terminal behind it.
             self.text_prompt_active()
                 || self.state.mcp_consent_visible
+                || self.plugin_prompt_active()
                 || self.confirm_prompt_active()
                 || self.surface_active(ToolWindowKind::SessionEditor)
                 || self.surface_active(ToolWindowKind::FolderEditor)
@@ -4194,6 +4208,7 @@ impl ShellView {
         // (Sessions/Tunnels) start their `panel_focus` traversal on entry.
         let dock_panels: Vec<DockPanel> = [
             DockPanel::Sessions,
+            DockPanel::Plugins,
             DockPanel::Tunnels,
             DockPanel::QuickCommands,
             DockPanel::Sftp,
@@ -4519,6 +4534,38 @@ impl ShellView {
                 window,
                 cx,
             ),
+            Stop::PluginPaneRefresh(pane_id) => {
+                if let Some((plugin_id, panel_id)) = self
+                    .state
+                    .plugin_ui
+                    .panes
+                    .iter()
+                    .find(|pane| pane.id == pane_id)
+                    .map(|pane| {
+                        let prefix = format!("plugin:{}:", pane.plugin_id);
+                        let panel_id = pane
+                            .id
+                            .strip_prefix(&prefix)
+                            .unwrap_or(pane.id.as_str())
+                            .to_owned();
+                        (pane.plugin_id.clone(), panel_id)
+                    })
+                {
+                    self.dispatch(
+                        ShellAction::HostUiCall {
+                            method: "plugin_panel_action",
+                            args: vec![
+                                HostArg::Str(plugin_id),
+                                HostArg::Str(panel_id),
+                                HostArg::Str("refresh".to_owned()),
+                                HostArg::Str("{}".to_owned()),
+                            ],
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
         }
         // Re-seat keyboard ownership after the dispatched intent (the projection
         // may still be in flight). A row that disappeared or a Host-disabled
@@ -4660,6 +4707,14 @@ impl ShellView {
         // chord; record it before any branch so releasing Alt afterwards never
         // arms the menu bar. (A bare Alt tap has no keydown and arms on release.)
         self.menu_bar.note_key_while_alt();
+        // Plugin prompt overlay is the topmost surface: while it is visible in
+        // this window it owns every keydown (Esc cancels, Enter submits, Tab
+        // moves fields/items/buttons, typing edits the focused field).
+        if self.plugin_prompt_active() {
+            self.handle_plugin_prompt_key(ev, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         // Host-driven MCP consent dialog: the highest-priority modal in every
         // main window. It owns every keydown (Esc rejects, Tab moves the safe
         // focus ring, Enter/Space only activate the focused control) and emits
@@ -6327,6 +6382,30 @@ impl EntityInputHandler for ShellView {
         // inline preedit first; the committed text then takes the existing
         // path exactly once (raw Host input / the tool field's key handler).
         let had_preedit = self.ime_preedit.clear();
+        // Plugin surfaces own committed platform text first (topmost prompt, or
+        // an in-shell Settings → Plugins field): route it through the same
+        // synthetic `ime-commit` keydown the regular key handler uses.
+        if self.plugin_prompt_active()
+            || (self.settings_dialog.open
+                && self.settings_dialog.tab == super::settings_dialog::SettingsTab::Plugins
+                && self.plugin_ui.setting_focus.is_some())
+        {
+            self.ime.set_accepts_text(false);
+            let committed = KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    modifiers: gpui::Modifiers::default(),
+                    key: "ime-commit".to_owned(),
+                    key_char: Some(text.to_owned()),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            };
+            self.on_key_down(&committed, window, cx);
+            if had_preedit {
+                cx.notify();
+            }
+            return;
+        }
         // Saved Sessions tree inline rename: IME commits / WM_CHAR append to
         // the local draft and never reach the terminal IME adapter or Host.
         if self.saved_rename_owns_text_input(window) {
@@ -6591,14 +6670,20 @@ impl Render for ShellView {
             // this native tool window too, above the tool surface it belongs to
             // (and never in the main window).
             self.sync_text_menu_fade(cx);
-            if self.text_menu.is_open() || self.text_menu.has_closing() {
+            let root = if self.text_menu.is_open() || self.text_menu.has_closing() {
                 let layer = self.text_menu_layer(
                     &theme,
                     viewport.width.as_f32(),
                     viewport.height.as_f32(),
                     cx,
                 );
-                return root.child(layer);
+                root.child(layer)
+            } else {
+                root
+            };
+            // Plugin prompt overlay: topmost in this tool window too.
+            if let Some(overlay) = self.plugin_prompt_overlay(&theme, cx) {
+                return root.child(overlay);
             }
             return root;
         }
@@ -6614,6 +6699,7 @@ impl Render for ShellView {
             || state.quick_connect.visible
             || self.close_tabs_confirm_active()
             || state.mcp_consent_visible
+            || self.plugin_prompt_active()
             || self.about_active()
             || self.popup.is_some()
             || self.surface_active(ToolWindowKind::Settings)
@@ -6643,6 +6729,7 @@ impl Render for ShellView {
         if !state.quick_connect.visible
             && !self.close_tabs_confirm_active()
             && !state.mcp_consent_visible
+            && !self.plugin_prompt_active()
             && !self.surface_active(ToolWindowKind::Settings)
             && !self.surface_active(ToolWindowKind::Auth)
             && !self.text_prompt_active()
@@ -7255,6 +7342,13 @@ impl Render for ShellView {
                 self.mcp_consent_submitting(),
                 cx,
             ));
+        }
+        // Plugin prompt overlay: the topmost surface in this window, above the
+        // MCP consent dialog and every other overlay. Visibility/ownership comes
+        // from the Host projection's `plugin_ui.active_prompt` (matched to this
+        // window's Host id).
+        if let Some(overlay) = self.plugin_prompt_overlay(&theme, cx) {
+            root = root.child(overlay);
         }
 
         // Saved Sessions tree inline rename: a capture-phase mouse-down
@@ -8113,6 +8207,7 @@ impl ShellView {
             DockPanel::Tunnels => "link",
             DockPanel::QuickCommands => "code",
             DockPanel::Transfers => "sync",
+            DockPanel::Plugins => "settings",
         }
     }
 
@@ -8416,6 +8511,7 @@ impl ShellView {
                     .estimated_panel_width(DockPanel::Transfers, viewport_width);
                 self.transfers_body(theme, width, cx)
             }
+            DockPanel::Plugins => self.plugin_panes_body(theme, cx),
         };
 
         let root = div()

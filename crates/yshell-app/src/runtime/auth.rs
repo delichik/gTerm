@@ -135,6 +135,24 @@ impl AppRuntime {
                 refs.push(secret_key.to_owned());
             }
         }
+        // Plugin settings store secret references as ordinary string values
+        // (`plugin:<id>:<setting>`); include them so master-password changes and
+        // resets never miss plugin-owned secrets.
+        let plugin_store = yshell_config::PluginStore::new(&self.config_dir);
+        if let Ok(ids) = plugin_store.list_settings_ids() {
+            for id in ids {
+                let Ok(settings) = plugin_store.load_settings(&id) else {
+                    continue;
+                };
+                for value in settings.values.values() {
+                    if let toml::Value::String(text) = value {
+                        if text.starts_with("plugin:") {
+                            refs.push(text.clone());
+                        }
+                    }
+                }
+            }
+        }
         refs.sort();
         refs.dedup();
         refs

@@ -46,6 +46,15 @@ pub enum SessionSource {
     /// 任何误入 SSH 路径的连接都会在配置校验阶段失败，而不是连到错误目标。
     #[allow(dead_code)]
     Local,
+    /// Session provided by an installed plugin (`session.provider`). The
+    /// connection details came from `session.resolve` and are only kept in this
+    /// runtime's config, never persisted to a `SessionProfile`.
+    Provider {
+        plugin_id: String,
+        protocol: String,
+        selection: String,
+        display_title: String,
+    },
 }
 
 /// Transport backing a runtime session. Remote terminal transports all share
@@ -108,6 +117,13 @@ pub enum RetainedRemoteTargetKind {
     },
     /// Manually created serial target.
     Serial { profile: SerialProfile },
+    /// Plugin-provided session: reconnect asks the plugin to resolve again.
+    Provider {
+        plugin_id: String,
+        protocol: String,
+        selection: String,
+        display_title: String,
+    },
 }
 
 /// Last remote connection attempt remembered by a tab. Title, encoding and
@@ -156,6 +172,7 @@ impl RetainedRemoteTarget {
             RetainedRemoteTargetKind::SavedSession { profile_id } => profile_id.clone(),
             RetainedRemoteTargetKind::Telnet { host, port, .. } => format!("{host}:{port}"),
             RetainedRemoteTargetKind::Serial { profile } => serial_target_label(profile),
+            RetainedRemoteTargetKind::Provider { display_title, .. } => display_title.clone(),
         }
     }
 }
@@ -409,6 +426,9 @@ pub struct SessionRuntime {
     /// is reported disconnected so the tab's shell-closed path runs even if a
     /// custom session still claims to be connected. Cleared on reattach.
     shell_poll_failure: Option<String>,
+    /// Plugin proxy lease for the live SSH connection (`proxy.provider`).
+    /// Released on disconnect/reconnect; also closed by its own `Drop`.
+    pub(crate) plugin_proxy_lease: Option<crate::connect_jobs::PluginProxyLease>,
     pub state: SessionState,
     session_logger: Option<SessionLogger>,
     /// Format of the currently open `session_logger` (kept Host-side because the
@@ -520,6 +540,7 @@ impl SessionRuntime {
             terminal_grid: TerminalGrid::new(120, 32),
             shell_session: None,
             shell_poll_failure: None,
+            plugin_proxy_lease: None,
             state: SessionState::Connecting,
             session_logger: None,
             session_log_format: TranscriptFormat::Sanitized,
@@ -605,6 +626,7 @@ impl SessionRuntime {
             terminal_grid: TerminalGrid::new(120, 32),
             shell_session: None,
             shell_poll_failure: None,
+            plugin_proxy_lease: None,
             state: SessionState::Idle,
             session_logger: None,
             session_log_format: TranscriptFormat::Sanitized,
@@ -682,6 +704,7 @@ impl SessionRuntime {
             terminal_grid: TerminalGrid::new(120, 32),
             shell_session: None,
             shell_poll_failure: None,
+            plugin_proxy_lease: None,
             state: SessionState::Connected,
             session_logger: None,
             session_log_format: TranscriptFormat::Sanitized,
@@ -763,6 +786,7 @@ impl SessionRuntime {
             terminal_grid: TerminalGrid::new(120, 32),
             shell_session: None,
             shell_poll_failure: None,
+            plugin_proxy_lease: None,
             state: SessionState::Idle,
             session_logger: None,
             session_log_format: TranscriptFormat::Sanitized,
@@ -837,6 +861,7 @@ impl SessionRuntime {
             terminal_grid: TerminalGrid::new(120, 32),
             shell_session: None,
             shell_poll_failure: None,
+            plugin_proxy_lease: None,
             state: SessionState::Idle,
             session_logger: None,
             session_log_format: TranscriptFormat::Sanitized,
@@ -905,6 +930,7 @@ impl SessionRuntime {
             terminal_grid: TerminalGrid::new(120, 32),
             shell_session: None,
             shell_poll_failure: None,
+            plugin_proxy_lease: None,
             state: SessionState::Idle,
             session_logger: None,
             session_log_format: TranscriptFormat::Sanitized,
@@ -939,6 +965,124 @@ impl SessionRuntime {
             serial_newline_suppress_lf: false,
         };
         runtime.log_runtime_event("Draft session created. Waiting for connection details.");
+        runtime
+    }
+
+    /// Builds an SSH runtime whose connection config was resolved by a plugin
+    /// (`session.provider`). Host-owned defaults (strict host-key policy, empty
+    /// known_hosts/proxy/tunnels, default algorithms) are filled by the Host
+    /// connection path; the plugin only supplied host/port/username/password.
+    pub fn from_provider_ssh(
+        _ordinal: usize,
+        display_name: String,
+        source: SessionSource,
+        ssh_config: SshConnectionConfig,
+        encoding: Encoding,
+    ) -> Self {
+        let display_title = match &source {
+            SessionSource::Provider { display_title, .. } => display_title.clone(),
+            _ => display_name.clone(),
+        };
+        let runtime = Self {
+            session_id: SessionId::new(yshell_config::generate_opaque_id("session")),
+            tab_id: TabId::new(yshell_config::generate_opaque_id("tab")),
+            display_name,
+            source,
+            view_mode: SessionViewMode::Terminal,
+            transport_kind: TransportKind::Ssh,
+            encoding,
+            codec: Some(SessionCodec::new(encoding)),
+            telnet_config: None,
+            serial_config: None,
+            ever_connected: false,
+            remote_target_label: display_title,
+            ssh_config,
+            transport: None,
+            terminal_parser: TerminalParser::new(),
+            terminal_grid: TerminalGrid::new(120, 32),
+            shell_session: None,
+            shell_poll_failure: None,
+            plugin_proxy_lease: None,
+            state: SessionState::Idle,
+            session_logger: None,
+            session_log_format: TranscriptFormat::Sanitized,
+            transfer_logger: None,
+            logging_notice: None,
+            manual_logging: None,
+            auto_logging_suppressed: false,
+            last_logging_path: None,
+            terminal_limits: (DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_MAX_CELLS),
+            viewport_offset: 0,
+            selection: None,
+            selection_anchor: None,
+            selection_drag_moved: false,
+            frame_id: 0,
+            carried_terminal_screen: false,
+            connection_notice_connecting_shown: false,
+            connection_notice_established_shown: false,
+            connection_notice_established_pending: false,
+            appearance: TerminalAppearance::default(),
+            connection_stage: String::new(),
+            connection_error: String::new(),
+            connection_in_flight: false,
+            pty_force_resync: false,
+            mcp_output_watermark: None,
+            wrap_wide_lines: false,
+            last_input_activity: None,
+            last_output_activity: None,
+            serial_hex_display: false,
+            serial_hex_send_newline: SerialNewline::Cr,
+            serial_hex_log: VecDeque::new(),
+            serial_advanced_error: String::new(),
+            serial_newline_suppress_lf: false,
+        };
+        runtime.log_runtime_event("Plugin-provided SSH target loaded into the runtime session.");
+        runtime
+    }
+
+    /// Builds a Telnet runtime for a plugin-provided session.
+    pub fn from_provider_telnet(
+        ordinal: usize,
+        display_name: String,
+        host: String,
+        port: u16,
+        local_echo: TelnetLocalEcho,
+        encoding: Encoding,
+        source: SessionSource,
+    ) -> Self {
+        let display_title = match &source {
+            SessionSource::Provider { display_title, .. } => display_title.clone(),
+            _ => display_name.clone(),
+        };
+        let mut runtime = Self::from_telnet(
+            ordinal,
+            display_name,
+            host,
+            port,
+            local_echo,
+            encoding,
+            source,
+        );
+        runtime.remote_target_label = display_title;
+        runtime.log_runtime_event("Plugin-provided Telnet target loaded into the runtime session.");
+        runtime
+    }
+
+    /// Builds a serial runtime for a plugin-provided session.
+    pub fn from_provider_serial(
+        ordinal: usize,
+        display_name: String,
+        profile: SerialProfile,
+        encoding: Encoding,
+        source: SessionSource,
+    ) -> Self {
+        let display_title = match &source {
+            SessionSource::Provider { display_title, .. } => display_title.clone(),
+            _ => display_name.clone(),
+        };
+        let mut runtime = Self::from_serial(ordinal, display_name, profile, encoding, source);
+        runtime.remote_target_label = display_title;
+        runtime.log_runtime_event("Plugin-provided serial target loaded into the runtime session.");
         runtime
     }
 
@@ -1845,6 +1989,7 @@ impl SessionRuntime {
             },
             SessionSource::Draft => "draft",
             SessionSource::Local => "local",
+            SessionSource::Provider { .. } => "provider",
         };
         format!("{} [{}] {}", self.display_name, self.state_label(), source)
     }
@@ -2452,6 +2597,15 @@ impl SessionRuntime {
         }
         self.terminal_grid.set_reported_cwd(None);
         Ok(())
+    }
+
+    /// Releases the plugin proxy for the current connection attempt/session.
+    /// Idempotent; safe from the Host main loop because the close RPC runs on
+    /// a background thread.
+    pub fn release_plugin_proxy(&mut self) {
+        if let Some(lease) = self.plugin_proxy_lease.take() {
+            lease.close();
+        }
     }
 
     pub fn record_transfer(
