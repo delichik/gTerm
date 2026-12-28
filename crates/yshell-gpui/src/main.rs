@@ -75,8 +75,8 @@ use yshell_gpui_wire::ShellProjection;
 use host_worker::{CloseWindowAction, HostCommand, HostEvent, HostWorker};
 use terminal_frame::{state_from_projection, terminal_input_state, TerminalPainter};
 use terminal_input::{
-    claims_keydown, map_key, paste_ui_call, wheel_step_from_delta, GpuiKey, TerminalInputAction,
-    TerminalInputState,
+    claims_keydown, map_key, paste_ui_call, GpuiKey, TerminalInputAction, TerminalInputState,
+    WheelDelta, WheelScroll,
 };
 use terminal_pointer::TerminalPointerCommand;
 use view::sessions_manager::{folder_ids_of, locate_created_folder};
@@ -769,8 +769,15 @@ fn build_main_window(
     view.update(cx, |this, cx| this.observe_appearance(window, cx));
     let handle = window.window_handle();
 
+    // Seed the painters with the window's current DPI before the first frame.
+    // The periodic sync below keeps it current, but wheel pixel deltas can
+    // arrive before that sync; without this initial scale the logical cell
+    // height would be wrong on high-DPI displays until the next tick.
+    let initial_scale = window.scale_factor();
     let mut painter = TerminalPainter::new();
+    painter.set_scale(initial_scale);
     let mut secondary_painter = TerminalPainter::new();
+    secondary_painter.set_scale(initial_scale);
     let mut initial_primary_slot = TerminalSlot::Empty;
     let mut initial_secondary_slot = TerminalSlot::Empty;
     // Stage F (Q7): rebuild one painter + slot per split leaf from the cached
@@ -783,6 +790,7 @@ fn build_main_window(
             continue;
         };
         let mut leaf_painter = TerminalPainter::new();
+        leaf_painter.set_scale(initial_scale);
         if leaf_painter.update_snapshot(&snapshot) {
             initial_leaf_slots.insert(pane_id, terminal_slot(&leaf_painter));
         }
@@ -833,12 +841,11 @@ fn build_main_window(
         });
     }
 
-    // Slint-compatible smooth wheel queue for this window. Shared by the
-    // scroll handler (enqueue / 16 ms drain), the key handler (a terminal key
-    // press cancels pending momentum) and the pointer handler (scrollbar
-    // drag/track jumps cancel it too).
-    let wheel_queue = Rc::new(RefCell::new(terminal_input::WheelScroll::new()));
-    let wheel_timer_running = Rc::new(Cell::new(false));
+    // Fractional wheel-line carry for this window. Every wheel event that
+    // completes whole lines sends that batch to the Host in one call; a
+    // terminal key press or scrollbar drag/track jump drops any leftover
+    // sub-line carry.
+    let wheel_carry = Rc::new(RefCell::new(WheelScroll::new()));
 
     // Terminal keyboard input: raw keys -> Host VT encoder (same mapping as the
     // single-window shell; focus is synced before any Host call).
@@ -846,7 +853,7 @@ fn build_main_window(
         let worker_for_keys = worker.clone();
         let input_state_for_keys = input_state.clone();
         let shared_for_keys = shared.clone();
-        let wheel_for_keys = wheel_queue.clone();
+        let wheel_for_keys = wheel_carry.clone();
         view.update(cx, |this, _cx| {
             this.set_key_handler(Rc::new(move |ev, _window, cx| {
                 let keystroke = &ev.keystroke;
@@ -880,8 +887,8 @@ fn build_main_window(
                 if claims_keydown(&input, &key) {
                     cx.stop_propagation();
                 }
-                // Any terminal key press drops pending smooth-scroll momentum
-                // (Slint clears `pending-scroll-lines` on keydown).
+                // Any terminal key press drops leftover fractional wheel carry
+                // so a reversed scroll starts immediately.
                 if input.focused {
                     wheel_for_keys.borrow_mut().cancel();
                 }
@@ -923,75 +930,49 @@ fn build_main_window(
         });
     }
 
-    // Wheel scroll: Slint-compatible smooth scrolling. GPUI's y delta is
-    // already notch-scaled; the terminal contract only looks at its sign and
-    // scrolls +3 lines (wheel up / into scrollback) or -3 lines (wheel down)
-    // through `wheel_step_from_delta`. With `[ui] reduce_motion` off, lines are
-    // queued in `WheelScroll` and drained by a 16 ms foreground timer (1/2/4+
-    // line steps, direction reversal replaces momentum, pending clamped to
-    // ±120 — the terminal_view.slint behaviour); with reduce motion on, the
-    // full ±3 lines are sent immediately. Any terminal key press or scrollbar
-    // drag/track jump cancels the pending momentum.
+    // Wheel scroll: one Host call per wheel event. On Windows GPUI delivers a
+    // mouse wheel notch as `ScrollDelta::Lines(y)` already scaled by the OS
+    // wheel setting (default 3), so `y` is the line delta directly and is
+    // never multiplied by 3 again. Precision-touchpad `ScrollDelta::Pixels` is
+    // divided by the active terminal's logical cell height so panning moves
+    // the view by the distance the content moved. `WheelScroll` keeps only
+    // the sub-line remainder; the resulting whole line delta is sent
+    // immediately as one `scroll_active_terminal_fast` call (positive = wheel
+    // up / into scrollback, the Host direction). There is no smoothing timer
+    // or momentum queue, so nothing animates and `[ui] reduce_motion` needs no
+    // special wheel branch. Host-side scroll clamping still owns both bounds.
     {
         let worker_for_scroll = worker.clone();
         let shared_for_scroll = shared.clone();
-        let wheel_for_scroll = wheel_queue.clone();
-        let wheel_timer_for_scroll = wheel_timer_running.clone();
-        let view_for_scroll = view.clone();
+        let wheel_for_scroll = wheel_carry.clone();
         view.update(cx, |this, _cx| {
-            this.set_scroll_handler(Rc::new(move |ev, _window, cx| {
-                let delta_y = match ev.delta {
-                    ScrollDelta::Lines(point) => point.y,
-                    ScrollDelta::Pixels(point) => point.y.as_f32(),
+            this.set_scroll_handler(Rc::new(move |ev, _window, _cx| {
+                let delta = match ev.delta {
+                    ScrollDelta::Lines(point) => WheelDelta::Lines(point.y),
+                    ScrollDelta::Pixels(point) => WheelDelta::Pixels(point.y.as_f32()),
                 };
-                let step = wheel_step_from_delta(delta_y);
-                if step == 0 {
+                // One terminal row is one rendered cell height. The painter
+                // measures cells in physical pixels; GPUI's pixel wheel delta
+                // is logical, so divide by the scale factor.
+                let line_height = shared_for_scroll
+                    .borrow()
+                    .main_windows
+                    .get(&host_id)
+                    .map_or(terminal_input::WHEEL_PIXELS_PER_LINE, |main_window| {
+                        let (_, cell_height) = main_window.painter.cell_size();
+                        cell_height as f32 / main_window.painter.scale()
+                    });
+                let lines = wheel_for_scroll
+                    .borrow_mut()
+                    .take_lines(delta, line_height);
+                if lines == 0 {
                     return;
                 }
-                let reduce_motion = view_for_scroll.read(cx).state().settings.reduce_motion;
-                let immediate = wheel_for_scroll.borrow_mut().enqueue(step, reduce_motion);
-                if immediate != 0 {
-                    focus_host_window(host_id, &worker_for_scroll, &shared_for_scroll);
-                    if let Some((method, args)) =
-                        (TerminalInputAction::Scroll { lines: immediate }).to_ui_call()
-                    {
-                        send_ui_call(&worker_for_scroll, method, args);
-                    }
-                    return;
+                focus_host_window(host_id, &worker_for_scroll, &shared_for_scroll);
+                if let Some((method, args)) = (TerminalInputAction::Scroll { lines }).to_ui_call()
+                {
+                    send_ui_call(&worker_for_scroll, method, args);
                 }
-                // Start one 16 ms drain task; re-entrant wheel events just
-                // accumulate in the shared queue.
-                if wheel_timer_for_scroll.replace(true) {
-                    return;
-                }
-                let worker = worker_for_scroll.clone();
-                let shared = shared_for_scroll.clone();
-                let queue = wheel_for_scroll.clone();
-                let running = wheel_timer_for_scroll.clone();
-                cx.spawn(async move |cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(16))
-                            .await;
-                        let step = queue.borrow_mut().take_step();
-                        if step == 0 {
-                            running.set(false);
-                            // Defensive: an enqueue that raced with the final
-                            // step clears the flag and starts its own timer.
-                            if queue.borrow().pending() != 0 && !running.replace(true) {
-                                continue;
-                            }
-                            break;
-                        }
-                        focus_host_window(host_id, &worker, &shared);
-                        if let Some((method, args)) =
-                            (TerminalInputAction::Scroll { lines: step }).to_ui_call()
-                        {
-                            send_ui_call(&worker, method, args);
-                        }
-                    }
-                })
-                .detach();
             }));
         });
     }
@@ -1002,7 +983,7 @@ fn build_main_window(
     {
         let worker_for_pointer = worker.clone();
         let shared_for_pointer = shared.clone();
-        let wheel_for_pointer = wheel_queue.clone();
+        let wheel_for_pointer = wheel_carry.clone();
         view.update(cx, |this, _cx| {
             this.set_pointer_handler(Rc::new(move |command| {
                 focus_host_window(host_id, &worker_for_pointer, &shared_for_pointer);
@@ -1031,8 +1012,7 @@ fn build_main_window(
                     ),
                     // Scrollbar drag / track click: make `line` the absolute
                     // viewport top line (0 = oldest scrollback line). Drop any
-                    // pending smooth-scroll momentum first (Slint cancels it on
-                    // scrollbar drag).
+                    // fractional wheel carry first.
                     TerminalPointerCommand::ScrollToLine { line, pane_id } => {
                         wheel_for_pointer.borrow_mut().cancel();
                         match pane_id {

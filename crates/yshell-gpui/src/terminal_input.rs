@@ -27,9 +27,11 @@
 //!   remote router forwards those chords as modified CSI keys. Both behaviours
 //!   are reachable via [`TerminalInputAction`] and the choice is the caller's
 //!   (`TerminalInputState::scrollback_shortcuts`).
-//! * Remote wheel: Slint `terminal_view.slint` enqueues +3 lines for wheel up
-//!   (`delta-y > 0`) and -3 for wheel down, smooths them over 16 ms ticks
-//!   unless reduce-motion is on, and calls `scroll_active_terminal_fast`.
+//! * Remote wheel: GPUI turns a wheel event into whole terminal lines and
+//!   calls `scroll_active_terminal_fast` once per event with the full batch
+//!   (`WheelScroll::take_lines`, see item 4). Positive is wheel up / into
+//!   scrollback. There is no 16 ms smoothing queue between the event and the
+//!   Host call.
 //! * Local window shortcuts (F5/F11/Ctrl+N/Ctrl+O/...) are dispatched by the
 //!   Slint window BEFORE the terminal; `remote_shell.rs` has no equivalent
 //!   global shortcut table yet. Those are application actions, not terminal
@@ -75,14 +77,16 @@
 //!    [`map_key`]) and is forwarded as text. No preedit is invented here.
 //! 3. **Meta/Win.** `encode_key` ignores `meta`. It is passed through for
 //!    completeness; the existing global shortcut table ignores Alt/Meta.
-//! 4. **Wheel delta units.** `terminal_view.slint` maps every wheel event
-//!    with a non-zero `delta-y` to +3 (up) or -3 (down) lines, ignoring the
-//!    magnitude. GPUI's Windows backend delivers a mouse notch as
+//! 4. **Wheel delta units.** GPUI's Windows backend delivers a mouse notch as
 //!    `ScrollDelta::Lines(y)` where `y` is already `wheel_scroll_lines`
-//!    (Windows default 3), so multiplying that by 3 again (the current main.rs
-//!    wiring) scrolls 9 lines per notch. [`wheel_step_from_delta`] mirrors
-//!    Slint's sign-only 3-line step for both `Lines` and `Pixels`; genuinely
-//!    pixel-precision scaling remains a UI/product decision, not invented here.
+//!    (Windows default 3), so `y` is used as the line delta directly and is
+//!    never multiplied by 3 again (that would scroll 9 lines per notch).
+//!    `ScrollDelta::Pixels` (precision touchpads / touch) is divided by the
+//!    active terminal's logical cell height, with
+//!    [`WHEEL_PIXELS_PER_LINE`] as the fallback when no height is available.
+//!    [`WheelScroll::take_lines`] carries fractional rows into the next event
+//!    and returns the whole lines to send immediately; there is no 16 ms
+//!    smoothing queue or per-line Host round trip.
 //! 5. **Shift+PageUp/PageDown/Home/End remote vs local.** See above; default
 //!    state forwards them like the remote router, caller may enable local
 //!    scrollback semantics.
@@ -806,136 +810,91 @@ fn special_key_code(named: &str) -> Option<&'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// Wheel scroll queue (port of Slint terminal_view.slint smooth scrolling)
+// Wheel scroll: platform delta -> whole terminal lines
 // ---------------------------------------------------------------------------
 
-/// Line delta per wheel notch used by the Slint terminal view: wheel up
-/// (`delta_y > 0`) scrolls +3 lines into scrollback; wheel down is -3.
-pub const WHEEL_LINES_PER_NOTCH: i32 = 3;
+/// Fallback height of one terminal row in logical pixels, used only when the
+/// caller cannot measure the active terminal's cell height. Windows mouse
+/// wheels arrive as `ScrollDelta::Lines` and never need this; it exists for
+/// pixel-precision touchpads / touch panning.
+pub const WHEEL_PIXELS_PER_LINE: f32 = 20.0;
 
-/// Convert a GPUI wheel delta's y component into the line delta the Slint
-/// terminal view produces: `+3` for any upward event, `-3` for any downward
-/// event, `0` for no movement (or NaN).
+/// Vertical wheel travel in the units GPUI reports it: text lines
+/// (`ScrollDelta::Lines`, already multiplied by the OS wheel setting) or
+/// logical pixels (`ScrollDelta::Pixels`, precision touchpads / touch).
 ///
-/// Pass `point.y` from `ScrollDelta::Lines` or `ScrollDelta::Pixels` directly.
-/// `terminal_view.slint` only looks at the sign (`event.delta-y > 0 ? 3 : -3`),
-/// so the magnitude is deliberately not scaled: GPUI on Windows already
-/// multiplies a notch by `wheel_scroll_lines` (default 3), and multiplying by
-/// [`WHEEL_LINES_PER_NOTCH`] again would send 9 lines per notch. The result is
-/// the `delta` argument for [`WheelScroll::enqueue`].
-#[must_use]
-pub fn wheel_step_from_delta(delta_y: f32) -> i32 {
-    if delta_y == 0.0 || delta_y.is_nan() {
-        0
-    } else if delta_y > 0.0 {
-        WHEEL_LINES_PER_NOTCH
-    } else {
-        -WHEEL_LINES_PER_NOTCH
-    }
+/// Positive is wheel up / into scrollback, matching the Host
+/// `scroll_active_terminal_fast` direction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WheelDelta {
+    Lines(f32),
+    Pixels(f32),
 }
 
-/// Smooth wheel queue equivalent to `TerminalView`'s
-/// `pending-scroll-lines` + 16 ms timer.
+/// Turns platform wheel deltas into whole terminal lines without any Host
+/// round trip between those lines.
 ///
-/// Feed line deltas with [`WheelScroll::enqueue`]; it returns the lines to
-/// send right now (0 unless reduce-motion is on). While `pending()` is
-/// non-zero the caller should run a 16 ms timer and send
-/// [`WheelScroll::take_step`] each tick. Whenever any terminal key is pressed
-/// or the user jumps to bottom, call [`WheelScroll::cancel`] (Slint clears
-/// `pending-scroll-lines = 0` on keydown / bottom pill / drag).
-///
-/// Not connected in the current GPUI main yet: it sends
-/// [`wheel_step_from_delta`]'s ±3 lines immediately (the reduce-motion
-/// behaviour). Retained for the 16 ms smooth-scroll timer wiring; covered by
-/// tests here.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// One `ScrollDelta::Lines(3.0)` notch sends exactly 3 lines in a single
+/// `TerminalInputAction::Scroll` call. `Pixels` is divided by the active
+/// terminal's logical cell height so a touchpad pan moves the view by the
+/// distance the content actually moved. Fractional rows are carried into the
+/// next event; no smoothing timer or momentum queue sits between the wheel
+/// event and the Host call.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct WheelScroll {
-    pending: i32,
+    /// Sub-line travel not yet emitted, in lines, in the direction it arrived.
+    carry: f64,
 }
 
-#[allow(dead_code)]
 impl WheelScroll {
-    /// New empty queue.
+    /// New accumulator with no fractional carry.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Remaining queued lines (positive = up/back into scrollback).
-    #[must_use]
-    pub fn pending(&self) -> i32 {
-        self.pending
-    }
-
-    /// Drop queued momentum (key pressed, jump to bottom, scrollbar drag).
+    /// Drop fractional carry (terminal key pressed, scrollbar jump).
     pub fn cancel(&mut self) {
-        self.pending = 0;
+        self.carry = 0.0;
     }
 
-    /// Enqueue a wheel line delta (caller maps GPUI wheel notches to
-    /// `notches * WHEEL_LINES_PER_NOTCH`; positive = wheel up).
+    /// Convert one wheel delta into whole lines to send immediately in one
+    /// Host call. `line_height` is the active terminal's logical cell height
+    /// in pixels; non-finite or non-positive values fall back to
+    /// [`WHEEL_PIXELS_PER_LINE`].
     ///
-    /// Returns lines to send immediately only when `reduce_motion` is true
-    /// (Slint forwards the raw caller delta and leaves pending untouched);
-    /// otherwise returns 0 and queues the delta. Matching Slint exactly: a
-    /// reversed direction replaces old momentum with the raw delta; same
-    /// direction accumulates and clamps to `[-120, 120]`.
-    pub fn enqueue(&mut self, delta: i32, reduce_motion: bool) -> i32 {
-        if delta == 0 {
+    /// Returns 0 when the event does not complete a whole line or the delta is
+    /// non-finite. A direction reversal discards the old direction's carry so
+    /// the reversed movement starts immediately.
+    #[must_use]
+    pub fn take_lines(&mut self, delta: WheelDelta, line_height: f32) -> i32 {
+        let lines = match delta {
+            WheelDelta::Lines(lines) => f64::from(lines),
+            WheelDelta::Pixels(pixels) => {
+                let height = if line_height.is_finite() && line_height > 0.0 {
+                    f64::from(line_height)
+                } else {
+                    f64::from(WHEEL_PIXELS_PER_LINE)
+                };
+                f64::from(pixels) / height
+            }
+        };
+        if !lines.is_finite() || lines == 0.0 {
             return 0;
         }
-        if reduce_motion {
-            return delta;
+        if (self.carry > 0.0 && lines < 0.0) || (self.carry < 0.0 && lines > 0.0) {
+            self.carry = 0.0;
         }
-        // Reverse direction immediately replaces old momentum (Slint).
-        if (self.pending > 0 && delta < 0) || (self.pending < 0 && delta > 0) {
-            self.pending = delta;
+        let total = self.carry + lines;
+        let whole = total.trunc();
+        self.carry = total - whole;
+        if whole >= f64::from(i32::MAX) {
+            i32::MAX
+        } else if whole <= f64::from(i32::MIN) {
+            i32::MIN
         } else {
-            self.pending = clamp_pending(self.pending.saturating_add(delta));
+            whole as i32
         }
-        0
-    }
-
-    /// Next 16 ms smooth-scroll step. Returns 0 when nothing is pending.
-    /// Slint computes the step from pending and then subtracts it; boundary
-    /// detection (`scroll-offset >= scroll-max-offset`) stays with the caller
-    /// which owns the projection, and is expected to call [`Self::cancel`].
-    pub fn take_step(&mut self) -> i32 {
-        let step = scroll_step(self.pending);
-        self.pending -= step;
-        step
-    }
-}
-
-#[allow(dead_code)]
-fn clamp_pending(delta: i32) -> i32 {
-    delta.clamp(-120, 120)
-}
-
-/// `scroll-step` from terminal_view.slint.
-#[allow(dead_code)]
-fn scroll_step(pending: i32) -> i32 {
-    if pending > 0 {
-        if pending <= 4 {
-            1
-        } else if pending <= 12 {
-            2
-        } else {
-            // Slint Math.round(pending / 4.0): half away from zero.
-            (pending + 2) / 4
-        }
-    } else if pending < 0 {
-        let magnitude = pending.saturating_neg();
-        if magnitude <= 4 {
-            -1
-        } else if magnitude <= 12 {
-            -2
-        } else {
-            -((magnitude + 2) / 4)
-        }
-    } else {
-        0
     }
 }
 
@@ -2212,84 +2171,65 @@ mod tests {
     }
 
     #[test]
-    fn wheel_matches_slint_smooth_scroll() {
+    fn wheel_lines_keep_os_notch_size_in_one_batch() {
         let mut wheel = WheelScroll::new();
-        assert_eq!(wheel.pending(), 0);
-        // One notch of 3 lines: no immediate output; steps 1,1,1.
-        assert_eq!(wheel.enqueue(3, false), 0);
-        assert_eq!(wheel.pending(), 3);
-        assert_eq!(wheel.take_step(), 1);
-        assert_eq!(wheel.take_step(), 1);
-        assert_eq!(wheel.take_step(), 1);
-        assert_eq!(wheel.pending(), 0);
-        assert_eq!(wheel.take_step(), 0);
-        // Reduce motion: immediate, queue untouched.
-        let mut reduce = WheelScroll::new();
-        assert_eq!(reduce.enqueue(-3, true), -3);
-        assert_eq!(reduce.pending(), 0);
-        assert_eq!(reduce.take_step(), 0);
+        // GPUI Windows already turns one notch into `wheel_scroll_lines`
+        // (default 3): send that whole delta once, never 3 * 3.
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(3.0), 20.0), 3);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(-3.0), 20.0), -3);
+        // A 1-line OS wheel setting stays one line instead of being inflated to 3.
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(1.0), 20.0), 1);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(-1.0), 20.0), -1);
+        // Zero / non-finite deltas send nothing.
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(0.0), 20.0), 0);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(f32::NAN), 20.0), 0);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(f32::INFINITY), 20.0), 0);
     }
 
     #[test]
-    fn wheel_step_mirrors_slint_sign_only_three_lines() {
-        assert_eq!(wheel_step_from_delta(0.0), 0);
-        assert_eq!(wheel_step_from_delta(f32::NAN), 0);
-        // GPUI Windows already turns one notch into wheel_scroll_lines
-        // (default 3), so the Slint-faithful step is 3 lines, not 3 * 3.
-        assert_eq!(wheel_step_from_delta(3.0), WHEEL_LINES_PER_NOTCH);
-        assert_eq!(wheel_step_from_delta(1.0), WHEEL_LINES_PER_NOTCH);
-        assert_eq!(wheel_step_from_delta(120.0), WHEEL_LINES_PER_NOTCH);
-        // Pixel deltas (trackpads) follow the same sign-only rule as Slint.
-        assert_eq!(wheel_step_from_delta(-0.25), -WHEEL_LINES_PER_NOTCH);
-        assert_eq!(wheel_step_from_delta(-3.0), -WHEEL_LINES_PER_NOTCH);
-        // The step feeds directly into the reduce-motion path of the queue.
+    fn wheel_fractional_lines_accumulate_and_reverse_cleanly() {
         let mut wheel = WheelScroll::new();
-        assert_eq!(wheel.enqueue(wheel_step_from_delta(3.0), true), 3);
-        assert_eq!(wheel.pending(), 0);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(0.5), 20.0), 0);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(0.25), 20.0), 0);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(0.5), 20.0), 1);
+        // Reversal drops the old direction's carry and sends the new direction.
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(-1.0), 20.0), -1);
         let mut wheel = WheelScroll::new();
-        assert_eq!(wheel.enqueue(wheel_step_from_delta(-3.0), false), 0);
-        assert_eq!(wheel.pending(), -3);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(0.75), 20.0), 0);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(-1.0), 20.0), -1);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(0.5), 20.0), 0);
     }
 
     #[test]
-    fn wheel_reverses_and_clamps() {
+    fn wheel_pixels_use_terminal_line_height_and_carry() {
+        // 120 logical px of touchpad pan at a 20 px terminal row = 6 rows sent
+        // as one batch; there is no per-row Host round trip.
         let mut wheel = WheelScroll::new();
-        wheel.enqueue(9, false);
-        // Reverse replaces momentum rather than cancelling through zero.
-        assert_eq!(wheel.enqueue(-3, false), 0);
-        assert_eq!(wheel.pending(), -3);
-        assert_eq!(wheel.take_step(), -1);
-        // Forward 100 notches clamps to 120, then drains at ~quarter per tick.
-        for _ in 0..100 {
-            wheel.enqueue(3, false);
-        }
-        assert_eq!(wheel.pending(), 120);
-        let mut total = 0;
-        while wheel.pending() != 0 {
-            total += wheel.take_step();
-        }
-        assert_eq!(total, 120);
-        let mut reduce = WheelScroll::new();
-        assert_eq!(reduce.enqueue(500, true), 500);
-        assert_eq!(reduce.enqueue(-500, true), -500);
-        assert_eq!(reduce.pending(), 0);
-        assert_eq!(reduce.enqueue(0, false), 0);
+        assert_eq!(wheel.take_lines(WheelDelta::Pixels(120.0), 20.0), 6);
+        assert_eq!(wheel.take_lines(WheelDelta::Pixels(-50.0), 20.0), -2);
+        // Fractional pixel travel carries: 30 px (1.5 rows) then 10 px (0.5 rows).
+        let mut wheel = WheelScroll::new();
+        assert_eq!(wheel.take_lines(WheelDelta::Pixels(30.0), 20.0), 1);
+        assert_eq!(wheel.take_lines(WheelDelta::Pixels(10.0), 20.0), 1);
+        // Invalid line heights fall back to WHEEL_PIXELS_PER_LINE.
+        let mut wheel = WheelScroll::new();
+        assert_eq!(
+            wheel.take_lines(WheelDelta::Pixels(WHEEL_PIXELS_PER_LINE), 0.0),
+            1
+        );
+        assert_eq!(
+            wheel.take_lines(WheelDelta::Pixels(WHEEL_PIXELS_PER_LINE), f32::NAN),
+            1
+        );
     }
 
     #[test]
-    fn cancel_and_budget() {
+    fn wheel_cancel_drops_carry_only() {
         let mut wheel = WheelScroll::new();
-        wheel.enqueue(30, false);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(0.5), 20.0), 0);
         wheel.cancel();
-        assert_eq!(wheel.pending(), 0);
-        assert_eq!(wheel.take_step(), 0);
-        let mut wheel = WheelScroll::new();
-        wheel.enqueue(200, false);
-        assert_eq!(wheel.pending(), 120);
-        wheel.cancel();
-        wheel.enqueue(-1, false);
-        assert_eq!(wheel.pending(), -1);
-        assert_eq!(wheel.take_step(), -1);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(0.5), 20.0), 0);
+        assert_eq!(wheel.take_lines(WheelDelta::Lines(0.5), 20.0), 1);
     }
 
     #[test]
