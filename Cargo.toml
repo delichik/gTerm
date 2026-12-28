@@ -16,8 +16,10 @@ members = [
     "crates/yshell-gpui-host",
     "crates/yshell-gpui-wire",
     "crates/yshell-plugin-wire",
+    "crates/yshell-plugin-sdk",
     "crates/yshell-encoding",
     "crates/yshell-transport",
+    "examples/plugin-session-demo",
     "xtask",
 ]
 # Keep the build tool out of plain `cargo build`/`cargo test` runs.
@@ -38,6 +40,7 @@ default-members = [
     "crates/yshell-gpui-host",
     "crates/yshell-gpui-wire",
     "crates/yshell-plugin-wire",
+    "crates/yshell-plugin-sdk",
     "crates/yshell-encoding",
     "crates/yshell-transport",
 ]

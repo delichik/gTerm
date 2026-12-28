@@ -2259,6 +2259,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gterm-plugin-example-session"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "yshell-plugin-sdk",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7120,6 +7128,15 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "yshell-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "yshell-plugin-wire",
 ]
 
 [[package]]

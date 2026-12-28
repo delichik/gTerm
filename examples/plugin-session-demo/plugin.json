@@ -1,0 +1,49 @@
+{
+  "manifest_version": 1,
+  "id": "session-demo",
+  "name": "Session Demo",
+  "version": "0.1.0",
+  "description": "示例连接提供器：填写表单后连接 SSH、Telnet 或串口。 / Example session provider: fill a form to connect over SSH, Telnet, or a serial port.",
+  "protocol": 1,
+  "entry": "gterm-plugin-example-session.exe",
+  "args": [],
+  "capabilities": [
+    { "id": "session.provider", "version": 1 },
+    { "id": "panel.provider", "version": 1 }
+  ],
+  "permissions": [],
+  "settings": [
+    {
+      "id": "default_protocol",
+      "label": "默认协议",
+      "description": "新建连接时预选的协议。",
+      "kind": "choice",
+      "default": "ssh",
+      "options": [
+        { "id": "ssh", "label": "SSH", "description": "" },
+        { "id": "telnet", "label": "Telnet", "description": "" },
+        { "id": "serial", "label": "串口", "description": "" }
+      ]
+    },
+    {
+      "id": "default_host",
+      "label": "默认主机",
+      "description": "新建连接时预填的主机地址。",
+      "kind": "text",
+      "default": ""
+    },
+    {
+      "id": "default_username",
+      "label": "默认用户名",
+      "description": "SSH 表单预填的用户名。",
+      "kind": "text",
+      "default": ""
+    },
+    {
+      "id": "default_password",
+      "label": "默认密码",
+      "description": "SSH 表单预填的密码。",
+      "kind": "secret"
+    }
+  ]
+}

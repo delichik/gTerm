@@ -1,0 +1,16 @@
+[package]
+name = "yshell-plugin-sdk"
+version = "0.1.0"
+description = "Rust SDK for yshell plugins: launch arguments, NDJSON handshake, request dispatch and declarative UI requests"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = "1"
+serde_json = "1"
+yshell-plugin-wire = { path = "../yshell-plugin-wire" }
