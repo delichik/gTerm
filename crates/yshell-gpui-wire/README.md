@@ -227,12 +227,23 @@ text is ever carried):
   `settings_mcp_listen_lan`, `settings_mcp_api_key_text`,
   `settings_mcp_view_user_connections`,
   `settings_mcp_control_user_connections`,
-  `settings_mcp_auto_approve_control`, `settings_mcp_status_text`
-  (kind id), `settings_mcp_boundaries_text` (status detail; historical name),
+  `settings_mcp_auto_approve_control`,
+  `settings_mcp_control_grant_minutes_text` (decimal minutes; default 60),
+  `settings_mcp_consent_timeout_secs_text` (decimal seconds; default 60),
+  `settings_mcp_consent_timeout_allow` (`true` = a timeout allows the pending
+  request), `settings_mcp_status_text` (kind id),
+  `settings_mcp_boundaries_text` (status detail; historical name),
   `settings_mcp_host_config_text` (JSON-in-a-string MCP client config snippet
   generated from the configured listen host + port, `/mcp`); plus the control
-  state `mcp_controlling` (AI holds the control lock) and `mcp_consent_visible`
-  (the Host waits for the user to answer a `request_control`).
+  state `mcp_controlling` (AI holds the control lock for the projected window's
+  active tab), `mcp_consent_visible` (the Host waits for the user to answer a
+  `request_control`), `mcp_controlling_agent_name` /
+  `mcp_controlling_agent_icon`, `mcp_consent_agent_name` /
+  `mcp_consent_agent_icon`, `mcp_consent_target_title` /
+  `mcp_consent_target_detail`, `mcp_consent_kind` (`control` / `create` /
+  `duplicate`, empty when none), and the active settings mirrors
+  `mcp_control_grant_minutes`, `mcp_consent_timeout_secs`,
+  `mcp_consent_timeout_allow`.
 
 All are `#[serde(default)]`; unknown fields are ignored.
 `tests/projection_contract.rs::auth_prompts_and_settings_v1_fields_decode_real_shapes`
@@ -998,6 +1009,27 @@ carry `#[serde(default)]` semantics (older payloads without them still decode):
   `terminal_dataflow_activity_fields_decode_and_roundtrip`). These tests were
   extended in the same working tree (2026-12-26 and 2026-12-27) but **were not
   run** by the docs update; compilation only.
+
+### 2026-12-29 MCP session grant and consent timeout
+
+New flat `ShellProjection` fields, all `#[serde(default)]`; older payloads and
+`{}` decode to empty string / `false` / `0`:
+
+- Settings mirrors: `settings_mcp_control_grant_minutes_text`,
+  `settings_mcp_consent_timeout_secs_text`, `settings_mcp_consent_timeout_allow`.
+- Active state: `mcp_control_grant_minutes: u32`,
+  `mcp_consent_timeout_secs: u32`, `mcp_consent_timeout_allow: bool`.
+- Display state: `mcp_controlling_agent_name`, `mcp_controlling_agent_icon`,
+  `mcp_consent_agent_name`, `mcp_consent_agent_icon`,
+  `mcp_consent_target_title`, `mcp_consent_target_detail`,
+  `mcp_consent_kind` (all `String`; empty when none). `mcp_controlling` is now
+  per projected window's active tab.
+
+The Host `[ui]` defaults are 60 minutes (`1..=1440`), 60 seconds (`1..=3600`)
+and `false` (timeout rejects); sanitize maps `0` back to the default and
+clamps out-of-range values. Projection contract tests cover the sample shapes,
+empty/partial defaults, wrong-type rejection and round-trips; they were updated
+with the code but **not run** in this change.
 
 ## Real Host sample decode
 

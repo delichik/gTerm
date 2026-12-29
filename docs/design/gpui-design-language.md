@@ -12,10 +12,11 @@
 > **2026-12-27 内置会话图标（按用户要求未编译、未测试、未实机/未截图）**：新增 15 个 `session-*` 线性图标（与默认 `terminal` 共 16 个内置选项）、Session Editor 8×2 图标网格 + 独立 Custom image 入口，并让 Sessions dock / Sessions Manager / 主标签条 / 分屏叶标签显示 Host `icon_name`；规则见 §19 与 main-shell §24、status §2.16。
 > **2026-12-27 新连接能力工作面（代码已落地；编译与静态门禁已通过（2026-12-27），自动测试通过（2503 passed / 0 failed / 2 ignored），未实机/未验收）**：连接工具栏、快速连接层、编码下拉、断开/本地 shell 标记等视觉与交互约束见 §20 与 [`main-shell.md`](main-shell.md) §25、status §2.17。不新增重样式，沿用现有 tokens/控件密度/按钮/下拉组件。
 > **2026-12-28 本轮交互整改（用户决定；本轮源码改动，已编译未测试未实机）**：终端滚轮即时跟手（默认无 16ms 平滑队列）、Settings 信息架构与可输入数字框/枚举下拉、Session Editor 与 Settings 一致并支持标准单行编辑、菜单统一前导槽与左右工具条分组、MCP 移除非交互式命令执行并改按键式输入 + 仅 SSH 的 SFTP 上传/下载、Windows MSI 卸载询问是否保留数据（默认保留）；规则见 §21 与 [`main-shell.md`](main-shell.md) §26、[`yshell-current-status.md`](../product/yshell-current-status.md) §2.18、[`overview.md`](../architecture/overview.md) 增补。本轮已运行 cargo check --offline --workspace --all-targets 与 cargo build --offline --workspace 并通过，未运行测试或 cargo fmt，未实机、未截图、未验收，不写成已交付/已验证。
+> **2026-12-29 本轮 MCP 会话级授权与 AI 控制视觉整改（用户决定；工作树源码改动；已通过编译检查与相关定向测试，未实机/未截图/未验收）**：MCP 授权由全局锁改为“同一时刻单活动控制（带 `tab_id`）+ 单会话 pending 审批”，grant 按 `(conversation_id, tab_id)` 保存（默认 60 分钟，`mcp_control_grant_minutes` 1–1440）；`request_control` 必带 `tab_id`、`release_control` 仅释放活动控制并保留 grant、用户 Exit（`exit_mcp_control`）结束活动控制并撤销当前 grant；`mcp_consent_timeout_secs`（默认 60，1–3600）由 Host tick 超时自动回复，`mcp_consent_timeout_allow` 默认拒绝、可配允许，超时不持久化全局自动批准，`mcp_auto_approve_control` 保留为全局显式跳过、弹窗移除 “Don’t ask again”；`connect_saved`/`duplicate_session` 改会话级授权（允许后自动授予新 tab 活动控制 + grant，拒绝/超时拒绝不建 tab），新增 `reconnect_session`（工具 18→19）；无窗口时 Host tick 请求开窗（已有窗口不额外开），MCP 异步统一 `handle_mcp_request_with_reply`；Settings→MCP 新增会话授权有效期/审批超时（文本框）/超时处理（拒绝/允许下拉）；UI 改静态顶部 2px accent 细线 + 右上头像/名称胶囊、中性底状态栏 chip、500px 授权弹窗、头像 data URI 本地解码并缓存。规则见 §22（覆盖 §16/§21 旧 MCP 授权/接管口径，历史保留）与 [`main-shell.md`](main-shell.md) §27、[`yshell-current-status.md`](../product/yshell-current-status.md) §2.20、D75–D77、[`overview.md`](../architecture/overview.md) 2026-12-29 增补。本文仅按当前工作树只读核对，**未实机/未截图/未验收；编译、门禁与测试状态已通过编译检查与相关定向测试，未实机/未截图/未验收**，不写成已交付/已验证。
 
 ---
 
-> **阅读提示**：本文件 Phase/Stage 历史章节中“未接线/未实现/待做/字体族 chips/目标同尺寸 28×28 蓝框/逐字段继承”等句子是当时阶段快照，不代表当前；最新以 §21（2026-12-28 本轮交互整改）、§20（2026-12-27 新连接能力工作面）、§19、§18、§17、§15、§16（2026-12-26/27）、§12–§14 与 [`yshell-current-status.md`](../product/yshell-current-status.md) §2.11–§2.18 为准。§15/§20 中枚举 segmented pill、数字 stepper 等旧口径以 §21 为准；§5.3/§6 等处的旧 Quick Connect 卡片句以 §20/main-shell §25 为准。
+> **阅读提示**：本文件 Phase/Stage 历史章节中“未接线/未实现/待做/字体族 chips/目标同尺寸 28×28 蓝框/逐字段继承”等句子是当时阶段快照，不代表当前；最新以 §22（2026-12-29 MCP 会话级授权与 AI 控制视觉）、§21（2026-12-28 本轮交互整改）、§20（2026-12-27 新连接能力工作面）、§19、§18、§17、§15、§16（2026-12-26/27）、§12–§14 与 [`yshell-current-status.md`](../product/yshell-current-status.md) §2.11–§2.20 为准。§15/§20 中枚举 segmented pill、数字 stepper 等旧口径以 §21 为准；§5.3/§6 等处的旧 Quick Connect 卡片句以 §20/main-shell §25 为准；§16/§21 中 MCP 全局锁、480px 授权卡片、“不再询问”、渐变/呼吸接管提示与旧工具数（17/18）等由 §22 覆盖。
 
 ## 0. 原生窗口 chrome（2026-12-20 用户决定，强制）
 
@@ -416,8 +417,8 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 
 - **SFTP 自绘滚动条**：横向（表底 10px 带）与纵向（列表右侧 10px 带、列头下到横向带上方）共用一套 canvas 绘制：**6px 圆角胶囊**轨道/滑块，两端 4px inset，最小 thumb 28px；只在对应轴 `max_offset > 0` 时出现。颜色 `text_muted`：轨道 0.18、滑块 0.75、hover/drag 0.95。可拖 thumb；点轨道先把 thumb 中心跳到指针再继续拖；条外点击透传（canvas 无 hitbox）。纵向用于长列表；横向只在窄 pane/Wide 或拖宽列使内容溢出时出现（默认 Compact 内容总宽 202px 通常不显示）。
 - **SFTP Dock 表面**：Dock 不再显示常驻 `sftp-toolbar`（30px 状态行、Upload/Download/New Folder 按钮已删）与 `remote_ops_row`；底部只在 `listing_error` 或 `!available` 时显示 24px 问题提示（另有 remote-edit bar）。Split leaf 保留 compact 状态 + Upload/Download 工具条与 remote ops 行。**2026-12-27**：未就绪且本地可见时 footer 用单句（EN `SFTP is not ready. Local files are still available, but uploads are unavailable.` / ZH `SFTP 未就绪，本地文件仍可使用，但无法上传。`），不再重复拼接 upload hint；隐藏本地栏仍用 download hint、listing error 优先不变。折叠本地栏：非 stacked 为 36px 整条可点的 icon-only `chevron-right` 轨（无文字；aria/tooltip“展开本地文件面板”）；stacked 为 30px 行（chevron + 单行 nowrap/truncate“本地文件”）。Dock 右键菜单锚定窗口坐标右键点，宽 220px，经 `context_menu_origin` 8px 夹取，高度估算含分隔项（每项 26px、带分隔 +7px、项间 2px、padding 8px）。
-- **MCP 授权模态**：主窗最上层全窗 scrim + 居中卡片（480px 宽、overlay_bg/border/shadow_lg、圆角 lg、padding 16）；标题 15px SEMIBOLD、说明 `text_sm` secondary；按钮 28px 高、`px 3`，拒绝=secondary/control_bg，允许=accent+SEMIBOLD；复选 14px 方框（accent 选中 + ✓）；焦点用 `focus_ring_wrap`。默认焦点 **拒绝**；Enter/Space 只激活当前焦点，Esc/遮罩=拒绝，Tab/Shift+Tab 循环；2s 重复提交 guard；不乐观关闭，等 Host 投影；仅主窗，不弹 OS 独立窗。
-- **MCP 接管指示**：状态栏右侧 `AI 控制中 — 退出` chip（高 20、`px 2`、`rounded_sm`、accent 边 + `accent_soft` 底、hover `selection_bg`、focus 时边改 `focus_ring`、11px accent close 图标；Role Button）；点击或 F6 走到 `ChromeStop::StatusMcpExit` 后 Enter/Space 发 `exit_mcp_control`。终端/分屏 workspace 覆盖纯绘制 `controlling_glow`：四边 3px `accent`↔`caution` 渐变 + 内侧 1px accent 描边（0.35），右上 8px `AI 正在控制` 角标（overlay_bg + accent 边/字，SEMIBOLD，Role Status）；1.8s 呼吸 0.85↔0.32，reduce_motion 静态 0.55；无 listener/occluder；Quick Connect 覆盖时隐藏。
+- **MCP 授权模态**：主窗最上层全窗 scrim + 居中卡片（480px 宽、overlay_bg/border/shadow_lg、圆角 lg、padding 16）；标题 15px SEMIBOLD、说明 `text_sm` secondary；按钮 28px 高、`px 3`，拒绝=secondary/control_bg，允许=accent+SEMIBOLD；复选 14px 方框（accent 选中 + ✓）；焦点用 `focus_ring_wrap`。默认焦点 **拒绝**；Enter/Space 只激活当前焦点，Esc/遮罩=拒绝，Tab/Shift+Tab 循环；2s 重复提交 guard；不乐观关闭，等 Host 投影；仅主窗，不弹 OS 独立窗。**2026-12-29 更新**：改为 500px 卡片、移除“不再询问”复选框、会话级授权与审批超时策略，见 §22；以下为历史时点。
+- **MCP 接管指示**：状态栏右侧 `AI 控制中 — 退出` chip（高 20、`px 2`、`rounded_sm`、accent 边 + `accent_soft` 底、hover `selection_bg`、focus 时边改 `focus_ring`、11px accent close 图标；Role Button）；点击或 F6 走到 `ChromeStop::StatusMcpExit` 后 Enter/Space 发 `exit_mcp_control`。终端/分屏 workspace 覆盖纯绘制 `controlling_glow`：四边 3px `accent`↔`caution` 渐变 + 内侧 1px accent 描边（0.35），右上 8px `AI 正在控制` 角标（overlay_bg + accent 边/字，SEMIBOLD，Role Status）；1.8s 呼吸 0.85↔0.32，reduce_motion 静态 0.55；无 listener/occluder；Quick Connect 覆盖时隐藏。**2026-12-29 更新**：改为静态顶部 2px accent 细线 + 右上头像/名称胶囊与中性状态栏 chip，移除渐变/呼吸，见 §22；以下为历史时点。
 - **Windows 托盘常驻设置**：Settings→MCP 的 Enable MCP 下方增加 toggle（统一 toggle 样式、Role Switch、focus 环、始终显示，不随 MCP 禁用）：EN `Keep running in the tray after closing windows` / ZH `关闭窗口后继续驻留托盘`；说明 EN `Close all windows and keep the Host and an enabled MCP endpoint running in the background. Reopen or quit from the tray. MCP does not run when it is disabled.` / ZH `关闭所有窗口后 Host 与已启用的 MCP 继续在后台运行；可从托盘打开或退出。未启用 MCP 时不会运行 MCP。`；默认关、与 MCP 使能独立、立即持久化（不走 Save 草稿）。仅 Windows。
 - **状态**：均工作树改动、**仅编译，未运行测试、未实机/截图**；`sftp3` 已定稿；托盘仅 Windows，未做 TaskbarCreated/开机自启；`mcp_view/control/auto-approve` 默认 false。
 
@@ -567,7 +568,7 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 - **文本输入是模拟按键，不默认回车**：`session_input` 逐字符按目标会话当前编码/键盘模式发送字面文本，**永不追加 Enter、不等待输出、不执行命令**。要提交命令或控制远端程序，agent 先 `session_input` 文本，再 `session_send_key`（`enter`/`tab`/`escape`/`backspace`/方向/`home`/`end`/`pageup`/`pagedown`/`f1–f12`/`insert`/`space`/`ctrl+c`/`ctrl+d`/`alt+…` 等）。文本中的控制字符/私用区字符必须走 `send_key`（`session_input` 报 `invalid_text`）；空文本拒绝；不可编码字符整批拒绝且不发送任何字节。显式传 `append_newline` 返回 `invalid_arguments`（提示改用 `session_send_key`）。
 - **连接未完成时拒绝输入**：`session_input`/`session_send_key` 要求目标是真正连接完成的终端（`SessionState::Connected` 且 blocker 为 `none`；已连接的本地终端也可键入）；SFTP 工具还要求非本地、非 provider 的真实 SSH 终端。connecting、等待 password/host-key、disconnected/failed 返回结构化 `not_connected` 错误（含 `state`/`blocker`/`tab_id`），**不发送任何输入/按键**，不会出现只执行后半段；SFTP 对 local/telnet/serial/provider 返回 `unsupported_session`。agent 应先 `get_session`/`list_sessions` 确认 `state="connected"`、`connected=true`、`blocker="none"`。
 - **新增仅 SSH 可用的 SFTP 工具**：`sftp_upload` / `sftp_download`（`METHOD_SFTP_UPLOAD` / `METHOD_SFTP_DOWNLOAD`、`IpcResult::SftpTransfer`）要求先取得控制且目标在允许控制的用户连接范围（沿用 `mcp_require_control` / `mcp_allow_control_tab`）；只接受**已连接、非 provider 的真实 SSH 终端标签**（local/telnet/serial/provider、非终端/SFTP 视图 → `unsupported_session`；未连接 → `not_connected`）。参数必须给 `tab_id` 与关联的显式本地/远端文件路径（远端规范化后必须是文件路径而非目录；upload 的本地路径必须是可读普通文件；download 的本地路径不能是目录）。**覆盖策略**：默认 `overwrite=false` 使用 SFTP `Skip` 策略、从不覆盖已有文件；只有显式 `overwrite=true` 才使用 `Overwrite`。转交现有 SFTP worker/传输队列（与 GUI Transfers 同一队列），返回 `transfer_id`、真实队列状态（如 queued/running/paused/completed/failed/cancelled，不是“已完成”承诺）、`local_path`/`remote_path`/`overwrite`/`policy`/`completed`；完成情况在 gTerm 的 Transfers 中查看，调用本身不等待；入队失败等返回结构化错误。
-- **边界文案同步**：`MCP_BOUNDARIES_TEXT`、`get_mcp_info` 与各工具描述/输入 schema 已同步——能：列会话、按键式交互已连接的终端、查看状态/回滚/截图、在已连接 SSH 标签上上传/下载、断开/复制标签；不能：在 GUI 代填密码或接受主机密钥、向连接未完成/被阻挡的会话输入、靠输入文本自动回车执行命令、控制隧道、在 local/telnet/serial 上传下载、无 GUI 运行、多 agent 同时控制。Host 经 `mcp_status_detail` 投影为 `settings_mcp_boundaries_text` 供 Settings→MCP 显示。工具数由 17 变为 **18**（移除 `session_run`，新增 `sftp_upload`/`sftp_download`）；§16/§21 中“17 个静态工具”与 `session_run` 为历史口径。
+- **边界文案同步**：`MCP_BOUNDARIES_TEXT`、`get_mcp_info` 与各工具描述/输入 schema 已同步——能：列会话、按键式交互已连接的终端、查看状态/回滚/截图、在已连接 SSH 标签上上传/下载、断开/复制标签；不能：在 GUI 代填密码或接受主机密钥、向连接未完成/被阻挡的会话输入、靠输入文本自动回车执行命令、控制隧道、在 local/telnet/serial 上传下载、无 GUI 运行、多 agent 同时控制。Host 经 `mcp_status_detail` 投影为 `settings_mcp_boundaries_text` 供 Settings→MCP 显示。工具数由 17 变为 **18**（移除 `session_run`，新增 `sftp_upload`/`sftp_download`）；§16/§21 中“17 个静态工具”与 `session_run` 为历史口径。**2026-12-29 更新**：工具数改为 **19**（新增 `reconnect_session`；授权描述按会话级 grant、审批超时、无窗口开窗口径），见 §22 与 main-shell §27.3；本节 18 工具与旧授权描述为历史时点。
 
 ### 21.6 Windows MSI 卸载（安装器交互，不属于 GPUI 主壳）
 
@@ -577,3 +578,44 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 - **显式取消保留才清理**：只有清空复选框（`GTERM_DELETE_USER_DATA=1`）且是真正的完整卸载（`REMOVE=ALL` 且非升级替换 `UPGRADINGPRODUCTCODE`）时，MSI 才删除当前 Windows 账号的默认数据目录（`[PersonalFolder]gTerm`，标准配置下为 `%USERPROFILE%\Documents\gTerm`）；**升级不清理**。自定义 `--config-dir` 目录与其它 Windows 账号的数据不删。
 - **静默卸载**：`/qn` 不显示对话框，默认保留数据；自动化必须显式设置 `GTERM_DELETE_USER_DATA=1` 才清理。
 - **边界**：MSI 在提升的安装上下文中解析 `PersonalFolder`；Documents 被重定向（如 OneDrive）或换管理员账号卸载时，选中的目录可能与字面 `%USERPROFILE%\Documents\gTerm` 不同，可能遗留数据。**只有 Windows MSI** 提供该交互与可选清理；deb/rpm、DMG、portable 归档不提供保留/删除询问，按各平台常规卸载方式移除，用户数据保留（Windows 默认 `%USERPROFILE%\Documents\gTerm`；Linux `$XDG_CONFIG_HOME/yshell` 或 `~/.config/yshell`；macOS `~/Library/Application Support/YShell`）。不写成已实测卸载通过。
+
+---
+
+## 22. 2026-12-29 MCP 会话级授权与 AI 控制视觉整改（用户决定；工作树源码改动；已通过编译检查与相关定向测试，未实机/未截图/未验收）
+
+> 状态：以下记录 2026-12-29 用户决定与工作树实现；文档仅按当前工作树只读核对（整合后复核）。**已运行 cargo check --offline --workspace --all-targets、cargo build --offline --workspace、cargo fmt --all -- --check 及相关定向测试并通过；未运行全量 workspace 测试与 clippy 门禁，未实机、未截图、未验收**；不写成已实现/已交付/已验证。协议/交互细则见 [`main-shell.md`](main-shell.md) §27；范围/决策见 [`yshell-current-status.md`](../product/yshell-current-status.md) §2.20、D75–D77；模块接线见 [`overview.md`](../architecture/overview.md) 末尾 2026-12-29 增补。与 §16/§21 的旧 MCP 授权/接管记录冲突时以本节为准（历史保留）。
+
+### 22.1 协议 / 授权语义（UI 侧摘要）
+
+- **会话级授权替代全局锁**：同一时刻只有一个活动 AI 控制（活动控制带 `tab_id`）和一个待审批请求；授权记录（grant）按 `(conversation_id, tab_id)` 保存，不再用一次批准换取全局控制锁。
+- **`request_control`**：必须传目标 `tab_id`（否则 `invalid_arguments`），可选 `conversation_id`、`agent_name`、`agent_icon`；`conversation_id` 缺省回退 MCP client/session id。首次无有效 grant 时弹授权（全局 `mcp_auto_approve_control` 为 true 时直接授予）；用户允许后写入 `(conversation_id, tab_id)` 的 grant 并把活动控制切到该 tab。同一对话在有效期内再次调用同一 tab 的 `request_control` 可跳过手动弹窗自动授予，但仍**必须每次调用 `request_control`**；无有效 grant 仍需弹窗。有效期默认 60 分钟，`mcp_control_grant_minutes` 可配 1–1440 分钟。
+- **`release_control` 与用户 Exit 不同**：`release_control` 只清除活动控制、保留 grant；用户点击状态栏 Exit（`exit_mcp_control`）结束活动控制并撤销当前活动 grant（其它会话的 grant 不动）。
+- **审批超时**：`mcp_consent_timeout_secs` 默认 60 秒（1–3600），由 Host tick 自动处理超时并回复 pending MCP 调用；`mcp_consent_timeout_allow` 默认 false（超时拒绝），可配置 true 使超时按允许处理；超时不持久化全局自动批准设置。现有 `mcp_auto_approve_control` 仍保留为全局显式跳过审批选项，授权弹窗不再有 “Don’t ask again” checkbox。
+- **创建 / 复制 / 重连**：`connect_saved` 不再预要求活动控制，转为对新会话的会话级授权（全局 auto approve 时直接创建）；允许后实际创建/打开并自动把当前 agent 设为该新 tab 的活动控制、记录 grant；拒绝/超时拒绝不创建 tab。`duplicate_session` 对复制出的新会话做同样授权与自动授予。断线但 tab 仍存在时保留 grant 与活动控制；若此前已释放，agent 仍须再次调用 `request_control(tab_id)`，有效 grant 使该次调用免手动弹窗（即使 tab 已断开也可自动授予），随后 `reconnect_session(tab_id)` 直接重连（仅活动控制该 tab 的 client，成功返回 `TabOpened`，可能同 tab 或新 tab）；无有效 grant 的断开会话不能新请求授权。关闭 tab / 用户关闭 tab 清理对应 active/grant。
+- **工具数 18 → 19**：新增 `reconnect_session`；`request_control` / `release_control` / `connect_saved` / `duplicate_session` / `session_*` 的描述与 `MCP_BOUNDARIES_TEXT` 同步更新为会话级授权、grant 复用仍需调用 `request_control`、无窗口会开窗、审批超时等口径。
+
+### 22.2 授权弹窗（主窗模态）
+
+- 保持主窗最上层全窗模态（不弹独立 OS 窗、工具窗不渲染）：全窗 scrim + 居中 **500px** 卡片（`overlay_bg` / 1px border / `shadow_lg` / 圆角 lg / padding 16），安全默认焦点 **Reject**；Esc 或遮罩左键 = 拒绝；Enter/Space 只激活当前焦点；Tab/Shift+Tab 仅在 Reject 与 Allow 间循环。移除 “Don’t ask again” checkbox，提交 `resolve_mcp_consent([accept, false])`（第二参数恒 false，不持久化全局 auto approve），不乐观关闭，2s 重复提交 guard。
+- 卡片内容（自上而下）：agent 身份（28px 头像 + harness 名称 + 请求类型 `control`/`create`/`duplicate` 的本地化标签）→ 标题（允许 AI 控制此会话）→ 目标会话块（目标标题/详情 + “仅授权这个会话”）→ 能力说明（可查看终端、按键、传输文件；不能代填密码、确认主机密钥或控制其它会话）→ 两行策略说明（按 Host 投影的授权保留分钟数、审批超时秒数及超时允许/拒绝）→ footer：Reject（次要）与 Allow（accent）。目标标题/详情来自 profile 或源 tab，空值回退本地化默认。
+- **agent 身份/头像**：`agent_name` 可选文本（上限 80 字符，去控制字符）；`agent_icon` 为内嵌图标名或小型 `data:image/{png,jpeg,webp,gif};base64,...`。MCP `initialize` 的 `clientInfo.name/title` 与 `icons[0].src` 作为缺省元数据注入 `request_control` / `connect_saved` / `duplicate_session`，显式工具参数优先。
+- 头像本地解码：data URI 经 `plugin_ui::decode_png_base64` 在本地解码，按线程缓存（有界）；不联网抓取 URL；未知、空或解码失败回退既有内嵌 `code` 图标。不新增 SVG 资产。
+
+### 22.3 AI 控制视觉重做
+
+- **终端 / 分屏控制指示**：移除旧 `controlling_glow` 的 3px accent↔caution 渐变边框、内侧 accent 描边与 1.8s 呼吸脉冲；改为静态 **顶部 2px accent 细线**（无渐变、无动画）+ **右上小胶囊**（16px 头像 + agent 名称，空名称用通用 “AI 控制”；`Role::Status` / aria）。纯绘制、无 listener/hover/occluder，不拦截点击、键盘、滚轮、IME；Quick Connect 覆盖时仍隐藏；单窗格与 split 根使用不同 id。
+- **状态栏 chip**：改为中性底 `control_bg` + 细边框（焦点 `focus_ring`），14px 头像 + `{agent} 正在控制 — 退出`（空名回退通用文案）+ close 图标；不再用 accent 边 / `accent_soft` 底。整 chip 为 `Role::Button`、aria/tooltip `退出 AI 控制`，点击发 `exit_mcp_control`；`ChromeStop::StatusMcpExit` 键盘可达保持（F6 + Enter/Space）。
+
+### 22.4 Settings → MCP 新增策略控件
+
+- 新增三项：**会话授权有效期**（分钟，默认 60，范围 1–1440）、**审批超时**（秒，默认 60，范围 1–3600）、**超时处理**（下拉：拒绝 / 允许，默认拒绝）。数字项是文本框（不是 stepper），本地校验整数与范围；空/非法/越界就地提示且不提交；Enter 提交并等待投影回显，不走 Settings Save 草稿。
+- Host 即时保存：`update_mcp_control_grant_minutes` / `update_mcp_consent_timeout_secs`（十进制字符串参数）、`set_mcp_consent_timeout_allow`（bool）。投影新增/透传：`mcp_controlling_agent_name`、`mcp_controlling_agent_icon`、`mcp_consent_agent_name`、`mcp_consent_agent_icon`、`mcp_consent_target_title`、`mcp_consent_target_detail`、`mcp_consent_kind`、`mcp_control_grant_minutes`、`mcp_consent_timeout_secs`、`mcp_consent_timeout_allow`，以及 Settings 镜像 `settings_mcp_control_grant_minutes_text`、`settings_mcp_consent_timeout_secs_text`、`settings_mcp_consent_timeout_allow`。
+- `mcp_controlling` 改为按当前投影窗口 active tab 计算（per-tab 指示）；`mcp_consent_visible` 仍由 Host pending 驱动。`mcp_auto_approve_control` 保留为全局显式跳过审批（Settings 既有项），授权弹窗已无 checkbox。
+
+### 22.5 旧口径覆盖（保留历史）
+
+- §16 / §21 的 480px 授权卡片、复选框“不再询问”、`resolve_mcp_consent([accept, dont_ask_again])` 按 checkbox 持久化、单 client 全局控制锁、`tools/list` 17/18 个工具及 `session_run` 相关描述、accent→caution 渐变边框 + 1.8s 呼吸脉冲、`controlling_glow` 名称与 accent 状态栏 chip，均为历史时点记录，由本节覆盖；旧历史不删除。
+
+### 22.6 状态与未验证
+
+- 以上为 2026-12-29 用户决定与工作树源码约定；本文只做只读工作树核对，**已运行 cargo check --offline --workspace --all-targets、cargo build --offline --workspace、cargo fmt --all -- --check 及相关定向测试并通过；未运行全量 workspace 测试与 clippy 门禁，未实机、未截图、未验收**，不写成已实现/已交付/已验证。待验证包括 500px 卡片渲染/键盘/翻转、头像 data URI 解码与缓存/回退、Settings 新文本框校验与投影回显、超时由 Host tick 自动回复、无窗口开窗、重连成功及同/新 tab 返回、Exit 撤销与 release 保留语义、未知/空 agent 回退等。
