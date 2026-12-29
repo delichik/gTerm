@@ -397,6 +397,7 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
     ),
     ("quick-connect-error", "Quick Connect error: {0}"),
     // MCP control.
+    ("mcp-consent-awaiting", "Waiting for approval…"),
     (
         "mcp-control-granted",
         "AI control is active. Exit anytime from the status bar.",

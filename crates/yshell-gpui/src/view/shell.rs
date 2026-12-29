@@ -1700,9 +1700,9 @@ pub struct ShellView {
     /// connections) set by the binary when Host `request_close_window`
     /// answered `confirm_quit`. Rendered by `view/window_manager.rs`.
     pub(crate) window_close_quit_prompt: Option<i32>,
-    /// View-local state of the Host-driven MCP consent dialog (checkbox,
-    /// keyboard focus, duplicate-submit guard). Visibility and the pending
-    /// request stay Host-owned (`ShellState::mcp_consent_visible`).
+    /// View-local state of the Host-driven MCP consent dialog (keyboard focus,
+    /// duplicate-submit guard). Visibility and the pending request stay
+    /// Host-owned (`ShellState::mcp_consent_visible`).
     pub(crate) mcp_consent: mcp_control::McpConsentUi,
     /// Host window id this view belongs to (the owner's id for a tool window).
     /// Used for plugin prompt matching and `plugin_session_start`.
@@ -2354,10 +2354,10 @@ impl ShellView {
         if close_tabs_became_visible {
             self.close_tabs_focus = DestructiveConfirmFocus::Cancel;
         }
-        // MCP consent: every fresh request starts on the safe defaults
-        // (Reject focused, "Don't ask again" unchecked, no in-flight guard).
-        // While the Host keeps the same dialog visible the user's checkbox and
-        // focus survive projections; once it closes everything resets.
+        // MCP consent: every fresh request starts on the safe default (Reject
+        // focused, no in-flight guard). While the Host keeps the same dialog
+        // visible the user's focus survives projections; once it closes
+        // everything resets.
         if mcp_consent_became_visible || !self.state.mcp_consent_visible {
             self.mcp_consent.reset();
         }
@@ -5365,8 +5365,9 @@ impl ShellView {
             return;
         }
         // Host-driven MCP consent dialog: the highest-priority modal in every
-        // main window. It owns every keydown (Esc rejects, Tab moves the safe
-        // focus ring, Enter/Space only activate the focused control) and emits
+        // main window. It owns every keydown (Esc rejects, Tab/Shift+Tab move
+        // the focus ring between Reject and Allow, Enter/Space only activate
+        // the focused control) and emits
         // the real Host `resolve_mcp_consent` call; nothing reaches the
         // terminal, Quick Connect, menus, popups or other overlays behind it.
         // Tool windows never render the consent surface and keep their own
@@ -6658,7 +6659,7 @@ impl ShellView {
     /// Safety contract: the dialog opens with **Reject** focused and Enter /
     /// Space only activate the focused control, so a reflexive Enter rejects
     /// rather than grants. Esc always rejects. Tab / Shift+Tab cycle
-    /// Reject → Allow → Checkbox. Every key is consumed by the caller; a
+    /// Reject ↔ Allow. Every key is consumed by the caller; a
     /// repeated decision while one is in flight is ignored by
     /// [`Self::mcp_consent_submit`] (the Host projection still owns closing).
     fn handle_mcp_consent_key(
@@ -6683,7 +6684,6 @@ impl ShellView {
         ) {
             ConsentKey::Reject => self.mcp_consent_submit(false, window, cx),
             ConsentKey::Accept => self.mcp_consent_submit(true, window, cx),
-            ConsentKey::ToggleDontAsk => self.mcp_consent_toggle_dont_ask(window, cx),
             ConsentKey::Focus(focus) => {
                 self.mcp_consent.focus = focus;
                 cx.notify();
@@ -6699,25 +6699,13 @@ impl ShellView {
         self.mcp_consent.submitting(std::time::Instant::now())
     }
 
-    /// Toggle the view-local "Don't ask again" checkbox. Nothing is persisted
-    /// until the user accepts: the Host only saves the preference when the
-    /// `resolve_mcp_consent` call carries `dont_ask_again = true` with accept.
-    pub(crate) fn mcp_consent_toggle_dont_ask(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.mcp_consent_submitting() {
-            return;
-        }
-        self.mcp_consent.dont_ask_again = !self.mcp_consent.dont_ask_again;
-        cx.notify();
-    }
-
-    /// Send the real Host `resolve_mcp_consent([accept, dont_ask_again])` call.
+    /// Send the real Host `resolve_mcp_consent([accept, false])` call.
     ///
-    /// No optimistic local close: the dialog stays until the Host projection
-    /// drops `mcp_consent_visible` (the Host state machine is authoritative and
+    /// The dialog no longer exposes a "Don't ask again" checkbox: the second
+    /// argument is always `false` (session-scoped approval reuse and timeout
+    /// are Host policy, not a persisted global auto-approval). No optimistic
+    /// local close: the dialog stays until the Host projection drops
+    /// `mcp_consent_visible` (the Host state machine is authoritative and
     /// completes the blocked `request_control` worker only on that decision).
     pub(crate) fn mcp_consent_submit(
         &mut self,
@@ -6729,7 +6717,7 @@ impl ShellView {
             return;
         }
         self.mcp_consent.note_submitted();
-        let args = mcp_control::consent_host_args(accept, self.mcp_consent.dont_ask_again);
+        let args = mcp_control::consent_host_args(accept);
         self.ime.set_accepts_text(false);
         self.dispatch(
             ShellAction::HostUiCall {
@@ -7245,6 +7233,7 @@ impl Render for ShellView {
         let theme = self.theme.clone();
         let state = self.state.shared();
         let viewport = window.viewport_size();
+        let window_active = window.is_window_active();
 
         let mut root = div()
             .id("shell-root")
@@ -7556,8 +7545,13 @@ impl Render for ShellView {
         // them. The single-pane path below stays byte-for-byte the old layout.
         let split_active = state.split.is_split();
         if split_active {
-            center =
-                center.child(self.split_workspace_view(&theme, &state, window.scale_factor(), cx));
+            center = center.child(self.split_workspace_view(
+                &theme,
+                &state,
+                window.scale_factor(),
+                window_active,
+                cx,
+            ));
         } else {
             center = center.child(Self::tab_strip(
                 &theme,
@@ -7593,6 +7587,7 @@ impl Render for ShellView {
                 &state,
                 &self.terminal,
                 window.scale_factor(),
+                window_active,
                 self.viewport_metrics.clone(),
                 self.terminal_origin.clone(),
                 &terminal_preedit,
@@ -7945,10 +7940,21 @@ impl Render for ShellView {
         // overlay owns every mouse/key event while it is shown and the Host
         // only drops the flag after `resolve_mcp_consent` was answered.
         if state.mcp_consent_visible {
+            let presentation = mcp_control::McpConsentPresentation {
+                kind: &state.mcp_consent_kind,
+                agent_name: &state.mcp_consent_agent_name,
+                agent_icon: &state.mcp_consent_agent_icon,
+                target_title: &state.mcp_consent_target_title,
+                target_detail: &state.mcp_consent_target_detail,
+                grant_minutes: state.mcp_control_grant_minutes,
+                timeout_secs: state.mcp_consent_timeout_secs,
+                timeout_allow: state.mcp_consent_timeout_allow,
+            };
             root = root.child(mcp_control::consent_overlay(
                 &theme,
                 &self.mcp_consent,
                 self.mcp_consent_submitting(),
+                &presentation,
                 cx,
             ));
         }
@@ -9962,6 +9968,7 @@ impl ShellView {
         state: &ShellState,
         terminal: &TerminalSlot,
         window_scale: f32,
+        _window_active: bool,
         viewport_metrics: Rc<RefCell<Option<(f32, f32, f32)>>>,
         terminal_origin: Rc<RefCell<Option<(f32, f32)>>>,
         preedit: &super::ime_preedit::ImePreedit,
@@ -10247,14 +10254,15 @@ impl ShellView {
                 );
         }
 
-        // MCP AI-control glow: a paint-only overlay (no listeners, no occluder)
-        // around the real terminal workspace. It is hidden while the Quick
-        // Connect overlay fills the workspace (that is not a terminal view),
-        // and reduce_motion mounts it at a static opacity with no animation.
+        // MCP AI-control indicator: a static paint-only overlay (no listeners,
+        // no occluder) around the real terminal workspace. It is hidden while
+        // the Quick Connect overlay fills the workspace (that is not a
+        // terminal view).
         if state.mcp_controlling && is_terminal && !state.quick_connect.visible {
-            workspace = workspace.child(mcp_control::controlling_glow(
+            workspace = workspace.child(mcp_control::controlling_indicator(
                 theme,
-                state.settings.reduce_motion,
+                &state.mcp_controlling_agent_name,
+                &state.mcp_controlling_agent_icon,
                 false,
             ));
         }
@@ -10297,6 +10305,7 @@ impl ShellView {
         theme: &Theme,
         state: &ShellState,
         window_scale: f32,
+        _window_active: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         // Stage F / task-4: the focused leaf's Quick Connect overlay paints the
@@ -11118,14 +11127,16 @@ impl ShellView {
             }
         }
 
-        // MCP AI-control glow for the split workspace: same paint-only overlay
-        // as the single pane (pointer/keyboard/IME transparent), covering the
-        // whole split area so every leaf shows AI is controlling. Hidden while
-        // the focused leaf's Quick Connect overlay owns the workspace.
+        // MCP AI-control indicator for the split workspace: the same static
+        // paint-only overlay as the single pane (pointer/keyboard/IME
+        // transparent), covering the whole split area so every leaf shows AI
+        // is controlling. Hidden while the focused leaf's Quick Connect
+        // overlay owns the workspace.
         if state.mcp_controlling && !state.quick_connect.visible {
-            root = root.child(mcp_control::controlling_glow(
+            root = root.child(mcp_control::controlling_indicator(
                 theme,
-                state.settings.reduce_motion,
+                &state.mcp_controlling_agent_name,
+                &state.mcp_controlling_agent_icon,
                 true,
             ));
         }
@@ -15015,13 +15026,19 @@ impl ShellView {
                     .child(shell_tr("● REC")),
             );
         }
-        // MCP control: the Host-projected "AI is controlling" chip. A click
-        // (or the chrome-ring stop with F6 + Enter) sends the real Host
+        // MCP control: the Host-projected quiet agent chip. A click (or the
+        // chrome-ring stop with F6 + Enter) sends the real Host
         // `exit_mcp_control` call; the chip disappears only when the Host
         // projection reports the lock released.
         if state.mcp_controlling {
             let mcp_focused = matches!(focused, Some(accessibility::ChromeStop::StatusMcpExit));
-            right = right.child(mcp_control::status_bar_chip(theme, mcp_focused, cx));
+            right = right.child(mcp_control::status_bar_chip(
+                theme,
+                mcp_focused,
+                &state.mcp_controlling_agent_name,
+                &state.mcp_controlling_agent_icon,
+                cx,
+            ));
         }
         // Terminal data-flow indicator: ↑ input / ↓ output for the active tab.
         // Always rendered; both arrows stay dim when idle or when the active
