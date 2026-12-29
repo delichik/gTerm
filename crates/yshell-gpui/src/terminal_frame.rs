@@ -9,13 +9,13 @@
 //!
 //! * `TerminalPainter::set_scale(window_scale_factor)` on DPI changes; it
 //!   returns `true` when the effective scale changed.
-//! * `TerminalPainter::update_snapshot(&snapshot)` on every
-//!   `HostEvent::Snapshot`. `true` means the image changed (or the grid became
-//!   empty) and the view's terminal slot must be replaced. Identical snapshots
-//!   are skipped by a [`SnapshotKey`] that covers session, frame id, grid size,
-//!   cursor, selection and default background, so a tab/session switch with a
-//!   coincident frame id, a selection change or an OSC 11 background change
-//!   still repaints.
+//! * `TerminalPainter::update_snapshot(&snapshot)` / `update_shared_snapshot`
+//!   on every `HostEvent::Snapshot`. `true` means the image changed (or the
+//!   grid became empty) and the view's terminal slot must be replaced.
+//!   Identical snapshots are skipped by a [`SnapshotKey`] that covers session,
+//!   frame id, grid size, cursor, selection and default background, so a
+//!   tab/session switch with a coincident frame id, a selection change or an
+//!   OSC 11 background change still repaints.
 //! * `TerminalPainter::repaint()` re-renders the cached snapshot after a DPI
 //!   change even if the Host sends no new snapshot; `TerminalPainter::clear()`
 //!   drops the image/background (and the cached snapshot) for
@@ -173,8 +173,14 @@ pub struct TerminalPainter {
     last_snapshot: Option<SnapshotKey>,
     /// The last snapshot that produced a repaint, kept so [`Self::repaint`] can
     /// re-render it after a DPI change when the Host does not send a fresh
-    /// snapshot (it may not be dirty for a pure DPI change).
-    cached_snapshot: Option<WireTerminalSnapshot>,
+    /// snapshot (it may not be dirty for a pure DPI change). Shared (usually
+    /// with the main-window event plumbing) instead of deep-cloning the whole
+    /// cell grid for every repaint.
+    cached_snapshot: Option<Arc<WireTerminalSnapshot>>,
+    /// Link regions of the snapshot that produced the current bitmap; detected
+    /// once per repaint instead of rescanning the whole grid for every
+    /// `TerminalSlot` rebuilt from this painter.
+    cached_links: Vec<crate::terminal_links::LinkSpan>,
     last_image: Option<Arc<RenderImage>>,
     last_background: Option<gpui::Rgba>,
     /// Physical pixel dimensions of the last rendered bitmap (0x0 when empty).
@@ -194,6 +200,7 @@ impl Default for TerminalPainter {
             signature: None,
             last_snapshot: None,
             cached_snapshot: None,
+            cached_links: Vec::new(),
             last_image: None,
             last_background: None,
             last_pixel_size: (0, 0),
@@ -327,7 +334,7 @@ impl TerminalPainter {
     /// for the inline IME preedit overlay and the candidate-window placement
     /// hint; `clear()` drops it with the cached snapshot.
     pub fn cursor(&self) -> Option<(u16, u16)> {
-        let snapshot = self.cached_snapshot.as_ref()?;
+        let snapshot = self.cached_snapshot.as_deref()?;
         if snapshot.columns == 0 || snapshot.rows == 0 || snapshot.cells.is_empty() {
             return None;
         }
@@ -337,22 +344,19 @@ impl TerminalPainter {
     /// Link regions visible in the last drawable snapshot (viewport cells →
     /// [`crate::terminal_links::LinkSpan`]): OSC 8 hyperlink metadata first,
     /// then plain-text http(s) URLs in cells without an OSC 8 hyperlink.
-    /// Computed from the cached wire snapshot whenever the view builds a
-    /// `TerminalSlot::Image`; empty after `clear()` or while no frame has been
-    /// rendered.
+    /// Detected once when the cached snapshot produces a new bitmap (see
+    /// [`Self::apply_snapshot`]); this returns that cached result instead of
+    /// rescanning the grid for every `TerminalSlot::Image`. Empty after
+    /// `clear()`, for an empty snapshot, or while no frame has been rendered.
     pub fn links(&self) -> Vec<crate::terminal_links::LinkSpan> {
-        let Some(snapshot) = self.cached_snapshot.as_ref() else {
-            return Vec::new();
-        };
-        if snapshot.columns == 0 || snapshot.rows == 0 || snapshot.cells.is_empty() {
-            return Vec::new();
-        }
-        crate::terminal_links::detect_links(
-            snapshot.columns,
-            snapshot.rows,
-            &snapshot.cells,
-            &snapshot.hyperlinks,
-        )
+        self.cached_links.clone()
+    }
+
+    /// The shared snapshot that produced the current bitmap. Used by the window
+    /// plumbing to re-seed a split leaf from the focused pane's frame when
+    /// focus moves to another leaf (same `Arc`, no grid clone).
+    pub fn shared_snapshot(&self) -> Option<Arc<WireTerminalSnapshot>> {
+        self.cached_snapshot.clone()
     }
 
     /// Re-render the most recent snapshot at the current renderer metrics
@@ -395,6 +399,7 @@ impl TerminalPainter {
             || self.last_selection_active
             || self.cached_snapshot.is_some();
         self.cached_snapshot = None;
+        self.cached_links.clear();
         self.last_snapshot = None;
         self.last_image = None;
         self.last_background = None;
@@ -421,7 +426,20 @@ impl TerminalPainter {
         if repainted {
             // Keep the snapshot that produced the current bitmap so a later
             // `repaint()` (DPI change) can re-render it without a Host tick.
-            self.cached_snapshot = Some(snapshot.clone());
+            self.cached_snapshot = Some(Arc::new(snapshot.clone()));
+        }
+        repainted
+    }
+
+    /// Apply a snapshot the caller already owns behind an `Arc`. On a repaint
+    /// the painter shares that exact `Arc` as its cached snapshot instead of
+    /// deep-cloning the whole cell grid; a deduped snapshot leaves the old
+    /// cached snapshot and links untouched (same contract as
+    /// [`Self::update_snapshot`]).
+    pub fn update_shared_snapshot(&mut self, snapshot: &Arc<WireTerminalSnapshot>) -> bool {
+        let repainted = self.apply_snapshot(snapshot);
+        if repainted {
+            self.cached_snapshot = Some(Arc::clone(snapshot));
         }
         repainted
     }
@@ -478,6 +496,18 @@ impl TerminalPainter {
             return false;
         }
         self.last_snapshot = Some(key);
+        // The links belong to the snapshot that produces this bitmap: scan the
+        // grid once here, not again for every slot rebuilt from this painter.
+        self.cached_links = if empty {
+            Vec::new()
+        } else {
+            crate::terminal_links::detect_links(
+                snapshot.columns,
+                snapshot.rows,
+                &snapshot.cells,
+                &snapshot.hyperlinks,
+            )
+        };
 
         if empty {
             // No terminal / no cells: drop the stale bitmap and surface colour
@@ -662,9 +692,26 @@ pub fn state_from_projection(
         }
     }
 
-    // State fields that the read-only wire slice does not carry keep their
-    // previous (possibly locally toggled) value. They are never fabricated.
-    let mut state = previous.clone();
+    // Start from an empty state and carry over only the fields the Host
+    // projection does not own (the old code cloned the whole `ShellState` and
+    // then overwrote nearly every field). Local-only fields keep their previous
+    // value; they are never fabricated.
+    let mut state = crate::view::ShellState::default();
+    // Local dock/focus toggles: not in the read-only wire slice.
+    state.sidebar_visible = previous.sidebar_visible;
+    state.right_dock_visible = previous.right_dock_visible;
+    state.focus_mode = previous.focus_mode;
+    // Local dock sizes survive until the Host reports a positive width/height.
+    state.left_dock_width = previous.left_dock_width;
+    state.right_dock_width = previous.right_dock_width;
+    state.bottom_dock_height = previous.bottom_dock_height;
+    // Quick Connect's view-local echo/typing state: the previous form fields
+    // (stale-echo comparison), pending text guards, keyboard focus and caret
+    // are carried into `merge_host_fields`; everything else is Host-owned.
+    state.quick_connect.fields = previous.quick_connect.fields.clone();
+    state.quick_connect.pending_fields = previous.quick_connect.pending_fields.clone();
+    state.quick_connect.focus = previous.quick_connect.focus.clone();
+    state.quick_connect.caret = previous.quick_connect.caret;
     state.window_title = projection.window_title().to_owned();
     state.keymap =
         crate::view::shortcuts::ResolvedKeymap::from_overrides(&projection.keymap_overrides);
@@ -4181,5 +4228,127 @@ mod tests {
             next.quick_connect.error.as_deref(),
             Some("Invalid serial settings: serial port must not be empty")
         );
+    }
+
+    #[test]
+    fn shared_snapshot_updates_share_the_arc_and_cache_links_until_cleared() {
+        let mut painter = TerminalPainter::new();
+        let text = "http://x";
+        let cells = text.chars().map(|ch| cell(&ch.to_string())).collect();
+        let mut snap = snapshot("s1", 7, u16::try_from(text.len()).unwrap(), 1, cells);
+        snap.cursor = Some((2, 0));
+        let shared = Arc::new(snap);
+
+        assert!(painter.update_shared_snapshot(&shared));
+        let cached = painter
+            .cached_snapshot
+            .as_ref()
+            .expect("the repaint cached the snapshot");
+        assert!(Arc::ptr_eq(cached, &shared));
+        assert!(painter
+            .shared_snapshot()
+            .is_some_and(|cached| Arc::ptr_eq(&cached, &shared)));
+        let links = painter.links();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, text);
+        assert_eq!(
+            (links[0].row, links[0].start_col, links[0].end_col),
+            (0, 0, 7)
+        );
+        assert_eq!(painter.cursor(), Some((2, 0)));
+
+        // A deduped snapshot neither repaints nor replaces the shared cache/links.
+        let duplicate = Arc::new((*shared).clone());
+        assert!(!painter.update_shared_snapshot(&duplicate));
+        assert!(Arc::ptr_eq(
+            painter.cached_snapshot.as_ref().expect("still cached"),
+            &shared
+        ));
+        assert_eq!(painter.links().len(), 1);
+
+        // Repainting after a DPI change keeps the same Arc and the cached links.
+        assert!(painter.set_scale(1.5));
+        assert!(painter.repaint());
+        assert!(Arc::ptr_eq(
+            painter.cached_snapshot.as_ref().expect("repainted cache"),
+            &shared
+        ));
+        assert_eq!(painter.links().len(), 1);
+
+        // `clear()` drops the shared snapshot, the cached links and the cursor.
+        assert!(painter.clear());
+        assert!(painter.shared_snapshot().is_none());
+        assert!(painter.links().is_empty());
+        assert_eq!(painter.cursor(), None);
+
+        // The compatibility `update_snapshot(&T)` path still detects links and a
+        // snapshot with no URL clears the previous link cache.
+        let mut plain = snapshot(
+            "s2",
+            8,
+            u16::try_from(text.len()).unwrap(),
+            1,
+            text.chars().map(|ch| cell(&ch.to_string())).collect(),
+        );
+        plain.cursor = Some((0, 0));
+        assert!(painter.update_snapshot(&plain));
+        assert_eq!(painter.links().len(), 1);
+        let mut no_url_cells = vec![cell("a"); usize::from(plain.columns)];
+        no_url_cells[0] = cell(" ");
+        let no_url = snapshot("s2", 9, plain.columns, 1, no_url_cells);
+        assert!(painter.update_snapshot(&no_url));
+        assert!(painter.links().is_empty());
+
+        // An empty snapshot empties the cached links as well.
+        assert!(painter.update_snapshot(&snapshot("s2", 10, 0, 0, Vec::new())));
+        assert!(painter.links().is_empty());
+        assert_eq!(painter.cursor(), None);
+    }
+
+    #[test]
+    fn state_from_projection_keeps_only_view_local_fields_from_previous() {
+        let projection = ShellProjection::default();
+        let mut previous = crate::view::ShellState::default();
+        previous.sidebar_visible = false;
+        previous.right_dock_visible = false;
+        previous.focus_mode = true;
+        previous.left_dock_width = 321.0;
+        previous.right_dock_width = 222.0;
+        previous.bottom_dock_height = 111.0;
+        previous.status.encoding = "gbk".to_owned();
+        previous.status.backend = "native SSH".to_owned();
+        previous.terminal_scroll_offset = 42;
+        previous.quick_connect.focus =
+            Some(crate::view::QuickConnectFocus::Protocol("ssh".to_owned()));
+
+        let state = state_from_projection(&projection, &previous);
+        assert!(!state.sidebar_visible);
+        assert!(!state.right_dock_visible);
+        assert!(state.focus_mode);
+        assert_eq!(state.left_dock_width, 321.0);
+        assert_eq!(state.right_dock_width, 222.0);
+        assert_eq!(state.bottom_dock_height, 111.0);
+        assert_eq!(state.status.encoding, "gbk");
+        assert_eq!(state.status.backend, "native SSH");
+        // Host-owned fields come from the projection, never from the previous
+        // cloned state.
+        assert_eq!(state.terminal_scroll_offset, 0);
+        // The Quick Connect overlay is hidden in the empty projection: the
+        // carried local focus is cleared by the Host merge.
+        assert!(state.quick_connect.focus.is_none());
+
+        // Positive Host layout widths/heights override the local values.
+        let layout = ShellProjection::from_value(serde_json::json!({
+            "layout": {
+                "left_width_px": 200,
+                "right_width_px": 180,
+                "bottom_height_px": 90
+            }
+        }))
+        .expect("layout projection decodes");
+        let state = state_from_projection(&layout, &previous);
+        assert_eq!(state.left_dock_width, 200.0);
+        assert_eq!(state.right_dock_width, 180.0);
+        assert_eq!(state.bottom_dock_height, 90.0);
     }
 }

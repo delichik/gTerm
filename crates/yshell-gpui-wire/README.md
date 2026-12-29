@@ -707,7 +707,9 @@ scope).
   wire defines `ThemePreviewFrame { width: u32, height: u32, cell_width: u32,
   cell_height: u32, rgba: Vec<u8> }` — the five exact Host field names/types,
   all `#[serde(default)]`: the four metrics are `u32` physical pixels and
-  `rgba` is the RGBA byte buffer as a JSON array of `0..=255` integers.
+  `rgba` is the RGBA byte buffer serialized as a standard base64 string (no
+  line breaks; Host and wire use the same encoding). Decoding still accepts
+  the legacy JSON array of `0..=255` integers so old payloads keep working.
   `surface_background` is deliberately **not** modelled: serde ignores the
   unknown Host object on decode (it is not an error), and wire re-serialization
   does not emit it. The preview surface color already travels separately as

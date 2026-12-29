@@ -250,26 +250,38 @@ pub fn clamp_progress(percent: i32) -> i32 {
 /// Localize the Host `direction_id` (`upload` / `download`); unknown values
 /// keep the Host `direction_text` (or the raw id when both are empty).
 pub fn direction_label(row: &TransferRowData) -> String {
-    match row.direction_id.trim().to_ascii_lowercase().as_str() {
-        "upload" => i18n::t("Upload").to_owned(),
-        "download" => i18n::t("Download").to_owned(),
-        _ if !row.direction_text.trim().is_empty() => row.direction_text.trim().to_owned(),
-        _ => row.direction_id.trim().to_owned(),
+    let id = row.direction_id.trim();
+    if id.eq_ignore_ascii_case("upload") {
+        i18n::t("Upload").to_owned()
+    } else if id.eq_ignore_ascii_case("download") {
+        i18n::t("Download").to_owned()
+    } else if !row.direction_text.trim().is_empty() {
+        row.direction_text.trim().to_owned()
+    } else {
+        id.to_owned()
     }
 }
 
 /// Localize the Host `status_id` (`queued` / `running` / `paused` /
 /// `completed` / `failed` / `cancelled`); unknown values keep `status_text`.
 pub fn status_label(row: &TransferRowData) -> String {
-    match row.status_id.trim().to_ascii_lowercase().as_str() {
-        "queued" => i18n::t("queued").to_owned(),
-        "running" => i18n::t("running").to_owned(),
-        "paused" => i18n::t("paused").to_owned(),
-        "completed" => i18n::t("completed").to_owned(),
-        "failed" => i18n::t("failed").to_owned(),
-        "cancelled" | "canceled" => i18n::t("cancelled").to_owned(),
-        _ if !row.status_text.trim().is_empty() => row.status_text.trim().to_owned(),
-        _ => row.status_id.trim().to_owned(),
+    let id = row.status_id.trim();
+    if id.eq_ignore_ascii_case("queued") {
+        i18n::t("queued").to_owned()
+    } else if id.eq_ignore_ascii_case("running") {
+        i18n::t("running").to_owned()
+    } else if id.eq_ignore_ascii_case("paused") {
+        i18n::t("paused").to_owned()
+    } else if id.eq_ignore_ascii_case("completed") {
+        i18n::t("completed").to_owned()
+    } else if id.eq_ignore_ascii_case("failed") {
+        i18n::t("failed").to_owned()
+    } else if id.eq_ignore_ascii_case("cancelled") || id.eq_ignore_ascii_case("canceled") {
+        i18n::t("cancelled").to_owned()
+    } else if !row.status_text.trim().is_empty() {
+        row.status_text.trim().to_owned()
+    } else {
+        id.to_owned()
     }
 }
 
@@ -513,7 +525,10 @@ impl ShellView {
         panel_width: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let view = self.state().transfers.clone();
+        // Read the frame's shared state through an O(1) handle instead of
+        // deep-cloning the whole projected view (rows + strings) every frame.
+        let state = self.state.clone();
+        let view = &state.transfers;
         let compact = panel_width < 360.0;
 
         let body = div()
@@ -670,10 +685,10 @@ fn transfer_row(
     let direction = direction_label(row);
     let status = status_label(row);
     let trailing = row_trailing_text(row);
-    let name = if row.file_name_text.trim().is_empty() {
-        row.source_text.clone()
+    let name: &str = if row.file_name_text.trim().is_empty() {
+        row.source_text.as_str()
     } else {
-        row.file_name_text.clone()
+        row.file_name_text.as_str()
     };
     let name_color = if row.is_failed {
         theme.critical
@@ -729,6 +744,7 @@ fn transfer_row(
     );
 
     if row.is_failed && !row.error_text.trim().is_empty() {
+        let error: SharedString = SharedString::from(row.error_text.as_str());
         content = content.child(accessibility::with_tooltip(
             div()
                 .id(SharedString::from(format!("transfer-error-{index}")))
@@ -737,8 +753,8 @@ fn transfer_row(
                 .truncate()
                 .text_size(px(10.5))
                 .text_color(theme.critical)
-                .child(SharedString::from(row.error_text.clone())),
-            SharedString::from(row.error_text.clone()),
+                .child(error.clone()),
+            error,
             theme,
         ));
     } else {
@@ -772,7 +788,11 @@ fn transfer_row(
     }
 
     let mut actions = div().flex().flex_none().flex_row().items_center().gap_0p5();
-    for action in row_actions(row) {
+    // Iterate the fixed action list directly: no per-row `Vec` allocation.
+    for action in TransferRowAction::ALL
+        .into_iter()
+        .filter(|action| action.allowed(row))
+    {
         let label = SharedString::from(i18n::t(action.label()));
         actions = actions.child(icon_action_button(
             SharedString::from(format!("transfer-{}-{}-{}", row.id, action.id(), index)),

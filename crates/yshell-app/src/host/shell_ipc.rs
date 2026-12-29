@@ -424,7 +424,15 @@ pub enum HostToShell {
     },
     HostTickResult {
         id: u64,
+        /// Aggregate dirty (`ui_dirty || terminal_dirty`); kept for older Shells.
         dirty: bool,
+        /// UI/runtime state changed. Optional on the wire: an older Host only
+        /// sends `dirty`, in which case this is `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ui_dirty: Option<bool>,
+        /// Terminal output changed. Optional on the wire (see `ui_dirty`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_dirty: Option<bool>,
         window_count: u32,
         shutdown: bool,
     },
@@ -647,13 +655,15 @@ pub fn handle_shell_stream(
                     let (tx, rx) = oneshot();
                     jobs.push(ShellJob::HostTick { reply: tx });
                     match rx.recv_timeout(Duration::from_secs(30)) {
-                        Ok(Ok((dirty, window_count, shutdown))) => write_msg(
+                        Ok(Ok(reply)) => write_msg(
                             &mut writer,
                             &HostToShell::HostTickResult {
                                 id,
-                                dirty,
-                                window_count,
-                                shutdown,
+                                dirty: reply.dirty,
+                                ui_dirty: Some(reply.ui_dirty),
+                                terminal_dirty: Some(reply.terminal_dirty),
+                                window_count: reply.window_count,
+                                shutdown: reply.shutdown,
                             },
                         )?,
                         Ok(Err(message)) => {
@@ -1598,5 +1608,74 @@ mod tests {
         let encoded = serde_json::to_value(&wire).expect("font encodes");
         let decoded: WireFontSelection = serde_json::from_value(encoded).expect("font decodes");
         assert_eq!(decoded.to_font_selection(), file);
+    }
+
+    /// The split dirty fields are optional on the wire: an older Host (or a
+    /// test fixture) that only sends `dirty` still decodes (both `None`), and
+    /// the Host only emits them when present.
+    #[test]
+    fn host_tick_result_split_dirty_fields_are_optional() {
+        let legacy: HostToShell = serde_json::from_value(serde_json::json!({
+            "type": "host_tick_result",
+            "id": 4,
+            "dirty": true,
+            "window_count": 2,
+            "shutdown": false
+        }))
+        .expect("legacy tick decodes");
+        match legacy {
+            HostToShell::HostTickResult {
+                id,
+                dirty,
+                ui_dirty,
+                terminal_dirty,
+                window_count,
+                shutdown,
+            } => {
+                assert_eq!(id, 4);
+                assert!(dirty);
+                assert_eq!(ui_dirty, None);
+                assert_eq!(terminal_dirty, None);
+                assert_eq!(window_count, 2);
+                assert!(!shutdown);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let split: HostToShell = serde_json::from_value(serde_json::json!({
+            "type": "host_tick_result",
+            "id": 5,
+            "dirty": true,
+            "ui_dirty": false,
+            "terminal_dirty": true,
+            "window_count": 1,
+            "shutdown": false
+        }))
+        .expect("split tick decodes");
+        match split {
+            HostToShell::HostTickResult {
+                dirty,
+                ui_dirty,
+                terminal_dirty,
+                ..
+            } => {
+                assert!(dirty);
+                assert_eq!(ui_dirty, Some(false));
+                assert_eq!(terminal_dirty, Some(true));
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let legacy_shape = serde_json::to_value(HostToShell::HostTickResult {
+            id: 6,
+            dirty: false,
+            ui_dirty: None,
+            terminal_dirty: None,
+            window_count: 1,
+            shutdown: false,
+        })
+        .expect("legacy-shape tick encodes");
+        assert!(legacy_shape.get("ui_dirty").is_none());
+        assert!(legacy_shape.get("terminal_dirty").is_none());
     }
 }

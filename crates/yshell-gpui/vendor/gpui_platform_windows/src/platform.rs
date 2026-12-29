@@ -45,6 +45,10 @@ struct TrackedWindow {
     /// Whether the window was presentable at the last vsync. Only the vsync
     /// thread uses it.
     presentable: AtomicBool,
+    /// Frame demand shared with the window (`frame_waker` / `schedule_frame`).
+    /// The vsync thread consumes it and only then invalidates the window, so
+    /// idle windows no longer receive a `WM_PAINT` on every refresh tick.
+    frame_demand: Arc<AtomicBool>,
 }
 
 impl TrackedWindow {
@@ -487,7 +491,9 @@ impl WindowsPlatform {
                     };
                     for hwnd in all_windows.read().iter() {
                         let presentable = is_window_presentable(hwnd.as_raw());
-                        if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
+                        let presentability_changed =
+                            hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable;
+                        if presentability_changed {
                             unsafe {
                                 PostMessageW(
                                     Some(hwnd.as_raw()),
@@ -507,10 +513,26 @@ impl WindowsPlatform {
                                 hwnd.frame_signal.take();
                             }
                         }
-                        unsafe {
-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
-                                .ok()
-                                .log_err();
+                        // Consume demand even while not presentable: a window
+                        // that was hidden or minimized is invalidated anyway
+                        // when it becomes presentable again, and GPUI keeps
+                        // its own dirty flag until the frame is actually drawn.
+                        let frame_demand = hwnd.frame_demand.swap(false, Ordering::Relaxed);
+                        // Demand-driven invalidation: GPUI's frame waker /
+                        // `schedule_frame` (dirty view, next-frame callback,
+                        // animation interval, throttled retry, accessibility
+                        // activation, ...) or a presentability transition
+                        // (first show, restore from minimize, reveal after
+                        // cloaking) produce the WM_PAINT that enters
+                        // draw_window -> request_frame. An idle window is no
+                        // longer invalidated, and its UI thread no longer woken,
+                        // on every vsync tick.
+                        if presentable && (frame_demand || presentability_changed) {
+                            unsafe {
+                                RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
+                                    .ok()
+                                    .log_err();
+                            }
                         }
                     }
                 }
@@ -783,6 +805,7 @@ impl Platform for WindowsPlatform {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
             presentable: AtomicBool::new(false),
+            frame_demand: window.state.frame_demand.clone(),
         });
 
         Ok(Box::new(window))

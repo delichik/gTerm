@@ -62,6 +62,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -115,6 +116,55 @@ fn terminal_slot(painter: &TerminalPainter) -> TerminalSlot {
         cursor: painter.cursor(),
         links: painter.links(),
     }
+}
+
+/// Whether the projection renders a real multi-leaf split workspace (same rule
+/// as `SplitWorkspaceState::is_split`: active split with at least two leaves).
+fn split_is_rendered(projection: &ShellProjection) -> bool {
+    projection.workspace_split.active && projection.workspace_split.leaves.len() > 1
+}
+
+/// The focused leaf of a rendered split, mirroring
+/// `SplitWorkspaceState::focused_leaf`: the Host's per-leaf `focused` flag
+/// first, then the leaf whose `pane_id` matches `focused_pane`. `None` when the
+/// projection is not a rendered split (the single-pane workspace uses the
+/// primary slot anyway).
+fn focused_split_pane(projection: &ShellProjection) -> Option<i32> {
+    if !split_is_rendered(projection) {
+        return None;
+    }
+    let split = &projection.workspace_split;
+    split
+        .leaves
+        .iter()
+        .find(|leaf| leaf.focused)
+        .or_else(|| {
+            split
+                .leaves
+                .iter()
+                .find(|leaf| leaf.pane_id == split.focused_pane)
+        })
+        .map(|leaf| leaf.pane_id)
+}
+
+/// A split leaf's frames are carried by the primary painter/terminal slot when
+/// it is the focused leaf: leaf events for it would only rasterize an unused
+/// second bitmap.
+fn leaf_carried_by_primary(projection: Option<&ShellProjection>, pane_id: i32) -> bool {
+    projection.and_then(focused_split_pane) == Some(pane_id)
+}
+
+/// A pane the new projection still renders as a live terminal leaf (the same
+/// rule the Host worker uses before fetching a leaf frame). A pane that was
+/// closed or switched to a non-terminal mode must never be re-seeded from the
+/// previous focused pane's stale primary snapshot.
+fn split_leaf_is_live_terminal(projection: &ShellProjection, pane_id: i32) -> bool {
+    split_is_rendered(projection)
+        && projection
+            .workspace_split
+            .leaves
+            .iter()
+            .any(|leaf| leaf.pane_id == pane_id && leaf.mode_text == "terminal" && !leaf.empty)
 }
 
 fn config_dir_from_args() -> Option<PathBuf> {
@@ -355,12 +405,14 @@ struct SharedUi {
     /// projection arrived before its GPUI build closure ran.
     cached_projections: BTreeMap<u64, ShellProjection>,
     /// Latest primary / secondary terminal snapshots per window id (same
-    /// late-build seeding).
-    cached_snapshots: BTreeMap<u64, Option<WireTerminalSnapshot>>,
-    cached_secondary_snapshots: BTreeMap<u64, Option<WireTerminalSnapshot>>,
+    /// late-build seeding). Written only while the GPUI window has not been
+    /// built yet, then taken by `build_main_window` and shared as `Arc` with
+    /// the painter so seeding never deep-clones the cell grid.
+    cached_snapshots: BTreeMap<u64, Option<Arc<WireTerminalSnapshot>>>,
+    cached_secondary_snapshots: BTreeMap<u64, Option<Arc<WireTerminalSnapshot>>>,
     /// Stage F (Q7): latest per-split-leaf snapshots per window id, keyed by
     /// Host pane id (late-build seeding, parallel to `cached_snapshots`).
-    cached_leaf_snapshots: BTreeMap<u64, BTreeMap<i32, Option<WireTerminalSnapshot>>>,
+    cached_leaf_snapshots: BTreeMap<u64, BTreeMap<i32, Option<Arc<WireTerminalSnapshot>>>>,
     /// Host window ids whose GPUI window build is in flight.
     opening: BTreeSet<u64>,
     /// Tool kinds whose native window build is in flight.
@@ -733,21 +785,23 @@ fn build_main_window(
     worker: Rc<HostWorker>,
     shared: Shared,
 ) -> Entity<ShellView> {
+    // The snapshot maps are late-build seeds only: take them (Arc-shared, so
+    // the first repaint does not deep-clone the grid) and drop the seed entries
+    // so a built window no longer retains these build-only copies.
     let (cached_projection, cached_snapshot, cached_secondary, cached_leaf_snapshots) = {
-        let state = shared.borrow();
+        let mut state = shared.borrow_mut();
+        let cached_projection = state.cached_projections.get(&host_id).cloned();
+        let cached_snapshot = state.cached_snapshots.remove(&host_id).flatten();
+        let cached_secondary = state.cached_secondary_snapshots.remove(&host_id).flatten();
+        let cached_leaf_snapshots = state
+            .cached_leaf_snapshots
+            .remove(&host_id)
+            .unwrap_or_default();
         (
-            state.cached_projections.get(&host_id).cloned(),
-            state.cached_snapshots.get(&host_id).cloned().flatten(),
-            state
-                .cached_secondary_snapshots
-                .get(&host_id)
-                .cloned()
-                .flatten(),
-            state
-                .cached_leaf_snapshots
-                .get(&host_id)
-                .cloned()
-                .unwrap_or_default(),
+            cached_projection,
+            cached_snapshot,
+            cached_secondary,
+            cached_leaf_snapshots,
         )
     };
     let initial_state = cached_projection
@@ -786,13 +840,20 @@ fn build_main_window(
     // `HostEvent::LeafSnapshot`).
     let mut leaf_painters: BTreeMap<i32, TerminalPainter> = BTreeMap::new();
     let mut initial_leaf_slots: BTreeMap<i32, TerminalSlot> = BTreeMap::new();
+    // The focused leaf is carried by the primary painter/terminal slot (the
+    // view renders it from `self.terminal`), so never seed a second leaf frame
+    // or slot for it.
+    let focused_leaf_pane = cached_projection.as_ref().and_then(focused_split_pane);
     for (pane_id, snapshot) in cached_leaf_snapshots {
         let Some(snapshot) = snapshot else {
             continue;
         };
+        if focused_leaf_pane == Some(pane_id) {
+            continue;
+        }
         let mut leaf_painter = TerminalPainter::new();
         leaf_painter.set_scale(initial_scale);
-        if leaf_painter.update_snapshot(&snapshot) {
+        if leaf_painter.update_shared_snapshot(&snapshot) {
             initial_leaf_slots.insert(pane_id, terminal_slot(&leaf_painter));
         }
         leaf_painters.insert(pane_id, leaf_painter);
@@ -800,12 +861,12 @@ fn build_main_window(
     let mut last_session_key = None;
     if let Some(snapshot) = cached_snapshot {
         last_session_key = Some(snapshot.session_key.clone());
-        if painter.update_snapshot(&snapshot) {
+        if painter.update_shared_snapshot(&snapshot) {
             initial_primary_slot = terminal_slot(&painter);
         }
     }
     if let Some(snapshot) = cached_secondary {
-        if secondary_painter.update_snapshot(&snapshot) {
+        if secondary_painter.update_shared_snapshot(&snapshot) {
             initial_secondary_slot = terminal_slot(&secondary_painter);
         }
     }
@@ -2499,10 +2560,38 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
             let mut stale_leaf_panes: Vec<i32> = Vec::new();
             let mut request_empty_close = false;
             let mut request_window_close_from_flag = false;
+            let mut unfocused_leaf_seed: Option<(i32, Arc<WireTerminalSnapshot>)> = None;
+            let mut newly_focused_leaf: Option<i32> = None;
             {
                 let mut shared_state = shared.borrow_mut();
                 let main_id = shared_state.main_windows.keys().next().copied();
                 if let Some(window) = shared_state.main_windows.get_mut(&window_id) {
+                    // Split focus may move between projections while the Host
+                    // leaf dedup will not resend an unchanged leaf frame. When
+                    // a pane leaves focus, take the shared primary snapshot so
+                    // its leaf painter/slot can be re-seeded below without a
+                    // second raster per event; a pane entering focus drops its
+                    // unused leaf pixels (the view shows the primary slot).
+                    let old_focused = window
+                        .latest_projection
+                        .as_ref()
+                        .and_then(focused_split_pane);
+                    let new_focused = focused_split_pane(&projection);
+                    if old_focused != new_focused {
+                        if let Some(old_pane_id) = old_focused {
+                            if split_is_rendered(&projection) {
+                                if let Some(snapshot) = window.painter.shared_snapshot() {
+                                    unfocused_leaf_seed = Some((old_pane_id, snapshot));
+                                }
+                            }
+                        }
+                        newly_focused_leaf = new_focused;
+                        if let Some(new_pane_id) = new_focused {
+                            if let Some(painter) = window.leaf_painters.get_mut(&new_pane_id) {
+                                painter.clear();
+                            }
+                        }
+                    }
                     window.latest_projection = Some(projection.clone());
                     let stale: Vec<i32> = window
                         .leaf_painters
@@ -2560,6 +2649,57 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                     this.set_terminal_slot_leaf(pane_id, TerminalSlot::Empty, cx);
                 });
             }
+            if let Some(pane_id) = newly_focused_leaf {
+                let _ = view.update(cx, |this, cx| {
+                    this.set_terminal_slot_leaf(pane_id, TerminalSlot::Empty, cx);
+                });
+            }
+            if let Some((pane_id, snapshot)) = unfocused_leaf_seed {
+                // The newly unfocused pane is no longer carried by the primary
+                // slot; seed its leaf frame from the shared primary snapshot at
+                // its own leaf scale (no Host re-fetch, no grid clone).
+                let leaf_scale = view
+                    .read_with(&*cx, |this, _| {
+                        this.leaf_viewport_metrics()
+                            .get(&pane_id)
+                            .map(|(_, _, scale)| *scale)
+                    })
+                    .unwrap_or_else(|| {
+                        shared
+                            .borrow()
+                            .main_windows
+                            .get(&window_id)
+                            .map_or(1.0, |window| window.painter.scale())
+                    });
+                let mut seeded_slot: Option<TerminalSlot> = None;
+                {
+                    let mut shared_state = shared.borrow_mut();
+                    if let Some(window) = shared_state.main_windows.get_mut(&window_id) {
+                        // Focus may have moved again while this event was handled.
+                        if !leaf_carried_by_primary(window.latest_projection.as_ref(), pane_id)
+                            && window.latest_projection.as_ref().is_some_and(|projection| {
+                                split_leaf_is_live_terminal(projection, pane_id)
+                            })
+                        {
+                            let painter = window.leaf_painters.entry(pane_id).or_default();
+                            painter.set_scale(leaf_scale);
+                            painter.update_shared_snapshot(&snapshot);
+                            if painter.image().is_some() {
+                                window
+                                    .leaf_session_keys
+                                    .insert(pane_id, snapshot.session_key.clone());
+                                window.last_leaf_viewport_sync.remove(&pane_id);
+                                seeded_slot = Some(terminal_slot(painter));
+                            }
+                        }
+                    }
+                }
+                if let Some(slot) = seeded_slot {
+                    let _ = view.update(cx, |this, cx| {
+                        this.set_terminal_slot_leaf(pane_id, slot, cx);
+                    });
+                }
+            }
             if request_empty_close {
                 let worker = worker_of(shared);
                 worker.send(HostCommand::RequestCloseWindow { window_id });
@@ -2586,7 +2726,7 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                 if !state.forgotten.contains(&window_id) {
                     state
                         .cached_snapshots
-                        .insert(window_id, snapshot.as_deref().cloned());
+                        .insert(window_id, snapshot.map(|boxed| Arc::new(*boxed)));
                 }
                 return;
             };
@@ -2603,12 +2743,12 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                 if state.forgotten.contains(&window_id) {
                     return;
                 }
-                state
-                    .cached_snapshots
-                    .insert(window_id, snapshot.as_deref().cloned());
                 if let Some(window) = state.main_windows.get_mut(&window_id) {
                     match snapshot {
                         Some(snapshot) => {
+                            // Share the event's owned snapshot with the painter
+                            // instead of cloning the whole cell grid.
+                            let snapshot: Arc<WireTerminalSnapshot> = Arc::new(*snapshot);
                             if window.last_session_key.as_deref()
                                 != Some(snapshot.session_key.as_str())
                             {
@@ -2617,7 +2757,7 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                                 window.last_viewport_sync = None;
                                 window.last_session_key = Some(snapshot.session_key.clone());
                             }
-                            if window.painter.update_snapshot(&snapshot) {
+                            if window.painter.update_shared_snapshot(&snapshot) {
                                 changed_slot = Some(terminal_slot(&window.painter));
                             }
                         }
@@ -2658,7 +2798,7 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                 if !state.forgotten.contains(&window_id) {
                     state
                         .cached_secondary_snapshots
-                        .insert(window_id, snapshot.as_deref().cloned());
+                        .insert(window_id, snapshot.map(|boxed| Arc::new(*boxed)));
                 }
                 return;
             };
@@ -2668,13 +2808,11 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                 if state.forgotten.contains(&window_id) {
                     return;
                 }
-                state
-                    .cached_secondary_snapshots
-                    .insert(window_id, snapshot.as_deref().cloned());
                 if let Some(window) = state.main_windows.get_mut(&window_id) {
                     match snapshot {
                         Some(snapshot) => {
-                            if window.secondary_painter.update_snapshot(&snapshot) {
+                            let snapshot: Arc<WireTerminalSnapshot> = Arc::new(*snapshot);
+                            if window.secondary_painter.update_shared_snapshot(&snapshot) {
                                 changed_slot = Some(terminal_slot(&window.secondary_painter));
                             }
                         }
@@ -2698,6 +2836,9 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
             // Stage F (Q7): one split leaf's own real terminal frame. Each
             // pane id gets its own TerminalPainter + TerminalSlot; a `None`
             // clears that leaf back to the honest "waiting for terminal" state.
+            // The focused leaf of the current projection is already carried by
+            // the primary painter / terminal slot (`self.terminal`), so its
+            // leaf event is skipped: no second raster, leaf painter or slot.
             let existing_view = shared
                 .borrow()
                 .main_windows
@@ -2705,13 +2846,21 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                 .map(|window| window.view.clone());
             let Some(view) = existing_view else {
                 let mut state = shared.borrow_mut();
-                if !state.forgotten.contains(&window_id) {
-                    state
-                        .cached_leaf_snapshots
-                        .entry(window_id)
-                        .or_default()
-                        .insert(pane_id, snapshot.as_deref().cloned());
+                if state.forgotten.contains(&window_id) {
+                    return;
                 }
+                // Before the window is built the primary snapshot seed
+                // (`cached_snapshots`) carries the focused leaf; never seed a
+                // duplicate leaf frame for it. The projection always arrives
+                // before its leaf frames (same worker refresh order).
+                if leaf_carried_by_primary(state.cached_projections.get(&window_id), pane_id) {
+                    return;
+                }
+                state
+                    .cached_leaf_snapshots
+                    .entry(window_id)
+                    .or_default()
+                    .insert(pane_id, snapshot.map(|boxed| Arc::new(*boxed)));
                 return;
             };
             let mut changed_slot: Option<TerminalSlot> = None;
@@ -2720,14 +2869,22 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                 if state.forgotten.contains(&window_id) {
                     return;
                 }
-                state
-                    .cached_leaf_snapshots
-                    .entry(window_id)
-                    .or_default()
-                    .insert(pane_id, snapshot.as_deref().cloned());
+                match state.main_windows.get(&window_id) {
+                    Some(window) => {
+                        if leaf_carried_by_primary(window.latest_projection.as_ref(), pane_id) {
+                            // Focused leaf: the view renders it from the primary
+                            // slot. Its leaf painter pixels were cleared when
+                            // focus arrived; an unchanged frame is re-seeded from
+                            // the shared primary snapshot when focus moves off.
+                            return;
+                        }
+                    }
+                    None => return,
+                }
                 if let Some(window) = state.main_windows.get_mut(&window_id) {
                     match snapshot {
                         Some(snapshot) => {
+                            let snapshot: Arc<WireTerminalSnapshot> = Arc::new(*snapshot);
                             // A different session under the same pane id may
                             // have its own PTY size; resync that leaf's grid.
                             let session_changed = window
@@ -2741,7 +2898,7 @@ fn handle_host_event(event: HostEvent, cx: &mut gpui::AsyncApp, shared: &Shared)
                                 window.last_leaf_viewport_sync.remove(&pane_id);
                             }
                             let painter = window.leaf_painters.entry(pane_id).or_default();
-                            if painter.update_snapshot(&snapshot) {
+                            if painter.update_shared_snapshot(&snapshot) {
                                 changed_slot = Some(terminal_slot(painter));
                             }
                         }
@@ -2995,10 +3152,36 @@ fn sync_window_terminals(cx: &mut gpui::AsyncApp, shared: &Shared) {
             // Stage F (Q7): every split leaf gets its own painter scale/repaint
             // and its own PTY grid sync (`sync_window_pane_terminal_size`), so
             // 3+ leaves are not stuck at a default grid or sharing one size.
+            // The focused leaf is carried by the primary painter above (slot +
+            // `sync_window_terminal_size`), so it is skipped here: it must not
+            // create an un-appeared leaf painter whose default font metrics
+            // would resize the focused PTY grid wrongly.
+            let focused_leaf_pane = window
+                .latest_projection
+                .as_ref()
+                .and_then(focused_split_pane);
             let mut leaf_slots: Vec<(i32, TerminalSlot)> = Vec::new();
             let mut leaf_syncs: Vec<(i32, u16, u16)> = Vec::new();
             for (pane_id, (leaf_w, leaf_h, leaf_scale)) in &leaf_metrics {
                 let pane_id = *pane_id;
+                if focused_leaf_pane == Some(pane_id) {
+                    // The focused leaf still needs its own immediate PTY grid
+                    // sync (`sync_window_pane_terminal_size`) even though its
+                    // pixels come from the primary painter: otherwise resizing
+                    // a split would wait for the primary path's 192ms tick.
+                    // Use the primary painter's renderer metrics (do not
+                    // create a default-font leaf painter that would report the
+                    // wrong cell metrics).
+                    if has_projection {
+                        let (columns, rows) = window.painter.terminal_size(*leaf_w, *leaf_h);
+                        let key = (columns, rows, *leaf_scale);
+                        if window.last_leaf_viewport_sync.get(&pane_id) != Some(&key) {
+                            window.last_leaf_viewport_sync.insert(pane_id, key);
+                            leaf_syncs.push((pane_id, columns, rows));
+                        }
+                    }
+                    continue;
+                }
                 let painter = window.leaf_painters.entry(pane_id).or_default();
                 let changed = painter.set_scale(*leaf_scale);
                 if changed && painter.repaint() {
@@ -4128,5 +4311,68 @@ mod tests {
             opened.as_ref().map(|p| p.phase.clone()),
             Some(FolderReturnPhase::EditorOpen)
         ));
+    }
+
+    fn split_projection(focused_pane: i32, leaves: &[(i32, bool)]) -> ShellProjection {
+        ShellProjection {
+            workspace_split: yshell_gpui_wire::WorkspaceSplitProjection {
+                active: true,
+                focused_pane,
+                pane_count: i32::try_from(leaves.len()).unwrap_or(i32::MAX),
+                leaves: leaves
+                    .iter()
+                    .map(|&(pane_id, focused)| yshell_gpui_wire::WorkspacePaneLeaf {
+                        pane_id,
+                        focused,
+                        mode_text: "terminal".to_owned(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The focused-leaf rule must mirror the view (`SplitWorkspaceState::
+    /// focused_leaf`: per-leaf `focused` flag first, then `focused_pane`), and
+    /// only inside a rendered multi-leaf split.
+    #[test]
+    fn focused_split_pane_mirrors_the_view_rule() {
+        let flagged = split_projection(1, &[(1, false), (2, true)]);
+        assert_eq!(focused_split_pane(&flagged), Some(2));
+
+        let by_pane_id = split_projection(4, &[(3, false), (4, false), (5, false)]);
+        assert_eq!(focused_split_pane(&by_pane_id), Some(4));
+
+        let no_matching_leaf = split_projection(9, &[(3, false), (4, false)]);
+        assert_eq!(focused_split_pane(&no_matching_leaf), None);
+
+        let mut inactive = by_pane_id.clone();
+        inactive.workspace_split.active = false;
+        assert_eq!(focused_split_pane(&inactive), None);
+
+        let single_leaf = split_projection(3, &[(3, true)]);
+        assert_eq!(focused_split_pane(&single_leaf), None);
+
+        assert_eq!(focused_split_pane(&ShellProjection::default()), None);
+    }
+
+    /// Leaf events for the focused leaf are carried by the primary painter /
+    /// terminal slot and must be skipped; every other leaf is still handled.
+    #[test]
+    fn leaf_carried_by_primary_only_for_the_focused_split_leaf() {
+        let projection = split_projection(4, &[(3, false), (4, false)]);
+        assert!(leaf_carried_by_primary(Some(&projection), 4));
+        assert!(!leaf_carried_by_primary(Some(&projection), 3));
+        assert!(!leaf_carried_by_primary(Some(&projection), 99));
+        assert!(!leaf_carried_by_primary(None, 4));
+        // An inactive / single-leaf projection never carries a leaf in the
+        // primary slot, so leaf events stay handled.
+        let mut inactive = projection.clone();
+        inactive.workspace_split.active = false;
+        assert!(!leaf_carried_by_primary(Some(&inactive), 4));
+        let single = split_projection(4, &[(4, true)]);
+        assert!(!leaf_carried_by_primary(Some(&single), 4));
     }
 }

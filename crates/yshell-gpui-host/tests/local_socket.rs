@@ -740,6 +740,8 @@ fn open_window_notifications_are_consumed_once_and_skipped_during_requests() {
             HostToShell::HostTickResult {
                 id: 1,
                 dirty: false,
+                ui_dirty: None,
+                terminal_dirty: None,
                 window_count: 1,
                 shutdown: false,
             },

@@ -80,7 +80,7 @@
 //! * Esc closes the manager; a left click on the scrim closes it; clicks
 //!   inside the card never do.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -2629,26 +2629,10 @@ impl ShellView {
         // Arm (or clear) the fade-out ghost's deadline before snapshotting the
         // state for this frame.
         self.sync_sessions_manager_menu_fade(cx);
-        // Native Sessions Manager window: full-bleed content, native titlebar is
-        // the only titlebar (no inner title/×, no scrim, no rounded card/shadow/
-        // black surround). The in-shell fallback keeps the centered card.
-        let embedded = self.tool_kind.is_some();
-        let tree = self.state.session_tree.clone();
-        // One-shot reveal (Host-selected row on open, including the folder
-        // just created from the manager): request the minimal scroll before
-        // this frame's list is laid out. A row hidden by a search/collapse
-        // keeps waiting until the projection makes it visible.
-        self.sessions_manager.scroll.reveal_pending(&tree);
-        let list_scroll = self.sessions_manager.scroll.handle().clone();
-        let view = self.state.sessions_manager.clone();
-        let query = self.sessions_manager.query.clone();
-        let cursor = self.sessions_manager.cursor;
-        let focus = self.sessions_manager.focus;
-        let notice = self.sessions_manager.notice.clone();
-        let target_id = target_session_id(&tree, cursor);
-        let connect_enabled = target_id.is_some();
         // Destructive delete confirmation owns the overlay: render only its
-        // card until Cancel/Esc or the Host answer clears it.
+        // card until Cancel/Esc or the Host answer clears it. Decided before
+        // borrowing the projected state below so the `&mut self` overlay
+        // helper does not collide with that borrow.
         if let Some(confirm) = self.sessions_manager.confirm_delete.clone() {
             return Some(self.sessions_manager_delete_overlay(
                 theme,
@@ -2665,11 +2649,33 @@ impl ShellView {
                 cx,
             ));
         }
+        // Native Sessions Manager window: full-bleed content, native titlebar is
+        // the only titlebar (no inner title/×, no scrim, no rounded card/shadow/
+        // black surround). The in-shell fallback keeps the centered card.
+        let embedded = self.tool_kind.is_some();
+        // Read the projection through an O(1) shared-state handle: borrow the
+        // tree and manager view for this frame instead of deep-cloning rows and
+        // strings on every frame.
+        let state = self.state.clone();
+        let tree = &state.session_tree;
+        let view = &state.sessions_manager;
+        // One-shot reveal (Host-selected row on open, including the folder
+        // just created from the manager): request the minimal scroll before
+        // this frame's list is laid out. A row hidden by a search/collapse
+        // keeps waiting until the projection makes it visible.
+        self.sessions_manager.scroll.reveal_pending(tree);
+        let list_scroll = self.sessions_manager.scroll.handle().clone();
+        let query = &self.sessions_manager.query;
+        let cursor = self.sessions_manager.cursor;
+        let focus = self.sessions_manager.focus;
+        let notice = self.sessions_manager.notice.as_deref();
+        let target_id = target_session_id(tree, cursor);
+        let connect_enabled = target_id.is_some();
         let action_pending = self.sessions_manager.action_pending();
-        let rename = self.sessions_manager.rename.clone();
+        let rename = self.sessions_manager.rename.as_ref();
         let query_caret = self.sessions_manager.query_caret;
-        let row_menu = self.sessions_manager.row_menu.clone();
-        let row_menu_closing = self.sessions_manager.row_menu_closing.clone();
+        let row_menu = self.sessions_manager.row_menu.as_ref();
+        let row_menu_closing = self.sessions_manager.row_menu_closing.as_ref();
         let row_menu_close_serial = self.sessions_manager.row_menu_close_serial;
         let reduce_motion = self.state.settings.reduce_motion;
 
@@ -2742,7 +2748,7 @@ impl ShellView {
             .aria_label(placeholder)
             .aria_placeholder(placeholder);
         if !query.is_empty() {
-            field = field.aria_value(SharedString::from(query.clone()));
+            field = field.aria_value(SharedString::from(query.as_str()));
         }
         let field = field
             .flex()
@@ -2810,7 +2816,7 @@ impl ShellView {
                         })
                 } else if focus == SessionsManagerFocus::Search {
                     text_edit::line_with_caret(
-                        &query,
+                        query.as_str(),
                         query_caret,
                         14.0,
                         theme.text_primary,
@@ -2827,7 +2833,7 @@ impl ShellView {
                         .truncate()
                         .text_sm()
                         .text_color(theme.text_primary)
-                        .child(SharedString::from(query.clone()))
+                        .child(SharedString::from(query.as_str()))
                 },
             )
             .when(!query.is_empty(), |el| {
@@ -2942,6 +2948,17 @@ impl ShellView {
                 }),
             );
 
+        // Index the live status rows once for this frame (first row wins, as
+        // `status_for` did). Looking each session up twice per row through the
+        // linear `status_for` scan made a full-tree render O(rows x status).
+        let mut status_by_session: HashMap<&str, &SavedSessionStatusRow> =
+            HashMap::with_capacity(view.status_rows.len());
+        for status_row in &view.status_rows {
+            status_by_session
+                .entry(status_row.session_id.as_str())
+                .or_insert(status_row);
+        }
+
         if tree.is_empty() {
             let title = if !query.trim().is_empty() {
                 "No sessions match the search."
@@ -2970,12 +2987,15 @@ impl ShellView {
                 let depth = row.indent_depth();
                 let indent = session_tree::indent(depth);
                 let session_icon = icons::session_row_icon_name(&row.icon_name, &row.session_type);
-                let label = if row.label.is_empty() {
-                    row.id.clone()
+                // Shared label handle: repeated `aria_label` / row-child /
+                // menu-label uses share one buffer (cheap clones) instead of
+                // re-allocating the row label several times per frame.
+                let label: SharedString = if row.label.is_empty() {
+                    SharedString::from(row.id.as_str())
                 } else {
-                    row.label.clone()
+                    SharedString::from(row.label.as_str())
                 };
-                let detail = row.detail.clone();
+                let detail = row.detail.as_str();
                 let selected = row.selected;
                 let cursor_here = cursor == Some(index);
                 let row_id = row.id.clone();
@@ -2986,7 +3006,7 @@ impl ShellView {
                     let a11y_expand_id = row_id.clone();
                     let a11y_collapse_id = row_id.clone();
                     let menu_id = row_id.clone();
-                    let menu_label = label.clone();
+                    let menu_label = label.to_string();
                     // Dragged session rows can be dropped on any folder row
                     // (including the Saved Sessions root and collapsed folders).
                     let drop_folder_id = row_id.clone();
@@ -2996,7 +3016,7 @@ impl ShellView {
                             // E4c: selectable folder row -> ListItem: UIA
                             // SelectionItem (Select) + ExpandCollapse both map.
                             .role(Role::ListItem)
-                            .aria_label(SharedString::from(label.clone()))
+                            .aria_label(label.clone())
                             .aria_expanded(expanded)
                             .aria_selected(selected)
                             .flex()
@@ -3111,33 +3131,27 @@ impl ShellView {
                                 theme.text_secondary,
                             ))
                             .child(icons::icon("folder", icons::ICON_SM, theme.text_secondary))
-                            .child(if rename.as_ref().is_some_and(|draft| draft.id == row_id) {
-                                inline_rename_field(
-                                    &rename
-                                        .as_ref()
-                                        .map(|draft| draft.text.clone())
-                                        .unwrap_or_default(),
-                                    rename.as_ref().map(|draft| draft.caret).unwrap_or_default(),
-                                    theme,
-                                    cx,
-                                )
-                            } else {
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "sessions-manager-folder-label-{row_id}"
-                                    )))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(SharedString::from(label))
-                            })
+                            .child(
+                                if let Some(draft) = rename.filter(|draft| draft.id == row_id) {
+                                    inline_rename_field(&draft.text, draft.caret, theme, cx)
+                                } else {
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "sessions-manager-folder-label-{row_id}"
+                                        )))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(label.clone())
+                                },
+                            )
                             .when(!detail.is_empty(), |el| {
                                 el.child(
                                     div()
                                         .flex_none()
                                         .text_xs()
                                         .text_color(theme.text_muted)
-                                        .child(SharedString::from(sessions_count_badge(&detail))),
+                                        .child(SharedString::from(sessions_count_badge(detail))),
                                 )
                             });
                     list = list.child(session_tree::with_guides(row_el, depth, theme));
@@ -3153,19 +3167,16 @@ impl ShellView {
                         .py_1p5()
                         .text_xs()
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(label));
+                        .child(label.clone());
                     list = list.child(session_tree::with_guides(row_el, depth, theme));
                     continue;
                 }
 
-                let status_state = view
-                    .status_for(&row_id)
+                let status_row = status_by_session.get(row.id.as_str()).copied();
+                let status_state = status_row
                     .map(|row| row.state_text.as_str())
                     .unwrap_or("idle");
-                let status_error = view
-                    .status_for(&row_id)
-                    .map(|row| row.error_text.clone())
-                    .unwrap_or_default();
+                let status_error = status_row.map(|row| row.error_text.as_str()).unwrap_or("");
                 let status_label = session_status_label(status_state);
                 let status_color = match status_state {
                     "connected" => theme.success,
@@ -3180,12 +3191,12 @@ impl ShellView {
                     theme.text_secondary
                 };
                 let menu_id = row_id.clone();
-                let menu_label = label.clone();
+                let menu_label = label.to_string();
                 let item = div()
                     .id(SharedString::from(format!("sessions-manager-row-{index}")))
                     // E4c: selectable session row -> ListItem (UIA SelectionItem).
                     .role(Role::ListItem)
-                    .aria_label(SharedString::from(label.clone()))
+                    .aria_label(label.clone())
                     .aria_selected(selected)
                     .flex()
                     .flex_row()
@@ -3209,7 +3220,7 @@ impl ShellView {
                     .on_drag(
                         SessionDragPayload {
                             session_id: row_id.clone(),
-                            label: label.clone(),
+                            label: label.to_string(),
                             icon_name: session_icon,
                         },
                         {
@@ -3268,19 +3279,10 @@ impl ShellView {
                                     .gap_2()
                                     .min_w_0()
                                     .child(
-                                        if rename.as_ref().is_some_and(|draft| draft.id == row_id) {
-                                            inline_rename_field(
-                                                &rename
-                                                    .as_ref()
-                                                    .map(|draft| draft.text.clone())
-                                                    .unwrap_or_default(),
-                                                rename
-                                                    .as_ref()
-                                                    .map(|draft| draft.caret)
-                                                    .unwrap_or_default(),
-                                                theme,
-                                                cx,
-                                            )
+                                        if let Some(draft) =
+                                            rename.filter(|draft| draft.id == row_id)
+                                        {
+                                            inline_rename_field(&draft.text, draft.caret, theme, cx)
                                         } else {
                                             div()
                                                 .id(SharedString::from(format!(
@@ -3289,7 +3291,7 @@ impl ShellView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
-                                                .child(SharedString::from(label))
+                                                .child(label.clone())
                                         },
                                     ),
                             )
@@ -3301,7 +3303,7 @@ impl ShellView {
                                         .text_xs()
                                         .text_color(theme.critical)
                                         .child(SharedString::from(session_error_display(
-                                            &status_error,
+                                            status_error,
                                         ))),
                                 )
                             }),
@@ -3330,7 +3332,7 @@ impl ShellView {
             .gap_1()
             .w_full()
             .flex_none();
-        if !notice.as_deref().unwrap_or_default().trim().is_empty() {
+        if !notice.unwrap_or_default().trim().is_empty() {
             summary_row = summary_row.child(
                 div()
                     .flex()
@@ -3349,7 +3351,7 @@ impl ShellView {
                             .min_w_0()
                             .text_xs()
                             .text_color(theme.critical)
-                            .child(SharedString::from(notice.clone().unwrap_or_default())),
+                            .child(SharedString::from(notice.unwrap_or_default())),
                     ),
             );
         }
@@ -3462,7 +3464,7 @@ impl ShellView {
             // Fade-out ghost of the row menu that just closed: card only (no
             // scrim / listeners / occluder / a11y), pure opacity 1 → 0 over
             // CLOSE_MS, painted below any newly opened menu.
-            if let Some(closing) = row_menu_closing.as_ref() {
+            if let Some(closing) = row_menu_closing {
                 if !reduce_motion {
                     root = root.child(self.sessions_manager_row_menu(
                         closing,
@@ -3474,7 +3476,7 @@ impl ShellView {
                     ));
                 }
             }
-            if let Some(menu) = row_menu.as_ref() {
+            if let Some(menu) = row_menu {
                 let menu_scrim = manager_menu_scrim(menu, cx);
                 let menu_card = self.sessions_manager_row_menu(
                     menu,
@@ -3517,7 +3519,7 @@ impl ShellView {
             .child(card);
 
         let mut root = scrim;
-        if let Some(closing) = row_menu_closing.as_ref() {
+        if let Some(closing) = row_menu_closing {
             if !reduce_motion {
                 root = root.child(self.sessions_manager_row_menu(
                     closing,
@@ -3529,7 +3531,7 @@ impl ShellView {
                 ));
             }
         }
-        if let Some(menu) = row_menu.as_ref() {
+        if let Some(menu) = row_menu {
             let menu_scrim = manager_menu_scrim(menu, cx);
             let menu_card = self.sessions_manager_row_menu(
                 menu,

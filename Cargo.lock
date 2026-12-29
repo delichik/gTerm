@@ -7097,6 +7097,7 @@ dependencies = [
 name = "yshell-gpui-wire"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "yshell-plugin-wire",
@@ -7189,9 +7190,11 @@ dependencies = [
 name = "yshell-terminal"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "flate2",
  "regex",
  "serde",
+ "serde_json",
  "swash",
  "unicode-width 0.1.14",
  "vte",

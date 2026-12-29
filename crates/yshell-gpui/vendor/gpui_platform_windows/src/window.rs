@@ -6,7 +6,10 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
-    sync::{Arc, Once, atomic::AtomicBool},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -63,6 +66,14 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub frame_signal: Arc<PlatformFrameSignal>,
+    /// Frame demand shared with the platform's vsync thread. `frame_waker`
+    /// and `schedule_frame` only set this flag; the vsync thread turns it
+    /// into a single `RedrawWindow`/`WM_PAINT` at the next refresh tick. This
+    /// keeps frame requests coalesced at the monitor cadence and leaves idle
+    /// windows without a message-loop wakeup. It is an `Arc<AtomicBool>` so
+    /// the waker may be called from any thread and is independent of the
+    /// window's UI-thread state.
+    pub frame_demand: Arc<AtomicBool>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -180,6 +191,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            frame_demand: Arc::new(AtomicBool::new(false)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -1057,6 +1069,23 @@ impl PlatformWindow for WindowsWindow {
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.state.callbacks.request_frame.set(Some(callback));
+    }
+
+    /// Asks the vsync thread to invalidate this window at the next refresh
+    /// tick. Drawing still happens through the regular `WM_PAINT` ->
+    /// `request_frame` path, so re-entrant draws and coalescing are unchanged.
+    fn schedule_frame(&self) {
+        self.state.frame_demand.store(true, Ordering::Relaxed);
+    }
+
+    /// The frame source is the vsync thread's per-window invalidation; the
+    /// waker only records demand for it. It never touches the HWND or GPUI
+    /// state directly, so it can run re-entrantly or off the UI thread.
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let frame_demand = self.state.frame_demand.clone();
+        Some(Rc::new(move || {
+            frame_demand.store(true, Ordering::Relaxed);
+        }))
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {

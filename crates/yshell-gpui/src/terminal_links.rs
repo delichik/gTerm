@@ -68,20 +68,23 @@ pub fn link_at(links: &[LinkSpan], column: u16, row: u16) -> Option<&LinkSpan> {
 /// non-empty host part after `://`).
 #[must_use]
 pub fn is_openable_url(uri: &str) -> bool {
-    let lower = uri.to_ascii_lowercase();
-    let rest = if let Some(rest) = lower.strip_prefix("https://") {
-        rest
-    } else if let Some(rest) = lower.strip_prefix("http://") {
-        rest
+    let bytes = uri.as_bytes();
+    let rest = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        &bytes[8..]
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        &bytes[7..]
     } else {
         return false;
     };
+    let host_end = rest
+        .iter()
+        .position(|byte| matches!(byte, b'/' | b'?' | b'#'))
+        .unwrap_or(rest.len());
     !rest.is_empty()
-        && !rest.starts_with('/')
-        && rest
-            .chars()
-            .take_while(|character| *character != '/' && *character != '?' && *character != '#')
-            .any(|character| character.is_ascii_alphanumeric())
+        && !rest.starts_with(b"/")
+        && rest[..host_end]
+            .iter()
+            .any(|byte| byte.is_ascii_alphanumeric())
         && !uri
             .chars()
             .any(|character| character.is_whitespace() || character.is_control())
@@ -251,6 +254,13 @@ pub fn detect_links(
         return Vec::new();
     }
     let mut links = detect_osc8_links(columns, rows, cells, hyperlinks);
+    // Reused across rows: a viewport frame can be 40+ rows tall, and the
+    // previous per-row scratch allocations (four Vecs and a lowercase copy)
+    // were paid on every link pass.
+    let mut characters: Vec<char> = Vec::with_capacity(columns);
+    let mut columns_of: Vec<u16> = Vec::with_capacity(columns);
+    let mut widths: Vec<u16> = Vec::with_capacity(columns);
+    let mut lower: Vec<char> = Vec::with_capacity(columns);
     for row in 0..rows {
         let start = usize::from(row) * columns;
         if start >= cells.len() {
@@ -258,11 +268,11 @@ pub fn detect_links(
         }
         let end = start.saturating_add(columns).min(cells.len());
         let row_cells = &cells[start..end];
-        let mut characters: Vec<char> = Vec::new();
+        characters.clear();
         // Column of each character and the number of cells its grapheme spans
         // (1 or 2 for a wide glyph continuation).
-        let mut columns_of: Vec<u16> = Vec::new();
-        let mut widths: Vec<u16> = Vec::new();
+        columns_of.clear();
+        widths.clear();
         for (index, cell) in row_cells.iter().enumerate() {
             if cell.wide_continuation {
                 continue;
@@ -288,10 +298,12 @@ pub fn detect_links(
         if characters.is_empty() {
             continue;
         }
-        let lower: Vec<char> = characters
-            .iter()
-            .map(|character| character.to_ascii_lowercase())
-            .collect();
+        lower.clear();
+        lower.extend(
+            characters
+                .iter()
+                .map(|character| character.to_ascii_lowercase()),
+        );
         let mut index = 0;
         'scan: while index < characters.len() {
             let prefix_len =

@@ -389,7 +389,15 @@ pub enum HostToShell {
     },
     HostTickResult {
         id: u64,
+        /// Aggregate dirty (`ui_dirty || terminal_dirty`); kept for older Shells.
         dirty: bool,
+        /// UI/runtime state changed. Optional: an older Host only sends `dirty`
+        /// (decodes as `None`, consumers fall back to `dirty`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ui_dirty: Option<bool>,
+        /// Terminal output changed. Optional: same compatibility as `ui_dirty`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_dirty: Option<bool>,
         window_count: u32,
         shutdown: bool,
     },
@@ -682,6 +690,66 @@ mod tests {
         }))
         .expect("ui_call_result");
         assert_eq!(result.request_id(), Some(5));
+    }
+
+    #[test]
+    fn host_tick_result_split_dirty_fields_are_optional() {
+        let legacy: HostToShell = serde_json::from_value(json!({
+            "type": "host_tick_result",
+            "id": 3,
+            "dirty": true,
+            "window_count": 1,
+            "shutdown": false
+        }))
+        .expect("legacy tick decodes");
+        assert!(matches!(
+            legacy,
+            HostToShell::HostTickResult {
+                dirty: true,
+                ui_dirty: None,
+                terminal_dirty: None,
+                window_count: 1,
+                shutdown: false,
+                ..
+            }
+        ));
+
+        let split = HostToShell::HostTickResult {
+            id: 4,
+            dirty: true,
+            ui_dirty: Some(false),
+            terminal_dirty: Some(true),
+            window_count: 1,
+            shutdown: false,
+        };
+        let encoded = serde_json::to_value(&split).expect("split tick encodes");
+        assert_eq!(encoded["dirty"], json!(true));
+        assert_eq!(encoded["ui_dirty"], json!(false));
+        assert_eq!(encoded["terminal_dirty"], json!(true));
+        let decoded: HostToShell = serde_json::from_value(encoded).expect("split tick decodes");
+        match decoded {
+            HostToShell::HostTickResult {
+                ui_dirty,
+                terminal_dirty,
+                ..
+            } => {
+                assert_eq!(ui_dirty, Some(false));
+                assert_eq!(terminal_dirty, Some(true));
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let legacy_shape = serde_json::to_value(HostToShell::HostTickResult {
+            id: 5,
+            dirty: false,
+            ui_dirty: None,
+            terminal_dirty: None,
+            window_count: 1,
+            shutdown: false,
+        })
+        .expect("legacy-shape tick encodes");
+        assert!(legacy_shape.get("ui_dirty").is_none());
+        assert!(legacy_shape.get("terminal_dirty").is_none());
     }
 
     #[test]

@@ -1355,10 +1355,47 @@ fn claim_serial_hex_keyboard(
 
 type LeafViewportMetrics = Rc<RefCell<BTreeMap<i32, (f32, f32, f32)>>>;
 
+/// Shared, copy-on-write owner of the projected [`ShellState`] held by
+/// [`ShellView`].
+///
+/// `ShellView` keeps one `Rc` so a render frame takes an O(1) snapshot of the
+/// whole state instead of deep-cloning every `String` / `Vec` / dialog slice
+/// each frame. Reads go through `Deref`. The rare view-local in-place edits
+/// (Quick Connect focus/caret, Quick Commands collapsed sections,
+/// `apply_local`) go through `DerefMut`, which clones only while another
+/// handle — the frame's snapshot — is still alive.
+#[derive(Clone)]
+pub(crate) struct SharedShellState(Rc<ShellState>);
+
+impl SharedShellState {
+    fn new(state: ShellState) -> Self {
+        Self(Rc::new(state))
+    }
+
+    /// O(1) snapshot handle for the frame currently being rendered.
+    fn shared(&self) -> Rc<ShellState> {
+        Rc::clone(&self.0)
+    }
+}
+
+impl std::ops::Deref for SharedShellState {
+    type Target = ShellState;
+
+    fn deref(&self) -> &ShellState {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedShellState {
+    fn deref_mut(&mut self) -> &mut ShellState {
+        Rc::make_mut(&mut self.0)
+    }
+}
+
 pub struct ShellView {
     /// Projection-derived shell state. `pub(crate)` so sibling view modules
     /// (Find, Sessions Manager, ...) can read it via `self.state`.
-    pub(crate) state: ShellState,
+    pub(crate) state: SharedShellState,
     theme: Theme,
     terminal: TerminalSlot,
     /// Host terminal frame for the non-focused split leaf (secondary snapshot
@@ -1797,7 +1834,7 @@ impl ShellView {
     fn with_theme(cx: &mut Context<Self>, state: ShellState, theme: Theme) -> Self {
         let reduce_motion = state.settings.reduce_motion;
         let this = Self {
-            state,
+            state: SharedShellState::new(state),
             theme,
             terminal: TerminalSlot::Empty,
             terminal_secondary: TerminalSlot::Empty,
@@ -2263,7 +2300,7 @@ impl ShellView {
         // modal over the shell: they own the keyboard and close any local
         // popup/prompt the same way the other Host-driven modals do.
         let sftp_dialog_visible = state.sftp.subdialog_visible();
-        self.state = state;
+        self.state = SharedShellState::new(state);
         self.sync_plugin_prompt_state();
         // Serial advanced strip: focus only survives while the strip and its
         // HEX block are shown; leaving serial entirely drops the local draft.
@@ -2842,9 +2879,35 @@ impl ShellView {
         self.on_key_down(&ev, window, cx);
     }
 
+    /// Whether the workspace currently paints at least one Host terminal
+    /// frame. Terminal slots are always stored so the next visible render
+    /// picks up the newest frame, but installing one only requests a redraw
+    /// when a frame can actually be seen: Quick Connect covering the
+    /// workspace, a no-tabs workspace and tool windows never show it, and a
+    /// redraw there would repaint the whole window for nothing.
+    fn terminal_frame_visible(&self) -> bool {
+        if self.tool_kind.is_some() {
+            return false;
+        }
+        if self.state.split.is_split() {
+            let focused_pane = self.state.split.focused_leaf().map(|leaf| leaf.pane_id);
+            return self.state.split.leaves.iter().any(|leaf| {
+                let leaf_focused = focused_pane == Some(leaf.pane_id);
+                let covered_by_quick_connect = leaf_focused && self.state.quick_connect.visible;
+                !covered_by_quick_connect && (leaf.is_terminal() || leaf.is_new_tab())
+            });
+        }
+        matches!(
+            self.state.workspace_content(),
+            WorkspaceContent::Terminal { .. }
+        )
+    }
+
     pub fn set_terminal_slot(&mut self, slot: TerminalSlot, cx: &mut Context<Self>) {
         self.terminal = slot;
-        cx.notify();
+        if self.terminal_frame_visible() {
+            cx.notify();
+        }
     }
 
     /// Install the Host terminal frame for the first non-focused split leaf
@@ -2854,7 +2917,9 @@ impl ShellView {
     /// [`TerminalSlot::Empty`].
     pub fn set_terminal_slot_secondary(&mut self, slot: TerminalSlot, cx: &mut Context<Self>) {
         self.terminal_secondary = slot;
-        cx.notify();
+        if self.terminal_frame_visible() {
+            cx.notify();
+        }
     }
 
     /// Stage F (Q7): install one split leaf's own Host terminal frame, keyed by
@@ -2873,7 +2938,9 @@ impl ShellView {
         } else {
             self.terminal_leaves.insert(pane_id, slot);
         }
-        cx.notify();
+        if self.terminal_frame_visible() {
+            cx.notify();
+        }
     }
 
     /// Stage F (Q7): every split leaf's content viewport `(logical_w,
@@ -7176,7 +7243,7 @@ impl Render for ShellView {
         }
         self.apply_titlebar_theme(window);
         let theme = self.theme.clone();
-        let state = self.state.clone();
+        let state = self.state.shared();
         let viewport = window.viewport_size();
 
         let mut root = div()

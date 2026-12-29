@@ -4,11 +4,13 @@
 //! session cleanup themselves (D38).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+use yshell_core::SessionState;
 
 use crate::error::{AppError, AppResult};
 use crate::mcp_server::McpInbox;
@@ -25,7 +27,7 @@ use super::shell_inbox::{ShellCommand, ShellInbox};
 use super::shell_ipc::{
     capture_pane_terminal_snapshot, capture_terminal_snapshot, projection_json, ShellRegistry,
 };
-use super::shell_jobs::{ShellJob, ShellJobInbox};
+use super::shell_jobs::{HostTickReply, ShellJob, ShellJobInbox};
 use super::spawn::spawn_mcp_daemon;
 use super::tray::TrayBridge;
 use super::HostWakeup;
@@ -115,6 +117,116 @@ pub struct HostService {
     sftp_job_rx: Option<std::sync::mpsc::Receiver<crate::sftp_jobs::SftpJobMessage>>,
     /// Plugin hub shared with the runtime; commands/events pumped every tick.
     plugin_host: PluginHost,
+}
+
+/// One tab's projection-visible fields that a Host tick can change indirectly
+/// (unread badge, fallback/rebound session, title).
+#[derive(PartialEq, Eq)]
+struct TabUiFingerprint {
+    tab_id: String,
+    unread: u32,
+    local_shell_fallback: bool,
+    retained_title: Option<String>,
+    session_id: Option<String>,
+    new_page_session_id: Option<String>,
+}
+
+/// One session's projection-visible terminal geometry (scrollback length,
+/// viewport offset/columns/rows, scrollbar enablement, screen content,
+/// selection summary). Terminal output changes these even when no
+/// `mark_ui_dirty` fires, so they must be part of the tick fingerprint.
+#[derive(PartialEq, Eq)]
+struct SessionUiFingerprint {
+    key: String,
+    state: SessionState,
+    viewport: (u16, u16, usize, usize),
+    has_scrollback: bool,
+    has_screen_content: bool,
+    selection: Option<(usize, usize)>,
+}
+
+/// Projection-visible runtime state that can change as a side effect of
+/// `poll_all_terminal_outputs_dirty`: unread badges, session state, sync-group
+/// chips, SFTP cwd follow, terminal dataflow flags and status text.
+///
+/// Captured before and after the poll so a tick can be split into:
+/// * `ui_dirty` when this fingerprint changed — the projection must be
+///   refetched (anything visible in it may be stale);
+/// * `terminal_dirty` when only terminal grid frames changed.
+///
+/// Only small scalars/short lists are copied; the projection itself is never
+/// cloned here.
+#[derive(PartialEq, Eq)]
+struct TickUiFingerprint {
+    tabs: Vec<TabUiFingerprint>,
+    active_tab_id: Option<String>,
+    active_session_id: Option<String>,
+    focused_window: Option<u64>,
+    sessions: Vec<SessionUiFingerprint>,
+    status_kind: String,
+    status_text: String,
+    input_sync_members: BTreeSet<String>,
+    input_sync_paused: bool,
+    input_sync_notice_kind: String,
+    input_sync_notice_param: String,
+    sftp_path: String,
+    sftp_listing_kind: String,
+    sftp_listing_loading: bool,
+    terminal_activity: BTreeMap<Option<u64>, (bool, bool)>,
+    requested_window_close: Option<u64>,
+}
+
+impl TickUiFingerprint {
+    fn capture(runtime: &AppRuntime) -> Self {
+        Self {
+            tabs: runtime
+                .tabs
+                .iter()
+                .map(|tab| TabUiFingerprint {
+                    tab_id: tab.tab_id.clone(),
+                    unread: tab.unread,
+                    local_shell_fallback: tab.local_shell_fallback,
+                    retained_title: tab.retained_title.clone(),
+                    session_id: tab.session_id().map(str::to_owned),
+                    new_page_session_id: tab.new_page_session_id.clone(),
+                })
+                .collect(),
+            active_tab_id: runtime.active_tab_id.clone(),
+            active_session_id: runtime.active_session_id.clone(),
+            focused_window: runtime.focused_window,
+            sessions: runtime
+                .sessions
+                .iter()
+                .map(|(key, session)| {
+                    let metrics = session.terminal_viewport_metrics();
+                    SessionUiFingerprint {
+                        key: key.clone(),
+                        state: session.state,
+                        viewport: (
+                            metrics.columns,
+                            metrics.rows,
+                            metrics.top_absolute_row,
+                            metrics.viewport_offset,
+                        ),
+                        has_scrollback: session.has_scrollback(),
+                        has_screen_content: session.has_screen_content(),
+                        selection: session.terminal_selection_summary(),
+                    }
+                })
+                .collect(),
+            status_kind: runtime.status_kind.clone(),
+            status_text: runtime.status_text.clone(),
+            input_sync_members: runtime.input_sync.members.clone(),
+            input_sync_paused: runtime.input_sync.paused,
+            input_sync_notice_kind: runtime.input_sync.notice_kind.clone(),
+            input_sync_notice_param: runtime.input_sync.notice_param.clone(),
+            sftp_path: runtime.sftp_path.clone(),
+            sftp_listing_kind: runtime.sftp_listing.kind_id().to_owned(),
+            sftp_listing_loading: runtime.is_sftp_listing_loading(),
+            terminal_activity: runtime.terminal_activity_reported.clone(),
+            requested_window_close: runtime.requested_window_close,
+        }
+    }
 }
 
 impl HostService {
@@ -665,29 +777,22 @@ impl HostService {
                     let _ = reply.send(result);
                 }
                 ShellJob::HostTick { reply } => {
-                    let dirty = {
+                    let (ui_dirty, terminal_dirty) = {
                         let mut runtime = self.runtime.borrow_mut();
-                        let mut dirty = false;
+                        let mut ui_dirty = false;
                         if let Some(rx) = self.connect_job_rx.as_ref() {
                             while let Ok(message) = rx.try_recv() {
                                 let _ = runtime.apply_connect_job_message(message);
-                                dirty = true;
+                                ui_dirty = true;
                             }
                         }
                         if runtime.expire_stalled_connect_jobs() {
-                            dirty = true;
+                            ui_dirty = true;
                         }
                         if let Some(rx) = self.sftp_job_rx.as_ref() {
                             while let Ok(message) = rx.try_recv() {
                                 let _ = runtime.apply_sftp_job_message(message);
-                                dirty = true;
-                            }
-                        }
-                        match runtime.poll_all_terminal_outputs_dirty() {
-                            Ok(true) => dirty = true,
-                            Ok(false) => {}
-                            Err(error) => {
-                                tracing::warn!(error = %error, "host terminal poll failed");
+                                ui_dirty = true;
                             }
                         }
                         // SFTP probes/listings run on the control worker; the
@@ -695,23 +800,45 @@ impl HostService {
                         // so a slow/hung SFTP operation can no longer freeze
                         // Shell UiCall/HostTick handling.
                         if runtime.pump_sftp_control() {
-                            dirty = true;
+                            ui_dirty = true;
                         }
                         if runtime.poll_proxy_test_result() {
-                            dirty = true;
+                            ui_dirty = true;
                         }
                         if runtime.pump_login_script() {
-                            dirty = true;
+                            ui_dirty = true;
                         }
                         if runtime.pending_remote_edit.is_some()
                             || runtime.is_sftp_listing_loading()
                         {
-                            dirty = true;
+                            ui_dirty = true;
                         }
+                        // Terminal polling also folds in projection-visible
+                        // state changes (unread badges, session state, sync
+                        // chips, SFTP cwd follow, dataflow flags). A tick is
+                        // terminal-only only when none of those changed; any
+                        // fingerprint change still needs a full projection
+                        // refetch, exactly like the old aggregate dirty.
+                        let before = TickUiFingerprint::capture(&runtime);
+                        let polled = match runtime.poll_all_terminal_outputs_dirty() {
+                            Ok(dirty) => dirty,
+                            Err(error) => {
+                                tracing::warn!(error = %error, "host terminal poll failed");
+                                false
+                            }
+                        };
+                        let projection_changed =
+                            polled && before != TickUiFingerprint::capture(&runtime);
+                        let terminal_dirty = polled && !projection_changed;
+                        if projection_changed {
+                            ui_dirty = true;
+                        }
+                        // Consumed last so a UI-dirty mark set by the poll
+                        // itself is still folded into this tick.
                         if runtime.take_ui_dirty() {
-                            dirty = true;
+                            ui_dirty = true;
                         }
-                        dirty
+                        (ui_dirty, terminal_dirty)
                     };
                     let pending = {
                         let mut runtime = self.runtime.borrow_mut();
@@ -721,11 +848,14 @@ impl HostService {
                         let _ = self.adopt_session_worker(worker);
                     }
                     let plugin_dirty = self.pump_plugins();
-                    let _ = reply.send(Ok((
-                        dirty || plugin_dirty,
-                        self.shell_registry.total_windows(),
-                        self.shutdown_requested,
-                    )));
+                    let ui_dirty = ui_dirty || plugin_dirty;
+                    let _ = reply.send(Ok(HostTickReply {
+                        dirty: ui_dirty || terminal_dirty,
+                        ui_dirty,
+                        terminal_dirty,
+                        window_count: self.shell_registry.total_windows(),
+                        shutdown: self.shutdown_requested,
+                    }));
                 }
                 ShellJob::GetProjection { window_id, reply } => {
                     let runtime = self.runtime.borrow();
@@ -1410,5 +1540,101 @@ mod tests {
             .take_events()
             .into_iter()
             .any(|event| matches!(event, HostEvent::WorkerFaulted { session_id } if session_id == "ses_1")));
+    }
+
+    fn host_tick_reply(host: &mut HostService) -> HostTickReply {
+        let (tx, rx) = crate::host::shell_jobs::oneshot();
+        host.shell_jobs.push(ShellJob::HostTick { reply: tx });
+        host.drain_shell_jobs().expect("drain shell jobs");
+        rx.try_recv().expect("tick reply").expect("tick result")
+    }
+
+    /// Replace the active session's shell with an offline test shell that has
+    /// `output` bytes pending for the next terminal poll.
+    fn attach_test_shell_output(runtime: &mut AppRuntime, output: &[u8]) {
+        let session_key = runtime.active_session_id.clone().expect("active session");
+        let shell_config = runtime.sessions[&session_key].ssh_config.clone();
+        let mut shell =
+            yshell_test_support::TestShellSession::open(&shell_config).expect("test shell");
+        shell.clear_pending_output();
+        shell.push_pending_output(output.to_vec());
+        runtime
+            .sessions
+            .get_mut(&session_key)
+            .expect("session")
+            .attach_shell_session(Box::new(shell));
+    }
+
+    /// Pending terminal output with no projection-visible state change marks
+    /// only `terminal_dirty`; a UI change (mark_ui_dirty / UiCall) marks only
+    /// `ui_dirty`; the aggregate `dirty` keeps the old meaning.
+    #[test]
+    fn host_tick_splits_terminal_output_from_ui_dirty() {
+        let temp = TempDir::new().expect("temp");
+        let mut runtime = runtime_in(&temp);
+        runtime
+            .handle_quick_connect("alice@example.com:2200")
+            .expect("quick connect");
+        attach_test_shell_output(&mut runtime, b"one\r\n");
+        let _ = runtime.take_ui_dirty();
+        let host = HostService::start(runtime).expect("host");
+        let mut host = host.borrow_mut();
+        let _ = host.runtime.borrow_mut().take_ui_dirty();
+
+        // Prime the dataflow-flag baseline: the first output tick may also
+        // light the projection's activity indicator (a UI change), so only
+        // the aggregate dirty contract is asserted here.
+        let primed = host_tick_reply(&mut host);
+        assert!(
+            primed.dirty,
+            "output must still make the old aggregate dirty"
+        );
+
+        // Sustained output inside the activity hold window: the grid changed
+        // but nothing the projection carries did, so this is terminal-only.
+        attach_test_shell_output(&mut host.runtime.borrow_mut(), b"two\r\n");
+        let _ = host.runtime.borrow_mut().take_ui_dirty();
+        let terminal = host_tick_reply(&mut host);
+        assert!(
+            terminal.terminal_dirty,
+            "pending terminal output must be terminal_dirty: {terminal:?}"
+        );
+        assert!(
+            !terminal.ui_dirty,
+            "output-only tick must not request a projection refresh: {terminal:?}"
+        );
+        assert!(
+            terminal.dirty,
+            "aggregate dirty = ui_dirty || terminal_dirty"
+        );
+        assert_eq!(
+            terminal.dirty,
+            terminal.ui_dirty || terminal.terminal_dirty,
+            "aggregate dirty keeps the old OR contract"
+        );
+
+        host.runtime.borrow_mut().mark_ui_dirty();
+        let ui = host_tick_reply(&mut host);
+        assert!(ui.ui_dirty, "UI change must set ui_dirty: {ui:?}");
+        assert!(
+            !ui.terminal_dirty,
+            "a UI-only tick must not be reported as terminal output: {ui:?}"
+        );
+        assert_eq!(ui.dirty, ui.ui_dirty || ui.terminal_dirty);
+    }
+
+    #[test]
+    fn host_tick_ui_only_change_keeps_terminal_clean() {
+        let temp = TempDir::new().expect("temp");
+        let runtime = runtime_in(&temp);
+        let host = HostService::start(runtime).expect("host");
+        let mut host = host.borrow_mut();
+        let _ = host.runtime.borrow_mut().take_ui_dirty();
+
+        host.runtime.borrow_mut().mark_ui_dirty();
+        let reply = host_tick_reply(&mut host);
+        assert!(reply.ui_dirty, "UI change must set ui_dirty: {reply:?}");
+        assert!(!reply.terminal_dirty, "no terminal output: {reply:?}");
+        assert!(reply.dirty, "aggregate dirty must stay true");
     }
 }

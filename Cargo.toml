@@ -68,6 +68,39 @@ strip = "symbols"
 [profile.release.package.yshell-terminal]
 opt-level = 3
 
+# GPUI engine hot paths run on every frame: element-tree request_layout /
+# prepaint / paint traversal, Taffy layout and measure cache lookup, text
+# shaping and glyph rasterization, the D3D11 atlas upload and SVG
+# rasterization. Keep the workspace-wide -Os + fat LTO strategy for size, and
+# raise only these engine crates (all present in the Windows dependency graph
+# of yshell-gpui, checked with `cargo metadata --filter-platform
+# x86_64-pc-windows-gnu` + Cargo.lock) to opt-level 3. Cargo only applies
+# these overrides to packages that actually participate in the build.
+[profile.release.package.gpui]
+opt-level = 3
+[profile.release.package.gpui_platform]
+opt-level = 3
+[profile.release.package.gpui_platform_windows]
+opt-level = 3
+[profile.release.package.gpui_renderer_d3d11]
+opt-level = 3
+[profile.release.package.gpui_util]
+opt-level = 3
+[profile.release.package.gpui_scheduler]
+opt-level = 3
+[profile.release.package.taffy]
+opt-level = 3
+[profile.release.package.harfrust]
+opt-level = 3
+[profile.release.package.swash]
+opt-level = 3
+[profile.release.package.usvg]
+opt-level = 3
+[profile.release.package.resvg]
+opt-level = 3
+[profile.release.package.tiny-skia]
+opt-level = 3
+
 # OpenSSH encrypted-key generation/serialization runs bcrypt-pbkdf and the
 # AES/blowfish primitives. In an unoptimized debug Host build those pure-Rust
 # crates can make a single passphrase-protected Generate/Import take minutes

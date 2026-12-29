@@ -12,11 +12,14 @@
 //!   `register_window [0]` → `focus_window [0]` → first projection + snapshot
 //!   refresh → `set_window_count(1)` (the Slint Shell publishes the live count
 //!   in `create_remote_window` after the first frame was applied).
-//! * Tick (~16 ms): `host_tick`; refresh `get_projection(0)` and
-//!   `get_terminal_snapshot(0, false)` when the Host is dirty, after a failed
-//!   refresh, after any UiCall (success or failure), and after a recovered tick
-//!   failure — the Host projection is authoritative, so the UI is re-synced
-//!   even when the Host reports `dirty == false`.
+//! * Tick (~16 ms): `host_tick`; a UI-dirty (or forced) tick refreshes
+//!   `get_projection(0)` and `get_terminal_snapshot(0, false)`, as does a
+//!   failed refresh, any UiCall (success or failure), a recovered tick failure
+//!   or a Host restart. A terminal-only tick (`terminal_dirty` without
+//!   `ui_dirty`) skips `get_projection` and refetches terminal snapshots from
+//!   the cached projection. A legacy Host that only reports the aggregate
+//!   `dirty` keeps the old full refresh. The Host projection is authoritative,
+//!   so the UI is re-synced even when the Host reports `dirty == false`.
 //! * Heartbeat: first successful tick and then roughly every 2 s, carrying the
 //!   live window count. The Host's stale-shell pruner is 45 s.
 //! * Consecutive `host_tick` failures: each failure is reported; after 3 the
@@ -50,10 +53,13 @@
 //! # Multi-window
 //!
 //! The worker tracks the set of live Host window ids (initially `{0}`). Every
-//! refresh polls `get_projection(id)` + `get_terminal_snapshot(id, false)` for
-//! each live window and tags the emitted [`HostEvent`]s with `window_id`; when a
-//! window's projection reports an active split it also fetches
-//! `get_terminal_snapshot(id, true)`. New windows are always allocated by the
+//! UI-dirty/forced refresh polls `get_projection(id)` +
+//! `get_terminal_snapshot(id, false)` for each live window and tags the emitted
+//! [`HostEvent`]s with `window_id`; when a window's projection reports an active
+//! split it also fetches `get_terminal_snapshot(id, true)`. A terminal-only tick
+//! refetches snapshots from the cached projection (per-leaf frames are always
+//! requested because the cached projection's frame ids may be older than the
+//! live grid). New windows are always allocated by the
 //! Host: `allocate_window` (File > New Window / second-launch `OpenWindow`) and
 //! `move_tab_to_new_window` return the Host window id, which the worker records
 //! and forwards as [`HostEvent::WindowOpened`]. `window_count` in
@@ -403,7 +409,20 @@ fn worker_main(
     // dirty tick; cleared on Host restart / reconnect / forgotten windows.
     let mut leaf_snapshots = LeafSnapshotState::default();
 
-    let mut force_refresh = match refresh(&client, &events, &windows, &mut leaf_snapshots) {
+    // Latest projection per live window. A terminal-only tick reuses it to
+    // decide which split leaves exist / whether secondary snapshots apply
+    // without asking the Host for the whole projection again. Cleared on Host
+    // restart / reconnect and when a window is forgotten.
+    let mut latest_projections: BTreeMap<u64, ShellProjection> = BTreeMap::new();
+
+    let mut force_refresh = match refresh(
+        &client,
+        &events,
+        &windows,
+        &mut leaf_snapshots,
+        &mut latest_projections,
+        true,
+    ) {
         Ok(()) => false,
         Err(error) => {
             report_error(&client, &events, error);
@@ -523,6 +542,7 @@ fn worker_main(
                 }
                 Ok(HostCommand::ForgetWindow { window_id }) => {
                     leaf_snapshots.forget(window_id);
+                    latest_projections.remove(&window_id);
                     let removed = windows.remove(&window_id);
                     let len = windows.len();
                     // Keep the Host's window_count in step with the windows the
@@ -581,7 +601,7 @@ fn worker_main(
             break;
         }
 
-        match client.host_tick() {
+        match client.host_tick_detailed() {
             Ok(tick) => {
                 let recovered = std::mem::take(&mut consecutive_tick_errors) > 0;
                 if tick.shutdown {
@@ -631,13 +651,30 @@ fn worker_main(
                     }
                 }
                 let republish_count = bootstrap_done;
-                if tick.dirty || force_refresh {
+                let ui_dirty = tick.ui_dirty;
+                let terminal_dirty = tick.terminal_dirty;
+                // A UI-dirty / forced tick refetches projections; a
+                // terminal-only tick only needs fresh snapshots. UI-dirty also
+                // fetches snapshots because the active tab / split / frame may
+                // have changed with the projection.
+                let need_projection = ui_dirty || force_refresh;
+                let need_snapshots = need_projection || terminal_dirty;
+                if need_snapshots {
                     // A reconnected / restarted Host may report the same frame
-                    // ids for different content; never trust the old leaf keys.
+                    // ids for different content; never trust the old leaf keys
+                    // or cached projections.
                     if host_restarted || recovered {
                         leaf_snapshots.clear();
+                        latest_projections.clear();
                     }
-                    match refresh(&client, &events, &windows, &mut leaf_snapshots) {
+                    match refresh(
+                        &client,
+                        &events,
+                        &windows,
+                        &mut leaf_snapshots,
+                        &mut latest_projections,
+                        need_projection,
+                    ) {
                         Ok(()) => force_refresh = false,
                         Err(error) => {
                             // Keep retrying on the next tick even if the Host
@@ -1038,6 +1075,70 @@ impl LeafSnapshotState {
     }
 }
 
+/// Fetch, decode and emit one window's projection, returning it so the caller
+/// can cache it for later terminal-only ticks.
+fn fetch_projection(
+    client: &HostShellClient,
+    events: &Sender<HostEvent>,
+    window_id: u64,
+) -> Result<ShellProjection, String> {
+    let value = client
+        .get_projection(window_id)
+        .map_err(|error| format!("get_projection: {error}"))?;
+    let projection = ShellProjection::from_value(value)
+        .map_err(|error| format!("projection decode: {error}"))?;
+    let _ = events.send(HostEvent::Projection {
+        window_id,
+        projection: Box::new(projection.clone()),
+    });
+    Ok(projection)
+}
+
+/// Fetch the active (and, when split, per-leaf) terminal snapshots for one
+/// window using the given projection. `force_leaves` refetches every
+/// non-focused terminal leaf regardless of the dedup key: a terminal-only tick
+/// reuses the cached projection, whose leaf frame ids may be older than the
+/// live grid.
+///
+/// The legacy secondary snapshot (`get_terminal_snapshot(id, true)`) is
+/// intentionally not fetched: the GPUI view paints every non-focused leaf from
+/// its own `pane_id` frame, so a secondary frame would only add a duplicate
+/// whole-grid capture, JSON payload and raster per tick. The Host API and the
+/// view's SecondarySnapshot handler stay for compatibility.
+fn refresh_snapshots(
+    client: &HostShellClient,
+    events: &Sender<HostEvent>,
+    window_id: u64,
+    projection: &ShellProjection,
+    leaf_snapshots: &mut LeafSnapshotState,
+    force_leaves: bool,
+) -> Result<(), String> {
+    let split_active = projection.workspace_split.active;
+    let snapshot = client
+        .get_terminal_snapshot(window_id, false)
+        .map_err(|error| format!("get_terminal_snapshot: {error}"))?;
+    let _ = events.send(HostEvent::Snapshot {
+        window_id,
+        snapshot: snapshot.map(Box::new),
+    });
+    if split_active {
+        refresh_leaf_snapshots(
+            client,
+            events,
+            window_id,
+            projection,
+            leaf_snapshots,
+            force_leaves,
+        )?;
+    } else {
+        // No split: the UI prunes leaf frames from the projection. Drop
+        // the dedup keys so a later split fetches fresh frames even if the
+        // leaf's frame id happens to be unchanged.
+        leaf_snapshots.forget(window_id);
+    }
+    Ok(())
+}
+
 /// Fetch every live Host window's projection and active-pane snapshot and
 /// publish them tagged with their `window_id`. When a window's projection
 /// reports an active workspace split, its secondary-pane snapshot is fetched
@@ -1045,48 +1146,73 @@ impl LeafSnapshotState {
 /// non-focused leaf) and **every** leaf gets its own real frame through
 /// `get_pane_terminal_snapshot(window_id, pane_id)` (Stage F / Q7). The Host
 /// stays authoritative; nothing here is patched locally.
+///
+/// `projection_dirty` is the UI-dirty / forced-refresh path: it refetches every
+/// window's projection and updates `latest_projections`. A terminal-only tick
+/// (`false`) keeps the cached projections and only refetches terminal
+/// snapshots; a window with no cached projection falls back to a full fetch so
+/// the tick is never a no-op.
 fn refresh(
     client: &HostShellClient,
     events: &Sender<HostEvent>,
     windows: &BTreeSet<u64>,
     leaf_snapshots: &mut LeafSnapshotState,
+    latest_projections: &mut BTreeMap<u64, ShellProjection>,
+    projection_dirty: bool,
 ) -> Result<(), String> {
     for &window_id in windows {
-        let value = client
-            .get_projection(window_id)
-            .map_err(|error| format!("get_projection: {error}"))?;
-        let projection = ShellProjection::from_value(value)
-            .map_err(|error| format!("projection decode: {error}"))?;
-        let split_active = projection.workspace_split.active;
-        let _ = events.send(HostEvent::Projection {
-            window_id,
-            projection: Box::new(projection.clone()),
-        });
-
-        let snapshot = client
-            .get_terminal_snapshot(window_id, false)
-            .map_err(|error| format!("get_terminal_snapshot: {error}"))?;
-        let _ = events.send(HostEvent::Snapshot {
-            window_id,
-            snapshot: snapshot.map(Box::new),
-        });
-        if split_active {
-            let secondary = client
-                .get_terminal_snapshot(window_id, true)
-                .map_err(|error| format!("get_terminal_snapshot: {error}"))?;
-            let _ = events.send(HostEvent::SecondarySnapshot {
+        if projection_dirty {
+            let projection = fetch_projection(client, events, window_id)?;
+            refresh_snapshots(
+                client,
+                events,
                 window_id,
-                snapshot: secondary.map(Box::new),
-            });
-            refresh_leaf_snapshots(client, events, window_id, &projection, leaf_snapshots)?;
-        } else {
-            // No split: the UI prunes leaf frames from the projection. Drop
-            // the dedup keys so a later split fetches fresh frames even if the
-            // leaf's frame id happens to be unchanged.
-            leaf_snapshots.forget(window_id);
+                &projection,
+                leaf_snapshots,
+                false,
+            )?;
+            latest_projections.insert(window_id, projection);
+            continue;
         }
+        if let Some(projection) = latest_projections.get(&window_id) {
+            refresh_snapshots(client, events, window_id, projection, leaf_snapshots, true)?;
+            continue;
+        }
+        // A window never had a cached projection (or the cache was cleared):
+        // fall back to the full fetch so the tick is never a no-op.
+        let projection = fetch_projection(client, events, window_id)?;
+        refresh_snapshots(
+            client,
+            events,
+            window_id,
+            &projection,
+            leaf_snapshots,
+            false,
+        )?;
+        latest_projections.insert(window_id, projection);
     }
     Ok(())
+}
+
+/// The focused leaf of a rendered split (same rule as the UI:
+/// `SplitWorkspaceState::focused_leaf`): the per-leaf `focused` flag first, then
+/// `focused_pane`. `None` when the projection is not a rendered split.
+fn focused_split_pane(projection: &ShellProjection) -> Option<i32> {
+    let split = &projection.workspace_split;
+    if !split.active || split.leaves.len() < 2 {
+        return None;
+    }
+    split
+        .leaves
+        .iter()
+        .find(|leaf| leaf.focused)
+        .or_else(|| {
+            split
+                .leaves
+                .iter()
+                .find(|leaf| leaf.pane_id == split.focused_pane)
+        })
+        .map(|leaf| leaf.pane_id)
 }
 
 /// Stage F (Q7): publish one real terminal snapshot per split leaf.
@@ -1103,6 +1229,7 @@ fn refresh_leaf_snapshots(
     window_id: u64,
     projection: &ShellProjection,
     state: &mut LeafSnapshotState,
+    force: bool,
 ) -> Result<(), String> {
     let split = &projection.workspace_split;
     if !split.active || split.leaves.len() < 2 {
@@ -1112,6 +1239,7 @@ fn refresh_leaf_snapshots(
     let previous = state.windows.remove(&window_id).unwrap_or_default();
     let mut next: BTreeMap<i32, (LeafSnapshotKey, bool)> = BTreeMap::new();
     let mut pending_clear: Vec<i32> = Vec::new();
+    let focused_pane = focused_split_pane(projection);
     for leaf in &split.leaves {
         let pane_id = leaf.pane_id;
         let previous_entry = previous.get(&pane_id).cloned();
@@ -1123,17 +1251,27 @@ fn refresh_leaf_snapshots(
             }
             continue;
         }
+        if focused_pane == Some(pane_id) {
+            // The focused leaf is carried by the primary snapshot/slot; the
+            // UI drops a focused leaf event, so don't spend a Host capture +
+            // full-grid JSON + IPC round trip on it. When focus moves away the
+            // nearest tick fetches it like any other non-focused leaf.
+            continue;
+        }
         let pane_u64 = u64::try_from(pane_id).map_err(|_| format!("invalid pane id {pane_id}"))?;
         let key = LeafSnapshotKey {
             tab_id: leaf.tab_id.clone(),
             frame_id: leaf.terminal_frame_id,
         };
-        if let Some((seen, true)) = &previous_entry {
-            if *seen == key {
-                // This exact frame was already delivered: no IPC needed.
-                next.insert(pane_id, (key, true));
-                continue;
-            }
+        // This exact frame was already delivered: no IPC needed. A forced
+        // (terminal-only) refresh cannot trust cached frame ids and refetches.
+        let already_delivered = !force
+            && previous_entry
+                .as_ref()
+                .is_some_and(|(seen, had_snapshot)| *had_snapshot && *seen == key);
+        if already_delivered {
+            next.insert(pane_id, (key, true));
+            continue;
         }
         let snapshot = client
             .get_pane_terminal_snapshot(window_id, pane_u64)
@@ -1217,6 +1355,13 @@ mod tests {
     enum TickAction {
         Reply {
             dirty: bool,
+        },
+        /// Tick reply with explicit split dirty bits (`ui_dirty`,
+        /// `terminal_dirty`), as sent by a new Host.
+        Split {
+            dirty: bool,
+            ui_dirty: bool,
+            terminal_dirty: bool,
         },
         /// Write an asynchronous `OpenWindow` notice, then a clean tick reply.
         OpenWindow,
@@ -1455,6 +1600,13 @@ mod tests {
     fn write_line(writer: &mut TcpStream, value: &Value) -> std::io::Result<()> {
         writeln!(writer, "{value}")?;
         writer.flush()
+    }
+
+    fn request_count(requests: &[Value], kind: &str) -> usize {
+        requests
+            .iter()
+            .filter(|request| request["type"].as_str() == Some(kind))
+            .count()
     }
 
     fn serve_connection(stream: TcpStream, shared: Arc<Shared>) {
@@ -1700,6 +1852,22 @@ mod tests {
                                 "type": "host_tick_result",
                                 "id": id,
                                 "dirty": dirty,
+                                "window_count": 1,
+                                "shutdown": false
+                            }),
+                        ),
+                        TickAction::Split {
+                            dirty,
+                            ui_dirty,
+                            terminal_dirty,
+                        } => write_line(
+                            &mut writer,
+                            &json!({
+                                "type": "host_tick_result",
+                                "id": id,
+                                "dirty": dirty,
+                                "ui_dirty": ui_dirty,
+                                "terminal_dirty": terminal_dirty,
                                 "window_count": 1,
                                 "shutdown": false
                             }),
@@ -3504,9 +3672,11 @@ mod tests {
         let (worker, rx) = spawn(fixture.config_dir.clone());
         let mut events = Events::new(rx);
 
-        // Initial refresh: three leaves → three LeafSnapshot events with their
-        // own session keys and text, never one shared secondary frame.
-        for pane in [10, 11, 12] {
+        // Initial refresh: the two non-focused leaves each get their own
+        // LeafSnapshot event with their own session key and text, never one
+        // shared secondary frame. The focused leaf (10) is carried by the
+        // primary snapshot and is not requested.
+        for pane in [11, 12] {
             assert!(
                 events.wait_for(WAIT, |event| matches!(
                     event,
@@ -3538,9 +3708,9 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            delivered.get(&10),
-            Some(&("session-a".to_owned(), "A".to_owned(), 1))
+        assert!(
+            !delivered.contains_key(&10),
+            "focused leaf must be carried by the primary snapshot, not a leaf frame"
         );
         assert_eq!(
             delivered.get(&11),
@@ -3559,8 +3729,8 @@ mod tests {
         };
         assert_eq!(
             pane_request_count(&fixture.requests()),
-            3,
-            "one request per terminal leaf at startup: {:?}",
+            2,
+            "one request per non-focused terminal leaf at startup: {:?}",
             fixture.requests()
         );
 
@@ -3588,7 +3758,7 @@ mod tests {
         thread::sleep(Duration::from_millis(120));
         assert_eq!(
             pane_request_count(&fixture.requests()),
-            3,
+            2,
             "unchanged leaves must be deduped on dirty ticks: {:?}",
             fixture.requests()
         );
@@ -3614,7 +3784,7 @@ mod tests {
         thread::sleep(Duration::from_millis(80));
         assert_eq!(
             pane_request_count(&fixture.requests()),
-            4,
+            3,
             "only the changed leaf may be re-requested: {:?}",
             fixture.requests()
         );
@@ -3648,8 +3818,169 @@ mod tests {
         thread::sleep(Duration::from_millis(80));
         assert_eq!(
             pane_request_count(&fixture.requests()),
-            4,
+            3,
             "clearing a non-terminal leaf sends no snapshot request: {:?}",
+            fixture.requests()
+        );
+
+        worker.send(HostCommand::Shutdown);
+        assert!(events.wait_for(WAIT, |event| matches!(event, HostEvent::Exited)));
+        worker.shutdown();
+        assert!(
+            events.errors().is_empty(),
+            "worker errors: {:?}",
+            events.errors()
+        );
+    }
+
+    /// W3: a terminal-only tick (`terminal_dirty` without `ui_dirty`) refetches
+    /// terminal snapshots but must not send `get_projection`; a UI-dirty tick
+    /// and a legacy Host that only sends `dirty` still refetch the projection.
+    #[test]
+    fn terminal_only_tick_skips_projection_while_ui_dirty_and_legacy_ticks_refresh_it() {
+        let fixture = HostFixture::start();
+        let (worker, rx) = spawn(fixture.config_dir.clone());
+        let mut events = Events::new(rx);
+
+        assert!(
+            events.wait_for(WAIT, |event| matches!(event, HostEvent::Snapshot { .. })),
+            "startup must fetch projection + snapshot; events: {:?}",
+            events.seen
+        );
+        assert!(
+            fixture.wait_for(WAIT, |requests| {
+                request_count(requests, "get_projection") == 1
+                    && request_count(requests, "get_terminal_snapshot") == 1
+            }),
+            "startup request sequence; requests: {:?}",
+            fixture.requests()
+        );
+
+        // Terminal-only tick: output changed, the projection did not.
+        fixture.push_tick_actions(&[TickAction::Split {
+            dirty: true,
+            ui_dirty: false,
+            terminal_dirty: true,
+        }]);
+        assert!(
+            fixture.wait_for(WAIT, |requests| {
+                request_count(requests, "get_terminal_snapshot") >= 2
+            }),
+            "terminal-only tick must refetch the snapshot; requests: {:?}",
+            fixture.requests()
+        );
+        assert!(
+            events.wait_for(WAIT, |event| matches!(event, HostEvent::Snapshot { .. })),
+            "terminal-only refresh must emit a snapshot; events: {:?}",
+            events.seen
+        );
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            request_count(&fixture.requests(), "get_projection"),
+            1,
+            "terminal-only ticks must not request the projection: {:?}",
+            fixture.requests()
+        );
+
+        // UI-dirty tick: projection changed → refetch projection + snapshot.
+        fixture.push_tick_actions(&[TickAction::Split {
+            dirty: true,
+            ui_dirty: true,
+            terminal_dirty: false,
+        }]);
+        assert!(
+            fixture.wait_for(WAIT, |requests| {
+                request_count(requests, "get_projection") >= 2
+                    && request_count(requests, "get_terminal_snapshot") >= 3
+            }),
+            "ui-dirty tick must refetch projection + snapshot; requests: {:?}",
+            fixture.requests()
+        );
+        assert!(
+            events.wait_for(WAIT, |event| matches!(event, HostEvent::Projection { .. })),
+            "ui-dirty tick must emit a projection; events: {:?}",
+            events.seen
+        );
+
+        // Legacy Host (only `dirty: true`): full refresh, exactly as before.
+        fixture.push_tick_actions(&[TickAction::Reply { dirty: true }]);
+        assert!(
+            fixture.wait_for(WAIT, |requests| {
+                request_count(requests, "get_projection") >= 3
+                    && request_count(requests, "get_terminal_snapshot") >= 4
+            }),
+            "legacy dirty tick must keep the old full refresh; requests: {:?}",
+            fixture.requests()
+        );
+
+        worker.send(HostCommand::Shutdown);
+        assert!(events.wait_for(WAIT, |event| matches!(event, HostEvent::Exited)));
+        worker.shutdown();
+        assert!(
+            events.errors().is_empty(),
+            "worker errors: {:?}",
+            events.errors()
+        );
+    }
+
+    /// W3 + Q7: a terminal-only tick on an active split reuses the cached
+    /// projection (no `get_projection`) but still refetches every non-focused
+    /// split leaf snapshot, because the cached projection's leaf frame ids are
+    /// stale while output streams. The focused leaf is carried by the primary
+    /// snapshot and is deliberately not requested.
+    #[test]
+    fn terminal_only_tick_refetches_split_leaves_without_projection() {
+        let fixture = HostFixture::start();
+        fixture.set_split_leaves(vec![
+            test_leaf(10, "tab-a", 1, "terminal", true),
+            test_leaf(11, "tab-b", 1, "terminal", false),
+            test_leaf(12, "tab-c", 1, "terminal", false),
+        ]);
+        fixture.set_pane_snapshot(10, test_snapshot("session-a", 1, "A"));
+        fixture.set_pane_snapshot(11, test_snapshot("session-b", 1, "B"));
+        fixture.set_pane_snapshot(12, test_snapshot("session-c", 1, "C"));
+        let (worker, rx) = spawn(fixture.config_dir.clone());
+        let mut events = Events::new(rx);
+
+        assert!(
+            fixture.wait_for(WAIT, |requests| {
+                request_count(requests, "get_projection") == 1
+                    && request_count(requests, "get_pane_terminal_snapshot") == 2
+            }),
+            "startup must fetch the projection and one snapshot per non-focused leaf: {:?}",
+            fixture.requests()
+        );
+        let snapshot_requests_before = request_count(&fixture.requests(), "get_terminal_snapshot");
+
+        fixture.push_tick_actions(&[TickAction::Split {
+            dirty: true,
+            ui_dirty: false,
+            terminal_dirty: true,
+        }]);
+        assert!(
+            fixture.wait_for(WAIT, |requests| {
+                request_count(requests, "get_pane_terminal_snapshot") >= 4
+            }),
+            "terminal-only tick must refetch every non-focused split leaf: {:?}",
+            fixture.requests()
+        );
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            request_count(&fixture.requests(), "get_projection"),
+            1,
+            "terminal-only split tick must not request the projection: {:?}",
+            fixture.requests()
+        );
+        assert_eq!(
+            request_count(&fixture.requests(), "get_pane_terminal_snapshot"),
+            4,
+            "one refetch per non-focused terminal leaf on the terminal-only tick: {:?}",
+            fixture.requests()
+        );
+        assert_eq!(
+            request_count(&fixture.requests(), "get_terminal_snapshot"),
+            snapshot_requests_before + 1,
+            "only the active snapshot is refetched (no legacy secondary frame): {:?}",
             fixture.requests()
         );
 

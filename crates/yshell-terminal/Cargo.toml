@@ -12,9 +12,13 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+base64 = { workspace = true }
 regex = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 swash = { workspace = true }
 unicode-width = "0.1"
 vte = { workspace = true }
 flate2 = { workspace = true }
+
+[dev-dependencies]
+serde_json = "1"

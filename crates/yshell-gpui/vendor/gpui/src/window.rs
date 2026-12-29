@@ -2399,6 +2399,7 @@ impl Window {
                         if window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
                             || window.scene_animation_interval.get().is_some()
+                            || high_rate_input
                         {
                             window.platform_window.schedule_frame();
                         }
@@ -2415,10 +2416,14 @@ impl Window {
                 // deliver another request after a wakeup. If demand remains
                 // after this frame (the window was re-invalidated mid-draw, or
                 // animations scheduled next-frame callbacks), re-arm the frame
-                // source explicitly.
+                // source explicitly. High-rate input keeps the brief
+                // present-only keepalive going until its sustain window ends;
+                // without this, demand-driven platforms would drop it after
+                // the first frame (previously the per-vsync request supplied it).
                 if invalidator.is_dirty()
                     || !next_frame_callbacks.borrow().is_empty()
                     || scene_animation_interval.get().is_some()
+                    || high_rate_input
                 {
                     invalidator.wake_platform();
                 }

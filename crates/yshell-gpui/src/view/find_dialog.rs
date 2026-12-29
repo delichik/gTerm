@@ -499,10 +499,30 @@ pub fn find_summary_text(view: &FindView) -> String {
 
 /// Translate a local count template and fill `{0}` / `{1}` placeholders.
 fn find_count_text(template: &'static str, args: &[&str]) -> String {
-    let mut text = i18n::t(template).to_owned();
-    for (index, value) in args.iter().enumerate() {
-        text = text.replace(&format!("{{{index}}}"), value);
+    // Single pass: the old per-argument `String::replace(format!(...))` loop
+    // allocated a placeholder String plus a fresh copy of the whole text once
+    // per argument, on every across-tab row render.
+    let localized = i18n::t(template);
+    let extra = args.iter().map(|value| value.len()).sum::<usize>();
+    let mut text = String::with_capacity(localized.len() + extra);
+    let mut rest = localized;
+    while let Some(start) = rest.find('{') {
+        text.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let bytes = after.as_bytes();
+        if let (Some(digit), Some(&b'}')) = (bytes.get(1).copied(), bytes.get(2)) {
+            if digit.is_ascii_digit() {
+                if let Some(value) = args.get(usize::from(digit - b'0')) {
+                    text.push_str(value);
+                    rest = &after[3..];
+                    continue;
+                }
+            }
+        }
+        text.push('{');
+        rest = &after[1..];
     }
+    text.push_str(rest);
     text
 }
 
@@ -837,16 +857,19 @@ impl ShellView {
         // titlebar (no inner title/×, no scrim, no rounded card/shadow/black
         // surround). The in-shell fallback keeps the historical centered card.
         let embedded = self.tool_kind.is_some();
-        let view = self.state().find.clone();
-        let query = self.find_dialog.query.clone();
+        // Borrow the projected view / local query for this frame instead of
+        // deep-cloning `FindView` (across-rows vector + strings) every frame.
+        let view = &self.state().find;
+        let query = &self.find_dialog.query;
         let focus = self.find_dialog.focus;
-        let summary = find_summary_display_text(&view);
+        let summary = find_summary_display_text(view);
         let error = crate::view::language::localize_find_error(&view.error_text);
         // Next/Previous also require the local buffer to match the committed
         // query and no round trip to be in flight, so they never rotate the
         // previous query's matches while the user is typing a new one.
-        let can_navigate =
-            find_can_navigate(&view) && !self.find_dialog.is_pending() && query == view.query_text;
+        let can_navigate = find_can_navigate(view)
+            && !self.find_dialog.is_pending()
+            && query.as_str() == view.query_text.as_str();
 
         // --- Header ----------------------------------------------------------
         let header = div()
@@ -910,7 +933,7 @@ impl ShellView {
             .aria_label(i18n::t("Find what"))
             .aria_placeholder(placeholder);
         if !query.is_empty() {
-            field = field.aria_value(SharedString::from(query.clone()));
+            field = field.aria_value(SharedString::from(query.as_str()));
         }
         let field = field
             .flex()
@@ -970,7 +993,7 @@ impl ShellView {
                         .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent))
                 } else {
                     text_edit::line_with_caret(
-                        &query,
+                        query.as_str(),
                         self.find_dialog.query_caret,
                         14.0,
                         theme.text_primary,
@@ -997,7 +1020,7 @@ impl ShellView {
                 row = row.child(find_checkbox(
                     option.element_id(),
                     *option,
-                    option.is_on(&view),
+                    option.is_on(view),
                     focus == FindFocus::Option(*option),
                     theme,
                     cx,
@@ -1026,7 +1049,7 @@ impl ShellView {
                         .min_w_0()
                         .text_xs()
                         .text_color(theme.critical)
-                        .child(SharedString::from(error.clone())),
+                        .child(SharedString::from(error.as_str())),
                 )
         } else {
             let found = view.has_query() && view.match_count > 0;
@@ -1039,7 +1062,7 @@ impl ShellView {
                 } else {
                     theme.text_muted
                 })
-                .child(SharedString::from(summary.clone()))
+                .child(SharedString::from(summary.as_str()))
         };
 
         // --- Across-tabs result list ------------------------------------------
@@ -1141,7 +1164,7 @@ impl ShellView {
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.text_primary)
-                                        .child(SharedString::from(row.title.clone())),
+                                        .child(SharedString::from(row.title.as_str())),
                                 )
                                 .child(
                                     div()
@@ -1164,7 +1187,7 @@ impl ShellView {
                                 .truncate()
                                 .text_xs()
                                 .text_color(theme.text_secondary)
-                                .child(SharedString::from(row.snippet.clone())),
+                                .child(SharedString::from(row.snippet.as_str())),
                         );
                     list = list.child(item);
                 }

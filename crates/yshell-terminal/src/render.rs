@@ -54,15 +54,91 @@ fn default_frame_surface_background() -> TerminalColor {
 }
 
 /// A rasterized terminal frame ready to be uploaded as a texture.
+///
+/// `rgba` is serialized as a standard base64 string (no line breaks) to keep
+/// IPC projections small; decoding also accepts the legacy JSON array of
+/// `0..=255` bytes so older payloads keep working.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TerminalFrame {
     pub width: u32,
     pub height: u32,
     pub cell_width: u32,
     pub cell_height: u32,
+    #[serde(with = "base64_bytes")]
     pub rgba: Vec<u8>,
     #[serde(default = "default_frame_surface_background")]
     pub surface_background: TerminalColor,
+}
+
+/// Serde adapter that stores a byte buffer as a standard base64 string.
+///
+/// Decoding accepts both the compact string form and the legacy JSON array of
+/// `0..=255` integers, so older Host/Shell payloads keep working.
+pub mod base64_bytes {
+    use std::fmt;
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(BytesVisitor)
+    }
+
+    struct BytesVisitor;
+
+    impl<'de> Visitor<'de> for BytesVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a base64 string or an array of bytes")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            STANDARD
+                .decode(value)
+                .map_err(|error| E::custom(format!("invalid base64 byte buffer: {error}")))
+        }
+
+        fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(value.to_vec())
+        }
+
+        fn visit_byte_buf<E>(self, value: Vec<u8>) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(value)
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut bytes = Vec::with_capacity(sequence.size_hint().unwrap_or(0).min(1 << 20));
+            while let Some(byte) = sequence.next_element::<u8>()? {
+                bytes.push(byte);
+            }
+            Ok(bytes)
+        }
+    }
 }
 
 /// What the renderer needs to know about the current viewport.
@@ -911,6 +987,14 @@ struct CellRect {
     height: u32,
 }
 
+/// Upper bound for cached glyph masks before the cache is reset.
+///
+/// The cache is reset between frames (before a frame that starts at the cap
+/// repopulates it, and after a frame that pushed it past the cap has already
+/// painted), so a frame never loses a glyph it still needs. Rendering output is
+/// unchanged even when one frame needs more distinct glyphs than this.
+const MAX_CACHED_GLYPHS: usize = 4096;
+
 /// Rasterizes [`TerminalSnapshot`]s with the bundled DejaVu Sans Mono family
 /// plus the CJK fallback subset.
 ///
@@ -1095,6 +1179,9 @@ impl TerminalRenderer {
 
     /// Rasterize one snapshot into an RGBA frame.
     pub fn render(&mut self, snapshot: &TerminalSnapshot) -> TerminalFrame {
+        if self.glyph_cache.len() >= MAX_CACHED_GLYPHS {
+            self.glyph_cache.clear();
+        }
         let mut effective_palette = self.palette;
         if let Some(bg) = snapshot.default_background {
             effective_palette.background = bg;
@@ -1288,6 +1375,13 @@ impl TerminalRenderer {
                     );
                 }
             }
+        }
+
+        // A frame with more distinct glyphs than the cap still painted
+        // correctly; drop the oversized cache now instead of evicting glyphs
+        // while the frame still needs them.
+        if self.glyph_cache.len() > MAX_CACHED_GLYPHS {
+            self.glyph_cache.clear();
         }
 
         TerminalFrame {
@@ -3586,5 +3680,93 @@ mod tests {
         // 7. Returning to default grid restores palette background.
         let plain_frame = render_lines(&mut renderer, vec![vec![cell_of(" "); 10]; 4], None, None);
         assert_eq!(plain_frame.surface_background, default_bg);
+    }
+
+    #[test]
+    fn terminal_frame_rgba_uses_base64_and_accepts_legacy_array() {
+        let frame = TerminalFrame {
+            width: 2,
+            height: 1,
+            cell_width: 8,
+            cell_height: 16,
+            rgba: vec![0x00, 0xff, 0x10, 0x20],
+            surface_background: TerminalColor::rgb(0x05, 0x07, 0x0b),
+        };
+        let encoded = serde_json::to_value(&frame).expect("serialize TerminalFrame");
+        assert_eq!(encoded["rgba"], serde_json::json!("AP8QIA=="));
+        assert!(
+            encoded["rgba"].is_string(),
+            "rgba must not serialize as a JSON array of numbers"
+        );
+        let decoded: TerminalFrame =
+            serde_json::from_value(encoded).expect("decode base64 TerminalFrame");
+        assert_eq!(decoded, frame);
+
+        let legacy = serde_json::json!({
+            "width": 2,
+            "height": 1,
+            "cell_width": 8,
+            "cell_height": 16,
+            "rgba": [0, 255, 16, 32],
+            "surface_background": {"red": 5, "green": 7, "blue": 11}
+        });
+        let decoded: TerminalFrame =
+            serde_json::from_value(legacy).expect("decode legacy array TerminalFrame");
+        assert_eq!(decoded, frame);
+
+        let empty = serde_json::to_value(TerminalFrame {
+            rgba: Vec::new(),
+            ..frame.clone()
+        })
+        .expect("serialize empty rgba");
+        assert_eq!(empty["rgba"], serde_json::json!(""));
+        assert_eq!(
+            serde_json::from_value::<TerminalFrame>(empty)
+                .expect("decode empty rgba")
+                .rgba,
+            Vec::<u8>::new()
+        );
+
+        assert!(serde_json::from_value::<TerminalFrame>(serde_json::json!({
+            "rgba": [256]
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<TerminalFrame>(serde_json::json!({
+            "rgba": "not base64!"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn glyph_cache_is_bounded_without_changing_rendered_pixels() {
+        let lines = || vec![vec![cell_of("A"), cell_of("B"), cell_of("你")]];
+        let mut fresh = TerminalRenderer::new();
+        let expected = render_lines(&mut fresh, lines(), None, None);
+
+        let mut renderer = TerminalRenderer::new();
+        for offset in 0..MAX_CACHED_GLYPHS {
+            let character = char::from_u32(0xE000 + offset as u32).expect("private-use char");
+            renderer
+                .glyph_cache
+                .insert((character, false, false), CachedGlyph::empty());
+        }
+        assert_eq!(renderer.glyph_cache_len(), MAX_CACHED_GLYPHS);
+
+        let frame = render_lines(&mut renderer, lines(), None, None);
+        assert_eq!(
+            frame, expected,
+            "resetting the cache must not change pixels"
+        );
+        assert!(
+            renderer.glyph_cache_len() >= 2 && renderer.glyph_cache_len() < MAX_CACHED_GLYPHS,
+            "the capped cache is reset before the frame repopulates it, got {}",
+            renderer.glyph_cache_len()
+        );
+
+        // The freshly repopulated cache is reused by the next identical frame.
+        let cached = renderer.glyph_cache_len();
+        let again = render_lines(&mut renderer, lines(), None, None);
+        assert_eq!(again, expected);
+        assert_eq!(renderer.glyph_cache_len(), cached);
     }
 }

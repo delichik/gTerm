@@ -1798,7 +1798,7 @@ fn present_fields_with_wrong_json_types_error_instead_of_defaulting() {
         json!({"theme_manager_preview": {"height": -1}}),
         json!({"theme_manager_preview": {"cell_width": "8"}}),
         json!({"theme_manager_preview": {"cell_height": 1.5}}),
-        json!({"theme_manager_preview": {"rgba": "AAAA"}}),
+        json!({"theme_manager_preview": {"rgba": "!!!"}}),
         json!({"theme_manager_preview": {"rgba": [256]}}),
         json!({"theme_manager_preview": {"rgba": [-1]}}),
         json!({"theme_manager_preview_background": "12,14,20"}),
@@ -6649,7 +6649,11 @@ fn theme_manager_and_editor_fields_decode_real_shapes() {
     );
     assert_eq!(
         round_trip["theme_manager_preview"]["rgba"],
-        json!([12, 14, 20, 255, 255, 255, 255, 255])
+        json!("DA4U//////8=")
+    );
+    assert!(
+        round_trip["theme_manager_preview"]["rgba"].is_string(),
+        "rgba must re-serialize as a compact base64 string"
     );
     assert!(
         round_trip["theme_manager_preview"]

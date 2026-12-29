@@ -68,6 +68,60 @@ impl Default for Timeouts {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::HostTickDetail;
+
+    #[test]
+    fn tick_detail_uses_split_flags_when_present() {
+        let ui = HostTickDetail::from_wire(true, Some(true), Some(false), 2, false);
+        assert!(ui.dirty);
+        assert!(ui.ui_dirty);
+        assert!(!ui.terminal_dirty);
+        assert_eq!(ui.window_count, 2);
+
+        let terminal = HostTickDetail::from_wire(true, Some(false), Some(true), 1, false);
+        assert!(terminal.dirty);
+        assert!(!terminal.ui_dirty);
+        assert!(terminal.terminal_dirty);
+
+        let clean = HostTickDetail::from_wire(false, Some(false), Some(false), 0, true);
+        assert!(!clean.dirty);
+        assert!(!clean.ui_dirty);
+        assert!(!clean.terminal_dirty);
+        assert!(clean.shutdown);
+    }
+
+    #[test]
+    fn tick_detail_legacy_host_falls_back_to_both_dirty_flags() {
+        let dirty = HostTickDetail::from_wire(true, None, None, 1, false);
+        assert!(dirty.dirty);
+        assert!(
+            dirty.ui_dirty && dirty.terminal_dirty,
+            "legacy dirty must keep the old full projection+snapshot refresh"
+        );
+
+        let clean = HostTickDetail::from_wire(false, None, None, 1, false);
+        assert!(!clean.dirty);
+        assert!(!clean.ui_dirty && !clean.terminal_dirty);
+    }
+
+    #[test]
+    fn tick_detail_aggregate_dirty_without_split_bits_is_conservative() {
+        let reply = HostTickDetail::from_wire(true, Some(false), Some(false), 1, false);
+        assert!(reply.dirty, "aggregate dirty wins over clean split bits");
+        assert!(reply.ui_dirty && reply.terminal_dirty);
+
+        // A present split bit is kept; a missing one falls back to `dirty`.
+        let partial = HostTickDetail::from_wire(true, Some(false), None, 1, false);
+        assert!(!partial.ui_dirty);
+        assert!(
+            partial.terminal_dirty,
+            "missing terminal_dirty falls back to dirty"
+        );
+    }
+}
+
 impl Timeouts {
     fn validate(&self) -> Result<(), HostClientError> {
         if [self.reply, self.tick, self.query, self.attach]
@@ -97,6 +151,56 @@ impl HostTick {
     #[must_use]
     pub const fn into_tuple(self) -> (bool, u32, bool) {
         (self.dirty, self.window_count, self.shutdown)
+    }
+}
+
+/// Detailed result of [`HostShellClient::host_tick_detailed`].
+///
+/// `ui_dirty` means runtime/UI state changed and the projection must be
+/// refetched; `terminal_dirty` means terminal output changed and refetching
+/// terminal snapshots is enough. A legacy Host that only reports the aggregate
+/// `dirty` maps both flags to that value (old full-refresh behaviour).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostTickDetail {
+    /// Aggregate dirty (`ui_dirty || terminal_dirty`).
+    pub dirty: bool,
+    /// Runtime/UI state changed: refetch projections.
+    pub ui_dirty: bool,
+    /// Terminal output changed: refetch terminal snapshots.
+    pub terminal_dirty: bool,
+    /// Host-side total window count reported by the tick.
+    pub window_count: u32,
+    /// Host asks the Shell to exit (last window closed / Explicit shutdown).
+    pub shutdown: bool,
+}
+
+impl HostTickDetail {
+    /// Combine the wire flags. Missing split fields (older Host) fall back to
+    /// the aggregate dirty so callers keep the old full refresh. An aggregate
+    /// `dirty` with neither split bit is also treated conservatively as both.
+    #[must_use]
+    pub fn from_wire(
+        dirty: bool,
+        ui_dirty: Option<bool>,
+        terminal_dirty: Option<bool>,
+        window_count: u32,
+        shutdown: bool,
+    ) -> Self {
+        let ui = ui_dirty.unwrap_or(dirty);
+        let terminal = terminal_dirty.unwrap_or(dirty);
+        let dirty = dirty || ui || terminal;
+        let (ui_dirty, terminal_dirty) = if dirty && !ui && !terminal {
+            (true, true)
+        } else {
+            (ui, terminal)
+        };
+        Self {
+            dirty,
+            ui_dirty,
+            terminal_dirty,
+            window_count,
+            shutdown,
+        }
     }
 }
 
@@ -643,6 +747,18 @@ impl HostShellClient {
     /// On `shutdown == true` (or after ~3 consecutive transport failures) the
     /// Shell should tear down and exit; see the README.
     pub fn host_tick(&self) -> Result<HostTick, HostClientError> {
+        let detailed = self.host_tick_detailed()?;
+        Ok(HostTick {
+            dirty: detailed.dirty,
+            window_count: detailed.window_count,
+            shutdown: detailed.shutdown,
+        })
+    }
+
+    /// Like [`Self::host_tick`], but exposes the split dirty flags of
+    /// `HostTickResult` (`ui_dirty` / `terminal_dirty`). A legacy Host that
+    /// only sends `dirty` reports both as `dirty`.
+    pub fn host_tick_detailed(&self) -> Result<HostTickDetail, HostClientError> {
         let id = self.next_id();
         match self.request(
             ShellToHost::HostTick { id },
@@ -651,14 +767,18 @@ impl HostShellClient {
         )? {
             HostToShell::HostTickResult {
                 dirty,
+                ui_dirty,
+                terminal_dirty,
                 window_count,
                 shutdown,
                 ..
-            } => Ok(HostTick {
+            } => Ok(HostTickDetail::from_wire(
                 dirty,
+                ui_dirty,
+                terminal_dirty,
                 window_count,
                 shutdown,
-            }),
+            )),
             other => Err(HostClientError::Protocol(format!(
                 "unexpected tick reply: {other:?}"
             ))),

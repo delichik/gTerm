@@ -1840,10 +1840,12 @@ fn quick_command_row_card(
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
     let modal = view.dialog_visible();
-    let id = row.id.clone();
+    // Borrow the row id for ids/format strings; only the context-menu closure
+    // needs an owned copy.
+    let id = row.id.as_str();
     let run_focused = matches!(
         focused,
-        Some(accessibility::PanelStop::QuickCommandRowRun(target)) if target == &id
+        Some(accessibility::PanelStop::QuickCommandRowRun(target)) if target.as_str() == id
     );
     let can_run = view.run_enabled && !modal;
     let run_hint: SharedString = if view.run_enabled {
@@ -1851,7 +1853,7 @@ fn quick_command_row_card(
     } else {
         tr("Open a connected terminal to run quick commands.").into()
     };
-    let menu_id = id.clone();
+    let menu_id = row.id.clone();
     div()
         .id(SharedString::from(format!("quick-command-row-{id}")))
         .flex()
@@ -1891,6 +1893,9 @@ fn quick_command_row_card(
                     viewport_width: viewport.width.as_f32().round() as i32,
                     viewport_height: viewport.height.as_f32().round() as i32,
                 });
+                // Arm the fade-out deadline here (event time) instead of
+                // mutating the shared state from render.
+                this.arm_quick_commands_menu_fade(cx);
                 cx.notify();
             }),
         )
@@ -1908,7 +1913,7 @@ fn quick_command_row_card(
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
-                        .child(SharedString::from(row.label.clone())),
+                        .child(SharedString::from(row.label.as_str())),
                 )
                 .child(
                     div()
@@ -1916,7 +1921,7 @@ fn quick_command_row_card(
                         .truncate()
                         .text_xs()
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(row.command.clone())),
+                        .child(SharedString::from(row.command.as_str())),
                 ),
         )
         .child(ShellView::focus_ring_wrap(
@@ -1927,7 +1932,7 @@ fn quick_command_row_card(
                 run_hint,
                 theme,
                 can_run,
-                run_quick_command_action(&id),
+                run_quick_command_action(id),
                 None,
                 cx,
                 20.0,
@@ -1969,13 +1974,10 @@ fn quick_command_group_header(
     } else {
         tr("Collapse group").into()
     };
+    let toggle_id: SharedString = SharedString::from(format!("quick-command-group-toggle-{key}"));
     let toggle = div()
-        .id(SharedString::from(format!(
-            "quick-command-group-toggle-{key}"
-        )))
-        .accessibility_id(SharedString::from(format!(
-            "quick-command-group-toggle-{key}"
-        )))
+        .id(toggle_id.clone())
+        .accessibility_id(toggle_id)
         .role(Role::Button)
         .aria_label(collapse_label.clone())
         .aria_expanded(!collapsed)
@@ -2067,7 +2069,7 @@ fn quick_command_group_header(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_secondary)
-                        .child(SharedString::from(name.to_owned())),
+                        .child(SharedString::from(name)),
                 )
                 .child(
                     div()
@@ -2098,6 +2100,7 @@ fn quick_command_group_header(
                     viewport_width: viewport.width.as_f32().round() as i32,
                     viewport_height: viewport.height.as_f32().round() as i32,
                 });
+                this.arm_quick_commands_menu_fade(cx);
                 cx.notify();
             }),
         );
@@ -2159,7 +2162,7 @@ fn group_name_field(
         .aria_label(tr("Group name"))
         .aria_placeholder(tr("Group name"));
     if !value.is_empty() {
-        el = el.aria_value(SharedString::from(value.to_owned()));
+        el = el.aria_value(SharedString::from(value));
     }
     let mut content = div()
         .flex()
@@ -2322,10 +2325,14 @@ impl ShellView {
         focused: Option<&accessibility::PanelStop>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        // Arm (or clear) the fade-out ghost's deadline before snapshotting the
-        // view for this frame.
-        self.sync_quick_commands_menu_fade(cx);
-        let view = self.state().quick_commands.clone();
+        // Borrow the projected view from the frame's O(1) shared-state handle
+        // instead of deep-cloning the whole Quick Commands view (rows, groups
+        // and drafts) on every frame. The fade-out deadline is armed by the
+        // close/open event paths (`arm_quick_commands_menu_fade`), so rendering
+        // never writes to the shared shell state (which would force an
+        // `Rc::make_mut` full-state clone while the frame snapshot is alive).
+        let state = self.state.clone();
+        let view = &state.quick_commands;
         let modal = view.dialog_visible();
         // Stage E / E5b: while the Quick Commands dialog cards are hosted in
         // their own native `QuickCommands` window, the dock body in the main
@@ -2554,7 +2561,7 @@ impl ShellView {
                         .truncate()
                         .text_sm()
                         .text_color(theme.text_primary)
-                        .child(SharedString::from(view.delete_label.clone())),
+                        .child(SharedString::from(view.delete_label.as_str())),
                 )
                 .child(
                     div()
@@ -2721,7 +2728,7 @@ impl ShellView {
                         .truncate()
                         .text_sm()
                         .text_color(theme.text_primary)
-                        .child(SharedString::from(view.group_delete_name.clone())),
+                        .child(SharedString::from(view.group_delete_name.as_str())),
                 )
                 .child(
                     div()
@@ -2784,7 +2791,7 @@ impl ShellView {
                 .rows
                 .iter()
                 .find(|row| row.id == view.move_id)
-                .map(|row| row.group_id.clone())
+                .map(|row| row.group_id.as_str())
                 .unwrap_or_default();
             let move_focus = view.move_focus;
             let mut card = div()
@@ -2812,7 +2819,7 @@ impl ShellView {
                         .truncate()
                         .text_sm()
                         .text_color(theme.text_primary)
-                        .child(SharedString::from(view.move_label.clone())),
+                        .child(SharedString::from(view.move_label.as_str())),
                 );
             // Option 0: Ungrouped (empty group id).
             let ungrouped_selected = current_group_id.is_empty();
@@ -2832,10 +2839,10 @@ impl ShellView {
                 cx,
             ));
             for (group_index, group) in view.groups.iter().enumerate() {
-                let selected = current_group_id == group.id;
+                let selected = current_group_id == group.id.as_str();
                 card = card.child(group_option_button(
                     SharedString::from(format!("quick-command-move-option-{}", group.id)),
-                    SharedString::from(group.name.clone()),
+                    SharedString::from(group.name.as_str()),
                     if selected {
                         tr("Already in this group.").into()
                     } else {
@@ -2911,7 +2918,7 @@ impl ShellView {
             if !view.has_groups() {
                 // Legacy flat list: every row in persisted order, no headers.
                 for row in view.rows.iter() {
-                    list = list.child(quick_command_row_card(row, &view, focused, theme, cx));
+                    list = list.child(quick_command_row_card(row, view, focused, theme, cx));
                 }
             } else {
                 // Grouped view: the Ungrouped section first, then the persisted
@@ -2919,8 +2926,7 @@ impl ShellView {
                 // up/down are section-local (exactly Host `move_quick_command`).
                 let ungrouped_key = UNGROUPED_SECTION_KEY;
                 let ungrouped_collapsed = view.is_group_collapsed(ungrouped_key);
-                let ungrouped_rows: Vec<QuickCommandRow> =
-                    view.ungrouped_rows().into_iter().cloned().collect();
+                let ungrouped_rows = view.ungrouped_rows();
                 let ungrouped_count = ungrouped_rows.len();
                 list = list.child(quick_command_group_header(
                     ungrouped_key,
@@ -2935,13 +2941,12 @@ impl ShellView {
                 ));
                 if !ungrouped_collapsed {
                     for row in ungrouped_rows.iter() {
-                        list = list.child(quick_command_row_card(row, &view, focused, theme, cx));
+                        list = list.child(quick_command_row_card(row, view, focused, theme, cx));
                     }
                 }
                 for group in view.groups.iter() {
                     let collapsed = view.is_group_collapsed(&group.id);
-                    let section_rows: Vec<QuickCommandRow> =
-                        view.rows_in_group(&group.id).into_iter().cloned().collect();
+                    let section_rows = view.rows_in_group(&group.id);
                     let section_count = section_rows.len();
                     list = list.child(quick_command_group_header(
                         &group.id,
@@ -2957,7 +2962,7 @@ impl ShellView {
                     if !collapsed {
                         for row in section_rows.iter() {
                             list =
-                                list.child(quick_command_row_card(row, &view, focused, theme, cx));
+                                list.child(quick_command_row_card(row, view, focused, theme, cx));
                         }
                     }
                 }
@@ -2987,7 +2992,7 @@ impl ShellView {
             if !self.state().settings.reduce_motion {
                 body = body.child(self.quick_command_menu_layer(
                     closing,
-                    &view,
+                    view,
                     theme,
                     Some(view.row_menu_close_serial),
                     cx,
@@ -2995,7 +3000,7 @@ impl ShellView {
             }
         }
         if let Some(menu) = view.row_menu.as_ref() {
-            body = body.child(self.quick_command_menu_layer(menu, &view, theme, None, cx));
+            body = body.child(self.quick_command_menu_layer(menu, view, theme, None, cx));
         }
 
         body
@@ -3045,6 +3050,7 @@ impl ShellView {
         if view.row_menu.is_some() {
             if plain_escape {
                 self.state.quick_commands.close_row_menu();
+                self.arm_quick_commands_menu_fade(cx);
                 cx.notify();
             }
             return true;
@@ -3638,6 +3644,7 @@ impl ShellView {
     /// Close the local Quick Commands row / group context menu.
     fn quick_commands_close_row_menu(&mut self, cx: &mut Context<Self>) {
         self.state.quick_commands.close_row_menu();
+        self.arm_quick_commands_menu_fade(cx);
         cx.notify();
     }
 
@@ -3645,7 +3652,13 @@ impl ShellView {
     /// already logically closed (`row_menu` is `None`); this only drops the
     /// non-interactive snapshot at the deadline. A new close gets a fresh
     /// serial; `reduce_motion` drops the snapshot immediately.
-    fn sync_quick_commands_menu_fade(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// Called from the close/open pointer and key handlers — never from
+    /// `render`/`quick_commands_body`: the shell state is shared (`Rc`) with the
+    /// frame snapshot, so a render-time write here would clone the entire
+    /// `ShellState` on every frame while a ghost is pending or motion is
+    /// reduced.
+    fn arm_quick_commands_menu_fade(&mut self, cx: &mut Context<Self>) {
         let reduce_motion = self.state().settings.reduce_motion;
         if reduce_motion {
             self.state.quick_commands.clear_row_menu_closing();
@@ -3682,6 +3695,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         self.state.quick_commands.close_row_menu();
+        self.arm_quick_commands_menu_fade(cx);
         self.dispatch(action, window, cx);
         cx.notify();
     }
@@ -3689,6 +3703,7 @@ impl ShellView {
     /// Row-menu Copy command: local clipboard write only (no Host state).
     fn quick_commands_copy_command(&mut self, command: String, cx: &mut Context<Self>) {
         self.state.quick_commands.close_row_menu();
+        self.arm_quick_commands_menu_fade(cx);
         cx.write_to_clipboard(ClipboardItem::new_string(command));
         cx.notify();
     }
@@ -5512,5 +5527,40 @@ mod text_edit_model_tests {
         assert!(layer.contains("deferred("));
         assert!(layer.contains("anchored()"));
         assert!(layer.contains("quick_command_menu_size(view, menu)"));
+    }
+
+    #[test]
+    fn quick_commands_body_never_writes_the_shared_shell_state() {
+        // W1: `ShellView::state` is `Rc<ShellState>` shared with the frame
+        // snapshot. A render-time write would hit `Rc::make_mut` and deep-clone
+        // the whole `ShellState` for every drawn frame. The fade-out ghost is
+        // armed by the close/open event handlers instead.
+        let source = include_str!("quick_commands.rs");
+        let start = source
+            .find("pub(crate) fn quick_commands_body(")
+            .expect("quick_commands_body fn");
+        let end = source[start..]
+            .find("pub(crate) fn handle_quick_commands_key(")
+            .expect("next fn after quick_commands_body")
+            + start;
+        let body = &source[start..end];
+        assert!(body.contains("let state = self.state.clone();"));
+        assert!(
+            !body.contains("self.state.quick_commands"),
+            "quick_commands_body must not mutate the shared state"
+        );
+        assert!(
+            !body.contains("sync_quick_commands_menu_fade("),
+            "the fade deadline must be armed from event handlers"
+        );
+
+        let close_start = source
+            .find("fn quick_commands_close_row_menu(")
+            .expect("close helper");
+        let close_end = source[close_start..]
+            .find("fn arm_quick_commands_menu_fade(")
+            .expect("arm helper follows the close helper")
+            + close_start;
+        assert!(source[close_start..close_end].contains("self.arm_quick_commands_menu_fade(cx);"));
     }
 }

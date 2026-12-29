@@ -4264,7 +4264,10 @@ impl ShellView {
         panel_width: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let sftp = self.state().sftp.clone();
+        // Borrow the projected SFTP view through the frame's O(1) shared-state
+        // handle instead of deep-cloning rows, crumbs and strings every frame.
+        let state = self.state.clone();
+        let sftp = &state.sftp;
         let mode = SftpLayoutMode::from_width(panel_width);
         let dock_focused = self.dock_focus == Some(DockPanel::Sftp);
         let focused_pane = if !sftp.shows_local_directory() || sftp.local.collapsed {
@@ -4314,7 +4317,7 @@ impl ShellView {
         };
         self.sftp_tool_body(
             theme,
-            sftp,
+            &sftp,
             mode,
             SftpRenderScope::split(pane_id, focused),
             focused,
@@ -4330,7 +4333,7 @@ impl ShellView {
     fn sftp_tool_body(
         &mut self,
         theme: &Theme,
-        sftp: SftpView,
+        sftp: &SftpView,
         mode: SftpLayoutMode,
         scope: SftpRenderScope,
         body_focused: bool,
@@ -4382,7 +4385,7 @@ impl ShellView {
             body = body.child(self.sftp_inline_edit_probe(cx));
         }
 
-        let gates = action_gates(&sftp);
+        let gates = action_gates(sftp);
         let show_local = sftp.shows_local_directory();
         let local_focused = body_focused && show_local && focused_pane == SftpPane::Local;
         let remote_focused = body_focused && (!show_local || focused_pane == SftpPane::Remote);
@@ -4493,7 +4496,7 @@ impl ShellView {
             body = body.child(
                 remote_pane(
                     theme,
-                    &sftp,
+                    sftp,
                     mode,
                     remote_focused,
                     &self.sftp_panel,
@@ -4511,7 +4514,7 @@ impl ShellView {
                     .child(
                         remote_pane(
                             theme,
-                            &sftp,
+                            sftp,
                             mode,
                             remote_focused,
                             &self.sftp_panel,
@@ -4533,7 +4536,7 @@ impl ShellView {
                         .child(
                             remote_pane(
                                 theme,
-                                &sftp,
+                                sftp,
                                 mode,
                                 remote_focused,
                                 &self.sftp_panel,
@@ -4551,7 +4554,7 @@ impl ShellView {
                 .child(
                     local_pane(
                         theme,
-                        &sftp,
+                        sftp,
                         mode,
                         local_focused,
                         &self.sftp_panel,
@@ -4564,7 +4567,7 @@ impl ShellView {
                 .child(
                     remote_pane(
                         theme,
-                        &sftp,
+                        sftp,
                         mode,
                         remote_focused,
                         &self.sftp_panel,
@@ -4585,7 +4588,7 @@ impl ShellView {
                     .child(
                         local_pane(
                             theme,
-                            &sftp,
+                            sftp,
                             mode,
                             local_focused,
                             &self.sftp_panel,
@@ -4599,7 +4602,7 @@ impl ShellView {
                     .child(
                         remote_pane(
                             theme,
-                            &sftp,
+                            sftp,
                             mode,
                             remote_focused,
                             &self.sftp_panel,
@@ -4617,13 +4620,13 @@ impl ShellView {
         // (active session with Save/Cancel, or the loading indicator with the
         // Host's loading_text) or a problem hint (listing error / SFTP not
         // ready). Routine selection summaries no longer take a row.
-        let remote_edit = remote_edit_state(&sftp);
+        let remote_edit = remote_edit_state(sftp);
         let mut body = if matches!(remote_edit, RemoteEditState::Hidden) {
             // The bottom strip is reserved for a real problem (listing error
             // or SFTP being unavailable). The routine selection summary is
             // already covered by the pane headers and only wasted a row.
             if !sftp.listing_error_text.trim().is_empty() || !sftp.available {
-                let hint = footer_hint(&sftp, &gates);
+                let hint = footer_hint(sftp, &gates);
                 body.child(
                     div()
                         .id(scope.id("sftp-footer"))
@@ -4668,7 +4671,7 @@ impl ShellView {
         // non-interactive fade-out ghost dropped after `CLOSE_MS`.
         if matches!(surface, SftpSurface::Dock) {
             self.sync_sftp_row_menu_fade(cx);
-            self.prune_sftp_row_menu(&sftp, body_focused);
+            self.prune_sftp_row_menu(sftp, body_focused);
             let reduce_motion = self.state().settings.reduce_motion;
             let dialog_open = sftp.subdialog_visible() || self.sftp_panel.local_dialog_visible();
             if let Some(closing) = self.sftp_panel.row_menu_closing.clone() {
@@ -4676,7 +4679,7 @@ impl ShellView {
                 // opened from a menu entry must not be covered by it.
                 if !reduce_motion && !dialog_open {
                     body = body.child(self.sftp_row_menu_layer(
-                        &sftp,
+                        sftp,
                         &closing,
                         theme,
                         Some(self.sftp_panel.row_menu_close_serial),
@@ -4687,7 +4690,7 @@ impl ShellView {
             if let Some(menu) = self.sftp_panel.row_menu.clone() {
                 body = body
                     .child(sftp_row_menu_scrim(&menu, cx))
-                    .child(self.sftp_row_menu_layer(&sftp, &menu, theme, None, cx));
+                    .child(self.sftp_row_menu_layer(sftp, &menu, theme, None, cx));
             }
         }
         // Window pointer probe for column-boundary drags: its capture-phase
@@ -6548,10 +6551,10 @@ fn file_row(
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
     let surface = scope.surface();
-    let name = if row.name.trim().is_empty() {
-        row.path_text.clone()
+    let name: &str = if row.name.trim().is_empty() {
+        row.path_text.as_str()
     } else {
-        row.name.clone()
+        row.name.as_str()
     };
     let kind_label = if row.is_parent {
         sftp_tr("parent entry")
@@ -6562,7 +6565,7 @@ fn file_row(
     } else {
         sftp_tr("file")
     };
-    let aria = sftp_fmt("{0}, {1}", &[name.as_str(), kind_label]);
+    let aria = sftp_fmt("{0}, {1}", &[name, kind_label]);
     let icon_name = if row.is_dir || row.is_parent {
         "folder"
     } else if row.is_symlink {
@@ -6678,7 +6681,7 @@ fn file_row(
                     .truncate()
                     .text_size(px(12.0))
                     .text_color(theme.text_muted)
-                    .child(SharedString::from(row.size_text.clone())),
+                    .child(SharedString::from(row.size_text.as_str())),
             ),
     );
     if mode.shows_extra_columns() {
@@ -6691,7 +6694,7 @@ fn file_row(
                     .truncate()
                     .text_size(px(12.0))
                     .text_color(theme.text_muted)
-                    .child(SharedString::from(row.modified_text.clone())),
+                    .child(SharedString::from(row.modified_text.as_str())),
             )
             .when(show_permissions, |el| {
                 el.child(
@@ -6702,7 +6705,7 @@ fn file_row(
                         .truncate()
                         .text_size(px(12.0))
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(row.permissions_text.clone())),
+                        .child(SharedString::from(row.permissions_text.as_str())),
                 )
             });
     }
@@ -8848,13 +8851,16 @@ impl ShellView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let sftp = self.state().sftp.clone();
-        self.sftp_panel.sync_dialog_focus(&sftp);
+        // Borrow the projected SFTP view through the frame's shared-state
+        // handle instead of deep-cloning rows/dialogs on every frame.
+        let state = self.state.clone();
+        let sftp = &state.sftp;
+        self.sftp_panel.sync_dialog_focus(sftp);
         if sftp.conflict.visible {
             let pending = self.sftp_panel.conflict_pending;
             return Some(conflict_overlay(
                 theme,
-                &sftp,
+                sftp,
                 pending,
                 self.sftp_panel.conflict_focus,
                 cx,
@@ -8862,12 +8868,12 @@ impl ShellView {
         }
         if sftp.chmod.visible {
             self.sftp_panel.sync_chmod(&sftp.chmod);
-            return Some(chmod_overlay(theme, &sftp, &self.sftp_panel, cx));
+            return Some(chmod_overlay(theme, sftp, &self.sftp_panel, cx));
         }
         if sftp.properties.visible {
-            return Some(properties_overlay(theme, &sftp, cx));
+            return Some(properties_overlay(theme, sftp, cx));
         }
-        match self.sftp_panel.local_dialog.clone() {
+        match &self.sftp_panel.local_dialog {
             SftpLocalDialog::None => None,
             SftpLocalDialog::Prompt {
                 kind,
@@ -8877,12 +8883,12 @@ impl ShellView {
                 target_path,
             } => Some(local_prompt_overlay(
                 theme,
-                kind,
-                &value,
+                *kind,
+                value,
                 self.sftp_panel.prompt_caret(),
-                error,
-                &target_name,
-                &target_path,
+                *error,
+                target_name,
+                target_path,
                 &sftp.path_text,
                 self.sftp_panel.prompt_focus,
                 cx,
@@ -8895,10 +8901,10 @@ impl ShellView {
                 ..
             } => Some(delete_confirm_overlay(
                 theme,
-                &names_text,
-                &paths,
-                expected_count,
-                error,
+                names_text,
+                paths,
+                *expected_count,
+                *error,
                 self.sftp_panel.delete_focus,
                 cx,
             )),

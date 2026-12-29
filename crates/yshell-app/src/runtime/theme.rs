@@ -2280,20 +2280,44 @@ pub(crate) const PREVIEW_AREA_PX: (f32, f32) = (738.0, 126.0);
 /// 1:1 physical pixels (never a stretched image).
 pub(crate) const THEME_MANAGER_PREVIEW_AREA_PX: (f32, f32) = (746.0, 118.0);
 
+/// Every input that can change the rasterized preview frame.
+///
+/// Floats are compared by their bit patterns; the scale factor is stored
+/// already sanitized (the same value the renderer sees). The language is kept
+/// verbatim because the sample text follows the raw UI language preference.
+#[derive(Debug, PartialEq, Eq)]
+struct PreviewRenderKey {
+    palette: TerminalPalette,
+    font: FontSelection,
+    font_size_bits: u32,
+    scale_factor_bits: u32,
+    area_bits: (u32, u32),
+    language: String,
+}
+
 /// Dedicated renderer for one live-preview surface.
 ///
 /// Settings, the Session Editor (TERM-4) and the upcoming theme manager
 /// (TERM-1) each own one instance, so preview rasterization never touches the
 /// live terminal's glyph cache or renderer state. The inner renderer is
 /// created lazily and only re-measures cells when the DPR actually changed.
+/// The last rendered frame is kept per instance and returned directly while
+/// every input stays identical, so an unchanged projection does not rasterize
+/// the sample again.
 pub(crate) struct LivePreviewRenderer {
     renderer: RefCell<Option<TerminalRenderer>>,
+    last_render: RefCell<Option<(PreviewRenderKey, TerminalFrame)>>,
+    #[cfg(test)]
+    rasterizations: std::cell::Cell<usize>,
 }
 
 impl LivePreviewRenderer {
     pub(crate) fn new() -> Self {
         Self {
             renderer: RefCell::new(None),
+            last_render: RefCell::new(None),
+            #[cfg(test)]
+            rasterizations: std::cell::Cell::new(0),
         }
     }
 
@@ -2313,6 +2337,19 @@ impl LivePreviewRenderer {
         language: &str,
     ) -> TerminalFrame {
         let scale_factor = preview_scale_factor(scale_factor);
+        let key = PreviewRenderKey {
+            palette,
+            font: font.clone(),
+            font_size_bits: font_size.to_bits(),
+            scale_factor_bits: scale_factor.to_bits(),
+            area_bits: (area_logical.0.to_bits(), area_logical.1.to_bits()),
+            language: language.to_owned(),
+        };
+        if let Some((cached_key, frame)) = self.last_render.borrow().as_ref() {
+            if *cached_key == key {
+                return frame.clone();
+            }
+        }
         let mut renderer = self.renderer.borrow_mut();
         let renderer = renderer.get_or_insert_with(TerminalRenderer::new);
         // `set_scale_factor` always re-measures; only pay for it when the DPR
@@ -2334,7 +2371,11 @@ impl LivePreviewRenderer {
             selection: content.selection,
             default_background: None,
         };
-        renderer.render(&snapshot)
+        let frame = renderer.render(&snapshot);
+        #[cfg(test)]
+        self.rasterizations.set(self.rasterizations.get() + 1);
+        *self.last_render.borrow_mut() = Some((key, frame.clone()));
+        frame
     }
 }
 
@@ -2631,4 +2672,181 @@ fn fit_preview_line(line: &[TerminalCell], columns: usize) -> Vec<TerminalCell> 
     }
     cells.resize(columns, TerminalCell::default());
     cells
+}
+
+#[cfg(test)]
+mod preview_cache_tests {
+    use super::*;
+
+    /// Small stand-in for the preview surface so cache tests stay fast.
+    const TEST_AREA: (f32, f32) = (240.0, 80.0);
+
+    fn render(
+        renderer: &LivePreviewRenderer,
+        palette: TerminalPalette,
+        font: FontSelection,
+        font_size: f32,
+        scale_factor: f32,
+        area_logical: (f32, f32),
+        language: &str,
+    ) -> TerminalFrame {
+        renderer.render(
+            palette,
+            font,
+            font_size,
+            scale_factor,
+            area_logical,
+            language,
+        )
+    }
+
+    #[test]
+    fn identical_preview_inputs_reuse_the_last_frame() {
+        let renderer = LivePreviewRenderer::new();
+        let first = render(
+            &renderer,
+            TerminalPalette::DEFAULT,
+            FontSelection::default(),
+            DEFAULT_FONT_SIZE,
+            1.0,
+            TEST_AREA,
+            "en-US",
+        );
+        assert_eq!(renderer.rasterizations.get(), 1);
+
+        let second = render(
+            &renderer,
+            TerminalPalette::DEFAULT,
+            FontSelection::default(),
+            DEFAULT_FONT_SIZE,
+            1.0,
+            TEST_AREA,
+            "en-US",
+        );
+        assert_eq!(
+            renderer.rasterizations.get(),
+            1,
+            "identical inputs must reuse the cached frame"
+        );
+        assert_eq!(second, first);
+
+        // 0.0 sanitizes to 1.0, so the cache key is the same as the first call.
+        let sanitized_scale = render(
+            &renderer,
+            TerminalPalette::DEFAULT,
+            FontSelection::default(),
+            DEFAULT_FONT_SIZE,
+            0.0,
+            TEST_AREA,
+            "en-US",
+        );
+        assert_eq!(renderer.rasterizations.get(), 1);
+        assert_eq!(sanitized_scale, first);
+    }
+
+    #[test]
+    fn preview_cache_invalidates_on_every_display_input() {
+        let renderer = LivePreviewRenderer::new();
+        let base_palette = TerminalPalette::DEFAULT;
+        let base_font = FontSelection::default();
+        let base = render(
+            &renderer,
+            base_palette,
+            base_font.clone(),
+            DEFAULT_FONT_SIZE,
+            1.0,
+            TEST_AREA,
+            "en-US",
+        );
+        assert_eq!(renderer.rasterizations.get(), 1);
+
+        let other_palette = TerminalPalette {
+            foreground: TerminalColor::rgb(0x11, 0x22, 0x33),
+            ..base_palette
+        };
+        let palette_frame = render(
+            &renderer,
+            other_palette,
+            base_font.clone(),
+            DEFAULT_FONT_SIZE,
+            1.0,
+            TEST_AREA,
+            "en-US",
+        );
+        assert_eq!(
+            renderer.rasterizations.get(),
+            2,
+            "palette change invalidates"
+        );
+        assert_ne!(palette_frame, base);
+
+        let font_size_frame = render(
+            &renderer,
+            base_palette,
+            base_font.clone(),
+            DEFAULT_FONT_SIZE + 2.0,
+            1.0,
+            TEST_AREA,
+            "en-US",
+        );
+        assert_eq!(
+            renderer.rasterizations.get(),
+            3,
+            "font size change invalidates"
+        );
+        assert_ne!(font_size_frame, base);
+
+        let scale_frame = render(
+            &renderer,
+            base_palette,
+            base_font.clone(),
+            DEFAULT_FONT_SIZE,
+            2.0,
+            TEST_AREA,
+            "en-US",
+        );
+        assert_eq!(renderer.rasterizations.get(), 4, "scale change invalidates");
+        assert_ne!(scale_frame, base);
+
+        let area_frame = render(
+            &renderer,
+            base_palette,
+            base_font.clone(),
+            DEFAULT_FONT_SIZE,
+            1.0,
+            (320.0, 80.0),
+            "en-US",
+        );
+        assert_eq!(renderer.rasterizations.get(), 5, "area change invalidates");
+        assert_ne!(area_frame, base);
+
+        let language_frame = render(
+            &renderer,
+            base_palette,
+            base_font.clone(),
+            DEFAULT_FONT_SIZE,
+            1.0,
+            TEST_AREA,
+            "zh-CN",
+        );
+        assert_eq!(
+            renderer.rasterizations.get(),
+            6,
+            "language change invalidates"
+        );
+        assert_ne!(language_frame, base);
+
+        let custom_font = FontSelection::with_primary_file("C:/missing-preview-font.ttf");
+        assert_ne!(custom_font, base_font);
+        let _font_frame = render(
+            &renderer,
+            base_palette,
+            custom_font,
+            DEFAULT_FONT_SIZE,
+            1.0,
+            TEST_AREA,
+            "en-US",
+        );
+        assert_eq!(renderer.rasterizations.get(), 7, "font change invalidates");
+    }
 }

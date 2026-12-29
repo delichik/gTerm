@@ -32,7 +32,7 @@ pub enum ShellJob {
         reply: Sender<Result<Value, String>>,
     },
     HostTick {
-        reply: Sender<Result<(bool, u32, bool), String>>,
+        reply: Sender<Result<HostTickReply, String>>,
     },
     GetProjection {
         window_id: u64,
@@ -49,6 +49,23 @@ pub enum ShellJob {
         pane_id: u64,
         reply: Sender<Result<Option<WireTerminalSnapshot>, String>>,
     },
+}
+
+/// Host-only result of one [`ShellJob::HostTick`]: the split dirty flags plus
+/// the legacy aggregate and window/shutdown state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostTickReply {
+    /// Legacy aggregate: `ui_dirty || terminal_dirty`.
+    pub dirty: bool,
+    /// Runtime/UI state changed (connections, SFTP, plugins, UiCall, ...):
+    /// the Shell must refetch the projection.
+    pub ui_dirty: bool,
+    /// Terminal output changed only: refetching terminal snapshots is enough.
+    pub terminal_dirty: bool,
+    /// Host-side total window count reported by the tick.
+    pub window_count: u32,
+    /// Host asks the Shell to exit (last window closed / Explicit shutdown).
+    pub shutdown: bool,
 }
 
 #[derive(Clone, Default)]

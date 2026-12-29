@@ -1283,10 +1283,78 @@ pub struct ThemeManagerRowData {
 /// **not** modelled here: serde ignores it on decode and it is not emitted on
 /// wire re-serialization. The other Host fields keep their exact names/types:
 /// the four metrics are `u32` physical pixels and `rgba` is the RGBA byte
-/// buffer serialized as a JSON array of `0..=255` integers. Every field
-/// defaults to `0` / empty so an absent, partial or very large frame still
-/// decodes; the Host sends `null` for the whole `Option` while the manager is
-/// closed.
+/// buffer serialized as a compact standard base64 string (no line breaks).
+/// Legacy payloads that carry `rgba` as a JSON array of `0..=255` integers
+/// still decode. Every field defaults to `0` / empty so an absent, partial or
+/// very large frame still decodes; the Host sends `null` for the whole
+/// `Option` while the manager is closed.
+mod base64_bytes {
+    use std::fmt;
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(BytesVisitor)
+    }
+
+    struct BytesVisitor;
+
+    impl<'de> Visitor<'de> for BytesVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a base64 string or an array of bytes")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            STANDARD
+                .decode(value)
+                .map_err(|error| E::custom(format!("invalid base64 byte buffer: {error}")))
+        }
+
+        fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(value.to_vec())
+        }
+
+        fn visit_byte_buf<E>(self, value: Vec<u8>) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(value)
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut bytes = Vec::with_capacity(sequence.size_hint().unwrap_or(0).min(1 << 20));
+            while let Some(byte) = sequence.next_element::<u8>()? {
+                bytes.push(byte);
+            }
+            Ok(bytes)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ThemePreviewFrame {
@@ -1295,6 +1363,7 @@ pub struct ThemePreviewFrame {
     pub cell_width: u32,
     pub cell_height: u32,
     /// RGBA bytes exactly as serialized by Host `TerminalFrame.rgba`.
+    #[serde(with = "base64_bytes")]
     pub rgba: Vec<u8>,
 }
 
@@ -3868,5 +3937,55 @@ mod tests {
         assert!(!explicit_off.new_page_quick_connect);
         assert!(!explicit_off.sftp_show_local_directory);
         assert_ne!(explicit_off, ShellProjection::default());
+    }
+
+    #[test]
+    fn theme_preview_frame_rgba_round_trips_base64_and_accepts_legacy_array() {
+        let frame = ThemePreviewFrame {
+            width: 2,
+            height: 1,
+            cell_width: 8,
+            cell_height: 16,
+            rgba: vec![0x00, 0xff, 0x10, 0x20],
+        };
+        let encoded = serde_json::to_value(&frame).expect("serialize ThemePreviewFrame");
+        assert_eq!(encoded["rgba"], json!("AP8QIA=="));
+        assert!(
+            encoded["rgba"].is_string(),
+            "rgba must serialize as a compact base64 string"
+        );
+        assert_eq!(
+            serde_json::from_value::<ThemePreviewFrame>(encoded).expect("decode base64 frame"),
+            frame
+        );
+
+        let legacy = json!({
+            "width": 2,
+            "height": 1,
+            "cell_width": 8,
+            "cell_height": 16,
+            "rgba": [0, 255, 16, 32]
+        });
+        assert_eq!(
+            serde_json::from_value::<ThemePreviewFrame>(legacy)
+                .expect("decode legacy JSON array frame"),
+            frame
+        );
+
+        let empty = serde_json::to_value(ThemePreviewFrame::default()).expect("serialize empty");
+        assert_eq!(empty["rgba"], json!(""));
+        assert_eq!(
+            serde_json::from_value::<ThemePreviewFrame>(empty)
+                .expect("decode empty rgba")
+                .rgba,
+            Vec::<u8>::new()
+        );
+
+        assert!(serde_json::from_value::<ThemePreviewFrame>(json!({"rgba": [256]})).is_err());
+        assert!(serde_json::from_value::<ThemePreviewFrame>(json!({"rgba": [-1]})).is_err());
+        assert!(
+            serde_json::from_value::<ThemePreviewFrame>(json!({"rgba": "not base64!"})).is_err()
+        );
+        assert!(serde_json::from_value::<ThemePreviewFrame>(json!({"rgba": 7})).is_err());
     }
 }
