@@ -13,8 +13,10 @@
 //!   `set_confirm_quit_app`, `set_debug_logging`, `set_mcp_enabled`,
 //!   `set_resident_in_tray`, `set_mcp_listen_lan`, `set_mcp_view_user_connections`,
 //!   `set_mcp_control_user_connections`, `set_mcp_auto_approve_control`,
-//!   `generate_mcp_api_key`) — they are not part of the Settings draft, so
-//!   closing does not undo them. The Host has no draft/save path for MCP.
+//!   `update_mcp_control_grant_minutes`, `update_mcp_consent_timeout_secs`,
+//!   `set_mcp_consent_timeout_allow`, `generate_mcp_api_key`) — they are not
+//!   part of the Settings draft, so closing does not undo them. The Host has
+//!   no draft/save path for MCP.
 //! * **Appearance / Terminal / SFTP / Advanced** edits update Host *drafts*
 //!   only (`update_settings_*`, `reset_settings_terminal_defaults`).
 //!   `update_settings_appearance_*` is a live App-theme preview. `Save` calls
@@ -83,6 +85,16 @@
 //!   With no field focused the existing Up/Down (and now Left/Right) section
 //!   navigation stays in effect. The modal handler always consumes the key, so
 //!   nothing leaks to the terminal or Quick Connect.
+//! * **Approval retention** (`settings_mcp_control_grant_minutes_text`) and
+//!   **Approval timeout** (`settings_mcp_consent_timeout_secs_text`) reuse the
+//!   same MCP draft model: digits only, validated locally against 1–1440
+//!   minutes / 1–3600 seconds. Invalid drafts keep an inline error and send
+//!   nothing; Enter commits `update_mcp_control_grant_minutes` /
+//!   `update_mcp_consent_timeout_secs` (`HostArg::Str`) and waits for the
+//!   projected echo. They persist immediately and never join the Save draft.
+//! * **On timeout** (`settings_mcp_consent_timeout_allow`) is a dropdown with
+//!   `Deny` / `Allow` (`set_mcp_consent_timeout_allow`, `HostArg::Bool`); the
+//!   committed option always comes from the Host projection.
 //! * A worker failure (`update_mcp_port: …` / `update_mcp_api_key: …` in
 //!   `state.status.status_text`) keeps the draft and shows the Host detail in
 //!   the field's inline Chinese error; a call that neither echoes nor reports
@@ -205,6 +217,21 @@ const SETTINGS_NUMBER_INPUT_WIDTH: f32 = 150.0;
 
 /// Longest MCP port text (a `u16` has at most five decimal digits).
 const MCP_PORT_MAX_LEN: usize = 5;
+
+/// Longest approval-retention / approval-timeout text. The accepted maxima
+/// (`1440` / `3600`) are four decimal digits; values outside the range keep
+/// their inline error and are never sent.
+const MCP_APPROVAL_NUMBER_MAX_LEN: usize = 4;
+
+/// Session approval retention range (minutes) accepted by the Host
+/// `update_mcp_control_grant_minutes`.
+const MCP_CONTROL_GRANT_MINUTES_MIN: u32 = 1;
+const MCP_CONTROL_GRANT_MINUTES_MAX: u32 = 1440;
+
+/// Approval timeout range (seconds) accepted by the Host
+/// `update_mcp_consent_timeout_secs`.
+const MCP_CONSENT_TIMEOUT_SECS_MIN: u32 = 1;
+const MCP_CONSENT_TIMEOUT_SECS_MAX: u32 = 3600;
 
 /// How long an MCP port/API-key commit waits for its Host projection before the
 /// pending state is cleared with a timeout error (the draft is kept).
@@ -421,6 +448,38 @@ fn settings_tr(en: &'static str) -> &'static str {
         "AI can operate user-created connections. Control implies View; turning View off also turns Control off." => "AI 可以操作用户创建的连接。控制包含查看；关闭查看也会关闭控制。",
         "Auto-approve control" => "自动批准控制",
         "Skip the control consent dialog. Only applies while MCP is on." => "跳过控制授权对话框。仅在 MCP 开启时适用。",
+        "Approval retention" => "会话授权有效期",
+        "Approval timeout" => "审批超时",
+        "On timeout" => "超时处理",
+        "Deny" => "拒绝",
+        "Allow" => "允许",
+        "1–1440 minutes. Press Enter to save." => "1–1440 分钟，按 Enter 保存。",
+        "1–3600 seconds. Press Enter to save." => "1–3600 秒，按 Enter 保存。",
+        "What happens if approval times out." => "审批超时后的处理方式。",
+        "Saving approval retention…" => "正在保存会话授权有效期…",
+        "Saving approval timeout…" => "正在保存审批超时…",
+        "Enter approval retention in minutes (1–1440)." => {
+            "请输入会话授权有效期（分钟，1–1440）。"
+        }
+        "Approval retention must be a whole number between 1 and 1440 minutes." => {
+            "会话授权有效期必须是 1–1440 之间的整数分钟。"
+        }
+        "Enter an approval timeout in seconds (1–3600)." => {
+            "请输入审批超时时间（秒，1–3600）。"
+        }
+        "Approval timeout must be a whole number between 1 and 3600 seconds." => {
+            "审批超时必须是 1–3600 之间的整数秒。"
+        }
+        "Could not save approval retention" => "会话授权有效期保存失败",
+        "Could not save approval timeout" => "审批超时保存失败",
+        "Saving the approval retention timed out. Try again." => {
+            "会话授权有效期保存超时，请重试。"
+        }
+        "Saving the approval timeout timed out. Try again." => {
+            "审批超时设置保存超时，请重试。"
+        }
+        "Could not save the timeout action" => "超时处理保存失败",
+        "Saving the timeout action timed out. Try again." => "超时处理保存超时，请重试。",
         "Status" => "状态",
         "Reported by the Host listener; not editable here." => "由 Host 监听器报告；此处不可编辑。",
         "Host config snippet" => "Host 配置片段",
@@ -769,6 +828,15 @@ pub struct SettingsView {
     pub mcp_view_user_connections: bool,
     pub mcp_control_user_connections: bool,
     pub mcp_auto_approve_control: bool,
+    /// Host `settings_mcp_control_grant_minutes_text` (minutes, default 60):
+    /// lifetime of a session-level control authorization, 1–1440 minutes.
+    pub mcp_control_grant_minutes_text: String,
+    /// Host `settings_mcp_consent_timeout_secs_text` (seconds, default 60):
+    /// how long an approval prompt waits before the timeout action, 1–3600 s.
+    pub mcp_consent_timeout_secs_text: String,
+    /// Host `settings_mcp_consent_timeout_allow`: `false` denies on timeout,
+    /// `true` allows on timeout.
+    pub mcp_consent_timeout_allow: bool,
     /// Stable Host status kind id (`disabled` / `starting` / `ready` /
     /// `failed` / `controlling` / `awaiting-consent`), not a sentence.
     pub mcp_status_text: String,
@@ -832,6 +900,9 @@ impl Default for SettingsView {
             mcp_view_user_connections: false,
             mcp_control_user_connections: false,
             mcp_auto_approve_control: false,
+            mcp_control_grant_minutes_text: String::new(),
+            mcp_consent_timeout_secs_text: String::new(),
+            mcp_consent_timeout_allow: false,
             mcp_status_text: String::new(),
             mcp_boundaries_text: String::new(),
             mcp_host_config_text: String::new(),
@@ -919,6 +990,15 @@ impl std::fmt::Debug for SettingsView {
                 &self.mcp_control_user_connections,
             )
             .field("mcp_auto_approve_control", &self.mcp_auto_approve_control)
+            .field(
+                "mcp_control_grant_minutes_text",
+                &self.mcp_control_grant_minutes_text,
+            )
+            .field(
+                "mcp_consent_timeout_secs_text",
+                &self.mcp_consent_timeout_secs_text,
+            )
+            .field("mcp_consent_timeout_allow", &self.mcp_consent_timeout_allow)
             .field("mcp_status_text", &self.mcp_status_text)
             .field("mcp_boundaries_text", &self.mcp_boundaries_text)
             .field("mcp_host_config_text", &self.mcp_host_config_text)
@@ -990,6 +1070,13 @@ impl SettingsView {
             mcp_view_user_connections: projection.settings_mcp_view_user_connections,
             mcp_control_user_connections: projection.settings_mcp_control_user_connections,
             mcp_auto_approve_control: projection.settings_mcp_auto_approve_control,
+            mcp_control_grant_minutes_text: projection
+                .settings_mcp_control_grant_minutes_text
+                .clone(),
+            mcp_consent_timeout_secs_text: projection
+                .settings_mcp_consent_timeout_secs_text
+                .clone(),
+            mcp_consent_timeout_allow: projection.settings_mcp_consent_timeout_allow,
             mcp_status_text: projection.settings_mcp_status_text.clone(),
             mcp_boundaries_text: projection.settings_mcp_boundaries_text.clone(),
             mcp_host_config_text: projection.settings_mcp_host_config_text.clone(),
@@ -1233,6 +1320,15 @@ pub enum SettingsEdit {
     McpViewUserConnections(bool),
     McpControlUserConnections(bool),
     McpAutoApproveControl(bool),
+    /// `update_mcp_control_grant_minutes([text])` with the locally validated
+    /// canonical decimal minutes text (1–1440). Immediate Host persist.
+    McpControlGrantMinutes(String),
+    /// `update_mcp_consent_timeout_secs([text])` with the locally validated
+    /// canonical decimal seconds text (1–3600). Immediate Host persist.
+    McpConsentTimeoutSecs(String),
+    /// `set_mcp_consent_timeout_allow([bool])`: `false` denies on timeout,
+    /// `true` allows on timeout. Immediate Host persist.
+    McpConsentTimeoutAllow(bool),
     McpGenerateApiKey,
     /// `update_mcp_port([port])` with the locally validated canonical decimal
     /// text (1–65535).
@@ -1264,9 +1360,12 @@ impl SettingsEdit {
     ///   `update_settings_scrollback_lines(&str)`,
     ///   `update_settings_scrollback_max_cells(&str)`),
     /// * MCP switches send `HostArg::Bool` (Host `arg_bool`);
-    ///   `generate_mcp_api_key` takes no arguments, `update_mcp_port` and
-    ///   `update_mcp_api_key` take one `HostArg::Str` (the port text or the new
-    ///   key; `""` clears the key),
+    ///   `generate_mcp_api_key` takes no arguments, `update_mcp_port`,
+    ///   `update_mcp_api_key`, `update_mcp_control_grant_minutes` and
+    ///   `update_mcp_consent_timeout_secs` take one `HostArg::Str` (the port
+    ///   text, new key, canonical minutes or canonical seconds; `""` clears
+    ///   the key), and `set_mcp_consent_timeout_allow` takes one
+    ///   `HostArg::Bool` (deny on timeout vs allow on timeout),
     /// * Save / Close send no arguments.
     pub fn to_action(&self) -> ShellAction {
         use HostArg::{Bool, Int, Str};
@@ -1357,6 +1456,15 @@ impl SettingsEdit {
             SettingsEdit::McpAutoApproveControl(value) => {
                 ("set_mcp_auto_approve_control", vec![Bool(*value)])
             }
+            SettingsEdit::McpControlGrantMinutes(text) => {
+                ("update_mcp_control_grant_minutes", vec![Str(text.clone())])
+            }
+            SettingsEdit::McpConsentTimeoutSecs(text) => {
+                ("update_mcp_consent_timeout_secs", vec![Str(text.clone())])
+            }
+            SettingsEdit::McpConsentTimeoutAllow(value) => {
+                ("set_mcp_consent_timeout_allow", vec![Bool(*value)])
+            }
             SettingsEdit::McpGenerateApiKey => ("generate_mcp_api_key", Vec::new()),
             SettingsEdit::McpSetPort(text) => ("update_mcp_port", vec![Str(text.clone())]),
             SettingsEdit::McpSetApiKey(key) => {
@@ -1446,25 +1554,31 @@ impl std::fmt::Debug for McpSecret {
     }
 }
 
-/// The two editable MCP text fields, in Tab order.
+/// The editable MCP text fields, in Tab order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpField {
     Port,
     ApiKey,
+    GrantMinutes,
+    TimeoutSecs,
 }
 
 impl McpField {
     pub fn next(self) -> Self {
         match self {
             McpField::Port => McpField::ApiKey,
-            McpField::ApiKey => McpField::Port,
+            McpField::ApiKey => McpField::GrantMinutes,
+            McpField::GrantMinutes => McpField::TimeoutSecs,
+            McpField::TimeoutSecs => McpField::Port,
         }
     }
 
     pub fn previous(self) -> Self {
         match self {
-            McpField::Port => McpField::ApiKey,
+            McpField::Port => McpField::TimeoutSecs,
             McpField::ApiKey => McpField::Port,
+            McpField::GrantMinutes => McpField::ApiKey,
+            McpField::TimeoutSecs => McpField::GrantMinutes,
         }
     }
 
@@ -1473,8 +1587,31 @@ impl McpField {
         match self {
             McpField::Port => "MCP port",
             McpField::ApiKey => "MCP API key",
+            McpField::GrantMinutes => "Approval retention",
+            McpField::TimeoutSecs => "Approval timeout",
         }
     }
+}
+
+/// Local draft/pending/error state of one immediate-persist MCP numeric text
+/// field (approval retention or approval timeout). The Host projection remains
+/// authoritative; the inline error is kept locally until the next edit or a
+/// matching Projection echo.
+#[derive(Debug, Clone, Default)]
+struct McpNumericDraft {
+    text: String,
+    caret: Caret,
+    dirty: bool,
+    error: Option<String>,
+    /// Canonical decimal text sent to the Host, awaiting the projection.
+    pending: Option<String>,
+    /// Raw local draft at commit time; lets the matching echo settle even when
+    /// the canonical payload dropped leading zeros ("0090" -> "90").
+    pending_draft: Option<String>,
+    pending_started: Option<Instant>,
+    /// `status_text` observed when the commit was dispatched; an identical old
+    /// error must not fail the new attempt.
+    status_baseline: String,
 }
 
 /// A committed-but-not-yet-projected MCP API-key change.
@@ -1517,6 +1654,52 @@ fn validate_mcp_port(text: &str) -> Result<String, &'static str> {
             "The port must be a number between 1 and 65535.",
         )),
     }
+}
+
+/// Validate a decimal text against an inclusive Host range and return its
+/// canonical decimal form (`"0090"` -> `"90"`). Empty, non-digit and
+/// out-of-range drafts return the inline localized error and never reach the
+/// Host.
+fn validate_mcp_bounded_u32(
+    text: &str,
+    min: u32,
+    max: u32,
+    empty_error: &'static str,
+    invalid_error: &'static str,
+) -> Result<String, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(settings_tr(empty_error));
+    }
+    if !trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+        return Err(settings_tr(invalid_error));
+    }
+    match trimmed.parse::<u32>() {
+        Ok(value) if (min..=max).contains(&value) => Ok(value.to_string()),
+        _ => Err(settings_tr(invalid_error)),
+    }
+}
+
+/// Validate the local session-approval retention draft (minutes, 1–1440).
+fn validate_mcp_control_grant_minutes(text: &str) -> Result<String, &'static str> {
+    validate_mcp_bounded_u32(
+        text,
+        MCP_CONTROL_GRANT_MINUTES_MIN,
+        MCP_CONTROL_GRANT_MINUTES_MAX,
+        "Enter approval retention in minutes (1–1440).",
+        "Approval retention must be a whole number between 1 and 1440 minutes.",
+    )
+}
+
+/// Validate the local approval-timeout draft (seconds, 1–3600).
+fn validate_mcp_consent_timeout_secs(text: &str) -> Result<String, &'static str> {
+    validate_mcp_bounded_u32(
+        text,
+        MCP_CONSENT_TIMEOUT_SECS_MIN,
+        MCP_CONSENT_TIMEOUT_SECS_MAX,
+        "Enter an approval timeout in seconds (1–3600).",
+        "Approval timeout must be a whole number between 1 and 3600 seconds.",
+    )
 }
 
 /// Validate the local key draft. The Host trims and stores the key; empty
@@ -1676,6 +1859,9 @@ pub enum SettingsFocus {
     McpViewUser,
     McpControlUser,
     McpAutoApprove,
+    McpGrantMinutes,
+    McpTimeoutSecs,
+    McpTimeoutAction,
     // Terminal (moved from Advanced)
     ScrollbackLines,
     ScrollbackMaxCells,
@@ -1780,7 +1966,14 @@ fn settings_focus_stops(dialog: &SettingsDialogState, view: &SettingsView) -> Ve
                     stops.push(McpClearKey);
                 }
             }
-            stops.extend([McpViewUser, McpControlUser, McpAutoApprove]);
+            stops.extend([
+                McpViewUser,
+                McpControlUser,
+                McpAutoApprove,
+                McpGrantMinutes,
+                McpTimeoutSecs,
+                McpTimeoutAction,
+            ]);
         }
         SettingsTab::Advanced => {
             // Advanced holds diagnostics only; no editable controls.
@@ -1809,6 +2002,8 @@ fn current_settings_focus(dialog: &SettingsDialogState) -> Option<SettingsFocus>
     match dialog.mcp_focus {
         Some(McpField::Port) => Some(SettingsFocus::McpPort),
         Some(McpField::ApiKey) => Some(SettingsFocus::McpApiKey),
+        Some(McpField::GrantMinutes) => Some(SettingsFocus::McpGrantMinutes),
+        Some(McpField::TimeoutSecs) => Some(SettingsFocus::McpTimeoutSecs),
         None => None,
     }
 }
@@ -2433,6 +2628,16 @@ pub struct SettingsDialogState {
     mcp_key_pending: Option<McpKeyPending>,
     mcp_key_pending_started: Option<Instant>,
     mcp_key_status_baseline: String,
+    /// Local draft / pending / error state of the approval-retention and
+    /// approval-timeout fields (both persist immediately on Enter).
+    mcp_grant_minutes: McpNumericDraft,
+    mcp_consent_timeout_secs: McpNumericDraft,
+    /// In-flight `set_mcp_consent_timeout_allow` value and its projection
+    /// guard (resolved by a matching echo, an error status or timeout).
+    mcp_timeout_action_pending: Option<bool>,
+    mcp_timeout_action_pending_started: Option<Instant>,
+    mcp_timeout_action_status_baseline: String,
+    mcp_timeout_action_error: Option<String>,
 }
 
 impl Default for SettingsDialogState {
@@ -2489,6 +2694,12 @@ impl Default for SettingsDialogState {
             mcp_key_pending: None,
             mcp_key_pending_started: None,
             mcp_key_status_baseline: String::new(),
+            mcp_grant_minutes: McpNumericDraft::default(),
+            mcp_consent_timeout_secs: McpNumericDraft::default(),
+            mcp_timeout_action_pending: None,
+            mcp_timeout_action_pending_started: None,
+            mcp_timeout_action_status_baseline: String::new(),
+            mcp_timeout_action_error: None,
         }
     }
 }
@@ -2745,6 +2956,8 @@ impl SettingsDialogState {
                 self.mcp_focus = Some(McpField::ApiKey);
                 self.mcp_api_key_editing = true;
             }
+            Some(F::McpGrantMinutes) => self.mcp_focus = Some(McpField::GrantMinutes),
+            Some(F::McpTimeoutSecs) => self.mcp_focus = Some(McpField::TimeoutSecs),
             _ => self.mcp_focus = None,
         }
         self.number_focus = stop.and_then(SettingsNumberField::from_focus);
@@ -2771,6 +2984,17 @@ impl SettingsDialogState {
                 self.number_focus = None;
                 self.focus_mcp_field(McpField::ApiKey);
                 self.apply_focus_flags(stop);
+                return;
+            }
+            Some(focus @ (SettingsFocus::McpGrantMinutes | SettingsFocus::McpTimeoutSecs)) => {
+                self.focus = Some(focus);
+                self.number_focus = None;
+                let field = match focus {
+                    SettingsFocus::McpGrantMinutes => McpField::GrantMinutes,
+                    _ => McpField::TimeoutSecs,
+                };
+                self.focus_mcp_field(field);
+                self.apply_focus_flags(Some(focus));
                 return;
             }
             Some(
@@ -2901,6 +3125,8 @@ impl SettingsDialogState {
         self.language_focus_index = self.language_index;
         self.mcp_port_draft = view.mcp_port_text.trim().to_owned();
         self.mcp_port_caret = Caret::end_of(&self.mcp_port_draft);
+        self.seed_mcp_numeric_field(McpField::GrantMinutes, &view.mcp_control_grant_minutes_text);
+        self.seed_mcp_numeric_field(McpField::TimeoutSecs, &view.mcp_consent_timeout_secs_text);
         for field in SettingsNumberField::ALL {
             let text = field.host_text(view).trim().to_owned();
             let draft = self.number_draft_mut(field);
@@ -2916,7 +3142,10 @@ impl SettingsDialogState {
         self.mcp_focus = None;
         if matches!(
             self.focus,
-            Some(SettingsFocus::McpPort) | Some(SettingsFocus::McpApiKey)
+            Some(SettingsFocus::McpPort)
+                | Some(SettingsFocus::McpApiKey)
+                | Some(SettingsFocus::McpGrantMinutes)
+                | Some(SettingsFocus::McpTimeoutSecs)
         ) {
             self.focus = None;
         }
@@ -2934,6 +3163,15 @@ impl SettingsDialogState {
         self.mcp_key_status_baseline.clear();
         self.mcp_port_caret = Caret::default();
         self.mcp_key_caret = Caret::default();
+        for field in [McpField::GrantMinutes, McpField::TimeoutSecs] {
+            if let Some(draft) = self.mcp_numeric_draft_mut(field) {
+                *draft = McpNumericDraft::default();
+            }
+        }
+        self.mcp_timeout_action_pending = None;
+        self.mcp_timeout_action_pending_started = None;
+        self.mcp_timeout_action_status_baseline.clear();
+        self.mcp_timeout_action_error = None;
     }
 
     /// Change the active section from a click or navigation key. Leaving the
@@ -2966,6 +3204,12 @@ impl SettingsDialogState {
                 McpField::ApiKey => {
                     self.mcp_key_caret = Caret::end_of(self.mcp_api_key_draft.as_str());
                 }
+                McpField::GrantMinutes | McpField::TimeoutSecs => {
+                    if let Some(draft) = self.mcp_numeric_draft_mut(field) {
+                        let caret = Caret::end_of(&draft.text);
+                        draft.caret = caret;
+                    }
+                }
             }
         }
         self.mcp_focus = Some(field);
@@ -2973,6 +3217,8 @@ impl SettingsDialogState {
         self.focus = Some(match field {
             McpField::Port => SettingsFocus::McpPort,
             McpField::ApiKey => SettingsFocus::McpApiKey,
+            McpField::GrantMinutes => SettingsFocus::McpGrantMinutes,
+            McpField::TimeoutSecs => SettingsFocus::McpTimeoutSecs,
         });
         if field == McpField::ApiKey {
             self.mcp_api_key_editing = true;
@@ -2984,7 +3230,10 @@ impl SettingsDialogState {
         self.mcp_focus = None;
         if matches!(
             self.focus,
-            Some(SettingsFocus::McpPort) | Some(SettingsFocus::McpApiKey)
+            Some(SettingsFocus::McpPort)
+                | Some(SettingsFocus::McpApiKey)
+                | Some(SettingsFocus::McpGrantMinutes)
+                | Some(SettingsFocus::McpTimeoutSecs)
         ) {
             self.focus = None;
         }
@@ -3019,13 +3268,13 @@ impl SettingsDialogState {
         self.mcp_key_error = None;
     }
 
-    /// Tab / Shift+Tab inside the MCP fields: move Port <-> API key (wrapping).
-    /// With no field focused, Tab focuses the first field and Shift+Tab the
-    /// last.
+    /// Tab / Shift+Tab inside the MCP fields: cycle through the text fields
+    /// (wrapping). With no field focused, Tab focuses the first field and
+    /// Shift+Tab the last.
     pub fn tab_mcp(&mut self, shift: bool) {
         let next = match (self.mcp_focus, shift) {
             (None, false) => McpField::Port,
-            (None, true) => McpField::ApiKey,
+            (None, true) => McpField::TimeoutSecs,
             (Some(field), false) => field.next(),
             (Some(field), true) => field.previous(),
         };
@@ -3038,6 +3287,9 @@ impl SettingsDialogState {
         match field {
             McpField::Port => &self.mcp_port_draft,
             McpField::ApiKey => self.mcp_api_key_draft.as_str(),
+            McpField::GrantMinutes | McpField::TimeoutSecs => self
+                .mcp_numeric_draft(field)
+                .map_or("", |draft| draft.text.as_str()),
         }
     }
 
@@ -3048,6 +3300,41 @@ impl SettingsDialogState {
         match field {
             McpField::Port => self.mcp_port_caret,
             McpField::ApiKey => self.mcp_key_caret,
+            McpField::GrantMinutes | McpField::TimeoutSecs => self
+                .mcp_numeric_draft(field)
+                .map_or_else(Caret::default, |draft| draft.caret),
+        }
+    }
+
+    fn mcp_numeric_draft(&self, field: McpField) -> Option<&McpNumericDraft> {
+        match field {
+            McpField::GrantMinutes => Some(&self.mcp_grant_minutes),
+            McpField::TimeoutSecs => Some(&self.mcp_consent_timeout_secs),
+            McpField::Port | McpField::ApiKey => None,
+        }
+    }
+
+    fn mcp_numeric_draft_mut(&mut self, field: McpField) -> Option<&mut McpNumericDraft> {
+        match field {
+            McpField::GrantMinutes => Some(&mut self.mcp_grant_minutes),
+            McpField::TimeoutSecs => Some(&mut self.mcp_consent_timeout_secs),
+            McpField::Port | McpField::ApiKey => None,
+        }
+    }
+
+    /// Seed one immediate-persist numeric field from the Host projection on a
+    /// fresh open cycle (pending/error markers were already cleared).
+    fn seed_mcp_numeric_field(&mut self, field: McpField, host_text: &str) {
+        let text = host_text.trim().to_owned();
+        if let Some(draft) = self.mcp_numeric_draft_mut(field) {
+            draft.caret = Caret::end_of(&text);
+            draft.text = text;
+            draft.dirty = false;
+            draft.error = None;
+            draft.pending = None;
+            draft.pending_draft = None;
+            draft.pending_started = None;
+            draft.status_baseline.clear();
         }
     }
 
@@ -3057,14 +3344,30 @@ impl SettingsDialogState {
         field == McpField::ApiKey && self.mcp_key_pending.is_some()
     }
 
-    /// Right-click context-menu capability snapshot for the MCP port field.
+    /// Whether a local MCP text field has a commit awaiting the Host
+    /// projection.
+    fn mcp_text_pending(&self, field: McpField) -> bool {
+        match field {
+            McpField::Port => self.mcp_port_pending.is_some(),
+            McpField::ApiKey => self.mcp_key_pending.is_some(),
+            McpField::GrantMinutes | McpField::TimeoutSecs => self
+                .mcp_numeric_draft(field)
+                .is_some_and(|draft| draft.pending.is_some()),
+        }
+    }
+
+    /// Right-click context-menu capability snapshot for the shared
+    /// non-secret MCP text target (port / approval retention / approval
+    /// timeout). The menu target is resolved by the focused field.
     #[must_use]
     pub(crate) fn text_menu_caps_port(&self) -> crate::view::text_context_menu::TextMenuCaps {
-        let focused = self.mcp_focus == Some(McpField::Port);
+        let Some(field) = self.mcp_focus.filter(|field| *field != McpField::ApiKey) else {
+            return crate::view::text_context_menu::TextMenuCaps::default();
+        };
         crate::view::text_context_menu::TextMenuCaps {
-            has_selection: focused && self.mcp_port_caret.has_selection(),
-            has_text: !self.mcp_port_draft.is_empty(),
-            editable: focused && self.mcp_port_pending.is_none(),
+            has_selection: self.mcp_caret(field).has_selection(),
+            has_text: !self.mcp_text(field).is_empty(),
+            editable: !self.mcp_text_pending(field),
             masked: false,
             paste_available: false,
         }
@@ -3141,6 +3444,36 @@ impl SettingsDialogState {
                 self.mcp_key_error = None;
                 true
             }
+            McpField::GrantMinutes | McpField::TimeoutSecs => {
+                let filtered = filter_mcp_port_input(text);
+                if filtered.is_empty() {
+                    return false;
+                }
+                let Some(draft) = self.mcp_numeric_draft_mut(field) else {
+                    return false;
+                };
+                let len = text_edit::char_len(&draft.text);
+                draft.caret.clamp(&draft.text);
+                let selected = draft
+                    .caret
+                    .selected_range()
+                    .map_or(0, |(start, end)| end.saturating_sub(start));
+                let remaining =
+                    MCP_APPROVAL_NUMBER_MAX_LEN.saturating_sub(len.saturating_sub(selected));
+                if remaining == 0 {
+                    return false;
+                }
+                let addition: String = filtered.chars().take(remaining).collect();
+                if addition.is_empty() {
+                    return false;
+                }
+                if !text_edit::insert(&mut draft.text, &mut draft.caret, &addition) {
+                    return false;
+                }
+                draft.dirty = true;
+                draft.error = None;
+                true
+            }
         }
     }
 
@@ -3168,6 +3501,17 @@ impl SettingsDialogState {
                     return false;
                 }
                 self.mcp_key_error = None;
+                true
+            }
+            McpField::GrantMinutes | McpField::TimeoutSecs => {
+                let Some(draft) = self.mcp_numeric_draft_mut(field) else {
+                    return false;
+                };
+                if !text_edit::backspace(&mut draft.text, &mut draft.caret) {
+                    return false;
+                }
+                draft.dirty = true;
+                draft.error = None;
                 true
             }
         }
@@ -3198,6 +3542,17 @@ impl SettingsDialogState {
                 self.mcp_key_error = None;
                 true
             }
+            McpField::GrantMinutes | McpField::TimeoutSecs => {
+                let Some(draft) = self.mcp_numeric_draft_mut(field) else {
+                    return false;
+                };
+                if !text_edit::delete(&mut draft.text, &mut draft.caret) {
+                    return false;
+                }
+                draft.dirty = true;
+                draft.error = None;
+                true
+            }
         }
     }
 
@@ -3218,6 +3573,13 @@ impl SettingsDialogState {
                 motion,
                 extend,
             ),
+            Some(field @ (McpField::GrantMinutes | McpField::TimeoutSecs)) => {
+                let Some(draft) = self.mcp_numeric_draft_mut(field) else {
+                    return false;
+                };
+                let text = draft.text.clone();
+                text_edit::move_caret(&text, &mut draft.caret, motion, extend)
+            }
             None => false,
         }
     }
@@ -3230,6 +3592,13 @@ impl SettingsDialogState {
             }
             Some(McpField::ApiKey) => {
                 text_edit::select_all(self.mcp_api_key_draft.as_str(), &mut self.mcp_key_caret)
+            }
+            Some(field @ (McpField::GrantMinutes | McpField::TimeoutSecs)) => {
+                let Some(draft) = self.mcp_numeric_draft_mut(field) else {
+                    return false;
+                };
+                let text = draft.text.clone();
+                text_edit::select_all(&text, &mut draft.caret)
             }
             None => false,
         }
@@ -3248,6 +3617,10 @@ impl SettingsDialogState {
                 .mcp_key_caret
                 .selection(self.mcp_api_key_draft.as_str())
                 .map(str::to_owned),
+            field @ (McpField::GrantMinutes | McpField::TimeoutSecs) => {
+                let draft = self.mcp_numeric_draft(field)?;
+                draft.caret.selection(&draft.text).map(str::to_owned)
+            }
         }
     }
 
@@ -3268,6 +3641,13 @@ impl SettingsDialogState {
                 let cut =
                     text_edit::cut(self.mcp_api_key_draft.text_mut(), &mut self.mcp_key_caret)?;
                 self.mcp_key_error = None;
+                Some(cut)
+            }
+            McpField::GrantMinutes | McpField::TimeoutSecs => {
+                let draft = self.mcp_numeric_draft_mut(field)?;
+                let cut = text_edit::cut(&mut draft.text, &mut draft.caret)?;
+                draft.dirty = true;
+                draft.error = None;
                 Some(cut)
             }
         }
@@ -3295,6 +3675,93 @@ impl SettingsDialogState {
                 None
             }
         }
+    }
+
+    /// Validate and commit the approval-retention draft (minutes, 1–1440).
+    /// Empty / non-numeric / out-of-range drafts keep their inline error and
+    /// emit nothing. A valid canonical decimal is sent via
+    /// `update_mcp_control_grant_minutes` and waits for the projection echo.
+    pub fn commit_mcp_control_grant_minutes(
+        &mut self,
+        now: Instant,
+        status_baseline: &str,
+    ) -> Option<SettingsEdit> {
+        self.commit_mcp_numeric_field(
+            McpField::GrantMinutes,
+            now,
+            status_baseline,
+            validate_mcp_control_grant_minutes,
+        )
+    }
+
+    /// Validate and commit the approval-timeout draft (seconds, 1–3600).
+    /// Empty / non-numeric / out-of-range drafts keep their inline error and
+    /// emit nothing. A valid canonical decimal is sent via
+    /// `update_mcp_consent_timeout_secs` and waits for the projection echo.
+    pub fn commit_mcp_consent_timeout_secs(
+        &mut self,
+        now: Instant,
+        status_baseline: &str,
+    ) -> Option<SettingsEdit> {
+        self.commit_mcp_numeric_field(
+            McpField::TimeoutSecs,
+            now,
+            status_baseline,
+            validate_mcp_consent_timeout_secs,
+        )
+    }
+
+    fn commit_mcp_numeric_field(
+        &mut self,
+        field: McpField,
+        now: Instant,
+        status_baseline: &str,
+        validate: fn(&str) -> Result<String, &'static str>,
+    ) -> Option<SettingsEdit> {
+        let text = self.mcp_text(field).to_owned();
+        match validate(&text) {
+            Ok(canonical) => {
+                let edit = match field {
+                    McpField::GrantMinutes => {
+                        SettingsEdit::McpControlGrantMinutes(canonical.clone())
+                    }
+                    McpField::TimeoutSecs => SettingsEdit::McpConsentTimeoutSecs(canonical.clone()),
+                    McpField::Port | McpField::ApiKey => return None,
+                };
+                let draft = self.mcp_numeric_draft_mut(field)?;
+                draft.error = None;
+                draft.dirty = true;
+                if draft.pending.as_deref() == Some(canonical.as_str()) {
+                    return None;
+                }
+                draft.pending = Some(canonical);
+                draft.pending_draft = Some(text.trim().to_owned());
+                draft.pending_started = Some(now);
+                draft.status_baseline = status_baseline.trim().to_owned();
+                Some(edit)
+            }
+            Err(message) => {
+                if let Some(draft) = self.mcp_numeric_draft_mut(field) {
+                    draft.error = Some(message.to_owned());
+                }
+                None
+            }
+        }
+    }
+
+    /// Arm the pending echo guard for `set_mcp_consent_timeout_allow` before
+    /// the Host call is dispatched. The dropdown selection itself still comes
+    /// only from `settings_mcp_consent_timeout_allow`.
+    pub fn begin_mcp_timeout_action_commit(
+        &mut self,
+        value: bool,
+        now: Instant,
+        status_baseline: &str,
+    ) {
+        self.mcp_timeout_action_pending = Some(value);
+        self.mcp_timeout_action_pending_started = Some(now);
+        self.mcp_timeout_action_status_baseline = status_baseline.trim().to_owned();
+        self.mcp_timeout_action_error = None;
     }
 
     /// Validate and commit the typed API key. Empty input is rejected locally
@@ -3380,6 +3847,53 @@ impl SettingsDialogState {
                 self.mcp_key_error = Some(mcp_commit_error(label, &detail));
             }
         }
+        self.observe_mcp_numeric_status(
+            McpField::GrantMinutes,
+            trimmed,
+            "update_mcp_control_grant_minutes",
+            "Could not save approval retention",
+        );
+        self.observe_mcp_numeric_status(
+            McpField::TimeoutSecs,
+            trimmed,
+            "update_mcp_consent_timeout_secs",
+            "Could not save approval timeout",
+        );
+        if self.mcp_timeout_action_pending.is_some()
+            && trimmed != self.mcp_timeout_action_status_baseline.trim()
+        {
+            if let Some(detail) = mcp_status_error_detail(trimmed, "set_mcp_consent_timeout_allow")
+            {
+                self.mcp_timeout_action_pending = None;
+                self.mcp_timeout_action_pending_started = None;
+                self.mcp_timeout_action_status_baseline = trimmed.to_owned();
+                self.mcp_timeout_action_error = Some(mcp_commit_error(
+                    "Could not save the timeout action",
+                    &detail,
+                ));
+            }
+        }
+    }
+
+    fn observe_mcp_numeric_status(
+        &mut self,
+        field: McpField,
+        status_text: &str,
+        method: &str,
+        error_label: &'static str,
+    ) {
+        let Some(draft) = self.mcp_numeric_draft_mut(field) else {
+            return;
+        };
+        if draft.pending.is_some() && status_text != draft.status_baseline.trim() {
+            if let Some(detail) = mcp_status_error_detail(status_text, method) {
+                draft.pending = None;
+                draft.pending_draft = None;
+                draft.pending_started = None;
+                draft.status_baseline = status_text.trim().to_owned();
+                draft.error = Some(mcp_commit_error(error_label, &detail));
+            }
+        }
     }
 
     /// Projection-driven MCP draft/pending sync. Called from `sync_at`, the
@@ -3459,6 +3973,87 @@ impl SettingsDialogState {
                         settings_tr("Clearing the key timed out. Try again.").to_owned()
                     }
                 });
+            }
+        }
+
+        // --- Approval retention / timeout: echo or error resolves pending ---
+        let host_grant = view.mcp_control_grant_minutes_text.trim().to_owned();
+        let host_timeout = view.mcp_consent_timeout_secs_text.trim().to_owned();
+        self.sync_mcp_numeric_field(McpField::GrantMinutes, &host_grant, now);
+        self.sync_mcp_numeric_field(McpField::TimeoutSecs, &host_timeout, now);
+
+        // --- On timeout: the projected bool resolves the pending echo --------
+        if let Some(sent) = self.mcp_timeout_action_pending {
+            if view.mcp_consent_timeout_allow == sent {
+                self.mcp_timeout_action_pending = None;
+                self.mcp_timeout_action_pending_started = None;
+                self.mcp_timeout_action_error = None;
+            } else if self
+                .mcp_timeout_action_pending_started
+                .is_some_and(|started| now.saturating_duration_since(started) >= MCP_COMMIT_TIMEOUT)
+            {
+                self.mcp_timeout_action_pending = None;
+                self.mcp_timeout_action_pending_started = None;
+                self.mcp_timeout_action_error =
+                    Some(settings_tr("Saving the timeout action timed out. Try again.").to_owned());
+            }
+        }
+    }
+
+    fn sync_mcp_numeric_field(&mut self, field: McpField, host_text: &str, now: Instant) {
+        let timeout_message = match field {
+            McpField::GrantMinutes => {
+                settings_tr("Saving the approval retention timed out. Try again.")
+            }
+            McpField::TimeoutSecs => {
+                settings_tr("Saving the approval timeout timed out. Try again.")
+            }
+            McpField::Port | McpField::ApiKey => return,
+        };
+        let host = host_text.trim().to_owned();
+        let focused = self.mcp_focus == Some(field);
+        let Some(draft) = self.mcp_numeric_draft_mut(field) else {
+            return;
+        };
+        if let Some(sent) = draft.pending.clone() {
+            if host == sent {
+                let unchanged = draft.pending_draft.as_deref() == Some(draft.text.trim());
+                draft.pending = None;
+                draft.pending_draft = None;
+                draft.pending_started = None;
+                draft.error = None;
+                if unchanged || draft.text.trim() == sent {
+                    draft.dirty = false;
+                    draft.text = host.clone();
+                    let caret = Caret::end_of(&draft.text);
+                    draft.caret = caret;
+                }
+            } else if draft
+                .pending_started
+                .is_some_and(|started| now.saturating_duration_since(started) >= MCP_COMMIT_TIMEOUT)
+            {
+                draft.pending = None;
+                draft.pending_draft = None;
+                draft.pending_started = None;
+                draft.error = Some(timeout_message.to_owned());
+            }
+        }
+        if draft.pending.is_none() {
+            if !focused && !draft.dirty {
+                // Clean and unfocused: the Host is authoritative.
+                draft.text = host.clone();
+                let caret = Caret::end_of(&draft.text);
+                draft.caret = caret;
+            } else if draft.dirty && draft.text.trim() == host {
+                // Late echo after a timeout (or a draft that already equals the
+                // Host value): settle without clobbering the buffer.
+                draft.dirty = false;
+                draft.text = host;
+                let caret = Caret::end_of(&draft.text);
+                draft.caret = caret;
+                if draft.error.as_deref() == Some(timeout_message) {
+                    draft.error = None;
+                }
             }
         }
     }
@@ -3779,6 +4374,7 @@ fn is_choice_stop(stop: SettingsFocus) -> bool {
             | SettingsFocus::SftpConflict
             | SettingsFocus::SftpEditor
             | SettingsFocus::McpListen
+            | SettingsFocus::McpTimeoutAction
     )
 }
 
@@ -3818,6 +4414,7 @@ fn settings_choice_options(stop: SettingsFocus, view: &SettingsView) -> Option<V
             .map(|(index, label)| (label.clone(), i32::try_from(index).unwrap_or(i32::MAX)))
             .collect(),
         SettingsFocus::McpListen => static_options(&[("Local", 0), ("LAN", 1)]),
+        SettingsFocus::McpTimeoutAction => static_options(&[("Deny", 0), ("Allow", 1)]),
         _ => return None,
     };
     Some(options)
@@ -3841,6 +4438,7 @@ fn choice_selected_index(stop: SettingsFocus, view: &SettingsView) -> i32 {
                 0
             }
         }
+        SettingsFocus::McpTimeoutAction => i32::from(view.mcp_consent_timeout_allow),
         _ => 0,
     }
 }
@@ -3857,6 +4455,7 @@ fn choice_menu_edit(stop: SettingsFocus, index: i32) -> Option<SettingsEdit> {
         SettingsFocus::SftpConflict => Some(SettingsEdit::SftpConflictAction(index)),
         SettingsFocus::SftpEditor => Some(SettingsEdit::SftpExternalEditor(index)),
         SettingsFocus::McpListen => Some(SettingsEdit::McpListenLan(index == 1)),
+        SettingsFocus::McpTimeoutAction => Some(SettingsEdit::McpConsentTimeoutAllow(index == 1)),
         _ => None,
     }
 }
@@ -4355,7 +4954,18 @@ impl ShellView {
             }
             SettingsEdit::McpSetPort(_)
             | SettingsEdit::McpSetApiKey(_)
-            | SettingsEdit::McpClearApiKey => {
+            | SettingsEdit::McpClearApiKey
+            | SettingsEdit::McpControlGrantMinutes(_)
+            | SettingsEdit::McpConsentTimeoutSecs(_) => {
+                self.settings_dialog.save_failed = false;
+            }
+            SettingsEdit::McpConsentTimeoutAllow(value) => {
+                let baseline = self.state().status.status_text.clone();
+                self.settings_dialog.begin_mcp_timeout_action_commit(
+                    *value,
+                    Instant::now(),
+                    &baseline,
+                );
                 self.settings_dialog.save_failed = false;
             }
             SettingsEdit::ManageTerminalStyles => {
@@ -4605,6 +5215,12 @@ impl ShellView {
         let edit = match self.settings_dialog.mcp_focus {
             Some(McpField::Port) => self.settings_dialog.commit_mcp_port(now, &baseline),
             Some(McpField::ApiKey) => self.settings_dialog.commit_mcp_api_key(now, &baseline),
+            Some(McpField::GrantMinutes) => self
+                .settings_dialog
+                .commit_mcp_control_grant_minutes(now, &baseline),
+            Some(McpField::TimeoutSecs) => self
+                .settings_dialog
+                .commit_mcp_consent_timeout_secs(now, &baseline),
             None => None,
         };
         match edit {
@@ -5233,7 +5849,8 @@ impl ShellView {
             | F::WideLineMode
             | F::SftpConflict
             | F::SftpEditor
-            | F::McpListen => {
+            | F::McpListen
+            | F::McpTimeoutAction => {
                 if let Some(options) = settings_choice_options(stop, &view) {
                     let selected = choice_selected_index(stop, &view);
                     self.settings_dialog
@@ -5352,6 +5969,14 @@ impl ShellView {
                 window,
                 cx,
             ),
+            F::McpGrantMinutes => {
+                self.settings_dialog.focus_mcp_field(McpField::GrantMinutes);
+                cx.notify();
+            }
+            F::McpTimeoutSecs => {
+                self.settings_dialog.focus_mcp_field(McpField::TimeoutSecs);
+                cx.notify();
+            }
             F::Close => {
                 self.apply_settings_edit(SettingsEdit::CloseSettings, window, cx);
             }
@@ -5719,7 +6344,7 @@ fn settings_input_field(
                 cx.stop_propagation();
                 this.settings_dialog.focus_mcp_field(field);
                 let target = match field {
-                    McpField::Port => {
+                    McpField::Port | McpField::GrantMinutes | McpField::TimeoutSecs => {
                         crate::view::text_context_menu::TextMenuTarget::SettingsMcpPort
                     }
                     McpField::ApiKey => {
@@ -7840,6 +8465,89 @@ impl ShellView {
 
     // --- MCP ----------------------------------------------------------------
 
+    /// One immediate-persist MCP numeric row (approval retention / approval
+    /// timeout): label + concise hint left, real editable text input right,
+    /// inline error or saving status below. Enter commits the draft through
+    /// the focused MCP field path; the projected value stays authoritative.
+    fn settings_mcp_numeric_row(
+        id: &'static str,
+        field: McpField,
+        title: &'static str,
+        description: &'static str,
+        placeholder: &'static str,
+        saving_label: &'static str,
+        dialog: &SettingsDialogState,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let draft = dialog.mcp_text(field).to_owned();
+        let caret = dialog.mcp_caret(field);
+        let active = dialog.mcp_focus == Some(field);
+        let error = dialog
+            .mcp_numeric_draft(field)
+            .and_then(|d| d.error.clone());
+        let pending = dialog
+            .mcp_numeric_draft(field)
+            .is_some_and(|d| d.pending.is_some());
+        let mut row = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_none()
+            .px_3()
+            .py_2p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
+                                    .child(settings_tr(title)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(settings_tr(description)),
+                            ),
+                    )
+                    .child(settings_input_field(
+                        id,
+                        field,
+                        &draft,
+                        caret,
+                        placeholder,
+                        active,
+                        SETTINGS_NUMBER_INPUT_WIDTH,
+                        theme,
+                        cx,
+                    )),
+            );
+        if let Some(error) = error.as_deref() {
+            row = row.child(settings_inline_error(error, theme));
+        } else if pending {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(settings_tr(saving_label)),
+            );
+        }
+        row
+    }
+
     /// MCP endpoint settings. Every control here persists immediately through
     /// its own Host setter (there is no MCP draft and `save_settings_all` does
     /// not touch MCP); the projection is the source of truth for every saved
@@ -7871,6 +8579,8 @@ impl ShellView {
         let key_pending = dialog.mcp_key_pending.is_some();
         let key_clearing = matches!(dialog.mcp_key_pending, Some(McpKeyPending::Clear));
         let key_error = dialog.mcp_key_error.clone();
+        let timeout_action_pending = dialog.mcp_timeout_action_pending.is_some();
+        let timeout_action_error = dialog.mcp_timeout_action_error.clone();
 
         let mut page = div().flex().flex_col().gap_4().w_full().flex_none();
 
@@ -8246,6 +8956,64 @@ impl ShellView {
                 );
             },
         ));
+        permissions = permissions.child(settings_divider(theme));
+        permissions = permissions.child(Self::settings_mcp_numeric_row(
+            "settings-mcp-grant-minutes-input",
+            McpField::GrantMinutes,
+            "Approval retention",
+            "1–1440 minutes. Press Enter to save.",
+            "1–1440",
+            "Saving approval retention…",
+            dialog,
+            theme,
+            cx,
+        ));
+        permissions = permissions.child(settings_divider(theme));
+        permissions = permissions.child(Self::settings_mcp_numeric_row(
+            "settings-mcp-timeout-secs-input",
+            McpField::TimeoutSecs,
+            "Approval timeout",
+            "1–3600 seconds. Press Enter to save.",
+            "1–3600",
+            "Saving approval timeout…",
+            dialog,
+            theme,
+            cx,
+        ));
+        permissions = permissions.child(settings_divider(theme));
+        let mut timeout_action_row =
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .child(Self::settings_choice_row(
+                    "settings-mcp-timeout-action",
+                    "On timeout",
+                    "What happens if approval times out.",
+                    SettingsFocus::McpTimeoutAction,
+                    dialog,
+                    view,
+                    theme,
+                    cx,
+                ));
+        if let Some(error) = timeout_action_error.as_deref() {
+            timeout_action_row = timeout_action_row.child(
+                div()
+                    .px_3()
+                    .pb_2p5()
+                    .child(settings_inline_error(error, theme)),
+            );
+        } else if timeout_action_pending {
+            timeout_action_row = timeout_action_row.child(
+                div()
+                    .px_3()
+                    .pb_2p5()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(settings_tr("Saving…")),
+            );
+        }
+        permissions = permissions.child(timeout_action_row);
         page = page.child(permissions);
 
         // --- Status + host config snippet (read-only) -----------------------
@@ -8486,6 +9254,25 @@ mod tests {
         (dialog, view)
     }
 
+    /// Open the dialog on the MCP tab with projected approval retention /
+    /// timeout / on-timeout values.
+    fn open_mcp_approval_dialog(
+        grant_minutes: &str,
+        timeout_secs: &str,
+        allow: bool,
+    ) -> (SettingsDialogState, SettingsView) {
+        let mut view = mcp_view("18765", "stored-fake-key");
+        view.mcp_control_grant_minutes_text = grant_minutes.to_owned();
+        view.mcp_consent_timeout_secs_text = timeout_secs.to_owned();
+        view.mcp_consent_timeout_allow = allow;
+        let mut dialog = SettingsDialogState::default();
+        dialog.open = true;
+        dialog.begin_open_cycle(&view);
+        dialog.select_tab(SettingsTab::Mcp);
+        dialog.observe_view(&view);
+        (dialog, view)
+    }
+
     /// Replace the port draft through the same append/backspace path the key
     /// handler uses (so filtering, dirty tracking and errors are exercised).
     fn replace_port(dialog: &mut SettingsDialogState, port: &str) {
@@ -8577,6 +9364,9 @@ mod tests {
         p.settings_mcp_view_user_connections = true;
         p.settings_mcp_control_user_connections = true;
         p.settings_mcp_auto_approve_control = true;
+        p.settings_mcp_control_grant_minutes_text = "30".to_owned();
+        p.settings_mcp_consent_timeout_secs_text = "90".to_owned();
+        p.settings_mcp_consent_timeout_allow = true;
         p.settings_mcp_status_text = "ready".to_owned();
         p.settings_mcp_boundaries_text = "0.0.0.0:18765".to_owned();
         p.settings_mcp_host_config_text =
@@ -8724,6 +9514,9 @@ mod tests {
         assert!(view.mcp_view_user_connections);
         assert!(view.mcp_control_user_connections);
         assert!(view.mcp_auto_approve_control);
+        assert_eq!(view.mcp_control_grant_minutes_text, "30");
+        assert_eq!(view.mcp_consent_timeout_secs_text, "90");
+        assert!(view.mcp_consent_timeout_allow);
         assert_eq!(view.mcp_status_text, "ready");
         assert_eq!(view.mcp_boundaries_text, "0.0.0.0:18765");
         assert!(view.mcp_host_config_text.contains("\"mcpServers\""));
@@ -9611,6 +10404,21 @@ mod tests {
                 vec![Bool(true)],
             ),
             (
+                SettingsEdit::McpControlGrantMinutes("30".to_owned()),
+                "update_mcp_control_grant_minutes",
+                vec![Str("30".to_owned())],
+            ),
+            (
+                SettingsEdit::McpConsentTimeoutSecs("90".to_owned()),
+                "update_mcp_consent_timeout_secs",
+                vec![Str("90".to_owned())],
+            ),
+            (
+                SettingsEdit::McpConsentTimeoutAllow(true),
+                "set_mcp_consent_timeout_allow",
+                vec![Bool(true)],
+            ),
+            (
                 SettingsEdit::McpGenerateApiKey,
                 "generate_mcp_api_key",
                 vec![],
@@ -10101,6 +10909,441 @@ mod tests {
     }
 
     #[test]
+    fn mcp_approval_numeric_fields_filter_validate_and_edit_like_the_port() {
+        let grant_empty = settings_tr("Enter approval retention in minutes (1–1440).");
+        let grant_invalid =
+            settings_tr("Approval retention must be a whole number between 1 and 1440 minutes.");
+        let timeout_empty = settings_tr("Enter an approval timeout in seconds (1–3600).");
+        let timeout_invalid =
+            settings_tr("Approval timeout must be a whole number between 1 and 3600 seconds.");
+
+        // Validators accept only whole numbers in range and canonicalize the
+        // decimal text sent to the Host.
+        assert_eq!(
+            validate_mcp_control_grant_minutes("60"),
+            Ok("60".to_owned())
+        );
+        assert_eq!(
+            validate_mcp_control_grant_minutes(" 0090 "),
+            Ok("90".to_owned())
+        );
+        assert_eq!(validate_mcp_control_grant_minutes("1"), Ok("1".to_owned()));
+        assert_eq!(
+            validate_mcp_control_grant_minutes("1440"),
+            Ok("1440".to_owned())
+        );
+        assert_eq!(validate_mcp_control_grant_minutes(""), Err(grant_empty));
+        assert_eq!(validate_mcp_control_grant_minutes("0"), Err(grant_invalid));
+        assert_eq!(
+            validate_mcp_control_grant_minutes("1441"),
+            Err(grant_invalid)
+        );
+        assert_eq!(
+            validate_mcp_control_grant_minutes("abc"),
+            Err(grant_invalid)
+        );
+        assert_eq!(validate_mcp_consent_timeout_secs("60"), Ok("60".to_owned()));
+        assert_eq!(
+            validate_mcp_consent_timeout_secs(" 0030 "),
+            Ok("30".to_owned())
+        );
+        assert_eq!(
+            validate_mcp_consent_timeout_secs("3600"),
+            Ok("3600".to_owned())
+        );
+        assert_eq!(validate_mcp_consent_timeout_secs(""), Err(timeout_empty));
+        assert_eq!(validate_mcp_consent_timeout_secs("0"), Err(timeout_invalid));
+        assert_eq!(
+            validate_mcp_consent_timeout_secs("3601"),
+            Err(timeout_invalid)
+        );
+        assert_eq!(
+            validate_mcp_consent_timeout_secs("1.5"),
+            Err(timeout_invalid)
+        );
+
+        let (mut dialog, mut view) = open_mcp_approval_dialog("60", "60", false);
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "60");
+        assert_eq!(dialog.mcp_text(McpField::TimeoutSecs), "60");
+        assert_eq!(dialog.mcp_caret(McpField::GrantMinutes), Caret::at(2));
+        assert_eq!(dialog.mcp_caret(McpField::TimeoutSecs), Caret::at(2));
+
+        // Clean and unfocused: the Host projection is adopted.
+        view.mcp_control_grant_minutes_text = "90".to_owned();
+        dialog.sync_mcp_at(&view, Instant::now());
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "90");
+
+        // Focus the retention field: digits only, selection replaces text and
+        // the buffer caps at four characters.
+        dialog.focus_mcp_field(McpField::GrantMinutes);
+        assert_eq!(dialog.mcp_focus, Some(McpField::GrantMinutes));
+        assert_eq!(dialog.focus, Some(SettingsFocus::McpGrantMinutes));
+        assert!(dialog.select_all_mcp());
+        assert!(dialog.append_mcp_text("a0b0c9d0e"));
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "0090");
+        assert!(dialog
+            .mcp_numeric_draft(McpField::GrantMinutes)
+            .is_some_and(|draft| draft.dirty));
+        assert!(!dialog.append_mcp_text("9"));
+        assert!(!dialog.append_mcp_text("abc４"));
+
+        // Focused and dirty survives a projection refresh.
+        view.mcp_control_grant_minutes_text = "120".to_owned();
+        dialog.sync_mcp_at(&view, Instant::now());
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "0090");
+        assert!(!dialog.mcp_text_pending(McpField::GrantMinutes));
+
+        // The non-secret right-click target follows the focused approval field.
+        assert!(dialog.select_all_mcp());
+        let caps = dialog.text_menu_caps_port();
+        assert!(caps.has_text);
+        assert!(caps.has_selection);
+        assert!(caps.editable);
+        assert!(!caps.masked);
+
+        // Caret, selection, copy and cut use the shared text-edit model.
+        assert!(dialog.cut_mcp_selection().is_some());
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "");
+        assert!(dialog.append_mcp_text("456"));
+        assert!(dialog.move_mcp_caret(Motion::Home, false));
+        assert_eq!(dialog.mcp_caret(McpField::GrantMinutes), Caret::at(0));
+        assert!(dialog.move_mcp_caret(Motion::Right, true));
+        assert!(dialog.mcp_caret(McpField::GrantMinutes).has_selection());
+        assert_eq!(dialog.copy_mcp_selection().as_deref(), Some("4"));
+        assert_eq!(dialog.cut_mcp_selection().as_deref(), Some("4"));
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "56");
+        assert!(!dialog.backspace_mcp());
+        assert!(dialog.delete_mcp());
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "6");
+
+        // The approval-timeout field shares the same editing model.
+        dialog.focus_mcp_field(McpField::TimeoutSecs);
+        assert_eq!(dialog.mcp_focus, Some(McpField::TimeoutSecs));
+        assert_eq!(dialog.focus, Some(SettingsFocus::McpTimeoutSecs));
+        assert!(dialog.select_all_mcp());
+        assert!(dialog.backspace_mcp());
+        assert_eq!(dialog.mcp_text(McpField::TimeoutSecs), "");
+        assert!(dialog.append_mcp_text("360"));
+        assert_eq!(dialog.mcp_text(McpField::TimeoutSecs), "360");
+        assert!(dialog.append_mcp_text("01"));
+        assert_eq!(dialog.mcp_text(McpField::TimeoutSecs), "3600");
+        assert!(!dialog.append_mcp_text("1"));
+        assert!(dialog.move_mcp_caret(Motion::Home, false));
+        assert!(dialog.delete_mcp());
+        assert_eq!(dialog.mcp_text(McpField::TimeoutSecs), "600");
+        assert!(dialog.move_mcp_caret(Motion::End, false));
+        assert!(dialog.backspace_mcp());
+        assert_eq!(dialog.mcp_text(McpField::TimeoutSecs), "60");
+    }
+
+    #[test]
+    fn mcp_approval_numeric_commit_waits_for_projection_and_surfaces_errors_and_timeouts() {
+        let now = Instant::now();
+        let grant_empty = settings_tr("Enter approval retention in minutes (1–1440).");
+        let grant_invalid =
+            settings_tr("Approval retention must be a whole number between 1 and 1440 minutes.");
+        let timeout_empty = settings_tr("Enter an approval timeout in seconds (1–3600).");
+        let timeout_invalid =
+            settings_tr("Approval timeout must be a whole number between 1 and 3600 seconds.");
+        let (mut dialog, mut view) = open_mcp_approval_dialog("60", "60", false);
+
+        // --- Approval retention -------------------------------------------
+        dialog.focus_mcp_field(McpField::GrantMinutes);
+        assert!(dialog.select_all_mcp());
+        assert!(dialog.backspace_mcp());
+        assert_eq!(dialog.commit_mcp_control_grant_minutes(now, "Ready"), None);
+        assert_eq!(
+            dialog
+                .mcp_numeric_draft(McpField::GrantMinutes)
+                .and_then(|draft| draft.error.as_deref()),
+            Some(grant_empty)
+        );
+        assert!(!dialog.mcp_text_pending(McpField::GrantMinutes));
+
+        assert!(dialog.append_mcp_text("1441"));
+        assert_eq!(dialog.commit_mcp_control_grant_minutes(now, "Ready"), None);
+        assert_eq!(
+            dialog
+                .mcp_numeric_draft(McpField::GrantMinutes)
+                .and_then(|draft| draft.error.as_deref()),
+            Some(grant_invalid)
+        );
+        assert!(!dialog.mcp_text_pending(McpField::GrantMinutes));
+
+        // Valid draft: canonical decimal payload, pending until the echo.
+        assert!(dialog.select_all_mcp());
+        assert!(dialog.backspace_mcp());
+        assert!(dialog.append_mcp_text("0090"));
+        let edit = dialog
+            .commit_mcp_control_grant_minutes(now, "Ready")
+            .expect("90 minutes is in range");
+        assert_eq!(edit, SettingsEdit::McpControlGrantMinutes("90".to_owned()));
+        match edit.to_action() {
+            ShellAction::HostUiCall { method, args } => {
+                assert_eq!(method, "update_mcp_control_grant_minutes");
+                assert_eq!(args, vec![HostArg::Str("90".to_owned())]);
+            }
+            other => panic!("retention commit must map to HostUiCall, got {other:?}"),
+        }
+        assert!(dialog.mcp_text_pending(McpField::GrantMinutes));
+        assert!(dialog
+            .mcp_numeric_draft(McpField::GrantMinutes)
+            .is_some_and(|draft| draft.error.is_none()));
+        // A duplicate commit of the same canonical text emits nothing.
+        assert_eq!(dialog.commit_mcp_control_grant_minutes(now, "Ready"), None);
+        // Old projection: still pending, no fake save and the draft is kept.
+        dialog.sync_mcp_at(&view, now);
+        assert!(dialog.mcp_text_pending(McpField::GrantMinutes));
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "0090");
+
+        // Worker error: pending cleared, draft kept, localized Host detail.
+        dialog.observe_status("update_mcp_control_grant_minutes: disk full");
+        assert!(!dialog.mcp_text_pending(McpField::GrantMinutes));
+        let grant_error = mcp_commit_error("Could not save approval retention", "disk full");
+        assert_eq!(
+            dialog
+                .mcp_numeric_draft(McpField::GrantMinutes)
+                .and_then(|draft| draft.error.as_deref()),
+            Some(grant_error.as_str())
+        );
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "0090");
+        assert!(dialog
+            .mcp_numeric_draft(McpField::GrantMinutes)
+            .is_some_and(|draft| draft.dirty));
+
+        // Retrying waits for the matching projection echo.
+        let edit = dialog
+            .commit_mcp_control_grant_minutes(
+                now + Duration::from_secs(1),
+                "update_mcp_control_grant_minutes: disk full",
+            )
+            .expect("retry with a valid draft");
+        assert_eq!(edit, SettingsEdit::McpControlGrantMinutes("90".to_owned()));
+        assert!(dialog.mcp_text_pending(McpField::GrantMinutes));
+        assert!(dialog
+            .mcp_numeric_draft(McpField::GrantMinutes)
+            .is_some_and(|draft| draft.error.is_none()));
+        view.mcp_control_grant_minutes_text = "90".to_owned();
+        dialog.sync_mcp_at(&view, now + Duration::from_secs(2));
+        assert!(!dialog.mcp_text_pending(McpField::GrantMinutes));
+        assert!(!dialog
+            .mcp_numeric_draft(McpField::GrantMinutes)
+            .is_some_and(|draft| draft.dirty));
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "90");
+        assert!(dialog
+            .mcp_numeric_draft(McpField::GrantMinutes)
+            .is_some_and(|draft| draft.error.is_none()));
+
+        // Commit timeout: timeout error, kept draft, no fake success; a late
+        // matching echo still settles and clears the timeout error.
+        assert!(dialog.select_all_mcp());
+        assert!(dialog.backspace_mcp());
+        assert!(dialog.append_mcp_text("30"));
+        assert_eq!(
+            dialog.commit_mcp_control_grant_minutes(now, ""),
+            Some(SettingsEdit::McpControlGrantMinutes("30".to_owned()))
+        );
+        dialog.sync_mcp_at(&view, now + MCP_COMMIT_TIMEOUT + Duration::from_millis(1));
+        assert!(!dialog.mcp_text_pending(McpField::GrantMinutes));
+        assert_eq!(
+            dialog
+                .mcp_numeric_draft(McpField::GrantMinutes)
+                .and_then(|draft| draft.error.as_deref()),
+            Some(settings_tr(
+                "Saving the approval retention timed out. Try again."
+            ))
+        );
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "30");
+        view.mcp_control_grant_minutes_text = "30".to_owned();
+        dialog.sync_mcp_at(&view, now + MCP_COMMIT_TIMEOUT + Duration::from_secs(1));
+        assert!(!dialog
+            .mcp_numeric_draft(McpField::GrantMinutes)
+            .is_some_and(|draft| draft.dirty));
+        assert!(dialog
+            .mcp_numeric_draft(McpField::GrantMinutes)
+            .is_some_and(|draft| draft.error.is_none()));
+        assert_eq!(dialog.mcp_text(McpField::GrantMinutes), "30");
+
+        // --- Approval timeout ---------------------------------------------
+        dialog.focus_mcp_field(McpField::TimeoutSecs);
+        assert_eq!(dialog.focus, Some(SettingsFocus::McpTimeoutSecs));
+        assert!(dialog.select_all_mcp());
+        assert!(dialog.backspace_mcp());
+        assert_eq!(dialog.commit_mcp_consent_timeout_secs(now, "Ready"), None);
+        assert_eq!(
+            dialog
+                .mcp_numeric_draft(McpField::TimeoutSecs)
+                .and_then(|draft| draft.error.as_deref()),
+            Some(timeout_empty)
+        );
+        assert!(dialog.append_mcp_text("3601"));
+        assert_eq!(dialog.commit_mcp_consent_timeout_secs(now, "Ready"), None);
+        assert_eq!(
+            dialog
+                .mcp_numeric_draft(McpField::TimeoutSecs)
+                .and_then(|draft| draft.error.as_deref()),
+            Some(timeout_invalid)
+        );
+        assert!(!dialog.mcp_text_pending(McpField::TimeoutSecs));
+
+        assert!(dialog.select_all_mcp());
+        assert!(dialog.backspace_mcp());
+        assert!(dialog.append_mcp_text("3600"));
+        let edit = dialog
+            .commit_mcp_consent_timeout_secs(now, "Ready")
+            .expect("3600 seconds is in range");
+        assert_eq!(edit, SettingsEdit::McpConsentTimeoutSecs("3600".to_owned()));
+        match edit.to_action() {
+            ShellAction::HostUiCall { method, args } => {
+                assert_eq!(method, "update_mcp_consent_timeout_secs");
+                assert_eq!(args, vec![HostArg::Str("3600".to_owned())]);
+            }
+            other => panic!("timeout commit must map to HostUiCall, got {other:?}"),
+        }
+        assert!(dialog.mcp_text_pending(McpField::TimeoutSecs));
+        dialog.sync_mcp_at(&view, now + MCP_COMMIT_TIMEOUT + Duration::from_millis(1));
+        assert!(!dialog.mcp_text_pending(McpField::TimeoutSecs));
+        assert_eq!(
+            dialog
+                .mcp_numeric_draft(McpField::TimeoutSecs)
+                .and_then(|draft| draft.error.as_deref()),
+            Some(settings_tr(
+                "Saving the approval timeout timed out. Try again."
+            ))
+        );
+        assert_eq!(dialog.mcp_text(McpField::TimeoutSecs), "3600");
+        view.mcp_consent_timeout_secs_text = "3600".to_owned();
+        dialog.sync_mcp_at(&view, now + MCP_COMMIT_TIMEOUT + Duration::from_secs(1));
+        assert!(!dialog
+            .mcp_numeric_draft(McpField::TimeoutSecs)
+            .is_some_and(|draft| draft.dirty));
+        assert!(dialog
+            .mcp_numeric_draft(McpField::TimeoutSecs)
+            .is_some_and(|draft| draft.error.is_none()));
+        assert_eq!(dialog.mcp_text(McpField::TimeoutSecs), "3600");
+    }
+
+    #[test]
+    fn mcp_timeout_action_choice_maps_to_host_bool_and_waits_for_projection() {
+        let now = Instant::now();
+        let (mut dialog, mut view) = open_mcp_approval_dialog("60", "60", false);
+
+        assert!(is_choice_stop(SettingsFocus::McpTimeoutAction));
+        let options = settings_choice_options(SettingsFocus::McpTimeoutAction, &view)
+            .expect("Deny / Allow options");
+        assert_eq!(
+            options.iter().map(|(_, index)| *index).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(options[0].0.as_str(), settings_tr("Deny"));
+        assert_eq!(options[1].0.as_str(), settings_tr("Allow"));
+        assert_eq!(
+            choice_selected_index(SettingsFocus::McpTimeoutAction, &view),
+            0
+        );
+        assert_eq!(
+            choice_menu_edit(SettingsFocus::McpTimeoutAction, 0),
+            Some(SettingsEdit::McpConsentTimeoutAllow(false))
+        );
+        assert_eq!(
+            choice_menu_edit(SettingsFocus::McpTimeoutAction, 1),
+            Some(SettingsEdit::McpConsentTimeoutAllow(true))
+        );
+        match SettingsEdit::McpConsentTimeoutAllow(true).to_action() {
+            ShellAction::HostUiCall { method, args } => {
+                assert_eq!(method, "set_mcp_consent_timeout_allow");
+                assert_eq!(args, vec![HostArg::Bool(true)]);
+            }
+            other => panic!("on-timeout choice must map to HostUiCall, got {other:?}"),
+        }
+        view.mcp_consent_timeout_allow = true;
+        assert_eq!(
+            choice_selected_index(SettingsFocus::McpTimeoutAction, &view),
+            1
+        );
+
+        // Focus + keyboard: Enter opens the dropdown, Down moves the
+        // highlight, Space/Enter chooses; the highlighted option maps to the
+        // Host bool edit.
+        view.mcp_consent_timeout_allow = false;
+        dialog.set_settings_focus(Some(SettingsFocus::McpTimeoutAction));
+        assert_eq!(dialog.focus, Some(SettingsFocus::McpTimeoutAction));
+        assert_eq!(dialog.mcp_focus, None);
+        dialog.observe_view(&view);
+        assert!(dialog
+            .focus_stops
+            .contains(&SettingsFocus::McpTimeoutAction));
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("enter", None)),
+            SettingsKeyAction::OpenChoiceMenu
+        );
+        let options = settings_choice_options(SettingsFocus::McpTimeoutAction, &view)
+            .expect("Deny / Allow options");
+        dialog.open_choice_menu(
+            SettingsFocus::McpTimeoutAction,
+            choice_selected_index(SettingsFocus::McpTimeoutAction, &view),
+            &options,
+        );
+        assert_eq!(
+            dialog.choice_menu_open,
+            Some(SettingsFocus::McpTimeoutAction)
+        );
+        assert_eq!(dialog.choice_menu_highlight, 0);
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("down", None)),
+            SettingsKeyAction::None
+        );
+        assert_eq!(dialog.choice_menu_highlight, 1);
+        assert_eq!(
+            route_settings_key(&mut dialog, &plain_key("space", None)),
+            SettingsKeyAction::ChooseMenuOption
+        );
+        assert_eq!(dialog.choice_menu_highlight_value(), Some(1));
+        let selected = dialog.choice_menu_highlight_value().expect("highlight");
+        dialog.close_choice_menu();
+        assert_eq!(
+            choice_menu_edit(SettingsFocus::McpTimeoutAction, selected),
+            Some(SettingsEdit::McpConsentTimeoutAllow(true))
+        );
+
+        // The Host echo guard resolves only on the matching projected bool.
+        dialog.begin_mcp_timeout_action_commit(true, now, "Ready");
+        assert!(dialog.mcp_timeout_action_pending.is_some());
+        dialog.sync_mcp_at(&view, now);
+        assert!(dialog.mcp_timeout_action_pending.is_some());
+        view.mcp_consent_timeout_allow = true;
+        dialog.sync_mcp_at(&view, now + Duration::from_secs(1));
+        assert!(dialog.mcp_timeout_action_pending.is_none());
+        assert!(dialog.mcp_timeout_action_error.is_none());
+
+        // Worker failure keeps the projected selection and shows the detail.
+        dialog.begin_mcp_timeout_action_commit(false, now, "Ready");
+        dialog.observe_status("set_mcp_consent_timeout_allow: permission denied");
+        assert!(dialog.mcp_timeout_action_pending.is_none());
+        let action_error =
+            mcp_commit_error("Could not save the timeout action", "permission denied");
+        assert_eq!(
+            dialog.mcp_timeout_action_error.as_deref(),
+            Some(action_error.as_str())
+        );
+        assert_eq!(
+            choice_selected_index(SettingsFocus::McpTimeoutAction, &view),
+            1
+        );
+
+        // No matching projection before the deadline: pending times out.
+        dialog.begin_mcp_timeout_action_commit(false, now, "");
+        dialog.sync_mcp_at(&view, now + MCP_COMMIT_TIMEOUT + Duration::from_millis(1));
+        assert!(dialog.mcp_timeout_action_pending.is_none());
+        assert_eq!(
+            dialog.mcp_timeout_action_error.as_deref(),
+            Some(settings_tr(
+                "Saving the timeout action timed out. Try again."
+            ))
+        );
+    }
+
+    #[test]
     fn settings_key_routing_focuses_fields_and_never_switches_tabs_while_typing() {
         let (mut dialog, view) = open_mcp_dialog("", "");
         assert_eq!(dialog.tab, SettingsTab::Mcp);
@@ -10130,10 +11373,11 @@ mod tests {
 
         // Tab walks the MCP section in visual order: Enable → Resident in tray
         // → Listen → Port → Apply → Edit key → Generate key → View user →
-        // Control user → Auto-approve → Close → Save → Enable.
+        // Control user → Auto-approve → Approval retention → Approval timeout
+        // → On timeout → Close → Save → Enable.
         dialog.observe_view(&view);
         let mut forward = Vec::new();
-        for _ in 0..12 {
+        for _ in 0..15 {
             assert_eq!(
                 route_settings_key(&mut dialog, &plain_key("tab", None)),
                 SettingsKeyAction::None
@@ -10153,6 +11397,9 @@ mod tests {
                 Some(SettingsFocus::McpViewUser),
                 Some(SettingsFocus::McpControlUser),
                 Some(SettingsFocus::McpAutoApprove),
+                Some(SettingsFocus::McpGrantMinutes),
+                Some(SettingsFocus::McpTimeoutSecs),
+                Some(SettingsFocus::McpTimeoutAction),
                 Some(SettingsFocus::Close),
                 Some(SettingsFocus::Save),
             ]
@@ -10164,12 +11411,16 @@ mod tests {
             SettingsKeyAction::None
         );
         assert_eq!(dialog.focus, Some(SettingsFocus::McpEnabled));
-        // Shift+Tab walks backwards: Enable → Save → Close → Auto-approve.
+        // Shift+Tab walks backwards: Enable → Save → Close → On timeout →
+        // Approval timeout → Approval retention → Auto-approve.
         let mut shift_tab = plain_key("tab", None);
         shift_tab.shift = true;
         for expected in [
             SettingsFocus::Save,
             SettingsFocus::Close,
+            SettingsFocus::McpTimeoutAction,
+            SettingsFocus::McpTimeoutSecs,
+            SettingsFocus::McpGrantMinutes,
             SettingsFocus::McpAutoApprove,
         ] {
             assert_eq!(
@@ -10498,6 +11749,64 @@ mod tests {
         assert_eq!(settings_tr("Clearing key…"), "正在清除密钥…");
         assert_eq!(settings_tr("MCP port"), "MCP 端口");
         assert_eq!(settings_tr("MCP API key"), "MCP API 密钥");
+        assert_eq!(settings_tr("Approval retention"), "会话授权有效期");
+        assert_eq!(settings_tr("Approval timeout"), "审批超时");
+        assert_eq!(settings_tr("On timeout"), "超时处理");
+        assert_eq!(settings_tr("Deny"), "拒绝");
+        assert_eq!(settings_tr("Allow"), "允许");
+        assert_eq!(
+            settings_tr("1–1440 minutes. Press Enter to save."),
+            "1–1440 分钟，按 Enter 保存。"
+        );
+        assert_eq!(
+            settings_tr("1–3600 seconds. Press Enter to save."),
+            "1–3600 秒，按 Enter 保存。"
+        );
+        assert_eq!(
+            settings_tr("Saving approval retention…"),
+            "正在保存会话授权有效期…"
+        );
+        assert_eq!(settings_tr("Saving approval timeout…"), "正在保存审批超时…");
+        assert_eq!(
+            settings_tr("Could not save approval retention"),
+            "会话授权有效期保存失败"
+        );
+        assert_eq!(
+            settings_tr("Could not save approval timeout"),
+            "审批超时保存失败"
+        );
+        assert_eq!(
+            settings_tr("Saving the approval retention timed out. Try again."),
+            "会话授权有效期保存超时，请重试。"
+        );
+        assert_eq!(
+            settings_tr("Saving the approval timeout timed out. Try again."),
+            "审批超时设置保存超时，请重试。"
+        );
+        assert_eq!(
+            settings_tr("Could not save the timeout action"),
+            "超时处理保存失败"
+        );
+        assert_eq!(
+            settings_tr("Saving the timeout action timed out. Try again."),
+            "超时处理保存超时，请重试。"
+        );
+        assert_eq!(
+            settings_tr("Enter approval retention in minutes (1–1440)."),
+            "请输入会话授权有效期（分钟，1–1440）。"
+        );
+        assert_eq!(
+            settings_tr("Approval retention must be a whole number between 1 and 1440 minutes."),
+            "会话授权有效期必须是 1–1440 之间的整数分钟。"
+        );
+        assert_eq!(
+            settings_tr("Enter an approval timeout in seconds (1–3600)."),
+            "请输入审批超时时间（秒，1–3600）。"
+        );
+        assert_eq!(
+            settings_tr("Approval timeout must be a whole number between 1 and 3600 seconds."),
+            "审批超时必须是 1–3600 之间的整数秒。"
+        );
         assert_eq!(
             settings_tr("Local MCP listen port (1–65535). Press Enter or Apply to save."),
             "本地 MCP 监听端口（1–65535）。按 Enter 或“应用”保存。"
@@ -10521,7 +11830,7 @@ mod tests {
             mcp_status_display("failed", "address in use"),
             "失败：address in use"
         );
-        assert_eq!(mcp_status_display("controlling", ""), "AI 正在控制一个终端");
+        assert_eq!(mcp_status_display("controlling", ""), "AI 正在控制终端");
         assert_eq!(mcp_status_display("awaiting-consent", ""), "等待批准");
         assert_eq!(mcp_status_display("something-new", "detail"), "关");
     }
@@ -11394,6 +12703,9 @@ mod tests {
                 McpViewUser,
                 McpControlUser,
                 McpAutoApprove,
+                McpGrantMinutes,
+                McpTimeoutSecs,
+                McpTimeoutAction,
                 Close,
                 Save
             ]
@@ -11414,6 +12726,9 @@ mod tests {
                 McpViewUser,
                 McpControlUser,
                 McpAutoApprove,
+                McpGrantMinutes,
+                McpTimeoutSecs,
+                McpTimeoutAction,
                 Close,
                 Save
             ]
@@ -12567,6 +13882,29 @@ mod appearance_font_reduce_motion_tests {
             ),
             ("Could not clear the key", "清除密钥失败"),
             ("Could not save the key", "保存密钥失败"),
+            (
+                "Saving the approval retention timed out. Try again.",
+                "会话授权有效期保存超时，请重试。",
+            ),
+            (
+                "Saving the approval timeout timed out. Try again.",
+                "审批超时设置保存超时，请重试。",
+            ),
+            (
+                "Could not save approval retention",
+                "会话授权有效期保存失败",
+            ),
+            ("Could not save approval timeout", "审批超时保存失败"),
+            ("Could not save the timeout action", "超时处理保存失败"),
+            (
+                "Saving the timeout action timed out. Try again.",
+                "超时处理保存超时，请重试。",
+            ),
+            ("Approval retention", "会话授权有效期"),
+            ("Approval timeout", "审批超时"),
+            ("On timeout", "超时处理"),
+            ("Deny", "拒绝"),
+            ("Allow", "允许"),
         ] {
             assert_eq!(settings_tr(key), zh, "zh-CN timeout/error key {key}");
         }
@@ -12584,6 +13922,22 @@ mod appearance_font_reduce_motion_tests {
         assert_eq!(
             validate_mcp_api_key("  "),
             Err("The key must not be empty; to clear the saved key, click “Clear key”.")
+        );
+        assert_eq!(
+            validate_mcp_control_grant_minutes(""),
+            Err("Enter approval retention in minutes (1–1440).")
+        );
+        assert_eq!(
+            validate_mcp_control_grant_minutes("1441"),
+            Err("Approval retention must be a whole number between 1 and 1440 minutes.")
+        );
+        assert_eq!(
+            validate_mcp_consent_timeout_secs(""),
+            Err("Enter an approval timeout in seconds (1–3600).")
+        );
+        assert_eq!(
+            validate_mcp_consent_timeout_secs("3601"),
+            Err("Approval timeout must be a whole number between 1 and 3600 seconds.")
         );
         assert_eq!(
             mcp_commit_error("Could not save the port", "disk full"),
@@ -12618,6 +13972,17 @@ mod appearance_font_reduce_motion_tests {
             "Could not save the port",
             "Could not clear the key",
             "Could not save the key",
+            "Saving the approval retention timed out. Try again.",
+            "Saving the approval timeout timed out. Try again.",
+            "Could not save approval retention",
+            "Could not save approval timeout",
+            "Could not save the timeout action",
+            "Saving the timeout action timed out. Try again.",
+            "Approval retention",
+            "Approval timeout",
+            "On timeout",
+            "Deny",
+            "Allow",
         ] {
             assert_eq!(settings_tr(key), key, "en-US key {key} must pass through");
         }
