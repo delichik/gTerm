@@ -9,6 +9,7 @@ pub const METHOD_LIST_SESSIONS: &str = "list_sessions";
 pub const METHOD_GET_SESSION: &str = "get_session";
 pub const METHOD_REQUEST_CONTROL: &str = "request_control";
 pub const METHOD_RELEASE_CONTROL: &str = "release_control";
+pub const METHOD_RECONNECT_SESSION: &str = "reconnect_session";
 pub const METHOD_SESSION_INPUT: &str = "session_input";
 pub const METHOD_SESSION_OUTPUT: &str = "session_output";
 pub const METHOD_SESSION_SEND_KEY: &str = "session_send_key";
@@ -22,7 +23,7 @@ pub const METHOD_SFTP_UPLOAD: &str = "sftp_upload";
 pub const METHOD_SFTP_DOWNLOAD: &str = "sftp_download";
 
 /// Product boundaries shown in Settings and returned by `get_mcp_info`.
-pub const MCP_BOUNDARIES_TEXT: &str = "Can: list saved profiles and open terminal tabs; after you approve control, interact with connected terminals like a person with simulated keys (type literal text character by character with session_input, then press keys such as enter, tab, arrows, or Ctrl+C with session_send_key), inspect terminal status/scrollback/screenshots, upload and download files over SFTP on connected SSH tabs, disconnect or duplicate tabs.\nCannot: fill passwords or accept host keys (do that in the gTerm GUI); type into a session that is still connecting or blocked by a password/host-key prompt; have session_input press Enter, run, or wait for a command (use session_send_key for keys); control tunnels or transfer files on local/telnet/serial tabs; run without the GUI; let multiple agents hold control at once.";
+pub const MCP_BOUNDARIES_TEXT: &str = "Can: list saved profiles and open terminal tabs; request control of one session at a time, and in the same conversation call request_control again for the same session within the server-configured approval TTL to skip the manual dialog even after release_control (release_control does not delete the temporary session approval); request control for a disconnected tab that already has a valid approval and then reconnect it; create a saved session or duplicate a tab, which first asks for a session-scoped authorization for the new session (with no window open, creating one opens a window) and, on Allow, automatically gives the requesting agent control of the new session; after you approve control, interact with connected terminals like a person with simulated keys (type literal text character by character with session_input, then press keys such as enter, tab, arrows, or Ctrl+C with session_send_key), inspect terminal status/scrollback/screenshots, upload and download files over SFTP on connected SSH tabs, disconnect or duplicate tabs.\nCannot: control a session without calling request_control; use one session's approval to control another session; fill passwords or accept host keys for the user (do that in the gTerm GUI); type into a session that is still connecting or blocked by a password/host-key prompt; have session_input press Enter, run, or wait for a command (use session_send_key for keys); control tunnels or transfer files on local/telnet/serial tabs; run without the GUI; let multiple clients hold active control at the same time.";
 
 /// Host-facing HTTP MCP client config snippet (any MCP client) for the
 /// endpoint actually configured in Settings.
