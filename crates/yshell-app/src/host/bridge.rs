@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use yshell_mcp::{IpcRequest, IpcResponse};
@@ -38,10 +38,6 @@ enum BridgeRequest {
     McpHandle {
         request: IpcRequest,
     },
-    McpBeginControl {
-        client_id: String,
-        endpoint_token: String,
-    },
     McpReleaseClient {
         client_id: String,
     },
@@ -55,7 +51,6 @@ enum BridgeRequest {
 #[allow(clippy::enum_variant_names)]
 enum BridgeResponse {
     McpHandle { response: Box<IpcResponse> },
-    McpBeginControl { ok: bool, error: Option<String> },
     McpReleaseClient { ok: bool },
     OpenWindow { ok: bool },
     Pong { generation: u64 },
@@ -238,37 +233,15 @@ fn handle_bridge_conn(stream: TcpStream, shared: &BridgeConnShared) -> AppResult
             BridgeRequest::McpHandle { request } => {
                 let (tx, rx) = mpsc::channel();
                 inbox.push(McpJob::Handle { request, reply: tx });
-                match rx.recv_timeout(Duration::from_secs(600)) {
+                // Block until the Host sends the complete IpcResponse: an async
+                // consent request may legitimately stay pending for the full
+                // configured consent timeout (up to 3600s).
+                match rx.recv() {
                     Ok(response) => BridgeResponse::McpHandle {
                         response: Box::new(response),
                     },
                     Err(_) => BridgeResponse::Err {
-                        message: "timed out waiting for Host MCP handler".to_owned(),
-                    },
-                }
-            }
-            BridgeRequest::McpBeginControl {
-                client_id,
-                endpoint_token,
-            } => {
-                let (tx, rx) = mpsc::channel();
-                inbox.push(McpJob::BeginControl {
-                    client_id,
-                    endpoint_token,
-                    reply: tx,
-                });
-                match rx.recv_timeout(Duration::from_secs(600)) {
-                    Ok(Ok(())) => BridgeResponse::McpBeginControl {
-                        ok: true,
-                        error: None,
-                    },
-                    Ok(Err(error)) => BridgeResponse::McpBeginControl {
-                        ok: false,
-                        error: Some(error),
-                    },
-                    Err(_) => BridgeResponse::McpBeginControl {
-                        ok: false,
-                        error: Some("timed out waiting for MCP control consent".to_owned()),
+                        message: "Host MCP handler dropped the reply channel".to_owned(),
                     },
                 }
             }
@@ -403,39 +376,6 @@ impl HostBridgeClient {
         let response = self.exchange_persistent(&BridgeRequest::McpHandle { request })?;
         match response {
             BridgeResponse::McpHandle { response } => Ok(*response),
-            BridgeResponse::Err { message } => Err(AppError::new(message)),
-            other => Err(AppError::new(format!(
-                "unexpected bridge response: {other:?}"
-            ))),
-        }
-    }
-
-    pub fn mcp_begin_control(&self, client_id: String, endpoint_token: String) -> AppResult<()> {
-        let (mut reader, mut writer) = self.open()?;
-        serde_json::to_writer(
-            &mut writer,
-            &BridgeRequest::McpBeginControl {
-                client_id,
-                endpoint_token,
-            },
-        )
-        .map_err(|error| AppError::new(format!("bridge encode: {error}")))?;
-        writer.write_all(b"\n").map_err(AppError::from_error)?;
-        writer.flush().map_err(AppError::from_error)?;
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(AppError::from_error)?;
-        let response: BridgeResponse = serde_json::from_str(line.trim_end())
-            .map_err(|error| AppError::new(format!("bridge decode: {error}")))?;
-        match response {
-            BridgeResponse::McpBeginControl { ok: true, .. } => Ok(()),
-            BridgeResponse::McpBeginControl {
-                ok: false,
-                error: Some(message),
-            } => Err(AppError::new(message)),
-            BridgeResponse::McpBeginControl {
-                ok: false,
-                error: None,
-            } => Err(AppError::new("MCP control denied")),
             BridgeResponse::Err { message } => Err(AppError::new(message)),
             other => Err(AppError::new(format!(
                 "unexpected bridge response: {other:?}"

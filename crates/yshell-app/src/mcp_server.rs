@@ -10,10 +10,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use yshell_mcp::{
-    handle_http_connection, IpcRequest, IpcResponse, IpcResult, McpHttpState,
-    METHOD_REQUEST_CONTROL,
-};
+use yshell_mcp::{handle_http_connection, IpcRequest, IpcResponse, McpHttpState};
 
 use crate::error::{AppError, AppResult};
 use crate::host::HostWakeup;
@@ -24,11 +21,6 @@ pub enum McpJob {
     Handle {
         request: IpcRequest,
         reply: mpsc::Sender<IpcResponse>,
-    },
-    BeginControl {
-        client_id: String,
-        endpoint_token: String,
-        reply: mpsc::Sender<Result<(), String>>,
     },
     ReleaseClient {
         client_id: String,
@@ -80,27 +72,7 @@ impl McpInbox {
         for job in jobs {
             match job {
                 McpJob::Handle { request, reply } => {
-                    let response = runtime.handle_mcp_ipc(request);
-                    let _ = reply.send(response);
-                }
-                McpJob::BeginControl {
-                    client_id,
-                    endpoint_token,
-                    reply,
-                } => {
-                    if !runtime
-                        .mcp_endpoint_token
-                        .as_deref()
-                        .is_some_and(|expected| expected == endpoint_token)
-                    {
-                        let _ = reply.send(Err("invalid MCP endpoint token".to_owned()));
-                        continue;
-                    }
-                    if !runtime.mcp_enabled() {
-                        let _ = reply.send(Err("MCP is disabled in Settings → MCP".to_owned()));
-                        continue;
-                    }
-                    runtime.mcp_begin_request_control(client_id, reply);
+                    runtime.handle_mcp_request_with_reply(request, reply);
                 }
                 McpJob::ReleaseClient { client_id } => {
                     runtime.release_mcp_control_for_client(&client_id);
@@ -241,21 +213,9 @@ fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, state: McpHttpS
 }
 
 fn dispatch_via_inbox(inbox: &McpInbox, request: IpcRequest) -> IpcResponse {
-    if request.method == METHOD_REQUEST_CONTROL {
-        let (tx, rx) = mpsc::channel();
-        let id = request.id;
-        inbox.push(McpJob::BeginControl {
-            client_id: request.client_id,
-            endpoint_token: request.token,
-            reply: tx,
-        });
-        return match rx.recv() {
-            Ok(Ok(())) => IpcResponse::ok(id, IpcResult::ControlGranted),
-            Ok(Err(message)) => IpcResponse::err(id, "control_denied", message),
-            Err(_) => IpcResponse::err(id, "control_denied", "control request cancelled"),
-        };
-    }
-
+    // Every tool call (including request_control / connect_saved /
+    // duplicate_session) blocks until the Host returns a complete IpcResponse;
+    // async consent keeps that response pending on the UI thread.
     let (tx, rx) = mpsc::channel();
     let id = request.id;
     inbox.push(McpJob::Handle { request, reply: tx });

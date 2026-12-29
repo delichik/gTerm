@@ -1,8 +1,10 @@
 //! MCP control lock, consent, and per-tab terminal I/O for the GUI bridge.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use yshell_config::McpListenMode;
@@ -11,10 +13,10 @@ use yshell_mcp::{
     mcp_host_config_snippet, ConnectedSessionInfo, IpcErrorBody, IpcRequest, IpcResponse,
     IpcResult, OutputMode, SavedSessionInfo, MCP_BOUNDARIES_TEXT, METHOD_CONNECT_SAVED,
     METHOD_DISCONNECT_SESSION, METHOD_DUPLICATE_SESSION, METHOD_GET_MCP_INFO, METHOD_GET_SESSION,
-    METHOD_LIST_CONNECTED, METHOD_LIST_SAVED, METHOD_LIST_SESSIONS, METHOD_RELEASE_CONTROL,
-    METHOD_REQUEST_CONTROL, METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT, METHOD_SESSION_SCREENSHOT,
-    METHOD_SESSION_SCROLL, METHOD_SESSION_SEND_KEY, METHOD_SESSION_STATUS, METHOD_SFTP_DOWNLOAD,
-    METHOD_SFTP_UPLOAD,
+    METHOD_LIST_CONNECTED, METHOD_LIST_SAVED, METHOD_LIST_SESSIONS, METHOD_RECONNECT_SESSION,
+    METHOD_RELEASE_CONTROL, METHOD_REQUEST_CONTROL, METHOD_SESSION_INPUT, METHOD_SESSION_OUTPUT,
+    METHOD_SESSION_SCREENSHOT, METHOD_SESSION_SCROLL, METHOD_SESSION_SEND_KEY,
+    METHOD_SESSION_STATUS, METHOD_SFTP_DOWNLOAD, METHOD_SFTP_UPLOAD,
 };
 use yshell_sftp::{OverwritePolicy, TransferStatus, TreeTransferOptions};
 
@@ -31,21 +33,88 @@ pub enum McpConsentDecision {
     Reject,
 }
 
-/// Phase of the single global MCP control lock.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum McpControlPhase {
-    #[default]
-    Idle,
-    AwaitingConsent {
-        client_id: String,
-    },
-    Controlling {
-        client_id: String,
-    },
+/// What a pending consent dialog will do once approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpPendingAction {
+    Control,
+    Create,
+    Duplicate,
 }
 
-/// Reply channel for a pending `request_control`.
-pub type McpControlReply = mpsc::Sender<Result<(), String>>;
+impl McpPendingAction {
+    #[must_use]
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Create => "create",
+            Self::Duplicate => "duplicate",
+        }
+    }
+}
+
+/// A control grant scoped to one `(conversation_id, tab_id)` pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpGrant {
+    pub conversation_id: String,
+    pub tab_id: String,
+    pub expires_at: Instant,
+}
+
+impl McpGrant {
+    #[must_use]
+    pub fn is_valid_at(&self, now: Instant) -> bool {
+        self.expires_at > now
+    }
+}
+
+/// The single global active AI control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpActiveControl {
+    pub client_id: String,
+    pub conversation_id: String,
+    pub tab_id: String,
+    pub agent_name: String,
+    pub agent_icon: String,
+}
+
+/// One pending consent (global: at most one at a time).
+pub struct McpPendingConsent {
+    pub action: McpPendingAction,
+    pub request_id: u64,
+    pub client_id: String,
+    pub conversation_id: String,
+    /// Target tab for control / source tab for duplicate; empty for create.
+    pub tab_id: String,
+    /// Saved profile id for create; empty otherwise.
+    pub profile_id: String,
+    pub agent_name: String,
+    pub agent_icon: String,
+    pub target_title: String,
+    pub target_detail: String,
+    /// Projection kind: `"control"` / `"create"` / `"duplicate"`.
+    pub kind: String,
+    pub expires_at: Instant,
+    pub reply: mpsc::Sender<IpcResponse>,
+}
+
+impl std::fmt::Debug for McpPendingConsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpPendingConsent")
+            .field("action", &self.action)
+            .field("request_id", &self.request_id)
+            .field("client_id", &self.client_id)
+            .field("conversation_id", &self.conversation_id)
+            .field("tab_id", &self.tab_id)
+            .field("profile_id", &self.profile_id)
+            .field("agent_name", &self.agent_name)
+            .field("agent_icon_len", &self.agent_icon.len())
+            .field("target_title", &self.target_title)
+            .field("target_detail", &self.target_detail)
+            .field("kind", &self.kind)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Listener status for Settings / projection (owned by runtime; updated by WindowManager).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -63,29 +132,76 @@ pub enum McpListenerStatus {
 /// In-memory MCP control state owned by [`AppRuntime`].
 #[derive(Debug, Default)]
 pub struct McpControlState {
-    pub phase: McpControlPhase,
-    /// Completes the blocked IPC worker waiting on `request_control`.
-    pub(crate) pending_consent: Option<McpControlReply>,
+    /// Single global active control.
+    pub active: Option<McpActiveControl>,
+    /// Single global pending consent (control / create / duplicate).
+    pub pending: Option<McpPendingConsent>,
+    /// Grants keyed by `(conversation_id, tab_id)`, valid until `expires_at`.
+    pub grants: Vec<McpGrant>,
+    /// Set when an MCP flow needs a visible GUI window (consent or create).
+    pub open_window_requested: bool,
 }
 
 impl McpControlState {
     #[must_use]
     pub fn is_controlling(&self) -> bool {
-        matches!(self.phase, McpControlPhase::Controlling { .. })
+        self.active.is_some()
     }
 
     #[must_use]
     pub fn consent_visible(&self) -> bool {
-        matches!(self.phase, McpControlPhase::AwaitingConsent { .. })
+        self.pending.is_some()
     }
 
     #[must_use]
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn controlling_client_id(&self) -> Option<&str> {
-        match &self.phase {
-            McpControlPhase::Controlling { client_id }
-            | McpControlPhase::AwaitingConsent { client_id } => Some(client_id.as_str()),
-            McpControlPhase::Idle => None,
+        self.active
+            .as_ref()
+            .map(|active| active.client_id.as_str())
+            .or_else(|| {
+                self.pending
+                    .as_ref()
+                    .map(|pending| pending.client_id.as_str())
+            })
+    }
+
+    fn active_for(&self, client_id: &str, tab_id: &str) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.client_id == client_id && active.tab_id == tab_id)
+    }
+
+    fn grant_valid(&self, conversation_id: &str, tab_id: &str, now: Instant) -> bool {
+        self.grants.iter().any(|grant| {
+            grant.conversation_id == conversation_id
+                && grant.tab_id == tab_id
+                && grant.is_valid_at(now)
+        })
+    }
+
+    fn remove_grants_for_tab(&mut self, tab_id: &str) {
+        self.grants.retain(|grant| grant.tab_id != tab_id);
+    }
+
+    fn remove_grant(&mut self, conversation_id: &str, tab_id: &str) {
+        self.grants
+            .retain(|grant| !(grant.conversation_id == conversation_id && grant.tab_id == tab_id));
+    }
+
+    fn upsert_grant(&mut self, conversation_id: &str, tab_id: &str, expires_at: Instant) {
+        if let Some(grant) = self
+            .grants
+            .iter_mut()
+            .find(|grant| grant.conversation_id == conversation_id && grant.tab_id == tab_id)
+        {
+            grant.expires_at = expires_at;
+        } else {
+            self.grants.push(McpGrant {
+                conversation_id: conversation_id.to_owned(),
+                tab_id: tab_id.to_owned(),
+                expires_at,
+            });
         }
     }
 }
@@ -108,13 +224,18 @@ impl AppRuntime {
                 .map_err(AppError::from_error)?;
         }
         if !enabled {
-            // Drop control immediately when turning MCP off.
-            if self.mcp.is_controlling() || self.mcp.consent_visible() {
-                if let Some(sender) = self.mcp.pending_consent.take() {
-                    let _ = sender.send(Err("MCP disabled in Settings".to_owned()));
-                }
-                self.mcp.phase = McpControlPhase::Idle;
+            // Drop active control, pending consent and all grants immediately
+            // when turning MCP off. Blocked IPC callers get a structured error.
+            if let Some(pending) = self.mcp.pending.take() {
+                let _ = pending.reply.send(IpcResponse::err(
+                    pending.request_id,
+                    "mcp_disabled",
+                    "MCP is disabled in Settings → AI / MCP",
+                ));
             }
+            self.mcp.active = None;
+            self.mcp.grants.clear();
+            self.mcp.open_window_requested = false;
             self.mcp_listener_status = McpListenerStatus::Disabled;
             self.mcp_endpoint_token = None;
             self.set_status_kind(
@@ -146,6 +267,8 @@ impl AppRuntime {
 
     #[must_use]
     pub fn mcp_status_text(&self) -> String {
+        // Preserve the historical precedence: an active control wins over a
+        // pending consent when both happen to exist (a same-client switch).
         if self.mcp.is_controlling() {
             return "Controlling — AI holds control (Exit in the status bar)".to_owned();
         }
@@ -176,6 +299,7 @@ impl AppRuntime {
     /// used by the MCP `get_mcp_info` reply (agent-facing, not translated).
     #[must_use]
     pub fn mcp_status_kind(&self) -> &'static str {
+        // Same precedence as `mcp_status_text`: active first, pending second.
         if self.mcp.is_controlling() {
             return "controlling";
         }
@@ -223,11 +347,162 @@ impl AppRuntime {
 
     #[must_use]
     pub fn mcp_control_state_label(&self) -> &'static str {
-        match &self.mcp.phase {
-            McpControlPhase::Idle => "idle",
-            McpControlPhase::AwaitingConsent { .. } => "awaiting_consent",
-            McpControlPhase::Controlling { .. } => "controlling",
+        if self.mcp.active.is_some() {
+            "controlling"
+        } else if self.mcp.pending.is_some() {
+            "awaiting_consent"
+        } else {
+            "idle"
         }
+    }
+
+    /// Projection: whether the active AI control targets `tab_id`.
+    #[must_use]
+    pub fn mcp_controlling_for_tab(&self, tab_id: &str) -> bool {
+        self.mcp
+            .active
+            .as_ref()
+            .is_some_and(|active| active.tab_id == tab_id)
+    }
+
+    #[must_use]
+    pub fn mcp_active_agent_name(&self) -> &str {
+        self.mcp
+            .active
+            .as_ref()
+            .map(|active| active.agent_name.as_str())
+            .unwrap_or("")
+    }
+
+    #[must_use]
+    pub fn mcp_active_agent_icon(&self) -> &str {
+        self.mcp
+            .active
+            .as_ref()
+            .map(|active| active.agent_icon.as_str())
+            .unwrap_or("")
+    }
+
+    #[must_use]
+    pub fn mcp_pending_agent_name(&self) -> &str {
+        self.mcp
+            .pending
+            .as_ref()
+            .map(|pending| pending.agent_name.as_str())
+            .unwrap_or("")
+    }
+
+    #[must_use]
+    pub fn mcp_pending_agent_icon(&self) -> &str {
+        self.mcp
+            .pending
+            .as_ref()
+            .map(|pending| pending.agent_icon.as_str())
+            .unwrap_or("")
+    }
+
+    #[must_use]
+    pub fn mcp_pending_target_title(&self) -> &str {
+        self.mcp
+            .pending
+            .as_ref()
+            .map(|pending| pending.target_title.as_str())
+            .unwrap_or("")
+    }
+
+    #[must_use]
+    pub fn mcp_pending_target_detail(&self) -> &str {
+        self.mcp
+            .pending
+            .as_ref()
+            .map(|pending| pending.target_detail.as_str())
+            .unwrap_or("")
+    }
+
+    #[must_use]
+    pub fn mcp_pending_kind(&self) -> &str {
+        self.mcp
+            .pending
+            .as_ref()
+            .map(|pending| pending.kind.as_str())
+            .unwrap_or("")
+    }
+
+    /// Configured grant TTL in minutes (`1..=1440`, default 60).
+    #[must_use]
+    pub fn mcp_control_grant_minutes(&self) -> u32 {
+        self.config_document
+            .ui
+            .mcp_control_grant_minutes
+            .clamp(1, 1440)
+    }
+
+    /// Configured consent timeout in seconds (`1..=3600`, default 60).
+    #[must_use]
+    pub fn mcp_consent_timeout_secs(&self) -> u32 {
+        self.config_document
+            .ui
+            .mcp_consent_timeout_secs
+            .clamp(1, 3600)
+    }
+
+    /// Whether a consent timeout is treated as Accept (never persisted).
+    #[must_use]
+    pub fn mcp_consent_timeout_allow(&self) -> bool {
+        self.config_document.ui.mcp_consent_timeout_allow
+    }
+
+    /// Persist the grant TTL in minutes; must be `1..=1440`.
+    pub fn update_mcp_control_grant_minutes(&mut self, minutes: u32) -> AppResult<AppProjection> {
+        if !(1..=1440).contains(&minutes) {
+            return Err(AppError::new(
+                "MCP control grant minutes must be between 1 and 1440",
+            ));
+        }
+        if self.config_document.ui.mcp_control_grant_minutes != minutes {
+            self.config_document.ui.mcp_control_grant_minutes = minutes;
+            self.config_store
+                .save(&self.config_document)
+                .map_err(AppError::from_error)?;
+            self.ui_dirty = true;
+        }
+        Ok(self.projection())
+    }
+
+    /// Persist the consent timeout in seconds; must be `1..=3600`.
+    pub fn update_mcp_consent_timeout_secs(&mut self, seconds: u32) -> AppResult<AppProjection> {
+        if !(1..=3600).contains(&seconds) {
+            return Err(AppError::new(
+                "MCP consent timeout seconds must be between 1 and 3600",
+            ));
+        }
+        if self.config_document.ui.mcp_consent_timeout_secs != seconds {
+            self.config_document.ui.mcp_consent_timeout_secs = seconds;
+            self.config_store
+                .save(&self.config_document)
+                .map_err(AppError::from_error)?;
+            self.ui_dirty = true;
+        }
+        Ok(self.projection())
+    }
+
+    /// Persist whether a consent timeout is treated as Accept.
+    pub fn set_mcp_consent_timeout_allow(&mut self, allow: bool) -> AppResult<AppProjection> {
+        if self.config_document.ui.mcp_consent_timeout_allow != allow {
+            self.config_document.ui.mcp_consent_timeout_allow = allow;
+            self.config_store
+                .save(&self.config_document)
+                .map_err(AppError::from_error)?;
+            self.ui_dirty = true;
+        }
+        Ok(self.projection())
+    }
+
+    /// Take (and clear) the "open a GUI window for MCP" request flag.
+    pub fn take_mcp_open_window_request(&mut self) -> bool {
+        let requested = self.mcp.open_window_requested;
+        self.mcp.open_window_requested = false;
+        requested
     }
 
     /// Settings / dialog preference: skip the MCP consent dialog.
@@ -411,13 +686,24 @@ impl AppRuntime {
 
     /// User clicked Exit on the "AI controlling" chip.
     pub fn exit_mcp_control(&mut self) -> AppProjection {
-        if let McpControlPhase::AwaitingConsent { .. } = &self.mcp.phase {
-            self.resolve_mcp_consent(McpConsentDecision::Reject);
-            return self.projection();
+        let mut changed = false;
+        // Reject any pending approval first (it must never create/control after Exit).
+        if let Some(pending) = self.mcp.pending.take() {
+            let _ = pending.reply.send(IpcResponse::err(
+                pending.request_id,
+                "control_denied",
+                "AI control request was cancelled by the user",
+            ));
+            changed = true;
         }
-        if self.mcp.is_controlling() {
-            self.mcp.phase = McpControlPhase::Idle;
-            self.mcp.pending_consent = None;
+        // End active control and revoke only its own grant; unrelated grants
+        // for other (conversation_id, tab_id) pairs stay untouched.
+        if let Some(active) = self.mcp.active.take() {
+            self.mcp
+                .remove_grant(&active.conversation_id, &active.tab_id);
+            changed = true;
+        }
+        if changed {
             self.set_status_kind(
                 "mcp-control-exited",
                 "AI control ended. The agent must request control again.".to_owned(),
@@ -431,115 +717,665 @@ impl AppRuntime {
 
     /// Complete a pending consent dialog (or reject a stale one).
     pub fn resolve_mcp_consent(&mut self, decision: McpConsentDecision) {
-        let sender = self.mcp.pending_consent.take();
+        self.resolve_mcp_consent_at(Instant::now(), decision);
+    }
+
+    /// Injectable-clock variant of [`Self::resolve_mcp_consent`].
+    pub fn resolve_mcp_consent_at(&mut self, now: Instant, decision: McpConsentDecision) {
         match decision {
             McpConsentDecision::Accept { dont_ask_again } => {
                 if dont_ask_again {
                     self.config_document.ui.mcp_auto_approve_control = true;
                     let _ = self.config_store.save(&self.config_document);
                 }
-                if let McpControlPhase::AwaitingConsent { client_id } = &self.mcp.phase {
-                    let client_id = client_id.clone();
-                    self.mcp.phase = McpControlPhase::Controlling { client_id };
-                    if let Some(sender) = sender {
-                        let _ = sender.send(Ok(()));
-                    }
-                    self.set_status_kind(
-                        "mcp-control-granted",
-                        "AI control is active. Exit anytime from the status bar.".to_owned(),
-                        String::new(),
-                        String::new(),
-                    );
-                } else if let Some(sender) = sender {
-                    let _ = sender.send(Err("control request was cancelled".to_owned()));
-                }
-                self.ui_dirty = true;
+                let Some(pending) = self.mcp.pending.take() else {
+                    // Stale Accept (dialog already resolved): keep any active control.
+                    return;
+                };
+                self.mcp_accept_pending(now, pending, true);
             }
             McpConsentDecision::Reject => {
                 // Reject only resolves the pending consent dialog. A late /
                 // duplicate Reject (e.g. an Esc arriving after the same dialog
                 // was already accepted) must never drop control that is
-                // already held: only AwaitingConsent -> Idle is legal here.
-                if matches!(self.mcp.phase, McpControlPhase::AwaitingConsent { .. }) {
-                    self.mcp.phase = McpControlPhase::Idle;
-                    if let Some(sender) = sender {
-                        let _ = sender.send(Err("user denied AI control".to_owned()));
-                    }
+                // already held: no pending -> no-op, active is untouched.
+                let Some(pending) = self.mcp.pending.take() else {
+                    return;
+                };
+                self.mcp_reject_pending(pending, "user denied AI control");
+            }
+        }
+    }
+
+    /// Accept one pending consent (also used by timeout-allow without
+    /// persisting the auto-approve preference).
+    fn mcp_accept_pending(
+        &mut self,
+        now: Instant,
+        pending: McpPendingConsent,
+        _persist_auto_approve: bool,
+    ) {
+        self.ui_dirty = true;
+        match pending.action {
+            McpPendingAction::Control => {
+                if !self.mcp_tab_exists_terminal(&pending.tab_id) {
+                    let tab_id = pending.tab_id.clone();
+                    let _ = pending.reply.send(IpcResponse::err_body(
+                        pending.request_id,
+                        IpcErrorBody {
+                            code: "not_found".into(),
+                            message: format!("terminal tab `{tab_id}` was not found"),
+                            state: None,
+                            blocker: None,
+                            tab_id: Some(tab_id),
+                        },
+                    ));
                     self.set_status_kind(
                         "mcp-control-denied",
                         "AI control request was denied.".to_owned(),
                         String::new(),
                         String::new(),
                     );
-                    self.ui_dirty = true;
-                } else if let Some(sender) = sender {
-                    let _ = sender.send(Err("user denied AI control".to_owned()));
+                    return;
                 }
-            }
-        }
-    }
-
-    /// Drop control when the MCP bridge for `client_id` disconnects.
-    pub fn release_mcp_control_for_client(&mut self, client_id: &str) {
-        match &self.mcp.phase {
-            McpControlPhase::Controlling {
-                client_id: holding, ..
-            } if holding == client_id => {
-                self.mcp.phase = McpControlPhase::Idle;
-                self.ui_dirty = true;
-            }
-            McpControlPhase::AwaitingConsent {
-                client_id: waiting, ..
-            } if waiting == client_id => {
-                self.resolve_mcp_consent(McpConsentDecision::Reject);
-            }
-            _ => {}
-        }
-    }
-
-    /// Start `request_control` on the UI thread. Never blocks: either replies
-    /// immediately on `reply` or stores it for [`Self::resolve_mcp_consent`].
-    pub fn mcp_begin_request_control(&mut self, client_id: String, reply: McpControlReply) {
-        if !self.mcp_enabled() {
-            let _ = reply.send(Err("MCP is disabled in Settings → AI / MCP".to_owned()));
-            return;
-        }
-        match &self.mcp.phase {
-            McpControlPhase::Controlling {
-                client_id: holding, ..
-            } if holding == &client_id => {
-                let _ = reply.send(Ok(()));
-                return;
-            }
-            McpControlPhase::Controlling { .. } => {
-                let _ = reply.send(Err("another client already holds AI control".to_owned()));
-                return;
-            }
-            McpControlPhase::AwaitingConsent { client_id: waiting } if waiting != &client_id => {
-                let _ = reply.send(Err(
-                    "another control request is waiting for the user".to_owned()
+                self.mcp.upsert_grant(
+                    &pending.conversation_id,
+                    &pending.tab_id,
+                    now + Duration::from_secs(u64::from(self.mcp_control_grant_minutes()) * 60),
+                );
+                self.mcp.active = Some(McpActiveControl {
+                    client_id: pending.client_id,
+                    conversation_id: pending.conversation_id,
+                    tab_id: pending.tab_id,
+                    agent_name: pending.agent_name,
+                    agent_icon: pending.agent_icon,
+                });
+                let _ = pending.reply.send(IpcResponse::ok(
+                    pending.request_id,
+                    IpcResult::ControlGranted,
                 ));
-                return;
+                self.set_status_kind(
+                    "mcp-control-granted",
+                    "AI control is active. Exit anytime from the status bar.".to_owned(),
+                    String::new(),
+                    String::new(),
+                );
             }
-            _ => {}
+            McpPendingAction::Create => {
+                self.mcp.open_window_requested = true;
+                let response = self.mcp_run_connect_saved(
+                    pending.request_id,
+                    &pending.profile_id,
+                    &pending.client_id,
+                    &pending.conversation_id,
+                    &pending.agent_name,
+                    &pending.agent_icon,
+                    now,
+                );
+                let _ = pending.reply.send(response);
+            }
+            McpPendingAction::Duplicate => {
+                self.mcp.open_window_requested = true;
+                let response = self.mcp_run_duplicate(
+                    pending.request_id,
+                    &pending.tab_id,
+                    &pending.client_id,
+                    &pending.conversation_id,
+                    &pending.agent_name,
+                    &pending.agent_icon,
+                    now,
+                );
+                let _ = pending.reply.send(response);
+            }
         }
+    }
 
-        if self.mcp_auto_approve_control_enabled() {
-            self.mcp.phase = McpControlPhase::Controlling { client_id };
-            self.ui_dirty = true;
-            let _ = reply.send(Ok(()));
-            return;
-        }
-
-        self.mcp.pending_consent = Some(reply);
-        self.mcp.phase = McpControlPhase::AwaitingConsent { client_id };
+    fn mcp_reject_pending(&mut self, pending: McpPendingConsent, reason: &str) {
+        let _ = pending.reply.send(IpcResponse::err(
+            pending.request_id,
+            "control_denied",
+            reason,
+        ));
+        self.set_status_kind(
+            "mcp-control-denied",
+            "AI control request was denied.".to_owned(),
+            String::new(),
+            String::new(),
+        );
         self.ui_dirty = true;
     }
 
-    /// Dispatch one non-blocking IPC request on the UI thread.
+    /// Drop active control / pending approval when `client_id`'s MCP transport
+    /// disconnects. Grants are kept so the conversation can reconnect and reuse.
+    pub fn release_mcp_control_for_client(&mut self, client_id: &str) {
+        let mut changed = false;
+        if self
+            .mcp
+            .active
+            .as_ref()
+            .is_some_and(|active| active.client_id == client_id)
+        {
+            self.mcp.active = None;
+            changed = true;
+        }
+        if let Some(pending) = self.mcp.pending.take() {
+            if pending.client_id == client_id {
+                let _ = pending.reply.send(IpcResponse::err(
+                    pending.request_id,
+                    "control_denied",
+                    "MCP client disconnected",
+                ));
+                changed = true;
+            } else {
+                self.mcp.pending = Some(pending);
+            }
+        }
+        if changed {
+            self.ui_dirty = true;
+        }
+    }
+
+    /// Handle one MCP IPC request on the UI thread and send its complete
+    /// [`IpcResponse`] through `reply` immediately or after user consent.
+    pub fn handle_mcp_request_with_reply(
+        &mut self,
+        request: IpcRequest,
+        reply: mpsc::Sender<IpcResponse>,
+    ) {
+        if !self.verify_mcp_endpoint_token(&request.token) {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "unauthorized",
+                "invalid MCP endpoint token",
+            ));
+            return;
+        }
+        if !self.mcp_enabled() {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "mcp_disabled",
+                "MCP is disabled in Settings → AI / MCP",
+            ));
+            return;
+        }
+        match request.method.as_str() {
+            METHOD_REQUEST_CONTROL => self.mcp_request_control_async(request, reply),
+            METHOD_CONNECT_SAVED => self.mcp_connect_saved_async(request, reply),
+            METHOD_DUPLICATE_SESSION => self.mcp_duplicate_async(request, reply),
+            _ => {
+                let response = self.handle_mcp_ipc(request);
+                let _ = reply.send(response);
+            }
+        }
+    }
+
+    fn mcp_request_control_async(&mut self, request: IpcRequest, reply: mpsc::Sender<IpcResponse>) {
+        let now = Instant::now();
+        let tab_id = request
+            .params
+            .get("tab_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if tab_id.is_empty() {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "invalid_arguments",
+                "tab_id is required for request_control",
+            ));
+            return;
+        }
+        if let Err(error) = self.mcp_validate_control_target(&tab_id) {
+            let _ = reply.send(IpcResponse::err_body(request.id, error));
+            return;
+        }
+        let conversation_id = mcp_conversation_id(&request.params, &request.client_id);
+        let agent_name =
+            mcp_parse_agent_name(request.params.get("agent_name").and_then(|v| v.as_str()));
+        let agent_icon =
+            mcp_parse_agent_icon(request.params.get("agent_icon").and_then(|v| v.as_str()));
+
+        // Single global active control: another client blocks without a dialog.
+        if self
+            .mcp
+            .active
+            .as_ref()
+            .is_some_and(|active| active.client_id != request.client_id)
+        {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "control_held",
+                "another client holds AI control",
+            ));
+            return;
+        }
+
+        // Same client+tab already active succeeds directly; an existing valid
+        // grant switches global active control without a dialog or auto-approve.
+        let same_active = self.mcp.active_for(&request.client_id, &tab_id);
+        let has_valid_grant = self.mcp.grant_valid(&conversation_id, &tab_id, now);
+        if same_active || has_valid_grant {
+            self.mcp.active = Some(McpActiveControl {
+                client_id: request.client_id.clone(),
+                conversation_id: conversation_id.clone(),
+                tab_id: tab_id.clone(),
+                agent_name: agent_name.clone(),
+                agent_icon: agent_icon.clone(),
+            });
+            self.set_status_kind(
+                "mcp-control-granted",
+                "AI control is active. Exit anytime from the status bar.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            self.ui_dirty = true;
+            let _ = reply.send(IpcResponse::ok(request.id, IpcResult::ControlGranted));
+            return;
+        }
+
+        if self.mcp.pending.is_some() {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "approval_pending",
+                "another MCP approval is already waiting for the user",
+            ));
+            return;
+        }
+
+        // Without a grant the target must be connected and unblocked.
+        if let Err(error) = self.mcp_require_connected_for_control(&tab_id) {
+            let _ = reply.send(IpcResponse::err_body(request.id, error));
+            return;
+        }
+
+        if self.mcp_auto_approve_control_enabled() {
+            self.mcp.upsert_grant(
+                &conversation_id,
+                &tab_id,
+                now + Duration::from_secs(u64::from(self.mcp_control_grant_minutes()) * 60),
+            );
+            self.mcp.active = Some(McpActiveControl {
+                client_id: request.client_id,
+                conversation_id,
+                tab_id,
+                agent_name,
+                agent_icon,
+            });
+            self.set_status_kind(
+                "mcp-control-granted",
+                "AI control is active. Exit anytime from the status bar.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            self.ui_dirty = true;
+            let _ = reply.send(IpcResponse::ok(request.id, IpcResult::ControlGranted));
+            return;
+        }
+
+        let target_title = self.tab_display_title(&tab_id);
+        let target_detail = self.mcp_connection_summary_for_tab(&tab_id);
+        let expires_at = now + Duration::from_secs(u64::from(self.mcp_consent_timeout_secs()));
+        self.mcp.pending = Some(McpPendingConsent {
+            action: McpPendingAction::Control,
+            request_id: request.id,
+            client_id: request.client_id,
+            conversation_id,
+            tab_id,
+            profile_id: String::new(),
+            agent_name,
+            agent_icon,
+            target_title,
+            target_detail,
+            kind: McpPendingAction::Control.kind().to_owned(),
+            expires_at,
+            reply,
+        });
+        // A consent dialog needs a visible window.
+        self.mcp.open_window_requested = true;
+        self.set_status_kind(
+            "mcp-consent-awaiting",
+            "Waiting for approval…".to_owned(),
+            String::new(),
+            String::new(),
+        );
+        self.ui_dirty = true;
+    }
+
+    fn mcp_connect_saved_async(&mut self, request: IpcRequest, reply: mpsc::Sender<IpcResponse>) {
+        let now = Instant::now();
+        let profile_id = request
+            .params
+            .get("profile_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if profile_id.is_empty() {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "invalid_arguments",
+                "profile_id is required for connect_saved",
+            ));
+            return;
+        }
+        let Some(profile) = self.config_document.find_session(&profile_id).cloned() else {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "not_found",
+                format!("saved session `{profile_id}` was not found"),
+            ));
+            return;
+        };
+        if self.mcp.pending.is_some() {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "approval_pending",
+                "another MCP approval is already waiting for the user",
+            ));
+            return;
+        }
+        if self
+            .mcp
+            .active
+            .as_ref()
+            .is_some_and(|active| active.client_id != request.client_id)
+        {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "control_held",
+                "another client holds AI control",
+            ));
+            return;
+        }
+        let conversation_id = mcp_conversation_id(&request.params, &request.client_id);
+        let agent_name =
+            mcp_parse_agent_name(request.params.get("agent_name").and_then(|v| v.as_str()));
+        let agent_icon =
+            mcp_parse_agent_icon(request.params.get("agent_icon").and_then(|v| v.as_str()));
+        let (host, port, username) = session_endpoint_parts(&profile);
+        let target_title = profile.name.clone();
+        let target_detail = if username.is_empty() {
+            format!("{host}:{port}")
+        } else {
+            format!("{username}@{host}:{port}")
+        };
+
+        if self.mcp_auto_approve_control_enabled() {
+            let response = self.mcp_run_connect_saved(
+                request.id,
+                &profile_id,
+                &request.client_id,
+                &conversation_id,
+                &agent_name,
+                &agent_icon,
+                now,
+            );
+            let _ = reply.send(response);
+            return;
+        }
+
+        let expires_at = now + Duration::from_secs(u64::from(self.mcp_consent_timeout_secs()));
+        self.mcp.pending = Some(McpPendingConsent {
+            action: McpPendingAction::Create,
+            request_id: request.id,
+            client_id: request.client_id,
+            conversation_id,
+            tab_id: String::new(),
+            profile_id,
+            agent_name,
+            agent_icon,
+            target_title,
+            target_detail,
+            kind: McpPendingAction::Create.kind().to_owned(),
+            expires_at,
+            reply,
+        });
+        self.mcp.open_window_requested = true;
+        self.set_status_kind(
+            "mcp-consent-awaiting",
+            "Waiting for approval…".to_owned(),
+            String::new(),
+            String::new(),
+        );
+        self.ui_dirty = true;
+    }
+
+    fn mcp_duplicate_async(&mut self, request: IpcRequest, reply: mpsc::Sender<IpcResponse>) {
+        let now = Instant::now();
+        let tab_id = request
+            .params
+            .get("tab_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if tab_id.is_empty() {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "invalid_arguments",
+                "tab_id is required for duplicate_session",
+            ));
+            return;
+        }
+        if let Err(error) = self.mcp_validate_control_target(&tab_id) {
+            let _ = reply.send(IpcResponse::err_body(request.id, error));
+            return;
+        }
+        if self.mcp.pending.is_some() {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "approval_pending",
+                "another MCP approval is already waiting for the user",
+            ));
+            return;
+        }
+        if self
+            .mcp
+            .active
+            .as_ref()
+            .is_some_and(|active| active.client_id != request.client_id)
+        {
+            let _ = reply.send(IpcResponse::err(
+                request.id,
+                "control_held",
+                "another client holds AI control",
+            ));
+            return;
+        }
+        let conversation_id = mcp_conversation_id(&request.params, &request.client_id);
+        let agent_name =
+            mcp_parse_agent_name(request.params.get("agent_name").and_then(|v| v.as_str()));
+        let agent_icon =
+            mcp_parse_agent_icon(request.params.get("agent_icon").and_then(|v| v.as_str()));
+        let target_title = self.tab_display_title(&tab_id);
+        let target_detail = self.mcp_connection_summary_for_tab(&tab_id);
+
+        if self.mcp_auto_approve_control_enabled() {
+            let response = self.mcp_run_duplicate(
+                request.id,
+                &tab_id,
+                &request.client_id,
+                &conversation_id,
+                &agent_name,
+                &agent_icon,
+                now,
+            );
+            let _ = reply.send(response);
+            return;
+        }
+
+        let expires_at = now + Duration::from_secs(u64::from(self.mcp_consent_timeout_secs()));
+        self.mcp.pending = Some(McpPendingConsent {
+            action: McpPendingAction::Duplicate,
+            request_id: request.id,
+            client_id: request.client_id,
+            conversation_id,
+            tab_id,
+            profile_id: String::new(),
+            agent_name,
+            agent_icon,
+            target_title,
+            target_detail,
+            kind: McpPendingAction::Duplicate.kind().to_owned(),
+            expires_at,
+            reply,
+        });
+        self.mcp.open_window_requested = true;
+        self.set_status_kind(
+            "mcp-consent-awaiting",
+            "Waiting for approval…".to_owned(),
+            String::new(),
+            String::new(),
+        );
+        self.ui_dirty = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_run_connect_saved(
+        &mut self,
+        request_id: u64,
+        profile_id: &str,
+        client_id: &str,
+        conversation_id: &str,
+        agent_name: &str,
+        agent_icon: &str,
+        now: Instant,
+    ) -> IpcResponse {
+        let before: Vec<String> = self.tabs.iter().map(|tab| tab.tab_id.clone()).collect();
+        self.mcp.open_window_requested = true;
+        // Global routing rule: reuse a reusable focused tab, otherwise open a
+        // fresh page; a live connection is never replaced.
+        match self.open_saved_session(profile_id) {
+            Ok(_) => {
+                let Some(tab_id) = self
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.tab_id.clone())
+                    .find(|id| !before.contains(id))
+                    .or_else(|| self.active_tab_id.clone())
+                else {
+                    return IpcResponse::err(
+                        request_id,
+                        "connect_failed",
+                        "opened session did not produce a tab",
+                    );
+                };
+                // D34 / tab-bar 原型：MCP 打开的工作区标签带 AI 标志。
+                self.mark_tab_ai_origin(&tab_id);
+                self.mcp.upsert_grant(
+                    conversation_id,
+                    &tab_id,
+                    now + Duration::from_secs(u64::from(self.mcp_control_grant_minutes()) * 60),
+                );
+                self.mcp.active = Some(McpActiveControl {
+                    client_id: client_id.to_owned(),
+                    conversation_id: conversation_id.to_owned(),
+                    tab_id: tab_id.clone(),
+                    agent_name: agent_name.to_owned(),
+                    agent_icon: agent_icon.to_owned(),
+                });
+                self.set_status_kind(
+                    "mcp-control-granted",
+                    "AI control is active. Exit anytime from the status bar.".to_owned(),
+                    String::new(),
+                    String::new(),
+                );
+                self.ui_dirty = true;
+                let info = self.mcp_connected_info_for_tab(&tab_id);
+                IpcResponse::ok(
+                    request_id,
+                    IpcResult::TabOpened {
+                        tab_id,
+                        session_id: info.as_ref().map(|s| s.session_id.clone()),
+                        state: info
+                            .as_ref()
+                            .map(|s| s.state.clone())
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        blocker: info
+                            .as_ref()
+                            .map(|s| s.blocker.clone())
+                            .unwrap_or_else(|| "none".to_owned()),
+                    },
+                )
+            }
+            Err(error) => IpcResponse::err(request_id, "connect_failed", error.to_string()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_run_duplicate(
+        &mut self,
+        request_id: u64,
+        source_tab_id: &str,
+        client_id: &str,
+        conversation_id: &str,
+        agent_name: &str,
+        agent_icon: &str,
+        now: Instant,
+    ) -> IpcResponse {
+        let before: Vec<String> = self.tabs.iter().map(|tab| tab.tab_id.clone()).collect();
+        self.mcp.open_window_requested = true;
+        match self.duplicate_tab(source_tab_id) {
+            Ok(_) => {
+                let Some(new_tab) = self
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.tab_id.clone())
+                    .find(|id| !before.contains(id))
+                else {
+                    return IpcResponse::err(
+                        request_id,
+                        "duplicate_failed",
+                        "duplicated tab was not created",
+                    );
+                };
+                self.mark_tab_ai_origin(&new_tab);
+                self.mcp.upsert_grant(
+                    conversation_id,
+                    &new_tab,
+                    now + Duration::from_secs(u64::from(self.mcp_control_grant_minutes()) * 60),
+                );
+                self.mcp.active = Some(McpActiveControl {
+                    client_id: client_id.to_owned(),
+                    conversation_id: conversation_id.to_owned(),
+                    tab_id: new_tab.clone(),
+                    agent_name: agent_name.to_owned(),
+                    agent_icon: agent_icon.to_owned(),
+                });
+                self.set_status_kind(
+                    "mcp-control-granted",
+                    "AI control is active. Exit anytime from the status bar.".to_owned(),
+                    String::new(),
+                    String::new(),
+                );
+                self.ui_dirty = true;
+                let info = self.mcp_connected_info_for_tab(&new_tab);
+                IpcResponse::ok(
+                    request_id,
+                    IpcResult::TabOpened {
+                        tab_id: new_tab,
+                        session_id: info.as_ref().map(|s| s.session_id.clone()),
+                        state: info
+                            .as_ref()
+                            .map(|s| s.state.clone())
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        blocker: info
+                            .as_ref()
+                            .map(|s| s.blocker.clone())
+                            .unwrap_or_else(|| "none".to_owned()),
+                    },
+                )
+            }
+            Err(error) => IpcResponse::err(request_id, "duplicate_failed", error.to_string()),
+        }
+    }
+
+    /// Dispatch one IPC request on the UI thread.
     ///
-    /// `request_control` must use [`Self::mcp_begin_request_control`] from the
-    /// IPC worker instead — blocking here would freeze the consent dialog.
+    /// Online tools are handled synchronously; the async consent methods
+    /// (`request_control` / `connect_saved` / `duplicate_session`) must go
+    /// through [`Self::handle_mcp_request_with_reply`] and never block here.
     pub fn handle_mcp_ipc(&mut self, request: IpcRequest) -> IpcResponse {
         if !self.verify_mcp_endpoint_token(&request.token) {
             return IpcResponse::err(request.id, "unauthorized", "invalid MCP endpoint token");
@@ -578,23 +1414,25 @@ impl AppRuntime {
                 "internal",
                 "request_control must use the async consent path",
             ),
-            METHOD_RELEASE_CONTROL => {
-                if let Err(error) = self.mcp_require_control(&request.client_id) {
-                    return IpcResponse::err(request.id, error.code, error.message);
-                }
-                self.mcp.phase = McpControlPhase::Idle;
-                self.ui_dirty = true;
-                IpcResponse::ok(request.id, IpcResult::Ok)
-            }
+            METHOD_RELEASE_CONTROL => self.mcp_release_control_ipc(request),
             METHOD_SESSION_INPUT => self.mcp_session_input_ipc(request),
             METHOD_SESSION_OUTPUT => self.mcp_session_output_ipc(request),
             METHOD_SESSION_STATUS => self.mcp_session_status_ipc(request),
             METHOD_SESSION_SCROLL => self.mcp_session_scroll_ipc(request),
             METHOD_SESSION_SCREENSHOT => self.mcp_session_screenshot_ipc(request),
             METHOD_SESSION_SEND_KEY => self.mcp_session_send_key_ipc(request),
-            METHOD_CONNECT_SAVED => self.mcp_connect_saved_ipc(request),
+            METHOD_CONNECT_SAVED => IpcResponse::err(
+                request.id,
+                "internal",
+                "connect_saved must use the async create authorization path",
+            ),
             METHOD_DISCONNECT_SESSION => self.mcp_disconnect_ipc(request),
-            METHOD_DUPLICATE_SESSION => self.mcp_duplicate_ipc(request),
+            METHOD_DUPLICATE_SESSION => IpcResponse::err(
+                request.id,
+                "internal",
+                "duplicate_session must use the async create authorization path",
+            ),
+            METHOD_RECONNECT_SESSION => self.mcp_reconnect_ipc(request),
             METHOD_SFTP_UPLOAD => self.mcp_sftp_upload_ipc(request),
             METHOD_SFTP_DOWNLOAD => self.mcp_sftp_download_ipc(request),
             other => IpcResponse::err(
@@ -611,25 +1449,333 @@ impl AppRuntime {
             .is_some_and(|expected| expected == token)
     }
 
-    fn mcp_require_control(&self, client_id: &str) -> Result<(), IpcErrorBody> {
-        match &self.mcp.phase {
-            McpControlPhase::Controlling {
-                client_id: holding, ..
-            } if holding == client_id => Ok(()),
-            McpControlPhase::Controlling { .. } => Err(IpcErrorBody {
+    fn mcp_release_control_ipc(&mut self, request: IpcRequest) -> IpcResponse {
+        let tab_id = request
+            .params
+            .get("tab_id")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|tab_id| !tab_id.is_empty())
+            .map(str::to_owned);
+        let Some((active_client, active_tab)) = self
+            .mcp
+            .active
+            .as_ref()
+            .map(|active| (active.client_id.clone(), active.tab_id.clone()))
+        else {
+            return IpcResponse::err(
+                request.id,
+                "control_required",
+                "call request_control with a tab_id first",
+            );
+        };
+        if active_client != request.client_id {
+            return IpcResponse::err(
+                request.id,
+                "control_held",
+                "another client holds AI control",
+            );
+        }
+        if let Some(tab_id) = tab_id
+            .as_deref()
+            .filter(|tab_id| active_tab.as_str() != *tab_id)
+        {
+            return IpcResponse::err(
+                request.id,
+                "control_required",
+                format!(
+                    "call request_control(tab_id = \"{tab_id}\") first; the client is controlling `{active_tab}`"
+                ),
+            );
+        }
+        // Release only clears the active control; grants stay until their TTL
+        // so the same conversation can request_control again without a dialog.
+        self.mcp.active = None;
+        self.ui_dirty = true;
+        IpcResponse::ok(request.id, IpcResult::Ok)
+    }
+
+    /// Whether `tab_id` exists as a terminal tab.
+    fn mcp_tab_exists_terminal(&self, tab_id: &str) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.tab_id == tab_id && matches!(tab.kind, tabs::TabKind::Terminal { .. }))
+    }
+
+    fn mcp_validate_control_target(&self, tab_id: &str) -> Result<(), IpcErrorBody> {
+        if tab_id.is_empty() {
+            return Err(IpcErrorBody {
+                code: "invalid_arguments".into(),
+                message: "tab_id is required".into(),
+                state: None,
+                blocker: None,
+                tab_id: None,
+            });
+        }
+        if !self.mcp_tab_exists_terminal(tab_id) {
+            return Err(IpcErrorBody {
+                code: "not_found".into(),
+                message: format!("terminal tab `{tab_id}` was not found"),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        }
+        self.mcp_allow_control_tab(tab_id)
+    }
+
+    fn mcp_require_connected_for_control(&self, tab_id: &str) -> Result<(), IpcErrorBody> {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.tab_id == tab_id) else {
+            return Err(IpcErrorBody {
+                code: "not_found".into(),
+                message: format!("terminal tab `{tab_id}` was not found"),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        };
+        let Some(session_id) = tab.session_id() else {
+            return Err(IpcErrorBody {
+                code: "not_found".into(),
+                message: format!("terminal tab `{tab_id}` has no runtime session"),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        };
+        let Some(session) = self.sessions.get(session_id) else {
+            return Err(IpcErrorBody {
+                code: "not_found".into(),
+                message: "runtime session is missing".into(),
+                state: None,
+                blocker: None,
+                tab_id: Some(tab_id.to_owned()),
+            });
+        };
+        let state = session_state_id(session.state).to_owned();
+        let blocker = self.mcp_blocker_for_session(session_id, session.state);
+        if session.state != SessionState::Connected || blocker != "none" {
+            return Err(IpcErrorBody {
+                code: "not_connected".into(),
+                message: format!(
+                    "tab `{tab_id}` is not connected (state={state}, blocker={blocker}); wait for the connection to complete before requesting AI control"
+                ),
+                state: Some(state),
+                blocker: Some(blocker),
+                tab_id: Some(tab_id.to_owned()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Host-authoritative per-tab control check: the client must be the active
+    /// controller and the active tab must equal `tab_id`.
+    fn mcp_require_control_for_tab(
+        &self,
+        client_id: &str,
+        tab_id: &str,
+    ) -> Result<(), IpcErrorBody> {
+        match &self.mcp.active {
+            Some(active) if active.client_id != client_id => Err(IpcErrorBody {
                 code: "control_held".into(),
                 message: "another client holds AI control".into(),
                 state: None,
                 blocker: None,
-                tab_id: None,
+                tab_id: Some(tab_id.to_owned()),
             }),
+            Some(active) if active.tab_id == tab_id => Ok(()),
             _ => Err(IpcErrorBody {
                 code: "control_required".into(),
-                message: "call request_control and wait for user approval first".into(),
+                message: format!(
+                    "call request_control(tab_id = \"{tab_id}\") and wait for user approval first"
+                ),
                 state: None,
                 blocker: None,
-                tab_id: None,
+                tab_id: Some(tab_id.to_owned()),
             }),
+        }
+    }
+
+    fn mcp_connection_summary_for_tab(&self, tab_id: &str) -> String {
+        let Some(session_key) = self.mcp_terminal_session_key(tab_id) else {
+            return String::new();
+        };
+        let Some(session) = self.sessions.get(&session_key) else {
+            return String::new();
+        };
+        let host = session.ssh_config.host.as_str();
+        let port = session.ssh_config.port;
+        let username = session.ssh_config.username();
+        if username.is_empty() {
+            format!("{host}:{port}")
+        } else {
+            format!("{username}@{host}:{port}")
+        }
+    }
+
+    /// Periodically clean expired grants, closed-tab control/grants, missing
+    /// pending targets and expired consent deadlines.
+    pub fn mcp_tick(&mut self, now: Instant) -> bool {
+        self.mcp_tick_at(now)
+    }
+
+    /// Injectable-clock body of [`Self::mcp_tick`].
+    pub fn mcp_tick_at(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        let existing_tabs: HashSet<String> =
+            self.tabs.iter().map(|tab| tab.tab_id.clone()).collect();
+
+        // Grants expire after the configured TTL and die with their tab.
+        let before_grants = self.mcp.grants.len();
+        self.mcp
+            .grants
+            .retain(|grant| grant.expires_at > now && existing_tabs.contains(&grant.tab_id));
+        if self.mcp.grants.len() != before_grants {
+            changed = true;
+        }
+
+        // An active control whose tab was closed/deleted must not leave a
+        // permanent control_held; disconnected-but-existing tabs keep control.
+        let active_tab_missing = self
+            .mcp
+            .active
+            .as_ref()
+            .is_some_and(|active| !existing_tabs.contains(&active.tab_id));
+        if active_tab_missing {
+            self.mcp.active = None;
+            changed = true;
+        }
+
+        // Pending consent: missing target tab rejects; deadline resolves it.
+        if let Some(pending) = self.mcp.pending.take() {
+            let target_missing = matches!(
+                pending.action,
+                McpPendingAction::Control | McpPendingAction::Duplicate
+            ) && !existing_tabs.contains(&pending.tab_id);
+            if target_missing {
+                let tab_id = pending.tab_id.clone();
+                let _ = pending.reply.send(IpcResponse::err_body(
+                    pending.request_id,
+                    IpcErrorBody {
+                        code: "not_found".into(),
+                        message: format!("terminal tab `{tab_id}` was not found"),
+                        state: None,
+                        blocker: None,
+                        tab_id: Some(tab_id),
+                    },
+                ));
+                self.set_status_kind(
+                    "mcp-control-denied",
+                    "AI control request was denied.".to_owned(),
+                    String::new(),
+                    String::new(),
+                );
+                changed = true;
+            } else if now >= pending.expires_at && self.mcp_consent_timeout_allow() {
+                // Treat timeout as Accept but never persist auto-approve.
+                self.mcp_accept_pending(now, pending, false);
+                changed = true;
+            } else if now >= pending.expires_at {
+                self.mcp_reject_pending(pending, "AI control request timed out");
+                changed = true;
+            } else {
+                self.mcp.pending = Some(pending);
+            }
+        }
+
+        if changed {
+            self.ui_dirty = true;
+        }
+        changed
+    }
+
+    fn mcp_reconnect_ipc(&mut self, request: IpcRequest) -> IpcResponse {
+        let tab_id = request
+            .params
+            .get("tab_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if tab_id.is_empty() {
+            return IpcResponse::err(
+                request.id,
+                "invalid_arguments",
+                "tab_id is required for reconnect_session",
+            );
+        }
+        if let Err(error) = self.mcp_require_control_for_tab(&request.client_id, &tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
+        let before: Vec<String> = self.tabs.iter().map(|tab| tab.tab_id.clone()).collect();
+        self.mcp.open_window_requested = true;
+        match self.reconnect_tab_session(&tab_id) {
+            Ok(_) => {
+                if matches!(
+                    self.status_kind.as_str(),
+                    "session-reconnect-unavailable"
+                        | "session-reconnect-target-missing"
+                        | "session-reconnect-target-invalid"
+                        | "local-terminal-start-failed"
+                ) {
+                    let message = if self.status_text.is_empty() {
+                        format!("could not reconnect tab `{tab_id}`")
+                    } else {
+                        self.status_text.clone()
+                    };
+                    return IpcResponse::err(request.id, "reconnect_failed", message);
+                }
+                let new_tab = self
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.tab_id.clone())
+                    .find(|id| !before.contains(id));
+                let result_tab = new_tab.unwrap_or_else(|| tab_id.clone());
+                if result_tab != tab_id {
+                    self.mark_tab_ai_origin(&result_tab);
+                    // Follow the connection into the newly opened tab: move the
+                    // active control and carry its grant to the new tab.
+                    let now = Instant::now();
+                    let expires_at =
+                        now + Duration::from_secs(u64::from(self.mcp_control_grant_minutes()) * 60);
+                    let active_matches_source = self
+                        .mcp
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.tab_id == tab_id);
+                    if active_matches_source {
+                        let conversation_id = self
+                            .mcp
+                            .active
+                            .as_ref()
+                            .map(|active| active.conversation_id.clone())
+                            .unwrap_or_default();
+                        self.mcp.remove_grant(&conversation_id, &tab_id);
+                        self.mcp
+                            .upsert_grant(&conversation_id, &result_tab, expires_at);
+                        if let Some(active) = self.mcp.active.as_mut() {
+                            active.tab_id = result_tab.clone();
+                        }
+                    }
+                }
+                let info = self.mcp_connected_info_for_tab(&result_tab);
+                IpcResponse::ok(
+                    request.id,
+                    IpcResult::TabOpened {
+                        tab_id: result_tab,
+                        session_id: info.as_ref().map(|s| s.session_id.clone()),
+                        state: info
+                            .as_ref()
+                            .map(|s| s.state.clone())
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        blocker: info
+                            .as_ref()
+                            .map(|s| s.blocker.clone())
+                            .unwrap_or_else(|| "none".to_owned()),
+                    },
+                )
+            }
+            Err(error) => IpcResponse::err(request.id, "reconnect_failed", error.to_string()),
         }
     }
 
@@ -950,15 +2096,16 @@ impl AppRuntime {
     }
 
     fn mcp_session_scroll_ipc(&mut self, request: IpcRequest) -> IpcResponse {
-        if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
-        }
         let tab_id = request
             .params
             .get("tab_id")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
+            .trim()
             .to_owned();
+        if let Err(error) = self.mcp_require_control_for_tab(&request.client_id, &tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
         if !self.mcp_allow_view_tab(&tab_id) {
             return IpcResponse::err(
                 request.id,
@@ -1023,15 +2170,16 @@ impl AppRuntime {
     }
 
     fn mcp_session_screenshot_ipc(&mut self, request: IpcRequest) -> IpcResponse {
-        if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
-        }
         let tab_id = request
             .params
             .get("tab_id")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
+            .trim()
             .to_owned();
+        if let Err(error) = self.mcp_require_control_for_tab(&request.client_id, &tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
         if !self.mcp_allow_view_tab(&tab_id) {
             return IpcResponse::err(
                 request.id,
@@ -1146,18 +2294,20 @@ impl AppRuntime {
     }
 
     fn mcp_session_input_ipc(&mut self, request: IpcRequest) -> IpcResponse {
-        if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err_body(request.id, error);
-        }
         let tab_id = request
             .params
             .get("tab_id")
             .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if let Err(error) = self.mcp_allow_control_tab(tab_id) {
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if let Err(error) = self.mcp_require_control_for_tab(&request.client_id, &tab_id) {
             return IpcResponse::err_body(request.id, error);
         }
-        if let Err(error) = self.mcp_require_connected_terminal(tab_id) {
+        if let Err(error) = self.mcp_allow_control_tab(&tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
+        if let Err(error) = self.mcp_require_connected_terminal(&tab_id) {
             return IpcResponse::err_body(request.id, error);
         }
         if request.params.get("append_newline").is_some() {
@@ -1175,22 +2325,24 @@ impl AppRuntime {
         if let Err((code, message)) = mcp_validate_typed_text(text) {
             return IpcResponse::err(request.id, code, message);
         }
-        match self.mcp_send_terminal_input(tab_id, text) {
+        match self.mcp_send_terminal_input(&tab_id, text) {
             Ok(()) => IpcResponse::ok(request.id, IpcResult::Ok),
             Err(error) => IpcResponse::err(request.id, "input_failed", error.to_string()),
         }
     }
 
     fn mcp_session_output_ipc(&mut self, request: IpcRequest) -> IpcResponse {
-        if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
-        }
         let tab_id = request
             .params
             .get("tab_id")
             .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if !self.mcp_allow_view_tab(tab_id) {
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if let Err(error) = self.mcp_require_control_for_tab(&request.client_id, &tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
+        if !self.mcp_allow_view_tab(&tab_id) {
             return IpcResponse::err(
                 request.id,
                 "user_connection_denied",
@@ -1214,7 +2366,7 @@ impl AppRuntime {
             .get("n")
             .and_then(|v| v.as_u64())
             .map(|v| v as usize);
-        match self.mcp_read_terminal_output(tab_id, mode, n) {
+        match self.mcp_read_terminal_output(&tab_id, mode, n) {
             Ok(text) => IpcResponse::ok(
                 request.id,
                 IpcResult::SessionOutput {
@@ -1227,18 +2379,20 @@ impl AppRuntime {
     }
 
     fn mcp_session_send_key_ipc(&mut self, request: IpcRequest) -> IpcResponse {
-        if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err_body(request.id, error);
-        }
         let tab_id = request
             .params
             .get("tab_id")
             .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if let Err(error) = self.mcp_allow_control_tab(tab_id) {
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if let Err(error) = self.mcp_require_control_for_tab(&request.client_id, &tab_id) {
             return IpcResponse::err_body(request.id, error);
         }
-        if let Err(error) = self.mcp_require_connected_terminal(tab_id) {
+        if let Err(error) = self.mcp_allow_control_tab(&tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
+        if let Err(error) = self.mcp_require_connected_terminal(&tab_id) {
             return IpcResponse::err_body(request.id, error);
         }
         let key = request
@@ -1246,82 +2400,48 @@ impl AppRuntime {
             .get("key")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        match self.mcp_send_terminal_key(tab_id, key) {
+        match self.mcp_send_terminal_key(&tab_id, key) {
             Ok(()) => IpcResponse::ok(request.id, IpcResult::Ok),
             Err(error) => IpcResponse::err(request.id, "key_failed", error.to_string()),
         }
     }
 
-    fn mcp_connect_saved_ipc(&mut self, request: IpcRequest) -> IpcResponse {
-        if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
-        }
-        let profile_id = request
-            .params
-            .get("profile_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let before: Vec<_> = self.tabs.iter().map(|t| t.tab_id.clone()).collect();
-        // Global routing rule: reuse a reusable focused tab, otherwise open a
-        // fresh page; a live connection is never replaced.
-        match self.open_saved_session(profile_id) {
-            Ok(_) => {
-                let tab_id = self
-                    .tabs
-                    .iter()
-                    .map(|t| t.tab_id.clone())
-                    .find(|id| !before.contains(id))
-                    .or_else(|| self.active_tab_id.clone())
-                    .unwrap_or_default();
-                // D34 / tab-bar 原型：MCP 打开的工作区标签带 AI 标志。
-                self.mark_tab_ai_origin(&tab_id);
-                let info = self.mcp_connected_info_for_tab(&tab_id);
-                let session_id = info.as_ref().map(|s| s.session_id.clone());
-                let state = info
-                    .as_ref()
-                    .map(|s| s.state.clone())
-                    .unwrap_or_else(|| "unknown".to_owned());
-                let blocker = info
-                    .as_ref()
-                    .map(|s| s.blocker.clone())
-                    .unwrap_or_else(|| "none".to_owned());
-                IpcResponse::ok(
-                    request.id,
-                    IpcResult::TabOpened {
-                        tab_id,
-                        session_id,
-                        state,
-                        blocker,
-                    },
-                )
-            }
-            Err(error) => IpcResponse::err(request.id, "connect_failed", error.to_string()),
-        }
-    }
-
     fn mcp_disconnect_ipc(&mut self, request: IpcRequest) -> IpcResponse {
-        if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
-        }
         let tab_id = request
             .params
             .get("tab_id")
             .and_then(|v| v.as_str())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if let Err(error) = self.mcp_require_control_for_tab(&request.client_id, &tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
         let close_tab = request
             .params
             .get("close_tab")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        if let Err(error) = self.mcp_allow_control_tab(tab_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
+        if let Err(error) = self.mcp_allow_control_tab(&tab_id) {
+            return IpcResponse::err_body(request.id, error);
         }
-        let closed_window = self.window_of_tab(tab_id);
-        match self.disconnect_tab_session(tab_id) {
+        let closed_window = self.window_of_tab(&tab_id);
+        match self.disconnect_tab_session(&tab_id) {
             Ok(_) => {
                 if close_tab {
-                    self.close_tab_immediate(tab_id);
+                    self.close_tab_immediate(&tab_id);
                     self.reopen_new_tab_if_window_emptied(closed_window);
+                    // The closed tab's control and grants must not linger.
+                    self.mcp.remove_grants_for_tab(&tab_id);
+                    if self
+                        .mcp
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.tab_id == tab_id)
+                    {
+                        self.mcp.active = None;
+                    }
+                    self.ui_dirty = true;
                 }
                 IpcResponse::ok(request.id, IpcResult::Ok)
             }
@@ -1329,54 +2449,7 @@ impl AppRuntime {
         }
     }
 
-    fn mcp_duplicate_ipc(&mut self, request: IpcRequest) -> IpcResponse {
-        if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
-        }
-        let tab_id = request
-            .params
-            .get("tab_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if let Err(error) = self.mcp_allow_control_tab(tab_id) {
-            return IpcResponse::err(request.id, error.code, error.message);
-        }
-        let before: Vec<_> = self.tabs.iter().map(|t| t.tab_id.clone()).collect();
-        match self.duplicate_tab(tab_id) {
-            Ok(_) => {
-                let new_tab = self
-                    .tabs
-                    .iter()
-                    .map(|t| t.tab_id.clone())
-                    .find(|id| !before.contains(id))
-                    .or_else(|| self.active_tab_id.clone())
-                    .unwrap_or_default();
-                self.mark_tab_ai_origin(&new_tab);
-                let info = self.mcp_connected_info_for_tab(&new_tab);
-                IpcResponse::ok(
-                    request.id,
-                    IpcResult::TabOpened {
-                        tab_id: new_tab,
-                        session_id: info.as_ref().map(|s| s.session_id.clone()),
-                        state: info
-                            .as_ref()
-                            .map(|s| s.state.clone())
-                            .unwrap_or_else(|| "unknown".to_owned()),
-                        blocker: info
-                            .as_ref()
-                            .map(|s| s.blocker.clone())
-                            .unwrap_or_else(|| "none".to_owned()),
-                    },
-                )
-            }
-            Err(error) => IpcResponse::err(request.id, "duplicate_failed", error.to_string()),
-        }
-    }
-
     fn mcp_sftp_upload_ipc(&mut self, request: IpcRequest) -> IpcResponse {
-        if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err_body(request.id, error);
-        }
         let params = &request.params;
         let tab_id = params
             .get("tab_id")
@@ -1384,6 +2457,9 @@ impl AppRuntime {
             .unwrap_or_default()
             .trim()
             .to_owned();
+        if let Err(error) = self.mcp_require_control_for_tab(&request.client_id, &tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
         if let Err(error) = self.mcp_allow_control_tab(&tab_id) {
             return IpcResponse::err_body(request.id, error);
         }
@@ -1486,9 +2562,6 @@ impl AppRuntime {
     }
 
     fn mcp_sftp_download_ipc(&mut self, request: IpcRequest) -> IpcResponse {
-        if let Err(error) = self.mcp_require_control(&request.client_id) {
-            return IpcResponse::err_body(request.id, error);
-        }
         let params = &request.params;
         let tab_id = params
             .get("tab_id")
@@ -1496,6 +2569,9 @@ impl AppRuntime {
             .unwrap_or_default()
             .trim()
             .to_owned();
+        if let Err(error) = self.mcp_require_control_for_tab(&request.client_id, &tab_id) {
+            return IpcResponse::err_body(request.id, error);
+        }
         if let Err(error) = self.mcp_allow_control_tab(&tab_id) {
             return IpcResponse::err_body(request.id, error);
         }
@@ -2020,20 +3096,102 @@ fn folder_name_by_id(folder: &yshell_config::FolderProfile, id: &str) -> Option<
         .find_map(|child| folder_name_by_id(child, id))
 }
 
+/// Conversation id = trimmed `params.conversation_id` when non-empty, otherwise
+/// the client id. Control characters are stripped and the result is capped at
+/// 128 characters; an empty fallback becomes `"client"`.
+fn mcp_conversation_id(params: &serde_json::Value, client_id: &str) -> String {
+    let raw = params
+        .get("conversation_id")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let provided = mcp_sanitize_conversation_id(raw);
+    if !provided.is_empty() {
+        return provided;
+    }
+    let fallback = mcp_sanitize_conversation_id(client_id);
+    if fallback.is_empty() {
+        "client".to_owned()
+    } else {
+        fallback
+    }
+}
+
+fn mcp_sanitize_conversation_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(128)
+        .collect();
+    cleaned.trim().to_owned()
+}
+
+/// Agent display name for the consent UI: trimmed, control characters removed,
+/// truncated to 80 characters.
+fn mcp_parse_agent_name(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return String::new();
+    };
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    cleaned
+        .trim()
+        .chars()
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Agent icon for the consent UI: either a small base64 data URI for an
+/// allowed image type (<= 24576 chars) or an inline icon name matching
+/// `[A-Za-z0-9_-]{1,32}`; anything else is dropped.
+fn mcp_parse_agent_icon(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return String::new();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 24576 {
+        return String::new();
+    }
+    const DATA_URI_PREFIXES: [&str; 4] = [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/webp;base64,",
+        "data:image/gif;base64,",
+    ];
+    if let Some(payload) = DATA_URI_PREFIXES
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix))
+    {
+        if !payload.is_empty()
+            && payload
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        {
+            return trimmed.to_owned();
+        }
+        return String::new();
+    }
+    if (1..=32).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return trimmed.to_owned();
+    }
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn mcp_runtime_with_control() -> (tempfile::TempDir, AppRuntime) {
+    fn mcp_runtime() -> (tempfile::TempDir, AppRuntime) {
         let dir = tempdir().expect("tempdir");
         let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
         runtime.mcp_endpoint_token = Some("secret".into());
         runtime.set_mcp_enabled(true).expect("enable");
-        runtime.set_mcp_auto_approve_control(true).expect("auto");
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-a".into(), tx);
-        rx.recv().expect("reply").expect("granted");
         runtime
             .set_mcp_view_user_connections(true)
             .expect("view user connections");
@@ -2041,6 +3199,71 @@ mod tests {
             .set_mcp_control_user_connections(true)
             .expect("control user connections");
         (dir, runtime)
+    }
+
+    fn add_connected_terminal(runtime: &mut AppRuntime, tab_id: &str) {
+        let session_key = format!("sess-{tab_id}");
+        let mut session = sftp_ssh_session();
+        session.state = SessionState::Connected;
+        runtime.sessions.insert(session_key.clone(), session);
+        runtime
+            .tabs
+            .push(tabs::TabEntry::terminal(tab_id.to_owned(), session_key));
+        runtime.mark_tab_ai_origin(tab_id);
+        runtime.active_tab_id = Some(tab_id.to_owned());
+    }
+
+    /// Seed an already-approved active control for one tab (bypasses consent UI
+    /// so tools can be tested against the per-tab authorization check).
+    fn seed_control(runtime: &mut AppRuntime, client_id: &str, tab_id: &str) {
+        let expires_at = Instant::now()
+            + Duration::from_secs(u64::from(runtime.mcp_control_grant_minutes()) * 60);
+        runtime.mcp.upsert_grant(client_id, tab_id, expires_at);
+        runtime.mcp.active = Some(McpActiveControl {
+            client_id: client_id.to_owned(),
+            conversation_id: client_id.to_owned(),
+            tab_id: tab_id.to_owned(),
+            agent_name: String::new(),
+            agent_icon: String::new(),
+        });
+    }
+
+    fn async_mcp_request(
+        runtime: &mut AppRuntime,
+        id: u64,
+        method: &str,
+        client_id: &str,
+        params: serde_json::Value,
+    ) -> mpsc::Receiver<IpcResponse> {
+        let (tx, rx) = mpsc::channel();
+        runtime.handle_mcp_request_with_reply(
+            IpcRequest {
+                id,
+                method: method.to_owned(),
+                params,
+                token: "secret".into(),
+                client_id: client_id.to_owned(),
+            },
+            tx,
+        );
+        rx
+    }
+
+    fn add_saved_profile(
+        runtime: &mut AppRuntime,
+        id: &str,
+        name: &str,
+    ) -> yshell_config::SessionProfile {
+        let mut root = yshell_config::FolderProfile::new(
+            crate::runtime::SAVED_SESSIONS_FOLDER_ID,
+            crate::runtime::SAVED_SESSIONS_FOLDER_NAME,
+        );
+        let mut profile = yshell_config::SessionProfile::new(id, name, "example.test");
+        profile.port = 2222;
+        profile.username = Some("ops".into());
+        root.sessions.push(profile.clone());
+        runtime.config_document.folders.push(root);
+        profile
     }
 
     fn sftp_ssh_session() -> SessionRuntime {
@@ -2060,24 +3283,54 @@ mod tests {
         let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
         runtime.mcp_endpoint_token = Some("secret".into());
         assert!(!runtime.mcp_enabled());
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-a".into(), tx);
-        let err = rx.recv().expect("reply").expect_err("denied");
-        assert!(err.contains("disabled"));
+        add_connected_terminal(&mut runtime, "tab-disabled");
+        let rx = async_mcp_request(
+            &mut runtime,
+            1,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-disabled" }),
+        );
+        let response = rx.recv().expect("reply");
+        let err = response.error.expect("denied");
+        assert_eq!(err.code, "mcp_disabled");
+        assert!(err.message.contains("disabled"));
+        assert!(!runtime.mcp.is_controlling());
+        assert!(runtime.mcp.grants.is_empty());
     }
 
     #[test]
     fn auto_approve_grants_control_without_dialog() {
-        let dir = tempdir().expect("tempdir");
-        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
-        runtime.mcp_endpoint_token = Some("secret".into());
-        runtime.set_mcp_enabled(true).expect("enable");
+        let (_dir, mut runtime) = mcp_runtime();
         runtime.set_mcp_auto_approve_control(true).expect("persist");
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-a".into(), tx);
-        rx.recv().expect("reply").expect("granted");
+        add_connected_terminal(&mut runtime, "tab-auto");
+        let rx = async_mcp_request(
+            &mut runtime,
+            2,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({
+                "tab_id": "tab-auto",
+                "conversation_id": "conv-auto",
+                "agent_name": "  Builder\u{0007}  ",
+                "agent_icon": " agent_icon-1 "
+            }),
+        );
+        let response = rx.recv().expect("reply");
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert!(matches!(response.result, Some(IpcResult::ControlGranted)));
         assert!(runtime.mcp.is_controlling());
         assert_eq!(runtime.mcp.controlling_client_id(), Some("client-a"));
+        assert!(runtime.mcp_controlling_for_tab("tab-auto"));
+        assert!(!runtime.mcp_controlling_for_tab("other-tab"));
+        assert_eq!(runtime.mcp_active_agent_name(), "Builder");
+        assert_eq!(runtime.mcp_active_agent_icon(), "agent_icon-1");
+        let active = runtime.mcp.active.as_ref().expect("active");
+        assert_eq!(active.conversation_id, "conv-auto");
+        assert_eq!(runtime.mcp.grants.len(), 1);
+        assert_eq!(runtime.mcp.grants[0].tab_id, "tab-auto");
+        assert_eq!(runtime.mcp.grants[0].conversation_id, "conv-auto");
+        assert!(!runtime.mcp.consent_visible());
     }
 
     #[test]
@@ -2130,84 +3383,154 @@ mod tests {
 
     #[test]
     fn exit_control_clears_lock() {
-        let dir = tempdir().expect("tempdir");
-        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
-        runtime.mcp_endpoint_token = Some("secret".into());
-        runtime.set_mcp_enabled(true).expect("enable");
+        let (_dir, mut runtime) = mcp_runtime();
         let _ = runtime.set_mcp_auto_approve_control(true);
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-a".into(), tx);
-        rx.recv().expect("reply").expect("granted");
+        add_connected_terminal(&mut runtime, "tab-exit");
+        let rx = async_mcp_request(
+            &mut runtime,
+            3,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-exit", "conversation_id": "conv-exit" }),
+        );
+        assert!(rx.recv().expect("reply").error.is_none());
+        assert!(runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp.grants.len(), 1);
+
+        // An unrelated (conversation, tab) grant must survive Exit.
+        runtime.mcp.upsert_grant(
+            "conv-other",
+            "tab-other",
+            Instant::now() + Duration::from_secs(600),
+        );
         assert!(runtime.mcp.is_controlling());
         runtime.exit_mcp_control();
         assert!(!runtime.mcp.is_controlling());
+        assert!(runtime
+            .mcp
+            .grants
+            .iter()
+            .all(|grant| grant.conversation_id != "conv-exit"));
+        assert!(runtime
+            .mcp
+            .grants
+            .iter()
+            .any(|grant| grant.conversation_id == "conv-other"));
     }
 
     #[test]
     fn request_control_waits_for_consent_and_accept_grants_it() {
-        let dir = tempdir().expect("tempdir");
-        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
-        runtime.mcp_endpoint_token = Some("secret".into());
-        runtime.set_mcp_enabled(true).expect("enable");
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-a".into(), tx);
+        let (_dir, mut runtime) = mcp_runtime();
+        add_connected_terminal(&mut runtime, "tab-consent");
+        std::mem::take(&mut runtime.mcp.open_window_requested);
+        let rx = async_mcp_request(
+            &mut runtime,
+            4,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({
+                "tab_id": "tab-consent",
+                "conversation_id": "conv-consent",
+                "agent_name": "Helper",
+                "agent_icon": "data:image/png;base64,AAAA"
+            }),
+        );
         // Without auto-approve the worker must stay blocked until the user
         // answers: the Host projects the pending dialog and no control lock.
         assert!(runtime.mcp.consent_visible());
         assert!(!runtime.mcp.is_controlling());
         assert_eq!(runtime.mcp.controlling_client_id(), Some("client-a"));
         assert_eq!(runtime.mcp_status_kind(), "awaiting-consent");
+        assert_eq!(runtime.mcp_control_state_label(), "awaiting_consent");
+        assert!(runtime.mcp.open_window_requested);
+        assert_eq!(runtime.mcp_pending_kind(), "control");
+        assert_eq!(runtime.mcp_pending_agent_name(), "Helper");
+        assert_eq!(
+            runtime.mcp_pending_agent_icon(),
+            "data:image/png;base64,AAAA"
+        );
+        // The consent card shows the tab's display title (the session's
+        // endpoint), not the internal tab id.
+        assert_eq!(runtime.mcp_pending_target_title(), "u@example.test:22");
+        assert!(!runtime.mcp_pending_target_detail().is_empty());
+        assert!(rx.try_recv().is_err(), "pending must wait for the user");
         let projection = runtime.projection();
         assert!(projection.mcp_consent_visible);
         assert!(!projection.mcp_controlling);
+        assert_eq!(projection.mcp_consent_agent_name, "Helper");
+        assert_eq!(projection.mcp_consent_kind, "control");
 
         runtime.resolve_mcp_consent(McpConsentDecision::Accept {
             dont_ask_again: false,
         });
-        rx.try_recv()
-            .expect("request_control reply is sent on consent")
-            .expect("control granted");
+        let response = rx
+            .try_recv()
+            .expect("request_control reply is sent on consent");
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert!(matches!(response.result, Some(IpcResult::ControlGranted)));
         assert!(!runtime.mcp.consent_visible());
         assert!(runtime.mcp.is_controlling());
+        assert!(runtime.mcp_controlling_for_tab("tab-consent"));
+        assert_eq!(runtime.mcp_pending_kind(), "");
+        assert_eq!(runtime.mcp_active_agent_name(), "Helper");
         assert_eq!(runtime.mcp_status_kind(), "controlling");
         assert_eq!(runtime.mcp_control_state_label(), "controlling");
         let projection = runtime.projection();
         assert!(!projection.mcp_consent_visible);
         assert!(projection.mcp_controlling);
+        assert_eq!(projection.mcp_controlling_agent_name, "Helper");
         // The default "Don't ask again" is unchecked, so the preference is not
         // silently persisted by granting once.
         assert!(!runtime.config_document.ui.mcp_auto_approve_control);
+        // Accept writes a grant for (conversation_id, tab_id).
+        assert!(runtime
+            .mcp
+            .grants
+            .iter()
+            .any(|grant| grant.conversation_id == "conv-consent" && grant.tab_id == "tab-consent"));
     }
 
     #[test]
     fn reject_consent_clears_lock_and_allows_a_new_request() {
-        let dir = tempdir().expect("tempdir");
-        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
-        runtime.mcp_endpoint_token = Some("secret".into());
-        runtime.set_mcp_enabled(true).expect("enable");
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-a".into(), tx);
+        let (_dir, mut runtime) = mcp_runtime();
+        add_connected_terminal(&mut runtime, "tab-reject");
+        let rx = async_mcp_request(
+            &mut runtime,
+            5,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-reject" }),
+        );
+        assert!(runtime.mcp.consent_visible());
         runtime.resolve_mcp_consent(McpConsentDecision::Reject);
-        let error = rx
+        let response = rx
             .try_recv()
-            .expect("request_control reply is sent on rejection")
-            .expect_err("rejected");
-        assert!(error.contains("denied"));
+            .expect("request_control reply is sent on rejection");
+        let error = response.error.expect("rejected");
+        assert_eq!(error.code, "control_denied");
         assert!(!runtime.mcp.consent_visible());
         assert!(!runtime.mcp.is_controlling());
+        assert!(runtime.mcp.grants.is_empty());
         assert_eq!(runtime.mcp_control_state_label(), "idle");
         let projection = runtime.projection();
         assert!(!projection.mcp_consent_visible);
         assert!(!projection.mcp_controlling);
 
         // A second request starts a fresh consent dialog (still safe default).
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-b".into(), tx);
+        let rx = async_mcp_request(
+            &mut runtime,
+            6,
+            METHOD_REQUEST_CONTROL,
+            "client-b",
+            serde_json::json!({ "tab_id": "tab-reject" }),
+        );
         assert!(runtime.mcp.consent_visible());
         runtime.resolve_mcp_consent(McpConsentDecision::Accept {
             dont_ask_again: true,
         });
-        rx.try_recv().expect("second reply").expect("granted");
+        let response = rx.try_recv().expect("second reply");
+        assert!(response.error.is_none());
+        assert!(matches!(response.result, Some(IpcResult::ControlGranted)));
         assert!(runtime.mcp.is_controlling());
         assert_eq!(runtime.mcp.controlling_client_id(), Some("client-b"));
         assert!(runtime.config_document.ui.mcp_auto_approve_control);
@@ -2217,12 +3540,15 @@ mod tests {
     fn dispatch_resolve_mcp_consent_reaches_host_state_machine() {
         use crate::host::runtime_dispatch::dispatch;
 
-        let dir = tempdir().expect("tempdir");
-        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
-        runtime.mcp_endpoint_token = Some("secret".into());
-        runtime.set_mcp_enabled(true).expect("enable");
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-a".into(), tx);
+        let (_dir, mut runtime) = mcp_runtime();
+        add_connected_terminal(&mut runtime, "tab-dispatch");
+        let rx = async_mcp_request(
+            &mut runtime,
+            7,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-dispatch" }),
+        );
 
         // Reject through the exact Host UiCall the GPUI dialog emits.
         let rejected = dispatch(
@@ -2233,12 +3559,20 @@ mod tests {
         .expect("reject dispatch");
         assert_eq!(rejected["mcp_consent_visible"], serde_json::json!(false));
         assert_eq!(rejected["mcp_controlling"], serde_json::json!(false));
-        rx.try_recv().expect("reply").expect_err("rejected");
+        assert_eq!(
+            rx.try_recv().expect("reply").error.expect("rejected").code,
+            "control_denied"
+        );
         assert!(!runtime.mcp.consent_visible());
 
         // Accept through the same call: Host projection flips to controlling.
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-b".into(), tx);
+        let rx = async_mcp_request(
+            &mut runtime,
+            8,
+            METHOD_REQUEST_CONTROL,
+            "client-b",
+            serde_json::json!({ "tab_id": "tab-dispatch" }),
+        );
         let accepted = dispatch(
             &mut runtime,
             "resolve_mcp_consent",
@@ -2247,27 +3581,524 @@ mod tests {
         .expect("accept dispatch");
         assert_eq!(accepted["mcp_consent_visible"], serde_json::json!(false));
         assert_eq!(accepted["mcp_controlling"], serde_json::json!(true));
-        rx.try_recv().expect("reply").expect("granted");
+        assert!(rx.try_recv().expect("reply").error.is_none());
         assert!(runtime.mcp.is_controlling());
     }
 
     #[test]
     fn stale_reject_does_not_drop_control_already_granted() {
-        let dir = tempdir().expect("tempdir");
-        let mut runtime = AppRuntime::new(dir.path().to_path_buf()).expect("runtime");
-        runtime.mcp_endpoint_token = Some("secret".into());
-        runtime.set_mcp_enabled(true).expect("enable");
+        let (_dir, mut runtime) = mcp_runtime();
         runtime.set_mcp_auto_approve_control(true).expect("auto");
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-a".into(), tx);
-        rx.try_recv().expect("reply").expect("granted");
+        add_connected_terminal(&mut runtime, "tab-stale");
+        let rx = async_mcp_request(
+            &mut runtime,
+            9,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-stale" }),
+        );
+        assert!(rx.try_recv().expect("reply").error.is_none());
         assert!(runtime.mcp.is_controlling());
         // A late/duplicate Reject (dialog already answered) must not release
-        // the active control lock; only AwaitingConsent can be rejected.
+        // the active control lock when there is no pending dialog.
         runtime.resolve_mcp_consent(McpConsentDecision::Reject);
         assert!(runtime.mcp.is_controlling());
+        assert!(runtime.mcp_controlling_for_tab("tab-stale"));
         assert_eq!(runtime.mcp_status_kind(), "controlling");
         assert_eq!(runtime.mcp.controlling_client_id(), Some("client-a"));
+    }
+
+    #[test]
+    fn release_keeps_grant_and_request_control_reuses_it_without_dialog() {
+        let (_dir, mut runtime) = mcp_runtime();
+        add_connected_terminal(&mut runtime, "tab-reuse");
+        // First request needs consent and is accepted.
+        let rx = async_mcp_request(
+            &mut runtime,
+            11,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-reuse", "conversation_id": "conv-reuse" }),
+        );
+        assert!(runtime.mcp.consent_visible());
+        runtime.resolve_mcp_consent(McpConsentDecision::Accept {
+            dont_ask_again: false,
+        });
+        assert!(rx.try_recv().expect("reply").error.is_none());
+        assert!(runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp.grants.len(), 1);
+
+        // release_control clears only the active control, keeping the grant.
+        let released = runtime.handle_mcp_ipc(IpcRequest {
+            id: 12,
+            method: METHOD_RELEASE_CONTROL.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-reuse" }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        assert!(released.error.is_none());
+        assert!(!runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp.grants.len(), 1);
+
+        // Disconnected/connecting tabs still reuse a valid grant without auto
+        // approve and without any consent dialog.
+        assert!(!runtime.mcp_auto_approve_control_enabled());
+        if let Some(session) = runtime.sessions.get_mut("sess-tab-reuse") {
+            session.state = SessionState::Disconnected;
+        }
+        let rx = async_mcp_request(
+            &mut runtime,
+            13,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({
+                "tab_id": "tab-reuse",
+                "conversation_id": "conv-reuse"
+            }),
+        );
+        let response = rx.try_recv().expect("grant reuse replies immediately");
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert!(matches!(response.result, Some(IpcResult::ControlGranted)));
+        assert!(!runtime.mcp.consent_visible());
+        assert!(runtime.mcp_controlling_for_tab("tab-reuse"));
+
+        // Another client is blocked with control_held while active.
+        let rx = async_mcp_request(
+            &mut runtime,
+            14,
+            METHOD_REQUEST_CONTROL,
+            "client-b",
+            serde_json::json!({ "tab_id": "tab-reuse", "conversation_id": "conv-b" }),
+        );
+        let error = rx.try_recv().expect("reply").error.expect("control held");
+        assert_eq!(error.code, "control_held");
+        assert!(!runtime.mcp.consent_visible());
+    }
+
+    #[test]
+    fn expired_grant_requires_a_new_consent_dialog() {
+        let (_dir, mut runtime) = mcp_runtime();
+        add_connected_terminal(&mut runtime, "tab-expired");
+        let rx = async_mcp_request(
+            &mut runtime,
+            15,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-expired", "conversation_id": "conv-exp" }),
+        );
+        runtime.resolve_mcp_consent(McpConsentDecision::Accept {
+            dont_ask_again: false,
+        });
+        assert!(rx.try_recv().expect("reply").error.is_none());
+        // Expire the remaining grant via the injectable clock.
+        let future = Instant::now()
+            + Duration::from_secs(u64::from(runtime.mcp_control_grant_minutes()) * 60 + 1);
+        assert!(runtime.mcp_tick_at(future));
+        assert!(runtime.mcp.grants.is_empty());
+        // Expiry of the grant does not by itself drop the active control.
+        assert!(runtime.mcp.is_controlling());
+        let released = runtime.handle_mcp_ipc(IpcRequest {
+            id: 150,
+            method: METHOD_RELEASE_CONTROL.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-expired" }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        assert!(released.error.is_none());
+        assert!(!runtime.mcp.is_controlling());
+        // No valid grant now -> a fresh consent dialog is required.
+        let rx = async_mcp_request(
+            &mut runtime,
+            16,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-expired", "conversation_id": "conv-exp" }),
+        );
+        assert!(runtime.mcp.consent_visible());
+        assert!(rx.try_recv().is_err());
+        runtime.resolve_mcp_consent(McpConsentDecision::Reject);
+        assert_eq!(
+            rx.try_recv().expect("reply").error.expect("denied").code,
+            "control_denied"
+        );
+    }
+
+    #[test]
+    fn tick_denies_timed_out_consent_and_allow_mode_accepts_without_persisting() {
+        let (_dir, mut runtime) = mcp_runtime();
+        add_connected_terminal(&mut runtime, "tab-timeout");
+        let rx = async_mcp_request(
+            &mut runtime,
+            17,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-timeout" }),
+        );
+        let timeout = u64::from(runtime.mcp_consent_timeout_secs());
+        let future = Instant::now() + Duration::from_secs(timeout + 1);
+        assert!(runtime.mcp_tick_at(future));
+        let response = rx.try_recv().expect("timeout reply");
+        assert_eq!(response.error.expect("denied").code, "control_denied");
+        assert!(!runtime.mcp.consent_visible());
+        assert!(!runtime.mcp.is_controlling());
+        assert!(runtime.mcp.grants.is_empty());
+
+        // Allow-on-timeout behaves as Accept but never persists auto approve.
+        let (_dir2, mut allow_runtime) = mcp_runtime();
+        add_connected_terminal(&mut allow_runtime, "tab-timeout-allow");
+        allow_runtime
+            .set_mcp_consent_timeout_allow(true)
+            .expect("allow timeout");
+        assert!(!allow_runtime.mcp_auto_approve_control_enabled());
+        let rx = async_mcp_request(
+            &mut allow_runtime,
+            18,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-timeout-allow" }),
+        );
+        let future = Instant::now() + Duration::from_secs(timeout + 1);
+        assert!(allow_runtime.mcp_tick_at(future));
+        let response = rx.try_recv().expect("timeout-accept reply");
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert!(matches!(response.result, Some(IpcResult::ControlGranted)));
+        assert!(allow_runtime.mcp_controlling_for_tab("tab-timeout-allow"));
+        assert_eq!(allow_runtime.mcp.grants.len(), 1);
+        assert!(!allow_runtime.config_document.ui.mcp_auto_approve_control);
+    }
+
+    #[test]
+    fn tick_clears_closed_tab_control_and_grants_but_keeps_disconnected_tab() {
+        let (_dir, mut runtime) = mcp_runtime();
+        add_connected_terminal(&mut runtime, "tab-closed");
+        seed_control(&mut runtime, "client-a", "tab-closed");
+        // Disconnected-but-existing tab keeps active control and grant.
+        if let Some(session) = runtime.sessions.get_mut("sess-tab-closed") {
+            session.state = SessionState::Disconnected;
+        }
+        assert!(!runtime.mcp_tick_at(Instant::now()));
+        assert!(runtime.mcp_controlling_for_tab("tab-closed"));
+        assert_eq!(runtime.mcp.grants.len(), 1);
+
+        // Closing/deleting the tab lets the next tick clear active + grants.
+        runtime.tabs.clear();
+        assert!(runtime.mcp_tick_at(Instant::now()));
+        assert!(!runtime.mcp.is_controlling());
+        assert!(runtime.mcp.grants.is_empty());
+
+        // A pending control whose target disappears is rejected with not_found.
+        add_connected_terminal(&mut runtime, "tab-vanish");
+        let rx = async_mcp_request(
+            &mut runtime,
+            19,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-vanish" }),
+        );
+        assert!(runtime.mcp.consent_visible());
+        runtime.tabs.clear();
+        assert!(runtime.mcp_tick_at(Instant::now()));
+        let error = rx.try_recv().expect("reply").error.expect("not found");
+        assert_eq!(error.code, "not_found");
+        assert_eq!(error.tab_id.as_deref(), Some("tab-vanish"));
+        assert!(!runtime.mcp.consent_visible());
+    }
+
+    #[test]
+    fn exit_rejects_pending_and_revokes_active_grant_only() {
+        let (_dir, mut runtime) = mcp_runtime();
+        add_connected_terminal(&mut runtime, "tab-exit-a");
+        add_connected_terminal(&mut runtime, "tab-exit-b");
+        let rx = async_mcp_request(
+            &mut runtime,
+            20,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-exit-a", "conversation_id": "conv-exit-a" }),
+        );
+        runtime.resolve_mcp_consent(McpConsentDecision::Accept {
+            dont_ask_again: false,
+        });
+        assert!(rx.try_recv().expect("reply").error.is_none());
+        assert!(runtime.mcp_controlling_for_tab("tab-exit-a"));
+        // Same client may request another tab while active; pending stays.
+        let rx = async_mcp_request(
+            &mut runtime,
+            21,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-exit-b", "conversation_id": "conv-exit-b" }),
+        );
+        assert!(runtime.mcp.consent_visible());
+        assert!(runtime.mcp_controlling_for_tab("tab-exit-a"));
+
+        runtime.exit_mcp_control();
+        assert!(!runtime.mcp.is_controlling());
+        assert!(!runtime.mcp.consent_visible());
+        assert_eq!(
+            rx.try_recv()
+                .expect("pending rejected")
+                .error
+                .expect("denied")
+                .code,
+            "control_denied"
+        );
+        assert!(runtime
+            .mcp
+            .grants
+            .iter()
+            .all(|grant| grant.conversation_id != "conv-exit-a"));
+    }
+
+    #[test]
+    fn disabling_mcp_clears_state_and_replies_mcp_disabled() {
+        let (_dir, mut runtime) = mcp_runtime();
+        add_connected_terminal(&mut runtime, "tab-disable-a");
+        add_connected_terminal(&mut runtime, "tab-disable-b");
+        seed_control(&mut runtime, "client-a", "tab-disable-a");
+        let rx = async_mcp_request(
+            &mut runtime,
+            22,
+            METHOD_REQUEST_CONTROL,
+            "client-a",
+            serde_json::json!({ "tab_id": "tab-disable-b" }),
+        );
+        assert!(runtime.mcp.consent_visible());
+        runtime.set_mcp_enabled(false).expect("disable");
+        let error = rx.try_recv().expect("reply").error.expect("disabled");
+        assert_eq!(error.code, "mcp_disabled");
+        assert!(!runtime.mcp.is_controlling());
+        assert!(!runtime.mcp.consent_visible());
+        assert!(runtime.mcp.grants.is_empty());
+        assert!(!runtime.mcp.open_window_requested);
+    }
+
+    #[test]
+    fn transport_disconnect_clears_client_control_and_pending_but_keeps_grants() {
+        let (_dir, mut runtime) = mcp_runtime();
+        add_connected_terminal(&mut runtime, "tab-disconnect-a");
+        add_connected_terminal(&mut runtime, "tab-disconnect-b");
+        seed_control(&mut runtime, "client-a", "tab-disconnect-a");
+        let grant_count = runtime.mcp.grants.len();
+        runtime.release_mcp_control_for_client("client-a");
+        assert!(!runtime.mcp.is_controlling());
+        assert_eq!(runtime.mcp.grants.len(), grant_count);
+
+        let rx = async_mcp_request(
+            &mut runtime,
+            31,
+            METHOD_REQUEST_CONTROL,
+            "client-b",
+            serde_json::json!({ "tab_id": "tab-disconnect-b" }),
+        );
+        assert!(runtime.mcp.consent_visible());
+        runtime.release_mcp_control_for_client("client-b");
+        let error = rx.try_recv().expect("reply").error.expect("disconnected");
+        assert_eq!(error.code, "control_denied");
+        assert!(!runtime.mcp.consent_visible());
+        assert_eq!(runtime.mcp.grants.len(), grant_count);
+    }
+
+    #[test]
+    fn connect_saved_and_duplicate_authorize_as_pending_create_actions() {
+        let (_dir, mut runtime) = mcp_runtime();
+        add_saved_profile(&mut runtime, "saved-create", "Saved Create");
+        let rx = async_mcp_request(
+            &mut runtime,
+            23,
+            METHOD_CONNECT_SAVED,
+            "client-a",
+            serde_json::json!({
+                "profile_id": "saved-create",
+                "conversation_id": "conv-create",
+                "agent_name": "Creator",
+                "agent_icon": "inline-icon"
+            }),
+        );
+        assert!(runtime.mcp.consent_visible());
+        assert_eq!(runtime.mcp_pending_kind(), "create");
+        assert_eq!(runtime.mcp_pending_target_title(), "Saved Create");
+        assert_eq!(runtime.mcp_pending_target_detail(), "ops@example.test:2222");
+        assert_eq!(runtime.mcp_pending_agent_name(), "Creator");
+        assert_eq!(runtime.mcp_pending_agent_icon(), "inline-icon");
+        assert!(runtime.mcp.open_window_requested);
+        assert!(runtime.mcp.active.is_none());
+        assert!(rx.try_recv().is_err(), "create waits for consent");
+
+        runtime.resolve_mcp_consent(McpConsentDecision::Reject);
+        let error = rx.try_recv().expect("reply").error.expect("denied");
+        assert_eq!(error.code, "control_denied");
+        assert!(runtime.tabs.is_empty(), "denied create must not open a tab");
+        assert!(runtime.mcp.grants.is_empty());
+
+        // Duplicate uses the same async authorization flow (no source control).
+        add_connected_terminal(&mut runtime, "tab-dup-source");
+        let rx = async_mcp_request(
+            &mut runtime,
+            24,
+            METHOD_DUPLICATE_SESSION,
+            "client-a",
+            serde_json::json!({
+                "tab_id": "tab-dup-source",
+                "conversation_id": "conv-dup",
+                "agent_name": "Duplicator"
+            }),
+        );
+        assert!(runtime.mcp.consent_visible());
+        assert_eq!(runtime.mcp_pending_kind(), "duplicate");
+        assert_eq!(runtime.mcp_pending_agent_name(), "Duplicator");
+        assert!(runtime.mcp.open_window_requested);
+        assert!(rx.try_recv().is_err());
+        runtime.resolve_mcp_consent(McpConsentDecision::Reject);
+        assert_eq!(
+            rx.try_recv().expect("reply").error.expect("denied").code,
+            "control_denied"
+        );
+        assert_eq!(
+            runtime
+                .tabs
+                .iter()
+                .filter(|tab| tab.tab_id == "tab-dup-source")
+                .count(),
+            1
+        );
+
+        // Another client's active control blocks both async create requests.
+        add_connected_terminal(&mut runtime, "tab-other-client");
+        seed_control(&mut runtime, "client-b", "tab-other-client");
+        let rx = async_mcp_request(
+            &mut runtime,
+            25,
+            METHOD_CONNECT_SAVED,
+            "client-a",
+            serde_json::json!({ "profile_id": "saved-create" }),
+        );
+        let error = rx.try_recv().expect("reply").error.expect("held");
+        assert_eq!(error.code, "control_held");
+        assert!(!runtime.mcp.consent_visible());
+    }
+
+    #[test]
+    fn auto_approve_create_and_duplicate_record_grant_and_active() {
+        let (_dir, mut runtime) = mcp_runtime();
+        runtime.set_mcp_auto_approve_control(true).expect("auto");
+        add_saved_profile(&mut runtime, "saved-auto", "Saved Auto");
+        let rx = async_mcp_request(
+            &mut runtime,
+            26,
+            METHOD_CONNECT_SAVED,
+            "client-a",
+            serde_json::json!({
+                "profile_id": "saved-auto",
+                "conversation_id": "conv-auto-create"
+            }),
+        );
+        let response = rx.try_recv().expect("reply");
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let Some(IpcResult::TabOpened { tab_id, .. }) = response.result else {
+            panic!("expected TabOpened");
+        };
+        assert!(runtime.mcp_controlling_for_tab(&tab_id));
+        assert!(runtime
+            .mcp
+            .grants
+            .iter()
+            .any(|grant| grant.conversation_id == "conv-auto-create" && grant.tab_id == tab_id));
+        assert!(runtime
+            .tabs
+            .iter()
+            .find(|tab| tab.tab_id == tab_id)
+            .is_some_and(|tab| tab.ai_origin));
+        assert!(runtime.take_mcp_open_window_request());
+
+        add_connected_terminal(&mut runtime, "tab-auto-dup");
+        let rx = async_mcp_request(
+            &mut runtime,
+            27,
+            METHOD_DUPLICATE_SESSION,
+            "client-a",
+            serde_json::json!({
+                "tab_id": "tab-auto-dup",
+                "conversation_id": "conv-auto-dup"
+            }),
+        );
+        let response = rx.try_recv().expect("reply");
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let Some(IpcResult::TabOpened { tab_id, .. }) = response.result else {
+            panic!("expected TabOpened");
+        };
+        assert_ne!(tab_id, "tab-auto-dup");
+        assert!(runtime.mcp_controlling_for_tab(&tab_id));
+        assert!(runtime
+            .mcp
+            .grants
+            .iter()
+            .any(|grant| grant.conversation_id == "conv-auto-dup" && grant.tab_id == tab_id));
+    }
+
+    #[test]
+    fn reconnect_requires_active_control_for_the_same_tab() {
+        let (_dir, mut runtime) = mcp_runtime();
+        add_connected_terminal(&mut runtime, "tab-reconnect");
+        let no_control = runtime.handle_mcp_ipc(IpcRequest {
+            id: 28,
+            method: METHOD_RECONNECT_SESSION.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-reconnect" }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        assert_eq!(
+            no_control.error.expect("control required").code,
+            "control_required"
+        );
+        seed_control(&mut runtime, "client-a", "tab-reconnect");
+        let other_client = runtime.handle_mcp_ipc(IpcRequest {
+            id: 29,
+            method: METHOD_RECONNECT_SESSION.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-reconnect" }),
+            token: "secret".into(),
+            client_id: "client-b".into(),
+        });
+        assert_eq!(other_client.error.expect("held").code, "control_held");
+        // Without a retained target reconnect fails structurally.
+        let failed = runtime.handle_mcp_ipc(IpcRequest {
+            id: 30,
+            method: METHOD_RECONNECT_SESSION.to_owned(),
+            params: serde_json::json!({ "tab_id": "tab-reconnect" }),
+            token: "secret".into(),
+            client_id: "client-a".into(),
+        });
+        assert_eq!(
+            failed.error.expect("reconnect failed").code,
+            "reconnect_failed"
+        );
+        assert!(runtime.take_mcp_open_window_request());
+    }
+
+    #[test]
+    fn mcp_policy_setters_validate_range_and_persist() {
+        let (_dir, mut runtime) = mcp_runtime();
+        assert_eq!(runtime.mcp_control_grant_minutes(), 60);
+        assert_eq!(runtime.mcp_consent_timeout_secs(), 60);
+        assert!(!runtime.mcp_consent_timeout_allow());
+        runtime
+            .update_mcp_control_grant_minutes(120)
+            .expect("grant minutes");
+        runtime
+            .update_mcp_consent_timeout_secs(30)
+            .expect("timeout secs");
+        runtime
+            .set_mcp_consent_timeout_allow(true)
+            .expect("timeout allow");
+        assert_eq!(runtime.mcp_control_grant_minutes(), 120);
+        assert_eq!(runtime.mcp_consent_timeout_secs(), 30);
+        assert!(runtime.mcp_consent_timeout_allow());
+        assert!(runtime.update_mcp_control_grant_minutes(0).is_err());
+        assert!(runtime.update_mcp_control_grant_minutes(1441).is_err());
+        assert!(runtime.update_mcp_consent_timeout_secs(0).is_err());
+        assert!(runtime.update_mcp_consent_timeout_secs(3601).is_err());
+        assert_eq!(runtime.mcp_control_grant_minutes(), 120);
+        assert_eq!(runtime.mcp_consent_timeout_secs(), 30);
     }
 
     #[test]
@@ -2767,7 +4598,7 @@ mod tests {
 
     #[test]
     fn mcp_input_types_literal_text_without_enter_and_keys_submit_separately() {
-        let (_dir, mut runtime) = mcp_runtime_with_control();
+        let (_dir, mut runtime) = mcp_runtime();
         let key = "sess-type".to_owned();
         let mut session = sftp_ssh_session();
         session.state = SessionState::Connected;
@@ -2792,6 +4623,7 @@ mod tests {
         runtime
             .tabs
             .push(tabs::TabEntry::terminal("tab-type".into(), key.clone()));
+        seed_control(&mut runtime, "client-a", "tab-type");
 
         // session_input types literal text only: no Enter is appended.
         let typed = runtime.handle_mcp_ipc(IpcRequest {
@@ -2869,7 +4701,7 @@ mod tests {
 
     #[test]
     fn mcp_input_and_keys_require_connected_terminal_with_structured_error() {
-        let (_dir, mut runtime) = mcp_runtime_with_control();
+        let (_dir, mut runtime) = mcp_runtime();
 
         let connecting_key = "sess-connecting".to_owned();
         let connecting = sftp_ssh_session();
@@ -2917,6 +4749,8 @@ mod tests {
             ("tab-disconnected", "disconnected", "password"),
         ];
         for (index, (tab_id, expected_state, expected_blocker)) in cases.into_iter().enumerate() {
+            // Active control must target the tab before the connection gate runs.
+            seed_control(&mut runtime, "client-a", tab_id);
             for (method, params) in [
                 (
                     METHOD_SESSION_INPUT,
@@ -2950,10 +4784,9 @@ mod tests {
 
     #[test]
     fn sftp_tools_reject_non_ssh_disconnected_and_unauthorized_tabs() {
-        let (_dir, mut runtime) = mcp_runtime_with_control();
+        let (_dir, mut runtime) = mcp_runtime();
 
         // Control is required before anything else.
-        runtime.exit_mcp_control();
         let no_control = runtime.handle_mcp_ipc(IpcRequest {
             id: 1,
             method: METHOD_SFTP_UPLOAD.to_owned(),
@@ -2969,9 +4802,6 @@ mod tests {
             no_control.error.expect("control required").code,
             "control_required"
         );
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-a".into(), tx);
-        rx.recv().expect("reply").expect("granted");
 
         let local_key = "sftp-local-session".to_owned();
         let mut local = sftp_ssh_session();
@@ -3040,6 +4870,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            seed_control(&mut runtime, "client-a", tab_id);
             let cases = [
                 (
                     METHOD_SFTP_UPLOAD,
@@ -3086,6 +4917,7 @@ mod tests {
         runtime
             .set_mcp_control_user_connections(false)
             .expect("control user connections off");
+        seed_control(&mut runtime, "client-a", "sftp-tab-user");
         let denied = runtime.handle_mcp_ipc(IpcRequest {
             id: 90,
             method: METHOD_SFTP_UPLOAD.to_owned(),
@@ -3102,7 +4934,7 @@ mod tests {
 
     #[test]
     fn sftp_tools_queue_real_worker_jobs_without_claiming_completion() {
-        let (_dir, mut runtime) = mcp_runtime_with_control();
+        let (_dir, mut runtime) = mcp_runtime();
         let file_dir = tempdir().expect("tempdir");
         let local_file = file_dir.path().join("upload.txt");
         fs::write(&local_file, b"hello sftp").expect("write local upload");
@@ -3114,6 +4946,7 @@ mod tests {
         runtime
             .tabs
             .push(tabs::TabEntry::terminal("sftp-tab-queue".into(), key));
+        seed_control(&mut runtime, "client-a", "sftp-tab-queue");
 
         let (job_tx, job_rx) = mpsc::channel::<crate::sftp_jobs::SftpJob>();
         runtime.sftp_jobs = Some(crate::sftp_jobs::SftpJobHandle::with_limiter(
@@ -3241,9 +5074,6 @@ mod tests {
         runtime
             .set_mcp_control_user_connections(true)
             .expect("control user connections");
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-a".into(), tx);
-        rx.recv().expect("reply").expect("granted");
 
         let key = "sess-tools".to_owned();
         let mut session = SessionRuntime::from_quick_connect(
@@ -3282,6 +5112,7 @@ mod tests {
         runtime
             .tabs
             .push(tabs::TabEntry::terminal("tab-tools".into(), key.clone()));
+        seed_control(&mut runtime, "client-a", "tab-tools");
 
         let status_resp = runtime.handle_mcp_ipc(IpcRequest {
             id: 1,
@@ -3548,9 +5379,6 @@ mod tests {
         runtime
             .set_mcp_control_user_connections(true)
             .expect("control user connections");
-        let (tx, rx) = mpsc::channel();
-        runtime.mcp_begin_request_control("client-a".into(), tx);
-        rx.recv().expect("reply").expect("granted");
 
         runtime.register_window(1);
         runtime.focused_window = Some(1);
@@ -3592,6 +5420,7 @@ mod tests {
             window.active_tab = Some("tab-only".to_owned());
         }
         runtime.active_tab_id = Some("tab-only".to_owned());
+        seed_control(&mut runtime, "client-a", "tab-only");
 
         let resp = runtime.handle_mcp_ipc(IpcRequest {
             id: 99,

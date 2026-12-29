@@ -403,6 +403,10 @@ impl HostService {
         {
             let mut runtime = self.runtime.borrow_mut();
             let mut dirty = self.mcp_inbox.drain(&mut runtime);
+            if runtime.mcp_tick(Instant::now()) {
+                dirty = true;
+            }
+            let open_window_requested = runtime.take_mcp_open_window_request();
             if let Some(rx) = self.connect_job_rx.as_ref() {
                 while let Ok(message) = rx.try_recv() {
                     let _ = runtime.apply_connect_job_message(message);
@@ -429,6 +433,9 @@ impl HostService {
             }
             let pending = std::mem::take(&mut runtime.pending_session_workers);
             drop(runtime);
+            if open_window_requested && self.shell_registry.total_windows() == 0 {
+                self.shell_inbox.push(ShellCommand::OpenWindow);
+            }
             for worker in pending {
                 let _ = self.adopt_session_worker(worker);
             }
@@ -780,6 +787,9 @@ impl HostService {
                     let (ui_dirty, terminal_dirty) = {
                         let mut runtime = self.runtime.borrow_mut();
                         let mut ui_dirty = false;
+                        if runtime.mcp_tick(std::time::Instant::now()) {
+                            ui_dirty = true;
+                        }
                         if let Some(rx) = self.connect_job_rx.as_ref() {
                             while let Ok(message) = rx.try_recv() {
                                 let _ = runtime.apply_connect_job_message(message);

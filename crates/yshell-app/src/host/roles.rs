@@ -7,7 +7,6 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use yshell_mcp::IpcResponse;
@@ -373,28 +372,6 @@ fn forward_mcp_job(bridge: &HostBridgeClient, job: McpJob) {
                 }
             };
             let _ = reply.send(response);
-        }
-        McpJob::BeginControl {
-            client_id,
-            endpoint_token,
-            reply,
-        } => {
-            tracing::debug!(%client_id, "mcp daemon requesting request-control");
-            let bridge = bridge.clone();
-            let spawned = thread::Builder::new()
-                .name("yshell-mcp-consent".into())
-                .spawn(move || {
-                    let result = bridge
-                        .mcp_begin_control(client_id, endpoint_token)
-                        .map_err(|error| error.to_string());
-                    if let Err(error) = &result {
-                        tracing::warn!(%error, "mcp request-control was denied");
-                    }
-                    let _ = reply.send(result);
-                });
-            if let Err(error) = spawned {
-                tracing::warn!(%error, "failed to spawn mcp consent forwarder");
-            }
         }
         McpJob::ReleaseClient { client_id } => {
             tracing::debug!(%client_id, "mcp daemon releasing request-control");
