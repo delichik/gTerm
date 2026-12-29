@@ -1099,6 +1099,35 @@ pub const fn default_mcp_port() -> u16 {
     18765
 }
 
+/// Default lifetime (minutes) of an MCP control grant kept for the same
+/// conversation.
+pub const fn default_mcp_control_grant_minutes() -> u32 {
+    MCP_CONTROL_GRANT_MINUTES_DEFAULT
+}
+
+/// Default lifetime (minutes) of a same-conversation MCP control grant.
+pub const MCP_CONTROL_GRANT_MINUTES_DEFAULT: u32 = 60;
+
+/// Smallest accepted MCP control-grant lifetime (minutes).
+pub const MCP_CONTROL_GRANT_MINUTES_MIN: u32 = 1;
+
+/// Largest accepted MCP control-grant lifetime (minutes).
+pub const MCP_CONTROL_GRANT_MINUTES_MAX: u32 = 1440;
+
+/// Default auto-timeout (seconds) of an MCP consent prompt.
+pub const fn default_mcp_consent_timeout_secs() -> u32 {
+    MCP_CONSENT_TIMEOUT_SECS_DEFAULT
+}
+
+/// Default auto-timeout (seconds) of an MCP consent prompt.
+pub const MCP_CONSENT_TIMEOUT_SECS_DEFAULT: u32 = 60;
+
+/// Smallest accepted MCP consent auto-timeout (seconds).
+pub const MCP_CONSENT_TIMEOUT_SECS_MIN: u32 = 1;
+
+/// Largest accepted MCP consent auto-timeout (seconds).
+pub const MCP_CONSENT_TIMEOUT_SECS_MAX: u32 = 3600;
+
 /// Accent color preset (Settings → Appearance → App theme).
 ///
 /// Ids match `yshell_ui::appearance::ACCENT_PRESETS`; `follow_system` keeps the
@@ -1353,6 +1382,20 @@ pub struct UiProfile {
     /// while [`Self::mcp_enabled`] is true.
     #[serde(default)]
     pub mcp_auto_approve_control: bool,
+    /// Same-conversation lifetime of an MCP control grant, in minutes
+    /// (`1..=1440`; default 60). `0` is sanitized back to the default and
+    /// values outside the range are clamped.
+    #[serde(default = "default_mcp_control_grant_minutes")]
+    pub mcp_control_grant_minutes: u32,
+    /// Seconds before an unanswered MCP consent prompt auto-resolves
+    /// (`1..=3600`; default 60). `0` is sanitized back to the default and
+    /// values outside the range are clamped.
+    #[serde(default = "default_mcp_consent_timeout_secs")]
+    pub mcp_consent_timeout_secs: u32,
+    /// Whether an MCP consent timeout **allows** the pending request; `false`
+    /// (default) rejects it.
+    #[serde(default)]
+    pub mcp_consent_timeout_allow: bool,
     /// Maximum number of SFTP transfers (uploads and downloads) that run at
     /// the same time.
     ///
@@ -1405,6 +1448,9 @@ impl Default for UiProfile {
             mcp_view_user_connections: false,
             mcp_control_user_connections: false,
             mcp_auto_approve_control: false,
+            mcp_control_grant_minutes: MCP_CONTROL_GRANT_MINUTES_DEFAULT,
+            mcp_consent_timeout_secs: MCP_CONSENT_TIMEOUT_SECS_DEFAULT,
+            mcp_consent_timeout_allow: false,
             sftp_max_parallel_transfers: default_sftp_max_parallel_transfers(),
             sftp_show_local_directory: true,
             sftp_download_directory: None,
@@ -2044,6 +2090,20 @@ impl ConfigDocument {
         if self.ui.mcp_port == 0 {
             self.ui.mcp_port = default_mcp_port();
         }
+        self.ui.mcp_control_grant_minutes = if self.ui.mcp_control_grant_minutes == 0 {
+            MCP_CONTROL_GRANT_MINUTES_DEFAULT
+        } else {
+            self.ui
+                .mcp_control_grant_minutes
+                .clamp(MCP_CONTROL_GRANT_MINUTES_MIN, MCP_CONTROL_GRANT_MINUTES_MAX)
+        };
+        self.ui.mcp_consent_timeout_secs = if self.ui.mcp_consent_timeout_secs == 0 {
+            MCP_CONSENT_TIMEOUT_SECS_DEFAULT
+        } else {
+            self.ui
+                .mcp_consent_timeout_secs
+                .clamp(MCP_CONSENT_TIMEOUT_SECS_MIN, MCP_CONSENT_TIMEOUT_SECS_MAX)
+        };
         // Control implies View (D34 / contract §14.3).
         if self.ui.mcp_control_user_connections {
             self.ui.mcp_view_user_connections = true;
@@ -4092,6 +4152,84 @@ key_id = "key-1"
         assert!(document.ui.mcp_view_user_connections);
         assert_eq!(document.ui.mcp_port, default_mcp_port());
         assert_eq!(document.ui.mcp_listen.bind_host(), "0.0.0.0");
+    }
+
+    #[test]
+    fn mcp_control_grant_and_consent_timeout_defaults_and_round_trip() {
+        // 旧配置缺字段：使用默认值（60 分钟 / 60 秒 / 超时拒绝）。
+        let parsed = ConfigDocument::from_toml_str("schema_version = 2\n").expect("parse");
+        assert_eq!(
+            parsed.ui.mcp_control_grant_minutes,
+            MCP_CONTROL_GRANT_MINUTES_DEFAULT
+        );
+        assert_eq!(
+            parsed.ui.mcp_consent_timeout_secs,
+            MCP_CONSENT_TIMEOUT_SECS_DEFAULT
+        );
+        assert!(!parsed.ui.mcp_consent_timeout_allow);
+        assert_eq!(
+            UiProfile::default().mcp_control_grant_minutes,
+            MCP_CONTROL_GRANT_MINUTES_DEFAULT
+        );
+        assert_eq!(
+            UiProfile::default().mcp_consent_timeout_secs,
+            MCP_CONSENT_TIMEOUT_SECS_DEFAULT
+        );
+        assert!(!UiProfile::default().mcp_consent_timeout_allow);
+        assert_eq!(default_mcp_control_grant_minutes(), 60);
+        assert_eq!(default_mcp_consent_timeout_secs(), 60);
+
+        let mut document = ConfigDocument::default();
+        document.ui.mcp_control_grant_minutes = 15;
+        document.ui.mcp_consent_timeout_secs = 30;
+        document.ui.mcp_consent_timeout_allow = true;
+        let toml = document.to_toml_string().expect("serialize");
+        assert!(toml.contains("mcp_control_grant_minutes = 15"));
+        assert!(toml.contains("mcp_consent_timeout_secs = 30"));
+        assert!(toml.contains("mcp_consent_timeout_allow = true"));
+        let reparsed = ConfigDocument::from_toml_str(&toml).expect("parse");
+        assert_eq!(reparsed.ui.mcp_control_grant_minutes, 15);
+        assert_eq!(reparsed.ui.mcp_consent_timeout_secs, 30);
+        assert!(reparsed.ui.mcp_consent_timeout_allow);
+    }
+
+    #[test]
+    fn sanitize_mcp_control_grant_and_consent_timeout_clamps_and_falls_back() {
+        let mut document = ConfigDocument::default();
+        // `0` falls back to the default.
+        document.ui.mcp_control_grant_minutes = 0;
+        document.ui.mcp_consent_timeout_secs = 0;
+        let _ = document.sanitize();
+        assert_eq!(
+            document.ui.mcp_control_grant_minutes,
+            MCP_CONTROL_GRANT_MINUTES_DEFAULT
+        );
+        assert_eq!(
+            document.ui.mcp_consent_timeout_secs,
+            MCP_CONSENT_TIMEOUT_SECS_DEFAULT
+        );
+
+        // Above the accepted range clamps to the maximum.
+        document.ui.mcp_control_grant_minutes = u32::MAX;
+        document.ui.mcp_consent_timeout_secs = u32::MAX;
+        let _ = document.sanitize();
+        assert_eq!(
+            document.ui.mcp_control_grant_minutes,
+            MCP_CONTROL_GRANT_MINUTES_MAX
+        );
+        assert_eq!(
+            document.ui.mcp_consent_timeout_secs,
+            MCP_CONSENT_TIMEOUT_SECS_MAX
+        );
+
+        // Values inside the range are preserved, and the allow flag is kept.
+        document.ui.mcp_control_grant_minutes = 1;
+        document.ui.mcp_consent_timeout_secs = 1;
+        document.ui.mcp_consent_timeout_allow = true;
+        let _ = document.sanitize();
+        assert_eq!(document.ui.mcp_control_grant_minutes, 1);
+        assert_eq!(document.ui.mcp_consent_timeout_secs, 1);
+        assert!(document.ui.mcp_consent_timeout_allow);
     }
 
     #[test]
