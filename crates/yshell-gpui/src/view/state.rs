@@ -2210,6 +2210,37 @@ pub struct ShellState {
     /// (`mcp_consent_visible`). Drives the modal consent dialog; the Host is
     /// authoritative and keeps this true until the dialog is resolved.
     pub mcp_consent_visible: bool,
+    /// Host-projected: display name of the agent currently controlling the
+    /// projected window's active tab (`mcp_controlling_agent_name`). Empty when
+    /// none.
+    pub mcp_controlling_agent_name: String,
+    /// Host-projected: icon id of the controlling agent
+    /// (`mcp_controlling_agent_icon`). Empty when none.
+    pub mcp_controlling_agent_icon: String,
+    /// Host-projected: display name of the agent waiting for consent
+    /// (`mcp_consent_agent_name`). Empty when none.
+    pub mcp_consent_agent_name: String,
+    /// Host-projected: icon id of the agent waiting for consent
+    /// (`mcp_consent_agent_icon`). Empty when none.
+    pub mcp_consent_agent_icon: String,
+    /// Host-projected: title of the target the pending consent would affect
+    /// (`mcp_consent_target_title`). Empty when none.
+    pub mcp_consent_target_title: String,
+    /// Host-projected: detail line for the pending consent target
+    /// (`mcp_consent_target_detail`). Empty when none.
+    pub mcp_consent_target_detail: String,
+    /// Host-projected: pending consent kind (`control` / `create` /
+    /// `duplicate`), or empty when no consent is pending.
+    pub mcp_consent_kind: String,
+    /// Host-projected: same-conversation lifetime of an MCP control grant, in
+    /// minutes (`mcp_control_grant_minutes`).
+    pub mcp_control_grant_minutes: u32,
+    /// Host-projected: seconds before an unanswered MCP consent prompt
+    /// auto-resolves (`mcp_consent_timeout_secs`).
+    pub mcp_consent_timeout_secs: u32,
+    /// Host-projected: whether an unanswered MCP consent prompt allows
+    /// (`true`) or denies (`false`) the pending request.
+    pub mcp_consent_timeout_allow: bool,
     /// Host-projected plugin slice (`plugin_ui`): installed plugin cards, the
     /// active plugin prompt and open plugin panes. Pure projection; the view
     /// never invents plugin rows or patches this optimistically.
@@ -2297,6 +2328,16 @@ impl Default for ShellState {
             split: SplitWorkspaceState::default(),
             mcp_controlling: false,
             mcp_consent_visible: false,
+            mcp_controlling_agent_name: String::new(),
+            mcp_controlling_agent_icon: String::new(),
+            mcp_consent_agent_name: String::new(),
+            mcp_consent_agent_icon: String::new(),
+            mcp_consent_target_title: String::new(),
+            mcp_consent_target_detail: String::new(),
+            mcp_consent_kind: String::new(),
+            mcp_control_grant_minutes: 0,
+            mcp_consent_timeout_secs: 0,
+            mcp_consent_timeout_allow: false,
             plugin_ui: Default::default(),
             status: StatusInfo::default(),
             terminal_middle_click_index: 0,

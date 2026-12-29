@@ -2670,6 +2670,19 @@ pub struct ShellProjection {
     /// `settings_mcp_auto_approve_control`: `request_control` skips the consent
     /// dialog.
     pub settings_mcp_auto_approve_control: bool,
+    /// `settings_mcp_control_grant_minutes_text`: same-conversation control
+    /// grant lifetime input text (decimal minutes). Missing in older Host
+    /// payloads → empty.
+    #[serde(default)]
+    pub settings_mcp_control_grant_minutes_text: String,
+    /// `settings_mcp_consent_timeout_secs_text`: consent auto-timeout input
+    /// text (decimal seconds). Missing in older Host payloads → empty.
+    #[serde(default)]
+    pub settings_mcp_consent_timeout_secs_text: String,
+    /// `settings_mcp_consent_timeout_allow`: whether an unanswered MCP consent
+    /// prompt allows (vs rejects) the pending request.
+    #[serde(default)]
+    pub settings_mcp_consent_timeout_allow: bool,
     /// `settings_mcp_status_text`: MCP status **kind id** (`disabled` /
     /// `starting` / `ready` / `failed` / `controlling` / `awaiting-consent`).
     pub settings_mcp_status_text: String,
@@ -2692,6 +2705,46 @@ pub struct ShellProjection {
     /// user resolves it.
     #[serde(default)]
     pub mcp_consent_visible: bool,
+    /// `mcp_controlling_agent_name`: display name of the agent currently
+    /// controlling the projected window's active tab (empty when none).
+    #[serde(default)]
+    pub mcp_controlling_agent_name: String,
+    /// `mcp_controlling_agent_icon`: icon id of the controlling agent (empty
+    /// when none).
+    #[serde(default)]
+    pub mcp_controlling_agent_icon: String,
+    /// `mcp_consent_agent_name`: display name of the agent waiting for consent
+    /// (empty when none).
+    #[serde(default)]
+    pub mcp_consent_agent_name: String,
+    /// `mcp_consent_agent_icon`: icon id of the agent waiting for consent
+    /// (empty when none).
+    #[serde(default)]
+    pub mcp_consent_agent_icon: String,
+    /// `mcp_consent_target_title`: title of the pending consent target (empty
+    /// when none).
+    #[serde(default)]
+    pub mcp_consent_target_title: String,
+    /// `mcp_consent_target_detail`: detail line for the pending consent target
+    /// (empty when none).
+    #[serde(default)]
+    pub mcp_consent_target_detail: String,
+    /// `mcp_consent_kind`: kind of the pending consent (`control` / `create` /
+    /// `duplicate`); empty when none.
+    #[serde(default)]
+    pub mcp_consent_kind: String,
+    /// `mcp_control_grant_minutes`: same-conversation lifetime of an MCP
+    /// control grant, in minutes.
+    #[serde(default)]
+    pub mcp_control_grant_minutes: u32,
+    /// `mcp_consent_timeout_secs`: seconds before an unanswered MCP consent
+    /// prompt auto-resolves.
+    #[serde(default)]
+    pub mcp_consent_timeout_secs: u32,
+    /// `mcp_consent_timeout_allow`: whether an unanswered MCP consent prompt
+    /// allows (vs rejects) the pending request.
+    #[serde(default)]
+    pub mcp_consent_timeout_allow: bool,
 
     // --- Phase 13: Known Hosts manager (`host_keys_*`) + Add / Import /
     // Export sub-dialog fields (`hosts_*`). Copied 1:1 from Host
@@ -3519,11 +3572,24 @@ impl Default for ShellProjection {
             settings_mcp_view_user_connections: Default::default(),
             settings_mcp_control_user_connections: Default::default(),
             settings_mcp_auto_approve_control: Default::default(),
+            settings_mcp_control_grant_minutes_text: Default::default(),
+            settings_mcp_consent_timeout_secs_text: Default::default(),
+            settings_mcp_consent_timeout_allow: Default::default(),
             settings_mcp_status_text: Default::default(),
             settings_mcp_boundaries_text: Default::default(),
             settings_mcp_host_config_text: Default::default(),
             mcp_controlling: Default::default(),
             mcp_consent_visible: Default::default(),
+            mcp_controlling_agent_name: Default::default(),
+            mcp_controlling_agent_icon: Default::default(),
+            mcp_consent_agent_name: Default::default(),
+            mcp_consent_agent_icon: Default::default(),
+            mcp_consent_target_title: Default::default(),
+            mcp_consent_target_detail: Default::default(),
+            mcp_consent_kind: Default::default(),
+            mcp_control_grant_minutes: Default::default(),
+            mcp_consent_timeout_secs: Default::default(),
+            mcp_consent_timeout_allow: Default::default(),
             host_keys_modal_visible: Default::default(),
             host_keys_groups: Default::default(),
             host_keys_selected_group: Default::default(),

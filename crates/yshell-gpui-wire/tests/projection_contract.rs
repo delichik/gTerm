@@ -447,12 +447,25 @@ fn sample_projection() -> Value {
         "settings_mcp_view_user_connections": false,
         "settings_mcp_control_user_connections": false,
         "settings_mcp_auto_approve_control": false,
+        "settings_mcp_control_grant_minutes_text": "60",
+        "settings_mcp_consent_timeout_secs_text": "60",
+        "settings_mcp_consent_timeout_allow": false,
         "settings_mcp_status_text": "disabled",
         "settings_mcp_boundaries_text": "",
         "settings_mcp_host_config_text": "{\n  \"mcpServers\": {\n    \"gterm\": {\n      \"url\": \"http://127.0.0.1:18765/mcp\"\n    }\n  }\n}",
         // MCP control lock / consent dialog are idle in this sample.
         "mcp_controlling": false,
         "mcp_consent_visible": false,
+        "mcp_controlling_agent_name": "",
+        "mcp_controlling_agent_icon": "",
+        "mcp_consent_agent_name": "",
+        "mcp_consent_agent_icon": "",
+        "mcp_consent_target_title": "",
+        "mcp_consent_target_detail": "",
+        "mcp_consent_kind": "",
+        "mcp_control_grant_minutes": 60,
+        "mcp_consent_timeout_secs": 60,
+        "mcp_consent_timeout_allow": false,
         "some_future_field": {"nested": [1, 2, 3]},
         "unknown_modal_visible": true
     })
@@ -1354,11 +1367,24 @@ fn present_fields_with_wrong_json_types_error_instead_of_defaulting() {
         json!({"settings_mcp_view_user_connections": 1}),
         json!({"settings_mcp_control_user_connections": "true"}),
         json!({"settings_mcp_auto_approve_control": 0}),
+        json!({"settings_mcp_control_grant_minutes_text": 60}),
+        json!({"settings_mcp_consent_timeout_secs_text": 60}),
+        json!({"settings_mcp_consent_timeout_allow": "false"}),
         json!({"settings_mcp_status_text": ["disabled"]}),
         json!({"settings_mcp_boundaries_text": 1}),
         json!({"settings_mcp_host_config_text": {"mcpServers": {}}}),
         json!({"mcp_controlling": 1}),
         json!({"mcp_consent_visible": "true"}),
+        json!({"mcp_controlling_agent_name": 1}),
+        json!({"mcp_controlling_agent_icon": false}),
+        json!({"mcp_consent_agent_name": ["Agent"]}),
+        json!({"mcp_consent_agent_icon": 2}),
+        json!({"mcp_consent_target_title": true}),
+        json!({"mcp_consent_target_detail": 3}),
+        json!({"mcp_consent_kind": ["control"]}),
+        json!({"mcp_control_grant_minutes": "60"}),
+        json!({"mcp_consent_timeout_secs": "60"}),
+        json!({"mcp_consent_timeout_allow": "false"}),
         // Phase 6 Auth multi-method prompt: strict bools / i32 / Strings /
         // Vec<AuthKeyOption> / Vec<AuthPromptQuestion>, never coerced.
         json!({"auth_prompt_visible": "true"}),
@@ -2660,11 +2686,24 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     assert!(!sample.settings_mcp_view_user_connections);
     assert!(!sample.settings_mcp_control_user_connections);
     assert!(!sample.settings_mcp_auto_approve_control);
+    assert_eq!(sample.settings_mcp_control_grant_minutes_text, "60");
+    assert_eq!(sample.settings_mcp_consent_timeout_secs_text, "60");
+    assert!(!sample.settings_mcp_consent_timeout_allow);
     assert_eq!(sample.settings_mcp_status_text, "disabled");
     assert_eq!(sample.settings_mcp_boundaries_text, "");
     assert!(sample.settings_mcp_host_config_text.contains("mcpServers"));
     assert!(!sample.mcp_controlling);
     assert!(!sample.mcp_consent_visible);
+    assert_eq!(sample.mcp_controlling_agent_name, "");
+    assert_eq!(sample.mcp_controlling_agent_icon, "");
+    assert_eq!(sample.mcp_consent_agent_name, "");
+    assert_eq!(sample.mcp_consent_agent_icon, "");
+    assert_eq!(sample.mcp_consent_target_title, "");
+    assert_eq!(sample.mcp_consent_target_detail, "");
+    assert_eq!(sample.mcp_consent_kind, "");
+    assert_eq!(sample.mcp_control_grant_minutes, 60);
+    assert_eq!(sample.mcp_consent_timeout_secs, 60);
+    assert!(!sample.mcp_consent_timeout_allow);
 
     // Round-trip keeps the real JSON scalar shapes: bools stay bools, `i32`
     // stays a number, strings stay strings, `Vec<String>` stays an array of
@@ -2687,6 +2726,25 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     );
     assert_eq!(encoded["settings_security_known_hosts_count"], json!(1));
     assert_eq!(encoded["settings_mcp_port_text"], json!("18765"));
+    assert_eq!(
+        encoded["settings_mcp_control_grant_minutes_text"],
+        json!("60")
+    );
+    assert_eq!(
+        encoded["settings_mcp_consent_timeout_secs_text"],
+        json!("60")
+    );
+    assert_eq!(encoded["settings_mcp_consent_timeout_allow"], json!(false));
+    assert_eq!(encoded["mcp_controlling_agent_name"], json!(""));
+    assert_eq!(encoded["mcp_controlling_agent_icon"], json!(""));
+    assert_eq!(encoded["mcp_consent_agent_name"], json!(""));
+    assert_eq!(encoded["mcp_consent_agent_icon"], json!(""));
+    assert_eq!(encoded["mcp_consent_target_title"], json!(""));
+    assert_eq!(encoded["mcp_consent_target_detail"], json!(""));
+    assert_eq!(encoded["mcp_consent_kind"], json!(""));
+    assert_eq!(encoded["mcp_control_grant_minutes"], json!(60));
+    assert_eq!(encoded["mcp_consent_timeout_secs"], json!(60));
+    assert_eq!(encoded["mcp_consent_timeout_allow"], json!(false));
     assert_eq!(
         encoded["settings_mcp_host_config_text"],
         sample.settings_mcp_host_config_text
@@ -2965,6 +3023,9 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     mcp["settings_mcp_view_user_connections"] = json!(true);
     mcp["settings_mcp_control_user_connections"] = json!(true);
     mcp["settings_mcp_auto_approve_control"] = json!(true);
+    mcp["settings_mcp_control_grant_minutes_text"] = json!("15");
+    mcp["settings_mcp_consent_timeout_secs_text"] = json!("30");
+    mcp["settings_mcp_consent_timeout_allow"] = json!(true);
     mcp["settings_mcp_status_text"] = json!("ready");
     mcp["settings_mcp_boundaries_text"] = json!("0.0.0.0:18766");
     mcp["settings_mcp_host_config_text"] = json!(mcp_host_config);
@@ -2977,6 +3038,9 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     assert!(mcp_state.settings_mcp_view_user_connections);
     assert!(mcp_state.settings_mcp_control_user_connections);
     assert!(mcp_state.settings_mcp_auto_approve_control);
+    assert_eq!(mcp_state.settings_mcp_control_grant_minutes_text, "15");
+    assert_eq!(mcp_state.settings_mcp_consent_timeout_secs_text, "30");
+    assert!(mcp_state.settings_mcp_consent_timeout_allow);
     assert_eq!(mcp_state.settings_mcp_status_text, "ready");
     assert_eq!(mcp_state.settings_mcp_boundaries_text, "0.0.0.0:18766");
     assert_eq!(mcp_state.settings_mcp_host_config_text, mcp_host_config);
@@ -2993,17 +3057,42 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     let mut controlling = sample_projection();
     controlling["mcp_controlling"] = json!(true);
     controlling["mcp_consent_visible"] = json!(false);
+    controlling["mcp_controlling_agent_name"] = json!("Claude");
+    controlling["mcp_controlling_agent_icon"] = json!("claude");
+    controlling["mcp_control_grant_minutes"] = json!(15);
+    controlling["mcp_consent_timeout_secs"] = json!(30);
+    controlling["mcp_consent_timeout_allow"] = json!(false);
     let controlling_state =
         ShellProjection::from_value(controlling).expect("controlling state decodes");
     assert!(controlling_state.mcp_controlling);
     assert!(!controlling_state.mcp_consent_visible);
+    assert_eq!(controlling_state.mcp_controlling_agent_name, "Claude");
+    assert_eq!(controlling_state.mcp_controlling_agent_icon, "claude");
+    assert_eq!(controlling_state.mcp_control_grant_minutes, 15);
+    assert_eq!(controlling_state.mcp_consent_timeout_secs, 30);
+    assert!(!controlling_state.mcp_consent_timeout_allow);
 
     let mut asking = sample_projection();
     asking["mcp_controlling"] = json!(false);
     asking["mcp_consent_visible"] = json!(true);
+    asking["mcp_consent_agent_name"] = json!("Codex");
+    asking["mcp_consent_agent_icon"] = json!("codex");
+    asking["mcp_consent_target_title"] = json!("web-01");
+    asking["mcp_consent_target_detail"] = json!("root@example.com:22");
+    asking["mcp_consent_kind"] = json!("control");
+    asking["mcp_consent_timeout_allow"] = json!(true);
     let asking_state = ShellProjection::from_value(asking).expect("consent state decodes");
     assert!(!asking_state.mcp_controlling);
     assert!(asking_state.mcp_consent_visible);
+    assert_eq!(asking_state.mcp_consent_agent_name, "Codex");
+    assert_eq!(asking_state.mcp_consent_agent_icon, "codex");
+    assert_eq!(asking_state.mcp_consent_target_title, "web-01");
+    assert_eq!(
+        asking_state.mcp_consent_target_detail,
+        "root@example.com:22"
+    );
+    assert_eq!(asking_state.mcp_consent_kind, "control");
+    assert!(asking_state.mcp_consent_timeout_allow);
     let asking_roundtrip = ShellProjection::from_value(
         serde_json::to_value(&asking_state).expect("consent state serializes"),
     )
@@ -3033,8 +3122,10 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
         empty.settings_mcp_view_user_connections,
         empty.settings_mcp_control_user_connections,
         empty.settings_mcp_auto_approve_control,
+        empty.settings_mcp_consent_timeout_allow,
         empty.mcp_controlling,
         empty.mcp_consent_visible,
+        empty.mcp_consent_timeout_allow,
     ] {
         assert!(!flag);
     }
@@ -3065,6 +3156,15 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
         &empty.settings_mcp_status_text,
         &empty.settings_mcp_boundaries_text,
         &empty.settings_mcp_host_config_text,
+        &empty.settings_mcp_control_grant_minutes_text,
+        &empty.settings_mcp_consent_timeout_secs_text,
+        &empty.mcp_controlling_agent_name,
+        &empty.mcp_controlling_agent_icon,
+        &empty.mcp_consent_agent_name,
+        &empty.mcp_consent_agent_icon,
+        &empty.mcp_consent_target_title,
+        &empty.mcp_consent_target_detail,
+        &empty.mcp_consent_kind,
     ] {
         assert_eq!(text, "");
     }
@@ -3082,6 +3182,8 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     ] {
         assert_eq!(index, 0);
     }
+    assert_eq!(empty.mcp_control_grant_minutes, 0);
+    assert_eq!(empty.mcp_consent_timeout_secs, 0);
     assert!(empty.settings_appearance_font_options.is_empty());
     assert!(empty.settings_sftp_editor_options.is_empty());
 
@@ -3117,6 +3219,19 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     assert!(!partial.settings_mcp_listen_lan);
     assert_eq!(partial.settings_mcp_port_text, "18765");
     assert_eq!(partial.settings_mcp_api_key_text, "");
+    assert_eq!(partial.settings_mcp_control_grant_minutes_text, "");
+    assert_eq!(partial.settings_mcp_consent_timeout_secs_text, "");
+    assert!(!partial.settings_mcp_consent_timeout_allow);
+    assert_eq!(partial.mcp_controlling_agent_name, "");
+    assert_eq!(partial.mcp_controlling_agent_icon, "");
+    assert_eq!(partial.mcp_consent_agent_name, "");
+    assert_eq!(partial.mcp_consent_agent_icon, "");
+    assert_eq!(partial.mcp_consent_target_title, "");
+    assert_eq!(partial.mcp_consent_target_detail, "");
+    assert_eq!(partial.mcp_consent_kind, "");
+    assert_eq!(partial.mcp_control_grant_minutes, 0);
+    assert_eq!(partial.mcp_consent_timeout_secs, 0);
+    assert!(!partial.mcp_consent_timeout_allow);
     assert_eq!(partial.settings_security_known_hosts_count, 0);
     assert_eq!(
         partial.settings_sftp_editor_options,

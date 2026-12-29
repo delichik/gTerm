@@ -721,6 +721,33 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "update_mcp_control_grant_minutes" => {
+            let a0 = arg_str(&args, 0)?;
+            let minutes = a0
+                .parse::<u32>()
+                .map_err(|_| format!("invalid MCP control grant minutes `{a0}`"))?;
+            runtime
+                .update_mcp_control_grant_minutes(minutes)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "update_mcp_consent_timeout_secs" => {
+            let a0 = arg_str(&args, 0)?;
+            let seconds = a0
+                .parse::<u32>()
+                .map_err(|_| format!("invalid MCP consent timeout seconds `{a0}`"))?;
+            runtime
+                .update_mcp_consent_timeout_secs(seconds)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "set_mcp_consent_timeout_allow" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_mcp_consent_timeout_allow(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
         "set_mcp_listen_lan" => {
             let lan = arg_bool(&args, 0)?;
             let mode = if lan {
@@ -2998,6 +3025,101 @@ mod tests {
                 // Bool arms still require a JSON bool, not a string placeholder.
                 assert!(dispatch(&mut runtime, "serial_set_dtr", json!(["true"])).is_err());
                 assert!(dispatch(&mut runtime, "serial_hex_send", json!([])).is_err());
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    /// MCP same-conversation grant + consent timeout settings: decimal text /
+    /// bool arguments are parsed, persisted on the Host and returned in both
+    /// the active MCP fields and the Settings mirrors.
+    #[test]
+    fn mcp_grant_and_consent_timeout_arms_persist_and_project() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+                let baseline =
+                    dispatch(&mut runtime, "projection", json!([])).expect("baseline projection");
+                assert_eq!(baseline["mcp_control_grant_minutes"], json!(60));
+                assert_eq!(baseline["mcp_consent_timeout_secs"], json!(60));
+                assert_eq!(baseline["mcp_consent_timeout_allow"], json!(false));
+                assert_eq!(baseline["mcp_controlling"], json!(false));
+                assert_eq!(baseline["mcp_consent_visible"], json!(false));
+                assert_eq!(baseline["mcp_controlling_agent_name"], json!(""));
+                assert_eq!(baseline["mcp_controlling_agent_icon"], json!(""));
+                assert_eq!(baseline["mcp_consent_agent_name"], json!(""));
+                assert_eq!(baseline["mcp_consent_agent_icon"], json!(""));
+                assert_eq!(baseline["mcp_consent_target_title"], json!(""));
+                assert_eq!(baseline["mcp_consent_target_detail"], json!(""));
+                assert_eq!(baseline["mcp_consent_kind"], json!(""));
+                assert_eq!(
+                    baseline["settings_mcp_control_grant_minutes_text"],
+                    json!("60")
+                );
+                assert_eq!(
+                    baseline["settings_mcp_consent_timeout_secs_text"],
+                    json!("60")
+                );
+                assert_eq!(baseline["settings_mcp_consent_timeout_allow"], json!(false));
+
+                let granted = dispatch(
+                    &mut runtime,
+                    "update_mcp_control_grant_minutes",
+                    json!(["15"]),
+                )
+                .expect("update_mcp_control_grant_minutes");
+                assert_eq!(granted["mcp_control_grant_minutes"], json!(15));
+                assert_eq!(
+                    granted["settings_mcp_control_grant_minutes_text"],
+                    json!("15")
+                );
+                assert_eq!(runtime.config_document.ui.mcp_control_grant_minutes, 15);
+
+                let timeout = dispatch(
+                    &mut runtime,
+                    "update_mcp_consent_timeout_secs",
+                    json!(["30"]),
+                )
+                .expect("update_mcp_consent_timeout_secs");
+                assert_eq!(timeout["mcp_consent_timeout_secs"], json!(30));
+                assert_eq!(
+                    timeout["settings_mcp_consent_timeout_secs_text"],
+                    json!("30")
+                );
+                assert_eq!(runtime.config_document.ui.mcp_consent_timeout_secs, 30);
+
+                let allow = dispatch(&mut runtime, "set_mcp_consent_timeout_allow", json!([true]))
+                    .expect("set_mcp_consent_timeout_allow");
+                assert_eq!(allow["mcp_consent_timeout_allow"], json!(true));
+                assert_eq!(allow["settings_mcp_consent_timeout_allow"], json!(true));
+                assert!(runtime.config_document.ui.mcp_consent_timeout_allow);
+
+                // Non-decimal text / non-bool arguments are rejected.
+                assert!(dispatch(
+                    &mut runtime,
+                    "update_mcp_control_grant_minutes",
+                    json!(["abc"])
+                )
+                .is_err());
+                assert!(
+                    dispatch(&mut runtime, "update_mcp_control_grant_minutes", json!([])).is_err()
+                );
+                assert!(dispatch(
+                    &mut runtime,
+                    "update_mcp_consent_timeout_secs",
+                    json!(["-1"])
+                )
+                .is_err());
+                assert!(dispatch(
+                    &mut runtime,
+                    "set_mcp_consent_timeout_allow",
+                    json!(["true"])
+                )
+                .is_err());
             })
             .expect("spawn test thread")
             .join()

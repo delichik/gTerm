@@ -945,6 +945,16 @@ pub fn state_from_projection(
     // drives the modal consent dialog (no local optimistic clearing).
     state.mcp_controlling = projection.mcp_controlling;
     state.mcp_consent_visible = projection.mcp_consent_visible;
+    state.mcp_controlling_agent_name = projection.mcp_controlling_agent_name.clone();
+    state.mcp_controlling_agent_icon = projection.mcp_controlling_agent_icon.clone();
+    state.mcp_consent_agent_name = projection.mcp_consent_agent_name.clone();
+    state.mcp_consent_agent_icon = projection.mcp_consent_agent_icon.clone();
+    state.mcp_consent_target_title = projection.mcp_consent_target_title.clone();
+    state.mcp_consent_target_detail = projection.mcp_consent_target_detail.clone();
+    state.mcp_consent_kind = projection.mcp_consent_kind.clone();
+    state.mcp_control_grant_minutes = projection.mcp_control_grant_minutes;
+    state.mcp_consent_timeout_secs = projection.mcp_consent_timeout_secs;
+    state.mcp_consent_timeout_allow = projection.mcp_consent_timeout_allow;
     state.plugin_ui = projection.plugin_ui.clone();
     state.status = StatusInfo {
         connection: ConnectionState::from_wire(&projection.status_connection_state_text),
@@ -1865,21 +1875,47 @@ mod tests {
     fn projection_maps_mcp_control_lock_and_pending_consent() {
         let projection = ShellProjection::from_value(serde_json::json!({
             "mcp_controlling": true,
-            "mcp_consent_visible": false
+            "mcp_consent_visible": false,
+            "mcp_controlling_agent_name": "Claude",
+            "mcp_controlling_agent_icon": "claude",
+            "mcp_control_grant_minutes": 15,
+            "mcp_consent_timeout_secs": 30,
+            "mcp_consent_timeout_allow": false
         }))
         .expect("mcp control projection decodes");
         let state = state_from_projection(&projection, &crate::view::ShellState::default());
         assert!(state.mcp_controlling);
         assert!(!state.mcp_consent_visible);
+        assert_eq!(state.mcp_controlling_agent_name, "Claude");
+        assert_eq!(state.mcp_controlling_agent_icon, "claude");
+        assert_eq!(state.mcp_control_grant_minutes, 15);
+        assert_eq!(state.mcp_consent_timeout_secs, 30);
+        assert!(!state.mcp_consent_timeout_allow);
+        assert!(state.mcp_consent_agent_name.is_empty());
+        assert!(state.mcp_consent_kind.is_empty());
 
         let asking = ShellProjection::from_value(serde_json::json!({
             "mcp_controlling": false,
-            "mcp_consent_visible": true
+            "mcp_consent_visible": true,
+            "mcp_consent_agent_name": "Codex",
+            "mcp_consent_agent_icon": "codex",
+            "mcp_consent_target_title": "web-01",
+            "mcp_consent_target_detail": "root@example.com:22",
+            "mcp_consent_kind": "control",
+            "mcp_consent_timeout_allow": true
         }))
         .expect("mcp consent projection decodes");
         let state = state_from_projection(&asking, &crate::view::ShellState::default());
         assert!(!state.mcp_controlling);
         assert!(state.mcp_consent_visible);
+        assert_eq!(state.mcp_consent_agent_name, "Codex");
+        assert_eq!(state.mcp_consent_agent_icon, "codex");
+        assert_eq!(state.mcp_consent_target_title, "web-01");
+        assert_eq!(state.mcp_consent_target_detail, "root@example.com:22");
+        assert_eq!(state.mcp_consent_kind, "control");
+        assert!(state.mcp_consent_timeout_allow);
+        assert!(state.mcp_controlling_agent_name.is_empty());
+        assert!(state.mcp_controlling_agent_icon.is_empty());
 
         // Missing in an older payload -> both default to false (no dialog,
         // no control indicators); the wire struct owns those defaults.
@@ -1887,6 +1923,16 @@ mod tests {
         let state = state_from_projection(&legacy, &crate::view::ShellState::default());
         assert!(!state.mcp_controlling);
         assert!(!state.mcp_consent_visible);
+        assert!(state.mcp_controlling_agent_name.is_empty());
+        assert!(state.mcp_controlling_agent_icon.is_empty());
+        assert!(state.mcp_consent_agent_name.is_empty());
+        assert!(state.mcp_consent_agent_icon.is_empty());
+        assert!(state.mcp_consent_target_title.is_empty());
+        assert!(state.mcp_consent_target_detail.is_empty());
+        assert!(state.mcp_consent_kind.is_empty());
+        assert_eq!(state.mcp_control_grant_minutes, 0);
+        assert_eq!(state.mcp_consent_timeout_secs, 0);
+        assert!(!state.mcp_consent_timeout_allow);
     }
 
     // --- projection -> view state -------------------------------------------

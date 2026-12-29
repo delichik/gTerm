@@ -647,11 +647,32 @@ impl AppRuntime {
                 .ui
                 .mcp_control_user_connections,
             settings_mcp_auto_approve_control: self.config_document.ui.mcp_auto_approve_control,
+            settings_mcp_control_grant_minutes_text: self
+                .config_document
+                .ui
+                .mcp_control_grant_minutes
+                .to_string(),
+            settings_mcp_consent_timeout_secs_text: self
+                .config_document
+                .ui
+                .mcp_consent_timeout_secs
+                .to_string(),
+            settings_mcp_consent_timeout_allow: self.config_document.ui.mcp_consent_timeout_allow,
             settings_mcp_status_text: self.mcp_status_kind().to_owned(),
             settings_mcp_boundaries_text: self.mcp_status_detail(),
             settings_mcp_host_config_text: self.mcp_host_config_text(),
-            mcp_controlling: self.mcp.is_controlling(),
+            mcp_controlling: self.mcp_controlling_for_tab(&projection_window_active_tab),
             mcp_consent_visible: self.mcp.consent_visible(),
+            mcp_controlling_agent_name: self.mcp_active_agent_name().to_owned(),
+            mcp_controlling_agent_icon: self.mcp_active_agent_icon().to_owned(),
+            mcp_consent_agent_name: self.mcp_pending_agent_name().to_owned(),
+            mcp_consent_agent_icon: self.mcp_pending_agent_icon().to_owned(),
+            mcp_consent_target_title: self.mcp_pending_target_title().to_owned(),
+            mcp_consent_target_detail: self.mcp_pending_target_detail().to_owned(),
+            mcp_consent_kind: self.mcp_pending_kind().to_owned(),
+            mcp_control_grant_minutes: self.mcp_control_grant_minutes(),
+            mcp_consent_timeout_secs: self.mcp_consent_timeout_secs(),
+            mcp_consent_timeout_allow: self.mcp_consent_timeout_allow(),
             settings_debug_log_dir_text: self.debug_log_dir().display().to_string(),
             settings_terminal_status_kind_text: self.settings_terminal_status.kind_id().to_owned(),
             settings_terminal_status_field_text: self
@@ -2552,6 +2573,17 @@ pub struct AppProjection {
     pub settings_mcp_control_user_connections: bool,
     /// Whether MCP `request_control` skips the consent dialog.
     pub settings_mcp_auto_approve_control: bool,
+    /// Settings → MCP → same-conversation control-grant lifetime (decimal
+    /// minutes text for the input).
+    #[serde(default)]
+    pub settings_mcp_control_grant_minutes_text: String,
+    /// Settings → MCP → consent auto-timeout (decimal seconds text).
+    #[serde(default)]
+    pub settings_mcp_consent_timeout_secs_text: String,
+    /// Settings → MCP → whether a consent timeout allows the pending request
+    /// (`false` rejects it).
+    #[serde(default)]
+    pub settings_mcp_consent_timeout_allow: bool,
     /// Settings → MCP status **kind id** (`disabled` / `starting` / `ready` /
     /// `failed` / `controlling` / `awaiting-consent`); the sentence is rendered
     /// by `TextFormats.settings-mcp-status` (see `AppRuntime::mcp_status_kind`).
@@ -2565,10 +2597,46 @@ pub struct AppProjection {
     /// HTTP MCP client config snippet generated from the configured
     /// `mcp_listen` host + `mcp_port` (`/mcp` Streamable HTTP endpoint).
     pub settings_mcp_host_config_text: String,
-    /// AI currently holds the MCP control lock.
+    /// AI currently holds the MCP control lock for the projected window's
+    /// active tab (`AppRuntime::mcp_controlling_for_tab`).
     pub mcp_controlling: bool,
     /// MCP consent dialog should be visible.
     pub mcp_consent_visible: bool,
+    /// Display name of the agent currently controlling the projected window's
+    /// active tab (empty when none).
+    #[serde(default)]
+    pub mcp_controlling_agent_name: String,
+    /// Icon id of the agent currently controlling the projected window's
+    /// active tab (empty when none).
+    #[serde(default)]
+    pub mcp_controlling_agent_icon: String,
+    /// Display name of the agent waiting for consent (empty when none).
+    #[serde(default)]
+    pub mcp_consent_agent_name: String,
+    /// Icon id of the agent waiting for consent (empty when none).
+    #[serde(default)]
+    pub mcp_consent_agent_icon: String,
+    /// Title of the target the pending MCP consent would affect (empty when
+    /// none).
+    #[serde(default)]
+    pub mcp_consent_target_title: String,
+    /// Detail line for the pending MCP consent target (empty when none).
+    #[serde(default)]
+    pub mcp_consent_target_detail: String,
+    /// Pending MCP consent kind: `control` / `create` / `duplicate`, or empty
+    /// when no consent is pending.
+    #[serde(default)]
+    pub mcp_consent_kind: String,
+    /// Same-conversation lifetime of an MCP control grant, in minutes.
+    #[serde(default)]
+    pub mcp_control_grant_minutes: u32,
+    /// Seconds before an unanswered MCP consent prompt auto-resolves.
+    #[serde(default)]
+    pub mcp_consent_timeout_secs: u32,
+    /// Whether an unanswered MCP consent prompt allows (`true`) or denies
+    /// (`false`) the pending request.
+    #[serde(default)]
+    pub mcp_consent_timeout_allow: bool,
     /// Absolute path of the debug log directory.
     pub settings_debug_log_dir_text: String,
     pub settings_terminal_status_kind_text: String,
