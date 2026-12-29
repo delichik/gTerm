@@ -1651,6 +1651,9 @@ pub enum ShellAction {
     /// Tools > Keyboard Shortcuts...: open the native modeless Keyboard
     /// Shortcuts tool window (Shell-local, no Host call).
     OpenShortcuts,
+    /// Tools > Plugin Manager...: open the native Plugin Manager tool window
+    /// (Shell-local, no Host call; management actions use the plugin_* calls).
+    OpenPluginsManager,
     /// Terminal context menu > Open Link: open the detected http(s) URL under
     /// the right-click pointer in the system browser. Shell-local (GPUI
     /// `App::open_url`); no Host call. Only present when the context menu was
@@ -2004,6 +2007,7 @@ impl ShellAction {
             | ShellAction::OpenSessionsManager
             | ShellAction::OpenFind
             | ShellAction::OpenShortcuts
+            | ShellAction::OpenPluginsManager
             | ShellAction::OpenTerminalLink { .. }
             | ShellAction::CancelNewFolder
             | ShellAction::EditSavedSession { .. }
@@ -2834,6 +2838,7 @@ impl ShellState {
             | ShellAction::OpenSessionsManager
             | ShellAction::OpenFind
             | ShellAction::OpenShortcuts
+            | ShellAction::OpenPluginsManager
             | ShellAction::OpenTerminalLink { .. }
             | ShellAction::OpenLogging
             | ShellAction::NewFolder

@@ -686,6 +686,13 @@ pub fn build_top_menu(menu: TopMenu, state: &ShellState) -> Vec<MenuItem> {
             .shortcut_for(state, "tools.logging.open")
             .icon("file"),
             MenuItem::new(
+                "Plugin Manager...",
+                true,
+                Some(ShellAction::OpenPluginsManager),
+                "Install, scan, configure and remove plugins.",
+            )
+            .icon("connect"),
+            MenuItem::new(
                 "Keyboard Shortcuts...",
                 true,
                 Some(ShellAction::OpenShortcuts),

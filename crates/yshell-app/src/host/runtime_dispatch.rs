@@ -2193,6 +2193,15 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             let id = arg_str(&args, 0)?;
             runtime.plugin_retry(&id)
         }
+        "plugin_refresh" => runtime.plugin_refresh(),
+        "plugin_install" => {
+            let source = arg_str(&args, 0)?;
+            runtime.plugin_install(&source)
+        }
+        "plugin_uninstall" => {
+            let id = arg_str(&args, 0)?;
+            runtime.plugin_uninstall(&id)
+        }
         "plugin_setting_update" => {
             let id = arg_str(&args, 0)?;
             let key = arg_str(&args, 1)?;

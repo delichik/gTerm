@@ -28,7 +28,8 @@
   | `proxy.provider` | `proxy.open` / `proxy.close` | Host 的 SSH 连接经插件提供的 SOCKS5 或 HTTP CONNECT 代理出站 |
 
   例外：`settings.apply` 会发给每个运行中的插件（即使没声明 `settings`，此时参数里是空映射）；`ui.request` 任何运行中的插件都可以用来请求用户输入。
-- **开发工具现状。** 目前只有 `cargo` + Rust SDK（`crates/yshell-plugin-sdk`）+ 示例插件；没有插件专用 CLI，SDK 标注 `publish = false`，没有发布到 crates.io，只能通过本仓库路径依赖。**没有图形安装器、插件市场或在线仓库，也没有运行中重新扫描/热加载插件目录的入口**：安装靠手动复制文件，重启 yshell 后生效。
+- **插件管理入口。** 打开 **工具 → 插件管理…**（Tools → Plugin Manager…）可管理已安装插件：**安装插件…**（选择本地文件夹，内含 `plugin.json` 和 `entry`）、**重新扫描**、启用/停用、**重试**、**卸载**（需二次确认）、配置设置，以及查看/刷新插件面板。Host 负责校验、安全复制到 `plugins/installed/<id>/`、注册并默认启用；无需重启 yshell。**没有插件市场/在线安装/zip 安装**，同名插件需先卸载再安装。
+- **开发工具现状。** 目前只有 `cargo` + Rust SDK（`crates/yshell-plugin-sdk`）+ 示例插件；没有插件专用 CLI，SDK 标注 `publish = false`，没有发布到 crates.io，只能通过本仓库路径依赖。也可以手动把插件放进 `plugins/installed/<id>/`，再在 **工具 → 插件管理…** 点 **重新扫描** 让 Host 发现。
 
 ## 目录布局与安装
 
@@ -58,22 +59,25 @@ plugins/
 
 `plugins/installed/` 和 `plugin.json` 的位置由 Host 固定；`state.toml`、`settings/`、`data/`、`logs/plugins/` 由 Host 维护。插件需要读取自己的数据时，应以启动参数给的数据目录为准，不要假设当前目录。
 
-### 安装步骤
+### 安装步骤（图形界面）
 
 1. 构建出插件可执行文件（或编译好的原生程序）。
-2. 创建目录 `{config_dir}/plugins/installed/<id>/`，**目录名必须与 `plugin.json` 的 `id` 完全一致**（Host 扫描只接受合法 slug，目录名不合法时会直接跳过）。
-3. 把 `plugin.json` 和 `entry` 及其依赖文件复制进去，保持 `entry` 的相对路径正确。Host 从安装目录解析 `entry`，要求它是已存在的文件。
-4. **重启 yshell。** Host 只在启动时扫描 `plugins/installed/`；新文件或修改后的清单不会被正在运行的实例自动发现，需要重启。
-5. 打开 **设置 → 插件**。没有在 `state.toml` 中登记过的新插件默认是停用状态。找到卡片后拨动开关启用；Host 会写入 `state.toml` 并启动进程。卡片会显示状态（`stopped`/`starting`/`running`/`failed`）和错误文字。
+2. 准备一个本地文件夹，里面放 `plugin.json` 和 `entry` 指向的文件及其依赖。**文件夹本身的名字可以任意**；清单的 `id` 决定安装后的目录名。
+3. 打开 **工具 → 插件管理…**，点 **安装插件…**，选择这个文件夹。Host 会校验清单、`id`、`entry` 相对路径与文件是否存在，再把整个文件夹复制到 `{config_dir}/plugins/installed/<id>/`（复制失败不会留下半成品）。
+4. 安装成功后插件会写入 `state.toml` 并**默认启用**，Host 立即启动它。卡片会显示状态（`stopped`/`starting`/`running`/`failed`）和错误文字。
+5. 如果 `id` 已安装，会提示先卸载再安装；首期不支持覆盖升级。
 
-同一页上还有：
+同一窗口还能：
 
+- **重新扫描**：重新扫描 `plugins/installed/`，发现手动新增的目录、更新清单或移除已不存在的插件。仍在且未变化的插件不会被打断；已启用插件的清单发生变化会重启；已移除插件的进程会被停止并清掉对应卡片。
+- **启用/停用开关**：写入 `state.toml` 并启动/停止进程。
 - **重试**：插件失败后可手动重启并清零自动重启预算。
+- **卸载**：卡片上的“卸载”会先显示确认；确认后停止进程并删除安装目录、`state.toml` 登记、设置、`plugins/data/<id>/` 与日志（此操作不可撤销，请先备份数据）。取消不发请求。
 - **展开卡片**：编辑清单声明的设置，点“保存”才会落盘并向运行中的插件下发 `settings.apply`；点“取消”丢弃这次编辑。
 - **连接**：`session.provider` 插件从这里发起 `session.choose`，随后 Host 调用 `session.resolve` 并建立会话。不是通过“新建连接/快速连接”的会话列表选择插件。
-- **插件停靠面板**：`panel.provider` 的内容显示在名为“插件”的停靠面板；“刷新面板”会重新调用各运行中插件的 `panel.describe`。
+- **插件面板**：`panel.provider` 的内容显示在名为“插件”的停靠面板，也会列在插件管理窗口里；“刷新面板”会重新调用各运行中插件的 `panel.describe`。
 
-新增文件、替换可执行文件或修改清单后同样需要重启 yshell；修改设置则不需要重启插件进程，保存后通过 `settings.apply` 下发。
+手动安装时仍然可以直接创建 `{config_dir}/plugins/installed/<id>/`（**目录名必须与 `plugin.json` 的 `id` 完全一致**），放好 `plugin.json` 与 `entry` 后在 **工具 → 插件管理…** 点 **重新扫描**。没有在 `state.toml` 中登记过的插件默认是停用状态，需要在卡片上拨动开关启用。修改设置不需要重启插件进程，保存后通过 `settings.apply` 下发。
 
 ### `plugin.json` 速查
 
@@ -159,10 +163,10 @@ cargo build --offline -p gterm-plugin-example-session --target-dir target
 
 ### 安装并试用
 
-1. 创建 `{config_dir}\plugins\installed\session-demo\`（目录名取清单里的 `id`，不是 Cargo 包名）。
-2. 把构建产物 `gterm-plugin-example-session.exe` 和示例目录的 `plugin.json` 复制进去。
-3. 重启 yshell。若用仓库内调试版并想隔离配置，可从仓库根启动 `target\debug\gterm.exe --config-dir <config-dir>`，其中 `<config-dir>` 就是上一步用的配置目录。
-4. 进入 **设置 → 插件**，启用 `Session Demo`，等状态变为运行中（`running`）。
+1. 创建一个本地文件夹（名字任意，例如 `session-demo` 构建输出目录），放入构建产物 `gterm-plugin-example-session.exe` 和示例目录的 `plugin.json`。
+2. 若用仓库内调试版并想隔离配置，可从仓库根启动 `target\debug\gterm.exe --config-dir <config-dir>`，其中 `<config-dir>` 是隔离的配置目录。
+3. 打开 **工具 → 插件管理…**，点 **安装插件…** 选择上一步的文件夹；Host 会把它安装为 `plugins/installed/session-demo/` 并默认启用。等卡片状态变为运行中（`running`）。
+4. 如果插件已存在于 `plugins/installed/session-demo/`（手动复制），直接打开 **工具 → 插件管理…** 点 **重新扫描**，再在卡片上启用 `Session Demo`。
 5. 点卡片上的 **连接**，在“新建连接”表单里选择协议、填写参数，再点“连接”。SSH 密码留空时会在连接阶段再询问一次；示例只把密码缓存在进程内存里，不写进 `selection`，插件重启后会重新询问。Telnet 和串口使用协议默认项（串口固定 115200 8N1，设备默认预填 `COM3`，可改）。
 6. 展开卡片修改默认协议、主机、用户名或密码，点“保存”；再打开“插件”停靠面板可看到“使用说明”面板。
 
@@ -189,7 +193,7 @@ cargo build --offline -p gterm-plugin-example-session --target-dir target
 
 - **stderr 是插件的日志出口。** Host 启动插件时把 stderr 追加写入 `{config_dir}/logs/plugins/<id>.log`；每次启动都追加，不做自动轮转，必要时手动清理。用 `eprintln!("session-demo: ...")` 即可（示例在 `settings_apply` 里有一行）。
 - **stdout 被丢弃，stdin 为空。** 不要靠 `println!` 输出调试信息，也不要等标准输入；通信只走 loopback TCP，**绝不要在 stderr/stdout 上写协议行**。
-- **启动失败与清单错误** 显示在“设置 → 插件”的卡片错误文字中（例如目录名与 `id` 不符、`entry` 不存在、`plugin.json` 不合法、握手超时、协议 JSON 错误）。Host 自己的 tracing 日志是应用日志，不是这份插件日志。
+- **启动失败与清单错误** 显示在 **工具 → 插件管理…** 的卡片错误文字中（例如目录名与 `id` 不符、`entry` 不存在、`plugin.json` 不合法、握手超时、协议 JSON 错误）。安装失败/扫描失败也会在状态栏提示。
 - **运行中报错** 例如插件返回的 `WireError`、Host 调用超时、进程意外退出，会进入卡片错误文字/状态；插件进程内的具体原因要写在 stderr 日志里。
 - **连接被 Host 关闭是正常退出路径。** 关闭 yshell、停用或重启插件时，SDK 的 `run` 会返回 `Err(...)`；示例据此打印一行并 `exit(1)`，这不必当作故障。
 - **设置下发没有反应** 时先确认插件处于运行中且实现了 `settings_apply`；Host 在插件进入运行中、以及每次保存设置后发送它（超时 15 秒）。保存后 Host 还会把**非密钥**设置的快照写到 `{config_dir}/plugins/data/<id>/settings.json`（best effort）；`secret` 值从不写入该文件，只经 `settings.apply` 明文下发。
@@ -206,19 +210,19 @@ cargo build --offline -p gterm-plugin-example-session --target-dir target
 ## 限制与现状
 
 - 协议 v1：只支持本机 loopback TCP 多进程；无动态库、无进程内插件、无事件推送。
-- 没有图形安装器/市场/在线安装，没有运行中热加载或目录重扫，没有插件专用 CLI。
+- 没有插件市场/在线安装/zip 安装，没有插件专用 CLI；支持 **工具 → 插件管理…** 里从本地文件夹安装、重新扫描、启用/停用、重试、卸载。
 - `key.provider` 只支持 `ssh-ed25519` 公钥认证，返回裸 64 字节签名；`proxy.provider` 只支持 `socks5`、`http_connect`；`session.provider` 返回 SSH/Telnet/串口三种连接。
 - 验证现状：协议与 SDK 有基于 mock Host（loopback TCP）的单元/集成测试，示例插件可编译；完整的真机 UI 端到端链路尚未实机验收。文档描述的是当前仓库代码的实际行为。
 
 ## 常见问题
 
-**装好后在“设置 → 插件”里看不到？**
+**装好后在“工具 → 插件管理…”里看不到？**
 
-确认路径是 `{config_dir}/plugins/installed/<id>/plugin.json`、目录名与清单 `id` 一致且是合法 slug（只允许小写字母、数字、`_`、`-`），然后重启 yshell。目录名不合法时 Host 会直接跳过该目录；清单缺失或不合法时会显示为 `failed` 并带原因。还要确认 yshell 启动时用的 `{config_dir}` 就是你拷贝的那个（默认值见上表，或用 `--config-dir` 指定）。
+图形安装时确认所选文件夹里有 `plugin.json` 和 `entry` 指向的文件；手动安装时确认路径是 `{config_dir}/plugins/installed/<id>/plugin.json`、目录名与清单 `id` 一致且是合法 slug（只允许小写字母、数字、`_`、`-`），然后打开 **工具 → 插件管理…** 点 **重新扫描**。目录名不合法时 Host 会直接跳过该目录；清单缺失或不合法时会显示为 `failed` 并带原因。还要确认 yshell 启动时用的 `{config_dir}` 就是你拷贝的那个（默认值见上表，或用 `--config-dir` 指定）。
 
 **卡片显示 failed / 一直起不来？**
 
-先看卡片错误和 `logs/plugins/<id>.log`。常见原因：目录名与 `id` 不同；`entry` 文件名或后缀不对（Windows 上要包含 `.exe`）；清单版本/字段校验失败；连接或握手超时（Host 等待接入最多 15 秒，接入后读取 `hello` 也有 15 秒超时）；握手 token 或 `plugin_id` 不符。修复后重启 yshell 或点“重试”。等待时留意插件是否在等 stdin 或先做了很慢的初始化。
+先看卡片错误和 `logs/plugins/<id>.log`。常见原因：目录名与 `id` 不同；`entry` 文件名或后缀不对（Windows 上要包含 `.exe`）；清单版本/字段校验失败；连接或握手超时（Host 等待接入最多 15 秒，接入后读取 `hello` 也有 15 秒超时）；握手 token 或 `plugin_id` 不符。修复文件后在 **工具 → 插件管理…** 点 **重新扫描**，再点卡片上的“重试”。等待时留意插件是否在等 stdin 或先做了很慢的初始化。
 
 **为什么保存设置后插件收不到？**
 

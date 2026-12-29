@@ -58,6 +58,35 @@ pub struct InstalledPlugin {
     pub load_error: String,
 }
 
+/// Result of a background plugin-management job, applied on the Host main loop
+/// by [`crate::host::HostService`]'s plugin pump.
+#[derive(Debug)]
+pub enum PluginManagementOutcome {
+    Refresh {
+        result: Result<Vec<InstalledPlugin>, String>,
+    },
+    Install {
+        result: Box<Result<InstalledPlugin, String>>,
+    },
+}
+
+/// What one directory rescan changed in the plugin hub.
+#[derive(Debug, Clone, Default)]
+pub struct PluginRefreshReport {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+    pub restarted: Vec<String>,
+}
+
+/// Validated local-folder install, ready to copy on a background thread.
+#[derive(Debug, Clone)]
+pub struct PluginInstallPlan {
+    pub manifest: PluginManifest,
+    pub source_dir: PathBuf,
+    pub target_dir: PathBuf,
+}
+
 /// Lifecycle status of one plugin instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginRunStatus {
@@ -141,9 +170,34 @@ pub struct PluginCallHandle {
 /// Commands queued for [`crate::host::HostService`] to apply to child processes.
 #[derive(Debug, Clone)]
 pub enum PluginCommand {
-    Start { id: String, manual: bool },
-    Stop { id: String },
-    Restart { id: String, manual: bool },
+    Start {
+        id: String,
+        manual: bool,
+    },
+    Stop {
+        id: String,
+    },
+    Restart {
+        id: String,
+        manual: bool,
+    },
+    /// Stop the supervised child (if any) and mark the plugin failed with this
+    /// error (used when a rescan finds an invalid manifest).
+    Fail {
+        id: String,
+        error: String,
+    },
+}
+
+impl PluginCommand {
+    fn plugin_id(&self) -> Option<&str> {
+        match self {
+            PluginCommand::Start { id, .. }
+            | PluginCommand::Stop { id }
+            | PluginCommand::Restart { id, .. }
+            | PluginCommand::Fail { id, .. } => Some(id.as_str()),
+        }
+    }
 }
 
 /// Specification returned by [`PluginHost::begin_start`] so the HostService
@@ -242,7 +296,8 @@ impl fmt::Debug for PluginPromptResponder {
     }
 }
 
-/// Events drained by the Host supervisor tick and applied to the runtime.
+/// Outcome of a background plugin-management operation.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum PluginEvent {
     StateChanged {
@@ -300,9 +355,15 @@ struct HubState {
     events: VecDeque<PluginEvent>,
     commands: VecDeque<PluginCommand>,
     shutting_down: bool,
+    /// One plugin-management operation (install copy / directory rescan)
+    /// runs in the background at a time; the UI disables its actions meanwhile.
+    management_in_flight: bool,
+    /// Finished background operations, drained on the Host main loop.
+    management_results: VecDeque<PluginManagementOutcome>,
 }
 
 struct PluginHostInner {
+    config_dir: PathBuf,
     wakeup: HostWakeup,
     state: Mutex<HubState>,
 }
@@ -364,6 +425,7 @@ impl PluginHost {
         }
         Self {
             inner: Arc::new(PluginHostInner {
+                config_dir: config_dir.to_path_buf(),
                 wakeup,
                 state: Mutex::new(HubState {
                     installed: installed_map,
@@ -374,6 +436,8 @@ impl PluginHost {
                     events: VecDeque::new(),
                     commands,
                     shutting_down: false,
+                    management_in_flight: false,
+                    management_results: VecDeque::new(),
                 }),
             }),
         }
@@ -547,6 +611,336 @@ impl PluginHost {
         Ok(())
     }
 
+    /// Whether `plugin_id` is currently present in the hub's installed map.
+    #[must_use]
+    pub fn is_installed(&self, plugin_id: &str) -> bool {
+        self.inner
+            .state
+            .lock()
+            .map(|state| state.installed.contains_key(plugin_id))
+            .unwrap_or(false)
+    }
+
+    /// PID of the currently supervised child of `plugin_id`, if any.
+    #[must_use]
+    pub fn plugin_pid(&self, plugin_id: &str) -> Option<u32> {
+        let state = self.inner.state.lock().ok()?;
+        state.slots.get(plugin_id).and_then(|slot| slot.pid)
+    }
+
+    /// Whether the hub has started shutting down.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .map(|state| state.shutting_down)
+            .unwrap_or(true)
+    }
+
+    /// Claims the single plugin-management slot. Only one install copy or
+    /// directory rescan may run at a time; the slot is released by
+    /// [`Self::finish_management`] after the Host applied the outcome (or when a
+    /// request was rejected before any background work started).
+    pub fn begin_management(&self) -> Result<(), String> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| "plugin host state is unavailable".to_owned())?;
+        if state.shutting_down {
+            return Err("host is shutting down".to_owned());
+        }
+        if state.management_in_flight {
+            return Err("another plugin operation is in progress; try again shortly".to_owned());
+        }
+        state.management_in_flight = true;
+        Ok(())
+    }
+
+    /// Releases the plugin-management slot without an outcome.
+    pub fn finish_management(&self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.management_in_flight = false;
+        }
+    }
+
+    /// Queues a finished background operation for the Host plugin pump.
+    pub fn complete_management(&self, outcome: PluginManagementOutcome) {
+        {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return;
+            };
+            state.management_results.push_back(outcome);
+        }
+        self.notify();
+    }
+
+    /// Drains finished background plugin-management operations.
+    #[must_use]
+    pub fn take_management_results(&self) -> Vec<PluginManagementOutcome> {
+        let Ok(mut state) = self.inner.state.lock() else {
+            return Vec::new();
+        };
+        let results = std::mem::take(&mut state.management_results);
+        results.into_iter().collect()
+    }
+
+    /// Reconciles the hub's installed map and slots with a fresh directory
+    /// scan. Plugins that vanished are stopped (through the Host pump) and
+    /// their pending calls failed; plugins whose manifest changed while enabled
+    /// are restarted; plugins whose manifest and enabled flag are unchanged,
+    /// including running ones, are left untouched.
+    pub fn apply_installed_scan(
+        &self,
+        scan: Vec<InstalledPlugin>,
+    ) -> Result<PluginRefreshReport, String> {
+        let registry = PluginStore::new(&self.inner.config_dir).registry();
+        let scan_map: BTreeMap<String, InstalledPlugin> = scan
+            .into_iter()
+            .map(|plugin| (plugin.id.clone(), plugin))
+            .collect();
+        let mut report = PluginRefreshReport::default();
+        {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return Err("plugin host state is unavailable".to_owned());
+            };
+            if state.shutting_down {
+                return Err("host is shutting down".to_owned());
+            }
+            let removed_ids: Vec<String> = state
+                .installed
+                .keys()
+                .filter(|id| !scan_map.contains_key(*id))
+                .cloned()
+                .collect();
+            for id in removed_ids {
+                if let Some(slot) = state.slots.remove(&id) {
+                    close_slot(slot);
+                }
+                state.installed.remove(&id);
+                state
+                    .commands
+                    .retain(|command| command.plugin_id() != Some(id.as_str()));
+                fail_pending_for_plugin(
+                    &mut state,
+                    &id,
+                    PluginCallError::Disconnected("plugin was removed".to_owned()),
+                );
+                state
+                    .commands
+                    .push_back(PluginCommand::Stop { id: id.clone() });
+                report.removed.push(id);
+            }
+            for (id, plugin) in scan_map {
+                let valid = plugin.manifest.is_some();
+                let enabled = registry.is_enabled(&id);
+                let previous = state.installed.get(&id).cloned();
+                let Some(previous) = previous else {
+                    if let Some(slot) = state.slots.remove(&id) {
+                        close_slot(slot);
+                    }
+                    state.installed.insert(id.clone(), plugin.clone());
+                    state.slots.insert(
+                        id.clone(),
+                        PluginSlot {
+                            enabled,
+                            status: if valid {
+                                PluginRunStatus::Stopped
+                            } else {
+                                PluginRunStatus::Failed
+                            },
+                            error: plugin.load_error.clone(),
+                            generation: 0,
+                            pid: None,
+                            writer: None,
+                            alive: None,
+                            retry_at: None,
+                            auto_restarts: 0,
+                            ready_at: None,
+                        },
+                    );
+                    state
+                        .commands
+                        .retain(|command| command.plugin_id() != Some(id.as_str()));
+                    if enabled && valid {
+                        state.commands.push_back(PluginCommand::Start {
+                            id: id.clone(),
+                            manual: true,
+                        });
+                        report.restarted.push(id.clone());
+                    }
+                    report.added.push(id);
+                    continue;
+                };
+                let manifest_changed = previous.manifest != plugin.manifest
+                    || previous.load_error != plugin.load_error;
+                let slot_enabled = state.slots.get(&id).map(|slot| slot.enabled);
+                let enabled_changed = slot_enabled != Some(enabled);
+                state.installed.insert(id.clone(), plugin.clone());
+                if !manifest_changed && !enabled_changed {
+                    continue;
+                }
+                if !state.slots.contains_key(&id) {
+                    state.slots.insert(
+                        id.clone(),
+                        PluginSlot {
+                            enabled,
+                            status: if valid {
+                                PluginRunStatus::Stopped
+                            } else {
+                                PluginRunStatus::Failed
+                            },
+                            error: plugin.load_error.clone(),
+                            generation: 0,
+                            pid: None,
+                            writer: None,
+                            alive: None,
+                            retry_at: None,
+                            auto_restarts: 0,
+                            ready_at: None,
+                        },
+                    );
+                    state
+                        .commands
+                        .retain(|command| command.plugin_id() != Some(id.as_str()));
+                    if enabled && valid {
+                        state.commands.push_back(PluginCommand::Start {
+                            id: id.clone(),
+                            manual: true,
+                        });
+                        report.restarted.push(id.clone());
+                    }
+                    if manifest_changed {
+                        report.changed.push(id);
+                    }
+                    continue;
+                }
+                if let Some(slot) = state.slots.get_mut(&id) {
+                    slot.enabled = enabled;
+                }
+                state
+                    .commands
+                    .retain(|command| command.plugin_id() != Some(id.as_str()));
+                if !valid {
+                    state.commands.push_back(PluginCommand::Fail {
+                        id: id.clone(),
+                        error: plugin.load_error.clone(),
+                    });
+                } else if enabled {
+                    if let Some(slot) = state.slots.get_mut(&id) {
+                        slot.retry_at = None;
+                    }
+                    state.commands.push_back(PluginCommand::Restart {
+                        id: id.clone(),
+                        manual: true,
+                    });
+                    report.restarted.push(id.clone());
+                } else {
+                    mark_slot_stopped_locked(&mut state, &id);
+                    if let Some(slot) = state.slots.get_mut(&id) {
+                        slot.enabled = false;
+                        slot.retry_at = None;
+                        slot.auto_restarts = 0;
+                    }
+                    state
+                        .commands
+                        .push_back(PluginCommand::Stop { id: id.clone() });
+                }
+                if manifest_changed {
+                    report.changed.push(id);
+                }
+            }
+        }
+        self.notify();
+        Ok(report)
+    }
+
+    /// Registers a successfully copied install in the hub (always enabled) and
+    /// queues its first start.
+    pub fn apply_install(&self, plugin: InstalledPlugin) -> Result<(), String> {
+        let id = plugin.id.clone();
+        {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return Err("plugin host state is unavailable".to_owned());
+            };
+            if state.shutting_down {
+                return Err("host is shutting down".to_owned());
+            }
+            if state.installed.contains_key(&id) {
+                return Err(format!("plugin `{id}` is already installed"));
+            }
+            if let Some(slot) = state.slots.remove(&id) {
+                close_slot(slot);
+            }
+            let valid = plugin.manifest.is_some();
+            state.slots.insert(
+                id.clone(),
+                PluginSlot {
+                    enabled: true,
+                    status: if valid {
+                        PluginRunStatus::Stopped
+                    } else {
+                        PluginRunStatus::Failed
+                    },
+                    error: plugin.load_error.clone(),
+                    generation: 0,
+                    pid: None,
+                    writer: None,
+                    alive: None,
+                    retry_at: None,
+                    auto_restarts: 0,
+                    ready_at: None,
+                },
+            );
+            state.installed.insert(id.clone(), plugin);
+            state
+                .commands
+                .retain(|command| command.plugin_id() != Some(id.as_str()));
+            if valid {
+                state.commands.push_back(PluginCommand::Start {
+                    id: id.clone(),
+                    manual: true,
+                });
+            }
+        }
+        self.notify();
+        Ok(())
+    }
+
+    /// Removes an installed plugin from the in-memory hub (after its process
+    /// was stopped and its files removed). Pending calls fail and queued
+    /// lifecycle commands for the id are dropped so nothing restarts it.
+    pub fn remove_installed(&self, plugin_id: &str) -> bool {
+        let changed;
+        {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return false;
+            };
+            let had_slot = state.slots.remove(plugin_id);
+            let slot_present = had_slot.is_some();
+            let had_installed = state.installed.remove(plugin_id).is_some();
+            if let Some(slot) = had_slot {
+                close_slot(slot);
+            }
+            changed = slot_present || had_installed;
+            if changed {
+                state
+                    .commands
+                    .retain(|command| command.plugin_id() != Some(plugin_id));
+                fail_pending_for_plugin(
+                    &mut state,
+                    plugin_id,
+                    PluginCallError::Disconnected("plugin was uninstalled".to_owned()),
+                );
+            }
+        }
+        if changed {
+            self.notify();
+        }
+        changed
+    }
+
     /// Claims a start generation for `plugin_id`; `None` when it cannot start
     /// (disabled, invalid manifest, already starting/running or shutting down).
     pub fn begin_start(&self, plugin_id: &str, manual: bool) -> Option<PluginStartSpec> {
@@ -713,52 +1107,48 @@ impl PluginHost {
     /// Marks the plugin stopped (manual disable/restart/stop). Invalidates the
     /// current generation and fails pending calls.
     pub fn mark_stopped(&self, plugin_id: &str) {
-        let mut changed = false;
-        {
+        let changed = {
             let Ok(mut state) = self.inner.state.lock() else {
                 return;
             };
-            if let Some(slot) = state.slots.get_mut(plugin_id) {
-                changed = slot.status != PluginRunStatus::Stopped
-                    || slot.writer.is_some()
-                    || slot.alive.is_some();
-                slot.status = PluginRunStatus::Stopped;
-                slot.generation = 0;
-                slot.error.clear();
-                slot.pid = None;
-                if let Some(writer) = slot.writer.take() {
-                    writer.close();
-                }
-                if let Some(alive) = slot.alive.take() {
-                    alive.store(false, Ordering::SeqCst);
-                }
-                slot.ready_at = None;
-                slot.retry_at = None;
-            }
-            let ids: Vec<u64> = state
-                .pending
-                .iter()
-                .filter(|(_, pending)| pending.plugin_id == plugin_id)
-                .map(|(id, _)| *id)
-                .collect();
-            for id in ids {
-                if let Some(pending) = state.pending.remove(&id) {
-                    deliver_pending_error(
-                        &mut state,
-                        pending,
-                        PluginCallError::Disconnected("plugin was stopped".to_owned()),
-                    );
-                }
-            }
-            if changed {
-                state.events.push_back(PluginEvent::StateChanged {
-                    plugin_id: plugin_id.to_owned(),
-                    status: PluginRunStatus::Stopped,
-                    error: String::new(),
-                    generation: 0,
-                });
-            }
+            mark_slot_stopped_locked(&mut state, plugin_id)
+        };
+        if changed {
+            self.notify();
         }
+    }
+
+    /// Marks a plugin failed (invalid manifest after a rescan) and cancels
+    /// requests issued for its old generation.
+    pub fn mark_failed(&self, plugin_id: &str, error: String) {
+        let changed = {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return;
+            };
+            let generation = state.slots.get(plugin_id).map(|slot| slot.generation);
+            let Some(generation) = generation else {
+                return;
+            };
+            let changed = mark_slot_stopped_locked(&mut state, plugin_id);
+            if let Some(slot) = state.slots.get_mut(plugin_id) {
+                slot.status = PluginRunStatus::Failed;
+                slot.error = error.clone();
+                slot.retry_at = None;
+                slot.auto_restarts = 0;
+            }
+            fail_pending_for_plugin(
+                &mut state,
+                plugin_id,
+                PluginCallError::Disconnected(error.clone()),
+            );
+            state.events.push_back(PluginEvent::StateChanged {
+                plugin_id: plugin_id.to_owned(),
+                status: PluginRunStatus::Failed,
+                error,
+                generation,
+            });
+            changed || state.slots.contains_key(plugin_id)
+        };
         if changed {
             self.notify();
         }
@@ -766,12 +1156,16 @@ impl PluginHost {
 
     /// Host shutdown: cancels in-flight requests, closes connections and marks
     /// every plugin stopped. HostService kills the child processes.
+    ///
+    /// Before shutting down, [`Self::mark_failed`] records a non-restarting
+    /// failure for a plugin whose manifest became invalid during a rescan.
     pub fn shutdown(&self) {
         {
             let Ok(mut state) = self.inner.state.lock() else {
                 return;
             };
             state.shutting_down = true;
+            state.management_results.clear();
             let pending_ids: Vec<u64> = state.pending.keys().copied().collect();
             for id in &pending_ids {
                 if let Some(pending) = state.pending.get(id) {
@@ -1180,6 +1574,69 @@ impl PluginHost {
     }
 }
 
+fn close_slot(slot: PluginSlot) {
+    if let Some(writer) = slot.writer {
+        writer.close();
+    }
+    if let Some(alive) = slot.alive {
+        alive.store(false, Ordering::SeqCst);
+    }
+}
+
+fn fail_pending_for_plugin(state: &mut HubState, plugin_id: &str, error: PluginCallError) -> bool {
+    let ids: Vec<u64> = state
+        .pending
+        .iter()
+        .filter(|(_, pending)| pending.plugin_id == plugin_id)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut failed = false;
+    for id in ids {
+        if let Some(pending) = state.pending.remove(&id) {
+            deliver_pending_error(state, pending, error.clone());
+            failed = true;
+        }
+    }
+    failed
+}
+
+/// Marks one slot stopped and fails its pending calls. Returns `true` when the
+/// visible state changed (and a `Stopped` event was queued).
+fn mark_slot_stopped_locked(state: &mut HubState, plugin_id: &str) -> bool {
+    let mut changed = false;
+    if let Some(slot) = state.slots.get_mut(plugin_id) {
+        changed = slot.status != PluginRunStatus::Stopped
+            || slot.writer.is_some()
+            || slot.alive.is_some();
+        slot.status = PluginRunStatus::Stopped;
+        slot.generation = 0;
+        slot.error.clear();
+        slot.pid = None;
+        if let Some(writer) = slot.writer.take() {
+            writer.close();
+        }
+        if let Some(alive) = slot.alive.take() {
+            alive.store(false, Ordering::SeqCst);
+        }
+        slot.ready_at = None;
+        slot.retry_at = None;
+    }
+    fail_pending_for_plugin(
+        state,
+        plugin_id,
+        PluginCallError::Disconnected("plugin was stopped".to_owned()),
+    );
+    if changed {
+        state.events.push_back(PluginEvent::StateChanged {
+            plugin_id: plugin_id.to_owned(),
+            status: PluginRunStatus::Stopped,
+            error: String::new(),
+            generation: 0,
+        });
+    }
+    changed
+}
+
 fn fail_generation_locked(
     state: &mut HubState,
     plugin_id: &str,
@@ -1281,17 +1738,315 @@ pub fn plugin_data_dir(config_dir: &Path, plugin_id: &str) -> PathBuf {
         .join(plugin_id)
 }
 
-/// Scans `{config_dir}/plugins/installed/<id>/plugin.json` and validates every
-/// manifest with [`validate_manifest`]. Invalid plugins are still returned with
-/// `manifest: None` and a human-readable `load_error` so the UI can show them.
+/// Validates one local folder as a plugin install source: readable folder,
+/// valid `plugin.json`, a relative `entry` that exists inside the folder and
+/// an install target that does not exist yet. Never touches the install
+/// directory (the copy runs later on a background thread).
+pub fn plan_plugin_install(
+    config_dir: &Path,
+    source_dir: &Path,
+) -> Result<PluginInstallPlan, String> {
+    if source_dir.as_os_str().is_empty() {
+        return Err("a plugin folder is required".to_owned());
+    }
+    let metadata = std::fs::metadata(source_dir)
+        .map_err(|error| format!("cannot open the selected folder: {error}"))?;
+    if !metadata.is_dir() {
+        return Err("select a folder that contains plugin.json".to_owned());
+    }
+    let source_dir = source_dir
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve the selected folder: {error}"))?;
+    let installed_root = installed_plugins_dir(config_dir);
+    if let Ok(root) = installed_root.canonicalize() {
+        if source_dir.starts_with(&root) {
+            return Err("cannot install a plugin from inside the plugin install folder".to_owned());
+        }
+    }
+    let manifest = read_manifest_file(&source_dir.join(MANIFEST_FILE_NAME))
+        .map_err(|error| format!("the selected folder is not a valid plugin: {error}"))?;
+    let entry_relative = manifest.entry.replace('\\', "/");
+    if entry_relative.is_empty() || entry_relative.starts_with('/') || entry_relative.contains(':')
+    {
+        return Err(format!(
+            "plugin entry `{}` must be a relative path inside the plugin folder",
+            manifest.entry
+        ));
+    }
+    let entry_path = source_dir.join(&entry_relative);
+    let entry_canonical = entry_path.canonicalize().map_err(|error| {
+        format!(
+            "plugin entry `{}` was not found in the selected folder: {error}",
+            manifest.entry
+        )
+    })?;
+    if !entry_canonical.starts_with(&source_dir) {
+        return Err(format!(
+            "plugin entry `{}` must stay inside the plugin folder",
+            manifest.entry
+        ));
+    }
+    if !entry_canonical.is_file() {
+        return Err(format!("plugin entry `{}` is not a file", manifest.entry));
+    }
+    let id = manifest.id.clone();
+    if !is_valid_plugin_id(&id) {
+        return Err(format!("invalid plugin id `{id}`"));
+    }
+    let target_dir = installed_root.join(&id);
+    if target_dir.parent() != Some(installed_root.as_path()) {
+        return Err("the plugin install path escapes the install folder".to_owned());
+    }
+    if std::fs::symlink_metadata(&target_dir).is_ok() {
+        return Err(format!(
+            "plugin `{id}` is already installed; uninstall it before installing again"
+        ));
+    }
+    Ok(PluginInstallPlan {
+        manifest,
+        source_dir,
+        target_dir,
+    })
+}
+
+/// Copies a validated install into a temporary sibling folder and moves it to
+/// `plugins/installed/<id>` only after the whole tree copied successfully.
+/// Symbols links and special files inside the source are rejected.
+pub fn copy_plugin_plan(plan: PluginInstallPlan) -> Result<InstalledPlugin, String> {
+    let PluginInstallPlan {
+        manifest,
+        source_dir,
+        target_dir,
+    } = plan;
+    let Some(installed_root) = target_dir.parent().map(Path::to_path_buf) else {
+        return Err("invalid plugin install path".to_owned());
+    };
+    if target_dir.file_name().and_then(|name| name.to_str()) != Some(manifest.id.as_str()) {
+        return Err("invalid plugin install path".to_owned());
+    }
+    if std::fs::symlink_metadata(&target_dir).is_ok() {
+        return Err(format!(
+            "plugin `{}` is already installed; uninstall it before installing again",
+            manifest.id
+        ));
+    }
+    std::fs::create_dir_all(&installed_root)
+        .map_err(|error| format!("failed to create the plugin install folder: {error}"))?;
+    let token = random_token()?;
+    let temp_dir = installed_root.join(format!(".{}.installing-{}", manifest.id, token));
+    if temp_dir.parent() != Some(installed_root.as_path()) {
+        return Err("the temporary install path escapes the install folder".to_owned());
+    }
+    if let Err(error) = copy_dir_contents(&source_dir, &temp_dir) {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return Err(format!("failed to copy the plugin folder: {error}"));
+    }
+    if std::fs::symlink_metadata(&target_dir).is_ok() {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return Err(format!(
+            "plugin `{}` is already installed; uninstall it before installing again",
+            manifest.id
+        ));
+    }
+    if let Err(error) = std::fs::rename(&temp_dir, &target_dir) {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return Err(format!("failed to move the plugin into place: {error}"));
+    }
+    Ok(InstalledPlugin {
+        id: manifest.id.clone(),
+        install_dir: target_dir,
+        manifest: Some(manifest),
+        load_error: String::new(),
+    })
+}
+
+/// Plans and copies one local plugin folder synchronously (helper used by
+/// tests and local callers; the Host runs the copy on a background thread).
+pub fn install_plugin_from_dir(
+    config_dir: &Path,
+    source_dir: &Path,
+) -> Result<InstalledPlugin, String> {
+    let plan = plan_plugin_install(config_dir, source_dir)?;
+    copy_plugin_plan(plan)
+}
+
+fn copy_dir_contents(source: &Path, destination: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(destination)
+        .map_err(|error| format!("create {}: {error}", destination.display()))?;
+    let entries =
+        std::fs::read_dir(source).map_err(|error| format!("read {}: {error}", source.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read {}: {error}", source.display()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("stat {}: {error}", entry.path().display()))?;
+        let path = entry.path();
+        let target = destination.join(entry.file_name());
+        if file_type.is_symlink() {
+            return Err(format!(
+                "plugin folder contains a symbolic link: {}",
+                path.display()
+            ));
+        }
+        if file_type.is_dir() {
+            copy_dir_contents(&path, &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&path, &target)
+                .map_err(|error| format!("copy {}: {error}", path.display()))?;
+        } else {
+            return Err(format!(
+                "plugin folder contains an unsupported entry: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Removes `plugins/installed/<id>` (missing is fine). Rejects unsafe ids and
+/// resolves only a direct child of the installed directory.
+pub fn remove_installed_plugin_dir(config_dir: &Path, id: &str) -> Result<(), String> {
+    if !is_valid_plugin_id(id) {
+        return Err(format!("invalid plugin id `{id}`"));
+    }
+    let path = installed_plugins_dir(config_dir).join(id);
+    if path.file_name().and_then(|name| name.to_str()) != Some(id) {
+        return Err("invalid plugin install path".to_owned());
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                std::fs::remove_file(&path)
+                    .map_err(|error| format!("failed to remove plugin `{id}`: {error}"))
+            } else {
+                std::fs::remove_dir_all(&path).map_err(|error| {
+                    format!("failed to remove plugin folder {}: {error}", path.display())
+                })
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("failed to inspect plugin folder: {error}")),
+    }
+}
+
+/// Removes the plugin registry entry, settings file, data directory and log
+/// file for `id`. Each resource is best-effort and errors are returned for
+/// logging; the installed package directory is handled separately (fatal).
+pub fn purge_plugin_state_files(config_dir: &Path, id: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    if !is_valid_plugin_id(id) {
+        errors.push(format!("invalid plugin id `{id}`"));
+        return errors;
+    }
+    let mut store = PluginStore::new(config_dir);
+    if let Err(error) = store.remove(id) {
+        errors.push(format!("failed to remove plugin registry entry: {error}"));
+    }
+    if let Err(error) = store.delete_settings(id) {
+        errors.push(format!("failed to remove plugin settings: {error}"));
+    }
+    let data_dir = plugin_data_dir(config_dir, id);
+    if let Err(error) = remove_path_if_present(&data_dir) {
+        errors.push(format!("failed to remove plugin data: {error}"));
+    }
+    let log = config_dir
+        .join("logs")
+        .join("plugins")
+        .join(format!("{id}.log"));
+    match std::fs::symlink_metadata(&log) {
+        Ok(_) => {
+            if let Err(error) = std::fs::remove_file(&log) {
+                errors.push(format!("failed to remove plugin log: {error}"));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => errors.push(format!("failed to inspect plugin log: {error}")),
+    }
+    errors
+}
+
+/// Full file-state uninstall (package dir first, then registry/settings/data/
+/// log). Used by tests and simple callers; the Host reports auxiliary cleanup
+/// errors as warnings while the package removal is fatal.
+pub fn uninstall_plugin_files(config_dir: &Path, id: &str) -> Result<(), String> {
+    remove_installed_plugin_dir(config_dir, id)?;
+    let errors = purge_plugin_state_files(config_dir, id);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn remove_path_if_present(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                std::fs::remove_file(path)
+            } else {
+                std::fs::remove_dir_all(path)
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Terminates one plugin child and waits (bounded) for it to exit so a
+/// Windows executable lock is released before its install folder is deleted.
+/// On Unix unlink works while the process is dying, so the Host's reaping loop
+/// is left to collect the child after the kill signal.
 #[must_use]
-pub fn scan_installed_plugins(config_dir: &Path) -> Vec<InstalledPlugin> {
+pub fn terminate_and_wait_pid(pid: u32, timeout: Duration) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    if !crate::host::liveness::process_is_alive(pid) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let _ = crate::host::liveness::force_terminate_pid(pid);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !crate::host::liveness::process_is_alive(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = crate::host::liveness::force_terminate_pid(pid);
+        !crate::host::liveness::process_is_alive(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = timeout;
+        let _ = crate::host::liveness::force_terminate_pid(pid);
+        true
+    }
+}
+
+/// Scans `{config_dir}/plugins/installed/<id>/plugin.json` and returns the
+/// scanned plugins. A missing installed directory is empty; a directory that
+/// exists but cannot be read is an error so a rescan never wipes plugins on an
+/// I/O failure.
+pub fn try_scan_installed_plugins(config_dir: &Path) -> Result<Vec<InstalledPlugin>, String> {
     let directory = installed_plugins_dir(config_dir);
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return Vec::new();
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "failed to read plugin directory {}: {error}",
+                directory.display()
+            ))
+        }
     };
     let mut plugins = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("failed to read plugin directory: {error}"))?;
         let install_dir = entry.path();
         if !install_dir.is_dir() {
             continue;
@@ -1317,10 +2072,18 @@ pub fn scan_installed_plugins(config_dir: &Path) -> Vec<InstalledPlugin> {
         });
     }
     plugins.sort_by(|left, right| left.id.cmp(&right.id));
-    plugins
+    Ok(plugins)
 }
 
-fn read_and_validate_manifest(path: &Path, dir_id: &str) -> Result<PluginManifest, String> {
+/// Scans `{config_dir}/plugins/installed/<id>/plugin.json` and validates every
+/// manifest with [`validate_manifest`]. Invalid plugins are still returned with
+/// `manifest: None` and a human-readable `load_error` so the UI can show them.
+#[must_use]
+pub fn scan_installed_plugins(config_dir: &Path) -> Vec<InstalledPlugin> {
+    try_scan_installed_plugins(config_dir).unwrap_or_default()
+}
+
+fn read_manifest_file(path: &Path) -> Result<PluginManifest, String> {
     let bytes =
         std::fs::read(path).map_err(|error| format!("failed to read plugin.json: {error}"))?;
     if bytes.len() > MAX_MANIFEST_BYTES {
@@ -1331,6 +2094,11 @@ fn read_and_validate_manifest(path: &Path, dir_id: &str) -> Result<PluginManifes
     let manifest: PluginManifest =
         serde_json::from_slice(&bytes).map_err(|error| format!("invalid plugin.json: {error}"))?;
     validate_manifest(&manifest).map_err(|error| format!("invalid plugin manifest: {error}"))?;
+    Ok(manifest)
+}
+
+fn read_and_validate_manifest(path: &Path, dir_id: &str) -> Result<PluginManifest, String> {
+    let manifest = read_manifest_file(path)?;
     if manifest.id != dir_id {
         return Err(format!(
             "manifest id `{}` does not match its install directory `{dir_id}`",
@@ -2054,5 +2822,249 @@ mod tests {
         assert_eq!(plugins.len(), 1);
         assert!(plugins[0].manifest.is_none());
         assert!(!plugins[0].load_error.is_empty());
+    }
+
+    fn write_valid_manifest(dir: &Path, id: &str, entry: &str, version: &str) {
+        std::fs::create_dir_all(dir).expect("manifest dir");
+        std::fs::write(
+            dir.join(MANIFEST_FILE_NAME),
+            json!({
+                "manifest_version": 1,
+                "id": id,
+                "name": format!("Plugin {id}"),
+                "version": version,
+                "entry": entry,
+                "protocol": 1
+            })
+            .to_string(),
+        )
+        .expect("write manifest");
+    }
+
+    fn make_plugin_source(base: &Path, folder: &str, id: &str, version: &str) -> PathBuf {
+        let source = base.join(folder);
+        write_valid_manifest(&source, id, "plugin.exe", version);
+        std::fs::write(source.join("plugin.exe"), b"not-a-real-executable").expect("write entry");
+        source
+    }
+
+    #[test]
+    fn install_helper_copies_manifest_and_entry_and_rejects_duplicates() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let config = temp.path().join("config");
+        let source = make_plugin_source(temp.path(), "source", "demo", "1.0.0");
+        let installed = install_plugin_from_dir(&config, &source).expect("install");
+        assert_eq!(installed.id, "demo");
+        let target = installed_plugins_dir(&config).join("demo");
+        assert_eq!(installed.install_dir, target);
+        assert!(target.join(MANIFEST_FILE_NAME).is_file());
+        assert!(target.join("plugin.exe").is_file());
+        let scanned = scan_installed_plugins(&config);
+        assert_eq!(scanned.len(), 1);
+        assert!(scanned[0].manifest.is_some());
+        // No temporary staging directory is left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(installed_plugins_dir(&config))
+            .expect("read installed")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with('.'))
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+        let duplicate = install_plugin_from_dir(&config, &source).expect_err("duplicate");
+        assert!(
+            duplicate.contains("already installed"),
+            "duplicate error must be explicit: {duplicate}"
+        );
+    }
+
+    #[test]
+    fn install_helper_validates_manifest_entry_and_source_location() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let config = temp.path().join("config");
+        // Missing plugin.json.
+        let missing_manifest = temp.path().join("no-manifest");
+        std::fs::create_dir_all(&missing_manifest).expect("dir");
+        let error = plan_plugin_install(&config, &missing_manifest).expect_err("no manifest");
+        assert!(error.contains("plugin.json"), "{error}");
+        // Manifest present, entry missing.
+        let missing_entry = temp.path().join("no-entry");
+        write_valid_manifest(&missing_entry, "demo", "missing.exe", "1.0.0");
+        let error = plan_plugin_install(&config, &missing_entry).expect_err("no entry");
+        assert!(error.contains("entry"), "{error}");
+        // Invalid manifest id.
+        let bad_id = temp.path().join("bad-id");
+        write_valid_manifest(&bad_id, "Bad ID", "plugin.exe", "1.0.0");
+        std::fs::write(bad_id.join("plugin.exe"), b"x").expect("entry");
+        assert!(plan_plugin_install(&config, &bad_id).is_err());
+        // Absolute entry path is rejected by manifest validation.
+        let absolute_entry = temp.path().join("absolute-entry");
+        write_valid_manifest(&absolute_entry, "demo", "/tmp/plugin.exe", "1.0.0");
+        assert!(plan_plugin_install(&config, &absolute_entry).is_err());
+        // Installing from inside the installed directory is rejected.
+        let installed_source = installed_plugins_dir(&config).join("outer");
+        write_valid_manifest(&installed_source, "outer", "plugin.exe", "1.0.0");
+        std::fs::write(installed_source.join("plugin.exe"), b"x").expect("entry");
+        let error = plan_plugin_install(&config, &installed_source).expect_err("inside root");
+        assert!(
+            error.contains("inside the plugin install folder"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn uninstall_helper_removes_package_registry_settings_data_and_log_only() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let config = temp.path().join("config");
+        let source_demo = make_plugin_source(temp.path(), "src-demo", "demo", "1.0.0");
+        let source_other = make_plugin_source(temp.path(), "src-other", "other", "1.0.0");
+        install_plugin_from_dir(&config, &source_demo).expect("install demo");
+        install_plugin_from_dir(&config, &source_other).expect("install other");
+        let mut store = PluginStore::new(&config);
+        store.register("demo", true).expect("register demo");
+        store.register("other", true).expect("register other");
+        let mut settings = yshell_config::PluginSettings::new();
+        settings.insert("endpoint", toml::Value::String("value".to_owned()));
+        store
+            .save_settings("demo", &settings)
+            .expect("save settings");
+        let data_dir = plugin_data_dir(&config, "demo");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::write(data_dir.join("state.txt"), b"data").expect("data file");
+        let log_dir = config.join("logs").join("plugins");
+        std::fs::create_dir_all(&log_dir).expect("log dir");
+        std::fs::write(log_dir.join("demo.log"), b"log").expect("log");
+        let unrelated = config.join("unrelated.txt");
+        std::fs::write(&unrelated, b"keep").expect("unrelated");
+
+        // Invalid ids never touch the filesystem.
+        assert!(uninstall_plugin_files(&config, "../demo").is_err());
+        assert!(unrelated.is_file());
+
+        uninstall_plugin_files(&config, "demo").expect("uninstall");
+        assert!(!installed_plugins_dir(&config).join("demo").exists());
+        assert!(!data_dir.exists());
+        assert!(!log_dir.join("demo.log").exists());
+        let store = PluginStore::new(&config);
+        assert!(!store.registry().plugins.contains_key("demo"));
+        assert!(!store.settings_file("demo").expect("settings path").exists());
+        // The sibling plugin and unrelated files stay intact.
+        assert!(installed_plugins_dir(&config).join("other").is_dir());
+        assert!(store.registry().is_enabled("other"));
+        assert!(unrelated.is_file());
+    }
+
+    #[test]
+    fn rescan_discovers_added_updated_and_removed_plugins_without_spurious_restarts() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let config = temp.path().join("config");
+        let installed_root = installed_plugins_dir(&config);
+        let a_dir = installed_root.join("alpha");
+        let b_dir = installed_root.join("beta");
+        write_valid_manifest(&a_dir, "alpha", "alpha.exe", "1.0.0");
+        std::fs::write(a_dir.join("alpha.exe"), b"a").expect("alpha entry");
+        write_valid_manifest(&b_dir, "beta", "beta.exe", "1.0.0");
+        std::fs::write(b_dir.join("beta.exe"), b"b").expect("beta entry");
+        let mut store = PluginStore::new(&config);
+        store.register("alpha", true).expect("enable alpha");
+        store.register("beta", true).expect("enable beta");
+
+        let hub = PluginHost::new(&config, crate::host::HostWakeup::new());
+        // Startup queues the two enabled starts; drain them before the rescan.
+        let startup = hub.take_commands();
+        assert_eq!(startup.len(), 2);
+
+        // Same directory: ordinary refresh does not restart anything.
+        let unchanged_scan = scan_installed_plugins(&config);
+        let report = hub
+            .apply_installed_scan(unchanged_scan.clone())
+            .expect("rescan");
+        assert!(report.added.is_empty() && report.removed.is_empty() && report.changed.is_empty());
+        assert!(report.restarted.is_empty());
+        assert!(hub.take_commands().is_empty());
+
+        // Update alpha's manifest, remove beta, add gamma (enabled).
+        write_valid_manifest(&a_dir, "alpha", "alpha.exe", "2.0.0");
+        std::fs::remove_dir_all(&b_dir).expect("remove beta dir");
+        let c_dir = installed_root.join("gamma");
+        write_valid_manifest(&c_dir, "gamma", "gamma.exe", "1.0.0");
+        std::fs::write(c_dir.join("gamma.exe"), b"c").expect("gamma entry");
+        store.register("gamma", true).expect("enable gamma");
+        let scan = scan_installed_plugins(&config);
+        assert_eq!(
+            scan.iter()
+                .map(|plugin| plugin.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "gamma"]
+        );
+        let report = hub
+            .apply_installed_scan(scan.clone())
+            .expect("rescan changes");
+        assert_eq!(report.removed, vec!["beta".to_owned()]);
+        assert_eq!(report.added, vec!["gamma".to_owned()]);
+        assert_eq!(report.changed, vec!["alpha".to_owned()]);
+        assert!(report.restarted.contains(&"alpha".to_owned()));
+        assert!(report.restarted.contains(&"gamma".to_owned()));
+        assert!(!hub.is_installed("beta"));
+        assert!(hub.is_installed("alpha") && hub.is_installed("gamma"));
+        let commands = hub.take_commands();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                PluginCommand::Stop { id } if id == "beta"
+            )),
+            "{commands:?}"
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                PluginCommand::Restart { id, .. } if id == "alpha"
+            )),
+            "{commands:?}"
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                PluginCommand::Start { id, .. } if id == "gamma"
+            )),
+            "{commands:?}"
+        );
+
+        // A rescan with no further changes is quiet again.
+        let report = hub.apply_installed_scan(scan).expect("steady rescan");
+        assert!(report.restarted.is_empty());
+        assert!(hub.take_commands().is_empty());
+    }
+
+    #[test]
+    fn plugin_store_register_remove_and_settings_deletion_roundtrip() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let config = temp.path();
+        let mut store = PluginStore::new(config);
+        store.register("demo", true).expect("register");
+        assert!(store.registry().is_enabled("demo"));
+        let mut settings = yshell_config::PluginSettings::new();
+        settings.insert("host", toml::Value::String("example".to_owned()));
+        store
+            .save_settings("demo", &settings)
+            .expect("save settings");
+        let path = store.settings_file("demo").expect("settings path");
+        assert!(path.is_file());
+        store.delete_settings("demo").expect("delete settings");
+        assert!(!path.exists());
+        // Deleting a missing settings file is a no-op.
+        store
+            .delete_settings("demo")
+            .expect("delete missing settings");
+        store.remove("demo").expect("remove");
+        assert!(!store.registry().plugins.contains_key("demo"));
+        // A fresh store sees the removal persisted on disk.
+        assert!(!PluginStore::new(config)
+            .registry()
+            .plugins
+            .contains_key("demo"));
     }
 }

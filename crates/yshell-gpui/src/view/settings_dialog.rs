@@ -579,7 +579,7 @@ fn settings_tr(en: &'static str) -> &'static str {
 
 /// Left-navigation sections of the Settings dialog, in display order (the
 /// historical Slint order: General, Appearance, Terminal, Security, MCP,
-/// Advanced, SFTP, then the plugin manager).
+/// Advanced, SFTP). Plugin management lives in its own Tools window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     #[default]
@@ -590,12 +590,11 @@ pub enum SettingsTab {
     Mcp,
     Advanced,
     Sftp,
-    Plugins,
 }
 
 impl SettingsTab {
     /// Every tab, in display order (also the keyboard Up/Down cycle order).
-    pub const ALL: [SettingsTab; 8] = [
+    pub const ALL: [SettingsTab; 7] = [
         SettingsTab::General,
         SettingsTab::Appearance,
         SettingsTab::Terminal,
@@ -603,7 +602,6 @@ impl SettingsTab {
         SettingsTab::Mcp,
         SettingsTab::Advanced,
         SettingsTab::Sftp,
-        SettingsTab::Plugins,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -615,7 +613,6 @@ impl SettingsTab {
             SettingsTab::Mcp => "MCP",
             SettingsTab::Advanced => "Advanced",
             SettingsTab::Sftp => "SFTP",
-            SettingsTab::Plugins => "Plugins",
         }
     }
 
@@ -629,7 +626,6 @@ impl SettingsTab {
             SettingsTab::Mcp => "link",
             SettingsTab::Advanced => "code",
             SettingsTab::Sftp => "folder",
-            SettingsTab::Plugins => "connect",
         }
     }
 
@@ -645,7 +641,6 @@ impl SettingsTab {
             }
             SettingsTab::Advanced => "Debug logging and runtime paths.",
             SettingsTab::Sftp => "Defaults applied to new SFTP tabs.",
-            SettingsTab::Plugins => "Installed plugins, their settings and open panes.",
         }
     }
 
@@ -658,22 +653,20 @@ impl SettingsTab {
             SettingsTab::Security => SettingsTab::Mcp,
             SettingsTab::Mcp => SettingsTab::Advanced,
             SettingsTab::Advanced => SettingsTab::Sftp,
-            SettingsTab::Sftp => SettingsTab::Plugins,
-            SettingsTab::Plugins => SettingsTab::General,
+            SettingsTab::Sftp => SettingsTab::General,
         }
     }
 
     /// Previous tab, wrapping at the start.
     pub const fn previous(self) -> Self {
         match self {
-            SettingsTab::General => SettingsTab::Plugins,
+            SettingsTab::General => SettingsTab::Sftp,
             SettingsTab::Appearance => SettingsTab::General,
             SettingsTab::Terminal => SettingsTab::Appearance,
             SettingsTab::Security => SettingsTab::Terminal,
             SettingsTab::Mcp => SettingsTab::Security,
             SettingsTab::Advanced => SettingsTab::Mcp,
             SettingsTab::Sftp => SettingsTab::Advanced,
-            SettingsTab::Plugins => SettingsTab::Sftp,
         }
     }
 }
@@ -1792,17 +1785,9 @@ fn settings_focus_stops(dialog: &SettingsDialogState, view: &SettingsView) -> Ve
         SettingsTab::Advanced => {
             // Advanced holds diagnostics only; no editable controls.
         }
-        SettingsTab::Plugins => {
-            // The plugin page's text fields/itembuttons handle their own keys via
-            // `plugin_ui::plugin_settings_key`; the shared footer stays reachable.
-        }
     }
     stops.push(Close);
-    // Plugins have their own per-card Save/Cancel (Host `plugin_setting_save`
-    // / `plugin_setting_cancel`), never the built-in `save_settings_all`.
-    if dialog.tab != SettingsTab::Plugins {
-        stops.push(Save);
-    }
+    stops.push(Save);
     stops
 }
 
@@ -4832,7 +4817,6 @@ impl ShellView {
             SettingsTab::Mcp => Self::settings_mcp_page(theme, &view, &self.settings_dialog, cx),
             SettingsTab::Advanced => Self::settings_advanced_page(theme, &view),
             SettingsTab::Sftp => Self::settings_sftp_page(theme, &view, &self.settings_dialog, cx),
-            SettingsTab::Plugins => self.plugins_page(theme, cx),
         };
         let body = div()
             .id("settings-body")
@@ -4903,20 +4887,18 @@ impl ShellView {
                             this.apply_settings_edit(SettingsEdit::CloseSettings, window, cx);
                         },
                     ))
-                    .when(active != SettingsTab::Plugins, |el| {
-                        el.child(settings_button(
-                            SharedString::from("settings-save-button"),
-                            save_label,
-                            true,
-                            Some(SettingsFocus::Save),
-                            focus,
-                            theme,
-                            cx,
-                            |this, window, cx| {
-                                this.apply_settings_edit(SettingsEdit::SaveAll, window, cx);
-                            },
-                        ))
-                    }),
+                    .child(settings_button(
+                        SharedString::from("settings-save-button"),
+                        save_label,
+                        true,
+                        Some(SettingsFocus::Save),
+                        focus,
+                        theme,
+                        cx,
+                        |this, window, cx| {
+                            this.apply_settings_edit(SettingsEdit::SaveAll, window, cx);
+                        },
+                    )),
             );
 
         let content = div()
@@ -5069,15 +5051,6 @@ impl ShellView {
             Instant::now(),
         )
         .is_some()
-        {
-            return true;
-        }
-        // Settings → Plugins: a focused text/number/secret setting owns the
-        // keyboard (typing, caret, Enter commit, Tab to the next field, Esc to
-        // blur). When no field is focused it returns false and the normal
-        // Settings section/footer routing below runs.
-        if self.settings_dialog.tab == SettingsTab::Plugins
-            && super::plugin_ui::plugin_settings_key(self, ev, window, cx)
         {
             return true;
         }
@@ -8632,7 +8605,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_tabs_follow_the_historical_section_order_plus_plugins() {
+    fn settings_tabs_follow_the_historical_section_order() {
         assert_eq!(
             SettingsTab::ALL.map(SettingsTab::label),
             [
@@ -8642,11 +8615,10 @@ mod tests {
                 "Security",
                 "MCP",
                 "Advanced",
-                "SFTP",
-                "Plugins"
+                "SFTP"
             ]
         );
-        assert_eq!(SettingsTab::ALL.len(), 8);
+        assert_eq!(SettingsTab::ALL.len(), 7);
         assert_eq!(SettingsTab::default(), SettingsTab::General);
         let count = SettingsTab::ALL.len();
         for (index, tab) in SettingsTab::ALL.iter().enumerate() {
@@ -8661,11 +8633,9 @@ mod tests {
         assert_eq!(SettingsTab::Security.next(), SettingsTab::Mcp);
         assert_eq!(SettingsTab::Mcp.next(), SettingsTab::Advanced);
         assert_eq!(SettingsTab::Advanced.next(), SettingsTab::Sftp);
-        assert_eq!(SettingsTab::Sftp.next(), SettingsTab::Plugins);
-        assert_eq!(SettingsTab::Plugins.next(), SettingsTab::General);
-        assert_eq!(SettingsTab::General.previous(), SettingsTab::Plugins);
+        assert_eq!(SettingsTab::Sftp.next(), SettingsTab::General);
+        assert_eq!(SettingsTab::General.previous(), SettingsTab::Sftp);
         assert_eq!(SettingsTab::Sftp.previous(), SettingsTab::Advanced);
-        assert_eq!(SettingsTab::Plugins.previous(), SettingsTab::Sftp);
         assert_eq!(SettingsTab::Mcp.previous(), SettingsTab::Security);
     }
 

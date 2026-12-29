@@ -25,13 +25,13 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton,
-    ObjectFit, RenderImage, Rgba, Role, SharedString, Stateful, Toggled, Window,
+    ObjectFit, PathPromptOptions, RenderImage, Rgba, Role, SharedString, Stateful, Toggled, Window,
 };
 use image::{Frame, ImageBuffer, Rgba as ImageRgba};
 use yshell_plugin_wire::{
-    PluginCard, PluginFieldView, PluginPaneView, PluginPromptView, PluginSettingView, UiAnswer,
-    ANSWER_ACTION_CONFIRM, FIELD_KIND_CHOICE, FIELD_KIND_NUMBER, FIELD_KIND_SECRET,
-    FIELD_KIND_TEXT, FIELD_KIND_TOGGLE,
+    PluginCard, PluginFieldView, PluginPaneView, PluginPromptView, PluginSettingView,
+    PluginUiProjection, UiAnswer, ANSWER_ACTION_CONFIRM, FIELD_KIND_CHOICE, FIELD_KIND_NUMBER,
+    FIELD_KIND_SECRET, FIELD_KIND_TEXT, FIELD_KIND_TOGGLE,
 };
 
 use crate::terminal_input::quick_connect_prefer_text;
@@ -316,13 +316,84 @@ fn default_prompt_focus(prompt: &PluginPromptView) -> PromptFocus {
 /// View-local plugin UI state (Settings → Plugins page + prompt overlay).
 #[derive(Clone, Default)]
 pub struct PluginUiState {
+    /// The native Plugin Manager tool window is open (Shell-local lifecycle).
+    pub open: bool,
     /// Expanded plugin card id on the Settings → Plugins page.
     pub selected_plugin: Option<String>,
     /// Local setting drafts keyed by `(plugin id, setting id)`.
     pub setting_drafts: BTreeMap<(String, String), SettingDraft>,
     /// Focused editable setting (`plugin id`, `setting id`).
     pub setting_focus: Option<(String, String)>,
+    /// Plugin card whose uninstall confirmation row is visible.
+    pub pending_uninstall: Option<String>,
+    /// UI-local busy guard for an in-flight install copy or directory rescan.
+    pub management_busy: Option<PluginManagementBusy>,
+    /// Focused Plugin Manager control (Tab focus ring + Enter/Space).
+    pub manager_focus: Option<PluginManagerFocus>,
     pub prompt: PluginPromptState,
+}
+
+/// Fallback busy timeout so a lost reply can never strand the manager buttons.
+const PLUGIN_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginBusyKind {
+    Install,
+    Refresh,
+}
+
+impl PluginBusyKind {
+    fn busy_label(self) -> &'static str {
+        match self {
+            Self::Install => i18n::t("Installing…"),
+            Self::Refresh => i18n::t("Scanning…"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginManagementBusy {
+    pub kind: PluginBusyKind,
+    pub baseline_status: String,
+    pub baseline_kind: String,
+    pub baseline_cards: Vec<String>,
+    pub started_at: Instant,
+}
+
+impl PluginManagementBusy {
+    fn begin(kind: PluginBusyKind, state: &super::state::ShellState) -> Self {
+        Self {
+            kind,
+            baseline_status: state.status.status_text.clone(),
+            baseline_kind: state.status.status_kind.clone(),
+            baseline_cards: state
+                .plugin_ui
+                .plugins
+                .iter()
+                .map(|card| card.id.clone())
+                .collect(),
+            started_at: Instant::now(),
+        }
+    }
+}
+
+/// One focus stop of the Plugin Manager window. Setting inputs keep their own
+/// `setting_focus` and are entered from [`Self::CardSettings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginManagerFocus {
+    Install,
+    Refresh,
+    CardToggle(String),
+    CardUninstall(String),
+    CardCancelUninstall(String),
+    CardConfirmUninstall(String),
+    CardSettings(String),
+    CardSaveSettings(String),
+    CardCancelSettings(String),
+    CardRetry(String),
+    CardConnect(String),
+    RefreshPanes,
+    PaneRefresh(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -560,6 +631,363 @@ impl ShellView {
             cx,
         );
         cx.notify();
+    }
+
+    /// "Install plugin…" in the Plugin Manager window: open the native folder
+    /// picker and, if a folder is chosen, dispatch `plugin_install([path])`.
+    /// Cancelling the picker sends nothing.
+    pub(crate) fn plugin_pick_install_folder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_ui.management_busy.is_some() || !self.plugin_ui.open {
+            cx.notify();
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from(i18n::t("Select plugin folder"))),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            }
+            .map(|path| path.display().to_string());
+            this.update_in(cx, |this, window, cx| {
+                this.plugin_pick_install_finished(picked, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn plugin_pick_install_finished(
+        &mut self,
+        picked: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.plugin_ui.open {
+            return;
+        }
+        let Some(path) = picked else {
+            cx.notify();
+            return;
+        };
+        if self.plugin_ui.management_busy.is_some() {
+            return;
+        }
+        self.plugin_ui.management_busy = Some(PluginManagementBusy::begin(
+            PluginBusyKind::Install,
+            &self.state,
+        ));
+        self.dispatch_host("plugin_install", vec![HostArg::Str(path)], window, cx);
+        cx.notify();
+    }
+
+    /// "Rescan" in the Plugin Manager window: dispatch `plugin_refresh([])`.
+    pub(crate) fn plugin_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plugin_ui.management_busy.is_some() {
+            cx.notify();
+            return;
+        }
+        self.plugin_ui.management_busy = Some(PluginManagementBusy::begin(
+            PluginBusyKind::Refresh,
+            &self.state,
+        ));
+        self.dispatch_host("plugin_refresh", Vec::new(), window, cx);
+        cx.notify();
+    }
+
+    /// Opens the inline uninstall confirmation for one card; no Host call is
+    /// sent until the red confirm button is explicitly activated.
+    pub(crate) fn plugin_request_uninstall(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        self.plugin_ui.pending_uninstall = Some(plugin_id.to_owned());
+        // Destructive confirmation starts on Cancel, never on the red button.
+        self.plugin_ui.manager_focus = Some(PluginManagerFocus::CardCancelUninstall(
+            plugin_id.to_owned(),
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn plugin_cancel_uninstall(&mut self, cx: &mut Context<Self>) {
+        if let Some(plugin_id) = self.plugin_ui.pending_uninstall.take() {
+            self.plugin_ui.manager_focus = Some(PluginManagerFocus::CardUninstall(plugin_id));
+        }
+        cx.notify();
+    }
+
+    fn plugin_confirm_uninstall(
+        &mut self,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_ui.pending_uninstall.as_deref() != Some(plugin_id) {
+            return;
+        }
+        self.plugin_ui.pending_uninstall = None;
+        self.plugin_ui.manager_focus = None;
+        self.dispatch_host(
+            "plugin_uninstall",
+            vec![HostArg::Str(plugin_id.to_owned())],
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn close_plugin_manager(&mut self, cx: &mut Context<Self>) {
+        self.plugin_ui.open = false;
+        self.plugin_ui.pending_uninstall = None;
+        self.plugin_ui.management_busy = None;
+        self.plugin_ui.manager_focus = None;
+        cx.notify();
+    }
+
+    /// Focus stops of the Plugin Manager window in Tab order.
+    fn plugin_manager_focus_stops(
+        &self,
+        projection: &PluginUiProjection,
+    ) -> Vec<PluginManagerFocus> {
+        let mut stops = vec![PluginManagerFocus::Install, PluginManagerFocus::Refresh];
+        let selected = self.plugin_ui.selected_plugin.clone();
+        for card in &projection.plugins {
+            if self.plugin_ui.pending_uninstall.as_deref() == Some(card.id.as_str()) {
+                stops.push(PluginManagerFocus::CardCancelUninstall(card.id.clone()));
+                stops.push(PluginManagerFocus::CardConfirmUninstall(card.id.clone()));
+            }
+            if selected.as_deref() == Some(card.id.as_str()) {
+                if !card.settings.is_empty() {
+                    stops.push(PluginManagerFocus::CardSettings(card.id.clone()));
+                }
+                stops.push(PluginManagerFocus::CardCancelSettings(card.id.clone()));
+                stops.push(PluginManagerFocus::CardSaveSettings(card.id.clone()));
+            } else {
+                stops.push(PluginManagerFocus::CardSettings(card.id.clone()));
+            }
+            stops.push(PluginManagerFocus::CardToggle(card.id.clone()));
+            stops.push(PluginManagerFocus::CardUninstall(card.id.clone()));
+            stops.push(PluginManagerFocus::CardRetry(card.id.clone()));
+            stops.push(PluginManagerFocus::CardConnect(card.id.clone()));
+        }
+        if !projection.panes.is_empty() {
+            stops.push(PluginManagerFocus::RefreshPanes);
+            for pane in &projection.panes {
+                stops.push(PluginManagerFocus::PaneRefresh(pane.id.clone()));
+            }
+        }
+        stops
+    }
+
+    fn plugin_manager_step_focus(&mut self, forward: bool) {
+        let projection = self.state.plugin_ui.clone();
+        let stops = self.plugin_manager_focus_stops(&projection);
+        if stops.is_empty() {
+            self.plugin_ui.manager_focus = None;
+            return;
+        }
+        let current = self
+            .plugin_ui
+            .manager_focus
+            .as_ref()
+            .and_then(|focus| stops.iter().position(|candidate| candidate == focus));
+        let next = match current {
+            Some(index) if forward => stops[(index + 1) % stops.len()].clone(),
+            Some(index) => stops[(index + stops.len() - 1) % stops.len()].clone(),
+            None if forward => stops[0].clone(),
+            None => stops[stops.len() - 1].clone(),
+        };
+        self.plugin_ui.manager_focus = Some(next);
+    }
+
+    fn plugin_manager_activate_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(focus) = self.plugin_ui.manager_focus.clone() else {
+            return;
+        };
+        let projection = self.state.plugin_ui.clone();
+        let card = |id: &str| {
+            projection
+                .plugins
+                .iter()
+                .find(|card| card.id.as_str() == id)
+                .cloned()
+        };
+        match focus {
+            PluginManagerFocus::Install => self.plugin_pick_install_folder(window, cx),
+            PluginManagerFocus::Refresh => self.plugin_refresh(window, cx),
+            PluginManagerFocus::CardToggle(plugin_id) => {
+                if let Some(card) = card(&plugin_id) {
+                    if !card.busy {
+                        self.plugin_set_enabled(&plugin_id, !card.enabled, window, cx);
+                    }
+                }
+            }
+            PluginManagerFocus::CardUninstall(plugin_id) => {
+                if self.plugin_ui.management_busy.is_none() {
+                    self.plugin_request_uninstall(&plugin_id, cx);
+                }
+            }
+            PluginManagerFocus::CardCancelUninstall(_) => self.plugin_cancel_uninstall(cx),
+            PluginManagerFocus::CardConfirmUninstall(plugin_id) => {
+                if self.plugin_ui.management_busy.is_none() {
+                    self.plugin_confirm_uninstall(&plugin_id, window, cx);
+                }
+            }
+            PluginManagerFocus::CardSettings(plugin_id) => {
+                if let Some(card) = card(&plugin_id) {
+                    if self.plugin_ui.selected_plugin.as_deref() != Some(card.id.as_str()) {
+                        self.plugin_ui.selected_plugin = Some(card.id.clone());
+                        self.plugin_ui.setting_focus = None;
+                    }
+                    if let Some(setting) = card
+                        .settings
+                        .iter()
+                        .find(|setting| kind_is_input(&setting.kind))
+                    {
+                        self.plugin_focus_setting(&card.id, &setting.id, cx);
+                    }
+                    cx.notify();
+                }
+            }
+            PluginManagerFocus::CardCancelSettings(plugin_id) => {
+                self.plugin_cancel_settings(&plugin_id, window, cx);
+            }
+            PluginManagerFocus::CardSaveSettings(plugin_id) => {
+                if let Some(card) = card(&plugin_id) {
+                    self.plugin_save_settings(&card, window, cx);
+                }
+            }
+            PluginManagerFocus::CardRetry(plugin_id) => {
+                if let Some(card) = card(&plugin_id) {
+                    if !card.busy {
+                        self.plugin_retry(&plugin_id, window, cx);
+                    }
+                }
+            }
+            PluginManagerFocus::CardConnect(plugin_id) => {
+                if let Some(card) = card(&plugin_id) {
+                    if card.enabled && !card.busy {
+                        self.plugin_connect_session(&plugin_id, window, cx);
+                    }
+                }
+            }
+            PluginManagerFocus::RefreshPanes => self.plugin_panel_describe(window, cx),
+            PluginManagerFocus::PaneRefresh(pane_id) => {
+                if let Some(pane) = projection.panes.iter().find(|pane| pane.id == pane_id) {
+                    self.plugin_pane_action(&pane.plugin_id.clone(), &pane.id.clone(), window, cx);
+                }
+            }
+        }
+    }
+
+    /// Whether the UI-local busy guard for an install/rescan has finished
+    /// (accepted status -> final status, card list change, or timeout).
+    fn plugin_manager_busy_finished(&self, busy: &PluginManagementBusy) -> bool {
+        if busy.started_at.elapsed() > PLUGIN_BUSY_TIMEOUT {
+            return true;
+        }
+        let accepted_kind = match busy.kind {
+            PluginBusyKind::Install => "plugin-installing",
+            PluginBusyKind::Refresh => "plugin-refreshing",
+        };
+        let status = self.state.status.status_text.trim();
+        let kind = self.state.status.status_kind.as_str();
+        if status != busy.baseline_status.trim() || kind != busy.baseline_kind.as_str() {
+            // The accepted ("installing…"/"scanning…") status keeps the busy
+            // guard; any other status (success, failure, Host call error)
+            // finishes it. `plugin-installing` is only produced by an accepted
+            // install, and a stale baseline with the same text is covered by
+            // the card-list / timeout checks below.
+            return kind != accepted_kind;
+        }
+        let cards: Vec<&str> = self
+            .state
+            .plugin_ui
+            .plugins
+            .iter()
+            .map(|card| card.id.as_str())
+            .collect();
+        if cards.len() != busy.baseline_cards.len() {
+            return true;
+        }
+        cards
+            .iter()
+            .zip(busy.baseline_cards.iter())
+            .any(|(current, base)| *current != base.as_str())
+    }
+
+    /// Keydown handler for the Plugin Manager native tool window. Consumes
+    /// every key while the window is open; setting fields first use the shared
+    /// plugin settings field handler (typing, caret, Enter commit, Esc blur).
+    pub(crate) fn handle_plugin_manager_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.plugin_ui.open {
+            return false;
+        }
+        if self.plugin_ui.setting_focus.is_some() && plugin_settings_key(self, ev, window, cx) {
+            return true;
+        }
+        let keystroke = &ev.keystroke;
+        let modifiers = keystroke.modifiers;
+        let key = keystroke.key.as_str();
+        let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+        if key == "ime-commit" {
+            return true;
+        }
+        if !plain {
+            return true;
+        }
+        match key {
+            "escape" | "esc" => {
+                if self.plugin_ui.pending_uninstall.take().is_some() {
+                    if let Some(focus) = self.plugin_ui.manager_focus.clone() {
+                        if matches!(
+                            focus,
+                            PluginManagerFocus::CardCancelUninstall(_)
+                                | PluginManagerFocus::CardConfirmUninstall(_)
+                        ) {
+                            self.plugin_ui.manager_focus = None;
+                        }
+                    }
+                    cx.notify();
+                } else if self.plugin_ui.setting_focus.is_some() {
+                    self.plugin_ui.setting_focus = None;
+                    cx.notify();
+                } else {
+                    self.close_plugin_manager(cx);
+                }
+                true
+            }
+            "tab" => {
+                self.plugin_manager_step_focus(!modifiers.shift);
+                cx.notify();
+                true
+            }
+            "up" | "arrowup" | "arrow_up" => {
+                self.plugin_manager_step_focus(false);
+                cx.notify();
+                true
+            }
+            "down" | "arrowdown" | "arrow_down" => {
+                self.plugin_manager_step_focus(true);
+                cx.notify();
+                true
+            }
+            "enter" | "return" | "space" => {
+                self.plugin_manager_activate_focused(window, cx);
+                true
+            }
+            _ => true,
+        }
     }
 
     pub(crate) fn plugin_connect_session(
@@ -1868,14 +2296,132 @@ impl ShellView {
 
     // ---- Settings → Plugins page -----------------------------------------
 
-    /// Plugins page body (rendered inside the existing Settings window).
-    pub(crate) fn plugins_page(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    /// Full-bleed native Plugin Manager tool window content: header with
+    /// install/rescan actions and a scrollable body of plugin cards + panes.
+    pub(crate) fn plugin_manager_overlay(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if !self.plugin_ui.open {
+            return None;
+        }
+        let busy = self.plugin_ui.management_busy.clone();
+        let busy_kind = busy.as_ref().map(|busy| busy.kind);
+        let install_focused = self.plugin_ui.manager_focus == Some(PluginManagerFocus::Install);
+        let refresh_focused = self.plugin_ui.manager_focus == Some(PluginManagerFocus::Refresh);
+
+        let mut title_col = div().flex().flex_col().gap_0p5().min_w_0().flex_1().child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child(i18n::t("Plugin Manager")),
+        );
+        if let Some(kind) = busy_kind {
+            title_col = title_col.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(kind.busy_label()),
+            );
+        }
+        let install_button = plugin_small_button(
+            "plugin-install-button".to_owned(),
+            i18n::t("Install plugin…"),
+            busy_kind.is_none(),
+            install_focused,
+            theme,
+            cx,
+            |this, window, cx| this.plugin_pick_install_folder(window, cx),
+        );
+        let refresh_button = plugin_small_button(
+            "plugin-refresh-button".to_owned(),
+            i18n::t("Rescan"),
+            busy_kind.is_none(),
+            refresh_focused,
+            theme,
+            cx,
+            |this, window, cx| this.plugin_refresh(window, cx),
+        );
+        let header = div()
+            .id("plugin-manager-header")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .flex_none()
+            .child(title_col)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_none()
+                    .child(install_button)
+                    .child(refresh_button),
+            );
+
+        let body = self.plugin_manager_page(theme, cx);
+        Some(
+            div()
+                .id("plugin-manager-root")
+                .role(Role::Dialog)
+                .aria_label(SharedString::from(i18n::t("Plugin Manager")))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .size_full()
+                .px_4()
+                .py_4()
+                .child(header)
+                .child(
+                    div()
+                        .id("plugin-manager-scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .child(body),
+                ),
+        )
+    }
+
+    /// Plugin Manager body: installed plugin cards (empty state when none) and
+    /// the open plugin panes list. Applies local-state pruning from the latest
+    /// Host projection; never mutates the Host projection optimistically.
+    pub(crate) fn plugin_manager_page(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let projection = self.state.plugin_ui.clone();
+        if let Some(busy) = self.plugin_ui.management_busy.clone() {
+            if self.plugin_manager_busy_finished(&busy) {
+                self.plugin_ui.management_busy = None;
+            }
+        }
         self.plugin_ui.selected_plugin = self
             .plugin_ui
             .selected_plugin
             .clone()
             .filter(|id| projection.plugins.iter().any(|card| &card.id == id));
+        if let Some(pending) = self.plugin_ui.pending_uninstall.clone() {
+            if !projection.plugins.iter().any(|card| card.id == pending) {
+                self.plugin_ui.pending_uninstall = None;
+                if self.plugin_ui.manager_focus.as_ref().is_some_and(|focus| {
+                    matches!(
+                        focus,
+                        PluginManagerFocus::CardCancelUninstall(id)
+                            | PluginManagerFocus::CardConfirmUninstall(id)
+                            if id == &pending
+                    )
+                }) {
+                    self.plugin_ui.manager_focus = None;
+                }
+            }
+        }
         self.plugin_ui
             .setting_drafts
             .retain(|(plugin_id, setting_id), _| {
@@ -1899,6 +2445,14 @@ impl ShellView {
                 self.plugin_ui.setting_focus = None;
             }
         }
+        if let Some(focus) = self.plugin_ui.manager_focus.clone() {
+            if !self
+                .plugin_manager_focus_stops(&projection)
+                .contains(&focus)
+            {
+                self.plugin_ui.manager_focus = None;
+            }
+        }
         let ui = self.plugin_ui.clone();
 
         let mut page = div().flex().flex_col().gap_3().w_full();
@@ -1915,7 +2469,7 @@ impl ShellView {
             );
         } else {
             let mut list = div()
-                .id("settings-plugins-list")
+                .id("plugin-manager-list")
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -1933,6 +2487,7 @@ impl ShellView {
 
         // ---- Open plugin panes --------------------------------------------
         let mut panes = settings_style::group(theme);
+        let panes_refresh_focused = ui.manager_focus == Some(PluginManagerFocus::RefreshPanes);
         let pane_header = div()
             .flex()
             .flex_row()
@@ -1966,6 +2521,7 @@ impl ShellView {
                 "plugin-pane-describe".to_owned(),
                 i18n::t("Refresh panes"),
                 true,
+                panes_refresh_focused,
                 theme,
                 cx,
                 |this, window, cx| this.plugin_panel_describe(window, cx),
@@ -1982,8 +2538,10 @@ impl ShellView {
             );
         } else {
             for pane in &projection.panes {
+                let focused =
+                    ui.manager_focus == Some(PluginManagerFocus::PaneRefresh(pane.id.clone()));
                 panes = panes.child(settings_style::divider(theme));
-                panes = panes.child(plugin_pane_view(theme, pane, cx));
+                panes = panes.child(plugin_pane_view(theme, pane, focused, cx));
             }
         }
         page = page.child(panes);
@@ -2024,6 +2582,7 @@ impl ShellView {
                 "dock-plugin-pane-describe".to_owned(),
                 i18n::t("Refresh panes"),
                 true,
+                false,
                 theme,
                 cx,
                 |this, window, cx| this.plugin_panel_describe(window, cx),
@@ -2066,7 +2625,7 @@ impl ShellView {
                 if index > 0 {
                     list = list.child(settings_style::divider(theme));
                 }
-                list = list.child(plugin_pane_view(theme, pane, cx));
+                list = list.child(plugin_pane_view(theme, pane, false, cx));
             }
             body = body.child(list);
         }
@@ -2245,6 +2804,7 @@ fn plugin_small_button(
     id: String,
     label: &'static str,
     enabled: bool,
+    focused: bool,
     theme: &Theme,
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
@@ -2253,6 +2813,7 @@ fn plugin_small_button(
         .id(SharedString::from(id))
         .role(Role::Button)
         .aria_label(label)
+        .aria_disabled(!enabled)
         .h(px(26.0))
         .flex_none()
         .flex()
@@ -2261,7 +2822,11 @@ fn plugin_small_button(
         .px_2p5()
         .rounded_md()
         .border_1()
-        .border_color(theme.border)
+        .border_color(if focused {
+            theme.focus_ring
+        } else {
+            theme.border
+        })
         .bg(theme.control_bg)
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
@@ -2287,6 +2852,60 @@ fn plugin_small_button(
     }
 }
 
+/// Destructive red confirmation button for the inline uninstall row.
+#[allow(clippy::too_many_arguments)]
+fn plugin_danger_button(
+    id: String,
+    label: &'static str,
+    enabled: bool,
+    focused: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let button = div()
+        .id(SharedString::from(id))
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_disabled(!enabled)
+        .h(px(26.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px_2p5()
+        .rounded_md()
+        .border_1()
+        .border_color(if focused {
+            theme.focus_ring
+        } else {
+            theme.critical
+        })
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label);
+    if enabled {
+        button
+            .bg(theme.critical)
+            .text_color(theme.accent_text)
+            .cursor_pointer()
+            .hover(|style| style.opacity(0.9))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }),
+            )
+    } else {
+        button
+            .bg(theme.control_bg)
+            .text_color(theme.text_disabled)
+            .opacity(0.5)
+            .cursor_not_allowed()
+    }
+}
+
 fn plugin_card_view(
     theme: &Theme,
     card: &PluginCard,
@@ -2300,6 +2919,9 @@ fn plugin_card_view(
         card.title.clone()
     };
     let card_id_for_select = card.id.clone();
+    let focus = ui.manager_focus.clone();
+    let settings_focused =
+        focus.as_ref() == Some(&PluginManagerFocus::CardSettings(card.id.clone()));
     let mut group = div()
         .id(SharedString::from(format!("plugin-card-{}", card.id)))
         .flex()
@@ -2308,7 +2930,13 @@ fn plugin_card_view(
         .flex_none()
         .rounded_md()
         .border_1()
-        .border_color(if selected { theme.accent } else { theme.border })
+        .border_color(if selected {
+            theme.accent
+        } else if settings_focused {
+            theme.focus_ring
+        } else {
+            theme.border
+        })
         .bg(theme.surface_bg)
         .overflow_hidden();
 
@@ -2380,6 +3008,12 @@ fn plugin_card_view(
 
     let enabled = card.enabled;
     let busy = card.busy;
+    let management_busy = ui.management_busy.is_some();
+    let toggle_focused = focus.as_ref() == Some(&PluginManagerFocus::CardToggle(card.id.clone()));
+    let uninstall_focused =
+        focus.as_ref() == Some(&PluginManagerFocus::CardUninstall(card.id.clone()));
+    let retry_focused = focus.as_ref() == Some(&PluginManagerFocus::CardRetry(card.id.clone()));
+    let connect_focused = focus.as_ref() == Some(&PluginManagerFocus::CardConnect(card.id.clone()));
     let card_id_for_switch = card.id.clone();
     let mut switch = div()
         .id(SharedString::from(format!("plugin-enable-{}", card.id)))
@@ -2410,12 +3044,14 @@ fn plugin_card_view(
             }),
         );
     }
+    let switch = ShellView::focus_ring_wrap(switch, toggle_focused, theme);
 
     let retry_id = card.id.clone();
     let retry = plugin_small_button(
         format!("plugin-retry-{}", card.id),
         i18n::t("Retry"),
         !busy,
+        retry_focused,
         theme,
         cx,
         move |this, window, cx| this.plugin_retry(&retry_id, window, cx),
@@ -2425,9 +3061,20 @@ fn plugin_card_view(
         format!("plugin-connect-{}", card.id),
         i18n::t("Connect"),
         enabled && !busy,
+        connect_focused,
         theme,
         cx,
         move |this, window, cx| this.plugin_connect_session(&connect_id, window, cx),
+    );
+    let uninstall_id = card.id.clone();
+    let uninstall = plugin_small_button(
+        format!("plugin-uninstall-{}", card.id),
+        i18n::t("Uninstall"),
+        !management_busy,
+        uninstall_focused,
+        theme,
+        cx,
+        move |this, _window, cx| this.plugin_request_uninstall(&uninstall_id, cx),
     );
 
     let summary = div()
@@ -2451,8 +3098,61 @@ fn plugin_card_view(
         .child(info)
         .child(connect)
         .child(retry)
+        .child(uninstall)
         .child(switch);
     group = group.child(summary);
+
+    if ui.pending_uninstall.as_deref() == Some(card.id.as_str()) {
+        let cancel_focused =
+            focus.as_ref() == Some(&PluginManagerFocus::CardCancelUninstall(card.id.clone()));
+        let confirm_focused =
+            focus.as_ref() == Some(&PluginManagerFocus::CardConfirmUninstall(card.id.clone()));
+        let confirm_id = card.id.clone();
+        let confirm_row = div()
+            .id(SharedString::from(format!(
+                "plugin-uninstall-confirm-{}",
+                card.id
+            )))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .w_full()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.window_bg)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .child(i18n::t(
+                        "Uninstall this plugin and delete its settings and data? This cannot be undone.",
+                    )),
+            )
+            .child(plugin_small_button(
+                format!("plugin-uninstall-cancel-{}", card.id),
+                i18n::t("Cancel"),
+                true,
+                cancel_focused,
+                theme,
+                cx,
+                move |this, _window, cx| this.plugin_cancel_uninstall(cx),
+            ))
+            .child(plugin_danger_button(
+                format!("plugin-uninstall-confirm-button-{}", card.id),
+                i18n::t("Uninstall"),
+                !management_busy,
+                confirm_focused,
+                theme,
+                cx,
+                move |this, window, cx| this.plugin_confirm_uninstall(&confirm_id, window, cx),
+            ));
+        group = group.child(confirm_row);
+    }
 
     if selected {
         group = group.child(settings_style::divider(theme));
@@ -2471,6 +3171,10 @@ fn plugin_card_view(
         let card_for_save = card.clone();
         let cancel_id = card.id.clone();
         let retry2_id = card.id.clone();
+        let cancel_focused =
+            focus.as_ref() == Some(&PluginManagerFocus::CardCancelSettings(card.id.clone()));
+        let save_focused =
+            focus.as_ref() == Some(&PluginManagerFocus::CardSaveSettings(card.id.clone()));
         let mut actions = div()
             .flex()
             .flex_row()
@@ -2483,6 +3187,7 @@ fn plugin_card_view(
                 format!("plugin-settings-cancel-{}", card.id),
                 i18n::t("Cancel"),
                 !busy,
+                cancel_focused,
                 theme,
                 cx,
                 move |this, window, cx| this.plugin_cancel_settings(&cancel_id, window, cx),
@@ -2491,6 +3196,7 @@ fn plugin_card_view(
                 format!("plugin-settings-save-{}", card.id),
                 i18n::t("Save"),
                 !busy,
+                save_focused,
                 theme,
                 cx,
                 move |this, window, cx| {
@@ -2501,6 +3207,7 @@ fn plugin_card_view(
                 format!("plugin-settings-retry-{}", card.id),
                 i18n::t("Retry"),
                 !busy,
+                retry_focused,
                 theme,
                 cx,
                 move |this, window, cx| this.plugin_retry(&retry2_id, window, cx),
@@ -2754,6 +3461,7 @@ fn plugin_setting_row(
 pub(crate) fn plugin_pane_view(
     theme: &Theme,
     pane: &PluginPaneView,
+    focused: bool,
     cx: &mut Context<ShellView>,
 ) -> Div {
     let title = if pane.title.trim().is_empty() {
@@ -2808,6 +3516,7 @@ pub(crate) fn plugin_pane_view(
                     format!("plugin-pane-refresh-{}", pane.id),
                     i18n::t("Refresh"),
                     !pane.busy,
+                    focused,
                     theme,
                     cx,
                     move |this, window, cx| {

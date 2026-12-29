@@ -1490,6 +1490,14 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
         "mcp-listener-ready",
         "MCP HTTP/SSE server ready on port {0} (/mcp; SSE: /sse).",
     ),
+    // Plugin management (Tools -> Plugin Manager).
+    ("plugin-installing", "Installing plugin…"),
+    ("plugin-installed", "Installed plugin `{0}`."),
+    ("plugin-install-failed", "Could not install plugin: {0}"),
+    ("plugin-refreshing", "Scanning installed plugins…"),
+    ("plugin-refreshed", "Plugins rescanned: {0} installed."),
+    ("plugin-refresh-failed", "Could not scan plugins: {0}"),
+    ("plugin-uninstalled", "Uninstalled plugin `{0}`."),
 ];
 
 /// Translate a raw Host status template parameter for kinds whose template

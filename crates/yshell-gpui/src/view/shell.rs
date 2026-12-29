@@ -3760,6 +3760,16 @@ impl ShellView {
                 }
                 return;
             }
+            ShellAction::OpenPluginsManager => {
+                self.popup = None;
+                // Native Plugin Manager window (binary-owned lifecycle;
+                // Shell-local open state on the tool window itself).
+                if let Some(handler) = &self.action_handler {
+                    let handler = handler.clone();
+                    handler(ShellAction::OpenPluginsManager, window, cx);
+                }
+                return;
+            }
             // Terminal context menu "Open Link" (shown only when the
             // right-click landed on a detected http(s) URL). Local-only: GPUI
             // hands the URL to the OS default browser; the Host is not
@@ -5269,6 +5279,13 @@ impl ShellView {
         // falls through to main-window shortcuts or the terminal.
         if self.surface_active(ToolWindowKind::Shortcuts) {
             self.handle_shortcuts_key(ev, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Plugin Manager native tool window owns every keydown while open
+        // (settings field editing, Tab focus ring, uninstall confirmation, Esc).
+        if self.surface_active(ToolWindowKind::Plugins) {
+            self.handle_plugin_manager_key(ev, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -6899,11 +6916,10 @@ impl EntityInputHandler for ShellView {
         // path exactly once (raw Host input / the tool field's key handler).
         let had_preedit = self.ime_preedit.clear();
         // Plugin surfaces own committed platform text first (topmost prompt, or
-        // an in-shell Settings → Plugins field): route it through the same
-        // synthetic `ime-commit` keydown the regular key handler uses.
+        // a Plugin Manager settings field): route it through the same synthetic
+        // `ime-commit` keydown the regular key handler uses.
         if self.plugin_prompt_active()
-            || (self.settings_dialog.open
-                && self.settings_dialog.tab == super::settings_dialog::SettingsTab::Plugins
+            || (self.surface_active(ToolWindowKind::Plugins)
                 && self.plugin_ui.setting_focus.is_some())
         {
             self.ime.set_accepts_text(false);

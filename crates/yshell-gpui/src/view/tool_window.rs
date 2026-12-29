@@ -114,11 +114,15 @@ pub enum ToolWindowKind {
     /// delete confirmation (`sftp_panel.local_dialog`; seeded from the owner
     /// main view and handed back when it finishes).
     SftpLocalPrompt,
+    /// Tools > Plugin Manager... — Shell-local native plugin management window
+    /// (install folder, rescan, enable/disable, retry, uninstall, settings,
+    /// panes).
+    Plugins,
 }
 
 impl ToolWindowKind {
     /// Every tool surface hosted in its own native OS window.
-    pub const ALL: [ToolWindowKind; 20] = [
+    pub const ALL: [ToolWindowKind; 21] = [
         ToolWindowKind::Settings,
         ToolWindowKind::Logging,
         ToolWindowKind::Find,
@@ -139,6 +143,7 @@ impl ToolWindowKind {
         ToolWindowKind::QuickCommands,
         ToolWindowKind::Shortcuts,
         ToolWindowKind::SftpLocalPrompt,
+        ToolWindowKind::Plugins,
     ];
 
     /// Native OS titlebar caption of the tool window.
@@ -165,6 +170,7 @@ impl ToolWindowKind {
             ToolWindowKind::QuickCommands => "gTerm - Quick Commands",
             ToolWindowKind::Shortcuts => "gTerm - Keyboard Shortcuts",
             ToolWindowKind::SftpLocalPrompt => "gTerm - SFTP Prompt",
+            ToolWindowKind::Plugins => "gTerm - Plugin Manager",
         }
     }
 
@@ -255,6 +261,9 @@ impl ToolWindowKind {
             // New-folder / rename prompt (compact) or delete confirmation with
             // a bounded path list (tallest) share this window kind.
             ToolWindowKind::SftpLocalPrompt => (520.0, 340.0),
+            // Plugin manager: full plugin list plus panes / settings inside a
+            // fixed modal tool window.
+            ToolWindowKind::Plugins => (900.0, 620.0),
         }
     }
 
@@ -284,6 +293,7 @@ impl ToolWindowKind {
             ToolWindowKind::CloseTabsConfirm => (400.0, 280.0),
             ToolWindowKind::SftpDialog => (440.0, 240.0),
             ToolWindowKind::SftpLocalPrompt => (420.0, 260.0),
+            ToolWindowKind::Plugins => (760.0, 520.0),
             // Fixed-size modeless kinds return above; listed for exhaustiveness.
             ToolWindowKind::Find
             | ToolWindowKind::SessionsManager
@@ -410,6 +420,7 @@ impl ToolWindowKind {
             | ToolWindowKind::Find
             | ToolWindowKind::SessionsManager
             | ToolWindowKind::Shortcuts
+            | ToolWindowKind::Plugins
             | ToolWindowKind::About
             | ToolWindowKind::TextPrompt
             | ToolWindowKind::ConfirmPrompt
@@ -445,6 +456,7 @@ impl ToolWindowKind {
             ToolWindowKind::Find
             | ToolWindowKind::SessionsManager
             | ToolWindowKind::Shortcuts
+            | ToolWindowKind::Plugins
             | ToolWindowKind::Auth
             | ToolWindowKind::About
             | ToolWindowKind::TextPrompt
@@ -504,6 +516,7 @@ impl ToolWindowKind {
                 | ToolWindowKind::Find
                 | ToolWindowKind::SessionsManager
                 | ToolWindowKind::Shortcuts
+                | ToolWindowKind::Plugins
                 | ToolWindowKind::About
                 | ToolWindowKind::TextPrompt
                 | ToolWindowKind::ConfirmPrompt
@@ -587,6 +600,7 @@ impl ToolWindowKind {
             ToolWindowKind::QuickCommands => !view.quick_commands_modal_active(),
             ToolWindowKind::Shortcuts => !view.shortcuts_dialog_visible(),
             ToolWindowKind::SftpLocalPrompt => !view.sftp_local_prompt_open(),
+            ToolWindowKind::Plugins => !view.plugin_ui.open,
         }
     }
 }
@@ -898,6 +912,10 @@ impl ShellView {
                 this.shortcuts_dialog.open();
                 this.ime.set_accepts_text(false);
             }
+            ToolWindowKind::Plugins => {
+                this.plugin_ui.open = true;
+                this.ime.set_accepts_text(false);
+            }
             // Host-driven tools are already "open" in the projection seed;
             // `build_tool_window` runs `set_state` once the entity exists so
             // their local buffers sync exactly like the in-shell first frame.
@@ -998,6 +1016,7 @@ impl ShellView {
             ToolWindowKind::QuickCommands => self.quick_commands_modal_active(),
             ToolWindowKind::Shortcuts => self.shortcuts_dialog_visible(),
             ToolWindowKind::SftpLocalPrompt => self.sftp_local_prompt_active(),
+            ToolWindowKind::Plugins => self.plugin_ui.open,
         }
     }
 
@@ -1097,6 +1116,7 @@ impl ShellView {
             ),
             ToolWindowKind::Shortcuts => self.shortcuts_dialog_overlay(theme, cx),
             ToolWindowKind::SftpLocalPrompt => self.sftp_subdialog_overlay(theme, cx),
+            ToolWindowKind::Plugins => self.plugin_manager_overlay(theme, cx),
         };
         // The overlay element tree is fully built by now; the scope is only
         // needed while dialogs call `line_with_caret`.
@@ -1329,7 +1349,7 @@ mod tests {
 
     #[test]
     fn tool_window_kinds_are_converted_and_have_distinct_native_metadata() {
-        assert_eq!(ToolWindowKind::ALL.len(), 20);
+        assert_eq!(ToolWindowKind::ALL.len(), 21);
         let mut titles: Vec<&str> = ToolWindowKind::ALL
             .iter()
             .map(|kind| kind.title())
@@ -1394,6 +1414,7 @@ mod tests {
             ToolWindowKind::SftpLocalPrompt.title(),
             "gTerm - SFTP Prompt"
         );
+        assert_eq!(ToolWindowKind::Plugins.title(), "gTerm - Plugin Manager");
     }
 
     #[test]
@@ -1426,6 +1447,7 @@ mod tests {
             (ToolWindowKind::QuickCommands, None),
             (ToolWindowKind::Shortcuts, None),
             (ToolWindowKind::SftpLocalPrompt, None),
+            (ToolWindowKind::Plugins, None),
         ];
         assert_eq!(expected.len(), ToolWindowKind::ALL.len());
         for (kind, method) in expected {
@@ -1452,6 +1474,7 @@ mod tests {
                 | ToolWindowKind::Find
                 | ToolWindowKind::SessionsManager
                 | ToolWindowKind::Shortcuts
+                | ToolWindowKind::Plugins
                 | ToolWindowKind::About
                 | ToolWindowKind::TextPrompt
                 | ToolWindowKind::ConfirmPrompt
@@ -1469,6 +1492,7 @@ mod tests {
             ToolWindowKind::Find,
             ToolWindowKind::SessionsManager,
             ToolWindowKind::Shortcuts,
+            ToolWindowKind::Plugins,
             ToolWindowKind::About,
             ToolWindowKind::TextPrompt,
             ToolWindowKind::ConfirmPrompt,
@@ -1483,6 +1507,7 @@ mod tests {
                     | ToolWindowKind::Find
                     | ToolWindowKind::SessionsManager
                     | ToolWindowKind::Shortcuts
+                    | ToolWindowKind::Plugins
                     | ToolWindowKind::About
                     | ToolWindowKind::TextPrompt
                     | ToolWindowKind::ConfirmPrompt

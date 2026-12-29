@@ -1222,6 +1222,9 @@ fn handle_main_action(
                 Some(host_id),
             );
         }
+        ShellAction::OpenPluginsManager => {
+            open_tool_window(app, ToolWindowKind::Plugins, worker, shared, Some(host_id));
+        }
         ShellAction::OpenSessionsManager => {
             open_tool_window(
                 app,
@@ -1936,6 +1939,9 @@ fn handle_tool_action(
         }
         ShellAction::OpenShortcuts => {
             open_other_tool(app, kind, ToolWindowKind::Shortcuts, owner, worker, shared);
+        }
+        ShellAction::OpenPluginsManager => {
+            open_other_tool(app, kind, ToolWindowKind::Plugins, owner, worker, shared);
         }
         ShellAction::OpenSessionsManager => {
             open_other_tool(
@@ -3485,6 +3491,7 @@ mod tests {
             ShellAction::OpenFind,
             ShellAction::OpenSessionsManager,
             ShellAction::OpenShortcuts,
+            ShellAction::OpenPluginsManager,
             ShellAction::CloseWindow,
         ] {
             assert!(

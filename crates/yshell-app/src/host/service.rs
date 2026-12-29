@@ -19,7 +19,7 @@ use super::bridge::HostBridgeHandle;
 use super::job::JobObject;
 use super::liveness::{current_pid, now_unix_ms};
 use super::lock::InstanceLock;
-use super::plugins::{self, PluginCommand, PluginHost};
+use super::plugins::{self, PluginCommand, PluginHost, PluginManagementOutcome};
 use super::runtime_dispatch;
 use super::shell_inbox::{ShellCommand, ShellInbox};
 use super::shell_ipc::{
@@ -29,6 +29,7 @@ use super::shell_jobs::{ShellJob, ShellJobInbox};
 use super::spawn::spawn_mcp_daemon;
 use super::tray::TrayBridge;
 use super::HostWakeup;
+use yshell_config::PluginStore;
 
 /// Which role a tracked child process plays.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -760,6 +761,7 @@ impl HostService {
     fn pump_plugins(&mut self) -> bool {
         self.plugin_host.poll_timeouts();
         self.plugin_host.enqueue_due_restarts();
+        let mut dirty = self.apply_plugin_management_outcomes();
         let commands = self.plugin_host.take_commands();
         for command in commands {
             match command {
@@ -769,10 +771,13 @@ impl HostService {
                     self.stop_plugin_process(&id);
                     self.start_plugin_process(&id, manual);
                 }
+                PluginCommand::Fail { id, error } => {
+                    self.stop_plugin_process(&id);
+                    self.plugin_host.mark_failed(&id, error);
+                }
             }
         }
         let events = self.plugin_host.take_events();
-        let mut dirty = false;
         {
             let mut runtime = self.runtime.borrow_mut();
             for event in events {
@@ -786,6 +791,129 @@ impl HostService {
             if dirty {
                 runtime.mark_ui_dirty();
             }
+        }
+        dirty
+    }
+
+    /// Applies results from the background plugin-management jobs (install
+    /// copy / directory rescan) on the Host main loop. Registers installs,
+    /// reconciles hub and runtime cards, surfaces failures in the status bar
+    /// text and marks the UI dirty.
+    fn apply_plugin_management_outcomes(&mut self) -> bool {
+        let outcomes = self.plugin_host.take_management_results();
+        if outcomes.is_empty() {
+            return false;
+        }
+        let mut dirty = false;
+        for outcome in outcomes {
+            match outcome {
+                PluginManagementOutcome::Refresh { result } => match result {
+                    Ok(scan) => {
+                        let count = scan.len();
+                        match self.plugin_host.apply_installed_scan(scan.clone()) {
+                            Ok(report) => {
+                                tracing::info!(
+                                    added = ?report.added,
+                                    removed = ?report.removed,
+                                    changed = ?report.changed,
+                                    restarted = ?report.restarted,
+                                    "plugin directory rescanned"
+                                );
+                                let mut runtime = self.runtime.borrow_mut();
+                                runtime.reconcile_installed_plugins(scan);
+                                runtime.set_status_kind(
+                                    "plugin-refreshed",
+                                    format!("Plugins rescanned: {count} installed."),
+                                    count.to_string(),
+                                    String::new(),
+                                );
+                                runtime.mark_ui_dirty();
+                            }
+                            Err(error) => {
+                                let mut runtime = self.runtime.borrow_mut();
+                                runtime.set_status_kind(
+                                    "plugin-refresh-failed",
+                                    format!("Could not scan plugins: {error}"),
+                                    error.to_string(),
+                                    String::new(),
+                                );
+                                runtime.mark_ui_dirty();
+                            }
+                        }
+                        dirty = true;
+                    }
+                    Err(error) => {
+                        let mut runtime = self.runtime.borrow_mut();
+                        runtime.set_status_kind(
+                            "plugin-refresh-failed",
+                            format!("Could not scan plugins: {error}"),
+                            error.to_string(),
+                            String::new(),
+                        );
+                        runtime.mark_ui_dirty();
+                        dirty = true;
+                    }
+                },
+                PluginManagementOutcome::Install { result } => {
+                    dirty = true;
+                    match *result {
+                        Ok(plugin) => {
+                            let id = plugin.id.clone();
+                            let store_result = {
+                                let mut store = PluginStore::new(&self.config_dir);
+                                store.register(&id, true)
+                            };
+                            if let Err(error) = store_result {
+                                let _ = plugins::remove_installed_plugin_dir(&self.config_dir, &id);
+                                let mut runtime = self.runtime.borrow_mut();
+                                runtime.set_status_kind(
+                                    "plugin-install-failed",
+                                    format!("Could not register plugin `{id}`: {error}"),
+                                    error.to_string(),
+                                    String::new(),
+                                );
+                                runtime.mark_ui_dirty();
+                            } else if let Err(error) =
+                                self.plugin_host.apply_install(plugin.clone())
+                            {
+                                let _ = plugins::remove_installed_plugin_dir(&self.config_dir, &id);
+                                let mut store = PluginStore::new(&self.config_dir);
+                                let _ = store.remove(&id);
+                                let _ = store.delete_settings(&id);
+                                let mut runtime = self.runtime.borrow_mut();
+                                runtime.set_status_kind(
+                                    "plugin-install-failed",
+                                    format!("Could not install plugin `{id}`: {error}"),
+                                    error.to_string(),
+                                    String::new(),
+                                );
+                                runtime.mark_ui_dirty();
+                            } else {
+                                let mut runtime = self.runtime.borrow_mut();
+                                runtime.register_installed_plugin(plugin, true);
+                                runtime.set_status_kind(
+                                    "plugin-installed",
+                                    format!("Installed plugin `{id}`."),
+                                    id.clone(),
+                                    String::new(),
+                                );
+                                runtime.mark_ui_dirty();
+                            }
+                        }
+                        Err(error) => {
+                            let mut runtime = self.runtime.borrow_mut();
+                            runtime.set_status_kind(
+                                "plugin-install-failed",
+                                format!("Could not install plugin: {error}"),
+                                error.clone(),
+                                String::new(),
+                            );
+                            runtime.mark_ui_dirty();
+                        }
+                    }
+                }
+            }
+            self.plugin_host.finish_management();
         }
         dirty
     }

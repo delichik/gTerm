@@ -28,7 +28,10 @@ use yshell_plugin_wire::{
 use yshell_ssh::{AuthMethod, HostKeyPolicy, SshConnectionConfig};
 
 use super::*;
-use crate::host::plugins::{PluginCallError, PluginEvent, PluginHost, PluginRunStatus};
+use crate::host::plugins::{
+    InstalledPlugin, PluginCallError, PluginEvent, PluginHost, PluginManagementOutcome,
+    PluginRunStatus,
+};
 use crate::session_runtime::SessionSource;
 
 /// Name of the Host -> plugin request used to apply resolved settings.
@@ -146,62 +149,11 @@ impl PluginRuntimeState {
         let mut order = Vec::new();
         for plugin in installed {
             let enabled = registry.is_enabled(&plugin.id);
-            let manifest = plugin.manifest.clone();
-            let mut stored_values: BTreeMap<String, toml::Value> = BTreeMap::new();
-            let mut settings_error = String::new();
-            if manifest.is_some() {
-                match store.load_settings(&plugin.id) {
-                    Ok(settings) => {
-                        stored_values = settings.values;
-                    }
-                    Err(error) => {
-                        settings_error = error.to_string();
-                    }
-                }
-            }
-            let mut effective = BTreeMap::new();
-            let mut drafts = BTreeMap::new();
-            if let Some(manifest) = &manifest {
-                for field in &manifest.settings {
-                    if field.kind == FIELD_KIND_SECRET {
-                        continue;
-                    }
-                    let stored = stored_values.get(&field.id).map(toml_value_to_string);
-                    let value = stored.or_else(|| field.default.clone()).unwrap_or_default();
-                    effective.insert(field.id.clone(), value.clone());
-                    drafts.insert(field.id.clone(), value);
-                }
-            }
-            let status = if manifest.is_some() {
-                "stopped"
-            } else {
-                "failed"
-            };
-            let error = if manifest.is_some() {
-                settings_error.clone()
-            } else {
-                plugin.load_error.clone()
-            };
             let id = plugin.id.clone();
             order.push(id.clone());
             entries.insert(
                 id,
-                PluginRuntimeEntry {
-                    id: plugin.id,
-                    install_dir: plugin.install_dir,
-                    manifest,
-                    load_error: plugin.load_error,
-                    enabled,
-                    status: status.to_owned(),
-                    error,
-                    busy: false,
-                    stored_values,
-                    effective,
-                    drafts,
-                    secret_drafts: BTreeMap::new(),
-                    setting_errors: BTreeMap::new(),
-                    settings_load_error: settings_error,
-                },
+                PluginRuntimeEntry::from_installed(&store, &plugin, enabled),
             );
         }
         Self {
@@ -275,6 +227,63 @@ impl PluginRuntimeState {
 }
 
 impl PluginRuntimeEntry {
+    /// Builds one runtime entry from an installed package snapshot and its
+    /// persisted settings. Used both at startup and after a rescan/install.
+    fn from_installed(store: &PluginStore, plugin: &InstalledPlugin, enabled: bool) -> Self {
+        let manifest = plugin.manifest.clone();
+        let mut stored_values: BTreeMap<String, toml::Value> = BTreeMap::new();
+        let mut settings_error = String::new();
+        if manifest.is_some() {
+            match store.load_settings(&plugin.id) {
+                Ok(settings) => {
+                    stored_values = settings.values;
+                }
+                Err(error) => {
+                    settings_error = error.to_string();
+                }
+            }
+        }
+        let mut effective = BTreeMap::new();
+        let mut drafts = BTreeMap::new();
+        if let Some(manifest) = &manifest {
+            for field in &manifest.settings {
+                if field.kind == FIELD_KIND_SECRET {
+                    continue;
+                }
+                let stored = stored_values.get(&field.id).map(toml_value_to_string);
+                let value = stored.or_else(|| field.default.clone()).unwrap_or_default();
+                effective.insert(field.id.clone(), value.clone());
+                drafts.insert(field.id.clone(), value);
+            }
+        }
+        let status = if manifest.is_some() {
+            "stopped"
+        } else {
+            "failed"
+        };
+        let error = if manifest.is_some() {
+            settings_error.clone()
+        } else {
+            plugin.load_error.clone()
+        };
+        Self {
+            id: plugin.id.clone(),
+            install_dir: plugin.install_dir.clone(),
+            manifest,
+            load_error: plugin.load_error.clone(),
+            enabled,
+            status: status.to_owned(),
+            error,
+            busy: false,
+            stored_values,
+            effective,
+            drafts,
+            secret_drafts: BTreeMap::new(),
+            setting_errors: BTreeMap::new(),
+            settings_load_error: settings_error,
+        }
+    }
+
     fn is_dirty(&self) -> bool {
         let Some(manifest) = &self.manifest else {
             return false;
@@ -1802,6 +1811,267 @@ impl AppRuntime {
             entry.error.clear();
             entry.status = "starting".to_owned();
         }
+        Ok(Value::Null)
+    }
+
+    /// Reconciles the runtime card entries with a fresh installed-directory
+    /// scan: vanished plugins lose their entries/ops/prompts/panes, surviving
+    /// plugins keep their state unless their manifest or enabled flag changed,
+    /// and newly discovered plugins get a card. Returns `true` when any visible
+    /// state changed.
+    pub(crate) fn reconcile_installed_plugins(&mut self, installed: Vec<InstalledPlugin>) -> bool {
+        let store = PluginStore::new(&self.config_dir);
+        let registry = store.registry();
+        let installed_ids: std::collections::BTreeSet<String> =
+            installed.iter().map(|plugin| plugin.id.clone()).collect();
+        let mut changed = false;
+        let vanished: Vec<String> = self
+            .plugin_state
+            .entries
+            .keys()
+            .filter(|id| !installed_ids.contains(*id))
+            .cloned()
+            .collect();
+        for id in vanished {
+            if self.plugin_state.entries.remove(&id).is_some() {
+                changed = true;
+            }
+            self.cancel_plugin_ops_for_plugin(&id, "plugin was removed");
+            self.plugin_state.key_catalog.remove(&id);
+            let catalog_len = self.plugin_state.panel_catalog.len();
+            self.plugin_state
+                .panel_catalog
+                .retain(|panel| panel.plugin_id != id);
+            changed |= self.plugin_state.panel_catalog.len() != catalog_len;
+            let pane_len = self.plugin_state.panes.len();
+            self.plugin_state.panes.retain(|pane| pane.plugin_id != id);
+            changed |= self.plugin_state.panes.len() != pane_len;
+        }
+        let new_order: Vec<String> = installed.iter().map(|plugin| plugin.id.clone()).collect();
+        if self.plugin_state.order != new_order {
+            self.plugin_state.order = new_order;
+            changed = true;
+        }
+        for plugin in installed {
+            let enabled = registry.is_enabled(&plugin.id);
+            if let Some(entry) = self.plugin_state.entries.get_mut(&plugin.id) {
+                let manifest_changed =
+                    entry.manifest != plugin.manifest || entry.load_error != plugin.load_error;
+                if entry.enabled != enabled {
+                    entry.enabled = enabled;
+                    if !enabled {
+                        entry.busy = false;
+                    }
+                    changed = true;
+                }
+                if manifest_changed {
+                    *entry = PluginRuntimeEntry::from_installed(&store, &plugin, enabled);
+                    changed = true;
+                } else {
+                    entry.install_dir = plugin.install_dir.clone();
+                }
+            } else {
+                self.plugin_state.entries.insert(
+                    plugin.id.clone(),
+                    PluginRuntimeEntry::from_installed(&store, &plugin, enabled),
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Adds one freshly copied install to the runtime card list (enabled by
+    /// default, matching the plugin store registration done by the Host pump).
+    pub(crate) fn register_installed_plugin(&mut self, plugin: InstalledPlugin, enabled: bool) {
+        let store = PluginStore::new(&self.config_dir);
+        let id = plugin.id.clone();
+        self.plugin_state.entries.insert(
+            id.clone(),
+            PluginRuntimeEntry::from_installed(&store, &plugin, enabled),
+        );
+        if !self.plugin_state.order.contains(&id) {
+            self.plugin_state.order.push(id);
+            self.plugin_state.order.sort();
+        }
+    }
+
+    /// Drops all runtime state belonging to an uninstalled plugin.
+    pub(crate) fn remove_plugin_runtime(&mut self, id: &str) -> bool {
+        let mut changed = self.plugin_state.entries.remove(id).is_some();
+        let order_len = self.plugin_state.order.len();
+        self.plugin_state.order.retain(|candidate| candidate != id);
+        changed |= self.plugin_state.order.len() != order_len;
+        self.cancel_plugin_ops_for_plugin(id, "plugin was uninstalled");
+        changed |= self.plugin_state.key_catalog.remove(id).is_some();
+        let catalog_len = self.plugin_state.panel_catalog.len();
+        self.plugin_state
+            .panel_catalog
+            .retain(|panel| panel.plugin_id != id);
+        changed |= self.plugin_state.panel_catalog.len() != catalog_len;
+        let pane_len = self.plugin_state.panes.len();
+        self.plugin_state.panes.retain(|pane| pane.plugin_id != id);
+        changed |= self.plugin_state.panes.len() != pane_len;
+        changed
+    }
+
+    /// UiCall `plugin_refresh([])`: starts a background rescan of
+    /// `{config_dir}/plugins/installed/`; the Host pump applies the result.
+    pub(crate) fn plugin_refresh(&mut self) -> Result<Value, String> {
+        let Some(hub) = self.plugin_hub.clone() else {
+            return Err("plugin host is not running".to_owned());
+        };
+        hub.begin_management()?;
+        self.set_status_kind(
+            "plugin-refreshing",
+            "Scanning installed plugins…".to_owned(),
+            String::new(),
+            String::new(),
+        );
+        self.mark_ui_dirty();
+        let hub_for_thread = hub.clone();
+        let config_dir = self.config_dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("plugin-refresh".to_owned())
+            .spawn(move || {
+                let result = crate::host::plugins::try_scan_installed_plugins(&config_dir);
+                hub_for_thread.complete_management(PluginManagementOutcome::Refresh { result });
+            });
+        if let Err(error) = spawned {
+            hub.finish_management();
+            self.set_status_kind(
+                "plugin-refresh-failed",
+                format!("Could not scan plugins: {error}"),
+                String::new(),
+                String::new(),
+            );
+            self.mark_ui_dirty();
+            return Err(format!(
+                "could not start the plugin refresh worker: {error}"
+            ));
+        }
+        Ok(Value::Null)
+    }
+
+    /// UiCall `plugin_install([source_dir_path])`: validates the local plugin
+    /// folder synchronously and copies it on a background thread. The Host
+    /// pump registers and starts the plugin once the copy finishes.
+    pub(crate) fn plugin_install(&mut self, source_dir: &str) -> Result<Value, String> {
+        let source_dir = source_dir.trim();
+        if source_dir.is_empty() {
+            return Err("a plugin folder is required".to_owned());
+        }
+        let Some(hub) = self.plugin_hub.clone() else {
+            return Err("plugin host is not running".to_owned());
+        };
+        hub.begin_management()?;
+        let plan = match crate::host::plugins::plan_plugin_install(
+            &self.config_dir,
+            Path::new(source_dir),
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                hub.finish_management();
+                return Err(error);
+            }
+        };
+        let id = plan.manifest.id.clone();
+        if hub.is_installed(&id) || self.plugin_state.entries.contains_key(&id) {
+            hub.finish_management();
+            return Err(format!(
+                "plugin `{id}` is already installed; uninstall it before installing again"
+            ));
+        }
+        self.set_status_kind(
+            "plugin-installing",
+            "Installing plugin…".to_owned(),
+            id.clone(),
+            String::new(),
+        );
+        self.mark_ui_dirty();
+        let hub_for_thread = hub.clone();
+        let config_dir = self.config_dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("plugin-install-{id}"))
+            .spawn(move || {
+                let result = crate::host::plugins::copy_plugin_plan(plan);
+                let result = match result {
+                    Ok(plugin) if hub_for_thread.is_shutting_down() => {
+                        let _ = crate::host::plugins::remove_installed_plugin_dir(
+                            &config_dir,
+                            &plugin.id,
+                        );
+                        Err("host is shutting down".to_owned())
+                    }
+                    other => other,
+                };
+                hub_for_thread.complete_management(PluginManagementOutcome::Install {
+                    result: Box::new(result),
+                });
+            });
+        if let Err(error) = spawned {
+            hub.finish_management();
+            self.set_status_kind(
+                "plugin-install-failed",
+                format!("Could not install plugin: {error}"),
+                String::new(),
+                String::new(),
+            );
+            self.mark_ui_dirty();
+            return Err(format!(
+                "could not start the plugin install worker: {error}"
+            ));
+        }
+        Ok(Value::Null)
+    }
+
+    /// UiCall `plugin_uninstall([id])`: stops the supervised child (waits for
+    /// it so Windows releases the executable), removes the installed package,
+    /// registry entry, settings, data directory and log, then drops the runtime
+    /// entry, ops, prompts and panes. The final state is consistent when this
+    /// returns.
+    pub(crate) fn plugin_uninstall(&mut self, id: &str) -> Result<Value, String> {
+        if !yshell_plugin_wire::is_valid_plugin_id(id) {
+            return Err(format!("invalid plugin id `{id}`"));
+        }
+        let known = self.plugin_state.entries.contains_key(id)
+            || self
+                .plugin_hub
+                .as_ref()
+                .is_some_and(|hub| hub.is_installed(id));
+        if !known {
+            return Err(format!("plugin `{id}` is not installed"));
+        }
+        let Some(hub) = self.plugin_hub.clone() else {
+            return Err("plugin host is not running".to_owned());
+        };
+        hub.begin_management()?;
+        let pid = hub.plugin_pid(id);
+        hub.mark_stopped(id);
+        if let Some(pid) = pid {
+            if !crate::host::plugins::terminate_and_wait_pid(pid, Duration::from_secs(3)) {
+                hub.finish_management();
+                return Err(format!("plugin `{id}` process did not exit; try again"));
+            }
+        }
+        if let Err(error) = crate::host::plugins::remove_installed_plugin_dir(&self.config_dir, id)
+        {
+            hub.finish_management();
+            return Err(error);
+        }
+        for error in crate::host::plugins::purge_plugin_state_files(&self.config_dir, id) {
+            tracing::warn!(plugin = id, %error, "plugin uninstall cleanup incomplete");
+        }
+        hub.remove_installed(id);
+        self.remove_plugin_runtime(id);
+        hub.finish_management();
+        self.set_status_kind(
+            "plugin-uninstalled",
+            format!("Uninstalled plugin `{id}`."),
+            id.to_owned(),
+            String::new(),
+        );
+        self.mark_ui_dirty();
         Ok(Value::Null)
     }
 
