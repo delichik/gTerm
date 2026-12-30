@@ -1268,11 +1268,11 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 
 **保存会话**
 
-- 类型为 SSH、Telnet、串口（工作树 `SessionType`）；旧 SSH 会话配置兼容（缺类型按 SSH）。类型创建后固定，编辑已有会话不提供改类型；新会话创建时选择类型。
-- 会话树图标以**预设/自定义图标优先**；仅空或 generic `terminal` 才按保存会话类型取图标（SSH=`terminal` / Telnet=`globe` / 串口=`connect`），保证类型可区分（当前优先级见 `view/icons.rs::session_row_icon_name`，D66 口径）。
+- 类型为 SSH、Telnet、串口、LOCAL（工作树 `SessionType`；LOCAL = 本机平台默认终端 Shell）；旧 SSH 会话配置兼容（缺类型按 SSH）。类型创建后固定，编辑已有会话不提供改类型；新会话创建时选择类型。LOCAL 不保存主机/端口/编码（固定 Unicode/UTF-8），只保存名称、图标、备注、终端外观/日志等通用项；打开时走平台默认本地 Shell 并沿用保存会话的标签复用规则。
+- 会话树图标以**预设/自定义图标优先**；仅空或 generic `terminal` 才按保存会话类型取图标（SSH=`terminal` / Telnet=`globe` / 串口=`connect` / LOCAL=`terminal`），保证类型可区分（当前优先级见 `view/icons.rs::session_row_icon_name`，D66/D80 口径）。
 - Telnet 保存标题、主机、端口、编码、本地回显；串口保存标题、端口、波特率/数据位/停止位/流控、编码、本地回显、回车发送序列；持久化高级设置 DTR/RTS/HEX display/发送换行/HEX 发送换行。Break 与 HEX 发送文本为即时操作不持久化；校验当前支持 None/Odd/Even。
-- **会话级配置与继承**：通用外观/日志对 SSH/Telnet/串口三类都生效；Appearance 页级 Inherit 对三类保留（Inherit/Custom 整页语义、保存按显式标志）；SSH 专属页（Authentication/Login Script/Proxy/Tunnels）的 Inherit 与父摘要仅在 SSH 显示；协议连接参数（Host/Port、Telnet 本地回显、串口端口/波特率等）为会话级。
-- **当前 GPUI Session Editor 按协议分组呈现**：General 共用区展示 Folder / Session type / Name 与 Icon / Notes，中间是带明确标题的协议连接参数区（`SSH connection` / `Telnet connection` / `Serial connection`，仅显示当前协议字段 + 共享字符编码），SSH 另保留 Authentication / Login Script / Proxy / Tunnels 四个 SSH 专属分节；非 SSH（Telnet/串口）不显示、不聚焦、不校验、不泄漏 SSH 继承值；新建草稿切换类型时清理 SSH 草稿（不沿用旧 SSH 字段）。类型创建后固定；串口编辑器端口为手动文本输入。
+- **会话级配置与继承**：通用外观/日志对 SSH/Telnet/串口/LOCAL 四类都生效；Appearance 页级 Inherit 对四类保留（Inherit/Custom 整页语义、保存按显式标志）；SSH 专属页（Authentication/Login Script/Proxy/Tunnels）的 Inherit 与父摘要仅在 SSH 显示；协议连接参数（Host/Port、Telnet 本地回显、串口端口/波特率等）为会话级。
+- **当前 GPUI Session Editor 按协议分组呈现**：General 共用区展示 Folder / Session type / Name 与 Icon / Notes，中间是带明确标题的协议连接参数区（`SSH connection` / `Telnet connection` / `Serial connection` / `Local terminal`，仅显示当前协议字段 + 共享字符编码；LOCAL 无连接字段、无字符编码行），SSH 另保留 Authentication / Login Script / Proxy / Tunnels 四个 SSH 专属分节。**非 SSH（Telnet/串口/LOCAL）隐藏这四节是因为当前 Host/传输只对 SSH 实现认证、登录脚本自动执行、代理和端口转发；隐藏避免暴露不可用或会误导的控件**（General 与 Appearance 始终可用，编码对 Telnet/串口可用，LOCAL 固定 Unicode）。非 SSH 不显示、不聚焦、不校验、不泄漏 SSH 继承值；新建草稿切换类型时清理 SSH 草稿（不沿用旧 SSH 字段）。类型创建后固定；串口编辑器端口为手动文本输入。
 - **字符集列表与焦点**：内层字符集列表固定高度独立滚动（`max_h 176px`，内层收到 wheel 时 `stop_propagation`，内层到边缘也不滚外层）；选中/聚焦高亮只改变颜色/背景/覆盖式 `focus_ring`，不改变边框宽度、内边距、文字或控件布局；焦点框是绝对定位 overlay，编码行保留固定 1px border slot。具体细节与实机/截图边界见 §25.14。
 - 快速连接里手动创建的 SSH/Telnet/串口连接支持两种另存：连接前点连接层面板“保存为会话”，连接后点工具栏“保存为会话”；都打开**预填的新建会话编辑器**，不直接落盘、不打断当前连接；保存后当前连接不改绑。
 - 已保存会话在会话编辑器中管理；连接入口走 §25.4。
@@ -1445,3 +1445,43 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 
 - **已核对（只读当前工作树，并行改动可能仍在落盘）**：`crates/yshell-config/src/schema.rs` 三个配置字段/默认值/范围；`crates/yshell-app/src/runtime/mcp.rs`（active/pending/grants、Exit/release、超时 tick、创建/复制/重连、清理、请求/回复）；`crates/yshell-app/src/mcp_server.rs` 与 `handle_mcp_request_with_reply`；`crates/yshell-app/src/host/service.rs` tick 开窗；`crates/yshell-app/src/runtime/projection.rs`、`crates/yshell-gpui-wire/src/projection.rs`、`crates/yshell-gpui/src/terminal_frame.rs`、`view/state.rs` 字段映射；`crates/yshell-mcp/src/{http,protocol}.rs` 工具/schema/身份注入/边界文案；`crates/yshell-gpui/src/view/{mcp_control.rs,settings_dialog.rs,shell.rs}` 新视觉与设置控件。**但未运行编译/静态门禁/测试**（状态已通过编译检查与相关定向测试，未实机/未截图/未验收）。
 - **未验证**：未实机/未截图/未验收；未验证真实弹窗渲染/焦点与 Tab 环/Esc/遮罩/Enter 行为、500px 卡片在窄窗/DPI 下的布局、头像 data URI 本地解码/缓存/失败回退与内嵌图标、状态栏 chip 与指示器在浅深主题/分屏/Quick Connect 下的显示、Settings 三个新控件键盘/校验/投影回显、Host tick 超时真实触发与 `mcp_consent_timeout_allow`、无窗口时自动开窗及已有窗口不重复开、`connect_saved`/`duplicate_session` 允许后自动活动控制与拒绝不建 tab、`reconnect_session` 同/新 tab 返回、Exit 撤销 vs release 保留、工具 19 个 `tools/list` 与边界文案、以及工作树最终整合。**未验证前不写成已实现/已交付/已验证**。
+
+---
+
+## 28. 2026-12-30 墨纸主题与统一表单体系（用户需求；工作树实现）
+
+> 范围：全局浅/深色主题 + Settings、Session Editor、Folder Editor、Theme Manager 编辑器、Logging、Proxies 编辑器、Private Keys 子表单、Quick Commands 编辑卡片、Known Hosts 添加/编辑表单。  
+> 视觉/规则： [`gpui-design-language.md`](gpui-design-language.md) §23、[`form-pages.md`](form-pages.md)。本轮只改视觉、分类、文案与必要的共享组件，不改协议、Host 动作语义、保存/取消/焦点/键盘路由。
+
+### 28.1 全局墨纸双主题
+
+- **宣纸 Light**：`window_bg #ecedea`、`surface_bg/menu_bg/overlay_bg #fafaf8`、`border #dedfd9`、`control_bg #f0f0ec`、`input_bg #ffffff`、`text_primary #1a1c1e`、`text_secondary #454b51`、`text_muted #5e6872`；暖石底 + 纸白卡片 + 石墨文字。
+- **墨曜 Dark**：`window_bg #0d1014`、`surface_bg #141920`、`menu_bg/overlay_bg #1a2029`、`border #27313d`、`control_bg #202732`、`input_bg #0e1319`、`text_primary #e9eef4`、`text_secondary #b5c0cd`、`text_muted #8996a6`；底/内容/浮层三级台阶，低饱和冰蓝 accent。
+- **强调色**：默认雾蓝（light `#2e5d80` / dark `#93b9e0`）；六个预设全部降饱和：Teal `#1f6f6d/#77c6c2`、Purple `#69528f/#b3a1d8`、Green `#2e6b50/#84c9a6`、Orange `#955520/#e1a778`、Magenta `#88466d/#d9a1c5`。`yshell-ui` 默认/预设与 `AppThemeState` 默认同步；Host 动作和投影协议不变。
+- 状态色 light `#18794e/#9c5800/#bc2f3a`、dark `#5fd39a/#e8b45f/#f27d82`；终端渲染颜色仍由 Host 终端主题决定。
+- 对比度门禁继续由 `view::theme::tests` 锁定；新色板保持主文字 AAA、次/说明 AA、accent/状态色 ≥4.5:1、禁用 ≥2.5:1、wash 柔和。
+
+### 28.2 共享表单组件与分类
+
+- **组件入口**：`view/settings_style.rs`（保留历史模块名）提供 `group`、`divider`、`toggle_row`、`input_row`、`switch_control`、`form_control_surface`、`form_button`/`FormButtonTone`、`form_footer`、`form_page_header`、`form_section`、`form_content_body`、`form_nav_rail`、`form_nav_header`、`form_nav_group_label`、`form_nav_item`。所有尺寸/间距/颜色来自 `theme.rs` token 和共享常量（导航 188、内容页边 28、控件高 32、按钮高 30、圆角 6/卡片 10）。
+- **骨架**：原生工具窗 full-bleed，左导航 188px + 页头（20px 标题 + 可选 12.5px 说明）+ 可滚动分区（12px 分区标题 + 卡片）+ 56px 左右页脚。内嵌回退保留居中卡片。
+- **字段五类**：Switch（36×20，整行可点，`Role::Switch` + `aria_toggled`）、Choice（32px 触发框 + 下拉浮层）、Value（32px 输入框，240–320px；数字短值 150px，就地一句校验）、Action（30px 主/次/危险按钮）、Info（右对齐只读值）；色板/终端预览为特殊视觉子面板。
+- **Settings 导航信息架构**：`ALL` 重排为 `General → Appearance → Terminal → SFTP → Security → MCP → Advanced`（键盘 ↑↓/Tab 循环同序）；显示分组为「应用 / 访问 / 系统」。Tab 枚举/标签/描述与 `settings_style::form_nav_item` 选择态（2px accent 标记 + accent_soft 底）一致。
+- **页面**：
+  - Settings 七页：通用（启动/确认/界面/诊断）、外观（主题/终端外观）、终端（交互/回滚/重置）、SFTP（文件浏览/传输）、安全（主密码/已存条目）、MCP（服务器/权限/状态）、高级（诊断）。
+  - Session Editor：统一页头、左导航、分区卡片、32px 输入/选择、30px 按钮、共享页脚；General/Auth 文案精简，字符编码/认证字段仍走 Host 草案。
+  - Folder Editor：原生页头 20px + 一句说明、三组 `form_section` 卡片、32px 输入/选择、30px 按钮、共享页脚；保留页级 Inherit。
+  - Theme Manager 编辑器：20px 页头 + 固定预览区 + Name/Role colors/ANSI colors 卡片 + 共享输入/按钮/页脚；预览功能不动。
+  - Logging：20px 页头、Destination/Options 卡片、32px 输入、共享开关与页脚；Stop Logging 改 Primary（非破坏性操作不占危险语义）。
+  - Proxies / Private Keys / Quick Commands / Known Hosts 添加/编辑表单：使用同一页头/分区数量/输入/按钮/页脚/卡片语言；保留各自原生/内嵌尺寸、焦点链、键盘提交、右键文本菜单、Host 动作、错误与测试反馈槽位。
+
+### 28.3 文案与本地化
+
+- 删除复述标签、实现自述（Host/投影/草稿/持久化）和冗长兼容说明；标签为名词短语；说明最多一句，中文 ≤24 字、英文 ≤70 字符；错误保留“错在哪 + 怎么办”。安全提示（主密码不可撤销、私钥口令仅写缓冲、删除不可撤销）保留必要信息。
+- 新增/修改的 GPUI UI 英文串已补入 `view/i18n.rs` 中文表（导航分组、页头说明、字段说明、错误、Known Hosts/Quick Commands/Logging 等）；Theme Manager/Proxies/Private Keys 的本地 `*_tr` 表同步补齐。未新增未入库翻译串。
+
+### 28.4 验证与边界
+
+- **代码/定向验证**：`cargo check --offline -p yshell-gpui --target-dir target` 通过；`cargo clippy --offline -p yshell-gpui -p yshell-gpui-wire -p yshell-gpui-host -p yshell-ui --all-targets --all-features --target-dir target -- -D warnings` 通过；`cargo test --offline -p yshell-gpui --target-dir target` **1184 passed / 0 failed / 1 ignored**；全 workspace `cargo test --offline --workspace --locked --target-dir target` 全部测试二进制 ok（**2645 passed / 0 failed / 2 ignored**，56 个测试二进制）；`cargo fmt --all -- --check` 通过；最终 `gterm-ui` 构建通过。
+- **实机截图**：证据保存于 `crates/yshell-gpui/docs/form-ink-paper-*.png`，含浅/深色 Settings 通用、外观、Session Editor 通用与 Folder Editor 新建（浅色）；截图使用 `gterm-ui` 构建 + 隔离 `tmp` 配置 + `PrintWindow` 按可见边框裁切（Windows 96 DPI）。
+- **未验证/边界**：仅 Windows 96 DPI 实机；DPI≠1、多屏、macOS/Linux 未验证；Host 数据显示的未知/动态错误文本仍按 Host 原文；Theme Manager 当前 Host 投影只含 Name + 角色色 + ANSI 色，无字体/其他分区；未修改任何协议/后端业务语义。

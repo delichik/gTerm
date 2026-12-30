@@ -17,8 +17,8 @@ since the Slint-drop (release build is long). Before any release:
 1. run the gates on the frozen tree;
 2. rebuild with `cargo xtask dist --formats portable`;
 3. regenerate `SHA256SUMS.txt` and run `tools/dist/verify-portable.ps1` (it now
-   expects **4 exes / 44 entries**: `gterm.exe`, `gterm-ui-gpui.exe`,
-   `gterm-session-worker.exe`, `gterm-mcp-daemon.exe`, no `gterm-ui.exe`);
+   expects **4 exes / 44 entries**: `gterm.exe`, `gterm-ui.exe`,
+   `gterm-session-worker.exe`, `gterm-mcp-daemon.exe`, no `gterm-ui-gpui.exe`);
 4. record the new zip size/sha256 and the verifier output; an independent
    rebuild/identity + verifier pass is still needed before sign-off.
 
@@ -28,25 +28,24 @@ release build is long; ~30 min+). `verify-portable.ps1` is the archive verifier.
 ## What `xtask dist` builds now
 
 `cargo xtask dist --formats portable` builds only the four shipped binaries
-(`--bin gterm --bin gterm-ui-gpui --bin gterm-session-worker --bin
+(`--bin gterm --bin gterm-ui --bin gterm-session-worker --bin
 gterm-mcp-daemon` for `-p yshell-app -p yshell-gpui`, default features); the
-legacy Slint `gterm-ui` source stays on disk but is removed from the build
-(no `[[bin]]`/`mod`/Slint dependency) and is not compiled or packaged by
-`dist`. Release binaries go to `target/<triple>/release` (with
+legacy Slint source tree and old `gterm-ui-gpui` filename are removed from
+the build and `dist`. Release binaries go to `target/<triple>/release` (with
 `RUSTC` set as below the triple is `x86_64-pc-windows-gnu`). The staging list
 is explicit in `xtask/src/dist.rs::prepare_portable_staging`, and
 `verify-portable.ps1` fails on any archive entry outside the expected set.
 
 Expected staging/inside-zip layout (**44 entries**):
 
-- 4 exes: `gterm.exe`, `gterm-ui-gpui.exe`, `gterm-session-worker.exe`,
+- 4 exes: `gterm.exe`, `gterm-ui.exe`, `gterm-session-worker.exe`,
   `gterm-mcp-daemon.exe`
 - `gterm-portable.cmd`, `BUILD.txt`, `PORTABLE.txt`, `README.md`, `LICENSE`
 - 7 files under `fonts/`, 28 TOMLs under `themes/`
 
 `dist` smoke-tests `gterm`, `gterm-session-worker` and `gterm-mcp-daemon`
-with `--version`, and deliberately skips `gterm-ui-gpui.exe` (argv-less GPUI
-Shell; `--version` would start the GUI event loop). The fixture
+with `--version`, and deliberately skips `gterm-ui.exe` (argv-less GPUI UI;
+`--version` would start the GUI event loop). The fixture
 (`tools/tests/**`, Go code, vendored modules, test keys, `target/fixture/**`)
 is never staged or packaged.
 
@@ -92,18 +91,18 @@ $env:CARGO_NET_OFFLINE='true'
    expected entry set (fails on any extra entry incl. fixture/tools/sources/keys/
    logs); executable sizes; `BUILD.txt` version == file-name version, target
    `x86_64-pc-windows-(gnu|msvc)`, rustc, commit == repo HEAD short sha (warns
-   on `-dirty`); `PORTABLE.txt` documents `gterm-ui-gpui*` and does not document
-   the removed `gterm-ui*`; extracts to `target/dist-verify/<zip stem>`
+   on `-dirty`); `PORTABLE.txt` documents `gterm-ui*` and does not document
+   the removed `gterm-ui-gpui*`; extracts to `target/dist-verify/<zip stem>`
    (gitignored) and compares each packaged exe byte-for-byte with
    `target/<target>/release/<exe>` when that directory exists (catches a stale/
-   hand-copied archive); runs the 3 `--version` smokes and skips the GPUI Shell.
+   hand-copied archive); runs the 3 `--version` smokes and skips `gterm-ui`.
 5. Manual product smoke (recommended, not automated here): start the real fixture
    and run the extracted entry against the printed scratch config dir:
    ```powershell
    & $env:CARGO xtask fixture --serve          # terminal A; prints port + config dir
    target\dist-verify\gterm-...-portable\gterm.exe --config-dir target\fixture\runtime\config
    ```
-   Expect the GPUI Shell window from the extracted set, login to
+   Expect the official gterm-ui window from the extracted set, login to
    `gpui-test@127.0.0.1:<port>` / password `hunter2` (known_hosts already pinned
    by the harness), SFTP dock listing the seeded remote tree, then clean exit /
    no leftover `gterm*` processes. This is a product-level spot check; the full

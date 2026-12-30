@@ -51,7 +51,7 @@ $env:CARGO='D:\SDK\rustup\toolchains\stable-x86_64-pc-windows-gnu\bin\cargo.exe'
 & $env:CARGO xtask dist --target x86_64-pc-windows-gnu --formats portable
 ```
 
-当前测试快照：Stage F identity-3（D50 前）GPUI **943 passed / 0 failed / 1 ignored**；wire **47**（42 projection + 5 terminal）；gpui-host **15**；xtask **30/0**；Host full lib 当时 **607/0/0**。**D50 Slint-drop 后实测**：`cargo check --offline -p yshell-app --all-targets` PASS（0 warnings）；`cargo test --offline -p yshell-app --lib` **576 passed / 0 failed**（原 607 含 31 个 Slint-only 模块测试，这些模块不再编译）；`cargo test --offline -p xtask` **30/0**；`cargo xtask check` **PASS**；`cargo build --offline -p yshell-app --bins` 只构建 3 bin；`cargo build --offline -p yshell-gpui --bin gterm-ui-gpui` 成功；`role_binaries` 4/0、`host_process_smoke` 1/0。日志 `tmp/stage-f/slint-drop/`。**未重跑**完整 `cargo xtask test`/`ci`、GPUI 测试（代码未改）、`xtask dist`、verifier。真实 Host/SSH E2E 验收由 verifier 记录。
+当前测试快照（2026-12-30，D78–D80）：`cargo check --offline --workspace --all-targets` PASS；`cargo build --offline -p yshell-gpui --bin gterm-ui` 成功；`yshell-ssh` 92+106(1 ignored)、`yshell-config` 11+9+22、`yshell-sftp` 19、`yshell-app --lib` 739、`xtask` 26 通过；GPUI 全量测试 1184 passed / 0 failed / 1 ignored；最终 `cargo test --offline --workspace --locked` 全部通过（1 ignored），`cargo fmt --all -- --check` 通过。旧 D50 快照（Host 576、xtask 30 等）仅历史。**未重建发布物、未实机、未验收。**
 
 ### 3.2 运行
 
@@ -61,27 +61,27 @@ target\debug\gterm.exe --config-dir <config-dir>
 
 # 仅 Host（不 spawn GUI）— 供手动 attach / E2E
 target\debug\gterm.exe --host --config-dir <config-dir>
-target\debug\gterm-ui-gpui.exe --config-dir <config-dir>
+target\debug\gterm-ui.exe --config-dir <config-dir>
 ```
 
-- `gterm` 默认路径只找与自身同目录的 `gterm-ui-gpui.exe`；GPUI sibling 缺失 → 空候选，Host 报明确错误并退出；spawn 失败 → 报错；附着前退出 → `shell_spawn_failed` → 报错；已附着后退出 → shutdown。**不再回退到 `gterm-ui.exe`（Slint 已移出编译/发布/启动链）**。GPUI 以 `--config-dir <dir> --attach` 由 Host spawn；`--host` 仍不启动 Shell。详细实现：`crates/yshell-app/src/host/ensure.rs`、`service.rs`。
+- `gterm` 默认路径只找与自身同目录的 `gterm-ui.exe`（`ShellKind::Ui`）；UI sibling 缺失 → 空候选，Host 报明确错误并退出；spawn 失败 → 报错；附着前退出 → `shell_spawn_failed` → 报错；已附着后退出 → shutdown。**不回退到 Slint 或旧 `gterm-ui-gpui`**；UI 以 `--config-dir <dir> --attach` 由 Host spawn；`--host` 仍不启动 UI。详细实现：`crates/yshell-app/src/host/ensure.rs`、`service.rs`。
 - `--config-dir` 是唯一配置覆盖；不要用 `YSHELL_*` 环境变量读配置（仅测试专用 `YSHELL_TEST_*` 允许；legacy `YSHELL_TEST_INPROCESS_HOST` 已移除，env guard 强制）。真实 SSH/SFTP 夹具源码/vendor/test keys 在仓库 `tools/tests/ssh-sftp-fixture`；`cargo xtask fixture --selftest/--serve` 运行，runtime 只写 `target/fixture/`；其它临时 helper/证据只放项目根 `tmp/`（已 gitignore）并及时清理（用户 2026-12-22 规则；不新建 `%TEMP%`）。
 
 ## 4. 产物地图
 
 | 产物 | 规范路径 | 说明 |
 |---|---|---|
-| GPUI Shell（默认） | `target\debug\gterm-ui-gpui.exe` | Stage C primary；由 `gterm` 默认 spawn；不进 hand-run 之需 |
-| Slint Shell（legacy，未编译） | 无（`target\debug\gterm-ui.exe` 可能是 D50 前遗留旧产物，非当前构建） | 源码/`ui/**` 暂留磁盘；D50 已移出 `yshell-app` 依赖、build script、`lib.rs` 模块树与 `[[bin]]`；不编译、不打包、不启动、无 fallback；全量删除源码可后续 |
+| 官方 UI（GPUI，默认） | `target\debug\gterm-ui.exe` | 由 `gterm` 默认 spawn；旧 `gterm-ui-gpui.exe` 已移除；构建命令 `cargo build --offline -p yshell-gpui --bin gterm-ui` |
+| Slint（已移除） | 无 | `.slint` 源码、`yshell-app` Slint-only 模块/旧 bin、专属测试/脚本/翻译与 `xtask contrast` 已全部删除（D79）；保留 `ui/icons/svg` 与仅含 appearance tokens 的 `crates/yshell-ui` |
 | Host / 默认入口 | `target\debug\gterm.exe` | Host-as-entry；拥有 runtime/窗口/落盘 |
 | SessionWorker / MCP daemon | `target\debug\gterm-session-worker.exe`、`target\debug\gterm-mcp-daemon.exe` | Host spawn 的 role 子进程 |
-| release 二进制 | `target\release\` | **4 个发布 exe**：`gterm` + `gterm-ui-gpui` + worker + mcp（无 `gterm-ui`）；LTO+strip |
+| release 二进制 | `target\release\` | **4 个发布 exe**：`gterm` + `gterm-ui` + worker + mcp；旧 `gterm-ui-gpui` 与 Slint 不发布；LTO+strip |
 | 打包 staging | `target\<triple>\release\` / `dist\.work\` | `cargo xtask dist` 中间目录 |
 | 可分发产物 | `dist\` | 只允许最新发布包 + `.sha256` |
 | 测试临时配置 | `%TEMP%\yshell-*` / `%TEMP%\verifier-*` | 用完即删；不进仓库 |
 | 诊断日志 | `%TEMP%\yshell-logs\` 或配置目录 `logs\` | 不写到仓库根 |
 
-- `cargo xtask dist` 仅 portable 默认格式；Windows 还可用 `--formats portable,msi`（需要 WiX）等。dist 构建显式 4 个 `--bin`（默认 features，无 `--all-features`）；GPUI 没有 `--version` CLI，`xtask dist` 仅跳过它的 `--version` smoke，其余 3 个发布 exe（gterm/worker/mcp）仍 smoke。
+- `cargo xtask dist` 仅 portable 默认格式；Windows 还可用 `--formats portable,msi`（需要 WiX）等。dist 构建显式 4 个 `--bin`（默认 features，无 `--all-features`）；`gterm-ui` 没有 `--version` CLI，`xtask dist` 只跳过它的 `--version` smoke，其余 3 个发布 exe（gterm/worker/mcp）仍 smoke。
 - 不手工复制 exe 进 `dist/`；发布物清单以 `xtask/src/dist.rs::ROLE_BINARY_NAMES` 与 `TargetOs::binary_names` 为准。
 
 ## 5. 清理与交付
@@ -101,6 +101,7 @@ target\debug\gterm-ui-gpui.exe --config-dir <config-dir>
 - **Stage E portable dist**：**Stage E portable dist 已重建并 verify PASS（2026-12-22 16:01:58，after BUG-E1 fix）**：`dist\gterm-0.0.0-dev.c3cc6a8-windows-x86_64-portable.zip` **35,705,006 B / sha256 `BB0378702A34C8C32FBFFC7FA4BB8573EF2456840CCCFB290D2C20AB5250FD1A`**；`SHA256SUMS.txt` 已生成；`tools\dist\verify-portable.ps1` PASS（45 entries、5 exes byte-match release、4 个 CLI --version smoke、BUILD/README/PORTABLE 文档；GPUI smoke 故意跳过）；release exe sha256：`gterm.exe 3BE9DF1B…A6FB`、`gterm-ui-gpui.exe 36FE9043…4267`、`gterm-ui.exe 95358826…9B`、`gterm-session-worker.exe 419A244A…5222`、`gterm-mcp-daemon.exe 9E54BEF7…84EF`；日志 `tmp\stage-e-dist\dist-build-fix1.log`、`verify-portable.log`、`checksums.log`。旧 Stage C zip `515D376B…` 已被同名新 zip 替换（历史证据保留）。
 - **边界**：hosted CI（Windows blocking；Ubuntu/macOS prepared continue-on-error）未运行；MSVC/Linux/macOS builds 未实跑；`cargo xtask test --live` 需 Docker/POSIX 未跑（Docker 缺）；安装器 MSI/deb/rpm/dmg 未重建（portable 已重建并 verify PASS，新 zip BB037870…；旧 Stage C zip 已被替换）；11 新 Slint `@tr` msgid 未提取 translations pot/zh（GPUI en/zh tables 已覆盖，Slint fallback 可能英文）；旧 `%TEMP%` 项目临时件清理中。
 
+> 以下 3.4/3.5 为 D50/2026-12-24 历史记录；**2026-12-30 D79 已删除 Slint 源码并把 GPUI 正式更名为 `gterm-ui`**，当前事实以本节与 3.6 为准。
 ### 3.4 D50 Slint-drop（2026-12-24）
 
 - 当前版本 **GPUI-only**；Slint 已移出编译、发布、启动链（**无 feature 开关**；源码暂留磁盘，全量删除可后续）。
@@ -117,3 +118,11 @@ target\debug\gterm-ui-gpui.exe --config-dir <config-dir>
 - **MSI dev 同版本可覆盖**：`packaging/windows/gterm.wxs` `<MajorUpgrade AllowSameVersionUpgrades="yes">`（旧 dev MSI 数字版本均为 0.0.0、ProductCode 每构建变化，默认不允许同版本升级 → 旧 `gterm.exe` 不被替换、旧 Host 仍启动已移除的 Slint `gterm-ui`）；`xtask/src/installers.rs` 加对应测试。提交 `c22c54a` 已 push `dev`；Dev build run `51601498178`（`platform=windows, arch=amd64`）success，draft release 只有 `windows-x86_64`；**只含该 MSI/xtask 修复，不含后续 UI 修复**。旧 run `51583899084` 六平台 success 仍为 `b6f7efa`。
 - **GPUI Shell 可执行文件**：新增 `crates/yshell-gpui/build.rs`（`winresource`）嵌入 `assets/icons/gterm.ico`（资源 ID 1，GPUI Windows 平台用于窗口/任务栏图标）与版本资源（`FileDescription=gTerm GPUI Shell`、`FileVersion/ProductVersion=0.0.0-dev.<short-sha>`）；`crates/yshell-gpui/src/main.rs` 加 `#![cfg_attr(windows, windows_subsystem = "windows")]`。旧 22:20 debug 构建只读 PE 检查：Subsystem=2、RT_GROUP_ICON #1（gterm.ico）、RT_VERSION `gTerm GPUI Shell`/`0.0.0-dev.c22c54a`；旧安装的 b6f7efa GPUI 为 Console（Subsystem=3）、无图标/版本资源。**源码已通过 cargo check/clippy（仅编译/静态检查），但尚未重建/验收新二进制。**
 - **本轮 UI 大改最终状态（仅编译/静态检查，未运行测试）**：`cargo check --offline --workspace --all-targets` exit 0 无 warning、`cargo fmt --all --check` exit 0、`cargo clippy --offline --workspace --all-targets --all-features --locked -- -D warnings` exit 0 无 warning（按用户“只跑编译，不跑测试”）；Theme Editor 子页实时预览已接；工具窗/菜单/右键/选区/SFTP 等改动见 `docs/product/yshell-current-status.md` §2.8、`docs/design/main-shell.md` §17。**未运行任何测试、未提交、未实机验证/截图、未触发新 CI**。允许后需重建 4 个 exe 并验证 PE 资源、窗口子系统与 MSI 升级/干净安装。
+
+
+### 3.6 2026-12-30 D78–D79：Host Key 按算法独立 + Slint 移除 / UI 更名 / 图标
+
+- **Host Key**：`KnownHosts` 键从 `host:port` 改为 `(host, port, algorithm)`；同一主机 ED25519/ECDSA/RSA 各自保存/校验；新算法为 Unknown 首次信任而非 Changed；替换/Trust Once 只影响当前算法。旧 `known_hosts.toml` 单记录自动迁移；新格式同一 `host:port` 下按算法保存 SHA256 指纹。Host 管理器按 `host:port` 分组、组内每算法一条；Edit 只替换被编辑算法，Remove 仍按确认文案删除整组。
+- **官方 UI 更名与 Slint 清理**：`crates/yshell-gpui` 的 `[[bin]]` 为 `gterm-ui`；`gterm` 只解析同目录 `gterm-ui`（`host::ensure::ShellKind::Ui`）；`xtask dist`/installers/portable/verify/打包模板全部用 `gterm-ui`。Slint `.slint`、旧 raster/brand 图标、`yshell-app` 9 个 Slint-only 文件、`ui_token_discipline.rs`/`status_kind_templates.rs`、`scripts/{e2e,i18n,ui-icons}`、`translations/**`、`xtask contrast` 已删除。保留 `ui/icons/svg`（GPUI 嵌入图标）与 `crates/yshell-ui`（仅 appearance tokens）。
+- **图标/资源**：`crates/yshell-gpui/build.rs` 嵌入 `assets/icons/gterm-ui.ico` 为资源 ID 1（Explorer/Task Manager 的 UI 角色图标），`assets/icons/gterm.ico` 为资源 ID 2（运行时窗口/任务栏主图标）；vendored `gpui_platform_windows::platform::load_icon()` 改为按 ID 2 加载；PE `FileDescription=gTerm UI`、`InternalName/OriginalFilename=gterm-ui.exe`。实测 `target\debug\gterm-ui.exe` 有 2 个图标组，版本资源如上。
+- **当前验证**：见第 3.1 测试快照；未实机、未截图、未重建发布物。

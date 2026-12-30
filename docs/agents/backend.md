@@ -1,6 +1,6 @@
 # 后端 / Rust Agent 规则
 
-> 更新：2026-12-24（`spike/gpui-poc`；Stage F final identity-3；**D50：当前版本 GPUI-only，Slint 已移出编译/发布/启动链（无 feature 开关）**）  
+> 更新：2026-12-30（`dev/win/gpui`；**当前版本 GPUI-only，官方 UI `gterm-ui`；Slint 源码/旧 bin/专属工具已删除；D78 Host Key 按算法独立**）  
 > 适用范围：`crates/**`、`xtask/**`、配置 schema、协议与 runtime、测试与打包相关改动。  
 > 旧 `docs-old/agents/backend.md` 仅历史参考。
 
@@ -15,10 +15,10 @@
 
 - 发布路径面向**应用内 SSH/SFTP**（`yshell-ssh` / `yshell-sftp` / `yshell-terminal`）；系统 `ssh`/`sftp` 或 Fake 后端不得当作完成度。
 - **Host 是唯一权威**：会话/终端/布局/Settings/保存会话/密钥/日志等状态在 Host；Host 是唯一落盘者与清理者；Shell 只发 `UiCall` 读投影/快照。
-- GPUI 是唯一 Shell；Host 已为 GPUI 做必要集成（`host/ensure.rs`/`service.rs` 的 GPUI-only 启动、Stage A/B 的窗口/Settings/交互 Host 变更），除此之外不改 `yshell-app` 生产逻辑。GPUI 复用 Host、IPC、SSH/SFTP 后端、终端解析/CPU 渲染；**协议不改**。
-- **D50**：GPUI `gterm-ui-gpui` 是当前版本唯一发布/启动 Shell；GPUI 三 crate 在根 workspace，`xtask`/`dist`/安装器随包构建（共 **4 个 exe**：`gterm` + `gterm-ui-gpui` + worker + mcp）。Slint `gterm-ui` 源码暂留磁盘但已移出 `yshell-app` 编译/发布/启动链（无 feature 开关）；GPUI 缺失/启动失败/附着前退出 → 明确失败，无回退。不要在没有明确任务时恢复 Slint 编译或发布。
+- GPUI `gterm-ui` 是唯一官方 UI；Host 已为 GPUI 做必要集成（`host/ensure.rs`/`service.rs` 的 GPUI-only 启动、Stage A/B 的窗口/Settings/交互 Host 变更），除此之外不改 `yshell-app` 生产逻辑。GPUI 复用 Host、IPC、SSH/SFTP 后端、终端解析/CPU 渲染；**协议不改**。
+- **D50/D79**：官方 GPUI UI `gterm-ui` 是当前版本唯一发布/启动 UI；GPUI 三 crate 在根 workspace，`xtask`/`dist`/安装器随包构建（共 **4 个 exe**：`gterm` + `gterm-ui` + worker + mcp）。旧 `gterm-ui-gpui` 与 Slint `gterm-ui` 源码/旧模块/专属测试脚本/翻译已全部删除（保留 `ui/icons/svg` 与仅含 appearance tokens 的 `crates/yshell-ui`）；UI 缺失/启动失败/附着前退出 → 明确失败、无回退。不要恢复 Slint 或旧二进制命名。
 - “本版不做”与真缺口分开（status §3/§5）：前者不要偷偷做成半吊子入口；后者是待补，不写成已交付。
-- 四角色（D38）：Host / SessionWorker（一连一进程）/ McpDaemon（可选，HTTP/SSE）/ Shell；Host-as-entry 默认 `gterm` 成为唯一 Host，只 spawn GPUI Shell（D50；无 Slint fallback）；`--host` 仅 Host；`--shell` ensure+attach；`--attach` attach-only。细节与边界见架构文档。
+- 四角色（D38）：Host / SessionWorker（一连一进程）/ McpDaemon（可选，HTTP/SSE）/ Shell；Host-as-entry 默认 `gterm` 成为唯一 Host，只 spawn 官方 UI `gterm-ui`（D50/D79；无 Slint/旧名 fallback）；`--host` 仅 Host；`--shell` ensure+attach；`--attach` attach-only。细节与边界见架构文档。
 - 安全：Host 仅 loopback + bridge token 握手；`--config-dir` 是唯一配置覆盖（不用 `YSHELL_*` 环境变量读配置）；不引入硬编码密钥/临时后门。
 - `unsafe`：workspace `unsafe_code = "deny"`；不要为图省事打开。
 

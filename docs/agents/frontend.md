@@ -1,8 +1,8 @@
 # 前端 / GPUI Agent 规则
 
-> 更新：2026-12-24（`spike/gpui-poc`；Stage F final identity-3；**D50：当前版本 GPUI-only，Slint 已移出编译/发布/启动链**）
+> 更新：2026-12-30（`dev/win/gpui`；**GPUI 是唯一官方 UI `gterm-ui`；Slint 源码/旧 bin/专属测试脚本与翻译已移除**）
 > 适用范围：`crates/yshell-gpui/**`（GPUI Shell 迁移），以及与之相关的 `ui/icons/svg/**`、GPUI 投影/接线。  
-- **D50：GPUI `gterm-ui-gpui` 是当前版本唯一发布/启动 UI**。Slint `gterm-ui` 源码与 `ui/**` 暂留磁盘作参考，但已移出 `yshell-app` 的编译/发布/启动链（无 feature 开关；不再回退）；除任务明确要求外不要改它们，也不要恢复其编译。旧 `docs-old/agents/frontend.md` 已失效。
+- **D50/D79：官方 GPUI UI `gterm-ui` 是当前版本唯一发布/启动 UI**。旧 `gterm-ui-gpui` 与 Slint `gterm-ui` 源码/`ui/**/*.slint` 已移除（D79）；`ui/icons/svg/**` 作为 GPUI 嵌入图标保留，`crates/yshell-ui` 仅保留共享 appearance tokens；不要恢复 Slint 或旧二进制命名。旧 `docs-old/agents/frontend.md` 已失效。
 
 ## 0. 先读什么
 
@@ -25,7 +25,7 @@
 
 ## 2. GPUI 工程约定
 
-- 根 workspace 成员：`crates/yshell-gpui`（二进制 `gterm-ui-gpui`）、`crates/yshell-gpui-host`、`crates/yshell-gpui-wire`（Stage C 接入）；不依赖 Slint/`yshell-ui`。
+- 根 workspace 成员：`crates/yshell-gpui`（二进制 `gterm-ui`）、`crates/yshell-gpui-host`、`crates/yshell-gpui-wire`（Stage C 接入）；不依赖 Slint/`yshell-ui`。
 - 构建/测试统一 `--target-dir target`（仓库根 `target/`）；不设 `CARGO_TARGET_DIR`；详见 [`build-artifacts.md`](./build-artifacts.md)。
 - 分层：
   - `host_worker.rs`：唯一 IPC I/O 线程（连接、bootstrap、tick、刷新、心跳、重连、Host 重启、有界 shutdown、Copy/AutoCopy）。**UI 线程不阻塞、不直接碰 socket**。
@@ -45,7 +45,7 @@
 
 ## 3. 真实 E2E 与验证（不能只写单测）
 
-1. **真实 Host**：默认路径是 `target/debug/gterm.exe --config-dir <临时目录>`（Host 只 spawn GPUI；GPUI 缺失/失败直接报错，无 Slint fallback）；也可手动 `gterm.exe --host ...` + `gterm-ui-gpui.exe --config-dir <同目录>`。真实 SSH 夹具配合；不要用假 Host/假投影；不要在同一 config dir 同时起默认 gterm 和手动 attach。
+1. **真实 Host**：默认路径是 `target/debug/gterm.exe --config-dir <临时目录>`（Host 只 spawn GPUI；GPUI 缺失/失败直接报错，无 Slint fallback）；也可手动 `gterm.exe --host ...` + `gterm-ui.exe --config-dir <同目录>`。真实 SSH 夹具配合；不要用假 Host/假投影；不要在同一 config dir 同时起默认 gterm 和手动 attach。
 2. **真实 SSH 夹具**：外部 `%TEMP%` 的 Go SSH 服务（仅 127.0.0.1、确定性交互壳、PTY/window-change、ANSI/中文、临时 RSA 客户端密钥 + ECDSA host key、fingerprint 预置 `known_hosts.toml`）；夹具/helper/密钥不入库。不是产品后端/OS PTY。
 3. **真实输入**：用 `PostMessageW` / `SendMessage`（非 ASCII 必须 W 版）或系统输入驱动 keydown / `WM_CHAR` / 鼠标 / 滚轮 / 剪贴板；用 Host `get_projection` / `get_terminal_snapshot` / helper 核对 Host 状态；不要只测纯函数。
 4. **独立 verifier**：关键交互（关闭确认、IME、菜单/右键、模态优先级、chips、工具栏）由非实现者复测；记录 build 时间、配置目录、结果、截图；已知边界单列。
@@ -87,5 +87,5 @@
 
 ## D50 补充（2026-12-24）
 
-- 当前版本 GPUI-only：Slint 源码暂留磁盘但已移出编译/发布/启动链（无 feature 开关）；`yshell-app` 不再依赖 `slint`/`slint-build`，`build.rs` 不再编译 `ui/main_window.slint`，`lib.rs` 不再声明 Slint-only 模块；`gterm` 只 spawn `gterm-ui-gpui`，缺失/失败/附着前退出直接报错。
+- 当前版本 GPUI-only：Slint 源码/旧 bin/专属测试脚本与翻译已全部删除（D79）；`yshell-app` 不依赖 `slint`/`slint-build`；`gterm` 只 spawn 官方 `gterm-ui`，缺失/失败/附着前退出直接报错、无回退。
 - D50 后尚未重建 GPUI/Host 新二进制或新 final（当前 final 仍为 identity-3），也未重建 dist/复验；GPUI 源码未改。改 UI 后仍按 `cargo test --offline -p yshell-gpui --target-dir target` + 真实 E2E 验证。

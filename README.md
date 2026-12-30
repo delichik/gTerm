@@ -8,9 +8,9 @@ Start with the [docs map](docs/README.md) and [`docs/product/yshell-current-stat
 
 Writing a third-party plugin? Start with the [plugin developer guide](docs/plugins/README.md), the [protocol reference](docs/plugins/protocol.md), and the [Rust SDK guide](docs/plugins/sdk.md); a runnable sample lives in [`examples/plugin-session-demo/`](examples/plugin-session-demo/).
 
-The repository is a Rust workspace with crate boundaries, the official GPUI app shell (`gterm-ui-gpui`, the only shipped/launched Shell), SSH/SFTP stacks, configuration, tracing, and CI/release automation. GPUI lives in the root workspace under `crates/yshell-gpui/`: see the [GPUI migration plan](docs/migration/gpui-migration-plan.md), [GPUI v2 design language](docs/design/gpui-design-language.md), and [architecture overview](docs/architecture/overview.md). `gterm` starts only `gterm-ui-gpui`; if GPUI is missing, fails to start, or exits before attaching, startup fails clearly with no GUI fallback. Slint `gterm-ui` sources are retained on disk for reference but are removed from the build, package, and launch chain (D50; no feature gate). The old docs (including WinUI3/Fluent prototypes) are archived under `docs-old/` and are not a design authority.
+The repository is a Rust workspace with crate boundaries, the official GPUI UI (`gterm-ui`), SSH/SFTP stacks, configuration, tracing, and CI/release automation. GPUI lives in the root workspace under `crates/yshell-gpui/`: see the [GPUI migration plan](docs/migration/gpui-migration-plan.md), [GPUI v2 design language](docs/design/gpui-design-language.md), and [architecture overview](docs/architecture/overview.md). `gterm` starts only `gterm-ui`; if it is missing, fails to start, or exits before attaching, startup fails clearly with no GUI fallback. The legacy Slint UI sources and tooling have been removed. The old docs (including WinUI3/Fluent prototypes) are archived under `docs-old/` and are not a design authority.
 
-**Current release (D50, 2026-12-24):** GPUI-only. Four executables ship: `gterm`, `gterm-ui-gpui`, `gterm-session-worker`, `gterm-mcp-daemon`. The Stage F identity-3 final is the last recorded build; D50 changes have not yet been rebuilt into a new final/dist or re-verified by the verifier. The existing `dist/` zip is still the Stage E archive (5 exes) and must be rebuilt and verified before release. Latest `dev` commit `c22c54a` (Dev build run `51601498178`, Windows x86_64 only, success) fixes dev MSI same-version upgrades so the old Host is replaced; it does **not** include the UI changes in the current working tree (compiled/static-checked locally, not tested, uncommitted). The local `D:\Program Files\gTerm` install is still a mixed old install and has not been repaired.
+**Current release structure (2026-12-30):** GPUI-only. Four executables ship: `gterm`, `gterm-ui` (the official UI; formerly `gterm-ui-gpui`), `gterm-session-worker`, `gterm-mcp-daemon`. The Slint source tree, old binary, dedicated tests/scripts, and translations are removed. `gterm` spawns only `gterm-ui` and reports a clear startup error when it is missing or fails before attach. The existing `dist/` zip is still the historical Stage E archive (5 exes) and must be rebuilt and verified before release. The local `D:\Program Files\gTerm` install is still a mixed old install and has not been repaired.
 
 **Current GPUI migration status (2026-12-24; Stage E / Phase 20 final verdict PASS-with-notes / SIGNED OFF — sole verifier verifier-11, task-91, `report-stage-e.md`; BUG-E1 fixed and targeted recheck PASS; no remaining product BUG; Stage D / Phase 19 product verdict PASS-with-notes — task-64, docs-only final PASS-with-notes / SIGNED OFF task-66/67; Stage C / Phase 18 PASS-with-notes / SIGNED OFF — `report-stage-c.md`; Stage A/B signed; details in [status](docs/product/yshell-current-status.md) §2 and [migration matrix](docs/migration/gpui-migration-plan.md)).**
 
@@ -23,7 +23,7 @@ The repository is a Rust workspace with crate boundaries, the official GPUI app 
 
 ## Native app shell
 
-Running `gterm` without arguments starts the headless Host entry and opens the GPUI GUI Shell `gterm-ui-gpui`. There is no Slint fallback: a missing GPUI sibling, spawn failure, or exit before attaching is a startup error (D50). The GPUI Shell keeps native OS window chrome (D47). The main window has the session manager, toolbar, terminal area, SFTP/tunnel/quick-command docks, Settings, status bar, and more wired to Host projection and callbacks.
+Running `gterm` without arguments starts the headless Host entry and opens the official GPUI UI `gterm-ui`. There is no Slint fallback: a missing UI sibling, spawn failure, or exit before attaching is a startup error. The UI keeps native OS window chrome (D47). The main window has the session manager, toolbar, terminal area, SFTP/tunnel/quick-command docks, Settings, status bar, and more wired to Host projection and callbacks.
 
 The CLI also exposes smoke-friendly commands:
 
@@ -66,7 +66,7 @@ The agent should call `get_mcp_info` / `request_control` first. Prefer `session_
 
 - `yshell-ssh` defines connection configuration, authentication methods, host-key policy and in-memory known-hosts management, proxy state, PTY configuration, tunnel configuration, and error classification for real SSH sessions.
 - `yshell-sftp` defines directory listings, file operation interfaces (`chmod`, `delete`, `rename`, `mkdir`), a transfer queue state machine with progress/retry/cancel, and an in-memory backend for tests.
-- `yshell-ui` defines view models and command/event types for sessions, tabs, SFTP, tunnels, quick commands, logging, search, and status.
+- `yshell-ui` now only carries shared appearance tokens (theme mode, accent presets, resolved colors) used by Host settings and the UI.
 
 ## Development checks
 

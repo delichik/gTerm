@@ -10,7 +10,7 @@
 
 ## 1. 一句话
 
-**Host 是唯一权威**：它拥有运行时、会话、终端网格、窗口注册表、配置落盘与清理权。Shell 只负责 UI：读 Host 投影与终端快照、发 `UiCall`，不直接连 SSH/SFTP、不解析终端、不写配置。当前版本（D50）**只发布/启动 GPUI `gterm-ui-gpui`**；Slint `gterm-ui` 的源码暂留磁盘，但已移出编译、发布包和启动链（没有 feature 开关）。所有窗口继续使用 OS 原生标题栏/窗口 chrome（D47）。
+**Host 是唯一权威**：它拥有运行时、会话、终端网格、窗口注册表、配置落盘与清理权。Shell 只负责 UI：读 Host 投影与终端快照、发 `UiCall`，不直接连 SSH/SFTP、不解析终端、不写配置。当前版本（D50）**只发布/启动官方 GPUI UI `gterm-ui`**；Slint 源码、旧 `gterm-ui-gpui` 与旧 `gterm-ui` Slint 版本已全部移除（D79），没有 GUI 回退。所有窗口继续使用 OS 原生标题栏/窗口 chrome（D47）。
 
 ---
 
@@ -36,7 +36,7 @@
                           ▼
         ┌────────────────────────────────────────┐
         │ Shell（纯 UI，GPUI-only）                │
-        │  GPUI `gterm-ui-gpui`                    │
+        │  GPUI UI `gterm-ui`                      │
         │  原生 OS 窗口；多窗口/分屏；读投影+快照   │
         └────────────────────────────────────────┘
 ```
@@ -46,12 +46,12 @@
 | **Host** | `gterm`（默认即 Host 入口；`--host` 仅 Host；`--shell` ensure+attach；`--attach` attach-only） | 拥有 `AppRuntime`；会话/标签/终端网格/布局/Settings/保存会话/密钥/日志等权威状态；窗口注册表；spawn SessionWorker / McpDaemon / GUI Shell；唯一落盘者；零窗口 → 关机（非常驻；Windows GUI Host 常驻托盘时保留 Host/MCP，见文末 2026-12-26 晚增补） | 一个 config dir 只有一个 Host（单实例锁）；默认入口先起 Host 并由 Host spawn GUI；二次启动请求已有 Host 开新窗后退出 |
 | **SessionWorker** | `gterm-session-worker --session-worker <id> ...`（Host spawn） | 一个连接一个进程；跑 SSH/SFTP/终端运行时；与 Host 走 session IPC；退出经投影变 Failed | Stage E 加 TunnelStart/Stop/Status 专属控制 tunnel thread（不改 shell/SFTP 主逻辑） |
 | **McpDaemon** | `gterm-mcp-daemon ...`（Host spawn，可选） | MCP HTTP/SSE（Streamable HTTP + Legacy SSE）；默认关闭；全局可见 session；`session_input`/`session_send_key`/blocker 等（2026-12-28 移除 `session_run`、新增仅 SSH 的 `sftp_upload`/`sftp_download`，见文末增补） | Settings → MCP 控制；不代填密码/host key |
-| **Shell（GPUI，唯一）** | `gterm-ui-gpui --config-dir <dir> --attach`（Host spawn） | 根 workspace 内的正式 UI；真实多窗口/分屏、每窗独立投影/终端快照；菜单/右键、19 个原生 D47 独立工具窗（Settings/Auth/Editor/SFTP/管理器/提示/prompts 等，Stage E D49 full-bleed/固定模态或 Find/SessionsManager/QuickCommands 无模式；旧 in-shell fallback 仍保留） 页面；读投影+快照、发 `UiCall` | 不自行启动 Host；只 Windows 实机验收 |
-| **Slint Shell（legacy，未编译）** | 无发布入口 | 源码（`bootstrap.rs`、`remote_shell.rs`、`dialog_windows.rs` 等与 `src/bin/gterm-ui.rs`）暂留磁盘作参考；已从 `yshell-app` 的 `Cargo.toml`/`lib.rs` 移除，不编译、不打包、不启动 | D50：不再有 fallback；全量删除源码可后续单独做 |
+| **UI（GPUI，唯一）** | `gterm-ui --config-dir <dir> --attach`（Host spawn） | 根 workspace 内的正式 UI；真实多窗口/分屏、每窗独立投影/终端快照；菜单/右键、19 个原生 D47 独立工具窗（Settings/Auth/Editor/SFTP/管理器/提示/prompts 等，Stage E D49 full-bleed/固定模态或 Find/SessionsManager/QuickCommands 无模式；旧 in-shell fallback 仍保留） 页面；读投影+快照、发 `UiCall` | 不自行启动 Host；只 Windows 实机验收 |
+| **Slint（已移除）** | 无发布入口 | `.slint` 源码、`yshell-app` Slint-only 模块/旧 bin、专属测试/脚本/翻译全部删除；保留 `ui/icons/svg` 作为 GPUI 共用图标，`crates/yshell-ui` 仅保留共享 appearance tokens。 |
 
-- **发布 4 个二进制**：`gterm`（Host 入口）、`gterm-ui-gpui`（GPUI Shell）、`gterm-session-worker`、`gterm-mcp-daemon`。`gterm-ui`（Slint）不发布；`gterm-ui-gpui` 与 `gterm` 同目录（sibling lookup），安装器/portable 一并安装；没有 `gterm-host.exe`。
+- **发布 4 个二进制**：`gterm`（Host 入口）、`gterm-ui`（官方 GPUI UI）、`gterm-session-worker`、`gterm-mcp-daemon`。旧 `gterm-ui-gpui` 与 Slint 版本均不发布；`gterm-ui` 与 `gterm` 同目录（sibling lookup），安装器/portable 一并安装；没有 `gterm-host.exe`。
 - Host 死级联：Windows Job Object（`KILL_ON_JOB_CLOSE`）/ Linux `PR_SET_PDEATHSIG` / macOS parent-pid watchdog；子进程 IPC EOF/父进程存活检测自退；无持久 run-state。
-- **默认启动（GPUI-only）**：`gterm` 无参数 = 成为该 config dir 唯一 Host + spawn GUI。`host::ensure::shell_launch_candidates_for` 只返回 Host 同目录真实存在的 `gterm-ui-gpui`；GPUI sibling 缺失时返回空候选，Host 明确报错（`GUI Shell binary 'gterm-ui-gpui' is missing next to the Host entry...`）并退出；GPUI spawn 失败直接报错；GPUI 在附着前退出时 `HostService::poll_children` + `shell_exit_outcome` 标记 `shell_spawn_failed` 并报错。不再有 Slint fallback。`--host` 不 spawn Shell。Shell 已成功附着后退出仍沿原有规则请求 Host shutdown。
+- **默认启动（GPUI-only，无回退）**：`gterm` 无参数 = 成为该 config dir 唯一 Host + spawn UI `gterm-ui`。`host::ensure::shell_launch_candidates_for` 只返回同目录真实存在的 `gterm-ui`（`ShellKind::Ui`）；缺失/启动失败/附着前退出 → 明确报错，无 Slint 或旧名回退；`--host` 不 spawn UI；已附着 UI 退出仍请求 Host shutdown。
 - GPUI Shell 以 `--config-dir <dir> --attach` 接收协议参数；其 `main.rs` 读取 `--config-dir`，`--version` 不是其 CLI（因此 dist smoke 跳过它）。
 
 ---
@@ -92,7 +92,7 @@
 
 | 路径 | 职责 | 备注 |
 |---|---|---|
-| `crates/yshell-gpui/` | GPUI Shell 二进制 `gterm-ui-gpui`；**根 workspace 成员** | `gpui = "=0.3.0"` / `gpui_platform = "=0.3.0"`；根 `Cargo.toml` 的 `[patch.crates-io]` 指向 `crates/yshell-gpui/vendor/gpui` 与 `vendor/gpui-macros`；vendor gpui 将 `icu_segmenter` 放宽至 2.2.0（所用 segment API 不变；Slint 已移出编译） |
+| `crates/yshell-gpui/` | 官方 UI 二进制 `gterm-ui`；**根 workspace 成员** | `gpui = "=0.3.0"` / `gpui_platform = "=0.3.0"`；根 `Cargo.toml` 的 `[patch.crates-io]` 指向 `crates/yshell-gpui/vendor/gpui` 与 `vendor/gpui-macros`；vendor gpui 将 `icu_segmenter` 放宽至 2.2.0（所用 segment API 不变；Slint 已移出编译） |
 | `src/main.rs` | 多窗口 registry/打开/关闭/迁窗、事件泵、window→host 映射、`ShellAction` → Host 调用、键盘/IME/滚轮/鼠标/剪贴板、原生工具窗生命周期（Stage B/C） | `host_call_for_action` 特判 bool/QC/剪贴板/Quit/分屏等；Settings `OpenSettings` 开独立 `gTerm - Settings` 原生窗口，并在打开前发 Host `open_settings_appearance` |
 | `src/host_worker.rs` | 唯一 IPC I/O 线程：连接、bootstrap、tick、重连、Host 重启检测、per-window 投影/主副快照、心跳、有界 shutdown、AutoCopySelection、CopySelection | 见 §7–§9 |
 | `src/terminal_frame.rs` | `ShellProjection` → `ShellState`；Host 终端快照 → `TerminalPainter`（`yshell-terminal` 渲染）→ `RenderImage`（BGRA）+ cell metrics + background | 运行时快照类型是 `yshell-gpui-host::wire::WireTerminalSnapshot`；Stage B 每窗/分屏副快照 |
@@ -322,3 +322,24 @@ Host get_terminal_snapshot(window_id,false) ──▶ WireTerminalSnapshot
 - **状态详情投影注意（工作树核对，待整合确认）**：`runtime/mcp.rs::mcp_status_detail` 现返回 MCP 监听地址/失败原因等状态详情，占用既有 `settings_mcp_boundaries_text` 投影槽；`get_mcp_info.boundaries` 仍返回 `MCP_BOUNDARIES_TEXT`。这使早先“`MCP_BOUNDARIES_TEXT` 经 `settings_mcp_boundaries_text` 供 Settings 展示”的口径作废；以最终整合工作树为准。
 - **旧口径覆盖**：2026-12-26 晚增补的 `McpControlPhase`（Idle/AwaitingConsent/Controlling）、单 client 全局控制锁、`mcp_begin_request_control`、`resolve_mcp_consent([accept, dont_ask_again])` 持久化偏好、GPUI 弹窗 checkbox 与 `session_*` 旧授权描述，以及 2026-12-28 增补里的 18 工具、“17→18”授权描述、`MCP_BOUNDARIES_TEXT` 旧文案，均由本节覆盖（历史保留）。旧文档中的 480px 授权卡片、accent 状态栏 chip、`controlling_glow` 渐变边框/1.8s 呼吸脉冲见设计与状态撤换说明。
 - **未验证**：本节按当前工作树只读核对，未运行编译/静态门禁/测试（状态已通过编译检查与相关定向测试，未实机/未截图/未验收）；未实机/未截图/未验收。待验证包括 Host 审批超时 tick、无窗口开窗与已有窗口不重复开、创建/复制/重连授权与自动活动控制、Exit/release 区分、19 工具 `tools/list` 与边界文案、投影/设置回显、头像本地解码缓存与失败回退、500px 弹窗键盘/焦点、静态指示器与中性 chip 的真实显示及并行改动最终整合；不写成已实现/已交付/已验证。
+
+## 2026-12-30 增补（Host Key 按算法独立；Slint 全面移除，GPUI 正式成为 UI；图标修正）
+
+> 状态：工作树源码改动；已运行 `cargo check --offline --workspace --all-targets`、相关定向测试和 `gterm-ui` 调试构建；未实机/未截图/未验收，未重建发布物。与旧章节的 `gterm-ui-gpui` 命名、Slint 源码暂留、单 host:port 主机密钥口径冲突处以本节为准（历史保留）。
+
+- **Host Key 模型（`yshell-ssh/src/host_key.rs`）**：`KnownHosts` 由 `BTreeMap<String, HostKeyFingerprint>`（key = `host:port`）改为按 `KnownHostId { host, port, algorithm }` 存储；`get/remove` 必须带算法（`remove_host` 删除整组）。校验 `KnownHosts::verify`、`native_host_key_problem`、SFTP `verify_host_key` 和密码前探针都只匹配当前呈现算法/当前主机任一已存算法；同一主机切换算法产生 Unknown（首次信任）而非 Changed；`Trust Once`/`Replace` 只影响同算法。新增同主机多算法、单算法替换/删除、换算法 Unknown 测试。
+- **配置兼容（`yshell-config/src/store.rs`）**：`known_hosts.toml` 新格式为 `[entries."host:port"]` 下 `algorithm = "SHA256:…"` 多行；旧单记录 `[entries."host:port"] algorithm="…" fingerprint="…"` 仍反序列化并迁移规范化；保存/重载多算法保持；Host/SFTP/临时信任链路测试通过。
+- **管理 UI（`runtime/auth.rs`、`host/session_ipc.rs`）**：`known_host_entries()` 读 `KnownHostId`；`hosts_add_edit_target` 存 `KnownHostId`，Edit 只删/替换旧算法条目（同 `host:port` 其它算法保留），Remove 保持文档化的整组 `host:port` 删除；Host→worker 的 `WireKnownHost` 改为 `{host,port,algorithm,fingerprint}`。
+- **Slint 移除与 UI 更名**：`crates/yshell-gpui` 的 `[[bin]]` 更名 `gterm-ui`，Host/ensure/packaging/dist/installers/portable/verify 全部改为 `gterm-ui`；旧 `gterm-ui-gpui` 不再作为候选或产物。删除 `ui/**/*.slint`、旧 raster/brand 图标、`yshell-app` 9 个 Slint-only 文件（含旧 `src/bin/gterm-ui.rs`）、`ui_token_discipline.rs`/`status_kind_templates.rs`、`scripts/{e2e,i18n,ui-icons}`、`translations/**`、`xtask contrast`；`yshell-ui` 只保留 `appearance`；`ui/icons/svg`（51 图标，GPUI `assets.rs` `include_bytes!`）保留。
+- **图标/Windows 资源**：`crates/yshell-gpui/build.rs` 用 `winresource` 设 `gterm-ui.ico` 为 ID 1（UI 可执行文件角色图标）、`gterm.ico` 为 ID 2（窗口/任务栏主图标）；`FileDescription="gTerm UI"`、`InternalName/OriginalFilename="gterm-ui.exe"`；vendored `gpui_platform_windows/src/platform.rs::load_icon()` 改 `LoadImageW(..., PCWSTR(2), ...)`，PATCHES.md 记录。调试构建 `target/debug/gterm-ui.exe` 的 `ExtractIconExW` 计数为 2，版本信息已验证。
+- **验证**：`yshell-ssh` 92+106（1 ignored）、`yshell-config` 11+9+22、`yshell-sftp` 19（另 0 tests）通过；`yshell-app --lib` 739 passed/0 failed；`xtask` 26 passed/0 failed；`cargo check --offline --workspace --all-targets` 通过；`cargo build --offline -p yshell-gpui --bin gterm-ui` 成功。GPUI 全量测试 1184 passed / 0 failed / 1 ignored；最终 `cargo test --offline --workspace --locked` 全部通过（1 ignored），`cargo fmt --all -- --check` 通过。未实机/未截图/未验收。
+
+## 2026-12-30 增补（LOCAL 保存会话类型与 Session Editor 协议过滤说明）
+
+> 状态：工作树源码改动；`cargo check --offline -p yshell-config -p yshell-app -p yshell-gpui --all-targets` 通过，`yshell-config` 与 Host `--lib` 739 passed、GPUI `view::session_editor` 125 passed；GPUI 全量测试 1184 passed / 0 failed / 1 ignored。未实机/未截图/未验收。
+
+- **配置（`yshell-config/src/schema.rs`）**：`SessionType` 新增 `Local`（serde id `local`，默认仍 `Ssh`），`SessionProfile::new_local(id, name)` 生成 host/port 为空、port=0、无 telnet/serial/algorithms 的 Local 档案；Session tree 与 store 往返测试包含 Local。
+- **运行时（`session_runtime.rs`、`runtime/local_terminal.rs`、`runtime/protocol_connect.rs`）**：`SessionRuntime::from_saved_local` 在本地 PTY 上保留 `SessionSource::SavedSession { profile_id }`；`open_saved_local_profile` 用 `LocalPtyConfig::for_default_shell()` 启默认 Shell，`LocalAttachMode::Saved(reuse_tab_id)` 复用可复用标签并 `adopt_reused_tab_terminal_screen`，记录 `selected_saved_session_id`；`activate_saved_profile`/`reconnect_target` 对 Local 分支不进入 SSH 路径。`to_session_profile` 可把活动本地 runtime 另存为 Local；标签图标仍按自定义图标优先，否则 `terminal`。
+- **编辑器（`runtime/editor.rs`、`gpui/src/view/session_editor.rs`）**：类型选项增加 Local（索引 3，Host 标签 `Local`），Local 无 Host/Port/串口/Telnet 字段与编码行，只保留名称、Local terminal 提示、图标/备注、Appearance；保存只同步名称/备注/图标并写入 Local（UTF-8），已有类型仍锁定；Prefill Local 清空隐藏连接缓冲并回退名称 "Local terminal"。`editor_focusables`、保存 `save_block`/`save_actions`、选项测试与中文标题/本地化同步。
+- **协议隐藏原因**：Session Editor 的 `section_visible` 仅对 SSH 显示 Authentication / Login Script / Proxy / Tunnels（这些页当前只有 SSH 后端实现：认证、代理、隧道、SSH 算法、自动登录脚本均走 SSH 路径）；Telnet/Serial/LOCAL 仅显示 General 与 Appearance（Telnet/Serial 有字符编码，Local 固定 Unicode）。Quick Connect 最近/保存行也只路由 SSH 保存会话，其它类型由会话树/Sessions Manager 打开；这是为避免无效/误导控件，不是隐藏可用功能。
+- **验证**：`yshell-config` 92+11+9、`yshell-app --lib` 739 passed、GPUI `view::session_editor` 125 passed、config/Host/GPUI check 通过；未实机/未截图/未验收，未重建发布物；GPUI 全量测试 1184 passed / 0 failed / 1 ignored；最终 `cargo test --offline --workspace --locked` 全部通过（1 ignored），`cargo fmt --all -- --check` 通过。

@@ -17,5 +17,5 @@ Agent 专项规则索引。仓库通用规则见根目录 [`AGENTS.md`](../../AG
 
 - 范围/“做不做”看 status；视觉/交互看 `docs/design/*`；架构看 [`../architecture/overview.md`](../architecture/overview.md)；排期/验收看 [`../migration/gpui-migration-plan.md`](../migration/gpui-migration-plan.md)。
 - **`docs-old/prototypes/**`（WinUI3/Fluent 原型）不再作为新 UI 的设计依据；不使用 Longbridge `gpui-kit`。**
-- **D50（2026-12-24）**：当前版本 **GPUI-only**；GPUI `gterm-ui-gpui` 是唯一发布/启动 Shell，已在根 workspace/`xtask`/`dist`/安装器（**4 exe**：gterm + gterm-ui-gpui + worker + mcp）。Slint `gterm-ui` 源码暂留磁盘但已移出编译/发布/启动链（无 feature 开关；不回退）；GPUI 缺失/启动失败/附着前退出 → 明确启动失败。D50 后尚未重建新 final/dist、未 verifier 复验。
+- **D50/D79（2026-12-24/2026-12-30）**：当前版本 **GPUI-only**；官方 UI 二进制为 `gterm-ui`（旧 `gterm-ui-gpui` 已更名并移除），只发布/启动 `gterm-ui`；发布 **4 exe**：`gterm` + `gterm-ui` + `gterm-session-worker` + `gterm-mcp-daemon`。Slint `.slint` 源码、`yshell-app` Slint-only 模块/旧 bin、专属测试/脚本/翻译全部删除；保留 `ui/icons/svg`（GPUI 嵌入图标）与 `crates/yshell-ui`（仅共享 appearance tokens）。`gterm` 只 spawn `gterm-ui`，缺失/启动失败/附着前退出 → 明确失败、无回退。
 - 不在新文档中引用不存在的文件；不修改 `docs-old/`；临时 `problems.md` 不提交。

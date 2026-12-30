@@ -1,5 +1,7 @@
 # gTerm GPUI Shell（D50 GPUI-only；按 Phase 迁移记录）
 
+> 2026-12-30 更新：官方 GPUI 二进制已由 `gterm-ui-gpui` 更名为 `gterm-ui`；Slint 版本已移除。下文历史记录中的旧二进制名与“Slint 暂留”口径以 `docs/product/yshell-current-status.md` §2.22、D79 为准。
+
 > 阅读提示：本文按 Phase 保留当时的增量记录与“未做”清单，不代表当前；最新以 `docs/product/yshell-current-status.md` 与 `docs/design/*` 为准。
 
 分支：`dev/win/gpui`（HEAD `c22c54a`，另有未提交工作树）· 更新：2026-12-24 晚  
@@ -914,3 +916,22 @@ target\debug\gterm-ui-gpui.exe --config-dir <config-dir>
 | [`shell-v2-stage-e-settings-apikey-menu.png`](docs/shell-v2-stage-e-settings-apikey-menu.png) | Settings MCP masked API key 文本右键菜单（Cut/Copy 禁用） | 974×691 | input-20 `settings-apikey-menu.png` |
 | [`shell-v2-stage-e-split-status-sync.png`](docs/shell-v2-stage-e-split-status-sync.png) | 分屏两叶 + F6 焦点在 status SYNC chip（a11y/键盘环） | 1296×839 | a11y-20 `qc03/shots/z4-status-sync-ring-full.png` |
 | [`shell-v2-stage-e-quick-groups-panel.png`](docs/shell-v2-stage-e-quick-groups-panel.png) | Quick Commands 分组面板（Ungrouped/Dev/Ops + 行操作，a11y/F6） | 1280×800 | a11y-20 `qc02/shots/k4-add-ungrouped.png` |
+
+---
+
+## 2026-12-30 墨纸主题与统一表单体系（本轮实机证据）
+
+> 规则见 [`docs/design/form-pages.md`](../../docs/design/form-pages.md)、[`docs/design/gpui-design-language.md`](../../docs/design/gpui-design-language.md) §23、[`docs/design/main-shell.md`](../../docs/design/main-shell.md) §28。以下为最终工作树构建、隔离配置目录、Windows 96 DPI 实机 `PrintWindow` 裁切证据；旧图不代表本轮视觉。
+
+| 截图 | 内容 | 尺寸 |
+|---|---|---|
+| [`form-ink-paper-settings-general-light.png`](docs/form-ink-paper-settings-general-light.png) | 宣纸浅色 · Settings 通用（导航分组、分区卡片、开关/选择/动作行、页脚） | 902×647 |
+| [`form-ink-paper-settings-appearance-light.png`](docs/form-ink-paper-settings-appearance-light.png) | 宣纸浅色 · Settings 外观（主题/终端外观、色板与预览） | 902×647 |
+| [`form-ink-paper-settings-general-dark.png`](docs/form-ink-paper-settings-general-dark.png) | 墨曜深色 · Settings 通用 | 902×647 |
+| [`form-ink-paper-settings-appearance-dark.png`](docs/form-ink-paper-settings-appearance-dark.png) | 墨曜深色 · Settings 外观 | 902×647 |
+| [`form-ink-paper-editor-general-light.png`](docs/form-ink-paper-editor-general-light.png) | 宣纸浅色 · Session Editor 通用 | 762×647 |
+| [`form-ink-paper-editor-general-dark.png`](docs/form-ink-paper-editor-general-dark.png) | 墨曜深色 · Session Editor 通用 | 762×647 |
+| [`form-ink-paper-folder-new-light.png`](docs/form-ink-paper-folder-new-light.png) | 宣纸浅色 · Folder Editor 新建 | 782×647 |
+| [`form-ink-paper-logging-light.png`](docs/form-ink-paper-logging-light.png) | 宣纸浅色 · Logging 启动表单（页头/分区卡片/输入/开关/页脚） | 682×567 |
+| [`form-ink-paper-proxies-editor-light.png`](docs/form-ink-paper-proxies-editor-light.png) | 宣纸浅色 · Proxies 新建表单（分区卡片、协议胶囊、整行开关） | 962×647 |
+| [`form-ink-paper-private-keys-generate-dark.png`](docs/form-ink-paper-private-keys-generate-dark.png) | 墨曜深色 · Private Keys 生成子表单（页头/单一表单卡/共享按钮） | 962×647 |

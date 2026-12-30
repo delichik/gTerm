@@ -1,5 +1,7 @@
 # yshell-gpui-host
 
+> 2026-12-30: the official UI binary is `gterm-ui`; the legacy Slint source has been removed. Historical references below to the Slint transport/role now describe only the Host IPC protocol.
+
 Blocking, transport-only client for the **existing** Host Shell IPC (the same
 loopback NDJSON protocol the Slint Shell speaks in
 `crates/yshell-app/src/host/shell_ipc.rs`). It is the GPUI spike's replacement
@@ -15,7 +17,7 @@ root workspace.
 The consumer of this crate is the GPUI shell's single I/O worker,
 `crates/yshell-gpui/src/host_worker.rs`; it implements the startup/tick/
 shutdown policy described below and is covered by its own loopback tests
-(`cargo test --manifest-path crates/yshell-gpui/Cargo.toml --bin gterm-ui-gpui
+(`cargo test --manifest-path crates/yshell-gpui/Cargo.toml --bin gterm-ui
 host_worker::tests`).
 
 ## What the GPUI lead must do to launch / attach
@@ -259,7 +261,7 @@ the real-Host one is `#[ignore]`d and run with `-- --ignored --nocapture`):
 
 ```powershell
 $env:GPUI_FXC_PATH='D:\SDK\win-sdk-fxc\fxc.exe'
-& 'D:\SDK\rustup\toolchains\stable-x86_64-pc-windows-gnu\bin\cargo.exe' test --offline --manifest-path crates\yshell-gpui\Cargo.toml --bin gterm-ui-gpui host_worker::tests
+& 'D:\SDK\rustup\toolchains\stable-x86_64-pc-windows-gnu\bin\cargo.exe' test --offline --manifest-path crates\yshell-gpui\Cargo.toml --bin gterm-ui host_worker::tests
 ```
 
 `crates/yshell-gpui-host` currently has 5 unit + 8 `local_socket` + 1

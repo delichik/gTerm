@@ -1,7 +1,7 @@
 # AGENTS
 
 本文件是仓库级 **通用** Agent 规则。前后端、模块专项约定不写在这里，见 [`docs/agents/`](docs/agents/README.md)。  
-更新时间：2026-12-24（分支 `spike/gpui-poc`；**Stage F final identity-3 PASS-with-notes**；**D50：当前版本 GPUI-only，Slint 源码暂留磁盘但已移出编译/发布/启动链（无 feature 开关）**；D50 后尚未重建新 final/dist、未 verifier 复验；Stage E / Phase 20 终审 PASS-with-notes / 已签收（唯一验收者 verifier-11，task-91，report-stage-e.md；BUG-E1 修复后定向复验 PASS，无剩余产品 BUG）；Stage D 已签收；Stage C/B/A 已签收；原生对话框/模态/右键/动效/文案规则 D49）。
+更新时间：2026-12-30（分支 `dev/win/gpui`；**当前版本 GPUI-only：官方 UI `gterm-ui`，Slint 源码/旧 bin 已全部删除（D50/D79）；Host Key 按 `(host, port, algorithm)` 独立保存与校验（D78）**；旧 `dist/` 仍是历史 5 exe 包，发布前需重建与 verify；Stage F/E/D/C/B/A 历史签收保留；原生对话框/模态/右键/动效/文案规则 D49）。
 
 ## 必读顺序
 
@@ -29,8 +29,8 @@
 - 旧 `docs-old/agents/prototypes.md`（“UI 设计只改原型”）已失效，由 [`docs/agents/design.md`](docs/agents/design.md) 取代；不新建 HTML 原型，设计先改 `docs/design/*`。
 - 不使用 Longbridge `gpui-kit`；不使用 WinUI3/Fluent/Mica 视觉或自绘标题栏。
 - 旧文档中的愿景/禁用入口不得直接写成待实现需求；`docs-old/` 的旧 `build-artifacts.md`、旧 `frontend.md` 等仅历史，按新 `docs/agents/` 执行。
-- **D50（2026-12-24）**：当前版本 **GPUI-only**。GPUI `gterm-ui-gpui` 是唯一入口与发布 UI（根 workspace/xtask/dist/安装器；发布 4 个 exe：`gterm` + `gterm-ui-gpui` + `gterm-session-worker` + `gterm-mcp-daemon`）。Slint `gterm-ui` 源码/`ui/**` 暂留磁盘，但已移出 `yshell-app` 的依赖、`build.rs`、`lib.rs` 模块树与 `[[bin]]`，**不编译、不发布、不启动、无 fallback（无 feature 开关）**；GPUI 缺失/启动失败/附着前退出 → 明确启动失败。全量删除 Slint 源码可后续单独做。`gterm --host` 仍 headless；不要把未验收/未实现能力写成“已交付”。Stage E 终审 PASS-with-notes / 已签收（verifier-11 task-91，report-stage-e.md；BUG-E1 修复后定向复验 PASS）；旧 Stage E dist zip（5 exe）未重建，不能作为当前发布物，发布前需重建为 4 exe 并 verify。
-- **D49 原生对话框（用户 2026-12-21 晚强制要求）**：原生窗 full-bleed，native titlebar 是唯一标题栏（无 scrim/黑底/小卡/内层标题/重复×）；模态对话框按内容定尺寸、固定不可拉伸/最小化/最大化（`WindowKind::Dialog`+vendor WS guard）；modality 按 legacy `dialog_windows.rs`：无模式仅 Find/SessionsManager/QuickCommands（允许主窗操作），其余 aux 全模态（禁 owner main 输入，关闭恢复）；所有单行文本字段共享 `text_edit` + 右键 Cut/Copy/Paste/Select All（masked 禁 copy/cut）；统一 `view/motion.rs` 160/140ms 受 `reduce_motion` 立即控制；UI 文案必须人话、简洁，不多写解释（无多余说明影响界面协调）。
+- **D50/D79（2026-12-24/2026-12-30）**：当前版本 **GPUI-only**。官方 UI 二进制为 `gterm-ui`（旧 `gterm-ui-gpui` 已更名并移除），Host/打包/发布都只认 `gterm-ui`；发布 4 个 exe：`gterm` + `gterm-ui` + `gterm-session-worker` + `gterm-mcp-daemon`。Slint 的 `.slint` 源码、`yshell-app` Slint-only 模块/旧 bin、专属测试/脚本/翻译、`xtask contrast` 已全部删除；保留 `ui/icons/svg`（GPUI 嵌入图标）与 `crates/yshell-ui`（仅共享 appearance tokens）。`gterm` 只启动 `gterm-ui`，缺失/启动失败/附着前退出 → 明确启动失败，无 GUI 回退。`gterm --host` 仍 headless；不要把未验收/未实现能力写成“已交付”。旧 `dist/` 仍是历史 5 exe 包，发布前需重建并 verify。
+- **D49 原生对话框（用户 2026-12-21 晚强制要求）**：原生窗 full-bleed，native titlebar 是唯一标题栏（无 scrim/黑底/小卡/内层标题/重复×）；模态对话框按内容定尺寸、固定不可拉伸/最小化/最大化（`WindowKind::Dialog`+vendor WS guard）；modality 沿用旧原生对话框语义（旧 `dialog_windows.rs` 已随 Slint 源删除，规则保留）：无模式仅 Find/SessionsManager/QuickCommands（允许主窗操作），其余 aux 全模态（禁 owner main 输入，关闭恢复）；所有单行文本字段共享 `text_edit` + 右键 Cut/Copy/Paste/Select All（masked 禁 copy/cut）；统一 `view/motion.rs` 160/140ms 受 `reduce_motion` 立即控制；UI 文案必须人话、简洁，不多写解释（无多余说明影响界面协调）。
 
 ## 通用行为
 

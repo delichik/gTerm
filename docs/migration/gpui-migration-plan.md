@@ -2,7 +2,8 @@
 
 > 更新：2026-12-27（`spike/gpui-poc`，未 commit；**2026-12-27 新连接能力工作面 D60–D67 代码已落地；编译与静态门禁已通过（2026-12-27），自动测试通过（2503 passed / 0 failed / 2 ignored），未实机/未验收**；**Stage F final identity-3 PASS-with-notes；D50：当前版本 GPUI-only，Slint 源码暂留磁盘但已移出编译/发布/启动链（无 feature 开关）；D50 后尚未重建新 final/dist、未 verifier 复验**；Stage E / Phase 20 终审 PASS-with-notes / 已签收（唯一验收者 verifier-11，task-91，report-stage-e.md；BUG-E1 修复后定向复验 PASS，无剩余产品 BUG）；Stage D/C/B/A 已签收）
 > 范围真相源：[`../product/yshell-current-status.md`](../product/yshell-current-status.md)；设计：[`../design/gpui-design-language.md`](../design/gpui-design-language.md) + [`../design/main-shell.md`](../design/main-shell.md)；架构：[`../architecture/overview.md`](../architecture/overview.md)  
-> 原则（D41/D50）：复用 Host、IPC、SSH/SFTP 后端、终端解析/CPU 渲染；UI 按 GPUI 0.3.0 范式重建；协议不改。当前版本只发布/启动 GPUI `gterm-ui-gpui`；Slint `gterm-ui` 已移出编译/发布/启动链（源码暂留磁盘，无回退、无 feature 开关）。**本文件不把“已接线”写成“已验收”。**
+> 原则（D41/D50）：复用 Host、IPC、SSH/SFTP 后端、终端解析/CPU 渲染；UI 按 GPUI 0.3.0 范式重建；协议不改。当前版本只发布/启动官方 GPUI UI `gterm-ui`（D79 起旧 `gterm-ui-gpui` 不再使用）；Slint 源码与旧 UI 已全部移除，无回退。**本文件不把“已接线”写成“已验收”。**
+> **2026-12-30（D78–D79）**：Host Key 改为按 `(host, port, algorithm)` 独立保存/校验，旧 `known_hosts.toml` 自动迁移；Slint 源码、旧 bin、专属测试/脚本/翻译全部移除，GPUI 二进制由 `gterm-ui-gpui` 正式改为 `gterm-ui`（Host/打包/启动链均只认 `gterm-ui`）；UI 可执行文件用 `gterm-ui.ico`（资源 ID 1），窗口/任务栏用 `gterm.ico`（ID 2）。详见 [`../product/yshell-current-status.md`](../product/yshell-current-status.md) §2.21–§2.22、D78–D79。
 > **2026-12-27 新连接能力工作面（D60–D67；代码已落地；编译与静态门禁已通过（2026-12-27），自动测试通过（2503 passed / 0 failed / 2 ignored），未实机/未验收）**：D60–D67 见 [`../product/yshell-current-status.md`](../product/yshell-current-status.md) §2.17；设计见 [`../design/main-shell.md`](../design/main-shell.md) §25、[`../design/gpui-design-language.md`](../design/gpui-design-language.md) §20；**编译与静态门禁已通过（2026-12-27），自动测试通过（2503 passed / 0 failed / 2 ignored），未实机/未验收，不把历史 Stage F/Stage E 签收作为本轮证据；本轮验收清单见 §8**。
 
 ---
@@ -43,7 +44,7 @@
 
 | 领域 | 现状 | 说明 / 边界 |
 |---|---|---|
-| 默认 Shell / 启动 / IPC | ✅ | D50：`gterm` 只启动 GPUI `gterm-ui-gpui`；GPUI 缺失/启动失败/附着前退出 → 明确失败，无 Slint fallback；Slint 源码暂留但不编译/不发布/不启动；`--host` headless；Host/IPC/协议不改。D50 后尚未重建新 final/复验 |
+| 默认 Shell / 启动 / IPC | ✅ | D79：`gterm` 只启动官方 GPUI UI `gterm-ui`；`gterm-ui` 缺失/启动失败/附着前退出 → 明确失败，无 Slint 或旧名回退；Slint 源码/旧 bin/专属测试脚本与翻译已移除；`--host` headless；Host/IPC/协议不改。D50 后尚未重建新 final/复验 |
 | 终端快照 / 渲染 / 尺寸 / 鼠标选择 | ✅ | 1:1 逻辑尺寸、RGBA→BGRA、CJK/宽字符/ANSI、OS theme、DPI 变化重绘（DPI≠1 未实机）；拖选/双击/三击/单击、auto-copy |
 | 键盘输入 / IME / 粘贴 / 滚轮 | ✅/🟡 | keydown → Host，claims_keydown 防双打；commit-only IME；Ctrl+C/V/Shift+Insert/滚轮语义；真实微软拼音/日文 IME、AltGr 实机未验 |
 | 主壳 v2 / 菜单 / 右键 / 快捷键导航 | ✅ | 文件/编辑/会话/视图/工具/帮助；标签/终端/Sessions 右键；↑↓/Enter/Esc+hint+shortcut；Stage B native tooltip、Alt chips、Ctrl+Tab、AccessKit roles |
@@ -69,14 +70,14 @@
 | i18n | ✅/🟡 | zh-CN/en-US 实时切换、系统偏好、持久化；**Stage D：status templates 48→107 kinds+param；transfers/find/logging/SFTP/Host Keys/Private Keys/Proxies 动态中文清理并 task-64 en-US 实测（Find no-match、Logging Session:、SFTP pane、Quick Commands）+切回 zh-CN 保持 Consolas18/reduce true**；仍余未知/raw Host detail 英文、部分 optional 复数/manager inline kinds 英文、settings MCP validation/commit/appearance-SFTP 与 theme delete-confirm/fallback/role-color aria 硬编码中文；完整 Host 动态本地化未做。 |
 | Accessibility | ✅/🟡 | AccessKit roles/labels/expanded/keyshortcuts、native ~400ms tooltip、Alt+F/E/S/V/T/H chips、Ctrl+Tab/Ctrl+Shift+Tab；**Stage D：F6/Shift+F6 roving chrome 环（menu titles→open tabs→+→5 stripes→dock→terminal；Tab/arrows/Home/End/Enter/Space/Esc）；F10 与纯 Alt tap-release arm、plain access letters 开菜单、chords 不 arm；tooltip 尾部；vendor GPUI `aria_disabled` → popup rows 真 UIA `IsEnabled=false`；task-64 F6/Tab/F10/Alt tap/无泄漏实测 PASS**；仍余 plain Tab/IME 在 terminal 不变、环不含 status chips/面板行/split per-leaf strips/dialog interiors/popups；UIA ExpandCollapse on title 不开 popup；aria_disabled 仅 popup rows；UIA/NVDA 全量交互未做；live en-US only。 |
 | 平台 | 🟡 | 仅 Windows GNU + fxc 实测；MSVC/Linux/macOS 未在本轮验证；Ubuntu CLI 构建可能需额外依赖 |
-| 发布接入 | ✅ **已签收（D50 后待重建）** | 根 workspace、xtask、dist、安装器；D50：发布 **4 exe**（gterm + gterm-ui-gpui + worker + mcp），Slint 已移出编译/发布/启动；旧 Stage E dist zip（5 exe）未重建，发布前需重建并 verify |
+| 发布接入 | ✅ **已签收（D50 后待重建）** | 根 workspace、xtask、dist、安装器；D79：发布 **4 exe**（`gterm` + `gterm-ui` + `gterm-session-worker` + `gterm-mcp-daemon`）；Slint 与旧 `gterm-ui-gpui` 已删除；旧 Stage E dist zip（5 exe）未重建，发布前需重建并 verify |
 | 真未迁项 | ⬜ | 其它应用内/OS 拖放与 tab drag-to-split；Host Tunnels 真实转发 provision；完整 Host 动态本地化（未知/raw/manager inline/部分硬编码）；真实 IME/AltGr/混合 DPI/平台 paste；MSVC/Linux/macOS CI；真实二启独立进程/multi-monitor；SFTP transfer chunk/paused-worker 边界；仍 in-shell 的 Quick Connect/About/简单 prompts/close-tabs 确认/window+quit 确认/Quick Commands add-edit-delete/SFTP 局部 prompts/docks（详见 status §3）。 |
 
 ---
 
 ## 3. 验收方式（统一要求，Stage C 更新）
 
-1. **默认启动**：`target\debug\gterm.exe --config-dir <dir>` 成为该 config dir 唯一 Host 并由 Host spawn GUI；当前版本（D50）必须实际看到 `gterm-ui-gpui.exe` 由真实 Host 附着（真实 SSH 夹具）；GPUI sibling 缺失/失败时确认**明确启动失败、不启动 Slint**。手动验证可保留 `gterm --host` + `gterm-ui-gpui --config-dir`。
+1. **默认启动**：`target\debug\gterm.exe --config-dir <dir>` 成为该 config dir 唯一 Host 并由 Host spawn 官方 UI `gterm-ui`；当前版本必须实际看到 `gterm-ui.exe` 由真实 Host 附着（真实 SSH 夹具）；`gterm-ui` 缺失/失败时确认**明确启动失败、不回退**。手动验证可保留 `gterm --host` + `gterm-ui --config-dir`。
 2. **真实 SSH 夹具**：外部 `%TEMP%` 仅 127.0.0.1 Go SSH/SFTP 服务（`golang.org/x/crypto/ssh`/`pkg/sftp`），确定性交互壳支持 PTY/window-change、ANSI/中文；临时 RSA 客户端密钥 + ECDSA host key；fingerprint 预置临时 `known_hosts.toml`；夹具/helper/密钥不入库；仓库暂无可复现一键 E2E 脚本（边界）。
 3. **真实输入**：`PostMessageW`/`SendMessage`（非 ASCII 用 W 版）或系统输入驱动真实 keydown/WM_CHAR/鼠标/滚轮/剪贴板；用 Host `get_projection`/`get_terminal_snapshot`/helper `dump.ps1` 等对照投影和终端 body；不只看截图/纯函数。
 4. **唯一验收者**：每阶段整包交唯一 verifier-11；实现者/lead 不做签收；`report-stage-a-final.md`、`report-stage-b-final.md`、Stage C `report-stage-c.md`、Stage D 产品报告 `report-stage-d.md` + docs-only 最终复核 `report-stage-d-final.md`。
