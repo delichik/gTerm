@@ -522,6 +522,21 @@ impl WorkspacePaneLeaf {
     pub fn is_new_tab(&self) -> bool {
         self.mode_text == "new"
     }
+
+    /// Whether this leaf has a terminal frame that can be rendered from its
+    /// own per-pane snapshot.
+    ///
+    /// Real `terminal` leaves always qualify. A `new` (New Tab) leaf qualifies
+    /// when the Host reports a live terminal session for it (`terminal_frame_id
+    /// > 0`): the default New Tab page keeps a local shell running behind Quick
+    /// Connect, and the UI renders that shell whenever the layer is not covering
+    /// the leaf (in particular, non-focused leaves never show the layer).
+    /// Empty and `sftp` leaves never request a terminal frame.
+    pub fn has_terminal_frame(&self) -> bool {
+        !self.empty
+            && !self.is_sftp()
+            && (self.is_terminal() || (self.is_new_tab() && self.terminal_frame_id > 0))
+    }
 }
 
 /// One draggable split handle, mirrored from Host `WorkspaceSplitterProjection`.
@@ -4053,5 +4068,26 @@ mod tests {
             serde_json::from_value::<ThemePreviewFrame>(json!({"rgba": "not base64!"})).is_err()
         );
         assert!(serde_json::from_value::<ThemePreviewFrame>(json!({"rgba": 7})).is_err());
+    }
+
+    #[test]
+    fn workspace_pane_leaf_terminal_frame_eligibility_covers_local_shell_new_tabs() {
+        let leaf = |mode_text: &str, empty: bool, terminal_frame_id: u64| WorkspacePaneLeaf {
+            mode_text: mode_text.to_owned(),
+            empty,
+            terminal_frame_id,
+            ..Default::default()
+        };
+        assert!(leaf("terminal", false, 0).has_terminal_frame());
+        assert!(leaf("terminal", false, 5).has_terminal_frame());
+        // A New Tab page backed by a live local shell (frame id > 0) needs its
+        // own per-pane frame when it is a non-focused split leaf.
+        assert!(leaf("new", false, 3).has_terminal_frame());
+        // A New Tab without a live terminal session and non-terminal leaves do
+        // not request a terminal frame.
+        assert!(!leaf("new", false, 0).has_terminal_frame());
+        assert!(!leaf("sftp", false, 3).has_terminal_frame());
+        assert!(!leaf("terminal", true, 5).has_terminal_frame());
+        assert!(!leaf("new", true, 5).has_terminal_frame());
     }
 }

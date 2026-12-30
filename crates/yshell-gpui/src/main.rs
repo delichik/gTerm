@@ -155,7 +155,8 @@ fn leaf_carried_by_primary(projection: Option<&ShellProjection>, pane_id: i32) -
 }
 
 /// A pane the new projection still renders as a live terminal leaf (the same
-/// rule the Host worker uses before fetching a leaf frame). A pane that was
+/// rule the Host worker uses before fetching a leaf frame: real terminal
+/// leaves, plus New Tab leaves backed by a live local shell). A pane that was
 /// closed or switched to a non-terminal mode must never be re-seeded from the
 /// previous focused pane's stale primary snapshot.
 fn split_leaf_is_live_terminal(projection: &ShellProjection, pane_id: i32) -> bool {
@@ -164,7 +165,7 @@ fn split_leaf_is_live_terminal(projection: &ShellProjection, pane_id: i32) -> bo
             .workspace_split
             .leaves
             .iter()
-            .any(|leaf| leaf.pane_id == pane_id && leaf.mode_text == "terminal" && !leaf.empty)
+            .any(|leaf| leaf.pane_id == pane_id && leaf.has_terminal_frame())
 }
 
 fn config_dir_from_args() -> Option<PathBuf> {
@@ -4374,5 +4375,24 @@ mod tests {
         assert!(!leaf_carried_by_primary(Some(&inactive), 4));
         let single = split_projection(4, &[(4, true)]);
         assert!(!leaf_carried_by_primary(Some(&single), 4));
+    }
+
+    /// A New Tab leaf backed by a live local shell must stay eligible for
+    /// per-pane rendering and focus-transition re-seeding; a sessionless New
+    /// Tab / SFTP leaf must not.
+    #[test]
+    fn split_leaf_is_live_terminal_accepts_local_shell_new_tab_leaves() {
+        let mut projection = split_projection(4, &[(3, false), (4, false)]);
+        projection.workspace_split.leaves[0].mode_text = "new".to_owned();
+        assert!(!split_leaf_is_live_terminal(&projection, 3));
+
+        projection.workspace_split.leaves[0].terminal_frame_id = 7;
+        assert!(split_leaf_is_live_terminal(&projection, 3));
+
+        projection.workspace_split.leaves[0].mode_text = "sftp".to_owned();
+        assert!(!split_leaf_is_live_terminal(&projection, 3));
+        projection.workspace_split.leaves[0].empty = true;
+        projection.workspace_split.leaves[0].mode_text = "new".to_owned();
+        assert!(!split_leaf_is_live_terminal(&projection, 3));
     }
 }

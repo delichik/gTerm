@@ -1243,9 +1243,11 @@ fn refresh_leaf_snapshots(
     for leaf in &split.leaves {
         let pane_id = leaf.pane_id;
         let previous_entry = previous.get(&pane_id).cloned();
-        if leaf.mode_text != "terminal" || leaf.empty {
-            // Not a terminal leaf (SFTP / New Tab / empty): clear any frame
-            // previously shown for this pane id. Do not fetch anything.
+        if !leaf.has_terminal_frame() {
+            // No terminal frame to show for this leaf (SFTP / empty /
+            // sessionless New Tab): clear any frame previously shown for this
+            // pane id. Do not fetch anything. A New Tab backed by its local
+            // shell has a real `terminal_frame_id` and stays eligible above.
             if previous_entry.is_some_and(|(_, had_snapshot)| had_snapshot) {
                 pending_clear.push(pane_id);
             }
@@ -3820,6 +3822,74 @@ mod tests {
             pane_request_count(&fixture.requests()),
             3,
             "clearing a non-terminal leaf sends no snapshot request: {:?}",
+            fixture.requests()
+        );
+
+        worker.send(HostCommand::Shutdown);
+        assert!(events.wait_for(WAIT, |event| matches!(event, HostEvent::Exited)));
+        worker.shutdown();
+        assert!(
+            events.errors().is_empty(),
+            "worker errors: {:?}",
+            events.errors()
+        );
+    }
+
+    /// Regression: the default New Tab page is backed by a local shell and the
+    /// Host reports its leaf as `mode_text == "new"` with a live
+    /// `terminal_frame_id`. As a non-focused split leaf it must still be fetched
+    /// via its own pane snapshot (the legacy secondary frame is no longer
+    /// requested), while focused leaves and sessionless `new` leaves stay
+    /// unfetched.
+    #[test]
+    fn non_focused_new_tab_local_shell_leaf_is_fetched_without_focused_duplicates() {
+        let fixture = HostFixture::start();
+        fixture.set_split_leaves(vec![
+            test_leaf(10, "tab-focused", 1, "terminal", true),
+            test_leaf(11, "tab-new-local-shell", 2, "new", false),
+            test_leaf(12, "tab-new-sessionless", 0, "new", false),
+        ]);
+        fixture.set_pane_snapshot(11, test_snapshot("session-new-local-shell", 2, "N"));
+        let (worker, rx) = spawn(fixture.config_dir.clone());
+        let mut events = Events::new(rx);
+
+        assert!(
+            events.wait_for(WAIT, |event| matches!(
+                event,
+                HostEvent::LeafSnapshot {
+                    pane_id: 11,
+                    snapshot: Some(snapshot),
+                    ..
+                } if snapshot.frame_id == 2
+                    && snapshot.cells.iter().any(|cell| cell.grapheme == "N")
+            )),
+            "a non-focused New Tab local-shell leaf must receive its pane snapshot; events: {:?}",
+            events.seen
+        );
+        let pane_requests = |requests: &[Value], pane_id: i32| {
+            requests
+                .iter()
+                .filter(|request| {
+                    request["type"] == "get_pane_terminal_snapshot"
+                        && request["pane_id"] == json!(pane_id)
+                })
+                .count()
+        };
+        assert!(
+            fixture.wait_for(WAIT, |requests| pane_requests(requests, 11) == 1),
+            "the new leaf must be requested exactly once at startup; requests: {:?}",
+            fixture.requests()
+        );
+        assert_eq!(
+            pane_requests(&fixture.requests(), 10),
+            0,
+            "the focused leaf is carried by the primary snapshot; requests: {:?}",
+            fixture.requests()
+        );
+        assert_eq!(
+            pane_requests(&fixture.requests(), 12),
+            0,
+            "a sessionless New Tab leaf must not request a terminal frame; requests: {:?}",
             fixture.requests()
         );
 
