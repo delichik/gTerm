@@ -5,9 +5,9 @@ description = "Native cross-platform multi-protocol terminal and SFTP client"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-# Only the explicit `[[bin]]` targets below are built. `src/bin/gterm-ui.rs`
-# (legacy Slint Shell) stays on disk for reference but must not be
-# auto-discovered/compiled.
+# Only the explicit `[[bin]]` targets below are built (Host entry plus the
+# session-worker and MCP daemon roles). The official UI is the GPUI `gterm-ui`
+# target in `crates/yshell-gpui`.
 autobins = false
 
 [lints]
@@ -93,7 +93,7 @@ assets = [
     ["target/release/gterm", "usr/bin/", "755"],
     # Thin role executables must sit beside `gterm` (the Host spawns them as
     # siblings; fonts/themes resolve relative to the executable directory).
-    ["target/release/gterm-ui-gpui", "usr/bin/", "755"],
+    ["target/release/gterm-ui", "usr/bin/", "755"],
     ["target/release/gterm-session-worker", "usr/bin/", "755"],
     ["target/release/gterm-mcp-daemon", "usr/bin/", "755"],
     ["../../packaging/linux/gterm.desktop", "usr/share/applications/", "644"],

@@ -9,7 +9,7 @@
 #   * every shipped executable matches the release binary it was packaged from
 #     (when target/<triple>/release is present);
 #   * extracted metadata-capable executables answer `--version` with exit 0.
-#     `gterm-ui-gpui.exe` is intentionally not smoke-tested this way: it has no
+#     `gterm-ui.exe` is intentionally not smoke-tested this way: it has no
 #     metadata CLI and would start the GUI event loop.
 #
 # Usage (from anywhere):
@@ -98,7 +98,7 @@ if (Test-Path -LiteralPath $sums -PathType Leaf) {
 # --- 2. Expected content from the repository -------------------------------------
 $expectedExes = @(
     'gterm.exe',
-    'gterm-ui-gpui.exe',
+    'gterm-ui.exe',
     'gterm-session-worker.exe',
     'gterm-mcp-daemon.exe'
 )
@@ -189,10 +189,10 @@ if ($head) {
 }
 Write-Host "== BUILD.txt: version $buildVersion, target $buildTarget, $buildRustc, commit $buildCommit"
 
-if ($portableTxt -notmatch 'gterm-ui-gpui\*') { Fail "PORTABLE.txt does not document the GPUI primary Shell (gterm-ui-gpui*)" }
-if ($portableTxt -match 'gterm-ui\*') { Fail "PORTABLE.txt still documents the removed Slint fallback Shell (gterm-ui*)" }
+if ($portableTxt -notmatch 'gterm-ui\*') { Fail "PORTABLE.txt does not document the official UI binary (gterm-ui*)" }
+if ($portableTxt -match 'gterm-ui-gpui\*') { Fail "PORTABLE.txt still documents the old GPUI filename (gterm-ui-gpui*)" }
 if ($readme -notmatch 'gterm') { Fail "README.md in the archive looks wrong (no 'gterm' text)" }
-Write-Host "== PORTABLE.txt / README.md present and document the GPUI Shell only"
+Write-Host "== PORTABLE.txt / README.md present and document the official UI only"
 
 # --- 5. Extract, compare with release binaries, smoke --------------------------------
 $extractRoot = Join-Path $repo 'target\dist-verify'
@@ -231,7 +231,7 @@ if (-not $NoSmoke) {
         if (-not $text) { Fail "$exe --version produced no output" }
         Write-Host "== smoke $exe --version -> $text"
     }
-    Write-Host "== skipped gterm-ui-gpui.exe --version on purpose (argv-less GPUI Shell; starts the GUI event loop)"
+    Write-Host "== skipped gterm-ui.exe --version on purpose (argv-less GPUI UI; starts the GUI event loop)"
 }
 
 Write-Host ""

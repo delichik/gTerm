@@ -1,15 +1,14 @@
-//! Embed Windows version metadata and the application icon into
-//! `gterm-ui-gpui.exe`.
+//! Embed Windows version metadata and icons into `gterm-ui.exe`.
 //!
-//! GPUI's Windows platform loads the window/taskbar icon from icon resource
-//! ID 1 of the executable (`LoadImageW(module, 1, IMAGE_ICON)` in
-//! `gpui_platform_windows`). Without this build script the GPUI Shell ships
-//! with no icon and no version resource, unlike the other role binaries.
+//! Resource ID 1 is the UI executable's role icon (`gterm-ui.ico`, shown by
+//! Explorer / Task Manager). GPUI's Windows platform loads resource ID 2 as
+//! the runtime window/taskbar icon (`gterm.ico`, the main application icon).
 
 use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=../../assets/icons/gterm-ui.ico");
     println!("cargo:rerun-if-changed=../../assets/icons/gterm.ico");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/refs/heads");
@@ -67,22 +66,31 @@ fn git_short_sha() -> Option<String> {
     }
 }
 
-/// Embed PE FileVersion / ProductVersion, the GPUI Shell description and the
-/// main gTerm icon (resource ID 1, the one GPUI loads for its windows).
+/// Embed PE FileVersion / ProductVersion, the UI executable description, the
+/// UI role icon (resource ID 1) and the main gTerm window icon (resource ID 2).
 fn embed_windows_version_info(version: &str) {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
     let manifest_dir =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let icon_path = manifest_dir.join("../../assets/icons/gterm.ico");
-    let icon_str = icon_path
+    let ui_icon_path = manifest_dir.join("../../assets/icons/gterm-ui.ico");
+    let ui_icon_str = ui_icon_path
+        .to_str()
+        .expect("assets/icons/gterm-ui.ico path must be valid UTF-8");
+    assert!(
+        ui_icon_path.is_file(),
+        "missing {}: gterm-ui needs its UI role icon as resource ID 1",
+        ui_icon_path.display()
+    );
+    let window_icon_path = manifest_dir.join("../../assets/icons/gterm.ico");
+    let window_icon_str = window_icon_path
         .to_str()
         .expect("assets/icons/gterm.ico path must be valid UTF-8");
     assert!(
-        icon_path.is_file(),
-        "missing {}: gterm-ui-gpui needs icon resource ID 1 for its windows/taskbar icon",
-        icon_path.display()
+        window_icon_path.is_file(),
+        "missing {}: gterm-ui needs the main icon as resource ID 2 for its windows/taskbar icon",
+        window_icon_path.display()
     );
 
     let (major, minor, patch, build) = parse_pe_version_parts(version);
@@ -90,11 +98,12 @@ fn embed_windows_version_info(version: &str) {
     resource.set("FileVersion", version);
     resource.set("ProductVersion", version);
     resource.set("ProductName", "gTerm");
-    resource.set("FileDescription", "gTerm GPUI Shell");
-    resource.set("InternalName", "gterm-ui-gpui.exe");
-    resource.set("OriginalFilename", "gterm-ui-gpui.exe");
+    resource.set("FileDescription", "gTerm UI");
+    resource.set("InternalName", "gterm-ui.exe");
+    resource.set("OriginalFilename", "gterm-ui.exe");
     resource.set("LegalCopyright", "gTerm contributors");
-    resource.set_icon(icon_str);
+    resource.set_icon_with_id(ui_icon_str, "1");
+    resource.set_icon_with_id(window_icon_str, "2");
     resource.set_version_info(
         winresource::VersionInfo::FILEVERSION,
         pe_u64(major, minor, patch, build),
@@ -105,8 +114,8 @@ fn embed_windows_version_info(version: &str) {
     );
     // Attach only to the Shell binary (not to test harnesses built from this
     // package).
-    if let Err(error) = resource.compile_for("gterm-ui-gpui") {
-        panic!("failed to embed Windows resources into gterm-ui-gpui: {error}");
+    if let Err(error) = resource.compile_for("gterm-ui") {
+        panic!("failed to embed Windows resources into gterm-ui: {error}");
     }
 }
 

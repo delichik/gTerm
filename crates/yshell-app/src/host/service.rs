@@ -626,9 +626,9 @@ impl HostService {
 
     /// Spawns the GUI Shell child (Host entry path / window request without one).
     ///
-    /// Only GPUI (`gterm-ui-gpui`) is launched. A missing GPUI sibling or a
-    /// spawn failure is a startup error (the legacy Slint `gterm-ui` is never
-    /// started); a GPUI process that exits before attaching marks
+    /// Only the official GPUI UI (`gterm-ui`) is launched. A missing sibling
+    /// or a spawn failure is a startup error (the old `gterm-ui-gpui` name is
+    /// never started); a UI process that exits before attaching marks
     /// `shell_spawn_failed` from `poll_children` (see
     /// [`super::ensure::shell_exit_outcome`]).
     pub fn spawn_shell_process(&mut self) -> AppResult<()> {
@@ -642,7 +642,7 @@ impl HostService {
             self.shell_spawn_pending = false;
             self.shell_spawn_failed = true;
             let error = AppError::new(
-                "GUI Shell binary `gterm-ui-gpui` is missing next to the Host entry; \
+                "UI binary `gterm-ui` is missing next to the Host entry; \
                  build the workspace binaries (`cargo xtask build`) or reinstall",
             );
             tracing::error!(%error, "GPUI GUI Shell is not available");

@@ -1,4 +1,4 @@
-//! `gterm-ui-gpui`: the GPUI desktop shell binary.
+//! `gterm-ui`: the GPUI desktop shell binary.
 //!
 //! This binary owns only the UI process: one or more real native OS windows
 //! (GPUI `Window`s), each with its own `ShellView` entity, sharing one Host

@@ -3,12 +3,9 @@
 //! The parser is intentionally tiny: commands take a handful of long options
 //! and `cargo xtask run` forwards everything after `--` to the app.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-
 use anyhow::{bail, Result};
+use std::collections::BTreeMap;
 
-use crate::contrast::{ContrastOptions, ThemeSelection};
 use crate::dist::{ChecksumOptions, DistOptions};
 use crate::fixture::FixtureOptions;
 use crate::tasks::{BuildOptions, CleanOptions, RunOptions, TestOptions};
@@ -27,8 +24,6 @@ Commands:
   run         Run the native app from source.
   dist        Build release artifacts: portable archive and installers.
   checksums   Regenerate SHA256SUMS.txt for the artifacts in dist/.
-  contrast    Check WCAG contrast of the color tokens in ui/theme.slint
-              (light + dark) and fail when a combination is below its ratio.
   deny        Run cargo-deny license and advisory checks (CI gate).
   doctor      Print toolchain and packaging-tool diagnostics.
   fixture     Build and run the real SSH/SFTP test fixture from
@@ -72,12 +67,6 @@ Options:
   checksums --dir <dir>             Directory to scan (default: dist/).
             --output <file>         Output file (default: <dir>/SHA256SUMS.txt).
 
-  contrast  --theme <light|dark|both>
-                                      Theme(s) to check (default: both).
-            --theme-file <path>       Theme file to read (default:
-                                      ui/theme.slint, relative to the repo root).
-            --verbose                 Also list passing icon / large-text rows.
-
   fixture   --selftest                Build, start on a loopback port, run the
                                       fixture's real SSH+SFTP self-test, stop.
                                       This is the default action. Also exercises
@@ -93,7 +82,6 @@ Options:
 
 Examples:
   cargo xtask check
-  cargo xtask contrast
   cargo xtask test --live --ssh-target root@127.0.0.1:2222
   cargo xtask dist --formats portable,deb,rpm
   cargo xtask dist --target x86_64-pc-windows-msvc --formats portable,msi
@@ -117,7 +105,6 @@ pub enum Command {
     Ci,
     Dist(DistOptions),
     Checksums(ChecksumOptions),
-    Contrast(ContrastOptions),
 }
 
 /// Options collected for one command.
@@ -224,7 +211,6 @@ pub fn parse(argv: &[String]) -> Result<Command> {
         "run" => parse_arguments(rest, &[], &["release"])?,
         "clean" => parse_arguments(rest, &[], &["all"])?,
         "checksums" => parse_arguments(rest, &["dir", "output"], &[])?,
-        "contrast" => parse_arguments(rest, &["theme", "theme-file"], &["verbose"])?,
         "fixture" => parse_arguments(rest, &["port"], &["selftest", "serve", "no-build"])?,
         "dist" => parse_arguments(
             rest,
@@ -310,17 +296,6 @@ pub fn parse(argv: &[String]) -> Result<Command> {
             Ok(Command::Checksums(ChecksumOptions {
                 dir: parsed.value("dir").map(str::to_string),
                 output: parsed.value("output").map(str::to_string),
-            }))
-        }
-        "contrast" => {
-            parsed.ensure_no_positional("contrast")?;
-            Ok(Command::Contrast(ContrastOptions {
-                theme: match parsed.value("theme") {
-                    Some(value) => ThemeSelection::parse(value)?,
-                    None => ThemeSelection::Both,
-                },
-                theme_file: parsed.value("theme-file").map(PathBuf::from),
-                verbose: parsed.flag("verbose"),
             }))
         }
         "dist" => Ok(Command::Dist(DistOptions::parse(&parsed)?)),

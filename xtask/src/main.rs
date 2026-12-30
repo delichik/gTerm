@@ -13,7 +13,6 @@
 
 mod cli;
 mod context;
-mod contrast;
 mod dist;
 mod fixture;
 mod installers;
@@ -62,6 +61,5 @@ fn run() -> Result<()> {
         Command::Fixture(options) => fixture::run(&ctx, &options),
         Command::Dist(options) => dist::run(&ctx, &options),
         Command::Checksums(options) => dist::checksums(&ctx, &options),
-        Command::Contrast(options) => contrast::run(&ctx, &options),
     }
 }

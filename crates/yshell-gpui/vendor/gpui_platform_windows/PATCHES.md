@@ -97,3 +97,15 @@ target`; `cargo test --offline -p gpui_platform_windows --target-dir target`
 message-loop/visual behavior (first paint, hover, menu/overlay repaint,
 DPI/resize, animations, minimize/restore) is not covered by these unit tests
 and needs an interactive smoke test.
+
+## Window/taskbar icon resource ID
+
+`gterm-ui.exe` is the UI role binary, so its PE icon resource ID 1 is the UI
+role icon (`assets/icons/gterm-ui.ico`, shown by Explorer / Task Manager).
+The main gTerm application icon (`assets/icons/gterm.ico`) is embedded as
+resource ID 2 and loaded by `load_icon()` for runtime windows/taskbar icons.
+
+Changed `src/platform.rs`: `load_icon()` calls `LoadImageW(..., PCWSTR(2), ...)`
+instead of resource ID 1. Keep `crates/yshell-gpui/build.rs` resource IDs and
+this lookup in sync; Explorer falls back to the lowest icon ID (1), while GPUI
+uses ID 2.

@@ -125,7 +125,7 @@ pub struct InstallerContext<'a> {
     pub work_dir: &'a Path,
     /// Host entry executable (`gterm`; headless, spawns the GUI Shell child).
     pub binary: &'a Path,
-    /// Thin role executables shipped beside [`Self::binary`] (GPUI Shell /
+    /// Thin role executables shipped beside [`Self::binary`] (UI /
     /// SessionWorker / MCP daemon).
     pub role_binaries: &'a [PathBuf],
     pub version: &'a str,
@@ -227,7 +227,7 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         &[
             ("@VERSION@", version.as_str()),
             ("@BINARY@", binary_path.as_str()),
-            ("@GPUI_SHELL_BIN@", gpui_shell_bin.as_str()),
+            ("@UI_SHELL_BIN@", gpui_shell_bin.as_str()),
             ("@SESSION_WORKER_BIN@", worker_bin.as_str()),
             ("@MCP_DAEMON_BIN@", daemon_bin.as_str()),
             ("@LICENSE@", license.as_str()),
@@ -840,7 +840,7 @@ mod tests {
             &[
                 ("@VERSION@", "0.1.0"),
                 ("@BINARY@", r"C:\build\gterm.exe"),
-                ("@GPUI_SHELL_BIN@", r"C:\build\gterm-ui-gpui.exe"),
+                ("@UI_SHELL_BIN@", r"C:\build\gterm-ui.exe"),
                 ("@SESSION_WORKER_BIN@", r"C:\build\gterm-session-worker.exe"),
                 ("@MCP_DAEMON_BIN@", r"C:\build\gterm-mcp-daemon.exe"),
                 ("@LICENSE@", r"C:\build\LICENSE"),
@@ -1025,7 +1025,7 @@ mod tests {
             "MSI template must configure the gterm.exe icon and shortcut"
         );
         for (placeholder, component) in [
-            ("@GPUI_SHELL_BIN@", "GTermUiGpuiExecutable"),
+            ("@UI_SHELL_BIN@", "GTermUiExecutable"),
             ("@SESSION_WORKER_BIN@", "GTermSessionWorkerExecutable"),
             ("@MCP_DAEMON_BIN@", "GTermMcpDaemonExecutable"),
         ] {
@@ -1047,11 +1047,11 @@ mod tests {
             "gterm.exe is the Host entry; there is no separate gterm-host binary"
         );
         assert!(
-            !wxs.contains("@SHELL_BIN@")
-                && !wxs.contains("GTermUiExecutable")
-                && !wxs.contains("GTermUiExe\"")
-                && !wxs.contains("gterm-ui.exe"),
-            "MSI must not ship the legacy Slint Shell"
+            !wxs.contains("@GPUI_SHELL_BIN@")
+                && !wxs.contains("GTermUiGpuiExecutable")
+                && !wxs.contains("GTermUiGpuiExe")
+                && !wxs.contains("gterm-ui-gpui"),
+            "MSI must not ship the old GPUI filename or Slint shell"
         );
     }
 
@@ -1080,7 +1080,7 @@ mod tests {
             .expect("read packaging/linux/gterm.spec.in");
         for binary in [
             "gterm",
-            "gterm-ui-gpui",
+            "gterm-ui",
             "gterm-session-worker",
             "gterm-mcp-daemon",
         ] {
@@ -1095,47 +1095,50 @@ mod tests {
             );
         }
         assert!(
-            !spec.contains("%{buildroot}/usr/bin/gterm-ui %")
-                && !spec.lines().any(|line| line.trim() == "/usr/bin/gterm-ui"),
-            "RPM spec must not install or own the legacy Slint Shell"
+            !spec.contains("%{buildroot}/usr/bin/gterm-ui-gpui %")
+                && !spec
+                    .lines()
+                    .any(|line| line.trim() == "/usr/bin/gterm-ui-gpui"),
+            "RPM spec must not install or own the old GPUI filename"
         );
 
         let manifest = fs::read_to_string(root.join("crates/yshell-app/Cargo.toml"))
             .expect("read crates/yshell-app/Cargo.toml");
         assert!(
-            manifest.contains("[\"target/release/gterm-ui-gpui\", \"usr/bin/\", \"755\"]"),
-            "cargo-deb assets must include gterm-ui-gpui"
+            manifest.contains("[\"target/release/gterm-ui\", \"usr/bin/\", \"755\"]"),
+            "cargo-deb assets must include gterm-ui"
         );
         assert!(
-            !manifest.contains("[\"target/release/gterm-ui\", \"usr/bin/\", \"755\"]"),
-            "cargo-deb assets must not include the legacy Slint Shell"
+            !manifest.contains("[\"target/release/gterm-ui-gpui\", \"usr/bin/\", \"755\"]"),
+            "cargo-deb assets must not include the old GPUI filename"
         );
 
         let portable = fs::read_to_string(root.join("packaging/PORTABLE.txt"))
             .expect("read packaging/PORTABLE.txt");
-        assert!(portable.contains("gterm-ui-gpui*"));
+        assert!(portable.contains("gterm-ui*"));
         assert!(
-            !portable.contains("gterm-ui*"),
-            "PORTABLE.txt must not document the legacy Slint Shell"
+            !portable.contains("gterm-ui-gpui*"),
+            "PORTABLE.txt must not document the old GPUI filename"
         );
     }
 
     #[test]
-    fn gpui_shell_is_a_windows_gui_binary_with_icon_and_version_resources() {
+    fn ui_is_a_windows_gui_binary_with_icon_and_version_resources() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let main = fs::read_to_string(root.join("crates/yshell-gpui/src/main.rs"))
             .expect("read crates/yshell-gpui/src/main.rs");
         assert!(
             main.contains("windows_subsystem = \"windows\""),
-            "gterm-ui-gpui must use the Windows GUI subsystem so no console window appears"
+            "gterm-ui must use the Windows GUI subsystem so no console window appears"
         );
 
         let build = fs::read_to_string(root.join("crates/yshell-gpui/build.rs"))
             .expect("read crates/yshell-gpui/build.rs");
         for needle in [
             "winresource::WindowsResource::new()",
+            "gterm-ui.ico",
             "gterm.ico",
-            "compile_for(\"gterm-ui-gpui\")",
+            "compile_for(\"gterm-ui\")",
         ] {
             assert!(
                 build.contains(needle),
@@ -1143,8 +1146,9 @@ mod tests {
             );
         }
         assert!(
-            root.join("assets/icons/gterm.ico").is_file(),
-            "the icon embedded as resource ID 1 must exist"
+            root.join("assets/icons/gterm-ui.ico").is_file()
+                && root.join("assets/icons/gterm.ico").is_file(),
+            "the UI role icon (resource ID 1) and main window icon (resource ID 2) must exist"
         );
 
         let manifest = fs::read_to_string(root.join("crates/yshell-gpui/Cargo.toml"))

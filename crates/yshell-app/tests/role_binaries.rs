@@ -5,8 +5,8 @@
 //!   (`--version` / `--help` / `--print-config-dir`) — never bare, because that
 //!   would start a real Host + GUI.
 //! - `gterm-session-worker` / `gterm-mcp-daemon` are Host-spawned children.
-//! - The legacy Slint `gterm-ui` binary is no longer built, so its
-//!   process-level checks were removed with it.
+//! - The official GPUI UI binary (`gterm-ui`) is built from `crates/yshell-gpui`;
+//!   this crate's process-level checks cover only the Host and its role children.
 //!
 //! The bare worker/daemon role binaries must fail fast with a clear error; a
 //! directly launched GUI Shell must fail cleanly when no Host is running

@@ -2,11 +2,11 @@
 <!--
   WiX v3 source for the gTerm MSI, rendered by `cargo xtask dist` with the
   msi format selected (see xtask/src/installers.rs). @VERSION@ is a three part
-  numeric version, @BINARY@/@GPUI_SHELL_BIN@/@SESSION_WORKER_BIN@/
+  numeric version, @BINARY@/@UI_SHELL_BIN@/@SESSION_WORKER_BIN@/
   @MCP_DAEMON_BIN@/@LICENSE@/@LICENSE_RTF@/@FONTS_DIR@/@THEMES_DIR@/@ICON@
   are absolute paths.
-  `@BINARY@` is the headless Host entry (gterm.exe); the role executables (GUI
-  Shell — GPUI only — SessionWorker, MCP daemon) are installed in
+  `@BINARY@` is the headless Host entry (gterm.exe); the role executables (UI —
+  gterm-ui — SessionWorker, MCP daemon) are installed in
   INSTALLFOLDER beside it
   because the Host spawns them as children in the same directory. Fonts must sit
   beside the exe as INSTALLFOLDER\fonts\ — see resolve_fonts_dir() in
@@ -226,11 +226,11 @@
                                  Property="gtermremovedatadir"
                                  On="uninstall" />
           </Component>
-          <!-- Role executables spawned by the Host entry: the GPUI GUI Shell,
+          <!-- Role executables spawned by the Host entry: the official gterm-ui UI,
                SessionWorker and MCP daemon. Installed beside gterm.exe in the
                same directory (sibling lookup); no separate shortcuts. -->
-          <Component Id="GTermUiGpuiExecutable" Guid="{2E7F4C1A-8B3D-4E69-A5C0-9D16F2B84E71}">
-            <File Id="GTermUiGpuiExe" Source="@GPUI_SHELL_BIN@" KeyPath="yes" />
+          <Component Id="GTermUiExecutable" Guid="{2E7F4C1A-8B3D-4E69-A5C0-9D16F2B84E71}">
+            <File Id="GTermUiExe" Source="@UI_SHELL_BIN@" KeyPath="yes" />
           </Component>
           <Component Id="GTermSessionWorkerExecutable" Guid="{9E5C7B12-4A6D-4F83-B2E0-71C4D5A69823}">
             <File Id="GTermSessionWorkerExe" Source="@SESSION_WORKER_BIN@" KeyPath="yes" />
@@ -350,7 +350,7 @@
 
     <Feature Id="GTermFeature" Title="gTerm" Level="1">
       <ComponentRef Id="GTermExecutable" />
-      <ComponentRef Id="GTermUiGpuiExecutable" />
+          <ComponentRef Id="GTermUiExecutable" />
       <ComponentRef Id="GTermSessionWorkerExecutable" />
       <ComponentRef Id="GTermMcpDaemonExecutable" />
       <ComponentRef Id="GTermLicense" />

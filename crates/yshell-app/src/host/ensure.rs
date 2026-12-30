@@ -109,62 +109,62 @@ mod tests {
 
     fn platform_names() -> (&'static str, &'static str, &'static str) {
         if cfg!(windows) {
-            ("gterm.exe", "gterm-ui-gpui.exe", "gterm-ui.exe")
+            ("gterm.exe", "gterm-ui.exe", "gterm-ui-gpui.exe")
         } else {
-            ("gterm", "gterm-ui-gpui", "gterm-ui")
+            ("gterm", "gterm-ui", "gterm-ui-gpui")
         }
     }
 
     #[test]
-    fn gpui_sibling_is_the_only_candidate_even_when_legacy_slint_sibling_exists() {
+    fn ui_sibling_is_the_only_candidate_even_when_old_gpui_sibling_exists() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (host_name, gpui_name, slint_name) = platform_names();
+        let (host_name, ui_name, old_gpui_name) = platform_names();
         let host = dir.path().join(host_name);
-        let gpui = dir.path().join(gpui_name);
-        let slint = dir.path().join(slint_name);
+        let ui = dir.path().join(ui_name);
+        let old_gpui = dir.path().join(old_gpui_name);
         fs::write(&host, b"").expect("write host placeholder");
-        fs::write(&gpui, b"").expect("write gpui placeholder");
-        fs::write(&slint, b"").expect("write slint placeholder");
+        fs::write(&ui, b"").expect("write UI placeholder");
+        fs::write(&old_gpui, b"").expect("write old GPUI placeholder");
 
         let candidates = shell_launch_candidates_for(Some(&host));
         assert_eq!(
             candidates,
             vec![ShellLaunchCandidate {
-                kind: ShellKind::Gpui,
-                exe: gpui,
+                kind: ShellKind::Ui,
+                exe: ui,
             }],
-            "the legacy Slint binary must never become a launch candidate"
+            "only the official gterm-ui sibling may become a launch candidate"
         );
     }
 
     #[test]
-    fn missing_gpui_sibling_yields_no_candidates_even_if_legacy_slint_exists() {
+    fn missing_ui_sibling_yields_no_candidates_even_if_old_gpui_exists() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (host_name, _, slint_name) = platform_names();
+        let (host_name, _, old_gpui_name) = platform_names();
         let host = dir.path().join(host_name);
-        let slint = dir.path().join(slint_name);
+        let old_gpui = dir.path().join(old_gpui_name);
         fs::write(&host, b"").expect("write host placeholder");
-        fs::write(&slint, b"").expect("write slint placeholder");
+        fs::write(&old_gpui, b"").expect("write old GPUI placeholder");
 
         let candidates = shell_launch_candidates_for(Some(&host));
         assert!(
             candidates.is_empty(),
-            "a missing GPUI sibling must fail instead of falling back to Slint or the Host executable: {candidates:?}"
+            "a missing gterm-ui sibling must fail instead of falling back to the old GPUI name or the Host executable: {candidates:?}"
         );
     }
 
     #[test]
-    fn gpui_sibling_mirrors_the_host_executable_extension() {
+    fn ui_sibling_mirrors_the_host_executable_extension() {
         let dir = tempfile::tempdir().expect("tempdir");
         let host = dir.path().join("gterm.exe");
-        let gpui = dir.path().join("gterm-ui-gpui.exe");
+        let ui = dir.path().join("gterm-ui.exe");
         fs::write(&host, b"").expect("write host placeholder");
-        fs::write(&gpui, b"").expect("write gpui placeholder");
+        fs::write(&ui, b"").expect("write UI placeholder");
 
         let candidates = shell_launch_candidates_for(Some(&host));
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].kind, ShellKind::Gpui);
-        assert_eq!(candidates[0].exe, gpui);
+        assert_eq!(candidates[0].kind, ShellKind::Ui);
+        assert_eq!(candidates[0].exe, ui);
         assert_eq!(
             candidates[0]
                 .exe
@@ -263,12 +263,12 @@ pub fn connect_shell_client(config_dir: &Path) -> AppResult<HostShellClient> {
 
 /// Which GUI Shell implementation a launch candidate is.
 ///
-/// The current release launches only GPUI. The legacy Slint `gterm-ui` binary
-/// is still buildable for development, but it is never a launch candidate.
+/// The official UI is the GPUI `gterm-ui` binary. The old `gterm-ui-gpui`
+/// filename is not a launch candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellKind {
-    /// GPUI Shell: the only GUI Shell `gterm` launches.
-    Gpui,
+    /// Official GPUI UI: the only GUI Shell `gterm` launches.
+    Ui,
 }
 
 impl ShellKind {
@@ -276,7 +276,7 @@ impl ShellKind {
     #[must_use]
     pub const fn exe_base_name(self) -> &'static str {
         match self {
-            Self::Gpui => "gterm-ui-gpui",
+            Self::Ui => "gterm-ui",
         }
     }
 }
@@ -326,35 +326,35 @@ fn sibling_exe(current: &Path, base: &str) -> PathBuf {
 
 /// Resolve the GUI Shell launch candidates for a Host executable.
 ///
-/// The only candidate is the `gterm-ui-gpui` sibling next to the Host entry.
+/// The only candidate is the `gterm-ui` sibling next to the Host entry.
 /// There is deliberately no fallback to the current Host executable (that
 /// would re-enter the Host instead of showing a window) and no fallback to the
-/// legacy Slint `gterm-ui` binary. A missing GPUI sibling yields an empty list,
+/// removed `gterm-ui-gpui` binary. A missing UI sibling yields an empty list,
 /// which the Host reports as a clear startup error.
 #[must_use]
 pub fn shell_launch_candidates_for(current_exe: Option<&Path>) -> Vec<ShellLaunchCandidate> {
     let mut candidates = Vec::new();
     if let Some(current) = current_exe {
-        let gpui = sibling_exe(current, ShellKind::Gpui.exe_base_name());
-        if gpui.is_file() {
+        let ui = sibling_exe(current, ShellKind::Ui.exe_base_name());
+        if ui.is_file() {
             candidates.push(ShellLaunchCandidate {
-                kind: ShellKind::Gpui,
-                exe: gpui,
+                kind: ShellKind::Ui,
+                exe: ui,
             });
         }
     }
     candidates
 }
 
-/// Candidates for this Host process (GPUI only).
+/// Candidates for this Host process (official gterm-ui only).
 #[must_use]
 pub fn shell_launch_candidates() -> Vec<ShellLaunchCandidate> {
     shell_launch_candidates_for(std::env::current_exe().ok().as_deref())
 }
 
-/// Spawn the GPUI GUI Shell candidate with the attach protocol.
+/// Spawn the official UI candidate with the attach protocol.
 ///
-/// The GPUI Shell is a Host-spawned child and receives
+/// The gterm-ui process is a Host-spawned child and receives
 /// `--config-dir <dir> --attach`; stderr is appended to `shell-stderr.log`.
 pub fn spawn_shell_candidate(
     config_dir: &Path,
@@ -374,7 +374,7 @@ fn spawn_shell_exe(config_dir: &Path, exe: &Path) -> AppResult<std::process::Chi
         let name = exe
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "gterm-ui-gpui".to_owned());
+            .unwrap_or_else(|| "gterm-ui".to_owned());
         return Err(AppError::new(format!(
             "GUI Shell binary `{name}` is missing next to the Host entry; \
              build the workspace binaries (`cargo xtask build`) or reinstall"

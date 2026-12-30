@@ -1,11 +1,9 @@
 //! Host-entry launcher for the user-facing `gterm` binary.
 //!
-//! `gterm` is the **Host entry** and is intentionally Slint-free: the default
-//! command becomes the globally unique Host for the configuration directory and
-//! spawns the GPUI GUI Shell child (`gterm-ui-gpui --config-dir <dir> --attach`).
-//! A second launch only asks the running Host to open a new window. This module
-//! must not reference `bootstrap`/`remote_shell`, otherwise the Host binary
-//! would link the whole Slint GUI.
+//! `gterm` is the **Host entry**: the default command becomes the globally
+//! unique Host for the configuration directory and spawns the official GPUI UI
+//! child (`gterm-ui --config-dir <dir> --attach`). A second launch only asks the
+//! running Host to open a new window.
 
 use std::env;
 

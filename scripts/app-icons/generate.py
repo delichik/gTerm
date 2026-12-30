@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Generate gTerm application icons for Windows (.ico), macOS (.icns), Linux, and Slint UI.
+"""Generate gTerm application icons for Windows (.ico), macOS (.icns), and Linux.
 
 Outputs:
   - assets/icons/svg/{gterm,gterm-ui,gterm-session-worker,gterm-mcp-daemon}.svg
   - assets/icons/{gterm,gterm-ui,gterm-session-worker,gterm-mcp-daemon}.ico
   - assets/icons/gterm.icns
   - assets/icons/linux/{16x16,32x32,48x48,128x128,256x256,512x512}/gterm.png
-  - ui/icons/brand/gterm-{32,64,96,256}.png
 
 Uses Python 3 standard library only (no Pillow/cairosvg dependency).
 """
@@ -670,7 +669,6 @@ def main() -> None:
     icons_dir = ROOT / "assets" / "icons"
     svg_dir = icons_dir / "svg"
     linux_dir = icons_dir / "linux"
-    brand_dir = ROOT / "ui" / "icons" / "brand"
 
     write_svgs(svg_dir)
 
@@ -713,16 +711,11 @@ def main() -> None:
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "gterm.png").write_bytes(get_png("gterm", sz))
 
-    # 4. Slint UI brand PNGs
-    brand_dir.mkdir(parents=True, exist_ok=True)
-    for sz in (32, 64, 96, 256):
-        (brand_dir / f"gterm-{sz}.png").write_bytes(get_png("gterm", sz))
-
     if args.preview is not None:
         composite_preview(args.preview, png_cache)
         print(f"wrote preview contact sheet: {args.preview}")
 
-    print("generated gTerm SVG, .ico (x4), .icns, Linux hicolor PNGs, and ui/icons/brand/ PNGs")
+    print("generated gTerm SVG, .ico (x4), .icns, and Linux hicolor PNGs")
 
 
 if __name__ == "__main__":

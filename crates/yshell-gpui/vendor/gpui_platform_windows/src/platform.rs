@@ -1764,10 +1764,12 @@ fn file_save_dialog(
 fn load_icon() -> Result<HICON> {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     let module = unsafe { GetModuleHandleW(None).context("unable to get module handle")? };
+    // Resource ID 1 is the UI executable's role icon; ID 2 is the main gTerm
+    // application icon used for runtime windows/taskbar.
     let handle = unsafe {
         LoadImageW(
             Some(module.into()),
-            windows::core::PCWSTR(1 as _),
+            windows::core::PCWSTR(2 as _),
             IMAGE_ICON,
             0,
             0,

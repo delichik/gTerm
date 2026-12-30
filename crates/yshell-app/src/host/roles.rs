@@ -1,9 +1,8 @@
 //! Process-role entrypoints (`--host`, `--shell`, `--session-worker`, `--mcp-daemon`).
 //!
-//! The GUI Shell launched by the current release is the GPUI `gterm-ui-gpui`
-//! binary (see [`super::ensure`]). `ProcessRole::Shell` / the `gterm-ui` name
-//! below belong to the legacy Slint Shell, which is kept buildable for
-//! development only and is no longer shipped or launched by the Host.
+//! The GUI Shell launched by the current release is the GPUI `gterm-ui`
+//! binary (see [`super::ensure`]). `ProcessRole::Shell` resolves to that same
+//! official `gterm-ui` name.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -50,7 +49,7 @@ pub struct McpDaemonArgs {
 pub fn role_exe_name(role: ProcessRole) -> &'static str {
     match role {
         ProcessRole::Host => "gterm",
-        // Legacy Slint Shell binary (dev-only; not shipped or launched by the Host).
+        // Official GPUI UI binary.
         ProcessRole::Shell => "gterm-ui",
         ProcessRole::SessionWorker => "gterm-session-worker",
         ProcessRole::McpDaemon => "gterm-mcp-daemon",
@@ -65,10 +64,8 @@ pub fn role_exe_name(role: ProcessRole) -> &'static str {
 /// sibling is missing — unit tests, `cargo run`, partial builds — fall back to
 /// the current executable, which still understands every role argv flag.
 ///
-/// The Host's GUI launch path does not use this helper: it resolves only the
-/// GPUI sibling via [`super::ensure::shell_launch_candidates_for`]. Resolving
-/// `ProcessRole::Shell` here still targets the legacy Slint `gterm-ui` binary
-/// for development use.
+/// The Host's GUI launch path uses [`super::ensure::shell_launch_candidates_for`],
+/// which resolves the same official `gterm-ui` sibling.
 #[must_use]
 pub fn role_exe(role: ProcessRole) -> PathBuf {
     role_exe_for(role, std::env::current_exe().ok().as_deref())
