@@ -967,6 +967,7 @@ impl HostService {
                                     count.to_string(),
                                     String::new(),
                                 );
+                                runtime.finish_plugin_management(None);
                                 runtime.mark_ui_dirty();
                             }
                             Err(error) => {
@@ -977,6 +978,9 @@ impl HostService {
                                     error.to_string(),
                                     String::new(),
                                 );
+                                runtime.finish_plugin_management(Some(format!(
+                                    "Could not scan plugins: {error}"
+                                )));
                                 runtime.mark_ui_dirty();
                             }
                         }
@@ -990,6 +994,9 @@ impl HostService {
                             error.to_string(),
                             String::new(),
                         );
+                        runtime.finish_plugin_management(Some(format!(
+                            "Could not scan plugins: {error}"
+                        )));
                         runtime.mark_ui_dirty();
                         dirty = true;
                     }
@@ -1012,6 +1019,9 @@ impl HostService {
                                     error.to_string(),
                                     String::new(),
                                 );
+                                runtime.finish_plugin_management(Some(format!(
+                                    "Could not install plugin: could not register plugin `{id}`: {error}"
+                                )));
                                 runtime.mark_ui_dirty();
                             } else if let Err(error) =
                                 self.plugin_host.apply_install(plugin.clone())
@@ -1027,6 +1037,9 @@ impl HostService {
                                     error.to_string(),
                                     String::new(),
                                 );
+                                runtime.finish_plugin_management(Some(format!(
+                                    "Could not install plugin: could not install plugin `{id}`: {error}"
+                                )));
                                 runtime.mark_ui_dirty();
                             } else {
                                 let mut runtime = self.runtime.borrow_mut();
@@ -1037,6 +1050,7 @@ impl HostService {
                                     id.clone(),
                                     String::new(),
                                 );
+                                runtime.finish_plugin_management(None);
                                 runtime.mark_ui_dirty();
                             }
                         }
@@ -1048,6 +1062,9 @@ impl HostService {
                                 error.clone(),
                                 String::new(),
                             );
+                            runtime.finish_plugin_management(Some(format!(
+                                "Could not install plugin: {error}"
+                            )));
                             runtime.mark_ui_dirty();
                         }
                     }

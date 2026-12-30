@@ -124,6 +124,8 @@ pub(crate) struct PluginRuntimeEntry {
 pub(crate) struct PluginRuntimeState {
     pub(crate) entries: BTreeMap<String, PluginRuntimeEntry>,
     order: Vec<String>,
+    management_revision: u64,
+    management_error: String,
     prompts: BTreeMap<String, PendingPluginPrompt>,
     prompt_seq: u64,
     revision_seq: u64,
@@ -159,6 +161,8 @@ impl PluginRuntimeState {
         Self {
             entries,
             order,
+            management_revision: 0,
+            management_error: String::new(),
             prompts: BTreeMap::new(),
             prompt_seq: 0,
             revision_seq: 0,
@@ -219,10 +223,17 @@ impl PluginRuntimeState {
         }
         PluginUiProjection {
             version: PROJECTION_VERSION,
+            management_revision: self.management_revision,
+            management_error: self.management_error.clone(),
             plugins,
             active_prompt: active.map(|prompt| prompt.view.clone()),
             panes: self.panes.clone(),
         }
+    }
+
+    fn finish_management(&mut self, error: Option<String>) {
+        self.management_error = error.unwrap_or_default();
+        self.management_revision = self.management_revision.saturating_add(1);
     }
 }
 
@@ -1915,13 +1926,28 @@ impl AppRuntime {
         changed
     }
 
+    /// Publishes a completed/failed plugin-management operation to the Shell.
+    /// The monotonic revision drives the Plugin Manager busy guard; the error
+    /// text is rendered in that window instead of relying on the main status
+    /// bar (which is usually occupied by the active session).
+    pub(crate) fn finish_plugin_management(&mut self, error: Option<String>) {
+        self.plugin_state.finish_management(error);
+        self.mark_ui_dirty();
+    }
+
     /// UiCall `plugin_refresh([])`: starts a background rescan of
     /// `{config_dir}/plugins/installed/`; the Host pump applies the result.
     pub(crate) fn plugin_refresh(&mut self) -> Result<Value, String> {
         let Some(hub) = self.plugin_hub.clone() else {
-            return Err("plugin host is not running".to_owned());
+            let error = "plugin host is not running".to_owned();
+            self.finish_plugin_management(Some(format!("Could not scan plugins: {error}")));
+            return Err(error);
         };
-        hub.begin_management()?;
+        if let Err(error) = hub.begin_management() {
+            self.finish_plugin_management(Some(format!("Could not scan plugins: {error}")));
+            return Err(error);
+        }
+        self.plugin_state.management_error.clear();
         self.set_status_kind(
             "plugin-refreshing",
             "Scanning installed plugins…".to_owned(),
@@ -1939,6 +1965,7 @@ impl AppRuntime {
             });
         if let Err(error) = spawned {
             hub.finish_management();
+            self.finish_plugin_management(Some(format!("Could not scan plugins: {error}")));
             self.set_status_kind(
                 "plugin-refresh-failed",
                 format!("Could not scan plugins: {error}"),
@@ -1959,12 +1986,19 @@ impl AppRuntime {
     pub(crate) fn plugin_install(&mut self, source_dir: &str) -> Result<Value, String> {
         let source_dir = source_dir.trim();
         if source_dir.is_empty() {
-            return Err("a plugin folder is required".to_owned());
+            let error = "a plugin folder is required".to_owned();
+            self.finish_plugin_management(Some(format!("Could not install plugin: {error}")));
+            return Err(error);
         }
         let Some(hub) = self.plugin_hub.clone() else {
-            return Err("plugin host is not running".to_owned());
+            let error = "plugin host is not running".to_owned();
+            self.finish_plugin_management(Some(format!("Could not install plugin: {error}")));
+            return Err(error);
         };
-        hub.begin_management()?;
+        if let Err(error) = hub.begin_management() {
+            self.finish_plugin_management(Some(format!("Could not install plugin: {error}")));
+            return Err(error);
+        }
         let plan = match crate::host::plugins::plan_plugin_install(
             &self.config_dir,
             Path::new(source_dir),
@@ -1972,16 +2006,19 @@ impl AppRuntime {
             Ok(plan) => plan,
             Err(error) => {
                 hub.finish_management();
+                self.finish_plugin_management(Some(format!("Could not install plugin: {error}")));
                 return Err(error);
             }
         };
         let id = plan.manifest.id.clone();
         if hub.is_installed(&id) || self.plugin_state.entries.contains_key(&id) {
             hub.finish_management();
-            return Err(format!(
-                "plugin `{id}` is already installed; uninstall it before installing again"
-            ));
+            let error =
+                format!("plugin `{id}` is already installed; uninstall it before installing again");
+            self.finish_plugin_management(Some(format!("Could not install plugin: {error}")));
+            return Err(error);
         }
+        self.plugin_state.management_error.clear();
         self.set_status_kind(
             "plugin-installing",
             "Installing plugin…".to_owned(),
@@ -2011,6 +2048,7 @@ impl AppRuntime {
             });
         if let Err(error) = spawned {
             hub.finish_management();
+            self.finish_plugin_management(Some(format!("Could not install plugin: {error}")));
             self.set_status_kind(
                 "plugin-install-failed",
                 format!("Could not install plugin: {error}"),
@@ -2591,5 +2629,30 @@ fn parse_serial_newline(value: &str) -> Result<SerialNewline, String> {
         "lf" => Ok(SerialNewline::Lf),
         "cr_lf" => Ok(SerialNewline::CrLf),
         other => Err(format!("unsupported serial newline `{other}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PluginRuntimeState;
+
+    #[test]
+    fn plugin_management_completion_advances_revision_and_replaces_error() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let mut state = PluginRuntimeState::load(temp.path());
+        let initial = state.management_revision;
+
+        state.finish_management(Some("Could not install plugin: duplicate".to_owned()));
+        let first = state.projection(None);
+        assert_eq!(first.management_revision, initial + 1);
+        assert_eq!(
+            first.management_error,
+            "Could not install plugin: duplicate"
+        );
+
+        state.finish_management(None);
+        let second = state.projection(None);
+        assert_eq!(second.management_revision, initial + 2);
+        assert!(second.management_error.is_empty());
     }
 }

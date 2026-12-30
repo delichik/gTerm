@@ -19,6 +19,13 @@ pub const PROJECTION_VERSION: u32 = 1;
 pub struct PluginUiProjection {
     /// Projection schema version, filled with [`PROJECTION_VERSION`].
     pub version: u32,
+    /// Monotonic completion counter for Host-side plugin install/rescan/
+    /// uninstall operations. Changes even when the visible card list is
+    /// unchanged, so the Shell can finish its local busy guard reliably.
+    pub management_revision: u64,
+    /// Last plugin-management failure shown in the Plugin Manager window.
+    /// Empty when there is no visible failure.
+    pub management_error: String,
     /// Installed plugin cards.
     pub plugins: Vec<PluginCard>,
     /// Prompt currently shown over the shell, if any.

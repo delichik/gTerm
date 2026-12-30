@@ -807,6 +807,8 @@ mod tests {
             serde_json::from_value(json!({})).expect("empty projection");
         assert_eq!(empty, PluginUiProjection::default());
         assert_eq!(empty.version, 0);
+        assert_eq!(empty.management_revision, 0);
+        assert!(empty.management_error.is_empty());
         let card: PluginCard = serde_json::from_value(json!({"id": "demo"})).expect("card");
         assert!(card.title.is_empty());
         assert!(!card.enabled);
@@ -814,6 +816,8 @@ mod tests {
 
         let projection = PluginUiProjection {
             version: PROJECTION_VERSION,
+            management_revision: 4,
+            management_error: "Could not install plugin: duplicate".to_owned(),
             plugins: vec![PluginCard {
                 id: "demo".to_owned(),
                 title: "Demo".to_owned(),

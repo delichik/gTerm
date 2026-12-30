@@ -120,6 +120,26 @@ impl Default for PluginPromptState {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{plugin_management_revision_changed, PluginBusyKind, PluginManagementBusy};
+    use std::time::Instant;
+
+    #[test]
+    fn management_revision_change_finishes_busy_guard() {
+        let busy = PluginManagementBusy {
+            kind: PluginBusyKind::Refresh,
+            baseline_revision: 7,
+            baseline_status: "Plugins rescanned: 1 installed.".to_owned(),
+            baseline_kind: "plugin-refreshed".to_owned(),
+            baseline_cards: vec!["demo".to_owned()],
+            started_at: Instant::now(),
+        };
+        assert!(!plugin_management_revision_changed(&busy, 7));
+        assert!(plugin_management_revision_changed(&busy, 8));
+    }
+}
+
 impl PluginPromptState {
     fn reset(&mut self) {
         *self = Self::default();
@@ -354,6 +374,10 @@ impl PluginBusyKind {
 #[derive(Debug, Clone)]
 pub struct PluginManagementBusy {
     pub kind: PluginBusyKind,
+    /// Host completion counter when this operation started. A changed value
+    /// means the operation finished, even when its visible status text and
+    /// card list are identical to the previous run.
+    pub baseline_revision: u64,
     pub baseline_status: String,
     pub baseline_kind: String,
     pub baseline_cards: Vec<String>,
@@ -364,6 +388,7 @@ impl PluginManagementBusy {
     fn begin(kind: PluginBusyKind, state: &super::state::ShellState) -> Self {
         Self {
             kind,
+            baseline_revision: state.plugin_ui.management_revision,
             baseline_status: state.status.status_text.clone(),
             baseline_kind: state.status.status_kind.clone(),
             baseline_cards: state
@@ -399,6 +424,10 @@ pub enum PluginManagerFocus {
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
+
+fn plugin_management_revision_changed(busy: &PluginManagementBusy, current_revision: u64) -> bool {
+    current_revision != busy.baseline_revision
+}
 
 fn kind_is_input(kind: &str) -> bool {
     matches!(
@@ -889,6 +918,9 @@ impl ShellView {
     /// (accepted status -> final status, card list change, or timeout).
     fn plugin_manager_busy_finished(&self, busy: &PluginManagementBusy) -> bool {
         if busy.started_at.elapsed() > PLUGIN_BUSY_TIMEOUT {
+            return true;
+        }
+        if plugin_management_revision_changed(busy, self.state.plugin_ui.management_revision) {
             return true;
         }
         let accepted_kind = match busy.kind {
@@ -2306,8 +2338,18 @@ impl ShellView {
         if !self.plugin_ui.open {
             return None;
         }
+        // Clear a completed operation before reading the busy state for this
+        // frame. Clearing it later inside plugin_manager_page would only
+        // affect the next render, leaving the header stuck on "Scanning…"
+        // until another unrelated event happens.
+        if let Some(busy) = self.plugin_ui.management_busy.clone() {
+            if self.plugin_manager_busy_finished(&busy) {
+                self.plugin_ui.management_busy = None;
+            }
+        }
         let busy = self.plugin_ui.management_busy.clone();
         let busy_kind = busy.as_ref().map(|busy| busy.kind);
+        let management_error = self.state.plugin_ui.management_error.clone();
         let install_focused = self.plugin_ui.manager_focus == Some(PluginManagerFocus::Install);
         let refresh_focused = self.plugin_ui.manager_focus == Some(PluginManagerFocus::Refresh);
 
@@ -2366,29 +2408,42 @@ impl ShellView {
             );
 
         let body = self.plugin_manager_page(theme, cx);
+        let mut root = div()
+            .id("plugin-manager-root")
+            .role(Role::Dialog)
+            .aria_label(SharedString::from(i18n::t("Plugin Manager")))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .size_full()
+            .px_4()
+            .py_4()
+            .child(header);
+        if !management_error.is_empty() {
+            root = root.child(
+                div()
+                    .id("plugin-manager-error")
+                    .w_full()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.critical)
+                    .child(management_error),
+            );
+        }
         Some(
-            div()
-                .id("plugin-manager-root")
-                .role(Role::Dialog)
-                .aria_label(SharedString::from(i18n::t("Plugin Manager")))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .size_full()
-                .px_4()
-                .py_4()
-                .child(header)
-                .child(
-                    div()
-                        .id("plugin-manager-scroll")
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_y_scroll()
-                        .child(body),
-                ),
+            root.child(
+                div()
+                    .id("plugin-manager-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(body),
+            ),
         )
     }
 
