@@ -1025,8 +1025,10 @@ auth_profile_id = "auth-web"
                 ..SerialProfile::default()
             },
         );
+        let local = SessionProfile::new_local("local-1", "Local Shell");
         folder.sessions.push(telnet.clone());
         folder.sessions.push(serial.clone());
+        folder.sessions.push(local.clone());
         let mut document = ConfigDocument::default();
         document.ui.new_page_quick_connect = false;
         document.folders.push(folder);
@@ -1046,9 +1048,16 @@ auth_profile_id = "auth-web"
             .iter()
             .find(|session| session.id == "serial-1")
             .expect("serial session");
+        let loaded_local = outcome.document.folders[0]
+            .sessions
+            .iter()
+            .find(|session| session.id == "local-1")
+            .expect("local session");
         assert_eq!(loaded_telnet, &telnet);
         assert_eq!(loaded_telnet.session_type, SessionType::Telnet);
         assert_eq!(loaded_serial, &serial);
         assert_eq!(loaded_serial.session_type, SessionType::Serial);
+        assert_eq!(loaded_local, &local);
+        assert_eq!(loaded_local.session_type, SessionType::Local);
     }
 }

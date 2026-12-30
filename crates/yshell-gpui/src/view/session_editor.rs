@@ -191,6 +191,8 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Session name, protocol and connection settings." => {
             "名称、协议与连接参数。"
         }
+        "Local terminal" => "本地终端",
+        "Uses the platform default shell." => "使用系统默认终端 Shell。",
         "Login credentials and authentication." => "登录凭据与认证方式。",
         "Steps sent after connecting." => "连接后自动发送的步骤。",
         "Proxy used by this session." => "此会话使用的代理。",
@@ -523,8 +525,8 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Session type cannot be changed after saving: `{0}` is {1} and cannot be changed to {2}." => {
             "会话类型保存后不可更改：`{0}` 为{1}，无法改为{2}。"
         }
-        "Unknown session type `{0}` (expected ssh, telnet, or serial)." => {
-            "未知的会话类型 `{0}`（应为 ssh、telnet 或 serial）。"
+        "Unknown session type `{0}` (expected ssh, telnet, serial, or local)." => {
+            "未知的会话类型 `{0}`（应为 ssh、telnet、serial 或 local）。"
         }
         "Session type choice is out of range." => "会话类型选项超出范围。",
         "Unknown character encoding `{0}`." => "未知的字符编码 `{0}`。",
@@ -548,6 +550,7 @@ fn editor_label_tr(label: &str) -> String {
         "SSH" => "SSH".to_owned(),
         "Telnet" => "Telnet".to_owned(),
         "Serial" => editor_tr("Serial").to_owned(),
+        "Local" => editor_tr("Local").to_owned(),
         "KEX" => "KEX".to_owned(),
         "Host key" => editor_tr("Host key").to_owned(),
         "Cipher" => editor_tr("Cipher").to_owned(),
@@ -1215,8 +1218,13 @@ impl SessionEditorView {
         self.session_type_text.trim().eq_ignore_ascii_case("serial")
     }
 
+    /// Whether the draft is a LOCAL (platform default shell) session.
+    pub fn is_local(&self) -> bool {
+        self.session_type_text.trim().eq_ignore_ascii_case("local")
+    }
+
     /// SSH-only sections (Authentication / Login Script / Proxy / Tunnels) are
-    /// hidden for Telnet and serial sessions; General and Appearance stay.
+    /// hidden for Telnet, serial and LOCAL sessions; General and Appearance stay.
     pub fn section_visible(&self, section: EditorSection) -> bool {
         self.is_ssh() || matches!(section, EditorSection::General | EditorSection::Appearance)
     }
@@ -1249,6 +1257,8 @@ impl SessionEditorView {
                     "Telnet"
                 } else if self.is_serial() {
                     "Serial"
+                } else if self.is_local() {
+                    "Local"
                 } else {
                     "SSH"
                 }
@@ -1726,12 +1736,12 @@ impl EditorSection {
     /// the Settings dialog's content header).
     pub fn description(self) -> &'static str {
         match self {
-            Self::General => "Session name, protocol and connection settings.",
-            Self::Authentication => "Login credentials and authentication.",
+            Self::General => "Name, protocol and connection.",
+            Self::Authentication => "Login credentials and keys.",
             Self::LoginScript => "Steps sent after connecting.",
-            Self::Proxy => "Proxy used by this session.",
-            Self::Tunnels => "Port forwards started on connect.",
-            Self::Appearance => "Terminal appearance for this session.",
+            Self::Proxy => "Proxy for this session.",
+            Self::Tunnels => "Forwards started on connect.",
+            Self::Appearance => "Terminal look for this session.",
         }
     }
 
@@ -2315,9 +2325,11 @@ pub fn editor_focusables(view: &SessionEditorView) -> Vec<EditorFocus> {
                 focus.push(EditorFocus::Choice(EditorChoiceControl::SessionType));
             }
             focus.push(EditorFocus::Field(EditorField::Name));
-            focus.push(EditorFocus::Field(EditorField::Host));
-            if !view.is_serial() {
-                focus.push(EditorFocus::Field(EditorField::Port));
+            if !view.is_local() {
+                focus.push(EditorFocus::Field(EditorField::Host));
+                if !view.is_serial() {
+                    focus.push(EditorFocus::Field(EditorField::Port));
+                }
             }
             if view.is_serial() {
                 focus.push(EditorFocus::SerialBaud);
@@ -2345,7 +2357,7 @@ pub fn editor_focusables(view: &SessionEditorView) -> Vec<EditorFocus> {
             }
             // The encoding list is one roving focus stop placed where the
             // picker renders: after the protocol rows, before icon / notes.
-            if !view.encoding_options.is_empty() {
+            if !view.is_local() && !view.encoding_options.is_empty() {
                 focus.push(EditorFocus::Encoding);
             }
             if view.icon_index == 3 {
@@ -4499,6 +4511,7 @@ fn editor_session_type_display(value: &str) -> String {
         "ssh" => editor_label_tr("SSH"),
         "telnet" => editor_label_tr("Telnet"),
         "serial" => editor_label_tr("Serial"),
+        "local" => editor_label_tr("Local"),
         other => other.to_owned(),
     }
 }
@@ -4647,10 +4660,10 @@ fn editor_host_detail_display(detail: &str) -> String {
     }
     if let Some(other) = trimmed
         .strip_prefix("unknown session type `")
-        .and_then(|rest| rest.strip_suffix("` (expected ssh, telnet, or serial)"))
+        .and_then(|rest| rest.strip_suffix("` (expected ssh, telnet, serial, or local)"))
     {
         return editor_fmt(
-            "Unknown session type `{0}` (expected ssh, telnet, or serial).",
+            "Unknown session type `{0}` (expected ssh, telnet, serial, or local).",
             &[other],
         );
     }
@@ -6198,7 +6211,7 @@ impl SessionEditorState {
         if view.is_serial() && self.host.trim().is_empty() {
             return Some(EditorSaveBlock::SerialPortRequired);
         }
-        if !view.is_serial() && self.host.trim().is_empty() {
+        if !view.is_serial() && !view.is_local() && self.host.trim().is_empty() {
             return Some(EditorSaveBlock::HostRequired);
         }
         if view.is_serial()
@@ -6218,7 +6231,7 @@ impl SessionEditorState {
         if view.is_serial() && !(0..=2).contains(&view.serial_parity_index) {
             return Some(EditorSaveBlock::SerialParityUnsupported);
         }
-        if !view.is_serial() && parse_editor_port(&self.port).is_none() {
+        if !view.is_serial() && !view.is_local() && parse_editor_port(&self.port).is_none() {
             return Some(EditorSaveBlock::PortInvalid);
         }
         if !view.is_ssh() {
@@ -6285,7 +6298,7 @@ impl SessionEditorState {
                 "update_editor_serial_baud_rate",
                 vec![HostArg::Str(self.serial_baud.clone())],
             ));
-        } else {
+        } else if !view.is_local() {
             actions.push(update_field_action(EditorField::Host, &self.host));
             actions.push(update_field_action(EditorField::Port, &self.port));
         }
@@ -6415,10 +6428,9 @@ enum EditorButtonKind {
     Critical,
 }
 
-/// One dialog button in the shell's v2 button idiom: 28 px tall, 4 px radius,
-/// accent fill for the primary action, neutral `control_bg` for secondary and
-/// `critical` fill for the destructive action. Disabled buttons have no hover,
-/// no click handler, no pointer cursor and a dimmed fill.
+/// One In & Paper form button: 30 px tall, 6 px radius, shared primary /
+/// secondary / tonal-danger treatment. Disabled buttons use the disabled text
+/// tier with no hover or click handler.
 fn editor_button(
     id: &'static str,
     label: &'static str,
@@ -6435,20 +6447,26 @@ fn editor_button(
         .aria_label(label)
         // E4: real AccessKit disabled state while the action is gated.
         .aria_disabled(!enabled)
-        .h(px(28.0))
+        .h(px(super::settings_style::FORM_BUTTON_H))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .px_3()
-        .rounded_md()
-        .text_xs()
+        .px(px(14.0))
+        .rounded(px(super::settings_style::FORM_RADIUS))
+        .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD);
     button = match kind {
         EditorButtonKind::Primary => button.bg(theme.accent).text_color(theme.accent_text),
-        EditorButtonKind::Secondary => button.bg(theme.control_bg).text_color(theme.text_secondary),
+        EditorButtonKind::Secondary => button
+            .bg(theme.control_bg)
+            .border_1()
+            .border_color(theme.border)
+            .text_color(theme.text_secondary),
         EditorButtonKind::Critical => button
             .bg(theme.critical.opacity(0.12))
+            .border_1()
+            .border_color(theme.critical.opacity(0.45))
             .text_color(theme.critical),
     };
     if enabled {
@@ -6469,7 +6487,12 @@ fn editor_button(
                 }),
             );
     } else {
-        button = button.opacity(0.5).cursor_not_allowed();
+        button = button
+            .bg(theme.control_bg)
+            .border_1()
+            .border_color(theme.border)
+            .text_color(theme.text_disabled)
+            .cursor_not_allowed();
     }
     // E4: delayed hover hint mirrors the localized accessible label.
     accessibility::with_tooltip(button.child(label), SharedString::from(label), theme)
@@ -6654,11 +6677,12 @@ fn editor_section_heading(label: &'static str, theme: &Theme) -> Div {
     div()
         .w_full()
         .flex_none()
-        .px_3()
-        .py_2()
-        .text_size(px(13.0))
+        .px(px(16.0))
+        .pt_3()
+        .pb_1()
+        .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.text_primary)
+        .text_color(theme.text_secondary)
         .child(label)
 }
 
@@ -6666,7 +6690,9 @@ fn editor_section_heading(label: &'static str, theme: &Theme) -> Div {
 /// three protocols get distinct headings so their fields never look shared.
 #[must_use]
 pub fn editor_protocol_connection_title(view: &SessionEditorView) -> &'static str {
-    if view.is_serial() {
+    if view.is_local() {
+        editor_tr("Local terminal")
+    } else if view.is_serial() {
         editor_tr("Serial connection")
     } else if view.is_telnet() {
         editor_tr("Telnet connection")
@@ -6744,8 +6770,8 @@ fn editor_note(theme: &Theme, text: impl Into<SharedString>) -> Div {
         )
 }
 
-/// Settings-style dropdown trigger (same 30px input height, radius, input
-/// background/border, 13px value and chevron as the Appearance picker).
+/// Settings-style dropdown trigger: 32 px high, 6 px radius, shared input
+/// background/border, 13 px value and chevron.
 #[allow(clippy::too_many_arguments)]
 fn editor_dropdown_trigger(
     id: SharedString,
@@ -6770,9 +6796,9 @@ fn editor_dropdown_trigger(
         .items_center()
         .gap_2()
         .w_full()
-        .h(px(30.0))
-        .px_2p5()
-        .rounded_md()
+        .h(px(super::settings_style::FORM_CONTROL_H))
+        .px(px(10.0))
+        .rounded(px(super::settings_style::FORM_RADIUS))
         .border_1()
         .border_color(if focused && enabled {
             theme.focus_ring
@@ -6788,7 +6814,7 @@ fn editor_dropdown_trigger(
         .text_color(if enabled {
             theme.text_primary
         } else {
-            theme.text_muted
+            theme.text_disabled
         });
     if let Some(icon_name) = icon_name {
         trigger = trigger.child(icons::icon(
@@ -6815,7 +6841,7 @@ fn editor_dropdown_trigger(
     if enabled {
         trigger = trigger
             .cursor_pointer()
-            .hover(|style| style.bg(theme.hover_bg))
+            .hover(|style| style.border_color(theme.focus_ring))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -6824,7 +6850,7 @@ fn editor_dropdown_trigger(
                 }),
             );
     } else {
-        trigger = trigger.opacity(0.5).cursor_not_allowed();
+        trigger = trigger.cursor_not_allowed();
     }
     trigger
 }
@@ -6833,7 +6859,7 @@ fn editor_dropdown_trigger(
 const EDITOR_INPUT_PAD_X: f32 = 10.0;
 
 /// Map a window-space pointer x to a char index in the displayed input value.
-/// The field paints the same `.SystemUIFont` 14px text that is measured here;
+/// The field paints the same `.SystemUIFont` 13 px text that is measured here;
 /// `closest_index_for_x` already snaps to the nearest character boundary, so
 /// clicking the left/right half of a glyph lands before/after it.
 fn editor_input_index_at_x(
@@ -6856,7 +6882,7 @@ fn editor_input_index_at_x(
     };
     let layout = window.text_system().layout_line(
         SharedString::from(display.to_owned()),
-        px(14.0),
+        px(13.0),
         &[run],
         None,
     );
@@ -6919,10 +6945,10 @@ fn editor_focus_input(
         .items_center()
         .gap_1()
         .w_full()
-        .min_h(px(30.0))
-        .px_2p5()
+        .min_h(px(super::settings_style::FORM_CONTROL_H))
+        .px(px(10.0))
         .py_1()
-        .rounded_md()
+        .rounded(px(super::settings_style::FORM_RADIUS))
         .relative()
         .bg(theme.input_bg)
         .border_1()
@@ -6970,7 +6996,7 @@ fn editor_focus_input(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .child(placeholder),
         );
@@ -6981,7 +7007,7 @@ fn editor_focus_input(
         el = el.child(text_edit::line_with_caret(
             &display,
             caret,
-            14.0,
+            13.0,
             theme.text_primary,
             theme.accent,
             Rgba {
@@ -6995,7 +7021,7 @@ fn editor_focus_input(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(px(13.0))
                 .text_color(theme.text_primary)
                 .child(SharedString::from(display)),
         );
@@ -7943,9 +7969,9 @@ impl ShellView {
                 .gap_1()
                 .w_full()
                 .flex_none()
-                .h(px(30.0))
-                .px_2()
-                .rounded_md()
+                .h(px(super::settings_style::FORM_CONTROL_H))
+                .px(px(10.0))
+                .rounded(px(super::settings_style::FORM_RADIUS))
                 .border_1()
                 .border_color(theme.focus_ring)
                 .bg(theme.input_bg)
@@ -9298,28 +9324,11 @@ impl ShellView {
     /// lives in the left navigation header.
     fn session_editor_content_header(&self, view: &SessionEditorView, theme: &Theme) -> Div {
         let section = view.section();
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .px_5()
-            .pt_4()
-            .pb_3()
-            .child(
-                div()
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .child(editor_tr(section.label())),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(editor_tr(section.description())),
-            )
+        super::settings_style::form_page_header(
+            editor_tr(section.label()),
+            editor_tr(section.description()),
+            theme,
+        )
     }
 
     /// General section: session type (new drafts only), folder, Name and the
@@ -9386,7 +9395,7 @@ impl ShellView {
             common = common
                 .child(super::settings_style::input_row(
                     editor_tr("Session type"),
-                    editor_tr("Fixed for saved sessions."),
+                    editor_tr("Fixed once saved."),
                     false,
                     type_label,
                     false,
@@ -9400,7 +9409,7 @@ impl ShellView {
                     EditorChoiceDropdownKind::SessionType,
                     Some(EditorFocus::Choice(EditorChoiceControl::SessionType)),
                     editor_tr("Session type"),
-                    editor_tr("Choose the protocol for this session."),
+                    "",
                     None,
                     theme,
                     cx,
@@ -9419,14 +9428,8 @@ impl ShellView {
             theme,
             cx,
         );
-        let name_row = super::settings_style::input_row(
-            editor_tr("Name"),
-            editor_tr("Shown in the session list."),
-            true,
-            name_field,
-            false,
-            theme,
-        );
+        let name_row =
+            super::settings_style::input_row(editor_tr("Name"), "", true, name_field, false, theme);
         common = common.child(editor_focus_frame(
             active(EditorField::Name),
             theme,
@@ -9436,14 +9439,21 @@ impl ShellView {
         // The protocol-specific connection parameters live in their own
         // heading group: SSH (host/port), Telnet (host/port/local echo) and
         // serial (port + line settings) never share rows with each other.
-        let mut group = super::settings_style::group(theme)
-            .child(editor_section_heading(
-                editor_protocol_connection_title(view),
-                theme,
-            ))
-            .child(super::settings_style::divider(theme));
+        let mut group = super::settings_style::group(theme).child(editor_section_heading(
+            editor_protocol_connection_title(view),
+            theme,
+        ));
 
-        if view.is_serial() {
+        if view.is_local() {
+            group = group.child(
+                div()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .text_size(px(13.0))
+                    .text_color(theme.text_secondary)
+                    .child(editor_tr("Uses the platform default shell.")),
+            );
+        } else if view.is_serial() {
             // --- Serial: port, baud rate and line settings -------------------
             let port_field = editor_focus_input(
                 SharedString::from("session-editor-serial-port"),
@@ -9475,7 +9485,7 @@ impl ShellView {
                     theme,
                     super::settings_style::input_row(
                         editor_tr("Port"),
-                        editor_tr("Serial port name, for example COM3."),
+                        "",
                         true,
                         port_field,
                         false,
@@ -9488,7 +9498,7 @@ impl ShellView {
                     theme,
                     super::settings_style::input_row(
                         editor_tr("Baud rate"),
-                        editor_tr("Bits per second, for example 115200."),
+                        "",
                         true,
                         baud_field,
                         false,
@@ -9503,7 +9513,7 @@ impl ShellView {
                     EditorChoiceDropdownKind::SerialDataBits,
                     Some(EditorFocus::Choice(EditorChoiceControl::SerialDataBits)),
                     editor_tr("Data bits"),
-                    editor_tr("Number of data bits per character."),
+                    "",
                     None,
                     theme,
                     cx,
@@ -9515,7 +9525,7 @@ impl ShellView {
                     EditorChoiceDropdownKind::SerialParity,
                     Some(EditorFocus::Choice(EditorChoiceControl::SerialParity)),
                     editor_tr("Parity"),
-                    editor_tr("Parity bit used for each character."),
+                    "",
                     None,
                     theme,
                     cx,
@@ -9527,7 +9537,7 @@ impl ShellView {
                     EditorChoiceDropdownKind::SerialStopBits,
                     Some(EditorFocus::Choice(EditorChoiceControl::SerialStopBits)),
                     editor_tr("Stop bits"),
-                    editor_tr("Stop bits at the end of each character."),
+                    "",
                     None,
                     theme,
                     cx,
@@ -9539,7 +9549,7 @@ impl ShellView {
                     EditorChoiceDropdownKind::SerialFlowControl,
                     Some(EditorFocus::Choice(EditorChoiceControl::SerialFlowControl)),
                     editor_tr("Flow control"),
-                    editor_tr("Flow control used by the serial connection."),
+                    "",
                     None,
                     theme,
                     cx,
@@ -9551,7 +9561,7 @@ impl ShellView {
                     EditorChoiceDropdownKind::SerialNewline,
                     Some(EditorFocus::Choice(EditorChoiceControl::SerialNewline)),
                     editor_tr("Send newline"),
-                    editor_tr("Line ending sent for Enter."),
+                    "",
                     None,
                     theme,
                     cx,
@@ -9563,7 +9573,7 @@ impl ShellView {
                     EditorChoiceDropdownKind::SerialHexNewline,
                     Some(EditorFocus::Choice(EditorChoiceControl::SerialHexNewline)),
                     editor_tr("HEX send newline"),
-                    editor_tr("Line ending appended to HEX sends."),
+                    "",
                     None,
                     theme,
                     cx,
@@ -9672,23 +9682,13 @@ impl ShellView {
                 theme,
                 cx,
             );
-            let host_description = if view.is_telnet() {
-                editor_tr("Telnet host name or IP address.")
-            } else {
-                editor_tr("Host name or IP address.")
-            };
-            let port_description = if view.is_telnet() {
-                editor_tr("Telnet port (1-65535).")
-            } else {
-                editor_tr("SSH port (1-65535).")
-            };
             group = group
                 .child(editor_focus_frame(
                     active(EditorField::Host),
                     theme,
                     super::settings_style::input_row(
                         editor_tr("Host"),
-                        host_description,
+                        "",
                         true,
                         host_field,
                         false,
@@ -9701,7 +9701,7 @@ impl ShellView {
                     theme,
                     super::settings_style::input_row(
                         editor_tr("Port"),
-                        port_description,
+                        "",
                         true,
                         port_field,
                         false,
@@ -9718,9 +9718,7 @@ impl ShellView {
                         EditorChoiceDropdownKind::TelnetLocalEcho,
                         Some(EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho)),
                         editor_tr("Local echo"),
-                        editor_tr(
-                            "Auto follows the server; Force local always echoes typed characters.",
-                        ),
+                        editor_tr("Force local echoes every keystroke."),
                         None,
                         theme,
                         cx,
@@ -9731,7 +9729,9 @@ impl ShellView {
 
         // Encoding is a connection parameter; the remaining session fields
         // (icon, notes) stay in their own shared group after it.
-        group = group.child(self.session_editor_encoding_block(view, theme, cx));
+        if !view.is_local() {
+            group = group.child(self.session_editor_encoding_block(view, theme, cx));
+        }
         let extras = super::settings_style::group(theme)
             .child(self.session_editor_icon_block(view, theme, cx))
             .child(super::settings_style::divider(theme))
@@ -9762,7 +9762,7 @@ impl ShellView {
             EditorChoiceDropdownKind::Encoding,
             Some(EditorFocus::Encoding),
             editor_tr("Character Encoding"),
-            editor_tr("Used for this connection's output and input."),
+            editor_tr("For this connection."),
             None,
             theme,
             cx,
@@ -9809,7 +9809,7 @@ impl ShellView {
                 theme,
                 super::settings_style::input_row(
                     editor_tr("Username"),
-                    editor_tr("Login user name."),
+                    "",
                     false,
                     username_field,
                     false,
@@ -9824,7 +9824,7 @@ impl ShellView {
             EditorChoiceDropdownKind::AuthMethod,
             None,
             editor_tr("Auth method"),
-            editor_tr("Choose how this session authenticates."),
+            "",
             None,
             theme,
             cx,
@@ -9842,11 +9842,11 @@ impl ShellView {
                 "Password"
             };
             let description = if has_stored {
-                editor_tr("Leave blank to keep the saved password.")
+                editor_tr("Leave blank to keep it.")
             } else if keyboard {
-                editor_tr("Stored as the saved keyboard-interactive response.")
+                editor_tr("Stored as the saved response.")
             } else {
-                editor_tr("Stored for this session when you save.")
+                ""
             };
             let password_field = editor_text_field(
                 "session-editor-password",
@@ -9894,7 +9894,7 @@ impl ShellView {
                 ));
             }
             let key_description = if view.key_options.is_empty() {
-                editor_tr("No managed private keys yet. Import one in Private Keys.")
+                editor_tr("No keys yet. Import one in Private Keys.")
             } else {
                 editor_tr("Managed in Private Keys.")
             };
@@ -9916,8 +9916,8 @@ impl ShellView {
                     notices.push(
                         div()
                             .w_full()
-                            .px_3()
-                            .text_xs()
+                            .px(px(16.0))
+                            .text_size(px(12.0))
                             .text_color(theme.text_muted)
                             .child(SharedString::from(detail.to_owned())),
                     );
@@ -9935,7 +9935,7 @@ impl ShellView {
                         div()
                             .w_full()
                             .truncate()
-                            .text_xs()
+                            .text_size(px(12.0))
                             .text_color(theme.text_secondary)
                             .child(SharedString::from(
                                 view.legacy_key_path_text.trim().to_owned(),
@@ -9943,7 +9943,7 @@ impl ShellView {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.0))
                             .text_color(theme.text_muted)
                             .child(if view.legacy_key_has_passphrase {
                                 editor_tr("Legacy key path with a saved passphrase. Select a managed key to migrate this session.")
@@ -9958,11 +9958,12 @@ impl ShellView {
                         .gap_1p5()
                         .w_full()
                         .flex_none()
-                        .px_3()
+                        .px(px(16.0))
                         .py_2p5()
                         .child(
                             div()
                                 .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_primary)
                                 .child(editor_tr("Legacy key")),
                         )
@@ -9982,11 +9983,9 @@ impl ShellView {
                 cx,
             );
             let passphrase_hint = if view.legacy_key_has_passphrase {
-                editor_tr(
-                    "A passphrase is already stored for the legacy key. Leave blank to keep it.",
-                )
+                editor_tr("Leave blank to keep the saved passphrase.")
             } else {
-                editor_tr("Optional. Leave blank to be asked when the key is needed.")
+                ""
             };
             group = group
                 .child(super::settings_style::divider(theme))
@@ -10007,15 +10006,13 @@ impl ShellView {
         if method == EditorAuthMethod::Agent {
             notices.push(editor_note(
                 theme,
-                editor_tr("SSH agent authentication. No password or key is stored for this session; the agent must hold the key when you connect."),
+                editor_tr("The SSH agent must hold the key on connect."),
             ));
         }
         if method == EditorAuthMethod::Unknown {
             notices.push(editor_warning(
                 theme,
-                editor_tr(
-                    "The Host reported an unknown authentication method. Choose a method above.",
-                ),
+                editor_tr("Unknown authentication method. Choose another."),
             ));
         }
 
@@ -10457,31 +10454,18 @@ impl ShellView {
             |this, window, cx| this.session_editor_begin_save_and_connect(window, cx),
         );
 
-        div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .w_full()
-            .px_5()
-            .py_3()
-            .border_t_1()
-            .border_color(theme.border)
-            .child(left)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .flex_none()
-                    .when(view.is_ssh(), |el| el.child(test))
-                    .child(cancel)
-                    .child(save)
-                    .child(save_connect),
-            )
+        super::settings_style::form_footer(theme).child(left).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_none()
+                .when(view.is_ssh(), |el| el.child(test))
+                .child(cancel)
+                .child(save)
+                .child(save_connect),
+        )
     }
 
     /// Dirty-draft confirmation layer, painted above the editor card.
@@ -10727,43 +10711,13 @@ impl ShellView {
         let active = view.section();
         let pending = self.session_editor.save_pending;
         let title = editor_tr(view.title());
-        let mut nav = div()
+        let mut nav = super::settings_style::form_nav_rail(theme)
             .id("session-editor-nav")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .flex_none()
-            .w(px(188.0))
-            .h_full()
-            .p_3()
-            .border_r_1()
-            .border_color(theme.border)
-            .bg(theme.window_bg)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .pt_1()
-                    .pb_3()
-                    .child(icons::icon(
-                        "terminal",
-                        icons::ICON_MD,
-                        theme.text_secondary,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(title)),
-                    ),
-            );
+            .child(super::settings_style::form_nav_header(
+                SharedString::from(title),
+                "terminal",
+                theme,
+            ));
         let folder_line = session_editor_folder_line(view);
         if folder_line.is_some() || view.is_dirty {
             let mut meta = div()
@@ -10815,64 +10769,24 @@ impl ShellView {
         {
             let selected = section == active;
             let label = editor_tr(section.label());
-            let mut item = div()
-                .id(SharedString::from(format!(
-                    "session-editor-nav-{}",
-                    section.id()
-                )))
-                .role(Role::ListItem)
-                .aria_label(label)
-                .aria_selected(selected)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .flex_none()
-                .h(px(30.0))
-                .px_2()
-                .rounded_md()
-                .text_size(px(13.0))
-                .text_color(if selected {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                })
-                .when(selected, |el| {
-                    el.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
-                });
-            if !pending {
-                item = item
-                    .cursor_pointer()
-                    .hover(move |style| {
-                        style
-                            .bg(if selected {
-                                theme.accent_soft
-                            } else {
-                                theme.hover_bg
-                            })
-                            .text_color(theme.text_primary)
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.session_editor_select_section(section, window, cx);
-                        }),
-                    );
-            }
-            nav = nav.child(
-                item.child(icons::icon(
-                    section.icon(),
-                    icons::ICON_SM,
-                    if selected {
-                        theme.accent
-                    } else {
-                        theme.text_secondary
-                    },
-                ))
-                .child(div().flex_1().min_w_0().truncate().child(label)),
+            let mut item = super::settings_style::form_nav_item(
+                SharedString::from(format!("session-editor-nav-{}", section.id())),
+                label,
+                section.icon(),
+                selected,
+                !pending,
+                theme,
             );
+            if !pending {
+                item = item.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.session_editor_select_section(section, window, cx);
+                    }),
+                );
+            }
+            nav = nav.child(item);
         }
         nav
     }
@@ -11532,11 +11446,11 @@ impl ShellView {
             };
             div()
                 .w_full()
-                .h(px(30.0))
-                .px_2p5()
+                .h(px(super::settings_style::FORM_CONTROL_H))
+                .px(px(10.0))
                 .flex()
                 .items_center()
-                .rounded_md()
+                .rounded(px(super::settings_style::FORM_RADIUS))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.control_bg)
@@ -11577,9 +11491,9 @@ impl ShellView {
                 .justify_between()
                 .gap_2()
                 .w_full()
-                .h(px(30.0))
-                .px_2()
-                .rounded_md()
+                .h(px(super::settings_style::FORM_CONTROL_H))
+                .px(px(10.0))
+                .rounded(px(super::settings_style::FORM_RADIUS))
                 .border_1()
                 .border_color(if focused && enabled {
                     theme.focus_ring
@@ -11603,7 +11517,7 @@ impl ShellView {
             if enabled {
                 trigger = trigger
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme.hover_bg))
+                    .hover(|style| style.border_color(theme.focus_ring))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -11644,8 +11558,8 @@ impl ShellView {
         } else {
             div()
                 .w_full()
-                .h(px(30.0))
-                .px_2()
+                .h(px(super::settings_style::FORM_CONTROL_H))
+                .px(px(10.0))
                 .flex()
                 .items_center()
                 .text_size(px(13.0))
@@ -11669,13 +11583,13 @@ impl ShellView {
             .gap_4()
             .w_full()
             .flex_none()
-            .px_3()
+            .px(px(16.0))
             .py_2p5()
             .child(left)
             .child(
                 div()
                     .flex_none()
-                    .w(px(300.0))
+                    .w(px(super::settings_style::FORM_CONTROL_W))
                     .min_w_0()
                     .flex()
                     .flex_row()
@@ -12592,17 +12506,7 @@ impl ShellView {
             // even when it changed after an enable/disable Host echo.
             content_scroll.scroll_to_item(index);
         }
-        let mut content = div()
-            .id("session-editor-content-body")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .px_5()
-            .pb_4()
-            .overflow_y_scroll()
+        let mut content = super::settings_style::form_content_body("session-editor-content-body")
             .track_scroll(&content_scroll);
         // Auth Test feedback stays visible after a run from any section; in
         // Authentication the full banner is already part of the form.
@@ -18181,6 +18085,7 @@ mod i18n_audit_tests {
         view.session_type_index = match session_type {
             "telnet" => 1,
             "serial" => 2,
+            "local" => 3,
             _ => 0,
         };
         view.session_type_options = vec![
@@ -18195,6 +18100,10 @@ mod i18n_audit_tests {
             EditorSessionTypeOption {
                 id: "serial".to_owned(),
                 label: "Serial".to_owned(),
+            },
+            EditorSessionTypeOption {
+                id: "local".to_owned(),
+                label: "Local".to_owned(),
             },
         ];
         view
@@ -18276,12 +18185,36 @@ mod i18n_audit_tests {
             &EditorFocus::Field(EditorField::Username)
         ));
 
+        // LOCAL has no host/port or character-encoding row; only General and
+        // Appearance are applicable, and the type picker switches via index 3.
+        let mut local = protocol_view("local", false);
+        assert!(local.is_local());
+        assert!(!local.is_ssh() && !local.is_telnet() && !local.is_serial());
+        assert!(local.section_visible(EditorSection::General));
+        assert!(local.section_visible(EditorSection::Appearance));
+        assert!(!local.section_visible(EditorSection::Authentication));
+        assert!(!local.section_visible(EditorSection::LoginScript));
+        assert!(!local.section_visible(EditorSection::Proxy));
+        assert!(!local.section_visible(EditorSection::Tunnels));
+        local.section_text = "general".to_owned();
+        assert_eq!(
+            editor_focusables(&local),
+            vec![
+                EditorFocus::Choice(EditorChoiceControl::SessionType),
+                EditorFocus::Field(EditorField::Name),
+                EditorFocus::Notes,
+            ]
+        );
+        local.section_text = "proxy".to_owned();
+        assert_eq!(local.section(), EditorSection::General);
+
         // The type picker is offered for new drafts and fixed for saved sessions.
-        assert!(protocol_view("ssh", false).session_type_options.len() == 3);
+        assert!(protocol_view("ssh", false).session_type_options.len() == 4);
         assert!(ssh.session_type_locked);
         assert_eq!(ssh.session_type_label(), "SSH");
         assert_eq!(telnet.session_type_label(), "Telnet");
         assert_eq!(serial.session_type_label(), "串口");
+        assert_eq!(local.session_type_label(), "本地");
         set_active_language(Language::ZhCn);
     }
 
@@ -18309,6 +18242,10 @@ mod i18n_audit_tests {
                 EditorSessionTypeOptionData {
                     id: "serial".to_owned(),
                     label: "Serial".to_owned(),
+                },
+                EditorSessionTypeOptionData {
+                    id: "local".to_owned(),
+                    label: "Local".to_owned(),
                 },
             ],
             editor_encoding_text: "gbk".to_owned(),
@@ -18388,7 +18325,7 @@ mod i18n_audit_tests {
         assert!(view.session_type_locked);
         assert_eq!(view.session_type_index, 1);
         assert_eq!(view.session_type_label(), "Telnet");
-        assert_eq!(view.session_type_options.len(), 3);
+        assert_eq!(view.session_type_options.len(), 4);
         assert_eq!(view.encoding_label(), "GBK");
         assert_eq!(view.encoding_index, 2);
         assert_eq!(view.encoding_options.len(), 3);
@@ -18523,6 +18460,32 @@ mod i18n_audit_tests {
         assert!(!EditorSaveBlock::SerialParityUnsupported
             .message()
             .is_empty());
+
+        // LOCAL: only a name (plus shared notes/icon) is required; host/port
+        // and character-encoding controls do not exist for this type.
+        let local = protocol_view("local", false);
+        let mut local_state = SessionEditorState::default();
+        local_state.name = "local-one".to_owned();
+        assert_eq!(local_state.save_block(&local), None);
+        let methods: Vec<&'static str> = local_state
+            .save_actions(&local)
+            .iter()
+            .map(|action| method_and_args(action).0)
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "update_editor_name",
+                "update_editor_notes",
+                "save_editor_to_saved_session",
+            ],
+            "LOCAL skips host/port and SSH-only sync calls"
+        );
+        local_state.name.clear();
+        assert_eq!(
+            local_state.save_block(&local),
+            Some(EditorSaveBlock::NameRequired)
+        );
 
         // SSH (legacy / empty type) still enforces its auth + proxy gate.
         let ssh = edit_view();
@@ -19109,10 +19072,10 @@ mod i18n_audit_tests {
 
     #[test]
     fn new_session_type_options_open_with_name_focus_and_typing() {
-        // Production new-session shape: three projected options, unlocked.
-        for session_type in ["ssh", "telnet", "serial"] {
+        // Production new-session shape: four projected options, unlocked.
+        for session_type in ["ssh", "telnet", "serial", "local"] {
             let view = protocol_view(session_type, false);
-            assert_eq!(view.session_type_options.len(), 3);
+            assert_eq!(view.session_type_options.len(), 4);
             assert!(!view.session_type_locked);
             assert!(editor_focusables(&view)
                 .contains(&EditorFocus::Choice(EditorChoiceControl::SessionType)));
@@ -19135,13 +19098,20 @@ mod i18n_audit_tests {
                 next_focus(&view, &state.focus, false),
                 Some(EditorFocus::Choice(EditorChoiceControl::SessionType))
             );
-            assert_eq!(
-                next_focus(&view, &state.focus, true),
-                Some(EditorFocus::Field(EditorField::Host))
-            );
+            let previous_focus = if session_type == "local" {
+                EditorFocus::Notes
+            } else {
+                EditorFocus::Field(EditorField::Host)
+            };
+            assert_eq!(next_focus(&view, &state.focus, true), Some(previous_focus));
         }
         // Saved sessions (fixed type) and other protocol opens also land on Name.
-        for (session_type, locked) in [("ssh", true), ("telnet", true), ("serial", true)] {
+        for (session_type, locked) in [
+            ("ssh", true),
+            ("telnet", true),
+            ("serial", true),
+            ("local", true),
+        ] {
             let saved = protocol_view(session_type, locked);
             assert_eq!(
                 opened_state(&saved).focus,
@@ -19262,6 +19232,10 @@ mod i18n_audit_tests {
             editor_protocol_connection_title(&protocol_view("serial", false)),
             "Serial connection"
         );
+        assert_eq!(
+            editor_protocol_connection_title(&protocol_view("local", false)),
+            "Local terminal"
+        );
         set_active_language(Language::ZhCn);
         assert_eq!(
             editor_protocol_connection_title(&protocol_view("ssh", true)),
@@ -19274,6 +19248,10 @@ mod i18n_audit_tests {
         assert_eq!(
             editor_protocol_connection_title(&protocol_view("serial", true)),
             "串口连接"
+        );
+        assert_eq!(
+            editor_protocol_connection_title(&protocol_view("local", true)),
+            "本地终端"
         );
     }
 
@@ -19292,7 +19270,7 @@ mod i18n_audit_tests {
 
     #[test]
     fn non_ssh_drafts_never_focus_or_route_ssh_only_controls() {
-        for session_type in ["telnet", "serial"] {
+        for session_type in ["telnet", "serial", "local"] {
             let mut view = protocol_view(session_type, false);
             view.section_text = "general".to_owned();
             view.auth_method_text = "password".to_owned();
@@ -19480,6 +19458,8 @@ mod i18n_audit_tests {
             ("ssh", false),
             ("telnet", false),
             ("serial", false),
+            ("local", true),
+            ("local", false),
         ] {
             let mut view = protocol_view(session_type, locked);
             view.section_text = "terminal-style".to_owned();

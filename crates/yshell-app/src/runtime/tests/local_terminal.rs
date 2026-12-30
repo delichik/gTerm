@@ -163,6 +163,49 @@ fn local_tab_attaches_shell_receives_input_and_drops_on_close() {
 }
 
 #[test]
+fn saved_local_session_uses_saved_identity_and_reuses_existing_local_tab() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 0);
+    let first_dropped = Arc::new(AtomicBool::new(false));
+    let first = runtime.open_local_terminal_with_shell(
+        "zsh",
+        test_size(100, 30),
+        injected_shell(Arc::clone(&first_dropped)),
+    );
+    let tab_id = first.active_tab_id.clone();
+
+    let profile = yshell_config::SessionProfile::new_local("local-saved", "Work Shell");
+    let projection = runtime
+        .open_saved_local_with_shell(
+            &profile,
+            "Work Shell",
+            test_size(110, 32),
+            injected_shell(Arc::new(AtomicBool::new(false))),
+            Some(tab_id.clone()),
+        )
+        .expect("open saved LOCAL session in the reusable local tab");
+    assert_eq!(projection.tab_count, 1);
+    assert_eq!(projection.active_tab_id, tab_id);
+    assert_eq!(
+        runtime.selected_saved_session_id.as_deref(),
+        Some("local-saved")
+    );
+    let session_key = runtime
+        .active_session_key()
+        .expect("active session")
+        .to_owned();
+    let session = runtime.sessions.get(&session_key).expect("local runtime");
+    assert!(session.is_local());
+    assert_eq!(session.display_name, "Work Shell");
+    assert!(matches!(
+        &session.source,
+        crate::session_runtime::SessionSource::SavedSession { profile_id }
+            if profile_id == "local-saved"
+    ));
+    assert!(first_dropped.load(Ordering::SeqCst));
+}
+
+#[test]
 fn default_local_shell_spawns_and_opens_a_tab_without_env_override() {
     // `YSHELL_LOCAL_SHELL` no longer exists: the platform-default shell must be
     // probed and spawned from config/platform rules only.

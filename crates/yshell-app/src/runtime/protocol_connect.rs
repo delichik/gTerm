@@ -246,6 +246,9 @@ impl AppRuntime {
                 self.selected_saved_session_id = Some(profile.id.clone());
                 self.start_protocol_on_target(runtime, reuse_tab_id, false)
             }
+            SessionType::Local => {
+                return Ok(self.open_saved_local_profile(&profile, reuse_tab_id));
+            }
         }
     }
 
@@ -699,7 +702,7 @@ impl AppRuntime {
                         return Ok(self.projection());
                     }
                 }
-                SessionType::Telnet => {}
+                SessionType::Telnet | SessionType::Local => {}
             }
         }
         if let RetainedRemoteTargetKind::Provider {
@@ -835,6 +838,9 @@ impl AppRuntime {
                         self.selected_saved_session_id = Some(profile.id.clone());
                         self.start_protocol_on_target(runtime, Some(dest_tab), true)
                     }
+                    SessionType::Local => Err(AppError::new(
+                        "local terminal sessions have no remote connection to reconnect",
+                    )),
                 }
             }
             RetainedRemoteTargetKind::SshQuick {

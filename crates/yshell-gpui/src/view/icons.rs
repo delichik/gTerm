@@ -102,12 +102,13 @@ pub fn known_icon_name(name: &str, fallback: &'static str) -> &'static str {
         .unwrap_or(fallback)
 }
 
-/// Icon asset for a saved-session type: SSH keeps the terminal glyph, Telnet
-/// uses the network globe and serial uses the connector (`connect`) glyph.
+/// Icon asset for a saved-session type: SSH and LOCAL use the terminal glyph,
+/// Telnet uses the network globe and serial uses the connector (`connect`) glyph.
 pub fn session_type_icon_name(session_type: &str) -> &'static str {
     match session_type.trim().to_ascii_lowercase().as_str() {
         "telnet" => "globe",
         "serial" => "connect",
+        "local" => "terminal",
         _ => "terminal",
     }
 }
@@ -196,10 +197,12 @@ mod tests {
         assert_eq!(session_type_icon_name("ssh"), "terminal");
         assert_eq!(session_type_icon_name("telnet"), "globe");
         assert_eq!(session_type_icon_name("serial"), "connect");
+        assert_eq!(session_type_icon_name("local"), "terminal");
         // No custom icon (empty / generic terminal): the type icon wins.
         assert_eq!(session_row_icon_name("", "ssh"), "terminal");
         assert_eq!(session_row_icon_name("terminal", "telnet"), "globe");
         assert_eq!(session_row_icon_name("", "serial"), "connect");
+        assert_eq!(session_row_icon_name("", "local"), "terminal");
         // A user-chosen built-in preset or custom image keeps its priority
         // (the Host projection already normalises these names).
         assert_eq!(

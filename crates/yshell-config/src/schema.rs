@@ -301,6 +301,8 @@ pub enum SessionType {
     Telnet,
     /// Local serial port.
     Serial,
+    /// Local terminal using the platform default shell.
+    Local,
 }
 
 impl SessionType {
@@ -311,6 +313,7 @@ impl SessionType {
             Self::Ssh => "ssh",
             Self::Telnet => "telnet",
             Self::Serial => "serial",
+            Self::Local => "local",
         }
     }
 }
@@ -553,7 +556,7 @@ impl SerialProfile {
     }
 }
 
-/// Saved SSH/Telnet/serial session profile.
+/// Saved SSH/Telnet/serial/LOCAL session profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionProfile {
     pub id: String,
@@ -674,6 +677,14 @@ impl SessionProfile {
         session.port = 0;
         session.session_type = SessionType::Serial;
         session.serial = Some(profile);
+        session
+    }
+
+    /// Creates a saved local-terminal session (platform default shell).
+    pub fn new_local(id: impl Into<String>, name: impl Into<String>) -> Self {
+        let mut session = Self::new(id, name, "");
+        session.port = 0;
+        session.session_type = SessionType::Local;
         session
     }
 
@@ -4488,6 +4499,7 @@ tags = ["prod", "web"]
             (SessionType::Ssh, "ssh"),
             (SessionType::Telnet, "telnet"),
             (SessionType::Serial, "serial"),
+            (SessionType::Local, "local"),
         ] {
             let serialized = toml::Value::try_from(value).expect("serialize session type");
             assert_eq!(serialized.as_str(), Some(expected));
@@ -4495,6 +4507,11 @@ tags = ["prod", "web"]
             assert_eq!(value.as_str(), expected);
         }
         assert_eq!(SessionType::default(), SessionType::Ssh);
+        let local = SessionProfile::new_local("local-1", "Local");
+        assert_eq!(local.session_type, SessionType::Local);
+        assert_eq!(local.host, "");
+        assert_eq!(local.port, 0);
+        assert!(local.telnet.is_none() && local.serial.is_none());
 
         for (value, expected) in [
             (TelnetLocalEcho::Auto, "auto"),

@@ -110,6 +110,18 @@ impl AppRuntime {
                 };
                 self.editor.serial = serial;
             }
+            SessionType::Local => {
+                self.editor.name = if prefill.name.trim().is_empty() {
+                    "Local terminal".to_owned()
+                } else {
+                    prefill.name.clone()
+                };
+                self.editor.host.clear();
+                self.editor.port_text.clear();
+                self.editor.telnet_host.clear();
+                self.editor.telnet_port_text.clear();
+                self.editor.encoding = Encoding::Utf8;
+            }
         }
         self.editor_baseline = Some(self.editor.clone());
         let title = self.editor.name.clone();
@@ -395,6 +407,7 @@ impl AppRuntime {
             SessionType::Ssh => self.editor.host = value.to_owned(),
             SessionType::Telnet => self.editor.telnet_host = value.to_owned(),
             SessionType::Serial => self.editor.serial.port = value.to_owned(),
+            SessionType::Local => {}
         }
         self.projection()
     }
@@ -404,6 +417,7 @@ impl AppRuntime {
             SessionType::Ssh => self.editor.port_text = value.to_owned(),
             SessionType::Telnet => self.editor.telnet_port_text = value.to_owned(),
             SessionType::Serial => {}
+            SessionType::Local => {}
         }
         self.projection()
     }
@@ -427,15 +441,16 @@ impl AppRuntime {
     }
 
     /// Stable-id variant of [`Self::set_editor_session_type`] (`ssh` /
-    /// `telnet` / `serial`).
+    /// `telnet` / `serial` / `local`).
     pub fn set_editor_session_type_id(&mut self, id: &str) -> AppResult<AppProjection> {
         let session_type = match id.trim().to_ascii_lowercase().as_str() {
             "ssh" => SessionType::Ssh,
             "telnet" => SessionType::Telnet,
             "serial" => SessionType::Serial,
+            "local" => SessionType::Local,
             other => {
                 return Err(AppError::new(format!(
-                    "unknown session type `{other}` (expected ssh, telnet, or serial)"
+                    "unknown session type `{other}` (expected ssh, telnet, serial, or local)"
                 )));
             }
         };
@@ -443,7 +458,7 @@ impl AppRuntime {
     }
 
     /// Index into [`SESSION_EDITOR_TYPE_ORDER`] (`0` SSH, `1` Telnet,
-    /// `2` serial).
+    /// `2` serial, `3` local).
     pub fn select_editor_session_type_index(&mut self, index: i32) -> AppResult<AppProjection> {
         let session_type = option_at(&SESSION_EDITOR_TYPE_ORDER, index)
             .ok_or_else(|| AppError::new("session type index is out of range"))?;
@@ -811,6 +826,7 @@ impl AppRuntime {
             SessionType::Ssh => self.editor.host.as_str(),
             SessionType::Telnet => self.editor.telnet_host.as_str(),
             SessionType::Serial => self.editor.serial.port.as_str(),
+            SessionType::Local => "",
         }
     }
 
@@ -819,6 +835,7 @@ impl AppRuntime {
             SessionType::Ssh => self.editor.port_text.as_str(),
             SessionType::Telnet => self.editor.telnet_port_text.as_str(),
             SessionType::Serial => "",
+            SessionType::Local => "",
         }
     }
 
@@ -1383,11 +1400,16 @@ impl AppRuntime {
                 serial.port = serial.port.trim().to_owned();
                 SessionProfile::new_serial(session_id.clone(), session_name, serial)
             }
+            SessionType::Local => SessionProfile::new_local(session_id.clone(), session_name),
         };
-        // 编码对所有协议生效；Telnet/Serial 的 SSH-only 字段由构造函数保持 None
+        // 编码对远程协议生效；Local shell 固定 Unicode/UTF-8；Telnet/Serial/Local 的 SSH-only 字段由构造函数保持 None
         // （username / auth / auth_profile_id / proxy_profile_id / login_script /
         // tunnel / algorithms），这里只填各自协议的选项。
-        profile.encoding = self.editor.encoding;
+        profile.encoding = if session_type == SessionType::Local {
+            Encoding::Utf8
+        } else {
+            self.editor.encoding
+        };
         if session_type == SessionType::Telnet {
             profile.telnet = Some(self.editor.telnet.clone());
         }
@@ -2077,9 +2099,13 @@ impl EditorAuthTestStatus {
 }
 
 /// Order of the selectable session types in the editor (`0` SSH, `1` Telnet,
-/// `2` serial).
-const SESSION_EDITOR_TYPE_ORDER: [SessionType; 3] =
-    [SessionType::Ssh, SessionType::Telnet, SessionType::Serial];
+/// `2` serial, `3` local).
+const SESSION_EDITOR_TYPE_ORDER: [SessionType; 4] = [
+    SessionType::Ssh,
+    SessionType::Telnet,
+    SessionType::Serial,
+    SessionType::Local,
+];
 
 /// Order of the Telnet local-echo choices (`0` auto, `1` force local,
 /// `2` disabled).
@@ -2108,6 +2134,7 @@ fn session_type_label(session_type: SessionType) -> &'static str {
         SessionType::Ssh => "SSH",
         SessionType::Telnet => "Telnet",
         SessionType::Serial => "Serial",
+        SessionType::Local => "Local",
     }
 }
 
@@ -2149,7 +2176,7 @@ fn serial_newline_from_id(id: &str) -> Option<SerialNewline> {
 /// One selectable session type for the type picker.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EditorSessionTypeOptionData {
-    /// `ssh` | `telnet` | `serial`
+    /// `ssh` | `telnet` | `serial` | `local`
     pub(crate) id: String,
     pub(crate) label: String,
 }
@@ -4608,9 +4635,9 @@ mod session_editor_tests {
     }
 
     #[test]
-    fn appearance_inherit_and_custom_work_for_telnet_and_serial() {
+    fn appearance_inherit_and_custom_work_for_telnet_serial_and_local() {
         let (_temp, mut runtime) = test_runtime();
-        for session_type in [SessionType::Telnet, SessionType::Serial] {
+        for session_type in [SessionType::Telnet, SessionType::Serial, SessionType::Local] {
             runtime.start_new_saved_session_editor();
             runtime
                 .set_editor_session_type(session_type)
@@ -4619,7 +4646,7 @@ mod session_editor_tests {
             if session_type == SessionType::Telnet {
                 runtime.update_editor_telnet_host("edge.example.com");
                 runtime.update_editor_telnet_port("2323");
-            } else {
+            } else if session_type == SessionType::Serial {
                 runtime.update_editor_serial_port("COM3");
             }
             assert!(runtime.editor.inherit_terminal_style);
@@ -4735,6 +4762,76 @@ mod session_editor_tests {
         assert_eq!(saved.username.as_deref(), Some("alice"));
         assert!(saved.telnet.is_none());
         assert!(saved.serial.is_none());
+    }
+
+    #[test]
+    fn local_session_editor_saves_without_host_port_and_uses_local_type() {
+        let (_temp, mut runtime) = test_runtime();
+        runtime.start_new_saved_session_editor();
+        runtime
+            .set_editor_session_type_id("local")
+            .expect("select LOCAL by stable id");
+        assert_eq!(runtime.editor_session_type_id(), "local");
+        assert_eq!(runtime.editor_session_type_index(), 3);
+        assert_eq!(
+            runtime
+                .editor_session_type_options()
+                .iter()
+                .map(|option| (option.id.as_str(), option.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("ssh", "SSH"),
+                ("telnet", "Telnet"),
+                ("serial", "Serial"),
+                ("local", "Local"),
+            ]
+        );
+        runtime.update_editor_name("Local Shell");
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save LOCAL session");
+        let id = runtime
+            .selected_saved_session_id
+            .clone()
+            .expect("saved local id");
+        let saved = runtime
+            .config_document
+            .find_session(&id)
+            .expect("saved local session")
+            .clone();
+        assert_eq!(saved.session_type, SessionType::Local);
+        assert_eq!(saved.name, "Local Shell");
+        assert_eq!(saved.host, "");
+        assert_eq!(saved.port, 0);
+        assert_eq!(saved.encoding, Encoding::Utf8);
+        assert!(saved.telnet.is_none());
+        assert!(saved.serial.is_none());
+        assert!(saved.algorithms.is_none());
+        assert!(saved.auth.is_none() && saved.auth_profile_id.is_none());
+        assert!(saved.proxy_profile_id.is_none());
+        assert!(saved.login_script.is_none());
+        assert!(saved.tunnel.is_none());
+
+        // Existing sessions keep LOCAL fixed and reload as LOCAL.
+        runtime
+            .load_selected_saved_session_into_editor()
+            .expect("reload LOCAL session");
+        assert_eq!(runtime.editor.session_type, SessionType::Local);
+        assert_eq!(runtime.editor_session_type_index(), 3);
+        assert!(runtime.editor_session_type_locked());
+        assert!(runtime.set_editor_session_type(SessionType::Ssh).is_err());
+        assert_eq!(runtime.editor.session_type, SessionType::Local);
+
+        // Prefilling from a Local template never asks for host/port or SSH
+        // fields and falls back to a readable default name.
+        let mut template = SessionProfile::new_local("template-local", "");
+        template.encoding = Encoding::Gbk;
+        let _ = runtime.open_new_session_editor_prefilled(&template);
+        assert!(runtime.editor.session_type == SessionType::Local);
+        assert_eq!(runtime.editor.name, "Local terminal");
+        assert_eq!(runtime.editor.host, "");
+        assert_eq!(runtime.editor.port_text, "");
+        assert!(runtime.editor.telnet_host.is_empty());
     }
 
     #[test]

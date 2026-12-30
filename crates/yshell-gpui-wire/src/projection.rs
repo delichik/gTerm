@@ -1814,9 +1814,9 @@ pub struct ShellProjection {
     /// `editor_tunnel_summary_count`: number of tunnels in the editor draft.
     pub editor_tunnel_summary_count: i32,
     /// `editor_session_type_text`: selected session type id (`ssh` / `telnet` /
-    /// `serial`).
+    /// `serial` / `local`).
     pub editor_session_type_text: String,
-    /// `editor_session_type_index`: 0 SSH / 1 Telnet / 2 Serial.
+    /// `editor_session_type_index`: 0 SSH / 1 Telnet / 2 Serial / 3 Local.
     pub editor_session_type_index: i32,
     /// `editor_session_type_locked`: type is fixed once the session exists.
     pub editor_session_type_locked: bool,

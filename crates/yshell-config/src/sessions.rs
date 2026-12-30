@@ -1069,8 +1069,10 @@ tags = ["prod"]
                 hex_send_newline: SerialNewline::Lf,
             },
         );
+        let local = SessionProfile::new_local("local-1", "Local Shell");
         folder.sessions.push(telnet.clone());
         folder.sessions.push(serial.clone());
+        folder.sessions.push(local.clone());
         store.write_tree(&[folder]).expect("write");
 
         let (loaded, warnings) = store.load();
@@ -1102,6 +1104,13 @@ tags = ["prod"]
         assert_eq!(loaded_serial.host, "COM7");
         assert_eq!(loaded_serial.port, 0);
         assert_eq!(loaded_serial.effective_serial().port, "COM7");
+        let loaded_local = loaded[0]
+            .sessions
+            .iter()
+            .find(|session| session.id == "local-1")
+            .expect("local session");
+        assert_eq!(loaded_local, &local);
+        assert_eq!(loaded_local.session_type, SessionType::Local);
         assert_eq!(
             loaded_serial
                 .serial

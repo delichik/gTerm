@@ -18,13 +18,16 @@ use crate::{error::AppError, error::AppResult, session_runtime::SessionRuntime};
 
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalAttachMode {
     /// File → New Local Terminal: always a fresh terminal tab, never reuse.
     TerminalNew,
     /// A new page: fresh tab, local shell first, Quick Connect layer on top
     /// when the user setting enables it.
     NewPage,
+    /// Saved LOCAL session: spawn the platform default shell and attach to the
+    /// routed tab (reuse it when present; otherwise insert a fresh terminal).
+    Saved(Option<String>),
 }
 
 #[allow(dead_code)]
@@ -102,6 +105,89 @@ impl AppRuntime {
         }
     }
 
+    /// Opens a saved `LOCAL` session with the platform default shell. The
+    /// profile's name/icon/terminal style/logging settings resolve through the
+    /// normal saved-session path; `reuse_tab_id` follows the shared routing
+    /// rule for opening saved sessions.
+    pub(crate) fn open_saved_local_profile(
+        &mut self,
+        profile: &yshell_config::SessionProfile,
+        reuse_tab_id: Option<String>,
+    ) -> AppProjection {
+        let (columns, rows) = self.local_terminal_initial_size();
+        let config = LocalPtyConfig::for_default_shell().with_size(columns, rows);
+        let shell_name = config.shell_name().to_owned();
+        let size = config.size;
+        let display_name = if profile.name.trim().is_empty() {
+            shell_name.clone()
+        } else {
+            profile.name.clone()
+        };
+        match LocalPty::spawn_boxed(config) {
+            Ok(shell_session) => {
+                match self.open_saved_local_with_shell(
+                    profile,
+                    display_name,
+                    size,
+                    shell_session,
+                    reuse_tab_id,
+                ) {
+                    Ok(projection) => projection,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "yshell::runtime",
+                            %error,
+                            "failed to attach the saved local terminal to the runtime"
+                        );
+                        self.set_status_kind(
+                            "local-terminal-attach-failed",
+                            format!("Could not open the local terminal: {error}"),
+                            error.to_string(),
+                            String::new(),
+                        );
+                        self.projection()
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "yshell::runtime",
+                    shell = %shell_name,
+                    %error,
+                    "failed to start the local shell for saved session"
+                );
+                self.set_status_kind(
+                    "local-terminal-start-failed",
+                    format!("Could not start the local shell `{shell_name}`: {error}"),
+                    shell_name,
+                    error.to_string(),
+                );
+                self.projection()
+            }
+        }
+    }
+
+    /// Wires an already-spawned local shell into a saved LOCAL session. Kept
+    /// crate-visible so tests can inject a deterministic shell without
+    /// starting a real PTY.
+    pub(crate) fn open_saved_local_with_shell(
+        &mut self,
+        profile: &yshell_config::SessionProfile,
+        display_name: impl Into<String>,
+        size: PtySize,
+        shell_session: Box<dyn ShellSession>,
+        reuse_tab_id: Option<String>,
+    ) -> AppResult<AppProjection> {
+        let runtime = SessionRuntime::from_saved_local(
+            self.allocate_runtime_ordinal(),
+            display_name.into(),
+            shell_session,
+            profile.id.clone(),
+        );
+        self.selected_saved_session_id = Some(profile.id.clone());
+        self.attach_local_runtime(runtime, size, LocalAttachMode::Saved(reuse_tab_id))
+    }
+
     /// 把一个已连接的本地运行时接入会话表/标签条（成功后才插入）。
     fn attach_local_runtime(
         &mut self,
@@ -109,6 +195,12 @@ impl AppRuntime {
         size: PtySize,
         mode: LocalAttachMode,
     ) -> AppResult<AppProjection> {
+        if let LocalAttachMode::Saved(reuse_tab_id) = &mode {
+            if let Some(tab_id) = reuse_tab_id {
+                runtime.retarget_tab_id(tab_id);
+                self.adopt_reused_tab_terminal_screen(&mut runtime, Some(tab_id));
+            }
+        }
         let session_id = runtime.session_id().clone();
         let tab_id = runtime.tab_id().clone();
         let tab_id_text = tab_id.as_str().to_owned();
@@ -158,6 +250,14 @@ impl AppRuntime {
                 entry.quick_connect_overlay = self.config_document.ui.new_page_quick_connect;
                 self.attach_tab_entry(entry, Some(&session_key));
             }
+            LocalAttachMode::Saved(reuse_tab_id) => {
+                self.attach_or_bind_runtime_tab(
+                    reuse_tab_id.as_deref(),
+                    &tab_id_text,
+                    &session_key,
+                    false,
+                );
+            }
         }
         self.active_tab_id = Some(tab_id_text);
         self.active_session_id = Some(session_key.clone());
@@ -177,8 +277,9 @@ impl AppRuntime {
 
     /// 冷启动工作区：无标签时创建一个 New Tab（快速连接页）。
     ///
-    /// Local terminal tabs no longer have a UI entry; the local shell code stays
-    /// available for tests and future explicit entry points.
+    /// Saved `LOCAL` sessions open this same platform-default local shell
+    /// through [`Self::open_saved_local_profile`]; fresh pages still use the
+    /// local shell underneath the per-tab Quick Connect layer.
     pub fn prepare_desktop_startup_workspace(&mut self) -> AppProjection {
         if self.tabs.is_empty() {
             self.open_new_tab();

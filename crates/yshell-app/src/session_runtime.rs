@@ -94,6 +94,7 @@ impl TransportKind {
             SessionType::Ssh => Self::Ssh,
             SessionType::Telnet => Self::Telnet,
             SessionType::Serial => Self::Serial,
+            SessionType::Local => Self::Local,
         }
     }
 }
@@ -619,6 +620,7 @@ impl SessionRuntime {
                 SessionType::Ssh => String::new(),
                 SessionType::Telnet => format!("{}:{}", profile.host, profile.port),
                 SessionType::Serial => serial_target_label(&profile.effective_serial()),
+                SessionType::Local => String::new(),
             },
             ssh_config,
             transport: None,
@@ -1136,6 +1138,18 @@ impl SessionRuntime {
             }
             None => (text.as_bytes().to_vec(), Vec::new()),
         }
+    }
+
+    /// Builds a local-shell runtime opened from a saved LOCAL session.
+    pub(crate) fn from_saved_local(
+        ordinal: usize,
+        display_name: String,
+        shell_session: Box<dyn ShellSession>,
+        profile_id: String,
+    ) -> Self {
+        let mut runtime = Self::from_local(ordinal, display_name, shell_session);
+        runtime.source = SessionSource::SavedSession { profile_id };
+        runtime
     }
 
     /// Characters of `text` that the current encoding cannot represent.
@@ -2634,6 +2648,11 @@ impl SessionRuntime {
     }
 
     pub fn to_session_profile(&self, profile_id: String) -> SessionProfile {
+        if self.transport_kind == TransportKind::Local {
+            let mut profile = SessionProfile::new_local(profile_id, self.display_name.clone());
+            profile.encoding = Encoding::Utf8;
+            return profile;
+        }
         if self.transport_kind == TransportKind::Telnet {
             let mut profile = SessionProfile::new_telnet(
                 profile_id,

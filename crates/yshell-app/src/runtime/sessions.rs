@@ -1179,7 +1179,7 @@ pub struct SessionTreeRow {
     pub selected: bool,
     /// Slint `Icon` name for session rows; empty for folders.
     pub icon_name: String,
-    /// Session transport type (`ssh` / `telnet` / `serial`); empty for folders.
+    /// Session transport type (`ssh` / `telnet` / `serial` / `local`); empty for folders.
     #[serde(default)]
     pub session_type: String,
 }

@@ -1835,14 +1835,12 @@ impl AppRuntime {
         }
         let icon = tab.session_id().and_then(|session_id| {
             let runtime = self.sessions.get(session_id)?;
-            if runtime.is_local() {
-                return Some("terminal");
-            }
             match &runtime.source {
                 crate::session_runtime::SessionSource::SavedSession { profile_id } => self
                     .config_document
                     .find_session(profile_id)
                     .and_then(|profile| profile.icon.as_deref()),
+                _ if runtime.is_local() => Some("terminal"),
                 _ => None,
             }
         });
@@ -2950,6 +2948,7 @@ impl AppRuntime {
                         yshell_config::SessionType::Serial => {
                             crate::session_runtime::serial_target_label(&profile.effective_serial())
                         }
+                        yshell_config::SessionType::Local => String::new(),
                     })
                     .unwrap_or_else(|| retained.target_text()),
                 _ => retained.target_text(),

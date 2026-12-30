@@ -2469,10 +2469,10 @@ pub struct AppProjection {
     pub editor_tunnel_summary_kind_text: String,
     pub editor_tunnel_summary_rows_text: String,
     pub editor_tunnel_summary_count: i32,
-    /// Session editor: selected session type (`ssh` / `telnet` / `serial`).
+    /// Session editor: selected session type (`ssh` / `telnet` / `serial` / `local`).
     #[serde(default)]
     pub editor_session_type_text: String,
-    /// Session editor: session type index (0 SSH / 1 Telnet / 2 Serial).
+    /// Session editor: session type index (0 SSH / 1 Telnet / 2 Serial / 3 Local).
     #[serde(default)]
     pub editor_session_type_index: i32,
     /// Session editor: type is fixed once the session exists (editing a saved
