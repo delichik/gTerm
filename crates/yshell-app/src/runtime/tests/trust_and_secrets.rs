@@ -144,7 +144,7 @@ fn trust_host_key_and_save_persists_known_hosts_and_reconnects() {
         .config_store
         .load_known_hosts()
         .expect("load persisted known_hosts");
-    assert!(persisted.get("example.com", 2200).is_some());
+    assert!(persisted.get("example.com", 2200, "ssh-ed25519").is_some());
 }
 
 fn runtime_with_stored_host_key(config_dir: &std::path::Path) -> AppRuntime {
@@ -211,9 +211,100 @@ fn changed_host_key_trust_and_save_replaces_stored_entry() {
         .config_store
         .load_known_hosts()
         .expect("load persisted known_hosts");
-    let stored = persisted.get("example.com", 2200).expect("stored entry");
+    let stored = persisted
+        .get("example.com", 2200, "ssh-ed25519")
+        .expect("stored entry");
     assert_eq!(stored.fingerprint, "sha256:new");
     assert!(runtime.pending_host_key_prompt.is_none());
+}
+
+#[test]
+fn trusting_a_new_or_changed_algorithm_keeps_other_algorithm_pins() {
+    let temp = tempdir().expect("tempdir");
+    let store = ConfigStore::new(temp.path());
+    let mut known_hosts = KnownHosts::new();
+    known_hosts.pin(
+        "example.com",
+        2200,
+        HostKeyFingerprint {
+            algorithm: "ssh-ed25519".to_owned(),
+            fingerprint: "sha256:ed25519-old".to_owned(),
+        },
+    );
+    store
+        .save_known_hosts(&known_hosts)
+        .expect("seed known_hosts");
+    let mut runtime =
+        AppRuntime::new_with_keychain(temp.path().to_path_buf(), None).expect("runtime");
+
+    // The server presents ECDSA for the first time. It is an Unknown key, not
+    // a Changed ed25519 key, and saving it keeps the ed25519 pin.
+    runtime
+        .handle_quick_connect("alice@example.com:2200")
+        .expect("quick connect");
+    let session_key = runtime.active_session_key().expect("active session");
+    runtime.pending_host_key_prompt = Some(PendingHostKeyPrompt {
+        session_key,
+        host: "example.com".to_owned(),
+        port: 2200,
+        username: "alice".to_owned(),
+        presented: HostKeyFingerprint {
+            algorithm: "ecdsa-sha2-nistp256".to_owned(),
+            fingerprint: "sha256:ecdsa".to_owned(),
+        },
+        expected: None,
+        known_hosts_path: runtime.config_store.known_hosts_file(),
+        resume_password: None,
+    });
+    runtime
+        .trust_host_key_and_save()
+        .expect("save first ecdsa key");
+    let persisted = runtime
+        .config_store
+        .load_known_hosts()
+        .expect("load persisted known_hosts");
+    assert_eq!(
+        persisted
+            .get("example.com", 2200, "ssh-ed25519")
+            .expect("ed25519 pin remains")
+            .fingerprint,
+        "sha256:ed25519-old"
+    );
+    assert_eq!(
+        persisted
+            .get("example.com", 2200, "ecdsa-sha2-nistp256")
+            .expect("ecdsa pin saved")
+            .fingerprint,
+        "sha256:ecdsa"
+    );
+
+    // Replacing the ed25519 key touches only ed25519; ECDSA remains saved.
+    queue_host_key_prompt(
+        &mut runtime,
+        "sha256:ed25519-new",
+        Some("sha256:ed25519-old"),
+    );
+    runtime
+        .trust_host_key_and_save()
+        .expect("replace ed25519 key");
+    let persisted = runtime
+        .config_store
+        .load_known_hosts()
+        .expect("load persisted known_hosts");
+    assert_eq!(
+        persisted
+            .get("example.com", 2200, "ssh-ed25519")
+            .expect("updated ed25519 pin")
+            .fingerprint,
+        "sha256:ed25519-new"
+    );
+    assert_eq!(
+        persisted
+            .get("example.com", 2200, "ecdsa-sha2-nistp256")
+            .expect("ecdsa pin remains")
+            .fingerprint,
+        "sha256:ecdsa"
+    );
 }
 
 /// SSH-3：变更模式点"Trust Once"只写本次运行时的临时表，绝不落盘。
@@ -240,7 +331,7 @@ fn changed_host_key_trust_once_does_not_persist() {
     assert_eq!(
         effective
             .known_hosts
-            .get("example.com", 2200)
+            .get("example.com", 2200, "ssh-ed25519")
             .expect("effective entry")
             .fingerprint,
         "sha256:new"
@@ -251,14 +342,14 @@ fn changed_host_key_trust_once_does_not_persist() {
         .expect("load persisted known_hosts");
     assert_eq!(
         persisted
-            .get("example.com", 2200)
+            .get("example.com", 2200, "ssh-ed25519")
             .expect("old entry remains")
             .fingerprint,
         "sha256:old"
     );
     let temporary = runtime
         .temporary_known_hosts
-        .get("example.com", 2200)
+        .get("example.com", 2200, "ssh-ed25519")
         .expect("temporary pin exists for this session");
     assert_eq!(temporary.fingerprint, "sha256:new");
     assert!(runtime.pending_host_key_prompt.is_none());
@@ -284,14 +375,14 @@ fn canceling_changed_host_key_writes_nothing() {
         .expect("load persisted known_hosts");
     assert_eq!(
         persisted
-            .get("example.com", 2200)
+            .get("example.com", 2200, "ssh-ed25519")
             .expect("old entry remains")
             .fingerprint,
         "sha256:old"
     );
     assert!(runtime
         .temporary_known_hosts
-        .get("example.com", 2200)
+        .get("example.com", 2200, "ssh-ed25519")
         .is_none());
 }
 
@@ -310,10 +401,10 @@ fn first_trust_once_does_not_persist() {
         .config_store
         .load_known_hosts()
         .expect("load persisted known_hosts");
-    assert!(persisted.get("example.com", 2200).is_none());
+    assert!(persisted.get("example.com", 2200, "ssh-ed25519").is_none());
     let temporary = runtime
         .temporary_known_hosts
-        .get("example.com", 2200)
+        .get("example.com", 2200, "ssh-ed25519")
         .expect("temporary pin exists for this session");
     assert_eq!(temporary.fingerprint, "sha256:first");
 }
@@ -407,7 +498,7 @@ fn host_key_trust_resumes_password_prompt_for_password_sessions() {
         .config_store
         .load_known_hosts()
         .expect("load known hosts")
-        .get("example.com", 2200)
+        .get("example.com", 2200, "ssh-ed25519")
         .is_some());
 }
 

@@ -287,8 +287,13 @@ impl AppRuntime {
         self.config_store
             .save_known_hosts(&self.persistent_known_hosts)
             .map_err(AppError::from_error)?;
-        // 持久化成功后，持久表是该主机的权威来源；移除可能残留的临时 Trust Once 条目。
-        let _ = self.temporary_known_hosts.remove(&prompt.host, prompt.port);
+        // 持久化成功后，持久表是该主机的权威来源；只移除本次呈现算法可能残留的
+        // 临时 Trust Once 条目，其它算法的临时信任不受影响。
+        let _ = self.temporary_known_hosts.remove(
+            &prompt.host,
+            prompt.port,
+            &prompt.presented.algorithm,
+        );
         self.pending_host_key_prompt = None;
         if let Some(resumed) = self.resume_password_prompt_after_host_key(&prompt) {
             return resumed;
@@ -1804,8 +1809,7 @@ impl AppRuntime {
     fn host_key_is_pinned(&self, config: &SshConnectionConfig, host: &str, port: u16) -> bool {
         self.effective_ssh_config(config)
             .known_hosts
-            .get(host, port)
-            .is_some()
+            .has_host(host, port)
     }
 
     /// D7：主机密钥确认完成后的续接。

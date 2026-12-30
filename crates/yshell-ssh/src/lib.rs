@@ -37,7 +37,7 @@ pub use error::{HostKeyProblem, SshError, SshErrorKind, SshResult};
 pub use forwarding::{ForwardingKind, Socks5Auth, TunnelConfig, TunnelState};
 pub use host_key::{
     legacy_key_blob_hex, normalize_host_key_fingerprint, openssh_sha256_fingerprint,
-    HostKeyDecision, HostKeyFingerprint, HostKeyPolicy, KnownHosts,
+    HostKeyDecision, HostKeyFingerprint, HostKeyPolicy, KnownHostId, KnownHosts,
 };
 pub use proxy::{
     connect_via_proxy, format_host_port, probe_proxy_connectivity, ProxyConfig, ProxyProbeReport,

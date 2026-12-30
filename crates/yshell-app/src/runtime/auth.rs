@@ -13,7 +13,9 @@ use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey};
 use yshell_config::HostKeyPolicy as ConfigHostKeyPolicy;
 use yshell_config::KeyProfile;
 use yshell_secret::SecretRef;
-use yshell_ssh::{ExecOutput, HostKeyPolicy, KnownHosts, SshAdapter, SshClient, SshResult};
+use yshell_ssh::{
+    ExecOutput, HostKeyPolicy, KnownHostId, KnownHosts, SshAdapter, SshClient, SshResult,
+};
 
 use super::*;
 
@@ -23,20 +25,20 @@ impl AppRuntime {
             .persistent_known_hosts
             .snapshot()
             .into_iter()
-            .filter_map(|(key, fingerprint)| {
-                let (host, port_text) = key.rsplit_once(':')?;
-                let host = host.to_owned();
-                let port = port_text.parse::<u16>().ok()?;
-                Some(KnownHostEntryInfo {
-                    key,
-                    host,
-                    port,
-                    algorithm: fingerprint.algorithm,
-                    fingerprint: fingerprint.fingerprint,
-                })
+            .map(|(id, fingerprint)| KnownHostEntryInfo {
+                host: id.host,
+                port: id.port,
+                algorithm: fingerprint.algorithm,
+                fingerprint: fingerprint.fingerprint,
             })
             .collect::<Vec<_>>();
-        entries.sort_by(|left, right| left.key.cmp(&right.key));
+        entries.sort_by(|left, right| {
+            (&left.host, left.port, &left.algorithm).cmp(&(
+                &right.host,
+                right.port,
+                &right.algorithm,
+            ))
+        });
         entries
     }
 
@@ -1081,7 +1083,6 @@ pub(crate) fn deploy_authorized_keys_with_client<A: SshAdapter>(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KnownHostEntryInfo {
-    pub(crate) key: String,
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) algorithm: String,
@@ -1849,11 +1850,17 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// 解析 `host:port <公钥行 | SHA256:指纹>` 行并写入 persistent known hosts。
+    /// 解析 `host:port <公钥行 | SHA256:指纹>` 行。
     ///
-    /// 返回 `(写入条数, 跳过行及原因)`；不落盘、不写状态（调用方负责）。
-    fn apply_host_key_lines(&mut self, text: &str) -> (usize, Vec<String>) {
-        let mut imported = 0usize;
+    /// 返回 `(可写入条目, 跳过行及原因)`；不落盘、不写状态（调用方负责）。
+    fn parse_host_key_lines(
+        &self,
+        text: &str,
+    ) -> (
+        Vec<(String, u16, yshell_ssh::HostKeyFingerprint)>,
+        Vec<String>,
+    ) {
+        let mut entries = Vec::new();
         let mut failures = Vec::new();
         for line in text.lines() {
             let line = line.trim();
@@ -1896,22 +1903,26 @@ impl AppRuntime {
             let Some((algorithm, fingerprint)) = fingerprint else {
                 continue;
             };
-            self.persistent_known_hosts.pin(
-                host,
+            entries.push((
+                host.to_owned(),
                 port,
                 yshell_ssh::HostKeyFingerprint {
                     algorithm,
                     fingerprint,
                 },
-            );
-            imported += 1;
+            ));
         }
-        (imported, failures)
+        (entries, failures)
     }
 
     /// 导入主机密钥：每行 `host:port <公钥行>` 或 `host:port <SHA256:指纹>`。
     pub fn import_host_keys_from_text(&mut self) -> AppProjection {
-        let (imported, failures) = self.apply_host_key_lines(&self.host_keys_import_text.clone());
+        let text = self.host_keys_import_text.clone();
+        let (parsed, failures) = self.parse_host_key_lines(&text);
+        let imported = parsed.len();
+        for (host, port, fingerprint) in parsed {
+            self.persistent_known_hosts.pin(&host, port, fingerprint);
+        }
         if imported > 0 {
             if let Err(error) = self
                 .config_store
@@ -2019,8 +2030,10 @@ impl AppRuntime {
         let selected = self
             .selected_host_key_entry()
             .ok_or_else(|| AppError::new("no host key is currently selected"))?;
+        // The manager's destructive confirmation explicitly removes the whole
+        // selected host:port group (all saved algorithms for that endpoint).
         self.persistent_known_hosts
-            .remove(&selected.host, selected.port);
+            .remove_host(&selected.host, selected.port);
         self.config_store
             .save_known_hosts(&self.persistent_known_hosts)
             .map_err(AppError::from_error)?;
@@ -2240,7 +2253,7 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// 行右键 Edit：用现有条目预填 Add 单字段窗（保存时替换旧条目）。
+    /// 行右键 Edit：用现有条目预填 Add 单字段窗（保存时替换这个算法的旧条目）。
     pub fn open_host_keys_edit_dialog(&mut self, group: i32, entry: i32) -> AppProjection {
         let groups = self.host_key_group_data();
         let Some(group_index) = usize::try_from(group)
@@ -2259,7 +2272,11 @@ impl AppRuntime {
         let key = &selected.entries[entry_index];
         let target = format!("{}:{}", selected.host, selected.port);
         self.hosts_add_visible = true;
-        self.hosts_add_edit_target = Some(target.clone());
+        self.hosts_add_edit_target = Some(KnownHostId::new(
+            &selected.host,
+            selected.port,
+            &key.algorithm,
+        ));
         self.hosts_add_text = format!("{target} {} {}", key.algorithm, key.fingerprint);
         self.hosts_add_error_text.clear();
         self.host_keys_selected_group = Some(group_index);
@@ -2282,7 +2299,7 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// Add/Edit 提交：解析粘贴行 → pin；Edit 时若 host:port 变化则删掉旧条目。
+    /// Add/Edit 提交：解析粘贴行 → pin；Edit 时删掉不再引用的旧算法条目。
     pub fn submit_host_keys_add_dialog(&mut self) -> AppProjection {
         let text = self.hosts_add_text.trim().to_owned();
         if text.is_empty() {
@@ -2296,7 +2313,8 @@ impl AppRuntime {
             return self.projection();
         }
         let requested_target = Self::first_host_key_target(&text);
-        let (imported, failures) = self.apply_host_key_lines(&text);
+        let (parsed, failures) = self.parse_host_key_lines(&text);
+        let imported = parsed.len();
         if imported == 0 {
             let reason = if failures.is_empty() {
                 "the entry could not be parsed".to_owned()
@@ -2314,15 +2332,20 @@ impl AppRuntime {
         }
         let mut removed_old = false;
         let was_edit = self.hosts_add_edit_target.is_some();
-        if let Some(old_target) = self.hosts_add_edit_target.take() {
-            if requested_target.as_deref() != Some(old_target.as_str()) {
-                if let Some((host, port_text)) = old_target.rsplit_once(':') {
-                    if let Ok(port) = port_text.parse::<u16>() {
-                        self.persistent_known_hosts.remove(host, port);
-                        removed_old = true;
-                    }
-                }
+        if let Some(old_key) = self.hosts_add_edit_target.take() {
+            let still_present = parsed.iter().any(|(host, port, fingerprint)| {
+                *port == old_key.port
+                    && host == &old_key.host
+                    && fingerprint.algorithm == old_key.algorithm
+            });
+            if !still_present {
+                self.persistent_known_hosts
+                    .remove(&old_key.host, old_key.port, &old_key.algorithm);
+                removed_old = true;
             }
+        }
+        for (host, port, fingerprint) in parsed {
+            self.persistent_known_hosts.pin(&host, port, fingerprint);
         }
         if let Err(error) = self
             .config_store
@@ -2418,7 +2441,11 @@ impl AppRuntime {
                 return self.projection();
             }
         };
-        let (imported, failures) = self.apply_host_key_lines(&text);
+        let (parsed, failures) = self.parse_host_key_lines(&text);
+        let imported = parsed.len();
+        for (host, port, fingerprint) in parsed {
+            self.persistent_known_hosts.pin(&host, port, fingerprint);
+        }
         if imported > 0 {
             if let Err(error) = self
                 .config_store
@@ -3590,6 +3617,57 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].host, "edge2.example.com");
         assert_eq!(entries[0].port, 2222);
+    }
+
+    #[test]
+    fn host_keys_keep_each_algorithm_independently_when_editing_and_removing() {
+        let (_temp, mut runtime) = test_runtime_with_keychain();
+        runtime.open_host_keys_manager();
+        for line in [
+            "multi.example.com:22 ssh-ed25519 SHA256:ed25519",
+            "multi.example.com:22 ecdsa-sha2-nistp256 SHA256:ecdsa",
+        ] {
+            runtime.open_host_keys_add_dialog();
+            runtime.update_host_keys_add_text(line);
+            let _ = runtime.submit_host_keys_add_dialog();
+        }
+        assert_eq!(runtime.known_host_entries().len(), 2);
+        let groups = runtime.host_key_group_data();
+        assert_eq!(groups.len(), 1, "both algorithms share one host:port group");
+        assert_eq!(groups[0].entries.len(), 2);
+
+        // Editing the ed25519 row to another algorithm replaces only that
+        // algorithm for the same host:port; ECDSA stays saved.
+        let ed25519_index = groups[0]
+            .entries
+            .iter()
+            .position(|entry| entry.algorithm == "ssh-ed25519")
+            .expect("ed25519 row");
+        runtime.open_host_keys_edit_dialog(0, ed25519_index as i32);
+        runtime.update_host_keys_add_text("multi.example.com:22 ssh-rsa SHA256:rsa");
+        let _ = runtime.submit_host_keys_add_dialog();
+        let algorithms = runtime
+            .known_host_entries()
+            .into_iter()
+            .map(|entry| entry.algorithm)
+            .collect::<Vec<_>>();
+        assert_eq!(algorithms, vec!["ecdsa-sha2-nistp256", "ssh-rsa"]);
+
+        // The manager's remove action targets the selected host:port group;
+        // both saved algorithms for that endpoint are deleted together.
+        let groups = runtime.host_key_group_data();
+        let ecdsa_index = groups[0]
+            .entries
+            .iter()
+            .position(|entry| entry.algorithm == "ecdsa-sha2-nistp256")
+            .expect("ecdsa row");
+        runtime.select_host_key(0, ecdsa_index as i32);
+        let projection = runtime
+            .remove_selected_host_key()
+            .expect("remove selected host key");
+        assert_eq!(projection.host_keys_key_count, 0);
+        let remaining = runtime.known_host_entries();
+        assert!(remaining.is_empty());
     }
 
     #[test]

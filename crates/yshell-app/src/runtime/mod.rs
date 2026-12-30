@@ -183,7 +183,7 @@ use yshell_core::SessionCommand;
 use yshell_core::SessionEvent;
 use yshell_secret::{Keychain, OsKeychain};
 use yshell_sftp::{FsEntry, RemoteEditSession, TransferQueue};
-use yshell_ssh::{HostKeyPolicy, KnownHosts};
+use yshell_ssh::{HostKeyPolicy, KnownHostId, KnownHosts};
 use yshell_terminal::SearchMatch;
 use yshell_terminal::TerminalSnapshot;
 
@@ -967,7 +967,7 @@ pub struct AppRuntime {
     pub(crate) hosts_add_text: String,
     pub(crate) hosts_add_error_text: String,
     /// 编辑目标（原 `host:port`；Add 提交后删除旧条目）。
-    pub(crate) hosts_add_edit_target: Option<String>,
+    pub(crate) hosts_add_edit_target: Option<KnownHostId>,
     /// Known Hosts：Import / Export 子窗（`host_keys_import_visible` 复用为 Import 窗）。
     pub(crate) hosts_import_path_text: String,
     pub(crate) hosts_export_visible: bool,

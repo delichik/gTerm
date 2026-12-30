@@ -14,6 +14,26 @@ pub struct HostKeyFingerprint {
     pub fingerprint: String,
 }
 
+/// Identity of one saved host key: a host/port can keep independent keys for
+/// every negotiated algorithm (OpenSSH `known_hosts` behaviour).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct KnownHostId {
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+}
+
+impl KnownHostId {
+    #[must_use]
+    pub fn new(host: &str, port: u16, algorithm: &str) -> Self {
+        Self {
+            host: host.to_owned(),
+            port,
+            algorithm: algorithm.to_owned(),
+        }
+    }
+}
+
 impl HostKeyFingerprint {
     /// Trust match: algorithm equal, and fingerprints equal or legacy-equivalent.
     ///
@@ -106,7 +126,7 @@ pub enum HostKeyDecision {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KnownHosts {
-    entries: BTreeMap<String, HostKeyFingerprint>,
+    entries: BTreeMap<KnownHostId, HostKeyFingerprint>,
 }
 
 impl KnownHosts {
@@ -114,27 +134,48 @@ impl KnownHosts {
         Self::default()
     }
 
-    pub fn get(&self, host: &str, port: u16) -> Option<&HostKeyFingerprint> {
-        self.entries.get(&known_host_key(host, port))
+    pub fn get(&self, host: &str, port: u16, algorithm: &str) -> Option<&HostKeyFingerprint> {
+        self.entries.get(&KnownHostId::new(host, port, algorithm))
+    }
+
+    /// Whether any host-key algorithm is saved for this `host:port`.
+    pub fn has_host(&self, host: &str, port: u16) -> bool {
+        self.entries
+            .keys()
+            .any(|id| id.host == host && id.port == port)
     }
 
     pub fn pin(&mut self, host: &str, port: u16, fingerprint: HostKeyFingerprint) {
-        self.entries.insert(known_host_key(host, port), fingerprint);
+        let id = KnownHostId::new(host, port, &fingerprint.algorithm);
+        self.entries.insert(id, fingerprint);
     }
 
     pub fn replace(&mut self, host: &str, port: u16, fingerprint: HostKeyFingerprint) {
+        // A replacement only replaces the entry for the presented algorithm;
+        // keys saved for other algorithms for the same host:port stay intact.
         self.pin(host, port, fingerprint);
     }
 
-    pub fn remove(&mut self, host: &str, port: u16) -> Option<HostKeyFingerprint> {
-        self.entries.remove(&known_host_key(host, port))
+    pub fn remove(&mut self, host: &str, port: u16, algorithm: &str) -> Option<HostKeyFingerprint> {
+        self.entries
+            .remove(&KnownHostId::new(host, port, algorithm))
     }
 
-    pub fn snapshot(&self) -> BTreeMap<String, HostKeyFingerprint> {
+    /// Remove every algorithm saved for one `host:port` endpoint. This matches
+    /// the Known Hosts manager's documented "remove the selected host:port
+    /// group" action; algorithm-specific removal is available via [`remove`].
+    pub fn remove_host(&mut self, host: &str, port: u16) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|id, _| id.host != host || id.port != port);
+        before - self.entries.len()
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<KnownHostId, HostKeyFingerprint> {
         self.entries.clone()
     }
 
-    pub fn from_snapshot(entries: BTreeMap<String, HostKeyFingerprint>) -> Self {
+    pub fn from_snapshot(entries: BTreeMap<KnownHostId, HostKeyFingerprint>) -> Self {
         Self { entries }
     }
 
@@ -161,21 +202,20 @@ impl KnownHosts {
             return Ok(HostKeyDecision::Trusted);
         }
 
-        match self.get(host, port) {
+        match self.get(host, port, &presented.algorithm) {
             Some(expected) if expected.matches(&presented) => Ok(HostKeyDecision::Trusted),
             Some(expected) => Ok(HostKeyDecision::Rejected {
                 expected: expected.clone(),
             }),
             None => Err(SshError::new(
                 SshErrorKind::HostKeyRejected,
-                format!("no known host key for {host}:{port}"),
+                format!(
+                    "no known host key for {host}:{port} using {}",
+                    presented.algorithm
+                ),
             )),
         }
     }
-}
-
-fn known_host_key(host: &str, port: u16) -> String {
-    format!("{host}:{port}")
 }
 
 #[cfg(test)]
@@ -205,7 +245,7 @@ mod tests {
         assert_eq!(error.kind, SshErrorKind::HostKeyRejected);
         assert!(error.message.contains("no known host key"));
         assert_eq!(
-            known_hosts.get("first.example.test", 22),
+            known_hosts.get("first.example.test", 22, "ssh-ed25519"),
             None,
             "verification must not silently pin the presented key"
         );
@@ -267,7 +307,10 @@ mod tests {
                 .expect("accept-any is the explicit testing policy"),
             HostKeyDecision::Trusted
         );
-        assert_eq!(known_hosts.get("test.example.test", 22), None);
+        assert_eq!(
+            known_hosts.get("test.example.test", 22, "ssh-ed25519"),
+            None
+        );
     }
 
     #[test]
@@ -313,5 +356,86 @@ mod tests {
         assert_eq!(normalize_host_key_fingerprint("abc123"), "abc123");
         assert!(!fingerprint("ssh-ed25519", "aabbccdd")
             .matches(&fingerprint("ssh-ed25519", "SHA256:nope")));
+    }
+
+    #[test]
+    fn algorithms_for_the_same_host_are_independent_entries() {
+        let mut known_hosts = KnownHosts::new();
+        let ed25519 = fingerprint("ssh-ed25519", "SHA256:ed25519");
+        let ecdsa = fingerprint("ecdsa-sha2-nistp256", "SHA256:ecdsa");
+        known_hosts.pin("multi.example.test", 22, ed25519.clone());
+        known_hosts.pin("multi.example.test", 22, ecdsa.clone());
+
+        assert_eq!(known_hosts.snapshot().len(), 2);
+        assert_eq!(
+            known_hosts.get("multi.example.test", 22, "ssh-ed25519"),
+            Some(&ed25519)
+        );
+        assert_eq!(
+            known_hosts.get("multi.example.test", 22, "ecdsa-sha2-nistp256"),
+            Some(&ecdsa)
+        );
+        assert_eq!(
+            known_hosts
+                .verify(
+                    "multi.example.test",
+                    22,
+                    ecdsa.clone(),
+                    &HostKeyPolicy::Strict
+                )
+                .expect("ecdsa key verifies"),
+            HostKeyDecision::Trusted
+        );
+
+        // A new algorithm is an unknown key, not a changed key: it must ask
+        // for first trust without replacing the keys already saved.
+        let rsa = fingerprint("ssh-rsa", "SHA256:rsa");
+        assert_eq!(
+            known_hosts.get("multi.example.test", 22, &rsa.algorithm),
+            None
+        );
+        known_hosts.pin("multi.example.test", 22, rsa.clone());
+        assert_eq!(
+            known_hosts.get("multi.example.test", 22, "ssh-ed25519"),
+            Some(&ed25519)
+        );
+        assert_eq!(
+            known_hosts.get("multi.example.test", 22, "ssh-rsa"),
+            Some(&rsa)
+        );
+
+        // Replacing one algorithm leaves the others in place.
+        let ed25519_new = fingerprint("ssh-ed25519", "SHA256:ed25519-new");
+        known_hosts.replace("multi.example.test", 22, ed25519_new.clone());
+        assert_eq!(
+            known_hosts.get("multi.example.test", 22, "ssh-ed25519"),
+            Some(&ed25519_new)
+        );
+        assert_eq!(
+            known_hosts.get("multi.example.test", 22, "ecdsa-sha2-nistp256"),
+            Some(&ecdsa)
+        );
+        assert_eq!(
+            known_hosts.get("multi.example.test", 22, "ssh-rsa"),
+            Some(&rsa)
+        );
+
+        // Removing one algorithm also leaves the other algorithms intact.
+        assert_eq!(
+            known_hosts.remove("multi.example.test", 22, "ecdsa-sha2-nistp256"),
+            Some(ecdsa)
+        );
+        assert_eq!(
+            known_hosts.get("multi.example.test", 22, "ssh-ed25519"),
+            Some(&ed25519_new)
+        );
+        assert_eq!(
+            known_hosts.get("multi.example.test", 22, "ssh-rsa"),
+            Some(&rsa)
+        );
+
+        // Removing the whole endpoint drops every saved algorithm for it.
+        assert_eq!(known_hosts.remove_host("multi.example.test", 22), 2);
+        assert!(known_hosts.snapshot().is_empty());
     }
 }

@@ -1186,7 +1186,10 @@ fn verify_host_key(session: &Session, config: &SshConnectionConfig) -> SftpResul
     ) {
         return Ok(());
     }
-    match config.known_hosts.get(&config.host, config.port) {
+    match config
+        .known_hosts
+        .get(&config.host, config.port, &presented.algorithm)
+    {
         Some(expected) if expected.matches(&presented) => Ok(()),
         Some(expected) => Err(SftpError::new(
             SftpErrorKind::PermissionDenied,

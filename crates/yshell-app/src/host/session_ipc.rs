@@ -22,8 +22,9 @@ use yshell_ssh::{
     with_connection_stage_hook, AuthMethod, AuthMethods, AuthProblemKind, ChannelKind,
     ForwardingKind, HostKeyFingerprint, HostKeyPolicy, HostKeyProblem,
     KeyboardInteractiveChallenge, KeyboardInteractivePrompter, KeyboardInteractiveResponse,
-    KnownHosts, Prompt, ProxyConfig, PtyConfig, PtySize, ShellSession, SshConnectionConfig,
-    SshError, SshErrorKind, SshTransport, TunnelConfig, TunnelManager, TunnelStatus,
+    KnownHostId, KnownHosts, Prompt, ProxyConfig, PtyConfig, PtySize, ShellSession,
+    SshConnectionConfig, SshError, SshErrorKind, SshTransport, TunnelConfig, TunnelManager,
+    TunnelStatus,
 };
 
 use crate::error::{AppError, AppResult};
@@ -318,7 +319,8 @@ pub enum WireHostKeyPolicy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireKnownHost {
-    pub key: String,
+    pub host: String,
+    pub port: u16,
     pub algorithm: String,
     pub fingerprint: String,
 }
@@ -393,8 +395,9 @@ impl From<&SshConnectionConfig> for WireSshConfig {
                 .known_hosts
                 .snapshot()
                 .into_iter()
-                .map(|(key, fp)| WireKnownHost {
-                    key,
+                .map(|(id, fp)| WireKnownHost {
+                    host: id.host,
+                    port: id.port,
                     algorithm: fp.algorithm,
                     fingerprint: fp.fingerprint,
                 })
@@ -524,7 +527,7 @@ impl WireSshConfig {
         let mut entries = BTreeMap::new();
         for entry in self.known_hosts {
             entries.insert(
-                entry.key,
+                KnownHostId::new(&entry.host, entry.port, &entry.algorithm),
                 HostKeyFingerprint {
                     algorithm: entry.algorithm,
                     fingerprint: entry.fingerprint,

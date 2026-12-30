@@ -2755,7 +2755,11 @@ fn verify_native_host_key(session: &Session, attempt: &mut RealConnectionAttempt
         server = %server,
         algorithm = %presented.algorithm,
         fingerprint = %presented.fingerprint,
-        known = attempt.plan.known_hosts.get(&attempt.plan.host, attempt.plan.port).is_some(),
+        known = attempt
+            .plan
+            .known_hosts
+            .get(&attempt.plan.host, attempt.plan.port, &presented.algorithm)
+            .is_some(),
         policy = attempt.plan.host_key_policy.label(),
         elapsed_ms = attempt.started_at.elapsed().as_millis(),
         "ssh host key presented"
@@ -2835,7 +2839,7 @@ fn native_host_key_problem(
     port: u16,
     presented: &crate::host_key::HostKeyFingerprint,
 ) -> Option<crate::error::HostKeyProblem> {
-    match known_hosts.get(host, port) {
+    match known_hosts.get(host, port, &presented.algorithm) {
         Some(expected) if expected.matches(presented) => None,
         Some(expected) => Some(crate::error::HostKeyProblem::Changed {
             host: host.to_owned(),
@@ -3193,6 +3197,36 @@ mod tests {
         assert_eq!(
             native_host_key_problem(&known_hosts, "legacy.example.test", 22, &presented),
             None
+        );
+    }
+
+    #[test]
+    fn known_host_key_problem_treats_another_algorithm_as_unknown_not_changed() {
+        let ed25519 = crate::host_key::HostKeyFingerprint {
+            algorithm: "ssh-ed25519".to_owned(),
+            fingerprint: "SHA256:ed25519".to_owned(),
+        };
+        let ecdsa = crate::host_key::HostKeyFingerprint {
+            algorithm: "ecdsa-sha2-nistp256".to_owned(),
+            fingerprint: "SHA256:ecdsa".to_owned(),
+        };
+        let mut known_hosts = crate::host_key::KnownHosts::new();
+        known_hosts.pin("switch.example.test", 22, ed25519);
+
+        assert_eq!(
+            native_host_key_problem(&known_hosts, "switch.example.test", 22, &ecdsa),
+            Some(crate::error::HostKeyProblem::Unknown {
+                host: "switch.example.test".to_owned(),
+                port: 22,
+                presented: ecdsa,
+            })
+        );
+        assert_eq!(
+            known_hosts.get("switch.example.test", 22, "ssh-ed25519"),
+            Some(&crate::host_key::HostKeyFingerprint {
+                algorithm: "ssh-ed25519".to_owned(),
+                fingerprint: "SHA256:ed25519".to_owned(),
+            })
         );
     }
 

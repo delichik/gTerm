@@ -21,7 +21,7 @@ use crate::schema::{
 };
 use crate::sessions::SessionTreeStore;
 use serde::{Deserialize, Serialize};
-use yshell_ssh::{normalize_host_key_fingerprint, HostKeyFingerprint, KnownHosts};
+use yshell_ssh::{normalize_host_key_fingerprint, HostKeyFingerprint, KnownHostId, KnownHosts};
 
 const CONFIG_FILE_NAME: &str = "config.toml";
 const KNOWN_HOSTS_FILE_NAME: &str = "known_hosts.toml";
@@ -531,45 +531,70 @@ impl From<toml::ser::Error> for ConfigStoreError {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct KnownHostsDocument {
     #[serde(default)]
-    entries: BTreeMap<String, KnownHostFingerprintRecord>,
+    entries: BTreeMap<String, KnownHostAlgorithms>,
+}
+
+/// `known_hosts.toml` value for one `host:port` endpoint.
+///
+/// New files store `algorithm = "SHA256:…"` rows so every host-key algorithm
+/// keeps its own pin. Older files stored a single
+/// `{ algorithm = "…", fingerprint = "…" }` record; that shape is still read
+/// and migrated on the next save.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum KnownHostAlgorithms {
+    Legacy(KnownHostFingerprintRecord),
+    ByAlgorithm(BTreeMap<String, String>),
 }
 
 impl KnownHostsDocument {
     fn from_known_hosts(known_hosts: &KnownHosts) -> Self {
+        let mut grouped: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (id, value) in known_hosts.snapshot() {
+            let endpoint = format!("{}:{}", id.host, id.port);
+            grouped
+                .entry(endpoint)
+                .or_default()
+                .insert(id.algorithm, value.fingerprint);
+        }
         Self {
-            entries: known_hosts
-                .snapshot()
+            entries: grouped
                 .into_iter()
-                .map(|(key, value)| {
-                    (
-                        key,
-                        KnownHostFingerprintRecord {
-                            algorithm: value.algorithm,
-                            fingerprint: value.fingerprint,
-                        },
-                    )
+                .map(|(endpoint, algorithms)| {
+                    (endpoint, KnownHostAlgorithms::ByAlgorithm(algorithms))
                 })
                 .collect(),
         }
     }
 
     fn into_known_hosts(self) -> KnownHosts {
-        KnownHosts::from_snapshot(
-            self.entries
-                .into_iter()
-                .map(|(key, value)| {
-                    (
-                        key,
-                        HostKeyFingerprint {
-                            algorithm: value.algorithm,
-                            // Legacy pins stored raw key-blob hex; migrate to OpenSSH SHA256 on read
-                            // so Known Hosts UI and trust compare see the modern form.
-                            fingerprint: normalize_host_key_fingerprint(&value.fingerprint),
-                        },
-                    )
-                })
-                .collect(),
-        )
+        let mut entries = BTreeMap::new();
+        for (endpoint, records) in self.entries {
+            let Some((host, port_text)) = endpoint.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(port) = port_text.parse::<u16>() else {
+                continue;
+            };
+            let rows: Vec<(String, String)> = match records {
+                KnownHostAlgorithms::Legacy(record) => {
+                    vec![(record.algorithm, record.fingerprint)]
+                }
+                KnownHostAlgorithms::ByAlgorithm(algorithms) => algorithms.into_iter().collect(),
+            };
+            for (algorithm, fingerprint) in rows {
+                entries.insert(
+                    KnownHostId::new(host, port, &algorithm),
+                    HostKeyFingerprint {
+                        algorithm,
+                        // Legacy pins stored raw key-blob hex; migrate to OpenSSH SHA256 on read
+                        // so Known Hosts UI and trust compare see the modern form.
+                        fingerprint: normalize_host_key_fingerprint(&fingerprint),
+                    },
+                );
+            }
+        }
+        KnownHosts::from_snapshot(entries)
     }
 }
 
@@ -652,6 +677,14 @@ target = "not a host"
                 fingerprint: "SHA256:abc123".to_owned(),
             },
         );
+        known_hosts.pin(
+            "example.test",
+            22,
+            HostKeyFingerprint {
+                algorithm: "ecdsa-sha2-nistp256".to_owned(),
+                fingerprint: "SHA256:def456".to_owned(),
+            },
+        );
 
         store
             .save_known_hosts(&known_hosts)
@@ -659,6 +692,70 @@ target = "not a host"
         let loaded = store.load_known_hosts().expect("load known_hosts");
 
         assert_eq!(loaded, known_hosts);
+        assert_eq!(loaded.snapshot().len(), 2);
+        assert_eq!(
+            loaded
+                .get("example.test", 22, "ssh-ed25519")
+                .expect("ed25519 entry")
+                .fingerprint,
+            "SHA256:abc123"
+        );
+        assert_eq!(
+            loaded
+                .get("example.test", 22, "ecdsa-sha2-nistp256")
+                .expect("ecdsa entry")
+                .fingerprint,
+            "SHA256:def456"
+        );
+    }
+
+    #[test]
+    fn loads_legacy_single_record_and_resaves_as_per_algorithm_rows() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::new(temp.path());
+        fs::create_dir_all(temp.path()).expect("mkdir");
+        fs::write(
+            store.known_hosts_file(),
+            r#"
+[entries."legacy.example.test:22"]
+algorithm = "ssh-ed25519"
+fingerprint = "SHA256:legacy"
+"#,
+        )
+        .expect("write legacy known_hosts");
+
+        let mut loaded = store.load_known_hosts().expect("load legacy known_hosts");
+        assert_eq!(
+            loaded
+                .get("legacy.example.test", 22, "ssh-ed25519")
+                .expect("legacy entry"),
+            &HostKeyFingerprint {
+                algorithm: "ssh-ed25519".to_owned(),
+                fingerprint: "SHA256:legacy".to_owned(),
+            }
+        );
+        loaded.pin(
+            "legacy.example.test",
+            22,
+            HostKeyFingerprint {
+                algorithm: "ecdsa-sha2-nistp256".to_owned(),
+                fingerprint: "SHA256:new-algorithm".to_owned(),
+            },
+        );
+        store
+            .save_known_hosts(&loaded)
+            .expect("save migrated known_hosts");
+        let saved = fs::read_to_string(store.known_hosts_file()).expect("read saved file");
+        assert!(
+            saved.contains("ssh-ed25519 = \"SHA256:legacy\""),
+            "legacy entry should be rewritten as an algorithm row: {saved}"
+        );
+        assert!(
+            saved.contains("ecdsa-sha2-nistp256 = \"SHA256:new-algorithm\""),
+            "new algorithm should share the same host:port table: {saved}"
+        );
+        let reloaded = store.load_known_hosts().expect("reload migrated file");
+        assert_eq!(reloaded, loaded);
     }
 
     #[test]
@@ -682,7 +779,9 @@ target = "not a host"
             .expect("save known_hosts");
 
         let loaded = store.load_known_hosts().expect("load known_hosts");
-        let entry = loaded.get("legacy.example.test", 22).expect("legacy entry");
+        let entry = loaded
+            .get("legacy.example.test", 22, "ssh-ed25519")
+            .expect("legacy entry");
         assert_eq!(
             entry.fingerprint,
             openssh_sha256_fingerprint(key_blob),
