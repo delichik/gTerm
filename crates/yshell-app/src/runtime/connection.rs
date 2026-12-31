@@ -1427,8 +1427,14 @@ impl AppRuntime {
                 // 会话已关闭：只清账，不再触碰状态。
                 continue;
             };
+            let timeout_reason = self
+                .sessions
+                .get(&session_key)
+                .map(|runtime| runtime.connection_error.clone())
+                .unwrap_or_default();
             let _ = self.mark_session_failed_after_connect(&session_key);
-            let _ = self.fallback_terminal_tab_after_failed_attempt(&session_key, None);
+            let _ = self
+                .fallback_terminal_tab_after_failed_attempt(&session_key, Some(&timeout_reason));
             last_target = target;
         }
         if !last_target.is_empty() {

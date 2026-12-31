@@ -241,6 +241,12 @@ fn real_ssh_marks_failed_when_non_ssh_target_rejects_handshake() {
         !fallback_text.contains("Connection established."),
         "{fallback_text}"
     );
+    // First-connect failure still explains why the tab fell back to a local
+    // shell; it must never silently drop the reason.
+    assert!(
+        fallback_text.contains("CONNECTION FAILED"),
+        "{fallback_text}"
+    );
     assert!(!fallback_text.contains("Ctrl+Alt+]"), "{fallback_text}");
 }
 

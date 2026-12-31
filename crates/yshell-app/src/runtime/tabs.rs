@@ -2742,13 +2742,34 @@ impl AppRuntime {
         runtime.terminal_grid.resize(size.columns, size.rows);
         self.configure_runtime_terminal_limits(&mut runtime);
         runtime.restore_terminal_screen(screen);
+        let reason_text = reason.map(str::trim).filter(|reason| !reason.is_empty());
+        // The carried screen may have been snapshotted with the cursor away
+        // from its last visible line (for example an SFTP hidden grid). Put the
+        // cursor at the end of the existing content before writing the notice
+        // so the banner never overwrites earlier output.
+        if had_connection || reason_text.is_some() {
+            let rows = runtime.terminal_grid.rows.max(1);
+            let mut last_row = 0u16;
+            for row in 0..rows {
+                if !runtime.terminal_grid.line_text(row).trim().is_empty() {
+                    last_row = row;
+                }
+            }
+            runtime.terminal_grid.set_cursor(0, last_row);
+        }
         if had_connection {
-            let reason_text = reason
-                .map(str::trim)
-                .filter(|reason| !reason.is_empty())
-                .unwrap_or("connection closed");
+            let reason_text = reason_text.unwrap_or("connection closed");
             let banner = format!(
                 "\r\nDISCONNECTED FROM {display_name} ({target_text})\r\n{reason_text}\r\n"
+            );
+            runtime.append_terminal_notice(&banner);
+        } else if let Some(reason_text) = reason_text {
+            // A first attempt that never connected still owes the user the
+            // failure reason: the tab falls back to a local shell, so without
+            // this line the terminal only shows "Connecting to ..." and then
+            // a bare prompt with no explanation.
+            let banner = format!(
+                "\r\nCONNECTION FAILED {display_name} ({target_text})\r\n{reason_text}\r\n"
             );
             runtime.append_terminal_notice(&banner);
         }
