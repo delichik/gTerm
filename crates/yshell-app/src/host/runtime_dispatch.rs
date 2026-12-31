@@ -619,6 +619,9 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
         "select_session_editor_appearance" => {
             Ok(projection_json(&runtime.select_session_editor_appearance()))
         }
+        "select_session_editor_connection" => {
+            Ok(projection_json(&runtime.select_session_editor_connection()))
+        }
         "select_session_editor_general" => {
             Ok(projection_json(&runtime.select_session_editor_general()))
         }
@@ -672,6 +675,10 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
         }
         "set_editor_auth_method_password" => {
             Ok(projection_json(&runtime.set_editor_auth_method_password()))
+        }
+        "set_editor_inherit_connection" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.set_editor_inherit_connection(a0)))
         }
         "set_editor_proxy_mode_none" => Ok(projection_json(&runtime.set_editor_proxy_mode_none())),
         "set_editor_tunnel_kind_dynamic" => {
@@ -1379,6 +1386,13 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             let a0 = arg_str(&args, 0)?;
             runtime
                 .open_folder_editor(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "open_folder_defaults_editor" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .open_folder_defaults_editor(&a0)
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }

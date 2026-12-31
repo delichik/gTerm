@@ -676,6 +676,13 @@ pub(crate) fn collect_folder_secret_refs(
     if let Some(auth) = &folder.auth {
         collect_auth_secret_refs(auth, refs);
     }
+    if let Some(auth) = folder
+        .ssh_authentication
+        .as_ref()
+        .and_then(|page| page.auth.as_ref())
+    {
+        collect_auth_secret_refs(auth, refs);
+    }
     for session in &folder.sessions {
         if let Some(auth) = &session.auth {
             collect_auth_secret_refs(auth, refs);

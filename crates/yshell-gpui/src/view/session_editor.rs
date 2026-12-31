@@ -395,6 +395,11 @@ fn editor_tr(en: &'static str) -> &'static str {
         "Unknown error" => "未知错误",
         "Saving and connecting…" => "正在保存并连接…",
         "Save and Connect" => "保存并连接",
+        "SSH Defaults" => "SSH 默认值",
+        "Telnet Defaults" => "Telnet 默认值",
+        "Serial Defaults" => "串口默认值",
+        "Connection" => "连接",
+        "Host, port and connection options." => "主机、端口与连接选项。",
         "Test Connection" => "测试连接",
         "Value" => "值",
         "Folder defaults" => "文件夹默认值",
@@ -953,10 +958,12 @@ pub struct SessionEditorView {
 
     // ---- Inherit (`editor_inherit_*` / `editor_parent_*`) ----------------
     pub inherit_auth: bool,
+    pub inherit_connection: bool,
     pub inherit_login_script: bool,
     pub inherit_proxy: bool,
     pub inherit_tunnels: bool,
     pub inherit_terminal_style: bool,
+    pub folder_defaults_active: bool,
     pub inherit_sources: Vec<EditorInheritSource>,
     pub parent_auth_summary_text: String,
     pub parent_proxy_summary_text: String,
@@ -1121,10 +1128,12 @@ impl SessionEditorView {
             proxy_option_labels: projection.editor_proxy_option_labels.clone(),
             proxy_option_index: projection.editor_proxy_option_index,
             inherit_auth: projection.editor_inherit_auth,
+            inherit_connection: projection.editor_inherit_connection,
             inherit_login_script: projection.editor_inherit_login_script,
             inherit_proxy: projection.editor_inherit_proxy,
             inherit_tunnels: projection.editor_inherit_tunnels,
             inherit_terminal_style: projection.editor_inherit_terminal_style,
+            folder_defaults_active: projection.editor_folder_defaults_active,
             inherit_sources: projection
                 .editor_inherit_sources
                 .iter()
@@ -1223,19 +1232,43 @@ impl SessionEditorView {
         self.session_type_text.trim().eq_ignore_ascii_case("local")
     }
 
-    /// SSH-only sections (Authentication / Login Script / Proxy / Tunnels) are
-    /// hidden for Telnet, serial and LOCAL sessions; General and Appearance stay.
+    /// Section visibility per session type and mode:
+    /// * normal: Local -> General + Appearance; Telnet / Serial -> General +
+    ///   Connection + Appearance; SSH -> every section.
+    /// * folder defaults: General and Appearance are hidden; SSH -> Connection
+    ///   + Authentication + Login Script + Proxy + Tunnels; Telnet / Serial ->
+    ///   Connection only.
     pub fn section_visible(&self, section: EditorSection) -> bool {
-        self.is_ssh() || matches!(section, EditorSection::General | EditorSection::Appearance)
+        if self.folder_defaults_active {
+            return match section {
+                EditorSection::Connection => true,
+                EditorSection::Authentication
+                | EditorSection::LoginScript
+                | EditorSection::Proxy
+                | EditorSection::Tunnels => self.is_ssh(),
+                EditorSection::General | EditorSection::Appearance => false,
+            };
+        }
+        match section {
+            EditorSection::General | EditorSection::Appearance => true,
+            EditorSection::Connection => !self.is_local(),
+            EditorSection::Authentication
+            | EditorSection::LoginScript
+            | EditorSection::Proxy
+            | EditorSection::Tunnels => self.is_ssh(),
+        }
     }
 
     /// Active Host editor section (`editor_section_text`). Unknown / empty
-    /// text and SSH-only sections on a Telnet / serial draft fall back to
-    /// General so the modal always renders a visible section.
+    /// text and hidden sections fall back to Connection in folder-defaults
+    /// mode and to General in the normal editor so the modal always renders a
+    /// visible section.
     pub fn section(&self) -> EditorSection {
         let section = EditorSection::from_text(&self.section_text);
         if self.section_visible(section) {
             section
+        } else if self.folder_defaults_active {
+            EditorSection::Connection
         } else {
             EditorSection::General
         }
@@ -1360,6 +1393,7 @@ impl SessionEditorView {
             EditorInheritScope::Proxy => self.inherit_proxy,
             EditorInheritScope::Tunnels => self.inherit_tunnels,
             EditorInheritScope::TerminalStyle => self.inherit_terminal_style,
+            EditorInheritScope::Connection => self.inherit_connection,
         }
     }
 
@@ -1385,6 +1419,10 @@ impl SessionEditorView {
             EditorInheritScope::Proxy => self.parent_proxy_summary_text.trim(),
             EditorInheritScope::Tunnels => "",
             EditorInheritScope::TerminalStyle => self.parent_terminal_style_text.trim(),
+            // The Host folds the resolved parent connection values directly
+            // into the projected connection fields; there is no separate
+            // parent-summary text on the wire.
+            EditorInheritScope::Connection => "",
         }
     }
 
@@ -1439,6 +1477,9 @@ impl SessionEditorView {
                 } else {
                     editor_fmt("Using parent style: {0}", &[parent])
                 }
+            }
+            EditorInheritScope::Connection => {
+                editor_tr("Connection fields follow the parent while inheriting.").to_owned()
             }
         }
     }
@@ -1511,7 +1552,15 @@ impl SessionEditorView {
 
     /// Card title driven by `editor_target_editing`.
     pub fn title(&self) -> &'static str {
-        if self.target_editing {
+        if self.folder_defaults_active {
+            if self.is_serial() {
+                "Serial Defaults"
+            } else if self.is_telnet() {
+                "Telnet Defaults"
+            } else {
+                "SSH Defaults"
+            }
+        } else if self.target_editing {
             "Edit Session"
         } else {
             "New Session"
@@ -1673,11 +1722,13 @@ impl EditorAuthMethod {
 pub const KEY_COLOR_SCHEME: &str = "appearance.color_scheme";
 pub const KEY_FONT_FAMILY: &str = "appearance.font_family";
 
-/// The six historical sections of the Session Editor, in navigation order.
+/// The seven sections of the Session Editor, in navigation order. Which ones
+/// are visible depends on the session type and folder-defaults mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EditorSection {
     #[default]
     General,
+    Connection,
     Authentication,
     LoginScript,
     Proxy,
@@ -1686,8 +1737,9 @@ pub enum EditorSection {
 }
 
 impl EditorSection {
-    pub const ALL: [EditorSection; 6] = [
+    pub const ALL: [EditorSection; 7] = [
         EditorSection::General,
+        EditorSection::Connection,
         EditorSection::Authentication,
         EditorSection::LoginScript,
         EditorSection::Proxy,
@@ -1699,6 +1751,7 @@ impl EditorSection {
     /// of the Appearance section; unknown ids fall back to General.
     pub fn from_text(text: &str) -> Self {
         match text.trim().to_ascii_lowercase().as_str() {
+            "connection" => Self::Connection,
             "authentication" => Self::Authentication,
             "login-script" | "login_script" | "loginscript" => Self::LoginScript,
             "proxy" => Self::Proxy,
@@ -1712,6 +1765,7 @@ impl EditorSection {
     pub fn id(self) -> &'static str {
         match self {
             Self::General => "general",
+            Self::Connection => "connection",
             Self::Authentication => "authentication",
             Self::LoginScript => "login-script",
             Self::Proxy => "proxy",
@@ -1724,6 +1778,7 @@ impl EditorSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Connection => "Connection",
             Self::Authentication => "Authentication",
             Self::LoginScript => "Login Script",
             Self::Proxy => "Proxy",
@@ -1736,7 +1791,8 @@ impl EditorSection {
     /// the Settings dialog's content header).
     pub fn description(self) -> &'static str {
         match self {
-            Self::General => "Name, protocol and connection.",
+            Self::General => "Name, type and folder.",
+            Self::Connection => "Host, port and connection options.",
             Self::Authentication => "Login credentials and keys.",
             Self::LoginScript => "Steps sent after connecting.",
             Self::Proxy => "Proxy for this session.",
@@ -1749,6 +1805,7 @@ impl EditorSection {
     pub fn icon(self) -> &'static str {
         match self {
             Self::General => "settings",
+            Self::Connection => "link",
             Self::Authentication => "shield",
             Self::LoginScript => "code",
             Self::Proxy => "globe",
@@ -1761,6 +1818,7 @@ impl EditorSection {
     pub fn select_action(self) -> ShellAction {
         let method = match self {
             Self::General => "select_session_editor_general",
+            Self::Connection => "select_session_editor_connection",
             Self::Authentication => "select_session_editor_authentication",
             Self::LoginScript => "select_session_editor_login_script",
             Self::Proxy => "select_session_editor_proxy",
@@ -1819,16 +1877,18 @@ pub enum EditorInheritScope {
     Proxy,
     Tunnels,
     TerminalStyle,
+    Connection,
 }
 
 impl EditorInheritScope {
     #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [EditorInheritScope; 5] = [
+    pub const ALL: [EditorInheritScope; 6] = [
         EditorInheritScope::Authentication,
         EditorInheritScope::LoginScript,
         EditorInheritScope::Proxy,
         EditorInheritScope::Tunnels,
         EditorInheritScope::TerminalStyle,
+        EditorInheritScope::Connection,
     ];
 
     /// Index into `editor_inherit_sources`.
@@ -1839,6 +1899,7 @@ impl EditorInheritScope {
             Self::Proxy => 2,
             Self::Tunnels => 3,
             Self::TerminalStyle => 4,
+            Self::Connection => 5,
         }
     }
 
@@ -1850,6 +1911,7 @@ impl EditorInheritScope {
             Self::Proxy => "proxy",
             Self::Tunnels => "tunnels",
             Self::TerminalStyle => "terminal-style",
+            Self::Connection => "connection",
         }
     }
 
@@ -1861,6 +1923,7 @@ impl EditorInheritScope {
             Self::Proxy => "set_editor_inherit_proxy",
             Self::Tunnels => "set_editor_inherit_tunnels",
             Self::TerminalStyle => "set_editor_inherit_terminal_style",
+            Self::Connection => "set_editor_inherit_connection",
         };
         editor_bool_action(method, inherit)
     }
@@ -2121,19 +2184,19 @@ impl EditorTunnelField {
 pub enum EditorChoiceControl {
     /// Session type picker (General, new drafts only).
     SessionType,
-    /// Telnet local echo (General, Telnet only).
+    /// Telnet local echo (Connection, Telnet only).
     TelnetLocalEcho,
-    /// Serial data bits (General, serial only).
+    /// Serial data bits (Connection, serial only).
     SerialDataBits,
-    /// Serial parity (General, serial only; transport-supported None/Odd/Even).
+    /// Serial parity (Connection, serial only; transport-supported None/Odd/Even).
     SerialParity,
-    /// Serial stop bits (General, serial only).
+    /// Serial stop bits (Connection, serial only).
     SerialStopBits,
-    /// Serial flow control (General, serial only).
+    /// Serial flow control (Connection, serial only).
     SerialFlowControl,
-    /// Serial newline for Enter (General, serial only).
+    /// Serial newline for Enter (Connection, serial only).
     SerialNewline,
-    /// Serial newline appended to HEX sends (General, serial only).
+    /// Serial newline appended to HEX sends (Connection, serial only).
     SerialHexNewline,
 }
 
@@ -2144,13 +2207,23 @@ impl EditorChoiceControl {
     pub fn is_visible(self, view: &SessionEditorView) -> bool {
         match self {
             Self::SessionType => !view.session_type_locked && !view.session_type_options.is_empty(),
-            Self::TelnetLocalEcho => view.is_telnet(),
+            Self::TelnetLocalEcho => {
+                view.section() == EditorSection::Connection
+                    && view.section_visible(EditorSection::Connection)
+                    && view.is_telnet()
+                    && !view.inherit_connection
+            }
             Self::SerialDataBits
             | Self::SerialParity
             | Self::SerialStopBits
             | Self::SerialFlowControl
             | Self::SerialNewline
-            | Self::SerialHexNewline => view.is_serial(),
+            | Self::SerialHexNewline => {
+                view.section() == EditorSection::Connection
+                    && view.section_visible(EditorSection::Connection)
+                    && view.is_serial()
+                    && !view.inherit_connection
+            }
         }
     }
 }
@@ -2169,10 +2242,14 @@ pub enum EditorToggleControl {
 }
 
 impl EditorToggleControl {
-    /// Serial switches only exist on the serial General page.
+    /// Serial switches only exist on the serial Connection page and are
+    /// read-only (no keyboard focus) while the page inherits.
     #[must_use]
     pub fn is_visible(self, view: &SessionEditorView) -> bool {
-        view.is_serial()
+        view.section() == EditorSection::Connection
+            && view.section_visible(EditorSection::Connection)
+            && view.is_serial()
+            && !view.inherit_connection
     }
 }
 
@@ -2320,52 +2397,59 @@ pub fn editor_focusables(view: &SessionEditorView) -> Vec<EditorFocus> {
     }
     match view.section() {
         EditorSection::General => {
+            // General only owns the shared session rows now; connection
+            // parameters live on their own page and never join this chain.
             let mut focus = Vec::new();
             if EditorChoiceControl::SessionType.is_visible(view) {
                 focus.push(EditorFocus::Choice(EditorChoiceControl::SessionType));
             }
             focus.push(EditorFocus::Field(EditorField::Name));
-            if !view.is_local() {
-                focus.push(EditorFocus::Field(EditorField::Host));
-                if !view.is_serial() {
-                    focus.push(EditorFocus::Field(EditorField::Port));
-                }
-            }
-            if view.is_serial() {
-                focus.push(EditorFocus::SerialBaud);
-                for control in [
-                    EditorChoiceControl::SerialDataBits,
-                    EditorChoiceControl::SerialParity,
-                    EditorChoiceControl::SerialStopBits,
-                    EditorChoiceControl::SerialFlowControl,
-                    EditorChoiceControl::SerialNewline,
-                    EditorChoiceControl::SerialHexNewline,
-                ] {
-                    focus.push(EditorFocus::Choice(control));
-                }
-                for control in [
-                    EditorToggleControl::SerialLocalEcho,
-                    EditorToggleControl::SerialDtr,
-                    EditorToggleControl::SerialRts,
-                    EditorToggleControl::SerialHexDisplay,
-                ] {
-                    focus.push(EditorFocus::Toggle(control));
-                }
-            }
-            if view.is_telnet() {
-                focus.push(EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho));
-            }
-            // The encoding list is one roving focus stop placed where the
-            // picker renders: after the protocol rows, before icon / notes.
-            if !view.is_local() && !view.encoding_options.is_empty() {
-                focus.push(EditorFocus::Encoding);
-            }
             if view.icon_index == 3 {
                 focus.push(EditorFocus::IconCustom);
             }
             focus.push(EditorFocus::Notes);
             focus
         }
+        EditorSection::Connection if !view.inherit_connection => {
+            let mut focus = Vec::new();
+            if !view.is_local() {
+                focus.push(EditorFocus::Field(EditorField::Host));
+                if !view.is_serial() {
+                    focus.push(EditorFocus::Field(EditorField::Port));
+                }
+                if view.is_serial() {
+                    focus.push(EditorFocus::SerialBaud);
+                    for control in [
+                        EditorChoiceControl::SerialDataBits,
+                        EditorChoiceControl::SerialParity,
+                        EditorChoiceControl::SerialStopBits,
+                        EditorChoiceControl::SerialFlowControl,
+                        EditorChoiceControl::SerialNewline,
+                        EditorChoiceControl::SerialHexNewline,
+                    ] {
+                        focus.push(EditorFocus::Choice(control));
+                    }
+                    for control in [
+                        EditorToggleControl::SerialLocalEcho,
+                        EditorToggleControl::SerialDtr,
+                        EditorToggleControl::SerialRts,
+                        EditorToggleControl::SerialHexDisplay,
+                    ] {
+                        focus.push(EditorFocus::Toggle(control));
+                    }
+                }
+                if view.is_telnet() {
+                    focus.push(EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho));
+                }
+                // The encoding list is one roving focus stop placed where the
+                // picker renders: after the protocol rows.
+                if !view.encoding_options.is_empty() {
+                    focus.push(EditorFocus::Encoding);
+                }
+            }
+            focus
+        }
+        EditorSection::Connection => Vec::new(),
         EditorSection::Authentication => {
             let method = view.auth_method();
             let mut focus: Vec<EditorFocus> = [
@@ -2511,13 +2595,15 @@ pub fn focus_is_text(view: &SessionEditorView, focus: &EditorFocus) -> bool {
     match focus {
         EditorFocus::Field(field) => {
             field.is_visible_in(view.section(), view.auth_method())
+                && !(field.section() == EditorSection::Connection && view.inherit_connection)
                 && !(view.is_serial() && matches!(field, EditorField::Port))
                 && !(view.is_ssh() && view.login_step_dialog_visible)
                 && !(view.is_ssh() && view.tunnel_dialog_visible)
         }
         EditorFocus::SerialBaud => {
-            view.section() == EditorSection::General
+            view.section() == EditorSection::Connection
                 && view.is_serial()
+                && !view.inherit_connection
                 && !(view.is_ssh() && view.login_step_dialog_visible)
                 && !(view.is_ssh() && view.tunnel_dialog_visible)
         }
@@ -2830,6 +2916,9 @@ impl SessionEditorState {
     /// caret, replacing any selection. Returns `true` when the buffer changed.
     pub fn append_focus_text(&mut self, view: &SessionEditorView, text: &str) -> bool {
         let focus = self.focus.clone();
+        if !focus_is_text(view, &focus) {
+            return false;
+        }
         let filtered = Self::focus_filtered_input(view, &focus, text);
         if filtered.is_empty() {
             return false;
@@ -2870,6 +2959,9 @@ impl SessionEditorState {
     /// the buffer changed.
     pub fn backspace_focus_text(&mut self, view: &SessionEditorView) -> bool {
         let focus = self.focus.clone();
+        if !focus_is_text(view, &focus) {
+            return false;
+        }
         let Some(mut value) = self.focus_text(view, &focus) else {
             return false;
         };
@@ -2890,6 +2982,9 @@ impl SessionEditorState {
     /// Delete forward in the focused control (selection first).
     pub fn delete_focus_text(&mut self, view: &SessionEditorView) -> bool {
         let focus = self.focus.clone();
+        if !focus_is_text(view, &focus) {
+            return false;
+        }
         let Some(mut value) = self.focus_text(view, &focus) else {
             return false;
         };
@@ -2916,6 +3011,9 @@ impl SessionEditorState {
         extend: bool,
     ) -> bool {
         let focus = self.focus.clone();
+        if !focus_is_text(view, &focus) {
+            return false;
+        }
         let Some(value) = self.focus_text(view, &focus) else {
             return false;
         };
@@ -2933,6 +3031,9 @@ impl SessionEditorState {
     /// Select all of the focused control (Ctrl+A). Local only.
     pub fn select_all_focus_text(&mut self, view: &SessionEditorView) -> bool {
         let focus = self.focus.clone();
+        if !focus_is_text(view, &focus) {
+            return false;
+        }
         let Some(value) = self.focus_text(view, &focus) else {
             return false;
         };
@@ -2982,7 +3083,7 @@ impl SessionEditorState {
     /// text. Masked secret fields (password / passphrase) never cut/copy.
     pub fn cut_focus_selection(&mut self, view: &SessionEditorView) -> Option<String> {
         let focus = self.focus.clone();
-        if Self::focus_masked(&focus) {
+        if Self::focus_masked(&focus) || !focus_is_text(view, &focus) {
             return None;
         }
         let mut value = self.focus_text(view, &focus)?;
@@ -3357,7 +3458,7 @@ pub fn editor_key_intent(
     // encoding arrows open its dropdown, and switches / algorithm rows toggle
     // in place.
     match focus {
-        EditorFocus::Choice(_) => {
+        EditorFocus::Choice(control) if control.is_visible(view) => {
             if is_space || is_enter {
                 return EditorKeyIntent::DropdownOpen;
             }
@@ -3368,14 +3469,27 @@ pub fn editor_key_intent(
                 return EditorKeyIntent::CycleOption(1);
             }
         }
-        EditorFocus::Encoding => {
+        EditorFocus::Encoding
+            if view.section() == EditorSection::Connection
+                && !view.inherit_connection
+                && !view.encoding_options.is_empty() =>
+        {
             if is_space || is_enter || is_up || is_down || is_left || is_right {
                 return EditorKeyIntent::DropdownOpen;
             }
         }
-        EditorFocus::Toggle(_)
-        | EditorFocus::SshAlgorithmEnabled { .. }
-        | EditorFocus::SshAlgorithmAvailable { .. } => {
+        EditorFocus::Toggle(control) if control.is_visible(view) => {
+            if is_space || is_enter {
+                return EditorKeyIntent::ToggleControl;
+            }
+            if is_up {
+                return EditorKeyIntent::FocusPrev;
+            }
+            if is_down {
+                return EditorKeyIntent::FocusNext;
+            }
+        }
+        EditorFocus::SshAlgorithmEnabled { .. } | EditorFocus::SshAlgorithmAvailable { .. } => {
             if is_space || is_enter {
                 return EditorKeyIntent::ToggleControl;
             }
@@ -3412,7 +3526,10 @@ pub fn editor_key_intent(
             return EditorKeyIntent::Ignore;
         }
         EditorSection::Proxy => return EditorKeyIntent::Ignore,
-        EditorSection::General | EditorSection::Authentication | EditorSection::Appearance => {}
+        EditorSection::General
+        | EditorSection::Connection
+        | EditorSection::Authentication
+        | EditorSection::Appearance => {}
     }
     if matches!(focus, EditorFocus::ThemeChoice(_)) {
         if is_space {
@@ -3506,7 +3623,8 @@ impl EditorField {
     /// The section that renders this field.
     pub fn section(self) -> EditorSection {
         match self {
-            Self::Name | Self::Host | Self::Port => EditorSection::General,
+            Self::Name => EditorSection::General,
+            Self::Host | Self::Port => EditorSection::Connection,
             Self::Username | Self::Password | Self::Passphrase => EditorSection::Authentication,
         }
     }
@@ -4819,10 +4937,11 @@ fn editor_choice_dropdown_context(
                 && !view.inherit_terminal_style
                 && !view.appearance_has_scheme_field()
         }
-        EditorChoiceDropdownKind::SessionType
-        | EditorChoiceDropdownKind::Encoding
-        | EditorChoiceDropdownKind::Icon => {
+        EditorChoiceDropdownKind::SessionType | EditorChoiceDropdownKind::Icon => {
             main_dialog_clear && view.section() == EditorSection::General
+        }
+        EditorChoiceDropdownKind::Encoding => {
+            main_dialog_clear && view.section() == EditorSection::Connection && !view.is_local()
         }
         EditorChoiceDropdownKind::SerialDataBits
         | EditorChoiceDropdownKind::SerialParity
@@ -4830,10 +4949,10 @@ fn editor_choice_dropdown_context(
         | EditorChoiceDropdownKind::SerialFlowControl
         | EditorChoiceDropdownKind::SerialNewline
         | EditorChoiceDropdownKind::SerialHexNewline => {
-            main_dialog_clear && view.section() == EditorSection::General && view.is_serial()
+            main_dialog_clear && view.section() == EditorSection::Connection && view.is_serial()
         }
         EditorChoiceDropdownKind::TelnetLocalEcho => {
-            main_dialog_clear && view.section() == EditorSection::General && view.is_telnet()
+            main_dialog_clear && view.section() == EditorSection::Connection && view.is_telnet()
         }
     }
 }
@@ -4947,7 +5066,7 @@ pub fn editor_choice_dropdown_model(
                 } else {
                     selected_text.to_owned()
                 },
-                enabled: !pending,
+                enabled: !pending && !view.inherit_connection,
                 options,
                 selected_index,
             }
@@ -4961,7 +5080,7 @@ pub fn editor_choice_dropdown_model(
                 trigger_label: selected_index
                     .map(|index| editor_tr(labels[index]).to_owned())
                     .unwrap_or_else(|| "—".to_owned()),
-                enabled: !pending,
+                enabled: !pending && !view.inherit_connection,
                 options,
                 selected_index,
             }
@@ -4975,7 +5094,7 @@ pub fn editor_choice_dropdown_model(
                 trigger_label: selected_index
                     .map(|index| editor_tr(labels[index]).to_owned())
                     .unwrap_or_else(|| "—".to_owned()),
-                enabled: !pending,
+                enabled: !pending && !view.inherit_connection,
                 options,
                 selected_index,
             }
@@ -4989,7 +5108,7 @@ pub fn editor_choice_dropdown_model(
                 trigger_label: selected_index
                     .map(|index| editor_tr(labels[index]).to_owned())
                     .unwrap_or_else(|| "—".to_owned()),
-                enabled: !pending,
+                enabled: !pending && !view.inherit_connection,
                 options,
                 selected_index,
             }
@@ -5003,7 +5122,7 @@ pub fn editor_choice_dropdown_model(
                 trigger_label: selected_index
                     .map(|index| labels[index].to_owned())
                     .unwrap_or_else(|| "—".to_owned()),
-                enabled: !pending,
+                enabled: !pending && !view.inherit_connection,
                 options,
                 selected_index,
             }
@@ -5017,7 +5136,7 @@ pub fn editor_choice_dropdown_model(
                 trigger_label: selected_index
                     .map(|index| labels[index].to_owned())
                     .unwrap_or_else(|| "—".to_owned()),
-                enabled: !pending,
+                enabled: !pending && !view.inherit_connection,
                 options,
                 selected_index,
             }
@@ -5031,7 +5150,7 @@ pub fn editor_choice_dropdown_model(
                 trigger_label: selected_index
                     .map(|index| editor_tr(labels[index]).to_owned())
                     .unwrap_or_else(|| "—".to_owned()),
-                enabled: !pending,
+                enabled: !pending && !view.inherit_connection,
                 options,
                 selected_index,
             }
@@ -5110,7 +5229,7 @@ pub fn editor_choice_dropdown_model(
             EditorChoiceDropdownModel {
                 title: editor_tr("Character Encoding").to_owned(),
                 trigger_label: view.encoding_label(),
-                enabled: !pending && !options.is_empty(),
+                enabled: !pending && !view.inherit_connection && !options.is_empty(),
                 options,
                 selected_index,
             }
@@ -5423,6 +5542,9 @@ pub struct SessionEditorState {
     rendered_icon_index: i32,
     /// Previous projected auth Inherit flag (clears secret drafts on turn-on).
     rendered_inherit_auth: bool,
+    /// Previous projected connection Inherit flag (reseeds connection buffers
+    /// on turn-on / turn-off).
+    rendered_inherit_connection: bool,
     /// A `Save` / `Save and Connect` call is in flight. While true the Save
     /// buttons are disabled, duplicate presses are ignored and every key is
     /// consumed without acting on the draft.
@@ -5494,6 +5616,7 @@ impl Default for SessionEditorState {
             tunnel_dialog_open: false,
             rendered_icon_index: 0,
             rendered_inherit_auth: false,
+            rendered_inherit_connection: false,
             save_pending: false,
             icon_pick_in_flight: false,
             save_mode: EditorSaveMode::Save,
@@ -5612,6 +5735,7 @@ impl SessionEditorState {
             };
             self.rendered_icon_index = view.icon_index;
             self.rendered_inherit_auth = view.inherit_auth;
+            self.rendered_inherit_connection = view.inherit_connection;
             self.login = LoginStepBuffers::from_view(view);
             self.tunnel = TunnelBuffers::from_view(view);
             self.login_dialog_open = view.login_step_dialog_visible;
@@ -5667,6 +5791,7 @@ impl SessionEditorState {
             self.login = LoginStepBuffers::from_view(view);
             self.tunnel = TunnelBuffers::from_view(view);
             self.rendered_inherit_auth = view.inherit_auth;
+            self.rendered_inherit_connection = view.inherit_connection;
             self.theme_text = None;
             self.theme_picker = None;
             self.choice_dropdown = None;
@@ -5713,6 +5838,17 @@ impl SessionEditorState {
             self.rendered_icon_index = view.icon_index;
         }
 
+        // Connection Inherit: while on, the read-only fields mirror the Host's
+        // effective (parent-resolved) projection; turning it on or off reseeds
+        // the local connection buffers from the Host draft so a stale custom
+        // draft can never leak across the switch.
+        if view.inherit_connection || view.inherit_connection != self.rendered_inherit_connection {
+            self.host = view.host.clone();
+            self.port = view.port.clone();
+            self.serial_baud = view.serial_baud_rate_text.clone();
+        }
+        self.rendered_inherit_connection = view.inherit_connection;
+
         // Turning Inherit auth on makes the Host ignore the session's own
         // secrets; drop local drafts so a stale secret is never re-sent.
         if view.inherit_auth && !self.rendered_inherit_auth {
@@ -5757,6 +5893,7 @@ impl SessionEditorState {
         self.tunnel_dialog_open = false;
         self.rendered_icon_index = 0;
         self.rendered_inherit_auth = false;
+        self.rendered_inherit_connection = false;
         self.save_pending = false;
         self.save_mode = EditorSaveMode::Save;
         self.save_started = None;
@@ -6024,6 +6161,9 @@ impl SessionEditorState {
     /// Host call that sends the full current value of the focused text input
     /// (`None` for non-text focus).
     pub fn focus_edit_action(&self, view: &SessionEditorView) -> Option<ShellAction> {
+        if !focus_is_text(view, &self.focus) {
+            return None;
+        }
         match &self.focus {
             EditorFocus::Field(EditorField::Host) if view.is_serial() => Some(editor_ui_call(
                 "update_editor_serial_port",
@@ -6208,31 +6348,36 @@ impl SessionEditorState {
         if self.name.trim().is_empty() {
             return Some(EditorSaveBlock::NameRequired);
         }
-        if view.is_serial() && self.host.trim().is_empty() {
-            return Some(EditorSaveBlock::SerialPortRequired);
-        }
-        if !view.is_serial() && !view.is_local() && self.host.trim().is_empty() {
-            return Some(EditorSaveBlock::HostRequired);
-        }
-        if view.is_serial()
-            && self
-                .serial_baud
-                .trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|baud| *baud > 0)
-                .is_none()
-        {
-            return Some(EditorSaveBlock::SerialBaudInvalid);
-        }
-        // Mark/Space parity is rejected by the serial transport; never let a
-        // draft with one of those (or a stale out-of-range index) save as if
-        // it were a supported line setting.
-        if view.is_serial() && !(0..=2).contains(&view.serial_parity_index) {
-            return Some(EditorSaveBlock::SerialParityUnsupported);
-        }
-        if !view.is_serial() && !view.is_local() && parse_editor_port(&self.port).is_none() {
-            return Some(EditorSaveBlock::PortInvalid);
+        // Connection fields are validated only when not inheriting: while
+        // Inherit connection is on the Host projects the effective parent
+        // values and writes nothing from the session's own stale draft.
+        if !view.inherit_connection {
+            if view.is_serial() && self.host.trim().is_empty() {
+                return Some(EditorSaveBlock::SerialPortRequired);
+            }
+            if !view.is_serial() && !view.is_local() && self.host.trim().is_empty() {
+                return Some(EditorSaveBlock::HostRequired);
+            }
+            if view.is_serial()
+                && self
+                    .serial_baud
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|baud| *baud > 0)
+                    .is_none()
+            {
+                return Some(EditorSaveBlock::SerialBaudInvalid);
+            }
+            // Mark/Space parity is rejected by the serial transport; never let
+            // a draft with one of those (or a stale out-of-range index) save
+            // as if it were a supported line setting.
+            if view.is_serial() && !(0..=2).contains(&view.serial_parity_index) {
+                return Some(EditorSaveBlock::SerialParityUnsupported);
+            }
+            if !view.is_serial() && !view.is_local() && parse_editor_port(&self.port).is_none() {
+                return Some(EditorSaveBlock::PortInvalid);
+            }
         }
         if !view.is_ssh() {
             return None;
@@ -6289,18 +6434,22 @@ impl SessionEditorState {
 
     fn save_actions_for(&self, view: &SessionEditorView, mode: EditorSaveMode) -> Vec<ShellAction> {
         let mut actions = vec![update_field_action(EditorField::Name, &self.name)];
-        if view.is_serial() {
-            actions.push(editor_ui_call(
-                "update_editor_serial_port",
-                vec![HostArg::Str(self.host.clone())],
-            ));
-            actions.push(editor_ui_call(
-                "update_editor_serial_baud_rate",
-                vec![HostArg::Str(self.serial_baud.clone())],
-            ));
-        } else if !view.is_local() {
-            actions.push(update_field_action(EditorField::Host, &self.host));
-            actions.push(update_field_action(EditorField::Port, &self.port));
+        // Connection updates are skipped while Inherit connection is on so a
+        // save never detaches the inherited connection on the Host.
+        if !view.inherit_connection {
+            if view.is_serial() {
+                actions.push(editor_ui_call(
+                    "update_editor_serial_port",
+                    vec![HostArg::Str(self.host.clone())],
+                ));
+                actions.push(editor_ui_call(
+                    "update_editor_serial_baud_rate",
+                    vec![HostArg::Str(self.serial_baud.clone())],
+                ));
+            } else if !view.is_local() {
+                actions.push(update_field_action(EditorField::Host, &self.host));
+                actions.push(update_field_action(EditorField::Port, &self.port));
+            }
         }
         if view.is_ssh() && !view.inherit_auth {
             actions.push(update_field_action(EditorField::Username, &self.username));
@@ -6905,6 +7054,7 @@ fn editor_focus_input(
     value: &str,
     caret: Caret,
     masked: bool,
+    read_only: bool,
     placeholder: &'static str,
     active: bool,
     focus_target: EditorFocus,
@@ -6912,6 +7062,7 @@ fn editor_focus_input(
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
     let placeholder = editor_tr(placeholder);
+    let active = active && !read_only;
     let display = if masked {
         masked_text(value)
     } else {
@@ -6950,43 +7101,54 @@ fn editor_focus_input(
         .py_1()
         .rounded(px(super::settings_style::FORM_RADIUS))
         .relative()
-        .bg(theme.input_bg)
+        .bg(if read_only {
+            theme.control_bg
+        } else {
+            theme.input_bg
+        })
         .border_1()
         .border_color(if active {
             theme.focus_ring
         } else {
             theme.input_border
-        })
-        .cursor_text()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let bounds = *bounds_for_click.borrow();
-                let index = bounds.map_or(0, |bounds| {
-                    editor_input_index_at_x(
-                        &display_for_click,
-                        window,
-                        bounds,
+        });
+    if read_only {
+        // Inherited connection values stay visible but never take focus,
+        // clicks, selection or a context menu.
+        el = el.cursor_not_allowed().aria_disabled(true);
+    } else {
+        el = el
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    let bounds = *bounds_for_click.borrow();
+                    let index = bounds.map_or(0, |bounds| {
+                        editor_input_index_at_x(
+                            &display_for_click,
+                            window,
+                            bounds,
+                            ev.position.x.as_f32(),
+                        )
+                    });
+                    this.session_editor_text_mouse_down(focus_for_click.clone(), index, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.session_editor_focus_from_click(focus_right.clone(), cx);
+                    this.open_text_context_menu(
+                        crate::view::text_context_menu::TextMenuTarget::SessionEditor,
                         ev.position.x.as_f32(),
-                    )
-                });
-                this.session_editor_text_mouse_down(focus_for_click.clone(), index, window, cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                cx.stop_propagation();
-                this.session_editor_focus_from_click(focus_right.clone(), cx);
-                this.open_text_context_menu(
-                    crate::view::text_context_menu::TextMenuTarget::SessionEditor,
-                    ev.position.x.as_f32(),
-                    ev.position.y.as_f32(),
-                    cx,
-                );
-            }),
-        );
+                        ev.position.y.as_f32(),
+                        cx,
+                    );
+                }),
+            );
+    }
     // Stage F / task-4: a focused empty editor field keeps its caret row while
     // an inline IME preedit is painted, so composing text is visible.
     let painting_preedit = super::ime_preedit::is_painting();
@@ -7092,7 +7254,8 @@ fn editor_focus_input(
     el
 }
 
-/// One of the six base (General / Authentication) single-line text fields.
+/// One of the base (General / Connection / Authentication) single-line text
+/// fields.
 #[allow(clippy::too_many_arguments)]
 fn editor_text_field(
     id: &'static str,
@@ -7100,6 +7263,7 @@ fn editor_text_field(
     value: &str,
     caret: Caret,
     masked: bool,
+    read_only: bool,
     placeholder: &'static str,
     active: bool,
     theme: &Theme,
@@ -7111,6 +7275,7 @@ fn editor_text_field(
         value,
         caret,
         masked,
+        read_only,
         placeholder,
         active,
         EditorFocus::Field(field),
@@ -7543,6 +7708,9 @@ impl ShellView {
     /// button); the same path the old per-field `on_focus` closures used.
     fn session_editor_focus_from_click(&mut self, focus: EditorFocus, cx: &mut Context<Self>) {
         let view = self.state().editor.clone();
+        if !focus_is_text(&view, &focus) {
+            return;
+        }
         self.session_editor_set_focus(&view, focus, cx);
     }
 
@@ -7560,6 +7728,9 @@ impl ShellView {
             return;
         }
         let view = self.state().editor.clone();
+        if !focus_is_text(&view, &focus) {
+            return;
+        }
         self.focus_terminal(window, cx);
         self.session_editor.set_focus(&view, focus.clone());
         let len = self
@@ -7576,7 +7747,11 @@ impl ShellView {
     /// option index for the legacy local highlight.
     fn session_editor_focus_encoding(&mut self, index: usize, cx: &mut Context<Self>) {
         let view = self.state().editor.clone();
-        if self.session_editor.save_pending {
+        if self.session_editor.save_pending
+            || view.section() != EditorSection::Connection
+            || view.inherit_connection
+            || view.encoding_options.is_empty()
+        {
             return;
         }
         self.session_editor.set_focus(&view, EditorFocus::Encoding);
@@ -7665,7 +7840,8 @@ impl ShellView {
     ) {
         if self.session_editor.save_pending
             || self.session_editor.focus != EditorFocus::Encoding
-            || view.section() != EditorSection::General
+            || view.section() != EditorSection::Connection
+            || view.inherit_connection
             || view.encoding_options.is_empty()
             || delta == 0
         {
@@ -7690,7 +7866,8 @@ impl ShellView {
     ) {
         if self.session_editor.save_pending
             || self.session_editor.focus != EditorFocus::Encoding
-            || view.section() != EditorSection::General
+            || view.section() != EditorSection::Connection
+            || view.inherit_connection
             || view.encoding_options.is_empty()
         {
             return;
@@ -8141,6 +8318,11 @@ impl ShellView {
             return;
         }
         let view = self.state().editor.clone();
+        let enabled = editor_choice_dropdown_model(&view, kind, self.session_editor.save_pending)
+            .is_some_and(|model| model.enabled && !model.options.is_empty());
+        if !enabled {
+            return;
+        }
         self.focus_terminal(window, cx);
         if let Some(focus) = focus {
             self.session_editor.set_focus(&view, focus);
@@ -8974,6 +9156,12 @@ impl ShellView {
             return;
         }
         let view = self.state().editor.clone();
+        // Folder-defaults mode only has Save: never dispatch Save and Connect.
+        let mode = if mode == EditorSaveMode::SaveAndConnect && view.folder_defaults_active {
+            EditorSaveMode::Save
+        } else {
+            mode
+        };
         if self.session_editor.save_block(&view).is_some() {
             // The footer already shows why Save is disabled; no Host call.
             return;
@@ -9324,16 +9512,16 @@ impl ShellView {
     /// lives in the left navigation header.
     fn session_editor_content_header(&self, view: &SessionEditorView, theme: &Theme) -> Div {
         let section = view.section();
-        super::settings_style::form_page_header(
-            editor_tr(section.label()),
-            editor_tr(section.description()),
-            theme,
-        )
+        let title = if section == EditorSection::Connection {
+            editor_protocol_connection_title(view)
+        } else {
+            editor_tr(section.label())
+        };
+        super::settings_style::form_page_header(title, editor_tr(section.description()), theme)
     }
 
-    /// General section: session type (new drafts only), folder, Name and the
-    /// protocol-specific fields, the shared character-encoding picker, then
-    /// icon + notes. Settings-style rows (label/description left, control right).
+    /// General section: folder, session type (new drafts only), Name and the
+    /// shared icon + notes. Connection parameters live on their own page.
     fn session_editor_general_section(
         &self,
         view: &SessionEditorView,
@@ -9342,7 +9530,6 @@ impl ShellView {
     ) -> Div {
         let focus = &self.session_editor.focus;
         let active = |field: EditorField| *focus == EditorFocus::Field(field);
-        let pending = self.session_editor.save_pending;
         let mut common = super::settings_style::group(theme);
 
         if let Some(folder) = view.folder_value() {
@@ -9423,6 +9610,7 @@ impl ShellView {
             &self.session_editor.name,
             self.session_editor.caret_for_focus(view),
             false,
+            false,
             "Session name",
             active(EditorField::Name),
             theme,
@@ -9436,6 +9624,41 @@ impl ShellView {
             name_row,
         ));
 
+        let extras = super::settings_style::group(theme)
+            .child(self.session_editor_icon_block(view, theme, cx))
+            .child(super::settings_style::divider(theme))
+            .child(self.session_editor_notes_block(view, theme, cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .flex_none()
+            .child(common)
+            .child(extras)
+    }
+
+    /// Connection section: Inherit bar, protocol-specific rows (SSH / Telnet
+    /// host + port, Telnet local echo, serial port + line settings) and the
+    /// shared character-encoding picker. Every row stays visible but become
+    /// read-only while Inherit connection is on.
+    fn session_editor_connection_section(
+        &self,
+        view: &SessionEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let focus = &self.session_editor.focus;
+        let inherit = view.inherit_connection;
+        let active = |field: EditorField| !inherit && *focus == EditorFocus::Field(field);
+        let pending = self.session_editor.save_pending;
+        let mut col = div().flex().flex_col().gap_3().w_full().flex_none();
+        col = col.child(self.session_editor_inherit_bar(
+            view,
+            EditorInheritScope::Connection,
+            theme,
+            cx,
+        ));
         // The protocol-specific connection parameters live in their own
         // heading group: SSH (host/port), Telnet (host/port/local echo) and
         // serial (port + line settings) never share rows with each other.
@@ -9461,6 +9684,7 @@ impl ShellView {
                 &self.session_editor.host,
                 self.session_editor.caret_for_focus(view),
                 false,
+                inherit,
                 "COM3",
                 active(EditorField::Host),
                 EditorFocus::Field(EditorField::Host),
@@ -9473,6 +9697,7 @@ impl ShellView {
                 &self.session_editor.serial_baud,
                 self.session_editor.caret_for_focus(view),
                 false,
+                inherit,
                 "115200",
                 *focus == EditorFocus::SerialBaud,
                 EditorFocus::SerialBaud,
@@ -9627,7 +9852,7 @@ impl ShellView {
                 ),
             ];
             for (id, title, description, method, on, aria, control) in toggles {
-                let focused = *focus == EditorFocus::Toggle(control);
+                let focused = !inherit && *focus == EditorFocus::Toggle(control);
                 group = group
                     .child(editor_focus_frame(
                         focused,
@@ -9639,7 +9864,7 @@ impl ShellView {
                             editor_tr(description),
                             on,
                             false,
-                            !pending,
+                            !pending && !inherit,
                             theme,
                             cx,
                             Rc::new(move |this, window, cx| {
@@ -9665,6 +9890,7 @@ impl ShellView {
                 &self.session_editor.host,
                 self.session_editor.caret_for_focus(view),
                 false,
+                inherit,
                 "Host",
                 active(EditorField::Host),
                 theme,
@@ -9677,6 +9903,7 @@ impl ShellView {
                 &self.session_editor.port,
                 self.session_editor.caret_for_focus(view),
                 false,
+                inherit,
                 port_placeholder,
                 active(EditorField::Port),
                 theme,
@@ -9732,19 +9959,7 @@ impl ShellView {
         if !view.is_local() {
             group = group.child(self.session_editor_encoding_block(view, theme, cx));
         }
-        let extras = super::settings_style::group(theme)
-            .child(self.session_editor_icon_block(view, theme, cx))
-            .child(super::settings_style::divider(theme))
-            .child(self.session_editor_notes_block(view, theme, cx));
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .flex_none()
-            .child(common)
-            .child(group)
-            .child(extras)
+        col.child(group)
     }
 
     /// Shared character-encoding picker: grouped rows in Host catalog order,
@@ -9798,6 +10013,7 @@ impl ShellView {
             &self.session_editor.username,
             self.session_editor.caret_for_focus(view),
             false,
+            view.inherit_auth,
             "Username",
             active(EditorField::Username),
             theme,
@@ -9854,6 +10070,7 @@ impl ShellView {
                 &self.session_editor.password,
                 self.session_editor.caret_for_focus(view),
                 true,
+                view.inherit_auth,
                 placeholder,
                 active(EditorField::Password),
                 theme,
@@ -9977,6 +10194,7 @@ impl ShellView {
                 &self.session_editor.passphrase,
                 self.session_editor.caret_for_focus(view),
                 true,
+                view.inherit_auth,
                 "Empty = ask when needed",
                 active(EditorField::Passphrase),
                 theme,
@@ -10461,10 +10679,12 @@ impl ShellView {
                 .items_center()
                 .gap_2()
                 .flex_none()
-                .when(view.is_ssh(), |el| el.child(test))
+                .when(view.is_ssh() && !view.folder_defaults_active, |el| {
+                    el.child(test)
+                })
                 .child(cancel)
                 .child(save)
-                .child(save_connect),
+                .when(!view.folder_defaults_active, |el| el.child(save_connect)),
         )
     }
 
@@ -10768,7 +10988,11 @@ impl ShellView {
             .filter(|section| view.section_visible(*section))
         {
             let selected = section == active;
-            let label = editor_tr(section.label());
+            let label: SharedString = if section == EditorSection::Connection {
+                SharedString::from(editor_protocol_connection_title(view))
+            } else {
+                SharedString::from(editor_tr(section.label()))
+            };
             let mut item = super::settings_style::form_nav_item(
                 SharedString::from(format!("session-editor-nav-{}", section.id())),
                 label,
@@ -11548,6 +11772,7 @@ impl ShellView {
                 self.session_editor.theme_text_value(view, &key),
                 self.session_editor.caret_for_focus(view),
                 false,
+                false,
                 "Value",
                 self.session_editor.focus == EditorFocus::ThemeText(key.clone()),
                 EditorFocus::ThemeText(focus_key.clone()),
@@ -11649,6 +11874,7 @@ impl ShellView {
                 &self.session_editor.icon_custom,
                 self.session_editor.caret_for_focus(view),
                 false,
+                false,
                 "Custom image path",
                 self.session_editor.focus == EditorFocus::IconCustom,
                 EditorFocus::IconCustom,
@@ -11733,6 +11959,7 @@ impl ShellView {
             &self.session_editor.notes,
             self.session_editor.caret_for_focus(view),
             false,
+            false,
             "Optional notes for this session",
             active,
             EditorFocus::Notes,
@@ -11794,6 +12021,7 @@ impl ShellView {
             &self.session_editor.login.name,
             self.session_editor.caret_for_focus(view),
             false,
+            false,
             "Optional",
             *focus == EditorFocus::Login(EditorLoginStepField::Name),
             EditorFocus::Login(EditorLoginStepField::Name),
@@ -11820,6 +12048,7 @@ impl ShellView {
                 SharedString::from(editor_tr("Keys")),
                 &self.session_editor.login.keys,
                 self.session_editor.caret_for_focus(view),
+                false,
                 false,
                 "cd /opt/app{Enter}",
                 *focus == EditorFocus::Login(EditorLoginStepField::Keys),
@@ -11866,6 +12095,7 @@ impl ShellView {
                 SharedString::from(editor_tr("Wait (ms)")),
                 &self.session_editor.login.millis,
                 self.session_editor.caret_for_focus(view),
+                false,
                 false,
                 "500",
                 *focus == EditorFocus::Login(EditorLoginStepField::Millis),
@@ -12132,6 +12362,7 @@ impl ShellView {
             &self.session_editor.tunnel.name,
             self.session_editor.caret_for_focus(view),
             false,
+            false,
             "Optional",
             *focus == EditorFocus::Tunnel(EditorTunnelField::Name),
             EditorFocus::Tunnel(EditorTunnelField::Name),
@@ -12170,6 +12401,7 @@ impl ShellView {
             &self.session_editor.tunnel.bind_host,
             self.session_editor.caret_for_focus(view),
             false,
+            false,
             "127.0.0.1",
             *focus == EditorFocus::Tunnel(EditorTunnelField::BindHost),
             EditorFocus::Tunnel(EditorTunnelField::BindHost),
@@ -12193,6 +12425,7 @@ impl ShellView {
             SharedString::from(editor_tr("Bind port")),
             &self.session_editor.tunnel.bind_port,
             self.session_editor.caret_for_focus(view),
+            false,
             false,
             "Port",
             *focus == EditorFocus::Tunnel(EditorTunnelField::BindPort),
@@ -12221,6 +12454,7 @@ impl ShellView {
                 &self.session_editor.tunnel.target_host,
                 self.session_editor.caret_for_focus(view),
                 false,
+                false,
                 "Host",
                 *focus == EditorFocus::Tunnel(EditorTunnelField::TargetHost),
                 EditorFocus::Tunnel(EditorTunnelField::TargetHost),
@@ -12232,6 +12466,7 @@ impl ShellView {
                 SharedString::from(editor_tr("Destination port")),
                 &self.session_editor.tunnel.target_port,
                 self.session_editor.caret_for_focus(view),
+                false,
                 false,
                 "Port",
                 *focus == EditorFocus::Tunnel(EditorTunnelField::TargetPort),
@@ -12521,6 +12756,7 @@ impl ShellView {
         }
         content = content.child(match section {
             EditorSection::General => self.session_editor_general_section(&view, theme, cx),
+            EditorSection::Connection => self.session_editor_connection_section(&view, theme, cx),
             EditorSection::Authentication => self.session_editor_auth_section(&view, theme, cx),
             EditorSection::LoginScript => self.session_editor_login_section(&view, theme, cx),
             EditorSection::Proxy => self.session_editor_proxy_section(&view, theme, cx),
@@ -13429,8 +13665,8 @@ mod tests {
             EditorSection::Authentication
         );
         assert_eq!(EditorField::Name.section(), EditorSection::General);
-        assert_eq!(EditorField::Host.section(), EditorSection::General);
-        assert_eq!(EditorField::Port.section(), EditorSection::General);
+        assert_eq!(EditorField::Host.section(), EditorSection::Connection);
+        assert_eq!(EditorField::Port.section(), EditorSection::Connection);
         assert_eq!(
             EditorField::Password.section(),
             EditorSection::Authentication
@@ -14760,6 +14996,7 @@ mod tests {
             S::ALL,
             [
                 S::General,
+                S::Connection,
                 S::Authentication,
                 S::LoginScript,
                 S::Proxy,
@@ -14769,6 +15006,7 @@ mod tests {
         );
         let expected = [
             (S::General, "general", "General"),
+            (S::Connection, "connection", "Connection"),
             (S::Authentication, "authentication", "Authentication"),
             (S::LoginScript, "login-script", "Login Script"),
             (S::Proxy, "proxy", "Proxy"),
@@ -14784,6 +15022,7 @@ mod tests {
                 call(
                     match section {
                         S::General => "select_session_editor_general",
+                        S::Connection => "select_session_editor_connection",
                         S::Authentication => "select_session_editor_authentication",
                         S::LoginScript => "select_session_editor_login_script",
                         S::Proxy => "select_session_editor_proxy",
@@ -14804,6 +15043,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn connection_page_is_type_specific_and_inherit_locks_focus() {
+        let mut view = edit_view();
+        view.section_text = "connection".to_owned();
+        view.inherit_connection = true;
+        assert!(editor_focusables(&view).is_empty());
+        view.inherit_connection = false;
+        assert_eq!(
+            editor_focusables(&view),
+            vec![
+                EditorFocus::Field(EditorField::Host),
+                EditorFocus::Field(EditorField::Port),
+            ]
+        );
+        view.session_type_text = "telnet".to_owned();
+        assert_eq!(
+            editor_focusables(&view),
+            vec![
+                EditorFocus::Field(EditorField::Host),
+                EditorFocus::Field(EditorField::Port),
+                EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho),
+            ]
+        );
+        view.session_type_text = "serial".to_owned();
+        let focus = editor_focusables(&view);
+        assert!(focus.contains(&EditorFocus::Field(EditorField::Host)));
+        assert!(!focus.contains(&EditorFocus::Field(EditorField::Port)));
+        assert!(focus.contains(&EditorFocus::SerialBaud));
+        view.session_type_text = "local".to_owned();
+        assert!(!view.section_visible(EditorSection::Connection));
+        assert_eq!(view.section(), EditorSection::General);
+    }
+
+    #[test]
+    fn folder_defaults_mode_hides_general_and_appearance_and_uses_type_title() {
+        let mut view = edit_view();
+        view.folder_defaults_active = true;
+        view.session_type_text = "ssh".to_owned();
+        view.section_text = "connection".to_owned();
+        assert_eq!(view.title(), "SSH Defaults");
+        assert!(!view.section_visible(EditorSection::General));
+        assert!(!view.section_visible(EditorSection::Appearance));
+        assert!(view.section_visible(EditorSection::Connection));
+        assert!(view.section_visible(EditorSection::Authentication));
+        view.section_text = "general".to_owned();
+        assert_eq!(view.section(), EditorSection::Connection);
+        view.session_type_text = "telnet".to_owned();
+        assert_eq!(view.title(), "Telnet Defaults");
+        assert!(view.section_visible(EditorSection::Connection));
+        assert!(!view.section_visible(EditorSection::Authentication));
+        view.session_type_text = "serial".to_owned();
+        assert_eq!(view.title(), "Serial Defaults");
+        assert!(view.section_visible(EditorSection::Connection));
+        assert!(!view.section_visible(EditorSection::Tunnels));
+    }
+
     // ---- focus / Tab order -------------------------------------------------
 
     #[test]
@@ -14811,12 +15106,7 @@ mod tests {
         let mut view = edit_view();
         assert_eq!(
             editor_focusables(&view),
-            vec![
-                EditorFocus::Field(EditorField::Name),
-                EditorFocus::Field(EditorField::Host),
-                EditorFocus::Field(EditorField::Port),
-                EditorFocus::Notes,
-            ]
+            vec![EditorFocus::Field(EditorField::Name), EditorFocus::Notes,]
         );
 
         view.section_text = "authentication".to_owned();
@@ -14978,18 +15268,13 @@ mod tests {
         let mut view = edit_view();
         let mut focus = EditorFocus::Field(EditorField::Name);
         let mut forward = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..2 {
             forward.push(focus.clone());
             focus = next_focus(&view, &focus, true).unwrap();
         }
         assert_eq!(
             forward,
-            vec![
-                EditorFocus::Field(EditorField::Name),
-                EditorFocus::Field(EditorField::Host),
-                EditorFocus::Field(EditorField::Port),
-                EditorFocus::Notes,
-            ]
+            vec![EditorFocus::Field(EditorField::Name), EditorFocus::Notes,]
         );
         assert_eq!(focus, EditorFocus::Field(EditorField::Name));
         assert_eq!(
@@ -15005,7 +15290,7 @@ mod tests {
         );
         assert_eq!(
             next_focus(&view, &EditorFocus::Notes, false),
-            Some(EditorFocus::Field(EditorField::Port))
+            Some(EditorFocus::Field(EditorField::Name))
         );
 
         // Authentication starts at Username and Tabs into the method-specific
@@ -15252,7 +15537,8 @@ mod tests {
                 S::LoginScript,
                 S::Proxy,
                 S::Tunnels,
-                S::TerminalStyle
+                S::TerminalStyle,
+                S::Connection
             ]
         );
         for (index, scope) in S::ALL.iter().enumerate() {
@@ -15264,6 +15550,11 @@ mod tests {
         assert_eq!(S::Proxy.id(), "proxy");
         assert_eq!(S::Tunnels.id(), "tunnels");
         assert_eq!(S::TerminalStyle.id(), "terminal-style");
+        assert_eq!(S::Connection.id(), "connection");
+        assert_eq!(
+            S::Connection.set_action(true),
+            call("set_editor_inherit_connection", vec![HostArg::Bool(true)])
+        );
     }
 
     #[test]
@@ -17665,7 +17956,9 @@ mod tests {
         assert_eq!(state.caret_for_focus(&view), Caret::at(0));
         assert!(!state.backspace_focus_text(&view));
         // Host has its own caret; append ".cn" at its end and a multi-char
-        // paste at the Home position.
+        // paste at the Home position. Host lives on the Connection page now.
+        view.section_text = "connection".to_owned();
+        view.inherit_connection = false;
         state.focus = EditorFocus::Field(EditorField::Host);
         assert_eq!(state.caret_for_focus(&view), Caret::at(16));
         assert!(state.append_focus_text(&view, ".cn"));
@@ -17680,6 +17973,7 @@ mod tests {
         );
         assert_eq!(state.caret_for_focus(&view), Caret::at(6));
         // Returning to Name re-seeds at the end of its intact buffer.
+        view.section_text = "general".to_owned();
         state.focus = EditorFocus::Field(EditorField::Name);
         assert_eq!(state.field_text(EditorField::Name), "y ");
         assert_eq!(state.caret_for_focus(&view), Caret::at(2));
@@ -18142,14 +18436,21 @@ mod i18n_audit_tests {
             vec![
                 EditorFocus::Choice(EditorChoiceControl::SessionType),
                 EditorFocus::Field(EditorField::Name),
-                EditorFocus::Field(EditorField::Host),
-                EditorFocus::Field(EditorField::Port),
-                EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho),
                 EditorFocus::Notes,
             ]
         );
+        telnet.section_text = "connection".to_owned();
+        assert_eq!(
+            editor_focusables(&telnet),
+            vec![
+                EditorFocus::Field(EditorField::Host),
+                EditorFocus::Field(EditorField::Port),
+                EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho),
+            ]
+        );
 
-        // Serial has no TCP port field; its baud rate joins the General focus order.
+        // Serial has no TCP port field; its baud rate belongs to the serial
+        // Connection page instead of General.
         let mut serial = protocol_view("serial", false);
         assert!(serial.is_serial());
         assert!(!serial.section_visible(EditorSection::Authentication));
@@ -18159,6 +18460,13 @@ mod i18n_audit_tests {
             vec![
                 EditorFocus::Choice(EditorChoiceControl::SessionType),
                 EditorFocus::Field(EditorField::Name),
+                EditorFocus::Notes,
+            ]
+        );
+        serial.section_text = "connection".to_owned();
+        assert_eq!(
+            editor_focusables(&serial),
+            vec![
                 EditorFocus::Field(EditorField::Host),
                 EditorFocus::SerialBaud,
                 EditorFocus::Choice(EditorChoiceControl::SerialDataBits),
@@ -18171,7 +18479,6 @@ mod i18n_audit_tests {
                 EditorFocus::Toggle(EditorToggleControl::SerialDtr),
                 EditorFocus::Toggle(EditorToggleControl::SerialRts),
                 EditorFocus::Toggle(EditorToggleControl::SerialHexDisplay),
-                EditorFocus::Notes,
             ]
         );
         assert!(!focus_is_text(
@@ -18655,7 +18962,7 @@ mod i18n_audit_tests {
     #[test]
     fn serial_baud_focus_accepts_digits_only_and_sends_the_full_buffer() {
         let mut serial = protocol_view("serial", false);
-        serial.section_text = "general".to_owned();
+        serial.section_text = "connection".to_owned();
         let mut state = SessionEditorState::default();
         state.sync(&serial);
         state.set_focus(&serial, EditorFocus::SerialBaud);
@@ -18711,7 +19018,7 @@ mod i18n_audit_tests {
     #[test]
     fn protocol_controls_take_keyboard_focus_in_general_order() {
         let mut telnet = protocol_view("telnet", false);
-        telnet.section_text = "general".to_owned();
+        telnet.section_text = "connection".to_owned();
         telnet.encoding_options = vec![
             EditorEncodingOption {
                 id: "utf-8".to_owned(),
@@ -18730,13 +19037,10 @@ mod i18n_audit_tests {
         assert_eq!(
             focus,
             vec![
-                EditorFocus::Choice(EditorChoiceControl::SessionType),
-                EditorFocus::Field(EditorField::Name),
                 EditorFocus::Field(EditorField::Host),
                 EditorFocus::Field(EditorField::Port),
                 EditorFocus::Choice(EditorChoiceControl::TelnetLocalEcho),
                 EditorFocus::Encoding,
-                EditorFocus::Notes,
             ]
         );
         assert_eq!(
@@ -18757,18 +19061,19 @@ mod i18n_audit_tests {
         // Saved sessions keep their type: the picker is not focusable.
         let mut locked = telnet.clone();
         locked.session_type_locked = true;
+        locked.section_text = "general".to_owned();
         assert!(!editor_focusables(&locked)
             .contains(&EditorFocus::Choice(EditorChoiceControl::SessionType)));
         // Without a projected catalog the encoding list has nothing to focus.
         let mut no_encoding = edit_view();
-        no_encoding.section_text = "general".to_owned();
+        no_encoding.section_text = "connection".to_owned();
         assert!(!editor_focusables(&no_encoding).contains(&EditorFocus::Encoding));
     }
 
     #[test]
     fn protocol_controls_route_enter_space_arrows_and_reorder() {
         let mut telnet = protocol_view("telnet", false);
-        telnet.section_text = "general".to_owned();
+        telnet.section_text = "connection".to_owned();
         telnet.encoding_options = vec![EditorEncodingOption {
             id: "utf-8".to_owned(),
             label: "UTF-8".to_owned(),
@@ -18831,7 +19136,7 @@ mod i18n_audit_tests {
 
         // Serial switch: Enter/Space toggle, Up/Down move row focus.
         let mut serial = protocol_view("serial", false);
-        serial.section_text = "general".to_owned();
+        serial.section_text = "connection".to_owned();
         state.focus = EditorFocus::Toggle(EditorToggleControl::SerialDtr);
         assert_eq!(
             intent_for(&serial, &state, "space", Some(" ")),
@@ -19098,12 +19403,11 @@ mod i18n_audit_tests {
                 next_focus(&view, &state.focus, false),
                 Some(EditorFocus::Choice(EditorChoiceControl::SessionType))
             );
-            let previous_focus = if session_type == "local" {
-                EditorFocus::Notes
-            } else {
-                EditorFocus::Field(EditorField::Host)
-            };
-            assert_eq!(next_focus(&view, &state.focus, true), Some(previous_focus));
+            // General now ends at Notes for every type.
+            assert_eq!(
+                next_focus(&view, &state.focus, true),
+                Some(EditorFocus::Notes)
+            );
         }
         // Saved sessions (fixed type) and other protocol opens also land on Name.
         for (session_type, locked) in [
@@ -19134,7 +19438,7 @@ mod i18n_audit_tests {
     #[test]
     fn encoding_and_algorithm_scroll_targets_follow_rendered_child_order() {
         let mut view = edit_view();
-        view.section_text = "general".to_owned();
+        view.section_text = "connection".to_owned();
         view.encoding_options = vec![
             EditorEncodingOption {
                 id: "utf-8".to_owned(),
@@ -19725,7 +20029,7 @@ mod i18n_audit_tests {
     #[test]
     fn enum_dropdown_models_follow_projection_and_host_indices() {
         let mut serial = protocol_view("serial", false);
-        serial.section_text = "general".to_owned();
+        serial.section_text = "connection".to_owned();
         serial.serial_parity_index = 2;
         let parity =
             editor_choice_dropdown_model(&serial, EditorChoiceDropdownKind::SerialParity, false)

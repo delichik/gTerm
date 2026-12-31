@@ -1,6 +1,9 @@
 //! Host-driven **Folder Editor** modal (N5 Phase 12): per-folder defaults for
 //! Appearance (theme reference + fonts), Terminal (scrollback limits) and
 //! Logging (enabled / format / directory).
+//! Editing an existing folder also links to the Session Editor's
+//! folder-defaults mode for the connection types with type-specific fields
+//! (SSH / Telnet / Serial).
 //!
 //! The same surface hosts **New Folder** (`folder_editor_is_new`): an editable
 //! folder-name input plus the same three default groups — no session-only
@@ -42,6 +45,9 @@
 //!   (scheme / font / log format): `folder_editor_field_selected([key, index])`
 //!   with the Host-projected option index (a JSON integer).
 //! * `reset_all_folder_editor`, `save_folder_editor`, `close_folder_editor`.
+//! * session-type entries (edit mode only): `open_folder_defaults_editor([session_type])`
+//!   with `"ssh"` / `"telnet"` / `"serial"` opens the Session Editor in
+//!   folder-defaults mode on the Host's current folder for that type.
 //! * new-folder mode: `update_new_folder_editor_name` on every name edit and
 //!   `save_new_folder_editor` on Save (Reset All is hidden; Cancel creates
 //!   nothing).
@@ -86,7 +92,8 @@
 //! Keyboard map (pure router: [`folder_key_intent`]):
 //!
 //! * Tab / Shift+Tab: next / previous focusable (all field rows, then Reset
-//!   All, Close, Save; wrapping). In new-folder mode the name input is the
+//!   All, Close, Save; wrapping). In edit mode the SSH / Telnet / Serial
+//!   session-defaults entries follow the field rows. In new-folder mode the name input is the
 //!   first stop, Reset All is hidden, and the buttons read Cancel / Create.
 //!   While a choice dropdown is open, Tab closes it and moves focus on.
 //! * Up / Down: previous / next focus on field rows; a choice row
@@ -96,6 +103,7 @@
 //!   `folder_editor_field_toggled`; on an explicit text row types a space; on
 //!   a focused button activates it; on a focused choice row opens its list.
 //! * Enter: Save from any row / Save button; Close from the Close button;
+//!   on a Session defaults entry opens that type's Session Editor defaults;
 //!   deliberately ignored on the focused Reset All button (Enter never
 //!   triggers the bulk reset; Reset All is click or Space-only, and is not a
 //!   data wipe — it clears the folder draft overrides, Save still persists).
@@ -215,6 +223,10 @@ fn folder_tr(en: &'static str) -> &'static str {
         "Unknown color scheme." => "未知配色方案。",
         "Session logging value is invalid." => "会话日志值无效。",
         "Logging format is invalid." => "日志格式无效。",
+        // Session defaults (folder -> Session Editor folder-defaults mode).
+        "Session defaults" => "会话默认值",
+        "Defaults inherited by sessions in this folder." => "文件夹下的会话默认继承这些值。",
+        "Local sessions use the shared defaults." => "本地会话使用上面的共享默认值。",
         _ => i18n::t(en),
     }
 }
@@ -704,6 +716,59 @@ pub fn folder_submit_action(view: &FolderEditorView) -> ShellAction {
     }
 }
 
+/// One entry in the Folder Editor's "Session defaults" group: opens the
+/// Session Editor in folder-defaults mode for one connection type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderSessionDefaultsEntry {
+    /// `open_folder_defaults_editor` session-type argument (`ssh` / `telnet` /
+    /// `serial`).
+    pub session_type: &'static str,
+    /// Button label (English key; localized through [`folder_tr`] at render).
+    pub label: &'static str,
+    /// Stable GPUI element id.
+    pub id: &'static str,
+}
+
+/// SSH / Telnet / Serial: the connection types with type-specific fields
+/// (connection page, SSH authentication / login script / proxy / tunnels,
+/// serial port settings). Local only has the shared Appearance / Terminal /
+/// Logging defaults, so it has no entry.
+pub const FOLDER_SESSION_DEFAULTS_ENTRIES: [FolderSessionDefaultsEntry; 3] = [
+    FolderSessionDefaultsEntry {
+        session_type: "ssh",
+        label: "SSH",
+        id: "folder-editor-defaults-ssh",
+    },
+    FolderSessionDefaultsEntry {
+        session_type: "telnet",
+        label: "Telnet",
+        id: "folder-editor-defaults-telnet",
+    },
+    FolderSessionDefaultsEntry {
+        session_type: "serial",
+        label: "Serial",
+        id: "folder-editor-defaults-serial",
+    },
+];
+
+/// Entries offered in the "Session defaults" group: existing-folder edit
+/// mode only. New-folder mode creates the folder from scratch and shows none.
+pub fn folder_session_defaults_entries(
+    view: &FolderEditorView,
+) -> &'static [FolderSessionDefaultsEntry] {
+    if view.is_new {
+        &[]
+    } else {
+        &FOLDER_SESSION_DEFAULTS_ENTRIES
+    }
+}
+
+/// `open_folder_defaults_editor([session_type])` — opens the Session Editor
+/// in folder-defaults mode on the Host's current folder for that type.
+pub fn folder_session_defaults_action(entry: &FolderSessionDefaultsEntry) -> ShellAction {
+    folder_str_action("open_folder_defaults_editor", entry.session_type)
+}
+
 /// `update_new_folder_editor_name([full_name])` — full name draft value (never
 /// deltas); ignored by the Host in edit mode.
 fn folder_name_action(name: &str) -> ShellAction {
@@ -777,6 +842,9 @@ pub enum FolderFocus {
     Name,
     /// A tri-state row, keyed by `field.key`.
     Row(String),
+    /// One "Session defaults" entry (SSH / Telnet / Serial), keyed by the
+    /// Host session type. Edit mode only.
+    SessionDefaults(String),
     ResetAll,
     Close,
     Save,
@@ -784,7 +852,8 @@ pub enum FolderFocus {
 
 /// Tab order: in new-folder mode the name input first, then every field row in
 /// Host group order, then Close and Save (Reset All is hidden while creating);
-/// in edit mode every field row, then Reset All, Close and Save.
+/// in edit mode every field row, then the Session defaults entries (SSH /
+/// Telnet / Serial), then Reset All, Close and Save.
 pub fn folder_focusables(view: &FolderEditorView) -> Vec<FolderFocus> {
     let mut focusables: Vec<FolderFocus> = Vec::new();
     if view.is_new {
@@ -793,6 +862,11 @@ pub fn folder_focusables(view: &FolderEditorView) -> Vec<FolderFocus> {
     focusables.extend(
         view.all_fields()
             .map(|field| FolderFocus::Row(field.key.clone())),
+    );
+    focusables.extend(
+        folder_session_defaults_entries(view)
+            .iter()
+            .map(|entry| FolderFocus::SessionDefaults(entry.session_type.to_owned())),
     );
     if !view.is_new {
         focusables.push(FolderFocus::ResetAll);
@@ -888,6 +962,9 @@ pub enum FolderKeyIntent {
     PickerBackspace,
     /// Focused choice row: open its dropdown picker.
     PickerOpen,
+    /// Space / Enter on a focused Session defaults entry: open the Session
+    /// Editor in folder-defaults mode for that session type.
+    OpenSessionDefaults(String),
 }
 
 fn escape_key(lower: &str) -> bool {
@@ -1056,6 +1133,13 @@ pub fn folder_key_intent(
             // Enter must never trigger the bulk reset; use Space or a click.
             FolderFocus::ResetAll => FolderKeyIntent::Ignore,
             FolderFocus::Close => FolderKeyIntent::CloseRequest,
+            FolderFocus::SessionDefaults(session_type) => {
+                if view.is_new {
+                    FolderKeyIntent::Ignore
+                } else {
+                    FolderKeyIntent::OpenSessionDefaults(session_type.clone())
+                }
+            }
             FolderFocus::Save | FolderFocus::Name | FolderFocus::Row(_) | FolderFocus::None => {
                 FolderKeyIntent::Save
             }
@@ -1169,6 +1253,13 @@ pub fn folder_key_intent(
         FolderFocus::ResetAll => {
             if is_space_key(key, key_char) {
                 FolderKeyIntent::ResetAll
+            } else {
+                FolderKeyIntent::Ignore
+            }
+        }
+        FolderFocus::SessionDefaults(session_type) => {
+            if !view.is_new && is_space_key(key, key_char) {
+                FolderKeyIntent::OpenSessionDefaults(session_type.clone())
             } else {
                 FolderKeyIntent::Ignore
             }
@@ -1470,6 +1561,14 @@ impl FolderEditorState {
                 self.focus = folder_initial_focus(view);
             }
             FolderFocus::ResetAll if view.is_new => {
+                self.focus = folder_initial_focus(view);
+            }
+            FolderFocus::SessionDefaults(session_type)
+                if view.is_new
+                    || !folder_session_defaults_entries(view)
+                        .iter()
+                        .any(|entry| entry.session_type == session_type) =>
+            {
                 self.focus = folder_initial_focus(view);
             }
             FolderFocus::Row(key) if view.field(key).is_none() => {
@@ -2676,6 +2775,25 @@ impl ShellView {
         cx.notify();
     }
 
+    /// Session defaults entry (SSH / Telnet / Serial): open the Session Editor
+    /// in folder-defaults mode on the current folder for that type
+    /// (`open_folder_defaults_editor([session_type])`). Edit mode only.
+    fn folder_editor_open_session_defaults(
+        &mut self,
+        session_type: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state().folder_editor.is_new {
+            return;
+        }
+        self.folder_editor_emit(
+            folder_str_action("open_folder_defaults_editor", session_type),
+            window,
+            cx,
+        );
+    }
+
     /// Execute one pure key intent. The caller already consumed the key.
     fn folder_editor_apply_intent(
         &mut self,
@@ -2751,6 +2869,9 @@ impl ShellView {
             FolderKeyIntent::CloseRequest => self.folder_editor_request_close(window, cx),
             FolderKeyIntent::Save => self.folder_editor_submit_save(window, cx),
             FolderKeyIntent::ResetAll => self.folder_editor_reset_all(window, cx),
+            FolderKeyIntent::OpenSessionDefaults(session_type) => {
+                self.folder_editor_open_session_defaults(&session_type, window, cx);
+            }
             FolderKeyIntent::FocusNext | FolderKeyIntent::FocusPrev => {
                 if self.folder_editor.save_pending {
                     return;
@@ -2943,6 +3064,11 @@ impl ShellView {
             // The native tool window has no in-card header (OS titlebar only),
             // so the page header + name input live at the top of the body.
             body = body.child(self.folder_editor_new_name_block(&view, theme, false, cx));
+        }
+        if !view.is_new {
+            // Connection defaults first: links into the Session Editor's
+            // folder-defaults mode for the types with type-specific fields.
+            body = body.child(self.folder_editor_session_defaults(&view, theme, cx));
         }
         body = body.child(self.folder_editor_group(
             &view,
@@ -3225,6 +3351,56 @@ impl ShellView {
                         .child(label),
                 )
                 .child(input),
+        )
+    }
+
+    /// "Session defaults" group (edit mode only): heading + one-line hint and
+    /// one entry per connection type with type-specific fields (SSH / Telnet /
+    /// Serial). Each entry opens the Session Editor in folder-defaults mode on
+    /// the current folder for that type.
+    fn folder_editor_session_defaults(
+        &self,
+        view: &FolderEditorView,
+        theme: &Theme,
+        cx: &mut Context<ShellView>,
+    ) -> Div {
+        let pending = self.folder_editor.save_pending;
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .px(px(16.0))
+            .py_2p5();
+        for entry in folder_session_defaults_entries(view) {
+            let entry = *entry;
+            row = row.child(folder_button(
+                entry.id,
+                entry.label,
+                FolderButtonKind::Secondary,
+                !pending,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.folder_editor_open_session_defaults(entry.session_type, window, cx);
+                },
+            ));
+        }
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(folder_tr("Local sessions use the shared defaults.")),
+        );
+        super::settings_style::form_section(
+            folder_tr("Session defaults"),
+            folder_tr("Defaults inherited by sessions in this folder."),
+            super::settings_style::group(theme).child(row),
+            theme,
         )
     }
 
@@ -4172,6 +4348,9 @@ mod tests {
                 FolderFocus::Row(KEY_LOGGING_ENABLED.to_owned()),
                 FolderFocus::Row(KEY_LOGGING_FORMAT.to_owned()),
                 FolderFocus::Row(KEY_LOGGING_DIRECTORY.to_owned()),
+                FolderFocus::SessionDefaults("ssh".to_owned()),
+                FolderFocus::SessionDefaults("telnet".to_owned()),
+                FolderFocus::SessionDefaults("serial".to_owned()),
                 FolderFocus::ResetAll,
                 FolderFocus::Close,
                 FolderFocus::Save,
@@ -4192,7 +4371,23 @@ mod tests {
         );
         assert_eq!(
             folder_next_focus(&view, &FolderFocus::ResetAll, false),
+            Some(FolderFocus::SessionDefaults("serial".to_owned()))
+        );
+        assert_eq!(
+            folder_next_focus(
+                &view,
+                &FolderFocus::SessionDefaults("ssh".to_owned()),
+                false
+            ),
             Some(FolderFocus::Row(KEY_LOGGING_DIRECTORY.to_owned()))
+        );
+        assert_eq!(
+            folder_next_focus(
+                &view,
+                &FolderFocus::SessionDefaults("serial".to_owned()),
+                true
+            ),
+            Some(FolderFocus::ResetAll)
         );
         assert_eq!(
             folder_next_focus(&view, &FolderFocus::ResetAll, true),
@@ -4203,18 +4398,26 @@ mod tests {
             Some(FolderFocus::Save)
         );
 
-        // An empty projection still exposes the three buttons.
+        // An empty projection still exposes the three buttons (plus the
+        // Session defaults entries in edit mode).
         let empty = FolderEditorView {
             visible: true,
             ..FolderEditorView::default()
         };
         assert_eq!(
             folder_focusables(&empty),
-            vec![FolderFocus::ResetAll, FolderFocus::Close, FolderFocus::Save]
+            vec![
+                FolderFocus::SessionDefaults("ssh".to_owned()),
+                FolderFocus::SessionDefaults("telnet".to_owned()),
+                FolderFocus::SessionDefaults("serial".to_owned()),
+                FolderFocus::ResetAll,
+                FolderFocus::Close,
+                FolderFocus::Save,
+            ]
         );
         assert_eq!(
             folder_next_focus(&empty, &FolderFocus::None, true),
-            Some(FolderFocus::ResetAll)
+            Some(FolderFocus::SessionDefaults("ssh".to_owned()))
         );
 
         // Only explicit text / number rows are editable text targets.
@@ -4235,6 +4438,10 @@ mod tests {
             &FolderFocus::Row(KEY_LOGGING_ENABLED.to_owned())
         ));
         assert!(!folder_focus_is_text(&view, &FolderFocus::Save));
+        assert!(!folder_focus_is_text(
+            &view,
+            &FolderFocus::SessionDefaults("ssh".to_owned())
+        ));
         let mut inherited = view.clone();
         inherited.inherit_appearance = true;
         field_mut(&mut inherited, KEY_FONT_SIZE).state = "inherit".to_owned();
@@ -4910,6 +5117,14 @@ mod tests {
         assert_eq!(folder_tr("Overrides cleared."), "已清除覆盖项。");
         assert_eq!(folder_tr("No options."), "无选项。");
         assert_eq!(folder_tr("No settings."), "没有设置项。");
+        assert_eq!(folder_tr("Session defaults"), "会话默认值");
+        assert_eq!(
+            folder_tr("Defaults inherited by sessions in this folder."),
+            "文件夹下的会话默认继承这些值。"
+        );
+        assert_eq!(folder_tr("SSH"), "SSH");
+        assert_eq!(folder_tr("Telnet"), "Telnet");
+        assert_eq!(folder_tr("Serial"), "串口");
         // Catalog-backed strings still resolve through `i18n::t`.
         assert_eq!(folder_tr("Reset All"), "全部重置");
         assert_eq!(folder_tr("Save"), "保存");
@@ -4958,6 +5173,10 @@ mod tests {
         let focusables = folder_focusables(&view);
         assert_eq!(focusables[0], FolderFocus::Name);
         assert!(!focusables.contains(&FolderFocus::ResetAll));
+        assert!(!focusables
+            .iter()
+            .any(|focus| matches!(focus, FolderFocus::SessionDefaults(_))));
+        assert!(folder_session_defaults_entries(&view).is_empty());
         assert_eq!(focusables.last(), Some(&FolderFocus::Save));
         assert!(folder_focus_is_text(&view, &FolderFocus::Name));
         assert!(!folder_focus_is_text(&open_view(), &FolderFocus::Name));
@@ -4979,6 +5198,78 @@ mod tests {
         // Edit-mode view never focuses a name input.
         let edit = open_view();
         assert!(!folder_focusables(&edit).contains(&FolderFocus::Name));
+    }
+
+    #[test]
+    fn session_defaults_entries_are_edit_mode_only_and_open_the_host_editor() {
+        let edit = open_view();
+        let entries = folder_session_defaults_entries(&edit);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.session_type)
+                .collect::<Vec<_>>(),
+            vec!["ssh", "telnet", "serial"]
+        );
+        assert_eq!(
+            entries.iter().map(|entry| entry.label).collect::<Vec<_>>(),
+            vec!["SSH", "Telnet", "Serial"]
+        );
+        let mut ids = entries.iter().map(|entry| entry.id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
+        // New-folder mode creates an empty folder: no session-type entries.
+        assert!(folder_session_defaults_entries(&new_view()).is_empty());
+        let mut calls = Vec::new();
+        for (entry, session_type) in entries.iter().zip(["ssh", "telnet", "serial"]) {
+            let action = folder_session_defaults_action(entry);
+            assert_call(
+                &action,
+                "open_folder_defaults_editor",
+                vec![HostArg::Str(session_type.to_owned())],
+            );
+            calls.push(session_type);
+        }
+        assert_eq!(calls, vec!["ssh", "telnet", "serial"]);
+        // Tab order: field rows -> SSH / Telnet / Serial -> Reset All -> Close / Save.
+        let focusables = folder_focusables(&edit);
+        let ssh = focusables
+            .iter()
+            .position(|focus| focus == &FolderFocus::SessionDefaults("ssh".to_owned()))
+            .expect("ssh entry focus");
+        assert_eq!(
+            focusables[ssh - 1],
+            FolderFocus::Row(KEY_LOGGING_DIRECTORY.to_owned())
+        );
+        assert_eq!(focusables[ssh + 3], FolderFocus::ResetAll);
+        // Space / Enter on a focused entry opens that type's Session Editor
+        // defaults instead of saving; in new-folder mode the entry is inert.
+        let mut state = FolderEditorState::default();
+        state.focus = FolderFocus::SessionDefaults("telnet".to_owned());
+        assert_eq!(
+            intent(&edit, &state, "space", Some(" ")),
+            FolderKeyIntent::OpenSessionDefaults("telnet".to_owned())
+        );
+        assert_eq!(
+            intent(&edit, &state, "enter", None),
+            FolderKeyIntent::OpenSessionDefaults("telnet".to_owned())
+        );
+        assert_eq!(intent(&edit, &state, "up", None), FolderKeyIntent::Ignore);
+        let new = new_view();
+        assert_eq!(intent(&new, &state, "enter", None), FolderKeyIntent::Ignore);
+        assert_eq!(
+            intent(&new, &state, "space", Some(" ")),
+            FolderKeyIntent::Ignore
+        );
+        // A hidden entries focus normalizes back to the first focusable (the
+        // name input in new-folder mode).
+        let mut state = FolderEditorState::default();
+        state.sync(&new);
+        assert_eq!(state.focus, FolderFocus::Name);
+        state.focus = FolderFocus::SessionDefaults("ssh".to_owned());
+        state.sync(&new);
+        assert_eq!(state.focus, FolderFocus::Name);
     }
 
     #[test]

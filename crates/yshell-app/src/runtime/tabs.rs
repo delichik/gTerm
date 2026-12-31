@@ -2955,19 +2955,21 @@ impl AppRuntime {
             .map(|retained| match &retained.kind {
                 RetainedRemoteTargetKind::SavedSession { profile_id } => self
                     .config_document
-                    .find_session(profile_id)
-                    .map(|profile| match profile.session_type {
+                    .resolve_session(profile_id)
+                    .map(|resolved| match resolved.session.session_type {
                         yshell_config::SessionType::Ssh => format!(
                             "{}@{}:{}",
-                            profile.username.as_deref().unwrap_or("user"),
-                            profile.host,
-                            profile.port
+                            resolved.session.username.as_deref().unwrap_or("user"),
+                            resolved.session.host,
+                            resolved.session.port
                         ),
                         yshell_config::SessionType::Telnet => {
-                            format!("{}:{}", profile.host, profile.port)
+                            format!("{}:{}", resolved.session.host, resolved.session.port)
                         }
                         yshell_config::SessionType::Serial => {
-                            crate::session_runtime::serial_target_label(&profile.effective_serial())
+                            crate::session_runtime::serial_target_label(
+                                &resolved.session.effective_serial(),
+                            )
                         }
                         yshell_config::SessionType::Local => String::new(),
                     })

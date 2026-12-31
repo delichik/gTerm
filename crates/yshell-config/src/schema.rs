@@ -204,6 +204,18 @@ pub struct FolderProfile {
     /// Login script inherited by sessions below this folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_script: Option<LoginScriptProfile>,
+    /// SSH Connection page defaults for sessions below this folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_connection: Option<SshConnectionProfile>,
+    /// Telnet Connection page defaults for sessions below this folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet_connection: Option<TelnetConnectionProfile>,
+    /// Serial Connection page defaults for sessions below this folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_connection: Option<SerialConnectionProfile>,
+    /// SSH Authentication page defaults (username/auth/algorithms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_authentication: Option<SshAuthenticationProfile>,
     /// Free-form notes shown in the folder/session editor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
@@ -227,6 +239,10 @@ impl FolderProfile {
             sftp: None,
             tunnel: None,
             login_script: None,
+            ssh_connection: None,
+            telnet_connection: None,
+            serial_connection: None,
+            ssh_authentication: None,
             notes: None,
         }
     }
@@ -556,6 +572,101 @@ impl SerialProfile {
     }
 }
 
+/// SSH connection-page defaults stored on a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshConnectionProfile {
+    /// Target host name or address.
+    pub host: String,
+    /// TCP port.
+    pub port: u16,
+    /// Character encoding used by the connection.
+    pub encoding: Encoding,
+}
+
+impl Default for SshConnectionProfile {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: default_ssh_port(),
+            encoding: Encoding::default(),
+        }
+    }
+}
+
+/// Telnet connection-page defaults stored on a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelnetConnectionProfile {
+    /// Target host name or address.
+    pub host: String,
+    /// TCP port (Telnet default 23).
+    pub port: u16,
+    /// Character encoding used by the connection.
+    pub encoding: Encoding,
+    /// Local echo behavior.
+    pub local_echo: TelnetLocalEcho,
+}
+
+impl Default for TelnetConnectionProfile {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: 23,
+            encoding: Encoding::default(),
+            local_echo: TelnetLocalEcho::default(),
+        }
+    }
+}
+
+/// Serial connection-page defaults stored on a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerialConnectionProfile {
+    /// Serial line settings.
+    pub serial: SerialProfile,
+    /// Character encoding used by the connection.
+    pub encoding: Encoding,
+}
+
+/// SSH authentication-page defaults stored on a folder.
+///
+/// One page covers username, auth method and the algorithm allowlist, matching
+/// the session editor's Authentication page (page-level Inherit/Custom).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshAuthenticationProfile {
+    /// Login user name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Inline auth profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthProfile>,
+    /// Legacy auth profile id lookup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_profile_id: Option<String>,
+    /// SSH algorithm allowlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub algorithms: Option<yshell_ssh::SshAlgorithmPolicy>,
+}
+
+/// Page-level Custom markers for saved sessions.
+///
+/// Connection and Authentication pages are stored as flat fields for
+/// backward compatibility, so an explicit page whose values happen to equal
+/// the inherited page needs a persisted marker. `SessionProfile` keeps this
+/// optional: configs without it infer the legacy behaviour (connection is
+/// explicit for SSH/Telnet/Serial; authentication is explicit when username,
+/// auth or algorithms are stored).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionExplicitPages {
+    /// Connection page (host/port/serial/telnet/encoding) is a local override.
+    pub connection: bool,
+    /// SSH Authentication page (username/auth/algorithms) is a local override.
+    pub authentication: bool,
+}
+
 /// Saved SSH/Telnet/serial/LOCAL session profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionProfile {
@@ -612,6 +723,10 @@ pub struct SessionProfile {
     /// Serial-port options; `None` keeps the built-in defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<SerialProfile>,
+    /// Page-level Custom markers for the Connection and Authentication pages.
+    /// `None` on legacy sessions → inferred from stored values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_pages: Option<SessionExplicitPages>,
     /// SSH algorithm policy; `None` selects the built-in modern defaults.
     ///
     /// Only meaningful for SSH sessions.
@@ -645,6 +760,7 @@ impl SessionProfile {
             encoding: Encoding::default(),
             telnet: None,
             serial: None,
+            explicit_pages: None,
             algorithms: None,
         }
     }
@@ -699,6 +815,23 @@ impl SessionProfile {
     #[must_use]
     pub fn effective_telnet(&self) -> TelnetProfile {
         self.telnet.clone().unwrap_or_default()
+    }
+
+    /// Page-level Custom flags, inferring legacy behaviour when the saved
+    /// profile has no explicit marker.
+    #[must_use]
+    pub fn explicit_pages_or_inferred(&self) -> SessionExplicitPages {
+        if let Some(pages) = self.explicit_pages {
+            return pages;
+        }
+        SessionExplicitPages {
+            connection: self.session_type != SessionType::Local,
+            authentication: self.session_type == SessionType::Ssh
+                && (self.username.is_some()
+                    || self.auth.is_some()
+                    || self.auth_profile_id.is_some()
+                    || self.algorithms.is_some()),
+        }
     }
 
     /// Returns the serial options to use: the embedded profile or defaults.
@@ -1972,6 +2105,99 @@ impl ConfigDocument {
         session: &SessionProfile,
         folder_chain: &[&FolderProfile],
     ) -> ResolvedSessionProfile {
+        let mut resolved_session = session.clone();
+        let explicit = session.explicit_pages_or_inferred();
+
+        // --- Connection page: page-level inherit by session type -------------
+        if !explicit.connection {
+            match session.session_type {
+                SessionType::Ssh => {
+                    let connection = folder_chain
+                        .iter()
+                        .find_map(|folder| folder.ssh_connection.as_ref())
+                        .cloned()
+                        .unwrap_or_default();
+                    resolved_session.host = connection.host;
+                    resolved_session.port = connection.port;
+                    resolved_session.encoding = connection.encoding;
+                }
+                SessionType::Telnet => {
+                    let connection = folder_chain
+                        .iter()
+                        .find_map(|folder| folder.telnet_connection.as_ref())
+                        .cloned()
+                        .unwrap_or_default();
+                    resolved_session.host = connection.host;
+                    resolved_session.port = connection.port;
+                    resolved_session.encoding = connection.encoding;
+                    resolved_session.telnet = Some(TelnetProfile {
+                        local_echo: connection.local_echo,
+                    });
+                }
+                SessionType::Serial => {
+                    let connection = folder_chain
+                        .iter()
+                        .find_map(|folder| folder.serial_connection.as_ref())
+                        .cloned()
+                        .unwrap_or_default();
+                    resolved_session.host = connection.serial.port.clone();
+                    resolved_session.port = 0;
+                    resolved_session.encoding = connection.encoding;
+                    resolved_session.serial = Some(connection.serial);
+                }
+                SessionType::Local => {
+                    resolved_session.host.clear();
+                    resolved_session.port = 0;
+                    resolved_session.encoding = Encoding::Utf8;
+                }
+            }
+        }
+
+        // --- Authentication page (SSH): username + auth + algorithms --------
+        let auth = if session.session_type == SessionType::Ssh {
+            if !explicit.authentication {
+                let inherited = folder_chain.iter().find_map(|folder| {
+                    if let Some(page) = folder.ssh_authentication.as_ref() {
+                        Some((
+                            page.username.clone(),
+                            page.auth.clone(),
+                            page.auth_profile_id.clone(),
+                            page.algorithms.clone(),
+                        ))
+                    } else if folder.auth.is_some() || folder.auth_profile_id.is_some() {
+                        Some((
+                            None,
+                            folder.auth.clone(),
+                            folder.auth_profile_id.clone(),
+                            None,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let (username, own_auth, auth_profile_id, algorithms) =
+                    inherited.unwrap_or((None, None, None, None));
+                resolved_session.username = username;
+                resolved_session.auth = own_auth;
+                resolved_session.auth_profile_id = auth_profile_id;
+                resolved_session.algorithms = algorithms;
+            }
+            resolved_session.auth.clone().or_else(|| {
+                resolved_session
+                    .auth_profile_id
+                    .as_deref()
+                    .and_then(|id| self.auth_profiles.get(id))
+                    .cloned()
+            })
+        } else {
+            self.resolve_session_own_auth(session).cloned().or_else(|| {
+                folder_chain
+                    .iter()
+                    .find_map(|folder| self.resolve_folder_own_auth(folder))
+                    .cloned()
+            })
+        };
+
         let appearance = nearest_or(
             std::iter::once(session.appearance.as_ref())
                 .chain(folder_chain.iter().map(|folder| folder.appearance.as_ref())),
@@ -1985,12 +2211,6 @@ impl ConfigDocument {
         )
         .clone();
         let terminal = resolve_terminal_profile(session, folder_chain, &self.terminal);
-        let auth = self.resolve_session_own_auth(session).cloned().or_else(|| {
-            folder_chain
-                .iter()
-                .find_map(|folder| self.resolve_folder_own_auth(folder))
-                .cloned()
-        });
         let proxy_profile_id = session.proxy_profile_id.as_deref().or_else(|| {
             folder_chain
                 .iter()
@@ -2029,7 +2249,7 @@ impl ConfigDocument {
             logging,
             terminal,
             login_script,
-            session: session.clone(),
+            session: resolved_session,
         }
     }
 
@@ -3704,6 +3924,162 @@ sftp_download_directory = "D:\\Downloads\\yshell"
             .login_script
             .as_ref()
             .is_some_and(LoginScriptProfile::is_empty));
+    }
+
+    #[test]
+    fn folder_connection_defaults_inherit_by_session_type() {
+        let mut document = ConfigDocument::default();
+        let mut folder = FolderProfile::new("ops", "Ops");
+        folder.ssh_connection = Some(SshConnectionProfile {
+            host: "ssh.ops.test".to_owned(),
+            port: 2222,
+            encoding: Encoding::Utf8,
+        });
+        folder.telnet_connection = Some(TelnetConnectionProfile {
+            host: "telnet.ops.test".to_owned(),
+            port: 2323,
+            encoding: Encoding::Utf8,
+            local_echo: TelnetLocalEcho::ForceLocal,
+        });
+        folder.serial_connection = Some(SerialConnectionProfile {
+            serial: SerialProfile {
+                port: "COM7".to_owned(),
+                baud_rate: 9600,
+                ..SerialProfile::default()
+            },
+            encoding: Encoding::Utf8,
+        });
+
+        let inherit = Some(SessionExplicitPages {
+            connection: false,
+            authentication: false,
+        });
+        let mut ssh = SessionProfile::new("ssh", "SSH", "ignored.example");
+        ssh.explicit_pages = inherit;
+        folder.sessions.push(ssh);
+        let mut telnet = SessionProfile::new_telnet("telnet", "Telnet", "ignored", 1);
+        telnet.explicit_pages = inherit;
+        folder.sessions.push(telnet);
+        let mut serial = SessionProfile::new_serial(
+            "serial",
+            "Serial",
+            SerialProfile {
+                port: "COM1".to_owned(),
+                ..SerialProfile::default()
+            },
+        );
+        serial.explicit_pages = inherit;
+        folder.sessions.push(serial);
+        let mut local = SessionProfile::new_local("local", "Local");
+        local.explicit_pages = inherit;
+        folder.sessions.push(local);
+
+        // Nearest folder wins over its parent.
+        let mut child = FolderProfile::new("child", "Child");
+        child.ssh_connection = Some(SshConnectionProfile {
+            host: "ssh.child.test".to_owned(),
+            port: 2200,
+            encoding: Encoding::Utf8,
+        });
+        let mut child_ssh = SessionProfile::new("child-ssh", "Child SSH", "ignored");
+        child_ssh.explicit_pages = inherit;
+        child.sessions.push(child_ssh);
+        folder.folders.push(child);
+        document.folders.push(folder);
+
+        let resolved = document.resolve_session("ssh").expect("ssh resolve");
+        assert_eq!(resolved.session.host, "ssh.ops.test");
+        assert_eq!(resolved.session.port, 2222);
+        let resolved = document.resolve_session("telnet").expect("telnet resolve");
+        assert_eq!(resolved.session.host, "telnet.ops.test");
+        assert_eq!(resolved.session.port, 2323);
+        assert_eq!(
+            resolved.session.effective_telnet().local_echo,
+            TelnetLocalEcho::ForceLocal
+        );
+        let resolved = document.resolve_session("serial").expect("serial resolve");
+        assert_eq!(resolved.session.host, "COM7");
+        assert_eq!(resolved.session.effective_serial().baud_rate, 9600);
+        assert_eq!(resolved.session.port, 0);
+        let local = document.resolve_session("local").expect("local resolve");
+        assert!(local.session.host.is_empty());
+        assert_eq!(local.session.port, 0);
+        let child = document
+            .resolve_session("child-ssh")
+            .expect("child resolve");
+        assert_eq!(child.session.host, "ssh.child.test");
+        assert_eq!(child.session.port, 2200);
+
+        // An explicit Connection page keeps the session's own values.
+        let explicit = SessionProfile::new("explicit", "Explicit", "own.example");
+        document.folders[0].sessions.push(explicit);
+        let resolved = document
+            .resolve_session("explicit")
+            .expect("explicit resolve");
+        assert_eq!(resolved.session.host, "own.example");
+        assert_eq!(resolved.session.port, 22);
+    }
+
+    #[test]
+    fn folder_authentication_page_inherits_username_auth_and_algorithms() {
+        let mut document = ConfigDocument::default();
+        let policy = yshell_ssh::SshAlgorithmPolicy::default();
+        let mut folder = FolderProfile::new("ops", "Ops");
+        folder.ssh_authentication = Some(SshAuthenticationProfile {
+            username: Some("ops-user".to_owned()),
+            auth: Some(AuthProfile {
+                id: "auth-ops".to_owned(),
+                name: "Ops agent".to_owned(),
+                method: AuthMethod::Agent,
+            }),
+            auth_profile_id: None,
+            algorithms: Some(policy.clone()),
+        });
+        let mut ssh = SessionProfile::new("ssh", "SSH", "host.test");
+        ssh.username = Some("own-user".to_owned());
+        ssh.explicit_pages = Some(SessionExplicitPages {
+            connection: true,
+            authentication: false,
+        });
+        folder.sessions.push(ssh);
+        document.folders.push(folder);
+
+        let resolved = document.resolve_session("ssh").expect("resolve");
+        assert_eq!(resolved.session.username.as_deref(), Some("ops-user"));
+        assert_eq!(
+            resolved.auth.as_ref().map(|auth| auth.id.as_str()),
+            Some("auth-ops")
+        );
+        assert_eq!(resolved.session.effective_algorithms(), policy);
+
+        // Draft preview with an inheriting Authentication page resolves the same.
+        let mut draft = SessionProfile::new("draft", "Draft", "host.test");
+        draft.explicit_pages = Some(SessionExplicitPages {
+            connection: true,
+            authentication: false,
+        });
+        let preview = document.resolve_session_draft(&draft, "ops");
+        assert_eq!(preview.session.username.as_deref(), Some("ops-user"));
+        assert!(preview.auth.is_some());
+    }
+
+    #[test]
+    fn legacy_session_without_markers_keeps_explicit_connection() {
+        let mut document = ConfigDocument::default();
+        let mut folder = FolderProfile::new("ops", "Ops");
+        folder.ssh_connection = Some(SshConnectionProfile {
+            host: "folder.test".to_owned(),
+            port: 2222,
+            encoding: Encoding::Utf8,
+        });
+        let legacy = SessionProfile::new("legacy", "Legacy", "legacy.test");
+        assert!(legacy.explicit_pages.is_none());
+        folder.sessions.push(legacy);
+        document.folders.push(folder);
+
+        let resolved = document.resolve_session("legacy").expect("resolve");
+        assert_eq!(resolved.session.host, "legacy.test");
+        assert_eq!(resolved.session.port, 22);
     }
 
     #[test]

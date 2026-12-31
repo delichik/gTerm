@@ -451,12 +451,19 @@ fn dispatch_inner(runtime: &mut AppRuntime, method: &str, args: &Value) -> Resul
         "select_session_editor_authentication" => Ok(projection_json(
             &runtime.select_session_editor_authentication(),
         )),
+        "select_session_editor_connection" => {
+            Ok(projection_json(&runtime.select_session_editor_connection()))
+        }
         "select_session_editor_login_script" => Ok(projection_json(
             &runtime.select_session_editor_login_script(),
         )),
         "set_editor_inherit_auth" => {
             let a0 = arg_bool(args, 0)?;
             Ok(projection_json(&runtime.set_editor_inherit_auth(a0)))
+        }
+        "set_editor_inherit_connection" => {
+            let a0 = arg_bool(args, 0)?;
+            Ok(projection_json(&runtime.set_editor_inherit_connection(a0)))
         }
         "set_editor_inherit_login_script" => {
             let a0 = arg_bool(args, 0)?;

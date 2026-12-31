@@ -1115,7 +1115,11 @@ impl AppRuntime {
             self.record_quick_connect_usage(&target);
             return;
         };
-        let Some(profile) = self.config_document.find_session(&profile_id).cloned() else {
+        let Some(profile) = self
+            .config_document
+            .resolve_session(&profile_id)
+            .map(|resolved| resolved.session)
+        else {
             return;
         };
         self.mark_saved_session_used(&profile_id);
@@ -1205,7 +1209,11 @@ impl AppRuntime {
         // (时间戳, 种类优先级, 行)：同目标同时存在 saved/recent 时优先显示 saved（带会话名）。
         let mut rows: Vec<(i64, u8, QuickConnectRowData)> = Vec::new();
         for (profile_id, last_used_at) in &self.recent_saved_usage {
-            let Some(profile) = self.config_document.find_session(profile_id) else {
+            let Some(profile) = self
+                .config_document
+                .resolve_session(profile_id)
+                .map(|resolved| resolved.session)
+            else {
                 continue;
             };
             if profile.session_type != SessionType::Ssh {
@@ -1326,7 +1334,10 @@ impl AppRuntime {
         session_type: SessionType,
     ) -> Option<String> {
         self.recent_saved_usage.iter().find_map(|(profile_id, _)| {
-            let profile = self.config_document.find_session(profile_id)?;
+            let profile = self
+                .config_document
+                .resolve_session(profile_id)
+                .map(|resolved| resolved.session)?;
             if profile.session_type != session_type {
                 return None;
             }

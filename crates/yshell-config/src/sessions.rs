@@ -23,7 +23,9 @@ use crate::{
     },
     schema::{
         AppearanceProfile, AuthProfile, FolderExplicitSections, FolderProfile, LoggingProfile,
-        LoginScriptProfile, SessionProfile, SftpProfile, TerminalProfile, TunnelProfile,
+        LoginScriptProfile, SerialConnectionProfile, SessionProfile, SftpProfile,
+        SshAuthenticationProfile, SshConnectionProfile, TelnetConnectionProfile, TerminalProfile,
+        TunnelProfile,
     },
 };
 
@@ -109,6 +111,14 @@ struct FolderMetaFile {
     pub tunnel: Option<TunnelProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_script: Option<LoginScriptProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_connection: Option<SshConnectionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet_connection: Option<TelnetConnectionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_connection: Option<SerialConnectionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_authentication: Option<SshAuthenticationProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -559,6 +569,10 @@ impl SessionTreeStore {
             sftp: folder.sftp.clone(),
             tunnel: folder.tunnel.clone(),
             login_script: folder.login_script.clone(),
+            ssh_connection: folder.ssh_connection.clone(),
+            telnet_connection: folder.telnet_connection.clone(),
+            serial_connection: folder.serial_connection.clone(),
+            ssh_authentication: folder.ssh_authentication.clone(),
             notes: folder.notes.clone(),
         };
         atomic_write_toml(&folder_path.join(FOLDER_META_FILE_NAME), &meta)
@@ -618,6 +632,10 @@ impl SessionTreeStore {
                         sftp: None,
                         tunnel: None,
                         login_script: None,
+                        ssh_connection: None,
+                        telnet_connection: None,
+                        serial_connection: None,
+                        ssh_authentication: None,
                         notes: None,
                     }
                 }
@@ -635,6 +653,10 @@ impl SessionTreeStore {
                 sftp: None,
                 tunnel: None,
                 login_script: None,
+                ssh_connection: None,
+                telnet_connection: None,
+                serial_connection: None,
+                ssh_authentication: None,
                 notes: None,
             }
         };
@@ -700,6 +722,10 @@ impl SessionTreeStore {
             sftp: meta.sftp,
             tunnel: meta.tunnel,
             login_script: meta.login_script,
+            ssh_connection: meta.ssh_connection,
+            telnet_connection: meta.telnet_connection,
+            serial_connection: meta.serial_connection,
+            ssh_authentication: meta.ssh_authentication,
             notes: meta.notes,
         })
     }
@@ -899,6 +925,31 @@ mod tests {
                 },
             }],
         });
+        folder.ssh_connection = Some(SshConnectionProfile {
+            host: "ssh.dev.test".to_owned(),
+            port: 2222,
+            encoding: Encoding::Utf8,
+        });
+        folder.telnet_connection = Some(TelnetConnectionProfile {
+            host: "telnet.dev.test".to_owned(),
+            port: 2323,
+            encoding: Encoding::Utf8,
+            local_echo: TelnetLocalEcho::Disabled,
+        });
+        folder.serial_connection = Some(SerialConnectionProfile {
+            serial: SerialProfile {
+                port: "COM9".to_owned(),
+                baud_rate: 57600,
+                ..SerialProfile::default()
+            },
+            encoding: Encoding::Utf8,
+        });
+        folder.ssh_authentication = Some(SshAuthenticationProfile {
+            username: Some("dev-user".to_owned()),
+            auth: None,
+            auth_profile_id: None,
+            algorithms: None,
+        });
         let mut session = SessionProfile::new("saved-dev", "Dev box", "dev.test");
         session.icon = Some("server".to_owned());
         folder.sessions.push(session);
@@ -916,6 +967,36 @@ mod tests {
             "login"
         );
         assert_eq!(folder.sessions[0].icon.as_deref(), Some("server"));
+        assert_eq!(
+            folder.ssh_connection.as_ref().expect("ssh connection").port,
+            2222
+        );
+        assert_eq!(
+            folder
+                .telnet_connection
+                .as_ref()
+                .expect("telnet connection")
+                .local_echo,
+            TelnetLocalEcho::Disabled
+        );
+        assert_eq!(
+            folder
+                .serial_connection
+                .as_ref()
+                .expect("serial connection")
+                .serial
+                .baud_rate,
+            57600
+        );
+        assert_eq!(
+            folder
+                .ssh_authentication
+                .as_ref()
+                .expect("ssh authentication")
+                .username
+                .as_deref(),
+            Some("dev-user")
+        );
     }
 
     #[test]

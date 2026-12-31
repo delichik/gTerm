@@ -1901,6 +1901,13 @@ pub struct ShellProjection {
     /// `editor_inherit_auth`: Authentication section inherits from the parent
     /// folder/global.
     pub editor_inherit_auth: bool,
+    /// `editor_inherit_connection`: Connection section (host/port/serial/
+    /// telnet/encoding, per session type) inherits from the parent folder.
+    pub editor_inherit_connection: bool,
+    /// `editor_folder_defaults_active`: the Session Editor is editing a
+    /// folder's per-type default pages instead of a saved session. General and
+    /// Appearance are hidden in this mode.
+    pub editor_folder_defaults_active: bool,
     /// `editor_inherit_login_script`: Login Script section inherits.
     pub editor_inherit_login_script: bool,
     /// `editor_inherit_proxy`: Proxy section inherits.
@@ -3296,6 +3303,8 @@ impl Default for ShellProjection {
             editor_icon_custom_text: Default::default(),
             editor_notes_text: Default::default(),
             editor_inherit_auth: Default::default(),
+            editor_inherit_connection: Default::default(),
+            editor_folder_defaults_active: Default::default(),
             editor_inherit_login_script: Default::default(),
             editor_inherit_proxy: Default::default(),
             editor_inherit_tunnels: Default::default(),

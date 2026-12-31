@@ -41,7 +41,9 @@ impl AppRuntime {
                 new_folder,
             )
             .map_err(AppError::from_error)?;
+        let previous_inherit_connection = self.editor.inherit_connection;
         self.editor.target_folder_id = new_folder_id;
+        self.editor_on_target_folder_changed(previous_inherit_connection);
         self.new_folder_name.clear();
         self.set_status_kind(
             "session-folder-created",
@@ -137,7 +139,9 @@ impl AppRuntime {
         }
         // 复用编辑器初始化，再改目标文件夹并重建主题基线；投影与 dirty 基线必须在这之后取。
         let _ = self.start_new_saved_session_editor();
+        let previous_inherit_connection = self.editor.inherit_connection;
         self.editor.target_folder_id = folder_id.to_owned();
+        self.editor_on_target_folder_changed(previous_inherit_connection);
         self.editor_set_theme_baseline(None);
         self.editor_baseline = Some(self.editor.clone());
         self.set_status_kind(
@@ -261,8 +265,8 @@ impl AppRuntime {
     pub fn open_saved_session(&mut self, profile_id: &str) -> AppResult<AppProjection> {
         let profile = self
             .config_document
-            .find_session(profile_id)
-            .cloned()
+            .resolve_session(profile_id)
+            .map(|resolved| resolved.session)
             .ok_or_else(|| AppError::new(format!("saved session `{profile_id}` was not found")))?;
         // Global routing rule: reuse the focused tab only when it is reusable
         // (local shell / new page / disconnected terminal or SFTP); otherwise
@@ -287,8 +291,8 @@ impl AppRuntime {
     pub fn open_saved_session_sftp(&mut self, profile_id: &str) -> AppResult<AppProjection> {
         let profile = self
             .config_document
-            .find_session(profile_id)
-            .cloned()
+            .resolve_session(profile_id)
+            .map(|resolved| resolved.session)
             .ok_or_else(|| AppError::new(format!("saved session `{profile_id}` was not found")))?;
         if profile.session_type != yshell_config::SessionType::Ssh {
             return Err(AppError::new("SFTP is only available for SSH sessions"));
@@ -343,8 +347,8 @@ impl AppRuntime {
     pub fn open_saved_session_in_new_tab(&mut self, profile_id: &str) -> AppResult<AppProjection> {
         let profile = self
             .config_document
-            .find_session(profile_id)
-            .cloned()
+            .resolve_session(profile_id)
+            .map(|resolved| resolved.session)
             .ok_or_else(|| AppError::new(format!("saved session `{profile_id}` was not found")))?;
         // Forced new tab: open a fresh new page (local shell first) and bind
         // the saved session there. The previously focused tab is untouched.

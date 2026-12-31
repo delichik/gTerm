@@ -195,11 +195,9 @@ impl AppRuntime {
         size: PtySize,
         mode: LocalAttachMode,
     ) -> AppResult<AppProjection> {
-        if let LocalAttachMode::Saved(reuse_tab_id) = &mode {
-            if let Some(tab_id) = reuse_tab_id {
-                runtime.retarget_tab_id(tab_id);
-                self.adopt_reused_tab_terminal_screen(&mut runtime, Some(tab_id));
-            }
+        if let LocalAttachMode::Saved(Some(tab_id)) = &mode {
+            runtime.retarget_tab_id(tab_id);
+            self.adopt_reused_tab_terminal_screen(&mut runtime, Some(tab_id));
         }
         let session_id = runtime.session_id().clone();
         let tab_id = runtime.tab_id().clone();

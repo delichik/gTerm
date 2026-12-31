@@ -9,9 +9,10 @@ use crate::{
 use yshell_config::{
     AuthMethod as ConfigAuthMethod, Encoding, FolderProfile, LoggingProfile, LoginScriptProfile,
     LoginStep, LoginStepAction, ProxyProfile, QuickConnectTarget, ResolvedSessionProfile,
-    SerialFlowControl, SerialNewline, SerialParity, SerialProfile, SerialStopBits, SessionProfile,
-    SessionType, TelnetLocalEcho, TelnetProfile, TerminalProfile, ThemeCatalog, TunnelForward,
-    TunnelForwardKind, TunnelProfile, LOGIN_STEP_MAX_WAIT_MILLIS,
+    SerialConnectionProfile, SerialFlowControl, SerialNewline, SerialParity, SerialProfile,
+    SerialStopBits, SessionExplicitPages, SessionProfile, SessionType, SshAuthenticationProfile,
+    SshConnectionProfile, TelnetConnectionProfile, TelnetLocalEcho, TelnetProfile, TerminalProfile,
+    ThemeCatalog, TunnelForward, TunnelForwardKind, TunnelProfile, LOGIN_STEP_MAX_WAIT_MILLIS,
 };
 use yshell_core::SessionState;
 use yshell_ssh::{
@@ -47,6 +48,14 @@ impl AppRuntime {
         self.editor_section = EditorSection::General;
         self.editor_auth_test_status = EditorAuthTestStatus::Hint;
         self.editor_clear_sub_dialogs();
+        // 普通新建：目标文件夹链对当前类型定义了 Connection 默认值则继承并
+        // 回填显示值，否则 Custom + 内置默认（SSH 空 host/22、Telnet 空 host/23、
+        // Serial 默认、Local 无连接）。预填入口会在之后强制改为显式。
+        self.editor_apply_new_draft_connection_inheritance();
+        if self.editor.inherit_auth {
+            // Inherit 页面显示父级生效值（用户名 / 认证 / 算法）。
+            self.editor_mirror_parent_auth();
+        }
         self.editor_set_theme_baseline(None);
     }
 
@@ -122,6 +131,19 @@ impl AppRuntime {
                 self.editor.telnet_port_text.clear();
                 self.editor.encoding = Encoding::Utf8;
             }
+        }
+        // 预填（命令行 / 快速连接 / 模板）是显式目标：Connection 不继承，
+        // 带 SSH 认证内容的预填也视为显式 Authentication。
+        self.editor.inherit_connection = false;
+        if prefill.username.is_some()
+            || prefill.auth.is_some()
+            || prefill.auth_profile_id.is_some()
+            || prefill.algorithms.is_some()
+        {
+            self.editor.inherit_auth = false;
+        }
+        if prefill.session_type == SessionType::Local {
+            self.editor_clear_connection_display();
         }
         self.editor_baseline = Some(self.editor.clone());
         let title = self.editor.name.clone();
@@ -239,10 +261,18 @@ impl AppRuntime {
             .resolve_session(&profile_id)
             .ok_or_else(|| AppError::new(format!("saved session `{profile_id}` was not found")))?;
         self.editor = self.editor_from_resolved_session(&resolved);
+        let explicit_pages = self
+            .config_document
+            .find_session(&profile_id)
+            .map(|profile| profile.explicit_pages_or_inferred())
+            .unwrap_or_default();
         // --- session-editor：icon / notes / 页级 Inherit / login script 步骤 ----
         // `editor_from_resolved_session` 在 `ssh_config.rs`（不在本波改写范围），
         // 基础层新增的字段在这里补齐，避免两处快照漂移。
         self.editor_apply_resolved_session(&resolved);
+        self.editor.inherit_connection =
+            !explicit_pages.connection && resolved.session.session_type != SessionType::Local;
+        self.editor.inherit_auth = !explicit_pages.authentication;
         self.editor_baseline = Some(self.editor.clone());
         self.editor_discard_dialog_visible = false;
         self.editor_modal_visible = true;
@@ -290,10 +320,28 @@ impl AppRuntime {
     }
 
     pub fn close_session_editor_modal(&mut self) -> AppProjection {
+        let folder_defaults = self.editor.folder_defaults.clone();
         self.editor_modal_visible = false;
         self.editor_discard_dialog_visible = false;
         self.editor_baseline = None;
         self.editor_clear_sub_dialogs();
+        if let Some(target) = folder_defaults {
+            self.editor.folder_defaults = None;
+            // 返回文件夹编辑器：保留其草稿（不重新 open_folder_editor 重载）。
+            self.folder_editor.visible = true;
+            let folder_name = self
+                .config_document
+                .find_folder(&target.folder_id)
+                .map(|folder| folder.name.clone())
+                .unwrap_or_default();
+            self.set_status_kind(
+                "folder-defaults-opened",
+                format!("Opened folder defaults for `{folder_name}`."),
+                folder_name,
+                String::new(),
+            );
+            return self.projection();
+        }
         self.set_status_kind(
             "editor-closed",
             "Closed Session Editor.".to_owned(),
@@ -320,6 +368,11 @@ impl AppRuntime {
 
     pub fn select_session_editor_general(&mut self) -> AppProjection {
         self.editor_section = EditorSection::General;
+        self.projection()
+    }
+
+    pub fn select_session_editor_connection(&mut self) -> AppProjection {
+        self.editor_section = EditorSection::Connection;
         self.projection()
     }
 
@@ -372,7 +425,12 @@ impl AppRuntime {
     }
 
     pub fn select_next_editor_folder(&mut self) -> AppProjection {
+        if self.editor.folder_defaults.is_some() {
+            return self.projection();
+        }
+        let previous_inherit = self.editor.inherit_connection;
         self.rotate_editor_folder(true);
+        self.editor_on_target_folder_changed(previous_inherit);
         self.editor_refresh_theme_for_folder();
         let folder_text = self.editor_folder_legacy_text();
         self.set_status_kind(
@@ -385,7 +443,12 @@ impl AppRuntime {
     }
 
     pub fn select_previous_editor_folder(&mut self) -> AppProjection {
+        if self.editor.folder_defaults.is_some() {
+            return self.projection();
+        }
+        let previous_inherit = self.editor.inherit_connection;
         self.rotate_editor_folder(false);
+        self.editor_on_target_folder_changed(previous_inherit);
         self.editor_refresh_theme_for_folder();
         let folder_text = self.editor_folder_legacy_text();
         self.set_status_kind(
@@ -404,9 +467,18 @@ impl AppRuntime {
 
     pub fn update_editor_host(&mut self, value: &str) -> AppProjection {
         match self.editor.session_type {
-            SessionType::Ssh => self.editor.host = value.to_owned(),
-            SessionType::Telnet => self.editor.telnet_host = value.to_owned(),
-            SessionType::Serial => self.editor.serial.port = value.to_owned(),
+            SessionType::Ssh => {
+                self.detach_editor_inherit_connection();
+                self.editor.host = value.to_owned();
+            }
+            SessionType::Telnet => {
+                self.detach_editor_inherit_connection();
+                self.editor.telnet_host = value.to_owned();
+            }
+            SessionType::Serial => {
+                self.detach_editor_inherit_connection();
+                self.editor.serial.port = value.to_owned();
+            }
             SessionType::Local => {}
         }
         self.projection()
@@ -414,8 +486,14 @@ impl AppRuntime {
 
     pub fn update_editor_port(&mut self, value: &str) -> AppProjection {
         match self.editor.session_type {
-            SessionType::Ssh => self.editor.port_text = value.to_owned(),
-            SessionType::Telnet => self.editor.telnet_port_text = value.to_owned(),
+            SessionType::Ssh => {
+                self.detach_editor_inherit_connection();
+                self.editor.port_text = value.to_owned();
+            }
+            SessionType::Telnet => {
+                self.detach_editor_inherit_connection();
+                self.editor.telnet_port_text = value.to_owned();
+            }
             SessionType::Serial => {}
             SessionType::Local => {}
         }
@@ -436,7 +514,20 @@ impl AppRuntime {
                 self.editor.session_type, session_type
             )));
         }
+        if self.editor.session_type == session_type {
+            return Ok(self.projection());
+        }
+        let previous_inherit = self.editor.inherit_connection;
         self.editor.session_type = session_type;
+        if self.editor.target_session_id.is_none() && self.editor.folder_defaults.is_none() {
+            // 切换类型重新判断：新类型有父级 Connection 默认值则继承并回填，
+            // 否则显式 + 内置默认（不覆盖该类型此前已经手动编辑的值）。
+            self.editor_recompute_new_draft_connection_inheritance(previous_inherit);
+        }
+        if session_type == SessionType::Local {
+            self.editor.inherit_connection = false;
+            self.editor_clear_connection_display();
+        }
         Ok(self.projection())
     }
 
@@ -475,7 +566,7 @@ impl AppRuntime {
 
     /// `true` when the draft edits an existing saved session (type is fixed).
     pub(crate) fn editor_session_type_locked(&self) -> bool {
-        self.editor.target_session_id.is_some()
+        self.editor.target_session_id.is_some() || self.editor.folder_defaults.is_some()
     }
 
     pub(crate) fn editor_session_type_options(&self) -> Vec<EditorSessionTypeOptionData> {
@@ -515,12 +606,14 @@ impl AppRuntime {
             .and_then(|index| Encoding::ALL.get(index))
             .copied()
         {
+            self.detach_editor_inherit_connection();
             self.editor.encoding = encoding;
         }
         self.projection()
     }
 
     pub fn set_editor_encoding(&mut self, encoding: Encoding) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.encoding = encoding;
         self.projection()
     }
@@ -530,6 +623,7 @@ impl AppRuntime {
     pub fn set_editor_encoding_id(&mut self, id: &str) -> AppResult<AppProjection> {
         let encoding = Encoding::from_id(id)
             .ok_or_else(|| AppError::new(format!("unknown character encoding `{id}`")))?;
+        self.detach_editor_inherit_connection();
         self.editor.encoding = encoding;
         Ok(self.projection())
     }
@@ -537,16 +631,19 @@ impl AppRuntime {
     // --- Telnet fields -----------------------------------------------------
 
     pub fn update_editor_telnet_host(&mut self, value: &str) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.telnet_host = value.to_owned();
         self.projection()
     }
 
     pub fn update_editor_telnet_port(&mut self, value: &str) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.telnet_port_text = value.to_owned();
         self.projection()
     }
 
     pub fn set_editor_telnet_local_echo(&mut self, local_echo: TelnetLocalEcho) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.telnet.local_echo = local_echo;
         self.projection()
     }
@@ -563,6 +660,7 @@ impl AppRuntime {
                 )));
             }
         };
+        self.detach_editor_inherit_connection();
         self.editor.telnet.local_echo = local_echo;
         Ok(self.projection())
     }
@@ -571,6 +669,7 @@ impl AppRuntime {
     /// `2` disabled).
     pub fn select_editor_telnet_local_echo_index(&mut self, index: i32) -> AppProjection {
         if let Some(local_echo) = option_at(&TELNET_LOCAL_ECHO_ORDER, index) {
+            self.detach_editor_inherit_connection();
             self.editor.telnet.local_echo = local_echo;
         }
         self.projection()
@@ -583,11 +682,13 @@ impl AppRuntime {
     // --- Serial fields -----------------------------------------------------
 
     pub fn update_editor_serial_port(&mut self, value: &str) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.port = value.to_owned();
         self.projection()
     }
 
     pub fn set_editor_serial_port(&mut self, port: &str) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.port = port.to_owned();
         self.projection()
     }
@@ -599,11 +700,13 @@ impl AppRuntime {
             .trim()
             .parse::<u32>()
             .map_err(|_| AppError::new("editor serial baud rate must be a valid whole number"))?;
+        self.detach_editor_inherit_connection();
         self.editor.serial.baud_rate = baud_rate;
         Ok(self.projection())
     }
 
     pub fn set_editor_serial_baud_rate(&mut self, baud_rate: u32) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.baud_rate = baud_rate;
         self.projection()
     }
@@ -614,11 +717,13 @@ impl AppRuntime {
         let data_bits = value.trim().parse::<u8>().map_err(|_| {
             AppError::new("editor serial data bits must be a whole number between 0 and 255")
         })?;
+        self.detach_editor_inherit_connection();
         self.editor.serial.data_bits = data_bits;
         Ok(self.projection())
     }
 
     pub fn set_editor_serial_data_bits(&mut self, data_bits: u8) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.data_bits = data_bits;
         self.projection()
     }
@@ -638,6 +743,7 @@ impl AppRuntime {
             );
             return self.projection();
         }
+        self.detach_editor_inherit_connection();
         self.editor.serial.parity = parity;
         self.projection()
     }
@@ -659,6 +765,7 @@ impl AppRuntime {
                 )));
             }
         };
+        self.detach_editor_inherit_connection();
         self.editor.serial.parity = parity;
         Ok(self.projection())
     }
@@ -666,6 +773,7 @@ impl AppRuntime {
     /// Index into [`SERIAL_PARITY_ORDER`] (`none`, `odd`, `even`).
     pub fn select_editor_serial_parity_index(&mut self, index: i32) -> AppProjection {
         if let Some(parity) = option_at(&SERIAL_PARITY_ORDER, index) {
+            self.detach_editor_inherit_connection();
             self.editor.serial.parity = parity;
         }
         self.projection()
@@ -676,6 +784,7 @@ impl AppRuntime {
     }
 
     pub fn set_editor_serial_stop_bits(&mut self, stop_bits: SerialStopBits) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.stop_bits = stop_bits;
         self.projection()
     }
@@ -690,6 +799,7 @@ impl AppRuntime {
                 )));
             }
         };
+        self.detach_editor_inherit_connection();
         self.editor.serial.stop_bits = stop_bits;
         Ok(self.projection())
     }
@@ -697,6 +807,7 @@ impl AppRuntime {
     /// Index into [`SERIAL_STOP_BITS_ORDER`] (`one`, `two`).
     pub fn select_editor_serial_stop_bits_index(&mut self, index: i32) -> AppProjection {
         if let Some(stop_bits) = option_at(&SERIAL_STOP_BITS_ORDER, index) {
+            self.detach_editor_inherit_connection();
             self.editor.serial.stop_bits = stop_bits;
         }
         self.projection()
@@ -710,6 +821,7 @@ impl AppRuntime {
         &mut self,
         flow_control: SerialFlowControl,
     ) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.flow_control = flow_control;
         self.projection()
     }
@@ -725,6 +837,7 @@ impl AppRuntime {
                 )));
             }
         };
+        self.detach_editor_inherit_connection();
         self.editor.serial.flow_control = flow_control;
         Ok(self.projection())
     }
@@ -733,6 +846,7 @@ impl AppRuntime {
     /// `hardware`).
     pub fn select_editor_serial_flow_control_index(&mut self, index: i32) -> AppProjection {
         if let Some(flow_control) = option_at(&SERIAL_FLOW_CONTROL_ORDER, index) {
+            self.detach_editor_inherit_connection();
             self.editor.serial.flow_control = flow_control;
         }
         self.projection()
@@ -743,11 +857,13 @@ impl AppRuntime {
     }
 
     pub fn set_editor_serial_local_echo(&mut self, enabled: bool) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.local_echo = enabled;
         self.projection()
     }
 
     pub fn set_editor_serial_newline(&mut self, newline: SerialNewline) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.newline = newline;
         self.projection()
     }
@@ -758,6 +874,7 @@ impl AppRuntime {
                 "unknown serial newline `{id}` (expected cr, lf, or cr_lf)"
             ))
         })?;
+        self.detach_editor_inherit_connection();
         self.editor.serial.newline = newline;
         Ok(self.projection())
     }
@@ -765,6 +882,7 @@ impl AppRuntime {
     /// Index into [`SERIAL_NEWLINE_ORDER`] (`cr`, `lf`, `cr_lf`).
     pub fn select_editor_serial_newline_index(&mut self, index: i32) -> AppProjection {
         if let Some(newline) = option_at(&SERIAL_NEWLINE_ORDER, index) {
+            self.detach_editor_inherit_connection();
             self.editor.serial.newline = newline;
         }
         self.projection()
@@ -775,6 +893,7 @@ impl AppRuntime {
     }
 
     pub fn set_editor_serial_hex_send_newline(&mut self, newline: SerialNewline) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.hex_send_newline = newline;
         self.projection()
     }
@@ -785,6 +904,7 @@ impl AppRuntime {
                 "unknown serial hex send newline `{id}` (expected cr, lf, or cr_lf)"
             ))
         })?;
+        self.detach_editor_inherit_connection();
         self.editor.serial.hex_send_newline = newline;
         Ok(self.projection())
     }
@@ -792,6 +912,7 @@ impl AppRuntime {
     /// Index into [`SERIAL_NEWLINE_ORDER`] for `hex_send_newline`.
     pub fn select_editor_serial_hex_send_newline_index(&mut self, index: i32) -> AppProjection {
         if let Some(newline) = option_at(&SERIAL_NEWLINE_ORDER, index) {
+            self.detach_editor_inherit_connection();
             self.editor.serial.hex_send_newline = newline;
         }
         self.projection()
@@ -802,16 +923,19 @@ impl AppRuntime {
     }
 
     pub fn set_editor_serial_dtr(&mut self, enabled: bool) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.dtr = enabled;
         self.projection()
     }
 
     pub fn set_editor_serial_rts(&mut self, enabled: bool) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.rts = enabled;
         self.projection()
     }
 
     pub fn set_editor_serial_hex_display(&mut self, enabled: bool) -> AppProjection {
+        self.detach_editor_inherit_connection();
         self.editor.serial.hex_display = enabled;
         self.projection()
     }
@@ -894,11 +1018,22 @@ impl AppRuntime {
                     category.label()
                 )));
             }
+            self.detach_editor_inherit_auth();
             self.editor
                 .ssh_algorithms
                 .algorithms_mut(category)
                 .push(name.to_owned());
         } else {
+            if !self
+                .editor
+                .ssh_algorithms
+                .algorithms(category)
+                .iter()
+                .any(|existing| existing.as_str() == name)
+            {
+                return Ok(self.projection());
+            }
+            self.detach_editor_inherit_auth();
             self.editor
                 .ssh_algorithms
                 .algorithms_mut(category)
@@ -925,20 +1060,27 @@ impl AppRuntime {
         let Some(category) = SshAlgorithmCategory::from_name(category) else {
             return;
         };
-        let list = self.editor.ssh_algorithms.algorithms_mut(category);
-        let Some(from) = list
-            .iter()
-            .position(|existing| existing.as_str() == name.trim())
-        else {
-            return;
+        let (from, to) = {
+            let list = self.editor.ssh_algorithms.algorithms(category);
+            let Some(from) = list
+                .iter()
+                .position(|existing| existing.as_str() == name.trim())
+            else {
+                return;
+            };
+            let Some(to) = from.checked_add_signed(delta as isize) else {
+                return;
+            };
+            if to >= list.len() || from == to {
+                return;
+            }
+            (from, to)
         };
-        let Some(to) = from.checked_add_signed(delta as isize) else {
-            return;
-        };
-        if to >= list.len() || from == to {
-            return;
-        }
-        list.swap(from, to);
+        self.detach_editor_inherit_auth();
+        self.editor
+            .ssh_algorithms
+            .algorithms_mut(category)
+            .swap(from, to);
     }
 
     /// Enabled algorithm rows in projection order: categories in
@@ -1196,6 +1338,10 @@ impl AppRuntime {
     }
 
     pub fn save_editor_to_saved_session(&mut self) -> AppResult<AppProjection> {
+        if self.editor.folder_defaults.is_some() {
+            let _ = self.persist_editor_to_saved_session()?;
+            return Ok(self.projection());
+        }
         let session_id = self.persist_editor_to_saved_session()?;
         self.editor_modal_visible = false;
         self.set_status_kind(
@@ -1208,6 +1354,10 @@ impl AppRuntime {
     }
 
     pub fn save_editor_and_connect(&mut self) -> AppResult<AppProjection> {
+        if self.editor.folder_defaults.is_some() {
+            let _ = self.persist_editor_to_saved_session()?;
+            return Ok(self.projection());
+        }
         let session_id = self.persist_editor_to_saved_session()?;
         self.editor_modal_visible = false;
         let projection = self.open_saved_session(&session_id)?;
@@ -1215,6 +1365,9 @@ impl AppRuntime {
     }
 
     pub(crate) fn persist_editor_to_saved_session(&mut self) -> AppResult<String> {
+        if let Some(target) = self.editor.folder_defaults.clone() {
+            return self.persist_folder_defaults_editor(&target);
+        }
         let session_type = self.editor.session_type;
         if self.editor.name.trim().is_empty() {
             return Err(AppError::new("editor session name must not be empty"));
@@ -1235,48 +1388,99 @@ impl AppRuntime {
                 )));
             }
         }
-        let is_new_session = self.editor.target_session_id.is_none();
-
+        // 校验按生效值：Connection 继承时用 resolve_session_draft 的父级解析值
+        // 校验 host/port/serial；Custom 时校验草稿本身。
+        let connection_inherited =
+            session_type != SessionType::Local && self.editor.inherit_connection;
+        let effective_connection = if connection_inherited {
+            Some(self.editor_resolved_draft_connection())
+        } else {
+            None
+        };
         // 按协议分别校验：Telnet/Serial 不进入 SSH 端口或认证字段校验。
         let ssh_port = if session_type == SessionType::Ssh {
-            let port = self.editor.port_text.trim().parse::<u16>().map_err(|_| {
-                AppError::new("editor port must be a valid integer between 1 and 65535")
-            })?;
+            let (host, port) = if let Some(resolved) = effective_connection.as_ref() {
+                (
+                    resolved.session.host.trim().to_owned(),
+                    resolved.session.port,
+                )
+            } else {
+                let port = self.editor.port_text.trim().parse::<u16>().map_err(|_| {
+                    AppError::new("editor port must be a valid integer between 1 and 65535")
+                })?;
+                (self.editor.host.trim().to_owned(), port)
+            };
             if port == 0 {
                 return Err(AppError::new("editor port must be greater than zero"));
             }
-            if self.editor.host.trim().is_empty() {
+            if host.is_empty() {
                 return Err(AppError::new("editor host must not be empty"));
             }
             self.validate_editor_ssh_algorithms(&supported_algorithm_catalog())?;
-            Some(port)
+            let draft_port = self
+                .editor
+                .port_text
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0);
+            Some(if connection_inherited {
+                draft_port.unwrap_or(port)
+            } else {
+                port
+            })
         } else {
             None
         };
         let telnet_port = if session_type == SessionType::Telnet {
-            let port = self
-                .editor
-                .telnet_port_text
-                .trim()
-                .parse::<u16>()
-                .map_err(|_| {
-                    AppError::new("editor Telnet port must be a valid integer between 1 and 65535")
-                })?;
+            let (host, port) = if let Some(resolved) = effective_connection.as_ref() {
+                (
+                    resolved.session.host.trim().to_owned(),
+                    resolved.session.port,
+                )
+            } else {
+                let port = self
+                    .editor
+                    .telnet_port_text
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| {
+                        AppError::new(
+                            "editor Telnet port must be a valid integer between 1 and 65535",
+                        )
+                    })?;
+                (self.editor.telnet_host.trim().to_owned(), port)
+            };
             if port == 0 {
                 return Err(AppError::new(
                     "editor Telnet port must be greater than zero",
                 ));
             }
-            if self.editor.telnet_host.trim().is_empty() {
+            if host.is_empty() {
                 return Err(AppError::new("editor Telnet host must not be empty"));
             }
-            Some(port)
+            let draft_port = self
+                .editor
+                .telnet_port_text
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0);
+            Some(if connection_inherited {
+                draft_port.unwrap_or(port)
+            } else {
+                port
+            })
         } else {
             None
         };
         if session_type == SessionType::Serial {
-            self.editor
-                .serial
+            let serial = if let Some(resolved) = effective_connection.as_ref() {
+                resolved.session.effective_serial()
+            } else {
+                self.editor.serial.clone()
+            };
+            serial
                 .validate()
                 .map_err(|error| AppError::new(format!("invalid serial settings: {error}")))?;
         }
@@ -1357,11 +1561,12 @@ impl AppRuntime {
                 );
                 // 端口与算法已在进入本分支前校验；Ssh 分支必有 Some。
                 profile.port = ssh_port.unwrap_or(0);
-                profile.username = if self.editor.username.trim().is_empty() {
-                    None
-                } else {
-                    Some(self.editor.username.trim().to_owned())
-                };
+                profile.username =
+                    if self.editor.inherit_auth || self.editor.username.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.editor.username.trim().to_owned())
+                    };
                 // 主机密钥策略不属于编辑器状态：保存时保持 `SessionProfile::host_key_policy`
                 // 为 None，运行时解析回退到 Strict（known_hosts 严格校验）。
                 // 兼容性：旧配置/导入的会话仍可带 `host_key_policy`（见 `yshell_config`），
@@ -1370,18 +1575,12 @@ impl AppRuntime {
                 profile.auth = inline_auth;
                 profile.auth_profile_id = None;
                 profile.proxy_profile_id = proxy_profile_id.clone();
-                // 旧 SSH 会话没有显式算法策略且本次未改算法时，保存仍写 None（不无谓改写旧配置）；
-                // 新建会话或算法有改动时按用户顺序写 Some(policy)。
-                let algorithms_changed = self
-                    .editor_baseline
-                    .as_ref()
-                    .is_none_or(|baseline| baseline.ssh_algorithms != self.editor.ssh_algorithms);
-                profile.algorithms = if is_new_session || algorithms_changed {
-                    Some(self.editor.ssh_algorithms.clone())
+                // Authentication 页级 Custom：全部写入（username/auth/auth_profile_id/algorithms）；
+                // Inherit：四字段全部清空（见上方 auth 构建分支与显示镜像）。
+                profile.algorithms = if self.editor.inherit_auth {
+                    None
                 } else {
-                    existing_profile
-                        .as_ref()
-                        .and_then(|profile| profile.algorithms.clone())
+                    Some(self.editor.ssh_algorithms.clone())
                 };
                 profile
             }
@@ -1413,6 +1612,12 @@ impl AppRuntime {
         if session_type == SessionType::Telnet {
             profile.telnet = Some(self.editor.telnet.clone());
         }
+        // 页级 Custom 标记：Connection 继承时连接字段仍写当前草稿显示缓存
+        // （语义仍继承）；Authentication 继承时四个字段已在上方清空。
+        profile.explicit_pages = Some(SessionExplicitPages {
+            connection: !self.editor.inherit_connection,
+            authentication: !self.editor.inherit_auth,
+        });
         // --- session-editor：General / Login Script / Tunnels / Terminal Style --
         profile.icon = self.editor_icon_config_value();
         profile.notes = self.editor_notes_config_value();
@@ -1484,6 +1689,452 @@ impl AppRuntime {
         self.editor.auth_profile_id = auth_profile_id;
         self.editor.target_folder_id = target_folder_id;
         Ok(session_id)
+    }
+
+    /// 打开 Session Editor 的文件夹默认值编辑模式（复用页级 Inherit/Custom 页面）。
+    /// 要求 Folder Editor 正停在已有文件夹上；仅隐藏 Folder Editor，保留其草稿。
+    pub fn open_folder_defaults_editor(&mut self, session_type: &str) -> AppResult<AppProjection> {
+        if !self.folder_editor.visible || self.folder_editor.is_new {
+            return Err(AppError::new(
+                "open the folder editor for an existing folder before editing session defaults",
+            ));
+        }
+        let folder_id = self.folder_editor.folder_id.clone();
+        let Some(folder) = self.config_document.find_folder(&folder_id).cloned() else {
+            return Err(AppError::new(format!(
+                "saved-session folder `{folder_id}` was not found"
+            )));
+        };
+        let parsed_type = match session_type.trim().to_ascii_lowercase().as_str() {
+            "ssh" => SessionType::Ssh,
+            "telnet" => SessionType::Telnet,
+            "serial" => SessionType::Serial,
+            "local" => {
+                return Err(AppError::new(
+                    "local sessions have no type-specific folder defaults",
+                ));
+            }
+            other => {
+                return Err(AppError::new(format!(
+                    "unknown session type `{other}` (expected ssh, telnet, or serial)"
+                )));
+            }
+        };
+
+        self.begin_new_session_editor_draft();
+        self.editor.folder_defaults = Some(FolderDefaultsTarget {
+            folder_id: folder_id.clone(),
+            session_type: parsed_type,
+        });
+        self.editor.session_type = parsed_type;
+        self.editor.target_folder_id = folder_id.clone();
+        self.editor.name = folder.name.clone();
+        self.editor_section = EditorSection::Connection;
+        self.folder_editor.visible = false;
+        self.editor_set_theme_baseline(None);
+
+        // Connection 页：文件夹自身有该类型默认值 = Custom 回填自身，否则 Inherit 回填祖先解析值。
+        match parsed_type {
+            SessionType::Ssh => {
+                if let Some(connection) = &folder.ssh_connection {
+                    self.editor.inherit_connection = false;
+                    self.editor.host = connection.host.clone();
+                    self.editor.port_text = connection.port.to_string();
+                    self.editor.encoding = connection.encoding;
+                } else {
+                    self.editor.inherit_connection = true;
+                    let parent = self.editor_parent_resolved();
+                    self.editor_apply_connection_from_resolved(&parent);
+                }
+            }
+            SessionType::Telnet => {
+                if let Some(connection) = &folder.telnet_connection {
+                    self.editor.inherit_connection = false;
+                    self.editor.telnet_host = connection.host.clone();
+                    self.editor.telnet_port_text = connection.port.to_string();
+                    self.editor.telnet = TelnetProfile {
+                        local_echo: connection.local_echo,
+                    };
+                    self.editor.encoding = connection.encoding;
+                } else {
+                    self.editor.inherit_connection = true;
+                    let parent = self.editor_parent_resolved();
+                    self.editor_apply_connection_from_resolved(&parent);
+                }
+            }
+            SessionType::Serial => {
+                if let Some(connection) = &folder.serial_connection {
+                    self.editor.inherit_connection = false;
+                    self.editor.serial = connection.serial.clone();
+                    self.editor.host = connection.serial.port.clone();
+                    self.editor.encoding = connection.encoding;
+                } else {
+                    self.editor.inherit_connection = true;
+                    let parent = self.editor_parent_resolved();
+                    self.editor_apply_connection_from_resolved(&parent);
+                }
+            }
+            SessionType::Local => unreachable!("local folder defaults are rejected above"),
+        }
+
+        // Authentication 页：ss_authentication / legacy auth / legacy auth_profile_id 任一存在即 Custom。
+        let has_own_auth = folder.ssh_authentication.is_some()
+            || folder.auth.is_some()
+            || folder.auth_profile_id.is_some();
+        self.editor.inherit_auth = !has_own_auth;
+        if let Some(page) = &folder.ssh_authentication {
+            let auth = page.auth.clone().or_else(|| {
+                page.auth_profile_id
+                    .as_deref()
+                    .and_then(|id| self.config_document.auth_profiles.get(id))
+                    .cloned()
+            });
+            let auth_profile_id = auth
+                .as_ref()
+                .map(|auth| auth.id.clone())
+                .or_else(|| page.auth_profile_id.clone());
+            self.editor_apply_auth_page(
+                page.username.as_deref(),
+                page.algorithms.as_ref(),
+                auth.as_ref(),
+                auth_profile_id.as_deref(),
+            );
+        } else if has_own_auth {
+            let auth = self
+                .config_document
+                .resolve_folder_own_auth(&folder)
+                .cloned();
+            let auth_profile_id = auth
+                .as_ref()
+                .map(|auth| auth.id.clone())
+                .or_else(|| folder.auth_profile_id.clone());
+            self.editor_apply_auth_page(None, None, auth.as_ref(), auth_profile_id.as_deref());
+        } else {
+            let parent = self.editor_parent_resolved();
+            self.editor_apply_auth_page(
+                parent.session.username.as_deref(),
+                parent.session.algorithms.as_ref(),
+                parent.auth.as_ref(),
+                parent.session.auth_profile_id.as_deref(),
+            );
+        }
+
+        // Login Script / Proxy / Tunnels：存在即 Custom 回填自身，否则 Inherit 回填祖先。
+        self.editor.inherit_login_script = folder.login_script.is_none();
+        self.editor.login_steps = match &folder.login_script {
+            Some(script) => script.steps.clone(),
+            None => self
+                .editor_parent_resolved()
+                .login_script
+                .map(|script| script.steps)
+                .unwrap_or_default(),
+        };
+        self.editor.inherit_proxy = folder.proxy_profile_id.is_none();
+        if let Some(proxy_id) = &folder.proxy_profile_id {
+            self.editor.proxy_profile_id = Some(proxy_id.clone());
+            self.editor.proxy_mode = if self.config_document.proxy_profiles.contains_key(proxy_id) {
+                EditorProxyMode::Managed
+            } else {
+                EditorProxyMode::Legacy
+            };
+        } else {
+            let parent = self.editor_parent_resolved();
+            match parent.proxy.as_ref() {
+                Some(proxy) => {
+                    self.editor.proxy_mode = EditorProxyMode::Managed;
+                    self.editor.proxy_profile_id = Some(proxy.id.clone());
+                }
+                None => {
+                    self.editor.proxy_mode = EditorProxyMode::None;
+                    self.editor.proxy_profile_id = None;
+                }
+            }
+        }
+        self.editor.inherit_tunnels = folder.tunnel.is_none();
+        self.editor.tunnels = match &folder.tunnel {
+            Some(tunnel) => tunnel.forwards.clone(),
+            None => self.editor_parent_resolved().tunnel.forwards,
+        };
+        // Appearance 不参与文件夹默认值编辑。
+        self.editor.inherit_terminal_style = true;
+        self.editor_baseline = Some(self.editor.clone());
+        let folder_name = folder.name.clone();
+        self.set_status_kind(
+            "folder-defaults-opened",
+            format!("Opened folder defaults for `{folder_name}`."),
+            folder_name,
+            String::new(),
+        );
+        Ok(self.projection())
+    }
+
+    /// 构建文件夹默认值的 auth profile：复用会话保存的 auth 构建逻辑，并用
+    /// 文件夹自身旧 auth 作为 existing（保留 secret/口令引用），构建后恢复配置。
+    fn editor_build_folder_default_auth_profile(
+        &mut self,
+        own_id: &str,
+        existing_own_auth: Option<&yshell_config::AuthProfile>,
+    ) -> AppResult<yshell_config::AuthProfile> {
+        let previous = match existing_own_auth {
+            Some(auth) => self
+                .config_document
+                .auth_profiles
+                .insert(own_id.to_owned(), auth.clone()),
+            None => None,
+        };
+        let result = self.build_auth_profile_for_editor(own_id);
+        if existing_own_auth.is_some() {
+            match previous {
+                Some(old) => {
+                    self.config_document
+                        .auth_profiles
+                        .insert(own_id.to_owned(), old);
+                }
+                None => {
+                    self.config_document.auth_profiles.remove(own_id);
+                }
+            }
+        }
+        result
+    }
+
+    /// 持久化 folder-defaults 模式草稿：只写当前类型的 Connection、SSH 页
+    /// （Authentication/LoginScript/Proxy/Tunnels），不动其它类型与共享页。
+    /// 成功后关闭 Session Editor 并返回 Folder Editor（保留其草稿）。
+    fn persist_folder_defaults_editor(
+        &mut self,
+        target: &FolderDefaultsTarget,
+    ) -> AppResult<String> {
+        let folder_id = target.folder_id.clone();
+        let Some(folder) = self.config_document.find_folder(&folder_id).cloned() else {
+            return Err(AppError::new(format!(
+                "saved-session folder `{folder_id}` was not found"
+            )));
+        };
+        let session_type = target.session_type;
+
+        // --- Connection 页（按当前类型）------------------------------------
+        let mut new_ssh_connection: Option<Option<SshConnectionProfile>> = None;
+        let mut new_telnet_connection: Option<Option<TelnetConnectionProfile>> = None;
+        let mut new_serial_connection: Option<Option<SerialConnectionProfile>> = None;
+        match session_type {
+            SessionType::Ssh => {
+                if self.editor.inherit_connection {
+                    new_ssh_connection = Some(None);
+                } else {
+                    let host = self.editor.host.trim().to_owned();
+                    if host.is_empty() {
+                        return Err(AppError::new("editor host must not be empty"));
+                    }
+                    let port = self.editor.port_text.trim().parse::<u16>().map_err(|_| {
+                        AppError::new("editor port must be a valid integer between 1 and 65535")
+                    })?;
+                    if port == 0 {
+                        return Err(AppError::new("editor port must be greater than zero"));
+                    }
+                    new_ssh_connection = Some(Some(SshConnectionProfile {
+                        host,
+                        port,
+                        encoding: self.editor.encoding,
+                    }));
+                }
+            }
+            SessionType::Telnet => {
+                if self.editor.inherit_connection {
+                    new_telnet_connection = Some(None);
+                } else {
+                    let host = self.editor.telnet_host.trim().to_owned();
+                    if host.is_empty() {
+                        return Err(AppError::new("editor Telnet host must not be empty"));
+                    }
+                    let port =
+                        self.editor
+                            .telnet_port_text
+                            .trim()
+                            .parse::<u16>()
+                            .map_err(|_| {
+                                AppError::new(
+                                "editor Telnet port must be a valid integer between 1 and 65535",
+                            )
+                            })?;
+                    if port == 0 {
+                        return Err(AppError::new(
+                            "editor Telnet port must be greater than zero",
+                        ));
+                    }
+                    new_telnet_connection = Some(Some(TelnetConnectionProfile {
+                        host,
+                        port,
+                        encoding: self.editor.encoding,
+                        local_echo: self.editor.telnet.local_echo,
+                    }));
+                }
+            }
+            SessionType::Serial => {
+                if self.editor.inherit_connection {
+                    new_serial_connection = Some(None);
+                } else {
+                    let mut serial = self.editor.serial.clone();
+                    serial.port = serial.port.trim().to_owned();
+                    serial.validate().map_err(|error| {
+                        AppError::new(format!("invalid serial settings: {error}"))
+                    })?;
+                    new_serial_connection = Some(Some(SerialConnectionProfile {
+                        serial,
+                        encoding: self.editor.encoding,
+                    }));
+                }
+            }
+            SessionType::Local => {
+                return Err(AppError::new(
+                    "local sessions have no type-specific folder defaults",
+                ));
+            }
+        }
+
+        // --- SSH 专属页：Authentication / Login Script / Proxy / Tunnels --
+        let mut new_ssh_authentication: Option<Option<SshAuthenticationProfile>> = None;
+        let mut clear_legacy_auth = false;
+        let mut new_login_script: Option<Option<LoginScriptProfile>> = None;
+        let mut new_proxy_profile_id: Option<Option<String>> = None;
+        let mut new_tunnel: Option<Option<TunnelProfile>> = None;
+        if session_type == SessionType::Ssh {
+            if self.editor.inherit_auth {
+                new_ssh_authentication = Some(None);
+                clear_legacy_auth = true;
+            } else {
+                self.validate_editor_ssh_algorithms(&supported_algorithm_catalog())?;
+                let own_auth = self
+                    .config_document
+                    .resolve_folder_own_auth(&folder)
+                    .cloned();
+                let own_id = own_auth
+                    .as_ref()
+                    .map(|auth| auth.id.clone())
+                    .or_else(|| {
+                        folder
+                            .ssh_authentication
+                            .as_ref()
+                            .and_then(|page| page.auth_profile_id.clone())
+                    })
+                    .or_else(|| folder.auth_profile_id.clone())
+                    .unwrap_or_else(|| yshell_config::generate_opaque_id("auth"));
+                self.editor.auth_profile_id = Some(own_id.clone());
+                let mut auth_profile =
+                    self.editor_build_folder_default_auth_profile(&own_id, own_auth.as_ref())?;
+                self.editor_store_key_passphrase(&mut auth_profile)?;
+                let username = if self.editor.username.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.editor.username.trim().to_owned())
+                };
+                new_ssh_authentication = Some(Some(SshAuthenticationProfile {
+                    username,
+                    auth: Some(auth_profile),
+                    auth_profile_id: None,
+                    algorithms: Some(self.editor.ssh_algorithms.clone()),
+                }));
+                clear_legacy_auth = true;
+            }
+            new_login_script = Some(if self.editor.inherit_login_script {
+                None
+            } else {
+                Some(LoginScriptProfile {
+                    steps: self.editor.login_steps.clone(),
+                })
+            });
+            new_proxy_profile_id = Some(if self.editor.inherit_proxy {
+                None
+            } else {
+                match self.editor.proxy_mode {
+                    EditorProxyMode::None => None,
+                    EditorProxyMode::Managed => {
+                        let proxy_id = self.editor.proxy_profile_id.clone().ok_or_else(|| {
+                            AppError::new("select a managed proxy profile or choose No Proxy")
+                        })?;
+                        if !self.config_document.proxy_profiles.contains_key(&proxy_id) {
+                            return Err(AppError::new(format!(
+                                "the selected managed proxy `{proxy_id}` is no longer available; choose another proxy"
+                            )));
+                        }
+                        Some(proxy_id)
+                    }
+                    EditorProxyMode::Legacy => self.editor.proxy_profile_id.clone(),
+                }
+            });
+            new_tunnel = Some(if self.editor.inherit_tunnels {
+                None
+            } else {
+                Some(TunnelProfile {
+                    forwards: self.editor.tunnels.clone(),
+                })
+            });
+        }
+
+        {
+            let Some(folder_mut) = self.config_document.find_folder_mut(&folder_id) else {
+                return Err(AppError::new(format!(
+                    "saved-session folder `{folder_id}` was not found"
+                )));
+            };
+            if let Some(value) = new_ssh_connection {
+                folder_mut.ssh_connection = value;
+            }
+            if let Some(value) = new_telnet_connection {
+                folder_mut.telnet_connection = value;
+            }
+            if let Some(value) = new_serial_connection {
+                folder_mut.serial_connection = value;
+            }
+            if let Some(value) = new_ssh_authentication {
+                folder_mut.ssh_authentication = value;
+            }
+            if clear_legacy_auth {
+                folder_mut.auth = None;
+                folder_mut.auth_profile_id = None;
+            }
+            if let Some(value) = new_login_script {
+                folder_mut.login_script = value;
+            }
+            if let Some(value) = new_proxy_profile_id {
+                folder_mut.proxy_profile_id = value;
+            }
+            if let Some(value) = new_tunnel {
+                folder_mut.tunnel = value;
+            }
+        }
+        self.config_store
+            .session_tree()
+            .save_folder_meta(&self.config_document.folders, &folder_id)
+            .map_err(AppError::from_error)?;
+
+        // 返回 Folder Editor（保留其未保存的共享默认值草稿，不重载）。
+        self.editor_modal_visible = false;
+        self.editor_discard_dialog_visible = false;
+        self.editor_baseline = None;
+        self.editor_clear_sub_dialogs();
+        self.folder_editor.visible = true;
+        self.editor.folder_defaults = None;
+        let folder_name = self
+            .config_document
+            .find_folder(&folder_id)
+            .map(|folder| folder.name.clone())
+            .unwrap_or_default();
+        self.set_folder_editor_status(
+            "folder-defaults-saved-detail",
+            format!(
+                "Saved folder defaults for `{folder_name}`. New terminals use them; open ones keep their theme."
+            ),
+            folder_name.clone(),
+            String::new(),
+        );
+        self.set_status_kind(
+            "folder-defaults-saved",
+            format!("Saved folder defaults for `{folder_name}`."),
+            folder_name,
+            String::new(),
+        );
+        Ok(folder_id)
     }
 
     /// Private Key 口令：非空时写入 secret store 并挂到该 auth profile。
@@ -1777,7 +2428,8 @@ impl AppRuntime {
     /// `own` is the edited session's own terminal override (None for a new
     /// session); explicit flags are taken from it.
     pub(crate) fn editor_set_theme_baseline(&mut self, own: Option<&TerminalProfile>) {
-        let folder_id = self.editor.target_folder_id.clone();
+        // folder-defaults 模式下 Appearance 不参与，继承来源只看当前文件夹的祖先。
+        let folder_id = self.editor_parent_folder_id();
         let parent = self.terminal_profile_for_draft(Some(&folder_id));
         let chain = self.config_document.folder_chain_to(&folder_id);
         let sources = ThemeSources::resolve(
@@ -1791,7 +2443,7 @@ impl AppRuntime {
     /// Recomputes inherit sources after the target folder changed, keeping the
     /// explicit values the user already typed.
     pub(crate) fn editor_refresh_theme_for_folder(&mut self) {
-        let folder_id = self.editor.target_folder_id.clone();
+        let folder_id = self.editor_parent_folder_id();
         let parent = self.terminal_profile_for_draft(Some(&folder_id));
         let chain = self.config_document.folder_chain_to(&folder_id);
         let sources = ThemeSources::resolve(
@@ -2243,6 +2895,7 @@ pub(crate) enum EditorProxyMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EditorSection {
     General,
+    Connection,
     Authentication,
     LoginScript,
     Sftp,
@@ -2266,6 +2919,7 @@ impl EditorSection {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::General => "general",
+            Self::Connection => "connection",
             Self::Authentication => "authentication",
             Self::LoginScript => "login-script",
             Self::Sftp => "sftp",
@@ -2302,6 +2956,8 @@ pub(crate) struct SessionEditorDraft {
     /// Notes 草稿（保存进 `SessionProfile.notes` / `FolderProfile.notes`）。
     pub(crate) notes: String,
     // --- session-editor：页级 Inherit -----------------------------------------
+    /// Connection 页级 Inherit：true = 连接参数（主机/端口/串口/Telnet/编码）按当前会话类型继承父级。
+    pub(crate) inherit_connection: bool,
     /// Authentication 页级 Inherit：true = 使用父级解析值，保存不写本级 auth。
     pub(crate) inherit_auth: bool,
     /// Login Script 页级 Inherit。
@@ -2312,6 +2968,9 @@ pub(crate) struct SessionEditorDraft {
     pub(crate) inherit_tunnels: bool,
     /// Terminal Style 页级 Inherit。
     pub(crate) inherit_terminal_style: bool,
+    /// `Some` when this draft edits a folder's per-type default pages instead
+    /// of a saved session (folder-defaults mode).
+    pub(crate) folder_defaults: Option<FolderDefaultsTarget>,
     // --- session-editor：Login Script / 密钥口令 ------------------------------
     /// Login Script 步骤（生效列表：继承时 = 父级解析值，自定义时 = 本级步骤）。
     pub(crate) login_steps: Vec<LoginStep>,
@@ -2368,6 +3027,14 @@ pub(crate) struct SessionEditorDraft {
     pub(crate) theme: SessionThemeDraft,
 }
 
+/// Folder-defaults editing target: which folder and which session type's
+/// default pages the Session Editor is editing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FolderDefaultsTarget {
+    pub(crate) folder_id: String,
+    pub(crate) session_type: SessionType,
+}
+
 impl Default for SessionEditorDraft {
     fn default() -> Self {
         Self {
@@ -2375,11 +3042,13 @@ impl Default for SessionEditorDraft {
             auth_profile_id: None,
             icon: String::new(),
             notes: String::new(),
+            inherit_connection: true,
             inherit_auth: true,
             inherit_login_script: true,
             inherit_proxy: true,
             inherit_tunnels: true,
             inherit_terminal_style: true,
+            folder_defaults: None,
             login_steps: Vec::new(),
             passphrase: String::new(),
             icon_selected_custom: false,
@@ -2490,16 +3159,28 @@ pub(crate) enum EditorInheritScope {
     Proxy,
     Tunnels,
     TerminalStyle,
+    Connection,
 }
 
 impl EditorInheritScope {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Authentication,
         Self::LoginScript,
         Self::Proxy,
         Self::Tunnels,
         Self::TerminalStyle,
+        Self::Connection,
     ];
+}
+
+/// 文件夹是否为该会话类型定义了 Connection 页默认值。
+fn folder_defines_connection(folder: &FolderProfile, session_type: SessionType) -> bool {
+    match session_type {
+        SessionType::Ssh => folder.ssh_connection.is_some(),
+        SessionType::Telnet => folder.telnet_connection.is_some(),
+        SessionType::Serial => folder.serial_connection.is_some(),
+        SessionType::Local => false,
+    }
 }
 
 /// 页级 Inherit 来源：就近父级文件夹名，或全局。
@@ -2762,6 +3443,7 @@ impl AppRuntime {
         self.editor.telnet = resolved.session.effective_telnet();
         self.editor.serial = resolved.session.effective_serial();
         self.editor.ssh_algorithms = resolved.session.effective_algorithms();
+        self.editor.username = resolved.session.username.clone().unwrap_or_default();
         if resolved.session.session_type == SessionType::Telnet {
             self.editor.telnet_host = resolved.session.host.clone();
             self.editor.telnet_port_text = resolved.session.port.to_string();
@@ -2772,6 +3454,9 @@ impl AppRuntime {
             // Serial conventions mirror the port name into `host`; use it only
             // as a fallback when the serial table itself has no port.
             self.editor.serial.port = resolved.session.host.clone();
+        }
+        if resolved.session.session_type == SessionType::Local {
+            self.editor_clear_connection_display();
         }
         self.editor.icon = resolved.session.icon.clone().unwrap_or_default();
         self.editor.notes = resolved.session.notes.clone().unwrap_or_default();
@@ -2789,10 +3474,206 @@ impl AppRuntime {
         self.editor.passphrase.clear();
     }
 
+    /// folder-defaults 模式下父级链是当前文件夹的祖先（去掉自身）；普通模式
+    /// 目标是会话保存文件夹（链含目标文件夹自身）。
+    pub(crate) fn editor_parent_folder_id(&self) -> String {
+        if let Some(target) = &self.editor.folder_defaults {
+            let chain = self.config_document.folder_chain_to(&target.folder_id);
+            chain
+                .get(1)
+                .map(|parent| parent.id.clone())
+                .unwrap_or_default()
+        } else {
+            self.editor.target_folder_id.clone()
+        }
+    }
+
     /// 只解析父级链路（会话本级覆盖一律清空），用于 Inherit 锁定视图的展示值。
     pub(crate) fn editor_parent_resolved(&self) -> ResolvedSessionProfile {
-        let probe = SessionProfile::new("editor-parent-probe", "", "");
-        let folder_id = self.editor.target_folder_id.clone();
+        let mut probe = SessionProfile::new("editor-parent-probe", "", "");
+        probe.session_type = self.editor.session_type;
+        probe.explicit_pages = Some(SessionExplicitPages {
+            connection: false,
+            authentication: false,
+        });
+        probe.username = None;
+        probe.auth = None;
+        probe.auth_profile_id = None;
+        probe.algorithms = None;
+        let folder_id = self.editor_parent_folder_id();
+        self.config_document
+            .resolve_session_draft(&probe, &folder_id)
+    }
+
+    /// 当前类型在目标文件夹链（或 folder-defaults 祖先链）是否定义了 Connection 默认值。
+    fn editor_session_type_folder_defines_connection(&self, session_type: SessionType) -> bool {
+        if session_type == SessionType::Local {
+            return false;
+        }
+        if let Some(target) = &self.editor.folder_defaults {
+            return self
+                .config_document
+                .folder_chain_to(&target.folder_id)
+                .into_iter()
+                .skip(1)
+                .any(|folder| folder_defines_connection(folder, session_type));
+        }
+        self.config_document
+            .folder_chain_to(&self.editor.target_folder_id)
+            .into_iter()
+            .any(|folder| folder_defines_connection(folder, session_type))
+    }
+
+    /// 用父级解析值回填当前类型的连接显示字段（host/port/encoding/telnet/serial）。
+    pub(crate) fn editor_apply_connection_from_resolved(
+        &mut self,
+        resolved: &ResolvedSessionProfile,
+    ) {
+        match self.editor.session_type {
+            SessionType::Ssh => {
+                self.editor.host = resolved.session.host.clone();
+                self.editor.port_text = resolved.session.port.to_string();
+                self.editor.encoding = resolved.session.encoding;
+            }
+            SessionType::Telnet => {
+                self.editor.telnet_host = resolved.session.host.clone();
+                self.editor.telnet_port_text = resolved.session.port.to_string();
+                self.editor.telnet = resolved.session.effective_telnet();
+                self.editor.encoding = resolved.session.encoding;
+            }
+            SessionType::Serial => {
+                self.editor.serial = resolved.session.effective_serial();
+                self.editor.host = resolved.session.host.clone();
+                self.editor.encoding = resolved.session.encoding;
+            }
+            SessionType::Local => self.editor_clear_connection_display(),
+        }
+    }
+
+    /// Local 无连接：清空连接字段与编码（固定 UTF-8）。
+    pub(crate) fn editor_clear_connection_display(&mut self) {
+        self.editor.host.clear();
+        self.editor.port_text.clear();
+        self.editor.telnet_host.clear();
+        self.editor.telnet_port_text.clear();
+        self.editor.telnet = TelnetProfile::default();
+        self.editor.serial = SerialProfile::default();
+        self.editor.encoding = Encoding::Utf8;
+    }
+
+    /// 当前类型的内置默认显示值（无父级默认值时使用）。
+    pub(crate) fn editor_reset_connection_display_to_builtin_defaults(&mut self) {
+        match self.editor.session_type {
+            SessionType::Ssh => {
+                self.editor.host.clear();
+                self.editor.port_text = "22".to_owned();
+                self.editor.encoding = Encoding::default();
+            }
+            SessionType::Telnet => {
+                self.editor.telnet_host.clear();
+                self.editor.telnet_port_text = "23".to_owned();
+                self.editor.telnet = TelnetProfile::default();
+                self.editor.encoding = Encoding::default();
+            }
+            SessionType::Serial => {
+                self.editor.serial = SerialProfile::default();
+                self.editor.encoding = Encoding::default();
+            }
+            SessionType::Local => self.editor_clear_connection_display(),
+        }
+    }
+
+    /// 普通新建 / 预置新草稿：父级链定义 Connection 默认值则 Inherit 并回填，
+    /// 否则 Custom + 内置默认值。
+    pub(crate) fn editor_apply_new_draft_connection_inheritance(&mut self) {
+        let session_type = self.editor.session_type;
+        if session_type == SessionType::Local {
+            self.editor.inherit_connection = false;
+            self.editor_clear_connection_display();
+            return;
+        }
+        if self.editor_session_type_folder_defines_connection(session_type) {
+            self.editor.inherit_connection = true;
+            let parent = self.editor_parent_resolved();
+            self.editor_apply_connection_from_resolved(&parent);
+        } else {
+            self.editor.inherit_connection = false;
+        }
+    }
+
+    /// 切换类型 / 切换目标文件夹后的新草稿重新判断。
+    /// `previous_inherit` 是切换前 Connection 是否处于 Inherit：若是，则旧显示
+    /// 值来自父级默认，切到没有默认值的目标时回到当前类型的内置默认值。
+    fn editor_recompute_new_draft_connection_inheritance(&mut self, previous_inherit: bool) {
+        let session_type = self.editor.session_type;
+        if session_type == SessionType::Local {
+            self.editor.inherit_connection = false;
+            self.editor_clear_connection_display();
+            return;
+        }
+        if self.editor_session_type_folder_defines_connection(session_type) {
+            self.editor.inherit_connection = true;
+            let parent = self.editor_parent_resolved();
+            self.editor_apply_connection_from_resolved(&parent);
+        } else {
+            if previous_inherit {
+                self.editor_reset_connection_display_to_builtin_defaults();
+            }
+            self.editor.inherit_connection = false;
+        }
+    }
+
+    /// 目标文件夹切换（新草稿重新判断；已有会话 Inherit 时刷新父级显示值）。
+    pub(crate) fn editor_on_target_folder_changed(&mut self, previous_inherit: bool) {
+        if self.editor.folder_defaults.is_some() {
+            return;
+        }
+        if self.editor.target_session_id.is_some() {
+            if self.editor.inherit_connection {
+                let parent = self.editor_parent_resolved();
+                self.editor_apply_connection_from_resolved(&parent);
+            }
+        } else {
+            self.editor_recompute_new_draft_connection_inheritance(previous_inherit);
+        }
+        if self.editor.session_type == SessionType::Ssh && self.editor.inherit_auth {
+            self.editor_mirror_parent_auth();
+        }
+    }
+
+    fn detach_editor_inherit_connection(&mut self) {
+        if self.editor.session_type != SessionType::Local {
+            self.editor.inherit_connection = false;
+        }
+    }
+
+    pub fn set_editor_inherit_connection(&mut self, inherit: bool) -> AppProjection {
+        if self.editor.session_type == SessionType::Local {
+            self.editor.inherit_connection = false;
+            return self.projection();
+        }
+        if inherit == self.editor.inherit_connection {
+            return self.projection();
+        }
+        self.editor.inherit_connection = inherit;
+        if inherit {
+            let parent = self.editor_parent_resolved();
+            self.editor_apply_connection_from_resolved(&parent);
+        }
+        self.projection()
+    }
+
+    /// 保存校验用：按当前类型解析 Connection 的生效值（Folder 链/内置默认）。
+    fn editor_resolved_draft_connection(&self) -> ResolvedSessionProfile {
+        let mut probe = SessionProfile::new("editor-connection-probe", "", "");
+        probe.session_type = self.editor.session_type;
+        probe.explicit_pages = Some(SessionExplicitPages {
+            connection: false,
+            authentication: true,
+        });
+        probe.telnet = Some(self.editor.telnet.clone());
+        probe.serial = Some(self.editor.serial.clone());
+        let folder_id = self.editor_parent_folder_id();
         self.config_document
             .resolve_session_draft(&probe, &folder_id)
     }
@@ -2806,17 +3687,29 @@ impl AppRuntime {
     }
 
     fn editor_inherit_source(&self, scope: EditorInheritScope) -> EditorInheritSourceData {
-        let folder_id = self.editor.target_folder_id.clone();
-        let chain = self.config_document.folder_chain_to(&folder_id);
+        let chain: Vec<&FolderProfile> = if let Some(target) = &self.editor.folder_defaults {
+            self.config_document
+                .folder_chain_to(&target.folder_id)
+                .into_iter()
+                .skip(1)
+                .collect()
+        } else {
+            let folder_id = self.editor.target_folder_id.clone();
+            self.config_document.folder_chain_to(&folder_id)
+        };
+        let session_type = self.editor.session_type;
         for folder in chain {
             let defines = match scope {
                 EditorInheritScope::Authentication => {
-                    folder.auth.is_some() || folder.auth_profile_id.is_some()
+                    folder.ssh_authentication.is_some()
+                        || folder.auth.is_some()
+                        || folder.auth_profile_id.is_some()
                 }
                 EditorInheritScope::LoginScript => folder.login_script.is_some(),
                 EditorInheritScope::Proxy => folder.proxy_profile_id.is_some(),
                 EditorInheritScope::Tunnels => folder.tunnel.is_some(),
                 EditorInheritScope::TerminalStyle => folder.terminal.is_some(),
+                EditorInheritScope::Connection => folder_defines_connection(folder, session_type),
             };
             if defines {
                 return EditorInheritSourceData {
@@ -2898,10 +3791,14 @@ impl AppRuntime {
         i32::try_from(resolved.tunnel.forwards.len()).unwrap_or(i32::MAX)
     }
 
-    /// 把父级认证镜像进草稿（切 Custom 时"已从父级拷贝"；切 Inherit 时锁定视图同源）。
-    fn editor_mirror_parent_auth(&mut self) {
-        let parent = self.editor_parent_resolved();
-        let Some(auth) = parent.auth.as_ref() else {
+    /// 用一条 auth profile 回填草稿的认证方式 / 密钥等字段（不含 username/算法）。
+    fn editor_apply_auth_profile_fields(
+        &mut self,
+        auth: Option<&yshell_config::AuthProfile>,
+        auth_profile_id: Option<&str>,
+    ) {
+        let Some(auth) = auth else {
+            self.editor.auth_profile_id = auth_profile_id.map(str::to_owned);
             self.editor.auth_method = EditorAuthMethod::Agent;
             self.editor.password.clear();
             self.editor.passphrase.clear();
@@ -2949,6 +3846,30 @@ impl AppRuntime {
                 self.editor.key_id = Some(super::plugins::plugin_key_ref(plugin_id, key_id));
             }
         }
+    }
+
+    /// 回填 Authentication 页整页：Username + Auth + Algorithms。
+    fn editor_apply_auth_page(
+        &mut self,
+        username: Option<&str>,
+        algorithms: Option<&SshAlgorithmPolicy>,
+        auth: Option<&yshell_config::AuthProfile>,
+        auth_profile_id: Option<&str>,
+    ) {
+        self.editor.username = username.unwrap_or_default().to_owned();
+        self.editor.ssh_algorithms = algorithms.cloned().unwrap_or_default();
+        self.editor_apply_auth_profile_fields(auth, auth_profile_id);
+    }
+
+    /// 把父级认证镜像进草稿（切 Custom 时"已从父级拷贝"；切 Inherit 时锁定视图同源）。
+    fn editor_mirror_parent_auth(&mut self) {
+        let parent = self.editor_parent_resolved();
+        self.editor_apply_auth_page(
+            parent.session.username.as_deref(),
+            parent.session.algorithms.as_ref(),
+            parent.auth.as_ref(),
+            parent.session.auth_profile_id.as_deref(),
+        );
     }
 
     pub fn set_editor_inherit_auth(&mut self, inherit: bool) -> AppProjection {
@@ -4352,6 +5273,228 @@ mod session_editor_tests {
     }
 
     #[test]
+    fn connection_and_auth_pages_inherit_and_save_explicit_markers() {
+        let (_temp, mut runtime) = test_runtime();
+        let mut folder = FolderProfile::new("ops", "Ops");
+        folder.ssh_connection = Some(yshell_config::SshConnectionProfile {
+            host: "ssh.ops.test".to_owned(),
+            port: 2222,
+            encoding: Default::default(),
+        });
+        folder.ssh_authentication = Some(yshell_config::SshAuthenticationProfile {
+            username: Some("ops".to_owned()),
+            auth: Some(AuthProfile {
+                id: "auth-ops".to_owned(),
+                name: "Ops agent".to_owned(),
+                method: yshell_config::AuthMethod::Agent,
+            }),
+            auth_profile_id: None,
+            algorithms: None,
+        });
+        runtime.config_document.folders.push(folder);
+
+        runtime
+            .start_new_saved_session_editor_in_folder("ops")
+            .expect("new in folder");
+        runtime.update_editor_name("child");
+        assert!(runtime.editor.inherit_connection);
+        assert_eq!(runtime.editor.host, "ssh.ops.test");
+        assert_eq!(runtime.editor.port_text, "2222");
+        assert!(runtime.editor.inherit_auth);
+        assert_eq!(runtime.editor.username, "ops");
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save inherit");
+        let id = runtime.selected_saved_session_id.clone().expect("id");
+        let saved = runtime
+            .config_document
+            .find_session(&id)
+            .expect("saved")
+            .clone();
+        let pages = saved.explicit_pages.expect("explicit pages marker");
+        assert!(!pages.connection && !pages.authentication);
+        assert!(saved.auth.is_none() && saved.username.is_none() && saved.algorithms.is_none());
+        let resolved = runtime
+            .config_document
+            .resolve_session(&id)
+            .expect("resolve");
+        assert_eq!(resolved.session.host, "ssh.ops.test");
+        assert_eq!(resolved.session.port, 2222);
+        assert_eq!(resolved.session.username.as_deref(), Some("ops"));
+        assert_eq!(
+            resolved.auth.as_ref().map(|auth| auth.id.as_str()),
+            Some("auth-ops")
+        );
+
+        runtime.selected_saved_session_id = Some(id.clone());
+        runtime
+            .load_selected_saved_session_into_editor()
+            .expect("reload");
+        assert!(runtime.editor.inherit_connection);
+        assert!(runtime.editor.inherit_auth);
+        runtime.set_editor_inherit_connection(false);
+        runtime.update_editor_host("own.example");
+        runtime.update_editor_port("2200");
+        runtime.set_editor_inherit_auth(false);
+        runtime.update_editor_username("mine");
+        runtime.save_editor_to_saved_session().expect("save custom");
+        let saved = runtime
+            .config_document
+            .find_session(&id)
+            .expect("saved custom")
+            .clone();
+        let pages = saved.explicit_pages.expect("custom marker");
+        assert!(pages.connection && pages.authentication);
+        let resolved = runtime
+            .config_document
+            .resolve_session(&id)
+            .expect("resolve custom");
+        assert_eq!(resolved.session.host, "own.example");
+        assert_eq!(resolved.session.port, 2200);
+        assert_eq!(resolved.session.username.as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn folder_defaults_editor_saves_ssh_and_returns_to_folder_editor() {
+        let (_temp, mut runtime) = test_runtime();
+        runtime
+            .config_document
+            .folders
+            .push(FolderProfile::new("ops", "Ops"));
+        runtime
+            .open_folder_editor("ops")
+            .expect("open folder editor");
+        assert!(runtime.folder_editor.visible);
+        runtime
+            .open_folder_defaults_editor("ssh")
+            .expect("open ssh defaults");
+        assert!(!runtime.folder_editor.visible);
+        assert!(runtime.editor_modal_visible);
+        assert!(runtime.editor.folder_defaults.is_some());
+        assert_eq!(runtime.editor_section, EditorSection::Connection);
+        assert!(runtime.editor.inherit_connection);
+
+        runtime.set_editor_inherit_connection(false);
+        runtime.update_editor_host("ssh.defaults.test");
+        runtime.update_editor_port("2201");
+        runtime.set_editor_inherit_auth(false);
+        runtime.set_editor_auth_method_agent();
+        runtime.update_editor_username("folder-user");
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save ssh defaults");
+        assert!(runtime.folder_editor.visible);
+        assert!(!runtime.editor_modal_visible);
+        let folder = runtime
+            .config_document
+            .find_folder("ops")
+            .expect("folder")
+            .clone();
+        let connection = folder
+            .ssh_connection
+            .as_ref()
+            .expect("ssh connection default");
+        assert_eq!(connection.host, "ssh.defaults.test");
+        assert_eq!(connection.port, 2201);
+        let auth = folder
+            .ssh_authentication
+            .as_ref()
+            .expect("ssh auth default");
+        assert_eq!(auth.username.as_deref(), Some("folder-user"));
+        assert!(auth.auth.is_some());
+        assert!(auth.algorithms.is_some());
+
+        // Reopen: pages are Custom; flipping both back to Inherit clears them.
+        runtime
+            .open_folder_defaults_editor("ssh")
+            .expect("reopen ssh defaults");
+        assert!(!runtime.editor.inherit_connection);
+        assert!(!runtime.editor.inherit_auth);
+        assert_eq!(runtime.editor.host, "ssh.defaults.test");
+        assert_eq!(runtime.editor.username, "folder-user");
+        runtime.set_editor_inherit_connection(true);
+        runtime.set_editor_inherit_auth(true);
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save inherit defaults");
+        let folder = runtime
+            .config_document
+            .find_folder("ops")
+            .expect("folder")
+            .clone();
+        assert!(folder.ssh_connection.is_none());
+        assert!(folder.ssh_authentication.is_none());
+        assert!(runtime.folder_editor.visible);
+    }
+
+    #[test]
+    fn folder_defaults_editor_handles_telnet_serial_and_cancel() {
+        let (_temp, mut runtime) = test_runtime();
+        runtime
+            .config_document
+            .folders
+            .push(FolderProfile::new("ops", "Ops"));
+        runtime
+            .open_folder_editor("ops")
+            .expect("open folder editor");
+
+        runtime
+            .open_folder_defaults_editor("telnet")
+            .expect("telnet defaults");
+        runtime.set_editor_inherit_connection(false);
+        runtime.update_editor_host("telnet.defaults.test");
+        runtime.update_editor_port("2323");
+        runtime.set_editor_telnet_local_echo(yshell_config::TelnetLocalEcho::ForceLocal);
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save telnet defaults");
+        let connection = runtime
+            .config_document
+            .find_folder("ops")
+            .and_then(|folder| folder.telnet_connection.clone())
+            .expect("telnet connection default");
+        assert_eq!(connection.host, "telnet.defaults.test");
+        assert_eq!(connection.port, 2323);
+        assert_eq!(
+            connection.local_echo,
+            yshell_config::TelnetLocalEcho::ForceLocal
+        );
+
+        runtime
+            .open_folder_defaults_editor("serial")
+            .expect("serial defaults");
+        runtime.set_editor_inherit_connection(false);
+        runtime.update_editor_host("COM9");
+        runtime
+            .update_editor_serial_baud_rate("57600")
+            .expect("baud");
+        runtime
+            .save_editor_to_saved_session()
+            .expect("save serial defaults");
+        let serial = runtime
+            .config_document
+            .find_folder("ops")
+            .and_then(|folder| folder.serial_connection.clone())
+            .expect("serial connection default");
+        assert_eq!(serial.serial.port, "COM9");
+        assert_eq!(serial.serial.baud_rate, 57600);
+
+        // Cancel returns to the preserved Folder Editor without writing.
+        runtime
+            .open_folder_defaults_editor("ssh")
+            .expect("ssh defaults cancel");
+        runtime.close_session_editor_modal();
+        assert!(runtime.folder_editor.visible);
+        assert!(!runtime.editor_modal_visible);
+        assert!(runtime
+            .config_document
+            .find_folder("ops")
+            .expect("folder")
+            .ssh_connection
+            .is_none());
+    }
+
+    #[test]
     fn inherit_toggles_clear_session_level_overrides_on_save() {
         let (_temp, mut runtime) = test_runtime();
         runtime.config_document.proxy_profiles.insert(
@@ -4743,7 +5886,8 @@ mod session_editor_tests {
         assert!(rejected.message.contains("session type is fixed"));
         assert_eq!(runtime.editor.session_type, SessionType::Ssh);
 
-        // Untouched algorithms: the legacy `None` stays `None`.
+        // 页级 Authentication Custom（legacy 有 username → 推断显式）整体写入：
+        // 保存后算法策略显式写为页面展示的默认策略，而不是保留旧的 None。
         runtime.update_editor_name("legacy-ssh-renamed");
         runtime
             .save_editor_to_saved_session()
@@ -4755,7 +5899,14 @@ mod session_editor_tests {
             .clone();
         assert_eq!(saved.session_type, SessionType::Ssh);
         assert_eq!(saved.encoding, Encoding::default());
-        assert_eq!(saved.algorithms, None);
+        assert_eq!(saved.algorithms, Some(SshAlgorithmPolicy::default()));
+        assert_eq!(
+            saved.explicit_pages,
+            Some(SessionExplicitPages {
+                connection: true,
+                authentication: true,
+            })
+        );
         assert_eq!(saved.name, "legacy-ssh-renamed");
         assert_eq!(saved.host, "legacy.example.com");
         assert_eq!(saved.port, 2222);

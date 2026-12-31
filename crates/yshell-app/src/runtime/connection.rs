@@ -1711,16 +1711,6 @@ impl AppRuntime {
         prompt: &PendingPasswordPrompt,
         password: &str,
     ) -> AppResult<AppProjection> {
-        let profile = self
-            .config_document
-            .find_session(&prompt.profile_id)
-            .cloned()
-            .ok_or_else(|| {
-                AppError::new(format!(
-                    "saved session `{}` was not found",
-                    prompt.profile_id
-                ))
-            })?;
         let resolved = self
             .config_document
             .resolve_session(&prompt.profile_id)
@@ -1750,7 +1740,8 @@ impl AppRuntime {
         }
         let ssh_config =
             self.build_ssh_config_from_resolved_session_with_password(&resolved, password)?;
-        let mut runtime = SessionRuntime::from_profile(&profile, self.allocate_runtime_ordinal());
+        let mut runtime =
+            SessionRuntime::from_profile(&resolved.session, self.allocate_runtime_ordinal());
         runtime.set_view_mode(prompt.view_mode);
         if let Some(tab_id) = prompt.reuse_tab_id.as_deref() {
             runtime.retarget_tab_id(tab_id);

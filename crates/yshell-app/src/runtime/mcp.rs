@@ -1059,7 +1059,11 @@ impl AppRuntime {
             ));
             return;
         }
-        let Some(profile) = self.config_document.find_session(&profile_id).cloned() else {
+        let Some(profile) = self
+            .config_document
+            .resolve_session(&profile_id)
+            .map(|resolved| resolved.session)
+        else {
             let _ = reply.send(IpcResponse::err(
                 request.id,
                 "not_found",
@@ -1782,6 +1786,11 @@ impl AppRuntime {
     pub fn mcp_list_saved_sessions(&self) -> AppResult<Vec<SavedSessionInfo>> {
         let mut out = Vec::new();
         for session in self.saved_session_profiles() {
+            let session = self
+                .config_document
+                .resolve_session(&session.id)
+                .map(|resolved| resolved.session)
+                .unwrap_or(session);
             let folder = find_session_folder_id(&self.config_document.folders, &session.id)
                 .and_then(|folder_id| {
                     self.config_document

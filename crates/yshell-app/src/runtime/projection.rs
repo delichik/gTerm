@@ -743,6 +743,8 @@ impl AppRuntime {
             editor_passphrase_text: String::new(),
             editor_notes_text: self.editor.notes.clone(),
             editor_inherit_auth: self.editor.inherit_auth,
+            editor_inherit_connection: self.editor.inherit_connection,
+            editor_folder_defaults_active: self.editor.folder_defaults.is_some(),
             editor_inherit_login_script: self.editor.inherit_login_script,
             editor_inherit_proxy: self.editor.inherit_proxy,
             editor_inherit_tunnels: self.editor.inherit_tunnels,
@@ -1711,8 +1713,9 @@ impl AppRuntime {
         match &self.selected_saved_session_id {
             Some(profile_id) => self
                 .config_document
-                .find_session(profile_id)
-                .map(|profile| {
+                .resolve_session(profile_id)
+                .map(|resolved| {
+                    let profile = resolved.session;
                     (
                         "profile".to_owned(),
                         profile.name.clone(),
@@ -2730,6 +2733,10 @@ pub struct AppProjection {
     pub editor_passphrase_text: String,
     pub editor_notes_text: String,
     pub editor_inherit_auth: bool,
+    /// Connection page Inherit (host/port/serial/telnet/encoding per type).
+    pub editor_inherit_connection: bool,
+    /// The Session Editor is editing a folder's per-type default pages.
+    pub editor_folder_defaults_active: bool,
     pub editor_inherit_login_script: bool,
     pub editor_inherit_proxy: bool,
     pub editor_inherit_tunnels: bool,

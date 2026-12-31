@@ -68,6 +68,59 @@ fn saved_session_connect_shows_local_notices_once_before_remote_output() {
 }
 
 #[test]
+fn saved_session_connection_inherits_folder_defaults() {
+    use yshell_config::{
+        AuthMethod, AuthProfile, ConfigDocument, ConfigStore, Encoding, FolderProfile,
+        SessionExplicitPages, SessionProfile, SshAuthenticationProfile, SshConnectionProfile,
+    };
+
+    let temp = tempdir().expect("tempdir");
+    let store = ConfigStore::new(temp.path());
+    let mut document = ConfigDocument::default();
+    let mut folder = FolderProfile::new("ops", "Ops");
+    folder.ssh_connection = Some(SshConnectionProfile {
+        host: "inherited.example".to_owned(),
+        port: 2222,
+        encoding: Encoding::default(),
+    });
+    folder.ssh_authentication = Some(SshAuthenticationProfile {
+        username: Some("alice".to_owned()),
+        auth: Some(AuthProfile {
+            id: "auth-inherited".to_owned(),
+            name: "Inherited agent".to_owned(),
+            method: AuthMethod::Agent,
+        }),
+        auth_profile_id: None,
+        algorithms: None,
+    });
+    let mut profile = SessionProfile::new("saved-inherit", "Inherit", "raw-ignored.example");
+    profile.port = 1;
+    profile.username = Some("raw-user".to_owned());
+    profile.explicit_pages = Some(SessionExplicitPages {
+        connection: false,
+        authentication: false,
+    });
+    folder.sessions.push(profile);
+    document.folders.push(folder);
+    store.save_all(&document).expect("save config");
+
+    let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");
+    let _ = runtime
+        .open_saved_session("saved-inherit")
+        .expect("open inheriting saved session");
+    let session_key = runtime.active_session_key().expect("active session");
+    let session = &runtime.sessions[&session_key];
+    assert_eq!(session.ssh_config.host, "inherited.example");
+    assert_eq!(session.ssh_config.port, 2222);
+    assert_eq!(session.ssh_config.username(), "alice");
+    let text = session.visible_text();
+    assert!(
+        text.contains("Connecting to inherited.example:2222..."),
+        "{text}"
+    );
+}
+
+#[test]
 fn duplicate_and_reconnect_show_notices_once_for_each_new_attempt() {
     let temp = tempdir().expect("tempdir");
     let mut runtime = AppRuntime::new(temp.path().to_path_buf()).expect("runtime");

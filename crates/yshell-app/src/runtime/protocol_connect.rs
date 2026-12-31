@@ -246,9 +246,7 @@ impl AppRuntime {
                 self.selected_saved_session_id = Some(profile.id.clone());
                 self.start_protocol_on_target(runtime, reuse_tab_id, false)
             }
-            SessionType::Local => {
-                return Ok(self.open_saved_local_profile(&profile, reuse_tab_id));
-            }
+            SessionType::Local => Ok(self.open_saved_local_profile(&profile, reuse_tab_id)),
         }
     }
 
@@ -645,7 +643,11 @@ impl AppRuntime {
         // a clear status and leave the workspace untouched (never a stray new
         // local-shell page).
         if let RetainedRemoteTargetKind::SavedSession { profile_id } = &target.kind {
-            let Some(profile) = self.config_document.find_session(profile_id).cloned() else {
+            let Some(profile) = self
+                .config_document
+                .resolve_session(profile_id)
+                .map(|resolved| resolved.session)
+            else {
                 self.set_status_kind(
                     "session-reconnect-target-missing",
                     format!("The saved session `{profile_id}` no longer exists; cannot reconnect."),
@@ -777,7 +779,11 @@ impl AppRuntime {
         let encoding = target.encoding;
         match &target.kind {
             RetainedRemoteTargetKind::SavedSession { profile_id } => {
-                let Some(profile) = self.config_document.find_session(profile_id).cloned() else {
+                let Some(profile) = self
+                    .config_document
+                    .resolve_session(profile_id)
+                    .map(|resolved| resolved.session)
+                else {
                     let message = format!(
                         "The saved session `{profile_id}` no longer exists; cannot reconnect."
                     );

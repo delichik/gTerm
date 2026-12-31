@@ -515,8 +515,9 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 
 ### 20.6 会话编辑器（分协议、继承、滚动与高亮）
 
-- **分协议分组**：General 共用区含 Folder / Session type / Name 与 Icon / Notes；中间是带协议标题的连接参数组（`SSH connection` / `Telnet connection` / `Serial connection`，仅当前协议字段 + 共享编码）；SSH 专属分节 Authentication / Login Script / Proxy / Tunnels 仅 SSH 可见。非 SSH 不渲染/不聚焦/不校验/不泄漏 SSH 继承值；新建草稿切换类型时清理 SSH 字段草稿；协议类型创建后固定。
-- **继承**：Appearance 页级 Inherit 对 SSH/Telnet/串口三类保留（整页 Inherit/Custom、保存按显式标志）；SSH 专属页的 Inherit 与父摘要只在 SSH 显示；协议连接参数（Host/Port、串口参数、Telnet 本地回显等）是会话级，不按协议页继承。
+- **先选类型、页面随类型变化（D81）**：General 只含 Folder / Session type / Name / Icon / Notes。SSH 有独立 Connection / Authentication / Login Script / Proxy / Tunnels / Appearance 页；Telnet 为 General / Connection / Appearance；串口为 General / Connection / Appearance；Local 为 General / Appearance。Connection 页按类型只放本类型连接参数（SSH/Telnet：主机、端口、共享编码；Telnet 另有本地回显；串口：端口/波特率/数据位/停止位/校验/流控/回显/换行/DTR/RTS/HEX 与编码），不同协议字段不共页。
+- **继承（页级 Inherit/Custom）**：每个可继承页（Connection、Authentication、Login Script、Proxy、Tunnels、Appearance）有整页 Inherit/Custom；Inherit 时页面只读显示父级生效值、不进焦点，Custom 时以当前生效值为初值整页显式。Authentication 页整体含 Username / Auth method / 算法。非 SSH 不渲染/不聚焦/不校验/不泄漏 SSH 专属页与继承值；新建草稿切换类型时清理 SSH 草稿；协议类型创建后固定。
+- **文件夹默认值覆盖全部类型（D81）**：FolderProfile 增加按类型的连接默认值（`ssh_connection` / `telnet_connection` / `serial_connection`）与 SSH 认证页默认值（`ssh_authentication`：用户名/认证/算法，旧 `auth`/`auth_profile_id` 继续兼容），连同既有 Appearance/Terminal/Logging 与 SSH 专属页默认值；文件夹编辑器保留共享默认值，并提供按类型打开默认值编辑器（复用 Session Editor 的页级 Inherit/Custom 页面）入口；命名/图标/备注不参与默认值。
 - **字符集内层列表**：固定高度、独立滚动（`max_h 176px`）；内层收到 wheel 时 `stop_propagation`，即使滚到边缘也不滚外层。
 - **选中/聚焦高亮**：只改颜色/背景/覆盖式 `focus_ring`（绝对定位 overlay 或固定 1px border slot），不改变边框宽度、内边距、文字或控件布局；控件不因聚焦位移/重排。
 
