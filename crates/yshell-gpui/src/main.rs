@@ -1524,7 +1524,7 @@ fn tool_window_bounds(
     kind: ToolWindowKind,
     preferred: (f32, f32),
     owner: Option<u64>,
-) -> Bounds<gpui::Pixels> {
+) -> (Bounds<gpui::Pixels>, Option<gpui::DisplayId>) {
     let (preferred_w, preferred_h) = preferred;
     let (anchor_bounds, anchor_display_id) = active_main_window_anchor(app, shared, owner);
     let displays: Vec<(gpui::DisplayId, Bounds<gpui::Pixels>, Bounds<gpui::Pixels>)> = app
@@ -1533,7 +1533,10 @@ fn tool_window_bounds(
         .map(|display| (display.id(), display.bounds(), display.visible_bounds()))
         .collect();
     if displays.is_empty() {
-        return Bounds::centered(None, size(px(preferred_w), px(preferred_h)), app);
+        return (
+            Bounds::centered(None, size(px(preferred_w), px(preferred_h)), app),
+            None,
+        );
     }
     // The display the owner main window is on: its real monitor first, then
     // (fallback) the display containing the anchor centre ...
@@ -1584,7 +1587,7 @@ fn tool_window_bounds(
             primary_display.and_then(|id| displays.iter().position(|(did, _, _)| *did == id))
         })
         .unwrap_or(0);
-    let (_, _, visible) = displays[chosen];
+    let (display_id, _, visible) = displays[chosen];
     let visible_rect = PlacementRect::new(
         visible.origin.x.as_f32(),
         visible.origin.y.as_f32(),
@@ -1602,9 +1605,12 @@ fn tool_window_bounds(
         anchor_center,
         TOOL_WINDOW_MARGIN,
     );
-    Bounds::new(
-        point(px(rect.x), px(rect.y)),
-        size(px(rect.width), px(rect.height)),
+    (
+        Bounds::new(
+            point(px(rect.x), px(rect.y)),
+            size(px(rect.width), px(rect.height)),
+        ),
+        Some(display_id),
     )
 }
 
@@ -1659,7 +1665,7 @@ fn open_tool_window(
     // include the native titlebar/frame, so the client area equals this
     // content size (the GPUI viewport and layout match the visible client).
     let preferred = content;
-    let bounds = tool_window_bounds(app, shared, kind, preferred, owner);
+    let (bounds, display_id) = tool_window_bounds(app, shared, kind, preferred, owner);
     // Stage E / E6 (task-86): dialog/modal tool windows are fixed-size native
     // dialogs — no resize frame, no minimize button, no maximize button (the
     // vendored Windows platform only adds WS_THICKFRAME / WS_MAXIMIZEBOX when
@@ -1676,6 +1682,12 @@ fn open_tool_window(
     let task = app.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // Anchor the platform's placement and per-monitor DPI conversion to
+            // the owner main window's display. Without this Windows treats the
+            // dialog as primary-display placed, sees the computed bounds on a
+            // secondary monitor as off-screen, and falls back to the primary
+            // monitor's default position.
+            display_id,
             // D47: native OS titlebar for the independent tool window too.
             titlebar: Some(kind.native_titlebar()),
             window_min_size: Some(size(px(min_width), px(min_height))),
