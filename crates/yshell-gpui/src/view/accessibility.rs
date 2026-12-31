@@ -512,9 +512,9 @@ pub enum ChromeStop {
     /// notice). It joins the ring only while `sync_input::chip_visible`
     /// reports it rendered.
     StatusSync,
-    /// The status-bar "AI controlling — Exit" chip (Host `exit_mcp_control`).
-    /// Joins the ring only while the Host projects `mcp_controlling`, so a
-    /// keyboard user can always end AI control with F6 + Enter.
+    /// The terminal's top control ribbon (Host `exit_mcp_control`). Joins the
+    /// ring only while the controlled tab is the active terminal, so F6 +
+    /// Enter can always end the visible AI control from the keyboard.
     StatusMcpExit,
 }
 

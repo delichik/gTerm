@@ -43,3 +43,13 @@ workspace`). Verification is by compilation through the consumers:
 `cargo check --offline -p gpui_platform_windows --target-dir target`,
 `cargo check --offline -p yshell-gpui --target-dir target` and
 `cargo check --offline --release -p yshell-gpui --target-dir target`.
+
+## Outer window bounds for parent/child centre alignment
+
+`PlatformWindow` has a provided `outer_bounds()` method (defaulting to the
+client `bounds()`), and `Window::outer_bounds()` exposes it. The Windows backend
+implements it with `GetWindowRect` converted to logical pixels. This lets
+`yshell-gpui` centre a tool window on its parent window's **visible frame**
+centre instead of the parent's client-area centre; the two differ by the
+asymmetric titlebar / border offsets (about 12px at 100% on the main window).
+The default keeps every other platform's previous behaviour unchanged.

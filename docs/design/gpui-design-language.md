@@ -16,6 +16,7 @@
 > **2026-12-30 墨纸主题与统一表单体系（工作树实现；已通过编译/静态门禁/自动测试与浅深色实机截图）**：全局浅色改“宣纸”（暖石底 + 纸白面 + 石墨字），深色改“墨曜”（冷调墨蓝黑 + 银灰字），默认及 6 个强调色预设统一降饱和；表单页采用左导航分组 + 页头一句话 + 分区卡片 + 五类字段行（开关/选择/输入/动作/只读），Settings 导航重排为“应用 / 访问 / 系统”三组。完整 tokens 与规则见 §23 和 [`form-pages.md`](form-pages.md)；旧 §2.2 的 Zinc 数值与旧 Settings 顺序仅作历史基线；验收证据见 §23.4。
 > **2026-12-31 全应用主壳 chrome 与弹窗体系（工作树实现；已通过 fmt/clippy/全量测试/实机截图）**：主窗口菜单栏 34px、连接工具栏 42px、标签条 38px、状态栏 28px、工具条 40px、Dock 头 34px，标签/导航/状态栏 chip/空态/Quick Connect/About/确认与提示弹窗统一墨纸视觉；认证、Find、快捷键、MCP 授权弹窗统一 12px 浮卡 + 19px 模态标题，或 22px 页头 + 30px 按钮 + 页脚。同日按 design-taste 方法复审：版本号去胶囊、Quick Connect 协议三等分、标题层级拉开（见 §24.4）。
 > **2026-12-31 墨纸深化与深层弹窗统一（工作树实现；已通过 fmt/clippy/全量测试与实机截图）**：落实 §24.4 保留项——常规提示去掉 34px 徽标，状态栏连接态、About 版本区和 Dock 空态去掉容器；版本号/网格/编码/快捷键键列等宽化；Sessions Manager、SFTP 五个原生深层对话框、窗口关闭/退出确认、Folder/Logging/Theme Editor/Private Keys/Quick Commands 统一到同一套页头/浮卡/控件/按钮与 tonal-danger 语义。规则见 §25，证据见 §25.4。
+> **2026-12-31 AI 控制视觉、点击时序与表单焦点修正（工作树实现；已验证）**：受控 Tab 增加 14px 蓝紫星芒闪烁（`sparkle` 图标）并支持后台受控（新增 `mcp_controlling_tab_id`）；前景受控终端改为蓝紫柔光氛围、顶部 ribbon 承载 `{agent} 正在控制终端` 与退出口令；移除状态栏退出 chip。按钮统一共享 30px/6px 并改为抬起触发；表单行焦点改为淡色 wash、空输入 caret 回左、去掉 Tab 的“本地 shell”徽标、About 打开不再闪一帧遮罩。规则见 §26。
 
 ---
 
@@ -372,7 +373,7 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 
 - **状态栏**：左侧只保留连接状态点 + 连接标签 + 连接目标；不再显示每次操作的 Host 说明文字（`display_status_text` 不渲染）。右侧选区统计、SYNC chip、REC、尺寸、encoding、backend 不变；chip 仍只在 Host flag/字段为真时显示，不本地伪造。左下 "已打开…" 等长句不再出现，减少状态栏噪声。
 - **Dock 边缘拖拽**：左/右 dock 的内侧边与底部 dock 的上缘各有窄拖拽带，hover/拖动中 accent 高亮、列/行 resize 光标、tooltip；拖动中只走 Host `panel_width_preview([side,width])`（整数去重、仅内存预览），松开 `panel_width_commit` 持久化；Esc 还原起始尺寸并 commit；拖动中其它键吞掉。手势状态纯本地，与 splitter 拖拽互斥；Host 是尺寸权威。**2026-12-26 更新**：三条宽/高拖拽条 + 三条 dock 内部分隔条统一 `HandleFadeState`：hover 以 120ms 纯 opacity（ease-out-quint）淡入、离开/松手淡出，按下保持全亮（静止透明保留 hitbox，`reduce_motion` 直接开关）；新增配对槽位比例分屏与内部分隔条拖动，见 §15 与 main-shell §20.1。
-- **工具窗尺寸/定位**：所有工具窗按内容适配尺寸（管理器、Logging、Session/FolderEditor、各提示窗、Auth/SFTP 子对话框/WindowClose 动态尺寸），不再沿用旧浮动卡片的大尺寸表；具体数值以 `tool_window.rs` 为准。弹窗以 owner 主窗当前实时 bounds 中心为锚点（owner 未知时 active/last-focused/first main），clamp 到主窗所在显示器 work area；主窗移动/最大化/副屏后新弹窗跟随。打开时与稳态检查实际 client size，被最大化或大于 desired+容差 → resize 回 desired，小于 desired 的工作区 clamp 不纠正；vendored Windows 平台层在最终 DPI 下重新落位。未实机验证 mixed-DPI/第二屏。
+- **工具窗尺寸/定位**：所有工具窗按内容适配尺寸（管理器、Logging、Session/FolderEditor、各提示窗、Auth/SFTP 子对话框/WindowClose 动态尺寸），不再沿用旧浮动卡片的大尺寸表；具体数值以 `tool_window.rs` 为准。弹窗以 owner 主窗当前实时**可见外框**（含原生标题栏/边框，`Window::outer_bounds`）中心为锚点（owner 未知时 active/last-focused/first main）；弹窗可见外框中心与父窗口外框中心严格对齐，位置不再因靠边裁剪而偏移；尺寸仍限制在主窗所在显示器 work area 内。主窗移动/最大化/副屏后新弹窗跟随。打开时与稳态检查实际 client size，被最大化或大于 desired+容差 → resize 回 desired，小于 desired 的工作区 clamp 不纠正；vendored Windows 平台层在最终 DPI 下重新落位。未实机验证 mixed-DPI/第二屏。
 - **Saved Sessions 拖拽**：仅会话行可拖（pill 预览），仅文件夹行可接收（`accent_soft` drop 高亮）；dock 树与 Sessions Manager 均支持，含根 Saved Sessions 与折叠文件夹；drop → Host `move_saved_session_to_folder`，Host 负责 no-op/unique 改名/失败回滚，Shell 不乐观改树。只支持 session → folder，不支持文件夹拖拽/排序。
 - **SFTP 跟随 cwd**：终端 OSC 7 / OSC 9;9 → `reported_cwd` → Host 跟随；只在 active 远端 SSH tab、SFTP 视图已链接到该 tab、会话 Connected 且非本地、仍在 follow 模式，且当前目录在默认 `/`、上次跟随路径或尚未跟随时采用；手动导航后停止；未知/本地/UNC 不用；默认 `/` 是既有默认，不主动安装 shell 钩子；跟随目录列举失败回退 `/` 不标 Failed；per-tab 停放/恢复。详见 main-shell §18.4。
 - **SFTP 底栏**：常驻选择摘要/提示句移除；只有真实 listing error 或 SFTP 不可用时显示底栏提示（remote-edit 条不变）；`footer_hint` 纯函数保留。不伪造错误，不把常规摘要伪装成问题。
@@ -607,8 +608,10 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 
 ### 22.3 AI 控制视觉重做
 
-- **终端 / 分屏控制指示**：移除旧 `controlling_glow` 的 3px accent↔caution 渐变边框、内侧 accent 描边与 1.8s 呼吸脉冲；改为静态 **顶部 2px accent 细线**（无渐变、无动画）+ **右上小胶囊**（16px 头像 + agent 名称，空名称用通用 “AI 控制”；`Role::Status` / aria）。纯绘制、无 listener/hover/occluder，不拦截点击、键盘、滚轮、IME；Quick Connect 覆盖时仍隐藏；单窗格与 split 根使用不同 id。
-- **状态栏 chip**：改为中性底 `control_bg` + 细边框（焦点 `focus_ring`），14px 头像 + `{agent} 正在控制 — 退出`（空名回退通用文案）+ close 图标；不再用 accent 边 / `accent_soft` 底。整 chip 为 `Role::Button`、aria/tooltip `退出 AI 控制`，点击发 `exit_mcp_control`；`ChromeStop::StatusMcpExit` 键盘可达保持（F6 + Enter/Space）。
+- **终端 / 分屏控制指示**：前景受控终端四周为蓝紫柔光氛围（固定 AI 蓝 `#5B8CFF` / 紫 `#A66BFF`、多层向内 inset shadow；无硬边框、无实色色条、无呼吸动画）；右上实心 accent ribbon 显示 `{agent} 正在控制终端`（空名回退 `AI 正在控制终端`）+ close 图形，整块为 `Role::Button`、aria/tooltip `退出 AI 控制`，点击直接发 `exit_mcp_control`，`ChromeStop::StatusMcpExit` 保持 F6 + Enter/Space 并在 ribbon 上画 `focus_ring`；Quick Connect 覆盖时仍隐藏；单窗格与 split 根使用不同 id。
+- **受控 Tab**：`mcp_controlling_tab_id` 标记 Host 的受控 tab（即使它不在前台/未选中）：accent 描边 + accent_soft 底 + 内发光，并在关闭按钮前显示 14px 蓝紫双星 `sparkle` 图标，1.8s 轻闪（opacity 0.55↔1.0；`reduce_motion` 静态 0.95）；无文字 badge，aria/tooltip 里仍带 AI 控制说明。普通 `ai_origin` 的 “AI” 标记只在未受控时显示；`本地 shell` 徽标不再显示在 Tab 上。
+- **状态栏**：不再渲染 AI 控制退出 chip；底部状态栏保持安静，退出统一由顶部 ribbon 完成。
+- **投影字段**：新增 `mcp_controlling_tab_id`（无控制时为空）。`mcp_controlling` 仍只表示“当前窗口 active tab 正被控制”；`mcp_controlling_tab_id` 用于全局标记受控 tab、并在状态/复制文案中说明从终端顶部结束。Host 的 `mcp-control-granted` 文案改为 “AI control is active. Exit from the badge at the top of the terminal.”。
 
 ### 22.4 Settings → MCP 新增策略控件
 
@@ -732,3 +735,33 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 - `cargo fmt --all -- --check` exit 0；GPUI/wire/host/ui 定向 `clippy --all-targets --all-features -- -D warnings` exit 0；全 workspace `cargo test --offline --workspace --locked --target-dir target` exit 0（**2648 passed / 0 failed / 2 ignored**，56 个测试二进制）。GPUI 单包 **1187 passed / 0 failed / 1 ignored**（新增共享 vocabulary/id 快照与 SFTP 深层结构测试）。
 - 实机证据（Windows 96 DPI，最终构建，隔离配置，`PrintWindow` 裁切）：刷新 `chrome-ink-paper-main-{light,dark}.png`、`chrome-ink-paper-quick-connect-{light,dark}.png`、`chrome-ink-paper-about-dark.png`、`chrome-ink-paper-shortcuts-dark.png`；新增 `chrome-ink-paper-sessions-manager-{light,dark}.png` 与 `chrome-ink-paper-quick-command-editor-light.png`。Settings/Find/Auth 等图未受本轮影响，沿用上一轮；Quick Commands 编辑卡实机已核对。
 - **未实机/边界**：SFTP 五个深层对话框和 WindowClose 确认未在本次真实 Host 流程中逐一触发截图，由结构/单元测试与共享组件覆盖；MCP 授权仍由编译/单测覆盖；真实 IME 全量、DPI≠1、多屏、macOS/Linux 未验证。
+
+---
+
+## 26. 2026-12-31 AI 控制视觉、点击时序与表单焦点修正（用户反馈；工作树实现）
+
+### 26.1 AI 控制视觉
+
+- **终端氛围**：前景受控终端四周是柔和的蓝紫光（AI 蓝 `#5B8CFF`、AI 紫 `#A66BFF` 的多层向内 inset shadow），**没有硬边框、实色色条或动画**；Quick Connect 覆盖时隐藏，单窗格与 split 根分 id。
+- **顶部退出口**：终端右上 ribbon 显示 `{agent} 正在控制终端`（空名 `AI 正在控制终端`）+ close 图形，实心 accent 底/accent_text 文字；整块是 `Role::Button`，aria/tooltip `退出 AI 控制`，点击直接发 `exit_mcp_control`；`ChromeStop::StatusMcpExit` 可在 F6 环中到达并在 ribbon 上显示 `focus_ring`。
+- **受控 Tab**：由 `mcp_controlling_tab_id` 定位，**即使该 Tab 未选中/在后台也显示**。样式为 accent 描边 + accent_soft 底 + 内发光 + 关闭按钮前的 14px 蓝紫双星 `sparkle` 图标（1.8s opacity 0.55↔1.0 轻闪；`reduce_motion` 静态 0.95）；不显示文字 badge、不再用整块扫光带；Tab 上不再出现 “本地 shell” 徽标。普通 `ai_origin` 的 “AI” 标记只在未受控时显示；可访问 label 仍带 AI 控制说明。
+- **状态栏**：移除底部 `{agent} 正在控制 — 退出` chip 与相关渲染；底部只保留连接状态和技术读数，退出统一由顶部 ribbon 完成。Host `mcp-control-granted` 文案改为 “AI control is active. Exit from the badge at the top of the terminal.”。
+- **投影**：新增 `mcp_controlling_tab_id`（Host `mcp_active_tab_id()`；无控制为空）。`mcp_controlling` 仍只表示当前窗口 active tab 正在被控制；背景受控 tab 仅靠 `mcp_controlling_tab_id` 标记；状态栏退出条件与文案不再依赖 foreground 控制态。
+
+### 26.2 点击时序（鼠标抬起触发）
+
+- **按钮/开关/分段/标签**：`settings_style::form_button`、`toggle_row`、`icon_action_button`、连接工具栏、快速连接协议/选项、主/分屏 Tab、会话管理器/主题管理器/代理/私钥/主机密钥/快捷命令/插件/SFTP 等可点击控件的左键激活改为 `.on_click`（按下与松开都在同一控件内才触发，拖出取消）；共享 form_button/关键嵌套按钮保留仅 `stop_propagation` 的鼠标按下监听，避免父容器提前响应。
+- **仍保留按下语义**：文本输入/文本域的光标定位与拖选、输入框右键文本菜单、拖拽/分隔条/滚动条、列表行右键菜单、popup menu 行（弹出层关闭即消失）、遮罩 scrim 的外部点击关闭、窗口/卡片拦截等；这些不是“按钮”，保持既有交互。
+- **Shell 对话框按钮统一**：`primary_button` / `secondary_button` / `critical_button` 全部委托 `settings_style::form_button`（30px 高、6px 圆角、13px semibold、同一焦点环策略）；Quick Connect、About、TextPrompt、ConfirmPrompt、CloseTabsConfirm 的按钮不再混用 28/30px 或叠加 `focus_ring_wrap`。CloseTabs 的 Cancel 与 Close 现在高度、圆角、字重、内边距完全一致，只有次按钮/tonal danger 语义色不同。
+
+### 26.3 表单焦点、光标与 About 闪屏
+
+- **一个项目只留一个框**：`settings_style::input_row`、`session_editor::editor_focus_frame`、`proxies_focus_frame`、`pk_focus_frame`、Folder Editor 行与 `settings_choice_layout` 不再在已自带 focus 边框的控件外再画一圈边框；整行只加 `theme.accent.opacity(0.06)` 淡色 wash，内层 input/trigger/toggle 保留自己的 1px `focus_ring`。
+- **空字段光标**：所有“placeholder + 手绘 caret”的单行输入（Session Editor、Folder Editor、Settings、Logging、Theme Manager、Private Keys、Proxies、SFTP、Quick Connect、Sessions Manager Search、Find 等）把 caret 放在 `flex_1` placeholder **之前**，空值聚焦时 caret 固定在左侧；typed 内容仍用共享 `text_edit::line_with_caret`。
+- **About 闪屏**：`ShellAction::About` 在存在 action handler 时先把 `ToolWindowKind::About` 写入本视图的 `native_tool_windows`，再交给 native 窗口承载，主窗不再在 native 窗口出现前绘制一帧内嵌 scrim/卡片；无 action handler 的隔离视图仍走原内嵌回退。
+
+### 26.4 验证与边界
+
+- `cargo fmt --all -- --check` exit 0；GPUI/wire/host/ui 定向 `clippy --all-targets --all-features -- -D warnings` exit 0；全 workspace `cargo test --offline --workspace --locked --target-dir target` exit 0（**2656 passed / 0 failed / 2 ignored**，56 个测试二进制）；GPUI 单包 **1186 passed / 0 failed / 1 ignored**；`gterm-ui` 构建通过。
+- 实机核对（隔离配置 + Windows 96 DPI `PrintWindow`）：浅/深色 AI 控制预览（蓝紫柔光、顶部 ribbon、受控 Tab 星芒闪光；用显式注入的受控视觉状态，非真实 MCP 授权链路）、Session Editor 通用页（单层焦点边框、空字段左对齐光标）。
+- **边界**：真实 MCP 授权/退出链路、后台 Tab 标记的 Host 运行时端到端仅由编译/单测与字段映射保证；弹窗菜单/列表行等保留的按下语义见 §26.2；真实 IME 全量、DPI≠1、多屏、macOS/Linux 未验证。

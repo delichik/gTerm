@@ -683,12 +683,6 @@ impl PlacementRect {
     pub fn center(self) -> (f32, f32) {
         (self.x + self.width / 2.0, self.y + self.height / 2.0)
     }
-
-    /// Whether a logical point lies inside the rectangle (inclusive edges).
-    #[must_use]
-    pub fn contains(self, x: f32, y: f32) -> bool {
-        x >= self.x && x <= self.x + self.width && y >= self.y && y <= self.y + self.height
-    }
 }
 
 /// Place a tool window of preferred logical size `desired` (minimum `min`) on
@@ -700,9 +694,10 @@ impl PlacementRect {
 ///   small / high-DPI monitors where the preferred size in logical pixels is
 ///   larger than the work area. The minimum size is itself clamped to the
 ///   available area (a window may never be forced off-screen).
-/// * The window is centered on the anchor (so it opens on the monitor the user
-///   is actually working on, not always the primary one) and its origin is
-///   clamped inside the visible rectangle.
+/// * With an anchor the window's centre is placed exactly on the anchor's
+///   centre (the owning window's visible outer-frame centre), so parent and
+///   dialog centres stay aligned even when the parent is near a work-area edge.
+///   The size is still clamped above so the dialog fits the monitor.
 /// * With no anchor it is centered on the visible work area.
 #[must_use]
 pub fn place_window_rect(
@@ -723,18 +718,13 @@ pub fn place_window_rect(
     let eff_min_h = min.1.max(1.0).min(avail_h);
     let width = desired.0.max(eff_min_w).min(avail_w);
     let height = desired.1.max(eff_min_h).min(avail_h);
-    let (anchor_x, anchor_y) = anchor_center.unwrap_or_else(|| visible.center());
-    let anchor_x = anchor_x.clamp(visible.x, visible.x + visible.width);
-    let anchor_y = anchor_y.clamp(visible.y, visible.y + visible.height);
-    // Keep the same edge margin on every side: the window size was clamped to
-    // the work area minus `margin`, so an origin range of at least zero width
-    // always exists between `visible + margin` and `visible + size - margin - size`.
-    let min_x = visible.x + margin_x;
-    let max_x = (visible.x + visible.width - margin_x - width).max(min_x);
-    let min_y = visible.y + margin_y;
-    let max_y = (visible.y + visible.height - margin_y - height).max(min_y);
-    let x = (anchor_x - width / 2.0).clamp(min_x, max_x);
-    let y = (anchor_y - height / 2.0).clamp(min_y, max_y);
+    let (x, y) = match anchor_center {
+        Some((anchor_x, anchor_y)) => (anchor_x - width / 2.0, anchor_y - height / 2.0),
+        None => {
+            let (center_x, center_y) = visible.center();
+            (center_x - width / 2.0, center_y - height / 2.0)
+        }
+    };
     PlacementRect::new(x, y, width, height)
 }
 
@@ -2007,7 +1997,7 @@ mod tests {
     }
 
     #[test]
-    fn placement_centres_on_the_owners_display_and_clamps_to_the_visible_work_area() {
+    fn placement_centres_on_the_owner_window_and_never_shifts_the_centre() {
         // Primary 1920x1080@100% logical work area (taskbar 40 px), and a
         // secondary 2560x1440@150% work area: logical origin x = 1920, logical
         // size 1707x920 (1440/1.5 - taskbar).
@@ -2047,7 +2037,7 @@ mod tests {
         );
         // A large preferred logical size on a small / high-DPI work area is
         // clamped to the visible rectangle minus the margin — it never
-        // overflows the monitor or is forced below its minimum off-screen.
+        // overflows the monitor, but its centre still follows the anchor.
         let small = PlacementRect::new(0.0, 0.0, 800.0, 500.0);
         let clamped = place_tool_window(
             ToolWindowKind::Proxies,
@@ -2057,19 +2047,21 @@ mod tests {
         );
         assert_eq!(clamped.width, 800.0 - 2.0 * TOOL_WINDOW_MARGIN);
         assert_eq!(clamped.height, 500.0 - 2.0 * TOOL_WINDOW_MARGIN);
-        assert_eq!(clamped.x, TOOL_WINDOW_MARGIN);
-        assert_eq!(clamped.y, TOOL_WINDOW_MARGIN);
-        assert!(clamped.contains(clamped.x, clamped.y));
-        // An anchor outside the chosen display is clamped to its edge and the
-        // origin still stays inside the visible rectangle.
+        assert_eq!(clamped.x + clamped.width / 2.0, 5000.0);
+        assert_eq!(clamped.y + clamped.height / 2.0, 5000.0);
+        // An anchor outside the chosen display is still the exact centre: the
+        // dialog must stay centred on its parent window, never be pushed back
+        // toward the display centre / edge.
         let off = place_tool_window(
             ToolWindowKind::Auth,
             secondary,
             Some((-100.0, -100.0)),
             TOOL_WINDOW_MARGIN,
         );
-        assert_eq!(off.x, secondary.x + TOOL_WINDOW_MARGIN);
-        assert_eq!(off.y, secondary.y + TOOL_WINDOW_MARGIN);
+        assert_eq!(off.width, 520.0);
+        assert_eq!(off.height, 340.0);
+        assert_eq!(off.x + off.width / 2.0, -100.0);
+        assert_eq!(off.y + off.height / 2.0, -100.0);
         // Negative monitor origins (a display left of / above primary) work.
         let left = PlacementRect::new(-1280.0, -200.0, 1280.0, 720.0);
         let on_left = place_tool_window(
@@ -2104,8 +2096,8 @@ mod tests {
         assert_eq!(a.x + a.width / 2.0, anchor_a.0);
         assert_eq!(a.y + a.height / 2.0, anchor_a.1);
         // The user moves the main window to the lower-right corner: the next
-        // dialog follows the new centre (origin clamped inside the work area
-        // with the standard edge margin).
+        // dialog's centre follows the new parent centre exactly, even when
+        // that means part of the dialog extends past the work-area edge.
         let anchor_b = (1700.0, 950.0);
         let b = place_tool_window(
             ToolWindowKind::KnownHosts,
@@ -2114,8 +2106,8 @@ mod tests {
             TOOL_WINDOW_MARGIN,
         );
         assert_eq!((b.width, b.height), (900.0, 620.0));
-        assert_eq!(b.x, 1920.0 - TOOL_WINDOW_MARGIN - 900.0);
-        assert_eq!(b.y, 1040.0 - TOOL_WINDOW_MARGIN - 620.0);
+        assert_eq!(b.x + b.width / 2.0, anchor_b.0);
+        assert_eq!(b.y + b.height / 2.0, anchor_b.1);
         assert!(b.x > a.x && b.y > a.y);
         // Maximized main window: its centre is the work-area centre. The
         // dialog keeps its own content size and never inherits the maximized

@@ -455,6 +455,7 @@ fn sample_projection() -> Value {
         "settings_mcp_host_config_text": "{\n  \"mcpServers\": {\n    \"gterm\": {\n      \"url\": \"http://127.0.0.1:18765/mcp\"\n    }\n  }\n}",
         // MCP control lock / consent dialog are idle in this sample.
         "mcp_controlling": false,
+        "mcp_controlling_tab_id": "",
         "mcp_consent_visible": false,
         "mcp_controlling_agent_name": "",
         "mcp_controlling_agent_icon": "",
@@ -1374,6 +1375,7 @@ fn present_fields_with_wrong_json_types_error_instead_of_defaulting() {
         json!({"settings_mcp_boundaries_text": 1}),
         json!({"settings_mcp_host_config_text": {"mcpServers": {}}}),
         json!({"mcp_controlling": 1}),
+        json!({"mcp_controlling_tab_id": 1}),
         json!({"mcp_consent_visible": "true"}),
         json!({"mcp_controlling_agent_name": 1}),
         json!({"mcp_controlling_agent_icon": false}),
@@ -2693,6 +2695,7 @@ fn auth_prompts_and_settings_v1_fields_decode_real_shapes() {
     assert_eq!(sample.settings_mcp_boundaries_text, "");
     assert!(sample.settings_mcp_host_config_text.contains("mcpServers"));
     assert!(!sample.mcp_controlling);
+    assert_eq!(sample.mcp_controlling_tab_id, "");
     assert!(!sample.mcp_consent_visible);
     assert_eq!(sample.mcp_controlling_agent_name, "");
     assert_eq!(sample.mcp_controlling_agent_icon, "");

@@ -410,11 +410,12 @@ pub(crate) fn action_button_with(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }))
     } else {
         base.cursor_not_allowed()
             .bg(theme.control_bg.opacity(0.5))
@@ -500,11 +501,12 @@ pub(crate) fn icon_action_button_with(
             .hover(|style| style.bg(theme.hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }))
     } else {
         base.cursor_not_allowed().opacity(0.55)
     };

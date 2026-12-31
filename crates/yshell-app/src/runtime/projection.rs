@@ -662,6 +662,7 @@ impl AppRuntime {
             settings_mcp_boundaries_text: self.mcp_status_detail(),
             settings_mcp_host_config_text: self.mcp_host_config_text(),
             mcp_controlling: self.mcp_controlling_for_tab(&projection_window_active_tab),
+            mcp_controlling_tab_id: self.mcp_active_tab_id().to_owned(),
             mcp_consent_visible: self.mcp.consent_visible(),
             mcp_controlling_agent_name: self.mcp_active_agent_name().to_owned(),
             mcp_controlling_agent_icon: self.mcp_active_agent_icon().to_owned(),
@@ -2603,6 +2604,10 @@ pub struct AppProjection {
     /// AI currently holds the MCP control lock for the projected window's
     /// active tab (`AppRuntime::mcp_controlling_for_tab`).
     pub mcp_controlling: bool,
+    /// Host id of the tab targeted by the active MCP control, even while it is
+    /// in the background (empty when none).
+    #[serde(default)]
+    pub mcp_controlling_tab_id: String,
     /// MCP consent dialog should be visible.
     pub mcp_consent_visible: bool,
     /// Display name of the agent currently controlling the projected window's

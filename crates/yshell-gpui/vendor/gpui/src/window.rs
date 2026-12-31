@@ -3547,6 +3547,15 @@ impl Window {
         self.platform_window.bounds()
     }
 
+    /// Returns the bounds of the current window including its native frame
+    /// (titlebar and borders) in the global logical coordinate space.
+    ///
+    /// Use the centre of these bounds to visually align a child window with
+    /// this window; [`Self::bounds`] is the client area.
+    pub fn outer_bounds(&self) -> Bounds<Pixels> {
+        self.platform_window.outer_bounds()
+    }
+
     /// Returns the regions of this window obscured by system UI and the keyboard.
     pub fn insets(&self) -> WindowInsets {
         self.platform_window.insets()

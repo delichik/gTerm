@@ -6630,11 +6630,12 @@ fn editor_button(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         button = button
             .bg(theme.control_bg)
@@ -6694,11 +6695,12 @@ fn editor_icon_button(
             .hover(move |style| style.bg(hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         button = button.opacity(0.5).cursor_not_allowed();
     }
@@ -6797,28 +6799,17 @@ fn editor_menu_separator(theme: &Theme) -> Div {
     div().h(px(1.0)).w_full().my_1().bg(theme.border)
 }
 
-/// Colour-only focus border: the unfocused state keeps the same 1px border
-/// slot, just fully transparent, so focus/highlight never changes layout.
-fn editor_focus_border_color(focused: bool, theme: &Theme) -> Rgba {
-    if focused {
-        theme.focus_ring
-    } else {
-        theme.focus_ring.alpha(0.0)
-    }
-}
-
-/// Non-layout focus frame: the 1px `focus_ring` is an absolutely positioned
-/// overlay, so focusing/highlighting a row never changes its border width,
-/// padding or the position of its children.
+/// Row-level focus cue. The focused field/trigger/toggle already draws its own
+/// 1px focus border via the shared vocabulary; adding a border here as well
+/// would put two boxes around one item. Keep only a soft accent wash on the
+/// whole row so the focus context is visible without a second outline.
 fn editor_focus_frame(focused: bool, theme: &Theme, content: impl IntoElement) -> Div {
-    div().relative().w_full().flex_none().child(content).child(
-        div()
-            .absolute()
-            .inset_0()
-            .rounded_md()
-            .border_1()
-            .border_color(editor_focus_border_color(focused, theme)),
-    )
+    div()
+        .relative()
+        .w_full()
+        .flex_none()
+        .when(focused, |el| el.bg(theme.accent.opacity(0.06)))
+        .child(content)
 }
 
 /// Short heading row for a Settings-style group.
@@ -6931,7 +6922,7 @@ fn editor_dropdown_trigger(
     focused: bool,
     theme: &Theme,
     cx: &mut Context<ShellView>,
-    on_open: impl Fn(&mut ShellView, &MouseDownEvent, &mut Window, &mut Context<ShellView>) + 'static,
+    on_open: impl Fn(&mut ShellView, &gpui::ClickEvent, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
     let value: SharedString = value.into();
     let mut trigger = div()
@@ -6993,11 +6984,12 @@ fn editor_dropdown_trigger(
             .hover(|style| style.border_color(theme.focus_ring))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    on_open(this, ev, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                on_open(this, ev, window, cx);
+            }));
     } else {
         trigger = trigger.cursor_not_allowed();
     }
@@ -7153,6 +7145,9 @@ fn editor_focus_input(
     // an inline IME preedit is painted, so composing text is visible.
     let painting_preedit = super::ime_preedit::is_painting();
     if display.is_empty() && !(active && painting_preedit) {
+        if active {
+            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+        }
         el = el.child(
             div()
                 .flex_1()
@@ -7162,9 +7157,6 @@ fn editor_focus_input(
                 .text_color(theme.text_muted)
                 .child(placeholder),
         );
-        if active {
-            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
-        }
     } else if active {
         el = el.child(text_edit::line_with_caret(
             &display,
@@ -7363,11 +7355,12 @@ fn editor_check_box(
             .hover(move |style| style.border_color(theme.accent))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         el = el.opacity(0.4).cursor_not_allowed();
     }
@@ -7404,11 +7397,12 @@ fn editor_arrow_button(
             .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         el = el.opacity(0.35).cursor_not_allowed();
     }
@@ -7525,11 +7519,12 @@ fn editor_close_button(
         .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                on_click(this, window, cx);
-            }),
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
         )
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            cx.stop_propagation();
+            on_click(this, window, cx);
+        }))
         .child("×")
 }
 
@@ -8310,7 +8305,7 @@ impl ShellView {
         &mut self,
         kind: EditorChoiceDropdownKind,
         focus: Option<EditorFocus>,
-        ev: &MouseDownEvent,
+        ev: &gpui::ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -8330,8 +8325,8 @@ impl ShellView {
         self.session_editor_open_choice_dropdown(
             kind,
             Some((
-                ev.position.x.as_f32() - THEME_PICKER_WIDTH / 2.0,
-                ev.position.y.as_f32() + 16.0,
+                ev.position().x.as_f32() - THEME_PICKER_WIDTH / 2.0,
+                ev.position().y.as_f32() + 16.0,
             )),
             window,
             cx,
@@ -11002,13 +10997,15 @@ impl ShellView {
                 theme,
             );
             if !pending {
-                item = item.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
+                item = item
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
                         cx.stop_propagation();
                         this.session_editor_select_section(section, window, cx);
-                    }),
-                );
+                    }));
             }
             nav = nav.child(item);
         }
@@ -11124,15 +11121,16 @@ impl ShellView {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if ev.click_count >= 2 {
-                                this.session_editor_edit_login_step(index_i32, window, cx);
-                            } else if !row_selected {
-                                this.session_editor_select_login_step(index_i32, window, cx);
-                            }
-                        }),
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count() >= 2 {
+                            this.session_editor_edit_login_step(index_i32, window, cx);
+                        } else if !row_selected {
+                            this.session_editor_select_login_step(index_i32, window, cx);
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -11379,15 +11377,16 @@ impl ShellView {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if ev.click_count >= 2 {
-                                this.session_editor_edit_tunnel(index_i32, window, cx);
-                            } else if !row_selected {
-                                this.session_editor_select_tunnel(index_i32, window, cx);
-                            }
-                        }),
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count() >= 2 {
+                            this.session_editor_edit_tunnel(index_i32, window, cx);
+                        } else if !row_selected {
+                            this.session_editor_select_tunnel(index_i32, window, cx);
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -11744,24 +11743,25 @@ impl ShellView {
                     .hover(|style| style.border_color(theme.focus_ring))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            let view = this.state().editor.clone();
-                            this.session_editor_set_focus(
-                                &view,
-                                EditorFocus::ThemeChoice(focus_key.clone()),
-                                cx,
-                            );
-                            this.session_editor_open_theme_picker(
-                                Some((
-                                    ev.position.x.as_f32() - 140.0,
-                                    ev.position.y.as_f32() + 22.0,
-                                )),
-                                window,
-                                cx,
-                            );
-                        }),
-                    );
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        let view = this.state().editor.clone();
+                        this.session_editor_set_focus(
+                            &view,
+                            EditorFocus::ThemeChoice(focus_key.clone()),
+                            cx,
+                        );
+                        this.session_editor_open_theme_picker(
+                            Some((
+                                ev.position().x.as_f32() - 140.0,
+                                ev.position().y.as_f32() + 22.0,
+                            )),
+                            window,
+                            cx,
+                        );
+                    }));
             }
             trigger.into_any_element()
         } else if field.accepts_text() {
@@ -19556,19 +19556,6 @@ mod i18n_audit_tests {
         assert_eq!(
             editor_protocol_connection_title(&protocol_view("local", true)),
             "本地终端"
-        );
-    }
-
-    #[test]
-    fn focus_border_reserves_its_slot_and_only_changes_colour() {
-        let theme = Theme::default();
-        let focused = editor_focus_border_color(true, &theme);
-        let unfocused = editor_focus_border_color(false, &theme);
-        assert_eq!(focused, theme.focus_ring);
-        assert_eq!(unfocused.a, 0.0);
-        assert_eq!(
-            (unfocused.r, unfocused.g, unfocused.b),
-            (focused.r, focused.g, focused.b)
         );
     }
 

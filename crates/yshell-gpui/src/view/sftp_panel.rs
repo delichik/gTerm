@@ -6084,11 +6084,12 @@ fn collapsed_local_column(
         .hover(|style| style.bg(theme.hover_bg))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                expand(this, window, cx);
-            }),
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
         )
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            cx.stop_propagation();
+            expand(this, window, cx);
+        }))
         .child(icons::icon("chevron-right", 14.0, theme.text_secondary));
     let strip = if mode.is_stacked() {
         row.flex_row()
@@ -6284,12 +6285,13 @@ fn pane_header(
                     .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.sftp_prepare_pointer(surface, Some(side), window, cx);
-                            this.dispatch(open_crumb_action(side, index, &path), window, cx);
-                        }),
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.sftp_prepare_pointer(surface, Some(side), window, cx);
+                        this.dispatch(open_crumb_action(side, index, &path), window, cx);
+                    }))
                     .child(SharedString::from(label)),
             );
             if !is_last {
@@ -6421,12 +6423,13 @@ fn sort_cell(
         .hover(|style| style.bg(theme.hover_bg))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.sftp_prepare_pointer(surface, Some(side), window, cx);
-                this.dispatch(sort_action(side, column.id()), window, cx);
-            }),
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
         )
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            cx.stop_propagation();
+            this.sftp_prepare_pointer(surface, Some(side), window, cx);
+            this.dispatch(sort_action(side, column.id()), window, cx);
+        }))
         .child(
             div()
                 .min_w_0()
@@ -9242,6 +9245,7 @@ fn chmod_overlay(
             .items_center()
             .flex_1()
             .min_w_0()
+            .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent))
             .child(
                 div()
                     .flex_none()
@@ -9250,7 +9254,6 @@ fn chmod_overlay(
                     .text_color(theme.text_muted)
                     .child("755"),
             )
-            .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent))
     } else {
         text_edit::line_with_caret(
             &draft,
@@ -9634,6 +9637,7 @@ fn local_prompt_overlay(
     // an inline IME preedit is painted.
     if value.is_empty() && !super::ime_preedit::is_painting() {
         input = input
+            .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent))
             .child(
                 div()
                     .flex_1()
@@ -9641,8 +9645,7 @@ fn local_prompt_overlay(
                     .text_size(px(13.0))
                     .text_color(theme.text_muted)
                     .child(SharedString::from(placeholder.to_owned())),
-            )
-            .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+            );
     } else {
         input = input.child(text_edit::line_with_caret(
             value,

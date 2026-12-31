@@ -394,13 +394,10 @@ pub fn status_bar_chip(
         .text_size(px(11.5))
         .cursor_pointer()
         .hover(|style| style.bg(theme.control_hover_bg))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.dispatch(stop_action(), window, cx);
-            }),
-        );
+        .on_click(cx.listener(|this, _ev, window, cx| {
+            cx.stop_propagation();
+            this.dispatch(stop_action(), window, cx);
+        }));
     if active {
         chip = chip.child(icons::icon("sync", 12.0, fg)).child(
             div()
@@ -542,11 +539,12 @@ pub fn banner(
             .hover(|style| style.bg(theme.control_hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.dispatch(start_mode_action(pause_mode), window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                this.dispatch(start_mode_action(pause_mode), window, cx);
+            }));
     } else {
         pause_button = pause_button.opacity(0.5);
         if !pause_gate {
@@ -581,11 +579,12 @@ pub fn banner(
         .hover(|style| style.bg(theme.control_hover_bg))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.dispatch(stop_action(), window, cx);
-            }),
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
         )
+        .on_click(cx.listener(|this, _ev, window, cx| {
+            cx.stop_propagation();
+            this.dispatch(stop_action(), window, cx);
+        }))
         .child(i18n::t("End all sync"));
     banner = banner.child(accessibility::with_tooltip(
         stop_button,
@@ -637,11 +636,12 @@ pub fn banner(
             .hover(|style| style.bg(theme.control_hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.dispatch(toggle_focused_member_action(), window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                cx.stop_propagation();
+                this.dispatch(toggle_focused_member_action(), window, cx);
+            }));
     } else {
         toggle = toggle.opacity(0.5);
         toggle = toggle

@@ -109,3 +109,14 @@ Changed `src/platform.rs`: `load_icon()` calls `LoadImageW(..., PCWSTR(2), ...)`
 instead of resource ID 1. Keep `crates/yshell-gpui/build.rs` resource IDs and
 this lookup in sync; Explorer falls back to the lowest icon ID (1), while GPUI
 uses ID 2.
+
+## Outer window bounds for parent/child centre alignment
+
+`WindowsWindow` implements `PlatformWindow::outer_bounds()` using DWM's
+`DWMWA_EXTENDED_FRAME_BOUNDS` (visible frame, excluding invisible resize
+borders and shadow), falling back to `GetWindowRect` and then the client
+`bounds()` when the calls fail; the rect is divided by the window's current
+scale factor. `yshell-gpui` uses it as the
+anchor for tool-window placement: the dialog's visible frame centre is aligned
+exactly with the owning main window's visible frame centre (instead of the
+client-area centre, which is offset by the titlebar/border asymmetry).

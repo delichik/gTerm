@@ -2206,6 +2206,9 @@ pub struct ShellState {
     /// (`mcp_controlling`). Drives the status-bar "AI controlling — Exit" chip
     /// and the terminal-workspace control glow.
     pub mcp_controlling: bool,
+    /// Host-projected: id of the controlled tab (`mcp_controlling_tab_id`),
+    /// even while it is not the active tab. Empty when no AI control is active.
+    pub mcp_controlling_tab_id: String,
     /// Host-projected: an MCP `request_control` is waiting for the user
     /// (`mcp_consent_visible`). Drives the modal consent dialog; the Host is
     /// authoritative and keeps this true until the dialog is resolved.
@@ -2327,6 +2330,7 @@ impl Default for ShellState {
             quick_commands: QuickCommandsView::default(),
             split: SplitWorkspaceState::default(),
             mcp_controlling: false,
+            mcp_controlling_tab_id: String::new(),
             mcp_consent_visible: false,
             mcp_controlling_agent_name: String::new(),
             mcp_controlling_agent_icon: String::new(),
@@ -2360,6 +2364,12 @@ impl Default for ShellState {
 }
 
 impl ShellState {
+    /// Whether AI control is active for any tab in this window projection,
+    /// including when the controlled tab is in the background.
+    pub fn mcp_control_active(&self) -> bool {
+        self.mcp_controlling || !self.mcp_controlling_tab_id.is_empty()
+    }
+
     /// Active tab resolved by id, falling back to the first tab.
     pub fn active_tab(&self) -> Option<&TabItem> {
         if let Some(id) = self.active_tab.as_deref() {

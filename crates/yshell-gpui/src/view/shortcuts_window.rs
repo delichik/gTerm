@@ -1097,14 +1097,15 @@ impl ShellView {
                     .hover(move |style| style.bg(hover_bg).text_color(theme.text_primary))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, _window, cx| {
-                            cx.stop_propagation();
-                            this.shortcuts_dialog.focus = ShortcutsFocus::Filter;
-                            this.shortcuts_dialog
-                                .set_filter(candidate, &this.state.keymap);
-                            cx.notify();
-                        }),
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.shortcuts_dialog.focus = ShortcutsFocus::Filter;
+                        this.shortcuts_dialog
+                            .set_filter(candidate, &this.state.keymap);
+                        cx.notify();
+                    }))
                     .child(i18n::t(candidate.label())),
             );
         }

@@ -370,14 +370,15 @@ impl ShellView {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            this.dispatch(
-                                ShellAction::SetCloseWindowDontAsk { value: !dont_ask },
-                                window,
-                                cx,
-                            );
-                        }),
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        this.dispatch(
+                            ShellAction::SetCloseWindowDontAsk { value: !dont_ask },
+                            window,
+                            cx,
+                        );
+                    }))
                     .child(
                         div()
                             .flex_none()

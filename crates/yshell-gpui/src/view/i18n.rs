@@ -60,7 +60,7 @@ static TABLE: &[(&str, &str)] = &[
     ("AI can operate user-created connections.", "允许 AI 操作用户创建的连接。"),
     ("AI can see user-created connections.", "允许 AI 查看用户创建的连接。"),
     ("AI control ended. The agent must request control again.", "AI 控制已结束。需重新请求控制权。"),
-    ("AI control is active. Exit anytime from the status bar.", "AI 控制已启用。可随时从状态栏退出。"),
+    ("AI control is active. Exit from the badge at the top of the terminal.", "AI 控制已启用。可从终端右上角结束。"),
     ("AI control request was denied.", "AI 控制请求已被拒绝。"),
     ("AI controlling — Exit", "AI 控制中 — 退出"),
     ("AI input turned off input sync for `{0}`.", "AI 输入已关闭 `{0}` 的输入同步。"),
@@ -2546,6 +2546,7 @@ static EXTRA: &[(&str, &str)] = &[
     ("seconds, the request is automatically rejected.", " 秒内未作选择，将自动拒绝。"),
     ("AI control", "AI 控制中"),
     ("is controlling", "正在控制"),
+    ("is controlling the terminal", "正在控制终端"),
     ("Exit", "退出"),
     ("End AI control", "结束 AI 控制"),
     // 2026-12-30 Ink & Paper forms: navigation groups, concise helpers and

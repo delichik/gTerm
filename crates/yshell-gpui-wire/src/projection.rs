@@ -2721,6 +2721,12 @@ pub struct ShellProjection {
     /// and the terminal-workspace "AI is controlling" glow.
     #[serde(default)]
     pub mcp_controlling: bool,
+    /// `mcp_controlling_tab_id`: Host id of the tab targeted by the active MCP
+    /// control (empty when none). Unlike `mcp_controlling` (which is scoped to
+    /// the projected window's active tab), this identifies the controlled tab
+    /// even while it is in the background, so its tab-strip marker persists.
+    #[serde(default)]
+    pub mcp_controlling_tab_id: String,
     /// `mcp_consent_visible`: the Host is waiting for the user to approve an
     /// MCP `request_control`. Drives the modal consent dialog in every main
     /// window; the Host owns the pending state and only clears it when the
@@ -3603,6 +3609,7 @@ impl Default for ShellProjection {
             settings_mcp_boundaries_text: Default::default(),
             settings_mcp_host_config_text: Default::default(),
             mcp_controlling: Default::default(),
+            mcp_controlling_tab_id: Default::default(),
             mcp_consent_visible: Default::default(),
             mcp_controlling_agent_name: Default::default(),
             mcp_controlling_agent_icon: Default::default(),

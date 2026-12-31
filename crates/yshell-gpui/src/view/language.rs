@@ -400,7 +400,7 @@ pub static STATUS_TEMPLATES: &[(&str, &str)] = &[
     ("mcp-consent-awaiting", "Waiting for approval…"),
     (
         "mcp-control-granted",
-        "AI control is active. Exit anytime from the status bar.",
+        "AI control is active. Exit from the badge at the top of the terminal.",
     ),
     ("mcp-control-denied", "AI control request was denied."),
     (

@@ -1462,6 +1462,9 @@ fn logging_text_field(
     // buffer is still empty (placeholder + bare caret hidden meanwhile).
     let painting_preedit = super::ime_preedit::is_painting();
     if value.is_empty() && !(active && painting_preedit) {
+        if active {
+            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+        }
         el = el.child(
             div()
                 .flex_1()
@@ -1471,9 +1474,6 @@ fn logging_text_field(
                 .text_color(theme.text_muted)
                 .child(field.placeholder()),
         );
-        if active {
-            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
-        }
     } else if active {
         el = el.child(super::ime_preedit::field_row(
             value,
@@ -1539,12 +1539,13 @@ fn logging_radio(
         .hover(|style| style.bg(theme.hover_bg))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.logging_dialog.focus = focus_stop;
-                on_click(this, window, cx);
-            }),
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
         )
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            cx.stop_propagation();
+            this.logging_dialog.focus = focus_stop;
+            on_click(this, window, cx);
+        }))
         .child(radio_dot(theme, selected))
         .child(
             div()
@@ -1873,11 +1874,12 @@ impl ShellView {
                 .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.logging_dialog_request_close(window, cx);
-                    }),
-                );
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.logging_dialog_request_close(window, cx);
+                }));
         }
 
         div()

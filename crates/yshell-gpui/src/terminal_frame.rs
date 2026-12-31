@@ -940,10 +940,12 @@ pub fn state_from_projection(
     // the Host reports no active multi-leaf split the state stays empty and the
     // single-pane workspace renders exactly as before.
     state.split = crate::view::SplitWorkspaceState::from_projection(projection);
-    // MCP control: the Host owns both flags. `mcp_controlling` drives the
-    // status-bar exit chip + terminal control glow; `mcp_consent_visible`
-    // drives the modal consent dialog (no local optimistic clearing).
+    // MCP control: the Host owns these fields. `mcp_controlling` drives the
+    // foreground terminal aura/exit ribbon, `mcp_controlling_tab_id` marks the
+    // controlled tab even in the background, and `mcp_consent_visible` drives
+    // the modal consent dialog (no local optimistic clearing).
     state.mcp_controlling = projection.mcp_controlling;
+    state.mcp_controlling_tab_id = projection.mcp_controlling_tab_id.clone();
     state.mcp_consent_visible = projection.mcp_consent_visible;
     state.mcp_controlling_agent_name = projection.mcp_controlling_agent_name.clone();
     state.mcp_controlling_agent_icon = projection.mcp_controlling_agent_icon.clone();

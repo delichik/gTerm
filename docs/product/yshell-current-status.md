@@ -337,7 +337,7 @@ Host Key 的存储/校验键由 `host:port` 改为 `(host, port, algorithm)`；�
 ### 2.22 2026-12-30 Slint 全面移除、GPUI 正式成为 UI、图标修正（用户决定；工作树源码改动）
 
 - GPUI 可执行文件由 `gterm-ui-gpui` 正式更名为 `gterm-ui`（`crates/yshell-gpui/Cargo.toml` 的 `[[bin]] name = "gterm-ui"`）；Host 启动只解析同目录 `gterm-ui`（`ShellKind::Ui`），旧的 `gterm-ui-gpui` 不再构建、发布或作为候选；缺失/启动失败/附着前退出仍明确报错且无回退。
-- 删除 Slint 版本：`ui/**/*.slint`、`ui/icons/{24,32,40,brand}`、`crates/yshell-app` 的 Slint-only 源码（bootstrap / 远程桥接 / 窗口 / role_shell / 旧 bin）与专属测试（`ui_token_discipline`、`status_kind_templates`）、`scripts/i18n`、`scripts/ui-icons`、`scripts/e2e`、`translations/**`、`xtask contrast`；`crates/yshell-ui` 移除旧 view models/events，仅保留共享 appearance tokens；`ui/icons/svg`（51 个 GPUI 嵌入图标）保留。
+- 删除 Slint 版本：`ui/**/*.slint`、`ui/icons/{24,32,40,brand}`、`crates/yshell-app` 的 Slint-only 源码（bootstrap / 远程桥接 / 窗口 / role_shell / 旧 bin）与专属测试（`ui_token_discipline`、`status_kind_templates`）、`scripts/i18n`、`scripts/ui-icons`、`scripts/e2e`、`translations/**`、`xtask contrast`；`crates/yshell-ui` 移除旧 view models/events，仅保留共享 appearance tokens；`ui/icons/svg`（现为 52 个 GPUI 嵌入图标，新增 AI `sparkle`）保留。
 - Windows 图标：`gterm-ui.exe` 嵌入 `assets/icons/gterm-ui.ico` 作为资源 ID 1（Explorer/Task Manager 的 UI 角色图标）；主 `assets/icons/gterm.ico` 作为资源 ID 2，由 vendored `gpui_platform_windows` 的 `load_icon()` 按 ID 2 加载为运行时窗口/任务栏图标；PE `FileDescription` = `gTerm UI`、`InternalName`/`OriginalFilename` = `gterm-ui.exe`。
 - 打包/启动/验证同步：`xtask dist`/`installers`/`packaging/windows/gterm.wxs`/`packaging/linux/gterm.spec.in`/`packaging/PORTABLE.txt`/`tools/dist/verify-portable.ps1`/`crates/yshell-app/Cargo.toml` deb assets/启动错误文案全部改为 `gterm-ui`；Windows WXS 组件改为 `GTermUiExecutable`。
 - 本轮验证：`cargo check --offline --workspace --all-targets` 通过；`yshell-ssh`/`yshell-config`/`yshell-sftp` 相关测试通过；`yshell-app --lib` 739 passed / 0 failed；`xtask` 26 passed / 0 failed；`cargo build -p yshell-gpui --bin gterm-ui` 成功，`ExtractIconExW` 查到 2 个图标组，版本资源 `FileDescription=gTerm UI`。GPUI 全量测试 1184 passed / 0 failed / 1 ignored；最终 `cargo test --offline --workspace --locked` 全部通过（1 ignored），`cargo fmt --all -- --check` 通过。未实机、未截图、未验收，未重建发布物。
@@ -382,6 +382,15 @@ Host Key 的存储/校验键由 `host:port` 改为 `(host, port, algorithm)`；�
 - **行为保持**：所有 id/aria、Host/本地动作、Tab/焦点顺序、默认 Cancel、Enter/Space 不确认破坏操作、Esc/遮罩、IME/右键菜单、pending/超时与不乐观关闭保持；Quick Commands 编辑/删除仍走 Host 投影。
 - **验证**：`cargo fmt --all -- --check` exit 0；定向 `clippy --all-targets --all-features -- -D warnings` exit 0；`cargo test --offline --workspace --locked --target-dir target` exit 0（**2648 passed / 0 failed / 2 ignored**，56 个测试二进制）；`gterm-ui` 构建通过。新增 GPUI 结构/词汇快照测试 3 项。
 - **证据与边界**：刷新主窗浅/深色、Quick Connect 浅/深色、About、Shortcuts 图；新增 Sessions Manager 浅/深色与 Quick Commands 编辑器浅色图。SFTP 深层对话框与 WindowClose 确认未逐一实机截图（结构/单测覆盖）；MCP 授权、真实 IME 全量、DPI≠1、多屏、macOS/Linux 未验证；未重建发布物、未 commit/push。
+
+### 2.27 2026-12-31 AI 控制视觉、点击时序与表单焦点修正（用户反馈；工作树实现）
+
+> 状态：按用户实机反馈修正 AI 控制表现与通用交互问题。新增跨层投影字段 `mcp_controlling_tab_id`（Host runtime → wire → GPUI），不改 MCP 授权/退出语义。规则见 [`gpui-design-language.md`](../design/gpui-design-language.md) §26、[`main-shell.md`](../design/main-shell.md) §29.5。
+
+- **AI 控制**：前景受控终端改蓝紫纯柔光氛围（无硬边/色条/动画）；顶部 ribbon 改 `{agent} 正在控制终端` + 关闭图形，整块可点击发 `exit_mcp_control`，保留 F6 焦点环；底部状态栏退出 chip 移除。受控 Tab 由 `mcp_controlling_tab_id` 定位，后台/未选中也显示：accent 边框 + accent_soft + 内发光 + 14px 蓝紫双星 `sparkle` 图标轻闪（reduce_motion 静态），不再显示文字 badge 或整块扫光；Tab 上的“本地 shell”徽标移除。Host 授权状态文案同步说明从终端顶部退出。
+- **点击时序**：共享按钮/开关与各视图按钮、分段、Tab、列表操作项等改为鼠标抬起触发（`on_click`）；文本 caret/选择、拖拽/滚动条/分隔条、右键/中键、popup menu 行与遮罩关闭保持按下语义。
+- **表单/弹窗**：Shell 主/次/危险按钮统一共享 `form_button` 30px/6px，修复 Cancel/Close 大小曲率不一致；Session Editor/Proxies/Private Keys/Folder/Settings 的焦点外框改为淡 wash，单框由控件自绘；所有空字段 caret 改到 placeholder 左侧；About 打开不再闪主窗遮罩。
+- **验证**：`cargo fmt --all -- --check` exit 0；定向 `clippy --all-targets --all-features -- -D warnings` exit 0；全 workspace `cargo test --offline --workspace --locked --target-dir target` exit 0（**2656 passed / 0 failed / 2 ignored**，56 个测试二进制）；GPUI 单包 **1186 passed / 0 failed / 1 ignored**；`gterm-ui` 构建通过。实机/隔离预览核对浅/深色 AI 控制、Session Editor 焦点与光标；AI 预览为显式注入受控状态，非真实 MCP 链路；后台 Tab 标记的 Host 端到端、真实 IME 全量、DPI≠1、多屏、macOS/Linux 未验证。未 commit（本轮用户未要求提交）。
 
 ## 3. Stage E 后历史缺口与 Stage F 剩余（**以 §2.6/§2.7 为当前状态**）
 

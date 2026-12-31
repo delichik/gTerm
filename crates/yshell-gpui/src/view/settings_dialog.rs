@@ -5347,12 +5347,13 @@ impl ShellView {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, _window, cx| {
-                    cx.stop_propagation();
-                    this.settings_dialog.select_tab(tab);
-                    cx.notify();
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.settings_dialog.select_tab(tab);
+                cx.notify();
+            }));
             nav = nav.child(item);
         }
         nav = nav.child(div().flex_1());
@@ -5923,8 +5924,8 @@ fn settings_divider(theme: &Theme) -> Div {
 }
 
 /// Shared row shell for every Settings choice control: the Settings config
-/// item layout (label + description left, control right) with the unified row
-/// focus border.
+/// item layout (label + description left, control right). The control owns its
+/// focus border; the row adds only a soft accent wash when focused.
 fn settings_choice_layout(
     title: &'static str,
     description: &'static str,
@@ -5959,7 +5960,7 @@ fn settings_choice_layout(
         .child(label)
         .child(control);
     if focused {
-        row = row.border_1().border_color(theme.focus_ring);
+        row = row.bg(theme.accent.opacity(0.06));
     }
     row
 }
@@ -6136,12 +6137,13 @@ fn settings_small_button(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.settings_dialog.set_settings_focus(Some(stop));
-                    on_click(this, window, cx);
-                }),
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                this.settings_dialog.set_settings_focus(Some(stop));
+                on_click(this, window, cx);
+            }))
     } else {
         base.text_color(theme.text_disabled)
             .border_color(theme.border)
@@ -6230,6 +6232,9 @@ fn settings_input_field(
     // the caret). A focused empty field keeps this row while a preedit paints.
     let painting_preedit = super::ime_preedit::is_painting();
     if display.is_empty() && !(active && painting_preedit) {
+        if active {
+            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+        }
         el = el.child(
             div()
                 .flex_1()
@@ -6239,9 +6244,6 @@ fn settings_input_field(
                 .text_color(theme.text_muted)
                 .child(settings_tr(placeholder)),
         );
-        if active {
-            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
-        }
     } else if active {
         el = el.child(super::ime_preedit::field_row(
             display,
@@ -6349,18 +6351,19 @@ impl ShellView {
             .hover(|style| style.border_color(theme.focus_ring))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, _window, cx| {
-                    cx.stop_propagation();
-                    this.settings_dialog.set_settings_focus(Some(stop));
-                    if this.settings_dialog.choice_menu_open == Some(stop) {
-                        this.settings_dialog.close_choice_menu();
-                    } else {
-                        this.settings_dialog
-                            .open_choice_menu(stop, selected, &options_for_click);
-                    }
-                    cx.notify();
-                }),
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.settings_dialog.set_settings_focus(Some(stop));
+                if this.settings_dialog.choice_menu_open == Some(stop) {
+                    this.settings_dialog.close_choice_menu();
+                } else {
+                    this.settings_dialog
+                        .open_choice_menu(stop, selected, &options_for_click);
+                }
+                cx.notify();
+            }))
             .child(
                 div()
                     .flex_1()
@@ -6544,17 +6547,18 @@ impl ShellView {
             .hover(|style| style.border_color(theme.focus_ring))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, _window, cx| {
-                    cx.stop_propagation();
-                    this.settings_dialog
-                        .set_settings_focus(Some(SettingsFocus::FontFamily));
-                    if !this.settings_dialog.font_menu_open && !this.settings_dialog.save_pending {
-                        this.settings_dialog
-                            .open_font_menu(&options_for_open, selected_index);
-                    }
-                    cx.notify();
-                }),
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                cx.stop_propagation();
+                this.settings_dialog
+                    .set_settings_focus(Some(SettingsFocus::FontFamily));
+                if !this.settings_dialog.font_menu_open && !this.settings_dialog.save_pending {
+                    this.settings_dialog
+                        .open_font_menu(&options_for_open, selected_index);
+                }
+                cx.notify();
+            }))
             .child(
                 div()
                     .flex_1()
@@ -7080,6 +7084,9 @@ impl ShellView {
             );
         let painting_preedit = super::ime_preedit::is_painting();
         if display.is_empty() && !(active && painting_preedit) {
+            if active {
+                el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+            }
             el = el.child(
                 div()
                     .flex_1()
@@ -7089,9 +7096,6 @@ impl ShellView {
                     .text_color(theme.text_muted)
                     .child(placeholder),
             );
-            if active {
-                el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
-            }
         } else if active {
             el = el.child(super::ime_preedit::field_row(
                 display,
@@ -7420,17 +7424,18 @@ impl ShellView {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.settings_dialog
-                                .set_settings_focus(Some(SettingsFocus::Accent(index)));
-                            this.apply_settings_edit(
-                                SettingsEdit::AppearanceAccent(index_i),
-                                window,
-                                cx,
-                            );
-                        }),
-                    );
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.settings_dialog
+                            .set_settings_focus(Some(SettingsFocus::Accent(index)));
+                        this.apply_settings_edit(
+                            SettingsEdit::AppearanceAccent(index_i),
+                            window,
+                            cx,
+                        );
+                    }));
                 if index == 0 {
                     // Follow system: half light / half dark placeholder, like
                     // the Slint swatch gradient.

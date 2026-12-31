@@ -937,6 +937,7 @@ target\debug\gterm-ui-gpui.exe --config-dir <config-dir>
 | [`form-ink-paper-private-keys-generate-dark.png`](docs/form-ink-paper-private-keys-generate-dark.png) | 墨曜深色 · Private Keys 生成子表单（页头/单一表单卡/共享按钮） | 962×647 |
 
 > 2026-12-31 design-taste 复审将页头从 20px 提到 22px；上表仅 Settings 通用浅/深色随主壳证据一并重拍，其余表单图为该字号微调前一轮（控件、间距与内容不变）。
+> 同日后续交互修正：Session Editor 通用浅色图已重拍，显示单层输入焦点框与左对齐空字段光标；其余表单图未受影响。
 
 ### 2026-12-31 全应用主壳 chrome 与弹窗视觉（本轮实机证据）
 
@@ -955,5 +956,8 @@ target\debug\gterm-ui-gpui.exe --config-dir <config-dir>
 | [`chrome-ink-paper-sessions-manager-dark.png`](docs/chrome-ink-paper-sessions-manager-dark.png) | 墨曜深色 · Sessions Manager（22px 页头/摘要、32px 搜索、10px 列表卡、56px 页脚） | 882×647 |
 | [`chrome-ink-paper-sessions-manager-light.png`](docs/chrome-ink-paper-sessions-manager-light.png) | 宣纸浅色 · Sessions Manager | 882×647 |
 | [`chrome-ink-paper-quick-command-editor-light.png`](docs/chrome-ink-paper-quick-command-editor-light.png) | 宣纸浅色 · Quick Commands 新建编辑器（22px 标题、共享输入/按钮） | 482×587 |
+| [`chrome-ink-paper-ai-control-light.png`](docs/chrome-ink-paper-ai-control-light.png) | 宣纸浅色 · AI 控制中预览（终端蓝紫柔光、顶部退出口 ribbon、受控 Tab 星芒闪光） | 1282×832 |
+| [`chrome-ink-paper-ai-control-dark.png`](docs/chrome-ink-paper-ai-control-dark.png) | 墨曜深色 · AI 控制中预览 | 1282×832 |
 
 > 上述图片已用 2026-12-31 墨纸深化后的最终构建重拍（Find/Auth 未受本轮影响，沿用同日早先版本）。规则见 [`gpui-design-language.md`](../../docs/design/gpui-design-language.md) §25 与 [`main-shell.md`](../../docs/design/main-shell.md) §29.4；SFTP 深层对话框与 WindowClose 确认未逐一实机截图（由结构/单元测试与共享组件覆盖）。
+> AI 控制两张预览图使用隔离测试配置并显式注入受控视觉状态（`mcp_controlling` / `mcp_controlling_tab_id`），用于核对蓝紫氛围、顶部退出口与受控 Tab 星芒闪光，不代表真实 MCP 授权链路验收。

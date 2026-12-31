@@ -724,6 +724,39 @@ impl PlatformWindow for WindowsWindow {
         self.state.bounds()
     }
 
+    fn outer_bounds(&self) -> Bounds<Pixels> {
+        let mut rect = RECT::default();
+        // Prefer DWM's extended frame bounds: `GetWindowRect` includes the
+        // invisible resize borders (and overshoots for maximized windows), so
+        // its centre is not the visible frame centre user sees.
+        let mut ok = unsafe {
+            DwmGetWindowAttribute(
+                self.inner.hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut rect).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok();
+        if !ok {
+            ok = unsafe { GetWindowRect(self.inner.hwnd, &mut rect) }.is_ok();
+        }
+        if !ok {
+            return self.bounds();
+        }
+        let scale_factor = self.scale_factor();
+        Bounds::new(
+            point(
+                px(rect.left as f32 / scale_factor),
+                px(rect.top as f32 / scale_factor),
+            ),
+            size(
+                px((rect.right - rect.left) as f32 / scale_factor),
+                px((rect.bottom - rect.top) as f32 / scale_factor),
+            ),
+        )
+    }
+
     fn is_maximized(&self) -> bool {
         self.state.is_maximized()
     }

@@ -1946,24 +1946,21 @@ fn quick_command_group_header(
             12.4,
             theme.text_secondary,
         ))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, _window, cx| {
-                cx.stop_propagation();
-                if !this
-                    .state
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            cx.stop_propagation();
+            if !this
+                .state
+                .quick_commands
+                .collapsed_groups
+                .remove(&toggle_key)
+            {
+                this.state
                     .quick_commands
                     .collapsed_groups
-                    .remove(&toggle_key)
-                {
-                    this.state
-                        .quick_commands
-                        .collapsed_groups
-                        .insert(toggle_key.clone());
-                }
-                cx.notify();
-            }),
-        )
+                    .insert(toggle_key.clone());
+            }
+            cx.notify();
+        }))
         // E4b: UIA `ExpandCollapsePattern` on a group header really toggles the
         // same view-local collapse state as the chevron / Left / Right / Enter.
         .on_a11y_action(gpui::AccessibleAction::Expand, {
@@ -2237,13 +2234,10 @@ fn group_option_button(
                     .bg(theme.control_hover_bg)
                     .text_color(theme.text_primary)
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.dispatch(action.clone(), window, cx);
-                }),
-            ),
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                this.dispatch(action.clone(), window, cx);
+            })),
         hint,
         theme,
     )

@@ -3209,11 +3209,12 @@ fn auth_close_button(
             .hover(|style| style.bg(theme.hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         button = button.opacity(0.4).cursor_not_allowed().on_mouse_down(
             MouseButton::Left,
@@ -3558,6 +3559,9 @@ fn secret_field_with_focus(
     // composing text are ever painted; the raw secret never reaches this row.
     let painting_preedit = super::ime_preedit::is_painting();
     if masked.is_empty() && !(focused && painting_preedit) {
+        if focused {
+            field = field.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+        }
         field = field.child(
             div()
                 .flex_1()
@@ -3590,9 +3594,6 @@ fn secret_field_with_focus(
                 .text_color(theme.text_primary)
                 .child(SharedString::from(masked.to_owned())),
         );
-    }
-    if focused && masked.is_empty() && !painting_preedit {
-        field = field.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
     }
     field
 }
@@ -3813,11 +3814,12 @@ fn auth_prompt_remember_row(
         .hover(|style| style.bg(theme.hover_bg))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.auth_prompt_toggle_remember(window, cx);
-            }),
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
         )
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            cx.stop_propagation();
+            this.auth_prompt_toggle_remember(window, cx);
+        }))
         .child(checkbox)
         .child(
             div()
@@ -3890,11 +3892,12 @@ fn auth_prompt_method_chooser(
             .when(focused, |el| el.border_1().border_color(theme.focus_ring))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.dispatch(select_auth_prompt_method_action(index), window, cx);
-                }),
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                this.dispatch(select_auth_prompt_method_action(index), window, cx);
+            }))
             .child(label);
         seg = seg.child(item);
     }
@@ -4050,13 +4053,14 @@ fn auth_prompt_agent_row(
         .hover(|style| style.bg(theme.hover_bg))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.auth_dialogs.prompt_stop = AuthPromptStop::Agent;
-                this.auth_dialogs.prompt_remember_focus = false;
-                this.dispatch(toggle_auth_prompt_use_agent_action(!use_agent), window, cx);
-            }),
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
         )
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            cx.stop_propagation();
+            this.auth_dialogs.prompt_stop = AuthPromptStop::Agent;
+            this.auth_dialogs.prompt_remember_focus = false;
+            this.dispatch(toggle_auth_prompt_use_agent_action(!use_agent), window, cx);
+        }))
         .child(
             div()
                 .flex_1()

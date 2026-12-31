@@ -178,19 +178,18 @@ pub(crate) fn toggle_row(
         .child(label_column_colored(title, description, enabled, theme))
         .child(switch_control_with_enabled(theme, on, enabled));
     if focused {
-        row = row.border_1().border_color(theme.focus_ring);
+        // The field control owns the focus box; the row only gets a soft wash
+        // so focusing never draws a second rectangle around the same item.
+        row = row.bg(theme.accent.opacity(0.06));
     }
     if enabled {
         row = row
             .cursor_pointer()
             .hover(move |style| style.bg(theme.hover_bg))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         row = row.cursor_not_allowed();
     }
@@ -587,11 +586,13 @@ pub(crate) fn form_button(
     if focused {
         button = button.border_1().border_color(theme.focus_ring);
     }
-    button.on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |this, _ev, window, cx| {
+    button
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+        )
+        .on_click(cx.listener(move |this, _ev, window, cx| {
             cx.stop_propagation();
             on_click(this, window, cx);
-        }),
-    )
+        }))
 }

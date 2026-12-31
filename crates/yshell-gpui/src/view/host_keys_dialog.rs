@@ -1798,11 +1798,12 @@ fn host_keys_close_button(
             .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         el = el.opacity(0.35).cursor_not_allowed();
     }
@@ -1883,11 +1884,12 @@ fn host_keys_button(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         button = button.opacity(0.5).cursor_not_allowed();
     }
@@ -1999,11 +2001,12 @@ fn host_keys_icon_button(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         button = button.opacity(0.5).cursor_not_allowed();
     }
@@ -2166,6 +2169,7 @@ fn host_keys_input_field(
     // row instead of the placeholder so composing text is visible.
     let painting_preedit = super::ime_preedit::is_painting();
     if value.is_empty() && !painting_preedit {
+        el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
         el = el.child(
             div()
                 .flex_1()
@@ -2204,9 +2208,6 @@ fn host_keys_input_field(
             )
             .font_family("Consolas"),
         );
-    }
-    if value.is_empty() && !painting_preedit {
-        el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
     }
     // Right-click opens the shared text-field menu for the active sub-dialog
     // field (task-89). The menu's synthetic Ctrl+A/C/X/V keys route through the
@@ -3301,11 +3302,12 @@ impl ShellView {
                 .hover(move |style| style.bg(theme.hover_bg))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.known_hosts_select_group(group_i32, window, cx);
-                    }),
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                 )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.known_hosts_select_group(group_i32, window, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -3392,11 +3394,12 @@ impl ShellView {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.known_hosts_select(group_i32, entry_i32, window, cx);
-                        }),
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.known_hosts_select(group_i32, entry_i32, window, cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {

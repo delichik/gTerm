@@ -1289,6 +1289,14 @@ pub enum TextInputStateChange {
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
+    /// Bounds of the native window including platform decorations (titlebar and
+    /// borders), in the same logical coordinate space as [`Self::bounds`].
+    ///
+    /// `bounds()` is the client area. Platforms that do not separate client and
+    /// outer bounds can keep the default (client bounds).
+    fn outer_bounds(&self) -> Bounds<Pixels> {
+        self.bounds()
+    }
     fn is_maximized(&self) -> bool;
     fn window_bounds(&self) -> WindowBounds;
     fn content_size(&self) -> Size<Pixels>;

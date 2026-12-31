@@ -908,11 +908,12 @@ impl ShellView {
                 .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _ev, _window, cx| {
-                        cx.stop_propagation();
-                        this.close_find_dialog(cx);
-                    }),
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                 )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    this.close_find_dialog(cx);
+                }))
                 .child(icons::icon("close", icons::ICON_SM, theme.text_muted));
             div()
                 .flex()
@@ -977,6 +978,7 @@ impl ShellView {
                         .items_center()
                         .flex_1()
                         .min_w_0()
+                        .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent))
                         .child(
                             div()
                                 .flex_1()
@@ -986,7 +988,6 @@ impl ShellView {
                                 .text_color(theme.text_muted)
                                 .child(placeholder),
                         )
-                        .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent))
                 } else {
                     text_edit::line_with_caret(
                         query.as_str(),
@@ -1722,11 +1723,12 @@ fn find_checkbox(
         .hover(move |style| style.bg(hover_bg))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.apply_find_option(option, !on, window, cx);
-            }),
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
         )
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            cx.stop_propagation();
+            this.apply_find_option(option, !on, window, cx);
+        }))
         .child(label);
     // E4: delayed hover hint mirrors the option label.
     accessibility::with_tooltip(row, SharedString::from(label), theme)

@@ -78,6 +78,7 @@ use super::session_editor::SessionEditorState;
 use super::session_tree;
 use super::sessions_manager::SessionsManagerState;
 use super::settings_dialog::SettingsDialogState;
+use super::settings_style;
 use super::sftp_panel::SftpPanelState;
 use super::shortcuts::{KeyChord, ShortcutScope};
 use super::shortcuts_window::ShortcutsWindowState;
@@ -3767,6 +3768,14 @@ impl ShellView {
             ShellAction::About => {
                 self.about_visible = true;
                 self.ime.set_accepts_text(false);
+                // In the real app the binary hosts About in its own native
+                // window. Mark that ownership up front so this view never
+                // paints an in-shell scrim for a frame before the native
+                // window opens. Isolated views (no action handler) keep the
+                // historical in-shell fallback.
+                if self.action_handler.is_some() {
+                    self.native_tool_windows.insert(ToolWindowKind::About);
+                }
                 cx.notify();
                 return;
             }
@@ -4314,8 +4323,8 @@ impl ShellView {
             ChromeStop::StatusMcpExit => {
                 // Real Host action: end AI control. The agent has to request
                 // control (and consent) again; the chip disappears when the
-                // Host projection drops `mcp_controlling`.
-                if self.state.mcp_controlling {
+                // Host projection drops the controlled tab id.
+                if self.state.mcp_control_active() {
                     self.dispatch(
                         ShellAction::HostUiCall {
                             method: "exit_mcp_control",
@@ -4324,7 +4333,7 @@ impl ShellView {
                         window,
                         cx,
                     );
-                    if self.menu_mnemonics_allowed() && self.state.mcp_controlling {
+                    if self.menu_mnemonics_allowed() && self.state.mcp_control_active() {
                         self.chrome_focus = Some(stop);
                     }
                 }
@@ -7589,6 +7598,10 @@ impl Render for ShellView {
                 &self.terminal,
                 window.scale_factor(),
                 window_active,
+                matches!(
+                    self.chrome_focus.as_ref(),
+                    Some(accessibility::ChromeStop::StatusMcpExit)
+                ),
                 self.viewport_metrics.clone(),
                 self.terminal_origin.clone(),
                 &terminal_preedit,
@@ -8253,22 +8266,19 @@ impl ShellView {
             send = send
                 .cursor_pointer()
                 .hover(|style| style.bg(theme.accent_hover))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        if super::serial_advanced::hex_send_allowed(
-                            false,
-                            this.serial_hex_last_send
-                                .map(|sent| sent.elapsed().as_millis()),
-                        ) {
-                            this.serial_hex_last_send = Some(std::time::Instant::now());
-                            let action =
-                                super::serial_advanced::hex_send_action(&this.serial_hex_draft);
-                            this.dispatch(action, window, cx);
-                        }
-                    }),
-                );
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    if super::serial_advanced::hex_send_allowed(
+                        false,
+                        this.serial_hex_last_send
+                            .map(|sent| sent.elapsed().as_millis()),
+                    ) {
+                        this.serial_hex_last_send = Some(std::time::Instant::now());
+                        let action =
+                            super::serial_advanced::hex_send_action(&this.serial_hex_draft);
+                        this.dispatch(action, window, cx);
+                    }
+                }));
         } else {
             send = send.cursor_not_allowed().opacity(0.55);
         }
@@ -8499,48 +8509,44 @@ impl ShellView {
         }
         if enabled {
             button = match action {
-                ConnectionToolbarAction::NewConnection => button.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                ConnectionToolbarAction::NewConnection => {
+                    button.on_click(cx.listener(move |this, _ev, window, cx| {
                         cx.stop_propagation();
                         this.dispatch(ShellAction::OpenQuickConnect, window, cx);
-                    }),
-                ),
-                ConnectionToolbarAction::Disconnect => button.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                    }))
+                }
+                ConnectionToolbarAction::Disconnect => {
+                    button.on_click(cx.listener(move |this, _ev, window, cx| {
                         cx.stop_propagation();
                         this.dispatch(ShellAction::DisconnectActiveSession, window, cx);
-                    }),
-                ),
-                ConnectionToolbarAction::Reconnect => button.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                    }))
+                }
+                ConnectionToolbarAction::Reconnect => {
+                    button.on_click(cx.listener(move |this, _ev, window, cx| {
                         cx.stop_propagation();
                         this.dispatch(ShellAction::ReconnectActiveSession, window, cx);
-                    }),
-                ),
-                ConnectionToolbarAction::SaveSession => button.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                    }))
+                }
+                ConnectionToolbarAction::SaveSession => {
+                    button.on_click(cx.listener(move |this, _ev, window, cx| {
                         cx.stop_propagation();
                         this.dispatch(ShellAction::SaveActiveConnectionAsSession, window, cx);
-                    }),
-                ),
-                ConnectionToolbarAction::Encoding => button.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    }))
+                }
+                ConnectionToolbarAction::Encoding => button.on_click(cx.listener(
+                    move |this, ev: &gpui::ClickEvent, _window, cx| {
                         cx.stop_propagation();
                         this.clear_serial_hex_focus();
                         this.ime.set_accepts_text(false);
+                        let pos = ev.position();
                         this.popup = Some(PopupMenu::Encoding {
-                            anchor_x: ev.position.x.as_f32(),
-                            anchor_y: ev.position.y.as_f32() + 18.0,
+                            anchor_x: pos.x.as_f32(),
+                            anchor_y: pos.y.as_f32() + 18.0,
                         });
                         this.reset_popup_selection();
                         cx.notify();
-                    }),
-                ),
+                    },
+                )),
             };
         }
         if action == ConnectionToolbarAction::Encoding {
@@ -8596,6 +8602,8 @@ impl ShellView {
         for tab in &state.tabs {
             let tab_id = tab.id.clone();
             let is_active = active_id.as_deref() == Some(tab.id.as_str());
+            let ai_controlled =
+                !state.mcp_controlling_tab_id.is_empty() && state.mcp_controlling_tab_id == tab.id;
             let label = tab_strip_label(tab);
             let connected = tab.connected;
             let ai_origin = tab.ai_origin;
@@ -8612,6 +8620,10 @@ impl ShellView {
             if disconnected {
                 accessible.push_str(" · ");
                 accessible.push_str(shell_tr("Disconnected"));
+            }
+            if ai_controlled {
+                accessible.push_str(" · ");
+                accessible.push_str(i18n::t("AI control"));
             }
             let tab_label = SharedString::from(accessible);
             // S4: roving chrome focus — the focused tab carries the 1px
@@ -8640,40 +8652,48 @@ impl ShellView {
                 .border_1()
                 .border_color(if tab_focused {
                     theme.focus_ring
+                } else if ai_controlled {
+                    theme.accent
                 } else if is_active {
                     theme.border
                 } else {
                     rgba(0x00000000)
                 })
-                .bg(if tab_focused {
+                .bg(if ai_controlled {
+                    theme.accent_soft
+                } else if tab_focused {
                     theme.selection_bg
                 } else if is_active {
                     theme.surface_bg
                 } else {
                     rgba(0x00000000)
                 })
-                .text_color(if is_active {
+                .text_color(if is_active || ai_controlled {
                     theme.text_primary
                 } else {
                     theme.text_secondary
                 })
                 .cursor_pointer()
-                .when(is_active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
-                .when(!is_active, |el| {
+                .when(is_active || ai_controlled, |el| {
+                    el.font_weight(gpui::FontWeight::SEMIBOLD)
+                })
+                .when(ai_controlled, |el| {
+                    el.relative()
+                        .overflow_hidden()
+                        .shadow(mcp_control::tab_controlled_glow(theme))
+                })
+                .when(!is_active && !ai_controlled, |el| {
                     el.hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                 })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        this.dispatch(
-                            ShellAction::SelectTab {
-                                tab_id: tab_id.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    }),
-                )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.dispatch(
+                        ShellAction::SelectTab {
+                            tab_id: tab_id.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                }))
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener({
@@ -8731,7 +8751,9 @@ impl ShellView {
             tab_el = tab_el.child(div().flex_none().flex().items_center().child(icons::icon(
                 tab_icon,
                 icons::ICON_SM,
-                if connected {
+                if ai_controlled {
+                    theme.accent
+                } else if connected {
                     theme.success
                 } else {
                     theme.text_muted
@@ -8743,22 +8765,6 @@ impl ShellView {
                     .truncate()
                     .child(SharedString::from(label.clone())),
             );
-            if local_shell {
-                tab_el = tab_el.child(
-                    div()
-                        .id(SharedString::from(format!("tab-local-shell-{}", tab.id)))
-                        .role(Role::Label)
-                        .aria_label(SharedString::from(shell_tr("Local shell")))
-                        .flex_none()
-                        .px_1()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_size(px(10.0))
-                        .text_color(theme.text_secondary)
-                        .child(shell_tr("Local shell")),
-                );
-            }
             if disconnected {
                 tab_el = tab_el.child(
                     div()
@@ -8784,7 +8790,7 @@ impl ShellView {
                     SharedString::from(format!("tab-sync-{}", tab.id)),
                 ));
             }
-            if ai_origin {
+            if ai_origin && !ai_controlled {
                 tab_el = tab_el.child(
                     div()
                         .flex_none()
@@ -8796,6 +8802,12 @@ impl ShellView {
                         .text_color(theme.text_primary)
                         .child("AI"),
                 );
+            }
+            if ai_controlled {
+                tab_el = tab_el.child(mcp_control::tab_sparkle(
+                    SharedString::from(format!("tab-ai-sparkle-{}", tab.id)),
+                    state.settings.reduce_motion,
+                ));
             }
             tab_el = tab_el.child(Self::icon_action_button(
                 SharedString::from(format!("close-tab-{}", tab.id)),
@@ -10044,6 +10056,7 @@ impl ShellView {
         terminal: &TerminalSlot,
         window_scale: f32,
         _window_active: bool,
+        mcp_exit_focused: bool,
         viewport_metrics: Rc<RefCell<Option<(f32, f32, f32)>>>,
         terminal_origin: Rc<RefCell<Option<(f32, f32)>>>,
         preedit: &super::ime_preedit::ImePreedit,
@@ -10339,6 +10352,8 @@ impl ShellView {
                 &state.mcp_controlling_agent_name,
                 &state.mcp_controlling_agent_icon,
                 false,
+                mcp_exit_focused,
+                cx,
             ));
         }
 
@@ -10606,6 +10621,8 @@ impl ShellView {
             for tab in leaf.tab_rows() {
                 let tab_id = tab.id.clone();
                 let is_active = tab.active;
+                let ai_controlled = !state.mcp_controlling_tab_id.is_empty()
+                    && state.mcp_controlling_tab_id == tab_id;
                 let label = tab.display_label();
                 let connected = tab.connected;
                 let ai_origin = tab.ai_origin;
@@ -10624,6 +10641,10 @@ impl ShellView {
                 if disconnected {
                     accessible.push_str(" · ");
                     accessible.push_str(shell_tr("Disconnected"));
+                }
+                if ai_controlled {
+                    accessible.push_str(" · ");
+                    accessible.push_str(i18n::t("AI control"));
                 }
                 let accessible = SharedString::from(accessible);
                 let tab_focused = matches!(
@@ -10649,42 +10670,51 @@ impl ShellView {
                     .border_1()
                     .border_color(if tab_focused {
                         theme.focus_ring
+                    } else if ai_controlled {
+                        theme.accent
                     } else if is_active {
                         theme.border
                     } else {
                         rgba(0x00000000)
                     })
-                    .bg(if tab_focused {
+                    .bg(if ai_controlled {
+                        theme.accent_soft
+                    } else if tab_focused {
                         theme.selection_bg
                     } else if is_active {
                         theme.tab_active_bg
                     } else {
                         rgba(0x00000000)
                     })
-                    .text_color(if is_active || tab_focused {
+                    .text_color(if is_active || tab_focused || ai_controlled {
                         theme.text_primary
                     } else {
                         theme.text_secondary
                     })
                     .cursor_pointer()
-                    .when(!is_active, |el| {
+                    .when(ai_controlled, |el| {
+                        el.font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .when(ai_controlled, |el| {
+                        el.relative()
+                            .overflow_hidden()
+                            .shadow(mcp_control::tab_controlled_glow(theme))
+                    })
+                    .when(!is_active && !ai_controlled, |el| {
                         el.hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener({
-                            let tab_id = tab_id.clone();
-                            move |this, _ev, window, cx| {
-                                this.dispatch(
-                                    ShellAction::SelectTab {
-                                        tab_id: tab_id.clone(),
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    )
+                    .on_click(cx.listener({
+                        let tab_id = tab_id.clone();
+                        move |this, _ev, window, cx| {
+                            this.dispatch(
+                                ShellAction::SelectTab {
+                                    tab_id: tab_id.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener({
@@ -10741,7 +10771,9 @@ impl ShellView {
                 chip = chip.child(div().flex_none().flex().items_center().child(icons::icon(
                     tab_icon,
                     icons::ICON_SM,
-                    if connected {
+                    if ai_controlled {
+                        theme.accent
+                    } else if connected {
                         theme.success
                     } else {
                         theme.text_muted
@@ -10753,24 +10785,6 @@ impl ShellView {
                         .truncate()
                         .child(SharedString::from(label.clone())),
                 );
-                if local_shell {
-                    chip = chip.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "split-tab-local-shell-{pane_id}-{tab_id}"
-                            )))
-                            .role(Role::Label)
-                            .aria_label(SharedString::from(shell_tr("Local shell")))
-                            .flex_none()
-                            .px_1()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_size(px(10.0))
-                            .text_color(theme.text_secondary)
-                            .child(shell_tr("Local shell")),
-                    );
-                }
                 if disconnected {
                     chip = chip.child(
                         div()
@@ -10795,7 +10809,7 @@ impl ShellView {
                         SharedString::from(format!("split-tab-sync-{pane_id}-{tab_id}")),
                     ));
                 }
-                if ai_origin {
+                if ai_origin && !ai_controlled {
                     chip = chip.child(
                         div()
                             .flex_none()
@@ -10807,6 +10821,12 @@ impl ShellView {
                             .text_color(theme.text_primary)
                             .child("AI"),
                     );
+                }
+                if ai_controlled {
+                    chip = chip.child(mcp_control::tab_sparkle(
+                        SharedString::from(format!("split-tab-ai-sparkle-{pane_id}-{tab_id}")),
+                        state.settings.reduce_motion,
+                    ));
                 }
                 chip = chip.child(Self::icon_action_button(
                     SharedString::from(format!("split-close-tab-{pane_id}-{tab_id}")),
@@ -10852,16 +10872,13 @@ impl ShellView {
                 .cursor_pointer()
                 .text_color(theme.text_secondary)
                 .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        if !leaf_focused {
-                            this.split_focus_pane(pane_id, window, cx);
-                        }
-                        this.dispatch(ShellAction::NewTab, window, cx);
-                    }),
-                )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    if !leaf_focused {
+                        this.split_focus_pane(pane_id, window, cx);
+                    }
+                    this.dispatch(ShellAction::NewTab, window, cx);
+                }))
                 .child(icons::icon("plus", 14.0, theme.text_secondary));
             strip = strip.child(accessibility::with_tooltip(
                 new_tab_button,
@@ -11208,11 +11225,17 @@ impl ShellView {
         // is controlling. Hidden while the focused leaf's Quick Connect
         // overlay owns the workspace.
         if state.mcp_controlling && !state.quick_connect.visible {
+            let mcp_exit_focused = matches!(
+                chrome_focus.as_ref(),
+                Some(accessibility::ChromeStop::StatusMcpExit)
+            );
             root = root.child(mcp_control::controlling_indicator(
                 theme,
                 &state.mcp_controlling_agent_name,
                 &state.mcp_controlling_agent_icon,
                 true,
+                mcp_exit_focused,
+                cx,
             ));
         }
 
@@ -12143,31 +12166,28 @@ impl ShellView {
                     .when(!selected, |el| {
                         el.hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener({
-                            let id = id.to_owned();
-                            move |this, _ev: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
+                    .on_click(cx.listener({
+                        let id = id.to_owned();
+                        move |this, _ev, window, cx| {
+                            cx.stop_propagation();
+                            this.dispatch(
+                                ShellAction::QuickConnectFocus {
+                                    focus: QuickConnectFocus::Protocol(id.clone()),
+                                },
+                                window,
+                                cx,
+                            );
+                            if this.state.quick_connect.protocol_id() != id.as_str() {
                                 this.dispatch(
-                                    ShellAction::QuickConnectFocus {
-                                        focus: QuickConnectFocus::Protocol(id.clone()),
+                                    ShellAction::QuickConnectProtocol {
+                                        protocol: id.clone(),
                                     },
                                     window,
                                     cx,
                                 );
-                                if this.state.quick_connect.protocol_id() != id.as_str() {
-                                    this.dispatch(
-                                        ShellAction::QuickConnectProtocol {
-                                            protocol: id.clone(),
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                }
                             }
-                        }),
-                    )
+                        }
+                    }))
                     .child(SharedString::from(label));
                 protocol_row = protocol_row.child(tab);
             }
@@ -12195,20 +12215,17 @@ impl ShellView {
                     })
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.surface_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.dispatch(
-                                ShellAction::QuickConnectFocus {
-                                    focus: QuickConnectFocus::RefreshSerialPorts,
-                                },
-                                window,
-                                cx,
-                            );
-                            this.dispatch(ShellAction::RefreshQuickConnectSerialPorts, window, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.dispatch(
+                            ShellAction::QuickConnectFocus {
+                                focus: QuickConnectFocus::RefreshSerialPorts,
+                            },
+                            window,
+                            cx,
+                        );
+                        this.dispatch(ShellAction::RefreshQuickConnectSerialPorts, window, cx);
+                    }))
                     .child(icons::icon("refresh", icons::ICON_SM, theme.text_secondary))
                     .child(
                         div()
@@ -12302,6 +12319,10 @@ impl ShellView {
                             theme.accent.opacity(0.32),
                         ));
                     } else if value.is_empty() {
+                        if focused_here {
+                            input = input
+                                .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+                        }
                         input = input.child(
                             div()
                                 .flex_1()
@@ -12310,10 +12331,6 @@ impl ShellView {
                                 .text_color(theme.text_muted)
                                 .child(SharedString::from(placeholder)),
                         );
-                        if focused_here {
-                            input = input
-                                .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
-                        }
                     } else {
                         input = input.child(
                             div()
@@ -12414,31 +12431,26 @@ impl ShellView {
                                 .hover(|style| {
                                     style.bg(theme.hover_bg).text_color(theme.text_primary)
                                 })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    cx.stop_propagation();
+                                    this.dispatch(
+                                        ShellAction::QuickConnectFocus {
+                                            focus: QuickConnectFocus::Field(focus_field_id.clone()),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                    if !selected {
                                         this.dispatch(
-                                            ShellAction::QuickConnectFocus {
-                                                focus: QuickConnectFocus::Field(
-                                                    focus_field_id.clone(),
-                                                ),
+                                            ShellAction::QuickConnectField {
+                                                field_id: field_id_for_click.clone(),
+                                                value: option_id.clone(),
                                             },
                                             window,
                                             cx,
                                         );
-                                        if !selected {
-                                            this.dispatch(
-                                                ShellAction::QuickConnectField {
-                                                    field_id: field_id_for_click.clone(),
-                                                    value: option_id.clone(),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }),
-                                )
+                                    }
+                                }))
                                 .child(SharedString::from(option_label));
                             suggestions = suggestions.child(chip);
                         }
@@ -12536,31 +12548,28 @@ impl ShellView {
                                 })
                                 .cursor_pointer()
                                 .hover(|style| style.text_color(theme.text_primary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    cx.stop_propagation();
+                                    this.dispatch(
+                                        ShellAction::QuickConnectFocus {
+                                            focus: QuickConnectFocus::Field(
+                                                field_id_for_click.clone(),
+                                            ),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                    if !selected {
                                         this.dispatch(
-                                            ShellAction::QuickConnectFocus {
-                                                focus: QuickConnectFocus::Field(
-                                                    field_id_for_click.clone(),
-                                                ),
+                                            ShellAction::QuickConnectField {
+                                                field_id: field_id_for_click.clone(),
+                                                value: option_id.clone(),
                                             },
                                             window,
                                             cx,
                                         );
-                                        if !selected {
-                                            this.dispatch(
-                                                ShellAction::QuickConnectField {
-                                                    field_id: field_id_for_click.clone(),
-                                                    value: option_id.clone(),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }),
-                                )
+                                    }
+                                }))
                                 .child(SharedString::from(option_label));
                             track = track.child(chip);
                         }
@@ -12606,9 +12615,8 @@ impl ShellView {
                                 theme.text_secondary,
                             ));
                         let field_id_for_popup = field_id.clone();
-                        trigger = trigger.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        trigger = trigger.on_click(cx.listener(
+                            move |this, ev: &gpui::ClickEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.dispatch(
                                     ShellAction::QuickConnectFocus {
@@ -12618,15 +12626,16 @@ impl ShellView {
                                     cx,
                                 );
                                 this.ime.set_accepts_text(false);
+                                let pos = ev.position();
                                 this.popup = Some(PopupMenu::QuickConnectChoice {
                                     field_id: field_id_for_popup.clone(),
-                                    anchor_x: ev.position.x.as_f32(),
-                                    anchor_y: ev.position.y.as_f32() + 18.0,
+                                    anchor_x: pos.x.as_f32(),
+                                    anchor_y: pos.y.as_f32() + 18.0,
                                 });
                                 this.reset_popup_selection();
                                 cx.notify();
-                            }),
-                        );
+                            },
+                        ));
                         row = row.child(trigger);
                     }
                 } else {
@@ -12684,6 +12693,7 @@ impl ShellView {
                     theme.accent.opacity(0.32),
                 ));
             } else {
+                field = field.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
                 field = field.child(
                     div()
                         .flex_1()
@@ -12693,7 +12703,7 @@ impl ShellView {
                         .child(shell_tr("user@host or saved session")),
                 );
             }
-            if !preedit_active {
+            if !preedit_active && has_input {
                 field = field.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
             }
             card = card.child(field);
@@ -12857,18 +12867,15 @@ impl ShellView {
                         row_el = row_el
                             .cursor_pointer()
                             .hover(|style| style.bg(theme.hover_bg))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
-                                    this.dispatch(
-                                        ShellAction::QuickConnectSubmitTarget {
-                                            target: target_for_click.clone(),
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            );
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.dispatch(
+                                    ShellAction::QuickConnectSubmitTarget {
+                                        target: target_for_click.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }));
                     }
                     if let Some(kind) = kind_label {
                         row_el = row_el.child(
@@ -13132,16 +13139,13 @@ impl ShellView {
             .gap_2()
             .flex_none()
             .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    this.dispatch(
-                        ShellAction::SetCloseTabsDontAskAgain { value: !dont_ask },
-                        window,
-                        cx,
-                    );
-                }),
-            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                this.dispatch(
+                    ShellAction::SetCloseTabsDontAskAgain { value: !dont_ask },
+                    window,
+                    cx,
+                );
+            }))
             .child(
                 div()
                     .flex_none()
@@ -13173,6 +13177,30 @@ impl ShellView {
                     .child(shell_tr("Don't ask again")),
             );
 
+        let cancel = Self::secondary_button(
+            "close-tabs-confirm-cancel",
+            confirm.cancel_label(),
+            theme,
+            cx,
+            ShellAction::CancelCloseTabs,
+        );
+        let cancel = if focus == DestructiveConfirmFocus::Cancel {
+            cancel.border_1().border_color(theme.focus_ring)
+        } else {
+            cancel
+        };
+        let accept = Self::critical_button(
+            "close-tabs-confirm-accept",
+            confirm.confirm_label(),
+            theme,
+            cx,
+            ShellAction::ConfirmCloseTabs { dont_ask },
+        );
+        let accept = if focus == DestructiveConfirmFocus::Confirm {
+            accept.border_1().border_color(theme.focus_ring)
+        } else {
+            accept
+        };
         let footer = div()
             .flex()
             .flex_row()
@@ -13181,28 +13209,8 @@ impl ShellView {
             .w_full()
             .child(checkbox)
             .child(div().flex_1())
-            .child(Self::focus_ring_wrap(
-                Self::secondary_button(
-                    "close-tabs-confirm-cancel",
-                    confirm.cancel_label(),
-                    theme,
-                    cx,
-                    ShellAction::CancelCloseTabs,
-                ),
-                focus == DestructiveConfirmFocus::Cancel,
-                theme,
-            ))
-            .child(Self::focus_ring_wrap(
-                Self::critical_button(
-                    "close-tabs-confirm-accept",
-                    confirm.confirm_label(),
-                    theme,
-                    cx,
-                    ShellAction::ConfirmCloseTabs { dont_ask },
-                ),
-                focus == DestructiveConfirmFocus::Confirm,
-                theme,
-            ));
+            .child(cancel)
+            .child(accept);
         if embedded {
             card = card.child(div().flex_1());
         }
@@ -14677,50 +14685,19 @@ impl ShellView {
                 SharedString::from(format!("{name}▏"))
             });
 
-        let mut submit = div()
-            .id("text-prompt-submit")
-            .role(Role::Button)
-            .aria_label(submit_label)
-            .h(px(30.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(14.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(if focus == TextPromptFocus::Submit {
-                theme.focus_ring
-            } else if can_submit {
-                theme.accent
-            } else {
-                theme.border
-            })
-            .text_size(px(13.0))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(if can_submit {
-                theme.accent_text
-            } else {
-                theme.text_disabled
-            })
-            .bg(if can_submit {
-                theme.accent
-            } else {
-                theme.control_bg
-            })
-            .child(submit_label);
-        if can_submit {
-            submit = submit
-                .cursor_pointer()
-                .hover(|style| style.opacity(0.9))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.submit_text_prompt(window, cx);
-                    }),
-                );
-        }
+        let submit = settings_style::form_button(
+            SharedString::from("text-prompt-submit"),
+            submit_label,
+            submit_label,
+            settings_style::FormButtonTone::Primary,
+            focus == TextPromptFocus::Submit,
+            can_submit,
+            theme,
+            cx,
+            |this, window, cx| {
+                this.submit_text_prompt(window, cx);
+            },
+        );
 
         let native = self.tool_kind.is_some();
         let title = shell_tr(prompt.title());
@@ -14763,6 +14740,18 @@ impl ShellView {
                     24.0,
                 ))
         };
+        let cancel = Self::secondary_button(
+            "text-prompt-cancel",
+            "Cancel",
+            theme,
+            cx,
+            ShellAction::CancelPrompt,
+        );
+        let cancel = if focus == TextPromptFocus::Cancel {
+            cancel.border_1().border_color(theme.focus_ring)
+        } else {
+            cancel
+        };
         let card = dialog_style::modal_card(theme)
             .id("text-prompt-card")
             .occlude()
@@ -14791,21 +14780,7 @@ impl ShellView {
             )
             .child(header)
             .child(input)
-            .child(
-                dialog_style::modal_actions()
-                    .child(Self::focus_ring_wrap(
-                        Self::secondary_button(
-                            "text-prompt-cancel",
-                            "Cancel",
-                            theme,
-                            cx,
-                            ShellAction::CancelPrompt,
-                        ),
-                        focus == TextPromptFocus::Cancel,
-                        theme,
-                    ))
-                    .child(submit),
-            );
+            .child(dialog_style::modal_actions().child(cancel).child(submit));
 
         let root = div().id("text-prompt-scrim").occlude().flex().flex_col();
         Some(if self.tool_kind.is_some() {
@@ -15199,20 +15174,6 @@ impl ShellView {
                     .child(shell_tr("● REC")),
             );
         }
-        // MCP control: the Host-projected quiet agent chip. A click (or the
-        // chrome-ring stop with F6 + Enter) sends the real Host
-        // `exit_mcp_control` call; the chip disappears only when the Host
-        // projection reports the lock released.
-        if state.mcp_controlling {
-            let mcp_focused = matches!(focused, Some(accessibility::ChromeStop::StatusMcpExit));
-            right = right.child(mcp_control::status_bar_chip(
-                theme,
-                mcp_focused,
-                &state.mcp_controlling_agent_name,
-                &state.mcp_controlling_agent_icon,
-                cx,
-            ));
-        }
         // Terminal data-flow indicator: ↑ input / ↓ output for the active tab.
         // Always rendered; both arrows stay dim when idle or when the active
         // tab is not a terminal. Host-projected flags only — no local fading
@@ -15263,8 +15224,37 @@ impl ShellView {
             .child(right)
     }
 
-    /// Filled primary action button (`.rounded_md()`, accent fill) in the
-    /// style of the official `a11y.rs` accent button.
+    /// Shared 30px shell action button for the remaining toolbar/dialog helpers.
+    /// Every tone goes through `settings_style::form_button`, so primary,
+    /// secondary and tonal-danger actions keep identical height (30px), corner
+    /// radius (6px), label metrics and focus handling.
+    fn shell_action_button(
+        id: &'static str,
+        label: &'static str,
+        tone: settings_style::FormButtonTone,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        action: ShellAction,
+    ) -> Stateful<Div> {
+        let label = SharedString::from(shell_tr(label));
+        let button = settings_style::form_button(
+            SharedString::from(id),
+            label.clone(),
+            label.clone(),
+            tone,
+            false,
+            true,
+            theme,
+            cx,
+            move |this, window, cx| {
+                this.dispatch(action.clone(), window, cx);
+            },
+        );
+        accessibility::with_tooltip(button, label, theme)
+    }
+
+    /// Primary dialog/toolbar action, delegated to the shared 30px form button
+    /// (accent fill, 6px radius, 13px semibold, one focus treatment everywhere).
     pub(crate) fn primary_button(
         id: &'static str,
         label: &'static str,
@@ -15272,39 +15262,18 @@ impl ShellView {
         cx: &mut Context<Self>,
         action: ShellAction,
     ) -> Stateful<Div> {
-        let button = div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(shell_tr(label))
-            .h(px(28.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px_3()
-            .rounded_md()
-            .cursor_pointer()
-            .bg(theme.accent)
-            .text_xs()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(theme.accent_text)
-            .hover(|style| style.bg(theme.accent_hover))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    this.dispatch(action.clone(), window, cx);
-                }),
-            )
-            .child(shell_tr(label));
-        // S4 tooltip tail: consistent delayed hover hint on every shell action
-        // button, not only the icon-only ones. Mirrors the accessible label.
-        accessibility::with_tooltip(button, SharedString::from(shell_tr(label)), theme)
+        Self::shell_action_button(
+            id,
+            label,
+            settings_style::FormButtonTone::Primary,
+            theme,
+            cx,
+            action,
+        )
     }
 
-    /// Destructive action button (critical fill, e.g. the confirm dialog's
-    /// `Close`): the GPUI counterpart of Slint `WinButton { critical: true }`.
-    /// Uses the critical colour with the accent-text contrast pair; the hover
-    /// state only softens the fill slightly.
+    /// Destructive action button, delegated to the shared 30px tonal-danger
+    /// form button so Cancel and Close are identical in size and curvature.
     pub(crate) fn critical_button(
         id: &'static str,
         label: &'static str,
@@ -15312,38 +15281,19 @@ impl ShellView {
         cx: &mut Context<Self>,
         action: ShellAction,
     ) -> Stateful<Div> {
-        let button = div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(shell_tr(label))
-            .h(px(28.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(14.0))
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .bg(theme.critical.opacity(0.12))
-            .border_1()
-            .border_color(theme.critical.opacity(0.45))
-            .text_size(px(13.0))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(theme.critical)
-            .hover(|style| style.bg(theme.critical.opacity(0.20)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.dispatch(action.clone(), window, cx);
-                }),
-            )
-            .child(shell_tr(label));
-        accessibility::with_tooltip(button, SharedString::from(shell_tr(label)), theme)
+        Self::shell_action_button(
+            id,
+            label,
+            settings_style::FormButtonTone::Danger,
+            theme,
+            cx,
+            action,
+        )
     }
 
-    /// Restrained secondary button: neutral fill, hairline-free (matches the
-    /// `a11y.rs` reset button idea, tuned to the neutral surfaces).
+    /// Secondary dialog/toolbar action, delegated to the shared 30px form
+    /// button (neutral fill + hairline, same radius and label metrics as
+    /// primary/danger).
     pub(crate) fn secondary_button(
         id: &'static str,
         label: &'static str,
@@ -15351,36 +15301,14 @@ impl ShellView {
         cx: &mut Context<Self>,
         action: ShellAction,
     ) -> Stateful<Div> {
-        let button = div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(shell_tr(label))
-            .h(px(30.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(14.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.border)
-            .cursor_pointer()
-            .bg(theme.control_bg)
-            .text_size(px(13.0))
-            .text_color(theme.text_secondary)
-            .hover(|style| {
-                style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary)
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    this.dispatch(action.clone(), window, cx);
-                }),
-            )
-            .child(shell_tr(label));
-        accessibility::with_tooltip(button, SharedString::from(shell_tr(label)), theme)
+        Self::shell_action_button(
+            id,
+            label,
+            settings_style::FormButtonTone::Secondary,
+            theme,
+            cx,
+            action,
+        )
     }
 
     /// Square SVG-icon button used by tabs, the new-tab `+`, the Sessions
@@ -15408,13 +15336,16 @@ impl ShellView {
             .cursor_pointer()
             .text_color(theme.text_secondary)
             .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+            // Stop the press from reaching any row/tab underneath, but only
+            // activate on release (a click), so dragging off cancels.
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.dispatch(action.clone(), window, cx);
-                }),
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                this.dispatch(action.clone(), window, cx);
+            }))
             .child(icons::icon(
                 icon_name,
                 (size * 0.62).clamp(12.0, 16.0),
@@ -15524,11 +15455,12 @@ impl ShellView {
             .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.dispatch(action.clone(), window, cx);
-                }),
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                this.dispatch(action.clone(), window, cx);
+            }))
             .child(glyph);
         accessibility::with_tooltip(button, aria_label, theme)
     }
@@ -15562,12 +15494,9 @@ impl ShellView {
             })
             .when(on, |el| el.bg(theme.hover_bg))
             .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    this.dispatch(action.clone(), window, cx);
-                }),
-            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                this.dispatch(action.clone(), window, cx);
+            }))
             .child(shell_tr(label));
         accessibility::with_tooltip(button, SharedString::from(shell_tr(label)), theme)
     }

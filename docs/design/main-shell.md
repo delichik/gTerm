@@ -798,7 +798,7 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 - 拖拽条：左 dock 右缘、右 dock 左缘、底部 dock 上缘各有一条窄拖拽带（`view/dock_resize.rs` + `shell.rs::dock_resize_handle`）；hover/拖动中 accent 高亮，列/行 resize 光标，tooltip `Drag to resize the dock` / `Drag to resize the bottom dock`。
 - 拖动中只发 Host `panel_width_preview([side, width])`（`left`/`right`/`bottom`，逻辑像素、整数去重、仅内存预览）；松开发 `panel_width_commit()` 持久化；Esc 把起始尺寸 preview 回去再 commit；拖动中其它键被吞掉。手势状态为纯本地 `dock_resize`，与 splitter 拖拽（`split_drag`）互斥分流；Host 仍是尺寸权威并按既有范围 clamp。Host/wire 方法本轮未改。
 - 工具窗尺寸改为内容适配（`tool_window.rs::window_size` / `content_size`；不再沿用旧浮动卡片的大尺寸表）；Auth 按 prompt 类型、SFTP 子对话框按 conflict/chmod/properties、WindowClose 按关窗确认/退出确认取不同尺寸。具体数值以代码为准，本文不重复。
-- 定位：`main.rs::tool_window_bounds` 以 owner 主窗当前实时 bounds 中心为锚点（owner 已知时优先 owner，否则 active / last-focused / first main），clamp 到主窗所在显示器 work area；主窗移动/最大化/副屏后新弹窗跟随。
+- 定位：`main.rs::tool_window_bounds` 以 owner 主窗当前实时**可见外框**（含原生标题栏/边框，`Window::outer_bounds`）中心为锚点（owner 已知时优先 owner，否则 active / last-focused / first main）；弹窗可见外框中心与父窗口外框中心严格对齐，位置不再因靠边裁剪而偏移；尺寸仍限制在主窗所在显示器 work area 内。主窗移动/最大化/副屏后新弹窗跟随。
 - DPI/最大化防御：`tool_window_size_needs_correction` + `TOOL_WINDOW_SIZE_TOLERANCE`；打开时与每次 projection 稳态检查实际 client size，被最大化或大于 desired+容差 → resize 回 desired；小于 desired 是工作区 clamp，不纠正。vendored Windows 平台层首次显示后按最终 DPI 重新落位（`vendor/gpui_platform_windows/src/window.rs`）。**未实机验证 mixed-DPI/第二屏；不保证 split pane splitter 无回归（静态看未触碰该链路）。**
 
 ### 18.3 Saved Sessions 拖拽到文件夹（session-drag）
@@ -1431,14 +1431,15 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 ### 27.5 Settings → MCP 与投影字段
 
 - 新增控件：**会话授权有效期**（分钟，默认 60，1–1440，文本框）、**审批超时**（秒，默认 60，1–3600，文本框）、**超时处理**（下拉 Deny/Allow，默认拒绝；`set_mcp_consent_timeout_allow`）。数字为文本框：只接受十进制整数；空/非法/越界就地简短提示且不提交；Enter 提交 `update_mcp_control_grant_minutes` / `update_mcp_consent_timeout_secs`（`HostArg::Str`）并等待投影回显，不乐观改值；下拉同理等投影。Settings 既有四开关（Enable MCP / View user connections / Control user connections / Auto-approve control）保留，`mcp_auto_approve_control` 仍是全局显式跳过审批。
-- 投影新增/调整（Host `AppProjection` → wire `ShellProjection` → GPUI `ShellState`）：`mcp_controlling_agent_name`、`mcp_controlling_agent_icon`、`mcp_consent_agent_name`、`mcp_consent_agent_icon`、`mcp_consent_target_title`、`mcp_consent_target_detail`、`mcp_consent_kind`、`mcp_control_grant_minutes`、`mcp_consent_timeout_secs`、`mcp_consent_timeout_allow`；Settings 镜像 `settings_mcp_control_grant_minutes_text`、`settings_mcp_consent_timeout_secs_text`、`settings_mcp_consent_timeout_allow`。`mcp_controlling` 改为按当前投影窗口 active tab 计算（`mcp_controlling_for_tab`，per-tab 指示）；`mcp_consent_visible` 仍由 Host pending 驱动。
+- 投影新增/调整（Host `AppProjection` → wire `ShellProjection` → GPUI `ShellState`）：`mcp_controlling_agent_name`、`mcp_controlling_agent_icon`、`mcp_controlling_tab_id`、`mcp_consent_agent_name`、`mcp_consent_agent_icon`、`mcp_consent_target_title`、`mcp_consent_target_detail`、`mcp_consent_kind`、`mcp_control_grant_minutes`、`mcp_consent_timeout_secs`、`mcp_consent_timeout_allow`；Settings 镜像 `settings_mcp_control_grant_minutes_text`、`settings_mcp_consent_timeout_secs_text`、`settings_mcp_consent_timeout_allow`。`mcp_controlling` 改为按当前投影窗口 active tab 计算（`mcp_controlling_for_tab`，前景终端氛围/退出口）；`mcp_controlling_tab_id` 为当前活跃 MCP 控制的目标 tab（可后台）；`mcp_consent_visible` 仍由 Host pending 驱动。
 
 ### 27.6 UI 视觉与授权弹窗
 
-- **终端 / 分屏控制指示**：静态顶部 2px accent 细线 + 右上小胶囊（16px 头像 + agent 名称 / 通用 AI 控制）；无渐变、无 1.8s 呼吸、无动画；纯绘制（无 listener/hover/occluder，不拦截点击/键盘/滚轮/IME）；Quick Connect 覆盖时隐藏；单窗格 / split 根分别由 `controlling_indicator` 渲染。单窗格仅在 terminal 且 Quick Connect 隐藏时显示；split 根整块覆盖。
-- **状态栏 chip**：中性底 `control_bg` + 1px border（焦点 `focus_ring`）替代旧 accent/accent_soft；14px 头像 + `{agent} 正在控制 — 退出`（空名通用 `AI 控制中 — 退出`）+ 11px close 图标；`Role::Button`，aria/tooltip `退出 AI 控制`；点击发 `exit_mcp_control`；`ChromeStop::StatusMcpExit` 保持，F6 + Enter/Space 可退出。位置在选区/SYNC/REC 之后、尺寸/编码/后端之前。
+- **终端 / 分屏控制指示**：前景受控终端四周为蓝紫柔光氛围（固定 AI 蓝 `#5B8CFF` / 紫 `#A66BFF` 的内向 inset shadow；无硬边框、无实色色条、无动画）；右上实心 accent ribbon 显示 `{agent} 正在控制终端`（空名回退 `AI 正在控制终端`）+ close 图形；`Role::Button`，aria/tooltip `退出 AI 控制`，点击发 `exit_mcp_control`；`ChromeStop::StatusMcpExit` 保持，F6 + Enter/Space 可退出且在 ribbon 上画 `focus_ring`。除 ribbon 外纯绘制、不拦截点击/键盘/滚轮/IME；Quick Connect 覆盖时隐藏；单窗格 / split 根分别由 `controlling_indicator` 渲染。
+- **受控 Tab**：由 `mcp_controlling_tab_id` 定位，即使该 tab 未选中/在后台也显示：accent 描边 + accent_soft 底 + 内发光 + 关闭按钮前的 14px 蓝紫双星 `sparkle` 图标（1.8s opacity 0.55↔1.0 轻闪；`reduce_motion` 静态 0.95）；不再用文字 badge 或整块扫光带；普通 `ai_origin` 的 “AI” 标记只在未受控时显示；Tab 上不显示 “本地 shell” 徽标。
+- **状态栏**：移除 AI 控制退出 chip；底部不再显示任何 AI 控制/退出文案，统一由终端顶部 ribbon 结束控制。Host 授权成功的状态文案同步为 “AI control is active. Exit from the badge at the top of the terminal.”。
 - **授权弹窗**：主窗最上层全窗 scrim + 居中 500px 卡片（`view/mcp_control.rs`）：28px 头像 + harness 名称 + 请求类型（control/create/duplicate）→ 标题 → 目标会话标题/详情 + 仅授权这个会话 → 能力说明 → 保留分钟/超时秒数及超时允许/拒绝两行 → footer Reject/Allow；默认焦点 Reject、Esc/遮罩拒绝、Enter/Space 仅激活焦点、Tab 仅 Reject↔Allow、无 “Don’t ask again”、2s 防重、不乐观关闭；提交 `resolve_mcp_consent([accept, false])`。
-- **头像**：`data:image/...` 经 `plugin_ui::decode_png_base64` 本地解码，按线程缓存（有界，失败也缓存）；未知/空/失败回退内嵌 `code` 图标，不联网抓取，不新增 SVG。头像/名称同时用于弹窗、状态栏 chip、右上胶囊。
+- **头像**：`data:image/...` 经 `plugin_ui::decode_png_base64` 本地解码，按线程缓存（有界，失败也缓存）；未知/空/失败回退内嵌 `code` 图标，不联网抓取，不新增 SVG。头像/名称同时用于授权弹窗与终端右上 ribbon。
 - **旧口径覆盖**：§21.1 的 480px 卡片/复选框/旧状态机、§21.2 的 `controlling_glow` 渐变边框/呼吸/accent chip、§26.5 的 18 工具与旧授权描述均为历史时点，以本节及 §22 为准（历史保留）。
 
 ### 27.7 证据与未验证边界
@@ -1530,3 +1531,13 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 - **WindowClose 确认**：原生全幅 22px 页头 + 28px body + 56px footer；内嵌 `modal_card` + critical 徽标 19px 标题 + `modal_actions`；后果列表收入 8px 圆角 `control_bg` 分组，16px checkbox 与默认安全行为保持。
 - **编辑器**：Folder Editor、Logging、Theme Editor、Private Keys 子对话框、Quick Commands 编辑/分组/删除确认标题统一 22px；Quick Commands 卡片改用 `group`/`form_footer`/共享 30px 按钮，删除确认使用 tonal danger 并去掉重复分隔线。
 - **验证与边界**：见 §29.3 与 [`gpui-design-language.md`](gpui-design-language.md) §25.4；SFTP 深层对话框与 WindowClose 确认未逐一实机截图，由测试与共享组件覆盖。
+
+### 29.5 AI 控制视觉、点击时序与表单焦点复查（2026-12-31 后续）
+
+> 完整视觉/交互规则见 [`gpui-design-language.md`](gpui-design-language.md) §26；本节的 AI 控制部分同时覆盖 §27.6 与历史上 §21.2 的旧口径。
+
+- **AI 控制**：前景受控终端改为纯柔光氛围（固定蓝紫 `#5B8CFF` / `#A66BFF` inset shadow，无硬边框/色条/呼吸）；顶部实心 ribbon 显示 `{agent} 正在控制终端` + close 图形，点击即 `exit_mcp_control`，`StatusMcpExit` 可在 ribbon 上显示焦点环。移除状态栏 AI 控制 chip。受控 Tab 由新增投影 `mcp_controlling_tab_id` 定位（可后台/未选中）：accent 描边 + accent_soft + 内发光 + 14px 蓝紫双星 `sparkle` 图标轻闪（`reduce_motion` 静态）；Tab 上不再显示 “本地 shell” 徽标，也不再加文字 badge。
+- **投影/文案**：Host `mcp_active_tab_id()` → `AppProjection`/`ShellProjection`/`ShellState` 的 `mcp_controlling_tab_id`；`mcp_controlling` 保持前景 active-tab 语义。授权成功状态改为 “AI control is active. Exit from the badge at the top of the terminal.”（中文本地化同步）。
+- **点击时序**：共享 `form_button`/`toggle_row` 及主壳、连接工具栏、Tab、快速连接、各管理器与弹窗里的按钮/开关/分段/Tab 类控件统一改为 `.on_click`（鼠标抬起且仍在控件内才触发）；文本输入 caret/选择、拖拽/分隔条/滚动条、右键/中键、popup menu 行、遮罩关闭等仍保留按下语义。Shell 的 `primary_button`/`secondary_button`/`critical_button` 统一委托共享 `form_button`（30px/6px/13px semibold），去掉额外 `focus_ring_wrap`。
+- **表单与窗口**：输入行/触发器外层不再叠第二圈焦点边框，改为淡 accent wash + 内层单框；空字段 caret 改到 placeholder 左侧；`ShellAction::About` 在主窗提前标记 native 归属，消除打开 About 前主窗闪一帧内嵌遮罩。
+- **验证与边界**：见 [`gpui-design-language.md`](gpui-design-language.md) §26.4 与最终门禁记录；AI 控制截图使用隔离配置注入受控状态，非真实 MCP 链路验收；真实 Host 授权退出、后台 Tab 标记与混合 DPI/多屏未逐一实机验证。

@@ -3953,11 +3953,12 @@ fn pk_close_button(
             .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         el = el.opacity(0.35).cursor_not_allowed();
     }
@@ -4071,11 +4072,12 @@ fn pk_icon_button(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         button = button.opacity(0.5).cursor_not_allowed();
     }
@@ -4187,11 +4189,12 @@ fn pk_chip(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         chip = chip.opacity(0.5).cursor_not_allowed();
     }
@@ -4318,18 +4321,14 @@ fn pk_hint(text: impl Into<SharedString>, theme: &Theme) -> Div {
 /// Non-layout row focus frame: the 1 px `focus_ring` overlays the shared row
 /// so focusing never shifts its padding or width.
 fn pk_focus_frame(focused: bool, theme: &Theme, content: impl IntoElement) -> Div {
-    div().relative().w_full().flex_none().child(content).child(
-        div()
-            .absolute()
-            .inset_0()
-            .rounded(px(settings_style::FORM_RADIUS))
-            .border_1()
-            .border_color(if focused {
-                theme.focus_ring
-            } else {
-                theme.focus_ring.alpha(0.0)
-            }),
-    )
+    // The field/trigger draws its own 1px focus ring; use only a soft row wash
+    // here so one item never shows two nested boxes.
+    div()
+        .relative()
+        .w_full()
+        .flex_none()
+        .when(focused, |el| el.bg(theme.accent.opacity(0.06)))
+        .child(content)
 }
 
 fn pk_section_title(text: &'static str, theme: &Theme) -> Div {
@@ -6106,11 +6105,12 @@ impl ShellView {
                     .hover(move |style| style.bg(theme.hover_bg))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.private_keys_select_row(index_i32, window, cx);
-                        }),
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.private_keys_select_row(index_i32, window, cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -6484,6 +6484,9 @@ impl ShellView {
         // fields show the composing text, never the secret).
         let painting_preedit = super::ime_preedit::is_painting();
         if display.is_empty() && !(focused && painting_preedit) {
+            if focused && !painting_preedit {
+                input = input.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+            }
             input = input.child(
                 div()
                     .flex_1()
@@ -6493,9 +6496,6 @@ impl ShellView {
                     .text_color(theme.text_muted)
                     .child(placeholder),
             );
-            if focused && !painting_preedit {
-                input = input.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
-            }
         } else if focused {
             input = input.child(
                 text_edit::line_with_caret(

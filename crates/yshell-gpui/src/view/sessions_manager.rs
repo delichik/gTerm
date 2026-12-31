@@ -2764,11 +2764,12 @@ impl ShellView {
                 .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _ev, _window, cx| {
-                        cx.stop_propagation();
-                        this.close_sessions_manager(cx);
-                    }),
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                 )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    this.close_sessions_manager(cx);
+                }))
                 .child(icons::icon("close", icons::ICON_SM, theme.text_muted));
             div()
                 .flex()
@@ -2851,6 +2852,9 @@ impl ShellView {
                         .items_center()
                         .flex_1()
                         .min_w_0()
+                        .when(focus == SessionsManagerFocus::Search, |el| {
+                            el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent))
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -2860,9 +2864,6 @@ impl ShellView {
                                 .text_color(theme.text_muted)
                                 .child(placeholder),
                         )
-                        .when(focus == SessionsManagerFocus::Search, |el| {
-                            el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent))
-                        })
                 } else if focus == SessionsManagerFocus::Search {
                     text_edit::line_with_caret(
                         query.as_str(),
@@ -2912,11 +2913,12 @@ impl ShellView {
                         .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _ev, window, cx| {
-                                cx.stop_propagation();
-                                this.sessions_manager_clear_query(window, cx);
-                            }),
+                            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                         )
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            cx.stop_propagation();
+                            this.sessions_manager_clear_query(window, cx);
+                        }))
                         .child("×"),
                 )
             });
@@ -3063,155 +3065,157 @@ impl ShellView {
                     // Dragged session rows can be dropped on any folder row
                     // (including the Saved Sessions root and collapsed folders).
                     let drop_folder_id = row_id.clone();
-                    let row_el =
-                        div()
-                            .id(SharedString::from(format!("sessions-manager-row-{index}")))
-                            // E4c: selectable folder row -> ListItem: UIA
-                            // SelectionItem (Select) + ExpandCollapse both map.
-                            .role(Role::ListItem)
-                            .aria_label(label.clone())
-                            .aria_expanded(expanded)
-                            .aria_selected(selected)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .w_full()
-                            .flex_none()
-                            .pl(indent)
-                            .pr_2()
-                            // Always reserve the 1 px focus hairline so moving
-                            // the cursor never changes the row height.
-                            .py(px(5.0))
-                            .rounded(px(settings_style::FORM_RADIUS))
-                            .border_1()
-                            .border_color(if cursor_here {
-                                theme.focus_ring
+                    let row_el = div()
+                        .id(SharedString::from(format!("sessions-manager-row-{index}")))
+                        // E4c: selectable folder row -> ListItem: UIA
+                        // SelectionItem (Select) + ExpandCollapse both map.
+                        .role(Role::ListItem)
+                        .aria_label(label.clone())
+                        .aria_expanded(expanded)
+                        .aria_selected(selected)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .w_full()
+                        .flex_none()
+                        .pl(indent)
+                        .pr_2()
+                        // Always reserve the 1 px focus hairline so moving
+                        // the cursor never changes the row height.
+                        .py(px(5.0))
+                        .rounded(px(settings_style::FORM_RADIUS))
+                        .border_1()
+                        .border_color(if cursor_here {
+                            theme.focus_ring
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .cursor_pointer()
+                        .text_color(theme.text_secondary)
+                        .when(selected, |el| el.bg(theme.accent_soft))
+                        .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+                        .drag_over::<SessionDragPayload>({
+                            let theme = theme.clone();
+                            move |style, _, _, _| style.bg(theme.accent_soft)
+                        })
+                        .on_drop(cx.listener(
+                            move |this, payload: &SessionDragPayload, window, cx| {
+                                let action = move_saved_session_to_folder_action(
+                                    &payload.session_id,
+                                    &drop_folder_id,
+                                );
+                                this.dispatch(action, window, cx);
+                            },
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                        )
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.sessions_manager_click_row(
+                                row_index,
+                                ev.click_count() >= 2,
+                                window,
+                                cx,
+                            );
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.sessions_manager_open_row_menu(
+                                    SessionsManagerRowMenuKind::Folder {
+                                        id: menu_id.clone(),
+                                        label: menu_label.clone(),
+                                    },
+                                    Some(row_index),
+                                    ev,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        // UIA ExpandCollapsePattern.Expand()/Collapse() on a
+                        // folder row must really expand/collapse it (the row
+                        // advertises ExpandCollapse). Dispatch the same Host
+                        // toggle only when the projected state differs.
+                        .on_a11y_action(gpui::AccessibleAction::Expand, {
+                            let entity = cx.entity();
+                            move |_data, window, app| {
+                                entity.update(app, |this, cx| {
+                                    let already = this
+                                        .state
+                                        .session_tree
+                                        .iter()
+                                        .any(|row| row.id == a11y_expand_id && row.expanded);
+                                    if !already {
+                                        this.dispatch(
+                                            ShellAction::ToggleFolder {
+                                                id: a11y_expand_id.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        })
+                        .on_a11y_action(gpui::AccessibleAction::Collapse, {
+                            let entity = cx.entity();
+                            move |_data, window, app| {
+                                entity.update(app, |this, cx| {
+                                    let expanded = this
+                                        .state
+                                        .session_tree
+                                        .iter()
+                                        .any(|row| row.id == a11y_collapse_id && row.expanded);
+                                    if expanded {
+                                        this.dispatch(
+                                            ShellAction::ToggleFolder {
+                                                id: a11y_collapse_id.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        })
+                        .child(icons::icon(
+                            if expanded {
+                                "chevron-down"
                             } else {
-                                rgba(0x00000000)
-                            })
-                            .cursor_pointer()
-                            .text_color(theme.text_secondary)
-                            .when(selected, |el| el.bg(theme.accent_soft))
-                            .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
-                            .drag_over::<SessionDragPayload>({
-                                let theme = theme.clone();
-                                move |style, _, _, _| style.bg(theme.accent_soft)
-                            })
-                            .on_drop(cx.listener(
-                                move |this, payload: &SessionDragPayload, window, cx| {
-                                    let action = move_saved_session_to_folder_action(
-                                        &payload.session_id,
-                                        &drop_folder_id,
-                                    );
-                                    this.dispatch(action, window, cx);
-                                },
-                            ))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    this.sessions_manager_click_row(
-                                        row_index,
-                                        ev.click_count >= 2,
-                                        window,
-                                        cx,
-                                    );
-                                }),
+                                "chevron-right"
+                            },
+                            12.0,
+                            theme.text_secondary,
+                        ))
+                        .child(icons::icon("folder", icons::ICON_SM, theme.text_secondary))
+                        .child(
+                            if let Some(draft) = rename.filter(|draft| draft.id == row_id) {
+                                inline_rename_field(&draft.text, draft.caret, theme, cx)
+                            } else {
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "sessions-manager-folder-label-{row_id}"
+                                    )))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(label.clone())
+                            },
+                        )
+                        .when(!detail.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from(sessions_count_badge(detail))),
                             )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    this.sessions_manager_open_row_menu(
-                                        SessionsManagerRowMenuKind::Folder {
-                                            id: menu_id.clone(),
-                                            label: menu_label.clone(),
-                                        },
-                                        Some(row_index),
-                                        ev,
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            // UIA ExpandCollapsePattern.Expand()/Collapse() on a
-                            // folder row must really expand/collapse it (the row
-                            // advertises ExpandCollapse). Dispatch the same Host
-                            // toggle only when the projected state differs.
-                            .on_a11y_action(gpui::AccessibleAction::Expand, {
-                                let entity = cx.entity();
-                                move |_data, window, app| {
-                                    entity.update(app, |this, cx| {
-                                        let already =
-                                            this.state.session_tree.iter().any(|row| {
-                                                row.id == a11y_expand_id && row.expanded
-                                            });
-                                        if !already {
-                                            this.dispatch(
-                                                ShellAction::ToggleFolder {
-                                                    id: a11y_expand_id.clone(),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }
-                            })
-                            .on_a11y_action(gpui::AccessibleAction::Collapse, {
-                                let entity = cx.entity();
-                                move |_data, window, app| {
-                                    entity.update(app, |this, cx| {
-                                        let expanded =
-                                            this.state.session_tree.iter().any(|row| {
-                                                row.id == a11y_collapse_id && row.expanded
-                                            });
-                                        if expanded {
-                                            this.dispatch(
-                                                ShellAction::ToggleFolder {
-                                                    id: a11y_collapse_id.clone(),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }
-                            })
-                            .child(icons::icon(
-                                if expanded {
-                                    "chevron-down"
-                                } else {
-                                    "chevron-right"
-                                },
-                                12.0,
-                                theme.text_secondary,
-                            ))
-                            .child(icons::icon("folder", icons::ICON_SM, theme.text_secondary))
-                            .child(
-                                if let Some(draft) = rename.filter(|draft| draft.id == row_id) {
-                                    inline_rename_field(&draft.text, draft.caret, theme, cx)
-                                } else {
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "sessions-manager-folder-label-{row_id}"
-                                        )))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(label.clone())
-                                },
-                            )
-                            .when(!detail.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(theme.text_muted)
-                                        .child(SharedString::from(sessions_count_badge(detail))),
-                                )
-                            });
+                        });
                     list = list.child(session_tree::with_guides(row_el, depth, theme));
                     continue;
                 }
@@ -3300,16 +3304,17 @@ impl ShellView {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.sessions_manager_click_row(
-                                row_index,
-                                ev.click_count >= 2,
-                                window,
-                                cx,
-                            );
-                        }),
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.sessions_manager_click_row(
+                            row_index,
+                            ev.click_count() >= 2,
+                            window,
+                            cx,
+                        );
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -4157,11 +4162,12 @@ fn manager_icon_button(
         .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                on_click(this, window, cx);
-            }),
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
         )
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            cx.stop_propagation();
+            on_click(this, window, cx);
+        }))
         .child(icons::icon(icon_name, icons::ICON_MD, theme.text_secondary));
     accessibility::with_tooltip(button, SharedString::from(manager_tr(aria)), theme)
 }

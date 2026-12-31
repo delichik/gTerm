@@ -1901,13 +1901,14 @@ impl ShellView {
                     .hover(|style| style.text_color(theme.accent_hover))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |_this, _ev, _window, cx| {
-                            cx.stop_propagation();
-                            if plugin_link_allowed(&link_for_click) {
-                                cx.open_url(link_for_click.trim());
-                            }
-                        }),
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
+                    .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        if plugin_link_allowed(&link_for_click) {
+                            cx.open_url(link_for_click.trim());
+                        }
+                    }))
                     .child(SharedString::from(link)),
             );
         }
@@ -2067,11 +2068,12 @@ impl ShellView {
                         .hover(|style| style.bg(theme.control_hover_bg))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                this.plugin_prompt_toggle_field(index, &prompt_for_toggle, cx);
-                            }),
+                            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                         )
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            cx.stop_propagation();
+                            this.plugin_prompt_toggle_field(index, &prompt_for_toggle, cx);
+                        }))
                         .child(
                             div()
                                 .text_xs()
@@ -2129,16 +2131,17 @@ impl ShellView {
                             .hover(|style| style.text_color(theme.text_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _ev, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.plugin_prompt_set_choice(
-                                        index,
-                                        option_id.clone(),
-                                        &prompt_for_click,
-                                        cx,
-                                    );
-                                }),
+                                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                             )
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.plugin_prompt_set_choice(
+                                    index,
+                                    option_id.clone(),
+                                    &prompt_for_click,
+                                    cx,
+                                );
+                            }))
                             .child(SharedString::from(label));
                         track = track.child(pill);
                     }
@@ -2739,6 +2742,9 @@ fn prompt_input(
         el = el.aria_placeholder(SharedString::from(placeholder.clone()));
     }
     if display.is_empty() {
+        if active {
+            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+        }
         if !placeholder.is_empty() {
             el = el.child(
                 div()
@@ -2749,9 +2755,6 @@ fn prompt_input(
                     .text_color(theme.text_muted)
                     .child(SharedString::from(placeholder)),
             );
-        }
-        if active {
-            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
         }
     } else if active {
         el = el.child(ime_preedit::field_row(
@@ -2812,13 +2815,16 @@ fn prompt_button(
     if disabled {
         button = button.opacity(0.6).cursor_not_allowed();
     } else {
-        button = button.cursor_pointer().on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
+        button = button
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
                 cx.stop_propagation();
                 on_click(this, window, cx);
-            }),
-        );
+            }));
         button = if primary {
             button.hover(|style| style.bg(theme.accent_hover))
         } else {
@@ -2897,11 +2903,12 @@ fn plugin_small_button(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }))
     } else {
         button.opacity(0.5).cursor_not_allowed()
     }
@@ -2947,11 +2954,12 @@ fn plugin_danger_button(
             .hover(|style| style.opacity(0.9))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }))
     } else {
         button
             .bg(theme.control_bg)
@@ -3091,13 +3099,16 @@ fn plugin_card_view(
     if busy {
         switch = switch.opacity(0.5);
     } else {
-        switch = switch.cursor_pointer().on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
+        switch = switch
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
                 cx.stop_propagation();
                 this.plugin_set_enabled(&card_id_for_switch, !enabled, window, cx);
-            }),
-        );
+            }));
     }
     let switch = ShellView::focus_ring_wrap(switch, toggle_focused, theme);
 
@@ -3401,17 +3412,18 @@ fn plugin_setting_row(
                 .hover(|style| style.bg(theme.control_hover_bg))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.plugin_setting_update_value(
-                            &plugin_id,
-                            &setting_id,
-                            if on { "false" } else { "true" },
-                            window,
-                            cx,
-                        );
-                    }),
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                 )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.plugin_setting_update_value(
+                        &plugin_id,
+                        &setting_id,
+                        if on { "false" } else { "true" },
+                        window,
+                        cx,
+                    );
+                }))
                 .child(
                     div()
                         .text_xs()
@@ -3475,17 +3487,18 @@ fn plugin_setting_row(
                     .hover(|style| style.text_color(theme.text_primary))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, window, cx| {
-                            cx.stop_propagation();
-                            this.plugin_setting_update_value(
-                                &plugin_id,
-                                &setting_id,
-                                &option_id,
-                                window,
-                                cx,
-                            );
-                        }),
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                     )
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.plugin_setting_update_value(
+                            &plugin_id,
+                            &setting_id,
+                            &option_id,
+                            window,
+                            cx,
+                        );
+                    }))
                     .child(SharedString::from(label_text));
                 track = track.child(pill);
             }

@@ -1438,16 +1438,19 @@ fn note_requested_window_close(window: &mut MainWindow, window_close_requested: 
 // Independent native OS tool windows (D47)
 // ---------------------------------------------------------------------------
 
-/// Bounds (logical px) and actual display of the main window a tool window
-/// should anchor to.
+/// Outer-frame bounds (logical px, including the native titlebar/borders) and
+/// actual display of the main window a tool window should anchor to.
 ///
 /// When the tool's owning main window (`owner`) is known it is authoritative:
 /// a modal tool disables its owner (so the owner is not the *active* window
 /// any more) and another main window may be focused meanwhile. Without an
 /// owner, fall back to the active main window, then the last Host-focused one,
-/// then the first live main window. The bounds are read live, so moving /
-/// resizing / maximizing the main window changes the anchor of the next tool
-/// window opened from it. The display id comes from the window's real monitor
+/// then the first live main window. The outer-frame bounds are read live, so
+/// moving / resizing / maximizing the main window changes the anchor of the
+/// next tool window opened from it, and a tool window's visible frame centre
+/// can be aligned with the parent window's visible frame centre (not just its
+/// client-area centre, which differs by the titlebar/border asymmetry). The
+/// display id comes from the window's real monitor
 /// (`Window::display`), which is reliable even on mixed-DPI setups where the
 /// per-display logical coordinate spaces overlap geometrically.
 fn active_main_window_anchor(
@@ -1474,7 +1477,7 @@ fn active_main_window_anchor(
     if let Some(handle) = owner_handle {
         if let Ok((bounds, display)) = handle.update(app, |_, window, app| {
             (
-                window.bounds(),
+                window.outer_bounds(),
                 window.display(app).map(|display| display.id()),
             )
         }) {
@@ -1486,7 +1489,7 @@ fn active_main_window_anchor(
         let Ok((active, bounds, display)) = handle.update(app, |_, window, app| {
             (
                 window.is_window_active(),
-                window.bounds(),
+                window.outer_bounds(),
                 window.display(app).map(|display| display.id()),
             )
         }) else {

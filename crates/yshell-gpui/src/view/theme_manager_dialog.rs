@@ -2265,11 +2265,12 @@ fn theme_manager_close_button(
             .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         el = el.opacity(0.35).cursor_not_allowed();
     }
@@ -2374,11 +2375,12 @@ fn theme_manager_toolbar_icon_button(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         button = button.opacity(0.45).cursor_not_allowed();
     }
@@ -2790,6 +2792,9 @@ fn theme_manager_input_field(
     // while an inline IME preedit is painted, so composing text is visible.
     let painting_preedit = super::ime_preedit::is_painting();
     if value.is_empty() && !(focused && editable && painting_preedit) {
+        if focused && editable {
+            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+        }
         el = el.child(
             div()
                 .flex_1()
@@ -2804,9 +2809,6 @@ fn theme_manager_input_field(
                 })
                 .child(placeholder),
         );
-        if focused && editable {
-            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
-        }
     } else if focused && editable {
         let row = text_edit::line_with_caret(
             value,
@@ -3977,11 +3979,12 @@ impl ShellView {
                 })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.theme_manager_select_row(index_i32, window, cx);
-                    }),
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                 )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.theme_manager_select_row(index_i32, window, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -4728,11 +4731,12 @@ impl ShellView {
                 .hover(|style| style.border_color(theme.accent))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.theme_manager_pick_color(field_for_click.clone(), window, cx);
-                    }),
-                );
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.theme_manager_pick_color(field_for_click.clone(), window, cx);
+                }));
         }
         chip
     }

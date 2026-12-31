@@ -133,8 +133,8 @@ use std::rc::Rc;
 
 use gpui::{
     anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, ScrollEvent, ScrollHandle, SharedString,
-    Stateful, Window,
+    KeyDownEvent, MouseButton, Rgba, Role, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    Window,
 };
 use yshell_gpui_wire::{ShellProjection, TriStateFieldData};
 
@@ -2093,11 +2093,12 @@ fn folder_button(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         button = button
             .bg(theme.control_bg)
@@ -2149,11 +2150,12 @@ fn folder_toggle_pill(
             .hover(move |style| style.bg(theme.hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         el = el.cursor_not_allowed();
     }
@@ -2229,6 +2231,9 @@ fn folder_input(
     // inline IME preedit is painted, so composing text is visible.
     let painting_preedit = super::ime_preedit::is_painting();
     if value.is_empty() && !(active && painting_preedit) {
+        if active {
+            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+        }
         el = el.child(
             div()
                 .flex_1()
@@ -2238,9 +2243,6 @@ fn folder_input(
                 .text_color(theme.text_muted)
                 .child(placeholder),
         );
-        if active {
-            el = el.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
-        }
     } else if active {
         el = el.child(text_edit::line_with_caret(
             value,
@@ -3248,11 +3250,12 @@ impl ShellView {
                 .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.folder_editor_request_close(window, cx);
-                    }),
-                );
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.folder_editor_request_close(window, cx);
+                }));
         }
 
         div()
@@ -3563,19 +3566,20 @@ impl ShellView {
                     .hover(|style| style.border_color(theme.focus_ring))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.folder_editor.focus = FolderFocus::Row(focus_key.clone());
-                            this.folder_editor_open_theme_picker(
-                                Some((
-                                    ev.position.x.as_f32() - 140.0,
-                                    ev.position.y.as_f32() + 22.0,
-                                )),
-                                window,
-                                cx,
-                            );
-                        }),
-                    );
+                        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                    )
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.folder_editor.focus = FolderFocus::Row(focus_key.clone());
+                        this.folder_editor_open_theme_picker(
+                            Some((
+                                ev.position().x.as_f32() - 140.0,
+                                ev.position().y.as_f32() + 22.0,
+                            )),
+                            window,
+                            cx,
+                        );
+                    }));
             } else {
                 trigger = trigger.opacity(0.5).cursor_not_allowed();
             }
@@ -3670,7 +3674,7 @@ impl ShellView {
                     .child(value_el),
             );
         if focused {
-            row = row.border_1().border_color(theme.focus_ring);
+            row = row.bg(theme.accent.opacity(0.06));
         }
         row
     }

@@ -18,22 +18,20 @@
 //!   and governed by the Host policy. Granting sends the real Host
 //!   `resolve_mcp_consent([accept, false])` call; the dialog stays until the
 //!   Host projection drops `mcp_consent_visible`.
-//! * the status-bar "{agent} controlling — Exit" chip (`mcp_controlling`): a
-//!   22px neutral pill (14px avatar, close glyph, `focus_ring` when focused)
-//!   that is a real button (also a chrome-ring stop so F6 + Enter exits without
-//!   a mouse) and sends the Host `exit_mcp_control` call.
-//! * the static terminal-workspace control indicator: a restrained top accent
-//!   line plus a small top-right badge with the agent avatar/name. It is purely
-//!   visual and pointer-transparent (single pane and split workspace); no
-//!   gradients, no breathing animation and no occluder.
+//! * the static terminal-workspace control indicator: a soft blue-violet
+//!   ambient aura around every edge, plus a solid accent ribbon at the
+//!   top-right carrying `<agent> is controlling the terminal` and a close
+//!   glyph. Clicking the ribbon sends `exit_mcp_control`; F6 + Enter reaches
+//!   the same button through the chrome ring. The rest of the overlay is
+//!   paint-only and pointer-transparent (single pane and split workspace).
 
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, prelude::*, px, AnyElement, Context, Div, FontWeight, IntoElement, MouseButton,
-    ObjectFit, RenderImage, Role, SharedString, Stateful,
+    div, img, prelude::*, px, rgb, AnimationExt, AnyElement, BoxShadow, Context, Div, FontWeight,
+    IntoElement, MouseButton, ObjectFit, RenderImage, Role, SharedString, Stateful,
 };
 
 use crate::assets;
@@ -43,6 +41,13 @@ use super::dialog_style;
 use super::i18n;
 use super::icons;
 use super::settings_style;
+
+/// Fixed AI accent pair for the controlled-terminal aura. Kept independent of
+/// the user's accent preset so AI control always reads as the same blue-violet
+/// light language.
+const AI_GLOW_BLUE: u32 = 0x5b8cff;
+const AI_GLOW_PURPLE: u32 = 0xa66bff;
+const AI_GLOW_SPARKLE: u32 = 0x8b7cff;
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
 use super::theme::Theme;
@@ -262,32 +267,16 @@ pub fn consent_rules(presentation: &McpConsentPresentation<'_>) -> Vec<String> {
     ]
 }
 
-/// Corner-badge label: the agent's name when the Host projects one, otherwise
-/// the generic "AI control" phrase.
+/// Control-ribbon label: the Host-projected agent name followed by "is
+/// controlling the terminal", or the generic "AI is controlling a terminal"
+/// phrase when the Host has no agent name.
 #[must_use]
 pub fn control_badge_label(agent_name: &str) -> String {
     let name = agent_name.trim();
     if name.is_empty() {
-        i18n::t("AI control").to_owned()
+        i18n::t("AI is controlling a terminal").to_owned()
     } else {
-        name.to_owned()
-    }
-}
-
-/// Status-bar label: `{agent} is controlling — Exit`, or the localized generic
-/// fallback when the Host has no agent name.
-#[must_use]
-pub fn status_bar_label(agent_name: &str) -> String {
-    let name = agent_name.trim();
-    if name.is_empty() {
-        format!("{} — {}", i18n::t("AI control"), i18n::t("Exit"))
-    } else {
-        format!(
-            "{} {} — {}",
-            name,
-            i18n::t("is controlling"),
-            i18n::t("Exit")
-        )
+        format!("{name} {}", i18n::t("is controlling the terminal"))
     }
 }
 
@@ -707,82 +696,83 @@ pub fn consent_overlay(
         .child(card)
 }
 
-/// Status-bar chip while AI holds MCP control. The whole chip is a button that
-/// sends the real Host `exit_mcp_control` call; it is also a chrome-ring stop
-/// (`ChromeStop::StatusMcpExit`), so F6 + Enter exits via keyboard. It follows
-/// the §24 status-bar language: a 22px neutral pill (`control_bg` + hairline
-/// border, `focus_ring` when focused) with a 14px agent avatar, the
-/// `{agent} is controlling — Exit` label and a trailing close glyph (no accent
-/// wash or accent border).
-pub fn status_bar_chip(
-    theme: &Theme,
-    focused: bool,
-    agent_name: &str,
-    agent_icon: &str,
-    cx: &mut Context<ShellView>,
-) -> Stateful<Div> {
-    let label = status_bar_label(agent_name);
-    let aria = SharedString::from(i18n::t("End AI control"));
-    let chip = div()
-        .id("status-mcp-controlling")
-        .role(Role::Button)
-        .aria_label(aria.clone())
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .flex_none()
-        .h(px(22.0))
-        .px(px(8.0))
-        .rounded_full()
-        .border_1()
-        .border_color(if focused {
-            theme.focus_ring
-        } else {
-            theme.border
-        })
-        .bg(theme.control_bg)
-        .text_size(px(11.5))
-        .text_color(theme.text_secondary)
-        .cursor_pointer()
-        .hover(|style| {
-            style
-                .bg(theme.control_hover_bg)
-                .text_color(theme.text_primary)
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.dispatch(
-                    ShellAction::HostUiCall {
-                        method: "exit_mcp_control",
-                        args: Vec::new(),
-                    },
-                    window,
-                    cx,
-                );
-            }),
-        )
-        .child(agent_avatar(theme, agent_icon, 14.0))
-        .child(SharedString::from(label))
-        .child(icons::icon("close", 12.0, theme.text_secondary));
-    accessibility::with_tooltip(chip, aria, theme)
+/// Blue-violet ambient light ringing an AI-controlled terminal: wide blue
+/// light spilling in from the top-left and purple from the bottom-right, with
+/// a wider secondary pair so all four sides stay softly lit. No hard border or
+/// solid edge strip is painted.
+pub(crate) fn ambient_frame_glow() -> Vec<BoxShadow> {
+    let blue = rgb(AI_GLOW_BLUE);
+    let purple = rgb(AI_GLOW_PURPLE);
+    vec![
+        BoxShadow::new(px(8.0), px(8.0), blue.opacity(0.44).into())
+            .blur_radius(px(40.0))
+            .inset(),
+        BoxShadow::new(px(-8.0), px(-8.0), purple.opacity(0.44).into())
+            .blur_radius(px(40.0))
+            .inset(),
+        BoxShadow::new(px(2.0), px(2.0), blue.opacity(0.24).into())
+            .blur_radius(px(18.0))
+            .inset(),
+        BoxShadow::new(px(-2.0), px(-2.0), purple.opacity(0.24).into())
+            .blur_radius(px(18.0))
+            .inset(),
+    ]
 }
 
-/// Terminal-workspace AI-control indicator: a static 2px accent line along the
-/// top edge plus a small top-right capsule with the agent avatar and name.
+/// Compact glow for the controlled tab chip.
+pub(crate) fn tab_controlled_glow(theme: &Theme) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.0), px(0.0), theme.accent.opacity(0.30).into())
+            .blur_radius(px(8.0))
+            .inset(),
+    ]
+}
+
+/// Small twinkling AI sparkle for the controlled tab (even when it is in the
+/// background). It replaces the earlier full-width glint sweep, which crossed
+/// the label and read like a loading bar. The two-star glyph gently pulses
+/// between 55% and 100% opacity; with reduce-motion it stays static at 95%.
+/// Pure paint, no listeners; the animation id must be unique per tab.
+pub(crate) fn tab_sparkle(id: SharedString, reduce_motion: bool) -> AnyElement {
+    let icon = icons::icon("sparkle", icons::ICON_SM, rgb(AI_GLOW_SPARKLE));
+    if reduce_motion {
+        return div()
+            .flex_none()
+            .opacity(0.95)
+            .child(icon)
+            .into_any_element();
+    }
+    let animation = gpui::Animation::new(Duration::from_millis(1800))
+        .repeat()
+        .with_max_fps(30.0);
+    div()
+        .flex_none()
+        .opacity(0.55)
+        .child(icon)
+        .with_animation(id, animation, |el, delta| {
+            let phase = (delta * std::f32::consts::PI).sin();
+            el.opacity(0.55 + 0.45 * phase)
+        })
+        .into_any_element()
+}
+
+/// Terminal-workspace AI-control indicator: a soft blue-violet ambient aura
+/// bleeding in from all four edges, plus a solid accent top-right ribbon that
+/// names the agent and is the exit button (`exit_mcp_control`). There is no
+/// hard border or solid edge strip.
 ///
 /// The outer element is a paint-only absolute overlay with no listeners, no
 /// hover style and no occluder: pointer, wheel, IME and keyboard routing stay
 /// exactly as they were. It sits inside the workspace (single pane) or the
 /// split-workspace root, so both layouts get the same restrained indicator and
-/// use distinct ids. No gradient and no animation are attached.
+/// use distinct ids. No animation and no occluder are attached.
 pub fn controlling_indicator(
     theme: &Theme,
     agent_name: &str,
     agent_icon: &str,
     split: bool,
+    exit_focused: bool,
+    cx: &mut Context<ShellView>,
 ) -> AnyElement {
     let id = if split {
         "mcp-control-indicator-split"
@@ -795,39 +785,55 @@ pub fn controlling_indicator(
         "mcp-control-badge-single"
     };
 
-    let frame = div().id(id).absolute().inset_0().size_full().child(
-        div()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .right(px(0.0))
-            .h(px(2.0))
-            .bg(theme.accent)
-            .opacity(0.55),
-    );
+    let frame = div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .size_full()
+        .shadow(ambient_frame_glow());
 
+    let exit_aria = SharedString::from(i18n::t("End AI control"));
     let badge = div()
         .id(badge_id)
-        .role(Role::Status)
-        .aria_label(i18n::t("AI is controlling a terminal"))
+        .role(Role::Button)
+        .aria_label(exit_aria.clone())
         .absolute()
         .top(px(8.0))
         .right(px(8.0))
         .flex()
         .flex_row()
         .items_center()
-        .gap_1()
-        .py(px(2.0))
-        .px_2()
-        .rounded_full()
-        .bg(theme.overlay_bg)
+        .gap_1p5()
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(settings_style::FORM_RADIUS))
         .border_1()
-        .border_color(theme.border)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.text_primary)
+        .border_color(if exit_focused {
+            theme.focus_ring
+        } else {
+            theme.accent.opacity(0.0)
+        })
+        .bg(theme.accent)
+        .text_size(px(11.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.accent_text)
+        .cursor_pointer()
+        .hover(|style| style.bg(theme.accent_hover))
+        .on_click(cx.listener(|this, _ev, window, cx| {
+            cx.stop_propagation();
+            this.dispatch(
+                ShellAction::HostUiCall {
+                    method: "exit_mcp_control",
+                    args: Vec::new(),
+                },
+                window,
+                cx,
+            );
+        }))
         .child(agent_avatar(theme, agent_icon, 16.0))
-        .child(SharedString::from(control_badge_label(agent_name)));
+        .child(SharedString::from(control_badge_label(agent_name)))
+        .child(icons::icon("close", 12.0, theme.accent_text));
+    let badge = accessibility::with_tooltip(badge, exit_aria, theme);
 
     div()
         .absolute()
@@ -955,8 +961,15 @@ mod tests {
             consent_target_detail("ops@example.com:22"),
             "ops@example.com:22"
         );
-        assert_eq!(control_badge_label(""), i18n::t("AI control"));
-        assert_eq!(control_badge_label(" Claude "), "Claude");
+        assert_eq!(
+            control_badge_label(""),
+            i18n::t("AI is controlling a terminal")
+        );
+        let named = control_badge_label(" Claude ");
+        assert_eq!(
+            named,
+            format!("Claude {}", i18n::t("is controlling the terminal"))
+        );
     }
 
     #[test]
@@ -999,18 +1012,6 @@ mod tests {
         );
         assert!(consent_timeout_copy(7, false).contains("7"));
         assert!(consent_reuse_copy(90).contains("90"));
-    }
-
-    #[test]
-    fn status_bar_label_uses_agent_name_or_generic_fallback() {
-        let named = status_bar_label("Claude");
-        assert!(named.contains("Claude"));
-        assert!(named.contains(i18n::t("is controlling")));
-        assert!(named.contains(i18n::t("Exit")));
-        let fallback = status_bar_label("  ");
-        assert!(fallback.contains(i18n::t("AI control")));
-        assert!(fallback.contains(i18n::t("Exit")));
-        assert!(!fallback.contains(i18n::t("is controlling")));
     }
 
     #[test]

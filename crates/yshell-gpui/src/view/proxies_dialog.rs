@@ -2118,11 +2118,12 @@ fn proxies_close_button(
             .hover(move |style| style.bg(theme.hover_bg).text_color(theme.text_primary))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         el = el.opacity(0.35).cursor_not_allowed();
     }
@@ -2203,11 +2204,12 @@ fn proxies_button(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         button = button.opacity(0.5).cursor_not_allowed();
     }
@@ -2325,11 +2327,12 @@ fn proxies_icon_button(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                cx.stop_propagation();
+                on_click(this, window, cx);
+            }));
     } else {
         button = button.opacity(0.5).cursor_not_allowed();
     }
@@ -2503,18 +2506,14 @@ fn proxies_error_line(text: &str, theme: &Theme) -> Div {
 /// Non-layout row focus frame: the 1 px `focus_ring` overlays the shared row
 /// so focusing never shifts its padding or width.
 fn proxies_focus_frame(focused: bool, theme: &Theme, content: impl IntoElement) -> Div {
-    div().relative().w_full().flex_none().child(content).child(
-        div()
-            .absolute()
-            .inset_0()
-            .rounded(px(settings_style::FORM_RADIUS))
-            .border_1()
-            .border_color(if focused {
-                theme.focus_ring
-            } else {
-                theme.focus_ring.alpha(0.0)
-            }),
-    )
+    // The field/trigger draws its own 1px focus ring; use only a soft row wash
+    // here so one item never shows two nested boxes.
+    div()
+        .relative()
+        .w_full()
+        .flex_none()
+        .when(focused, |el| el.bg(theme.accent.opacity(0.06)))
+        .child(content)
 }
 
 fn proxies_scrim(
@@ -3829,11 +3828,12 @@ impl ShellView {
                 })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.proxies_select_row(row_index, window, cx);
-                    }),
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                 )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.proxies_select_row(row_index, window, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -4746,11 +4746,12 @@ impl ShellView {
                 })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.proxies_select_protocol(index_i32, window, cx);
-                    }),
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
                 )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    cx.stop_propagation();
+                    this.proxies_select_protocol(index_i32, window, cx);
+                }))
                 .child(*label);
             chips = chips.child(chip);
         }
@@ -4790,11 +4791,12 @@ impl ShellView {
             .hover(move |style| style.bg(theme.hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.proxies_toggle_dns(window, cx);
-                }),
+                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                cx.stop_propagation();
+                this.proxies_toggle_dns(window, cx);
+            }))
             .child(
                 div()
                     .flex()

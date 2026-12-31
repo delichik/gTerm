@@ -374,6 +374,17 @@ impl AppRuntime {
             .unwrap_or("")
     }
 
+    /// Projection: the Host tab id currently targeted by MCP control, even
+    /// when that tab is not the active tab. Empty when no control is active.
+    #[must_use]
+    pub fn mcp_active_tab_id(&self) -> &str {
+        self.mcp
+            .active
+            .as_ref()
+            .map(|active| active.tab_id.as_str())
+            .unwrap_or("")
+    }
+
     #[must_use]
     pub fn mcp_active_agent_icon(&self) -> &str {
         self.mcp
@@ -796,7 +807,8 @@ impl AppRuntime {
                 ));
                 self.set_status_kind(
                     "mcp-control-granted",
-                    "AI control is active. Exit anytime from the status bar.".to_owned(),
+                    "AI control is active. Exit from the badge at the top of the terminal."
+                        .to_owned(),
                     String::new(),
                     String::new(),
                 );
@@ -965,7 +977,7 @@ impl AppRuntime {
             });
             self.set_status_kind(
                 "mcp-control-granted",
-                "AI control is active. Exit anytime from the status bar.".to_owned(),
+                "AI control is active. Exit from the badge at the top of the terminal.".to_owned(),
                 String::new(),
                 String::new(),
             );
@@ -1004,7 +1016,7 @@ impl AppRuntime {
             });
             self.set_status_kind(
                 "mcp-control-granted",
-                "AI control is active. Exit anytime from the status bar.".to_owned(),
+                "AI control is active. Exit from the badge at the top of the terminal.".to_owned(),
                 String::new(),
                 String::new(),
             );
@@ -1281,7 +1293,8 @@ impl AppRuntime {
                 });
                 self.set_status_kind(
                     "mcp-control-granted",
-                    "AI control is active. Exit anytime from the status bar.".to_owned(),
+                    "AI control is active. Exit from the badge at the top of the terminal."
+                        .to_owned(),
                     String::new(),
                     String::new(),
                 );
@@ -1349,7 +1362,8 @@ impl AppRuntime {
                 });
                 self.set_status_kind(
                     "mcp-control-granted",
-                    "AI control is active. Exit anytime from the status bar.".to_owned(),
+                    "AI control is active. Exit from the badge at the top of the terminal."
+                        .to_owned(),
                     String::new(),
                     String::new(),
                 );
