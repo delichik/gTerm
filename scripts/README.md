@@ -39,7 +39,7 @@ CI/发布流程见 [docs/product/github-actions-release.md](../docs/product/gith
 
 ## `test-ssh/`
 
-给 live SSH/SFTP 冒烟测试与 UI E2E 用的临时 sshd 容器（Debian 13 + OpenSSH，公钥 + 密码双认证，
+给 live SSH/SFTP 冒烟测试用的临时 sshd 容器（Debian 13 + OpenSSH，公钥 + 密码双认证，
 `Subsystem sftp internal-sftp`）。账号与密码覆盖见 [test-ssh/README.md](test-ssh/README.md)。
 
 ```bash
@@ -63,23 +63,6 @@ bash scripts/test-ssh/run.sh down    # 停止并删除容器
 - 测试目标通过 `YSHELL_LIVE_SSH_TARGET` / `YSHELL_LIVE_SFTP_TARGET`
   传给测试（格式 `user@host:port`）。
 
-## `e2e/`
-
-无头 UI E2E（Xvfb + xdotool + ImageMagick）：驱动真实应用对 Docker 容器做 SSH/SFTP 验证，
-主打主机密钥信任与密码弹窗两条流程。结束时打印断言汇总表，失败退出码 1。
-
-```bash
-bash scripts/e2e/run-ui-ssh.sh                       # 全流程（dark/zh-CN）
-bash scripts/e2e/run-ui-ssh.sh --stage pass          # 只跑密码成功路径
-bash scripts/e2e/run-ui-ssh.sh --theme light --lang en-US
-bash scripts/e2e/run-ui-ssh.sh --help                # 参数/环境变量/已知限制
-```
-
-- 依赖：Xvfb、xdotool、ImageMagick；`scripts/test-ssh/run.sh up` 的容器；
-  `cargo xtask build` 产出的 `target/debug/yshell`。
-- 截图输出到 `dist/ui-checks/e2e-<theme>-<lang>-NN-<step>.png`。
-- 细节与 stage 说明见 `docs/product/ui-winui3-verification.md` §3.1。
-
 ## `sync-and-test-remote.ps1`（legacy）
 
 把工作区同步到远程主机并执行测试命令。原 Debian 验证 VM 已退役；如仍有可用的远程
@@ -94,8 +77,6 @@ Linux 主机，可以继续使用：
 
 ## 其它
 
-- `i18n/extract.sh`：从源码提取翻译字符串到 `translations/`。
-- `ui-icons/`：Slint 图标资源生成脚本。
 - `licenses/generate_open_source_licenses.py`：按 target 生成 About 内嵌的
   `crates/yshell-app/assets/open_source_licenses.txt`（YShell / 字体 / 各 crate 全文）。
   例：`python3 scripts/licenses/generate_open_source_licenses.py --target x86_64-pc-windows-gnu`。

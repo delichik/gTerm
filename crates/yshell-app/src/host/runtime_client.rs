@@ -14,7 +14,7 @@ use super::shell_ipc::HostShellClient;
 /// Handle used by WindowManager / bootstrap instead of bare `Rc<RefCell<AppRuntime>>`.
 #[derive(Clone)]
 pub enum AppRuntimeClient {
-    /// In-process (tests / `YSHELL_TEST_INPROCESS_HOST=1`).
+    /// In-process (unit tests / local facade).
     Local(Rc<RefCell<AppRuntime>>),
     /// Out-of-process Host via shell IPC.
     Remote(Arc<HostShellClient>),
@@ -141,5 +141,47 @@ impl AppRuntimeClient {
             Self::Local(runtime) => Some(Rc::clone(runtime)),
             Self::Remote(_) => None,
         }
+    }
+}
+
+/// Out-of-process-only runtime client for `gterm-ui`.
+///
+/// Unlike [`AppRuntimeClient`], this type never references [`AppRuntime`] or
+/// `runtime_dispatch`, allowing LTO to drop the entire backend (`yshell-ssh`,
+/// OpenSSL, `yshell-sftp`, `yshell-local`, `yshell-secret`, etc.) from release
+/// `gterm-ui` binaries.
+#[derive(Clone)]
+pub struct RemoteRuntimeClient(Arc<HostShellClient>);
+
+impl RemoteRuntimeClient {
+    #[must_use]
+    pub fn new(client: Arc<HostShellClient>) -> Self {
+        Self(client)
+    }
+
+    pub fn call_projection(&self, method: &str, args: Value) -> AppResult<Value> {
+        self.call_value(method, args)
+    }
+
+    pub fn call_null(&self, method: &str, args: Value) -> AppResult<()> {
+        let _ = self.0.ui_call(method, args)?;
+        Ok(())
+    }
+
+    pub fn call_bool(&self, method: &str, args: Value) -> AppResult<bool> {
+        let value = self.0.ui_call(method, args)?;
+        Ok(value.as_bool().unwrap_or(false))
+    }
+
+    pub fn call_value(&self, method: &str, args: Value) -> AppResult<Value> {
+        self.0.ui_call(method, args)
+    }
+
+    pub fn projection_for_window(&self, window_id: u64) -> AppResult<Value> {
+        self.call_value("projection_for_window", json!([window_id]))
+    }
+
+    pub fn host_tick(&self) -> AppResult<(bool, u32, bool)> {
+        self.0.host_tick()
     }
 }

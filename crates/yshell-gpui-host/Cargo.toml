@@ -1,0 +1,17 @@
+[package]
+name = "yshell-gpui-host"
+version = "0.1.0"
+description = "Lightweight blocking client for the existing yshell Host Shell IPC, for the GPUI Shell spike"
+edition = "2021"
+rust-version = "1.92"
+publish = false
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+# Wire types only: serde + serde_json and the already-present yshell-terminal
+# color/font primitives. No yshell-app, no Slint, no GPUI, no async runtime.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+yshell-terminal = { path = "../yshell-terminal" }

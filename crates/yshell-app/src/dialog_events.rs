@@ -7,6 +7,7 @@
 use crate::runtime::{AppProjection, AppRuntime};
 
 /// N4：rfd 文件对话框的结果（worker 线程 → mpsc → 定时器 drain）。
+#[allow(dead_code)] // `Saved` is used by the legacy Slint Shell sources (not compiled).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileDialogOutcome {
     /// `pick_file` 返回了一个路径。
@@ -43,6 +44,7 @@ pub(crate) enum DialogKind {
     SessionIcon,
 }
 
+#[allow(dead_code)] // Used by the legacy Slint Shell sources (not compiled).
 pub(crate) fn dialog_kind_name(kind: DialogKind) -> &'static str {
     match kind {
         DialogKind::PrivateKeyImport => "private_key_import",

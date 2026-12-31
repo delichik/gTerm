@@ -361,6 +361,7 @@ mod tests {
             fingerprint: "SHA256:abc".to_owned(),
             public_key: "ssh-ed25519 AAAA work".to_owned(),
             secret_ref: "local://yshell/keys/key-1/material".to_owned(),
+            passphrase_secret_ref: None,
             comment: None,
         }
     }

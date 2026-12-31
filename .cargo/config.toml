@@ -1,3 +1,13 @@
 # Cargo aliases; the build tool lives in xtask/.
 [alias]
 xtask = "run --package xtask --"
+
+[env]
+# Debug builds of `yshell_app::host::runtime_dispatch::dispatch` need a ~4 MiB
+# stack frame (large match over Host UiCalls). libtest threads default to 2 MiB,
+# so tests that call `dispatch` directly (e.g. MCP consent, folder editor)
+# overflow without this. 8 MiB keeps them reliable. This is Cargo-spawned
+# dev/test tooling only: standalone release binaries are unaffected.
+# `force` keeps this value even when a developer/CI shell pre-sets
+# RUST_MIN_STACK (e.g. to a smaller 1-2 MiB stack).
+RUST_MIN_STACK = { value = "8388608", force = true }

@@ -1,10 +1,78 @@
 //! Terminal color primitives.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+use crate::palette::TerminalPalette;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalColor {
     pub red: u8,
     pub green: u8,
     pub blue: u8,
+}
+
+/// Semantic terminal cell color: theme default, 0..=255 ANSI/xterm index, or 24-bit RGB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CellColor {
+    #[default]
+    Default,
+    Indexed {
+        index: u8,
+    },
+    Rgb {
+        red: u8,
+        green: u8,
+        blue: u8,
+    },
+}
+
+impl CellColor {
+    #[must_use]
+    pub const fn indexed(index: u8) -> Self {
+        Self::Indexed { index }
+    }
+
+    #[must_use]
+    pub const fn ansi(index: u8) -> Self {
+        Self::Indexed {
+            index: index & 0x0f,
+        }
+    }
+
+    #[must_use]
+    pub const fn rgb(red: u8, green: u8, blue: u8) -> Self {
+        Self::Rgb { red, green, blue }
+    }
+
+    #[must_use]
+    pub const fn from_terminal_color(color: TerminalColor) -> Self {
+        Self::Rgb {
+            red: color.red,
+            green: color.green,
+            blue: color.blue,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolve_fg(self, palette: TerminalPalette) -> TerminalColor {
+        match self {
+            Self::Default => palette.foreground,
+            Self::Indexed { index } if index < 16 => palette.ansi(index),
+            Self::Indexed { index } => TerminalColor::indexed(index),
+            Self::Rgb { red, green, blue } => TerminalColor::rgb(red, green, blue),
+        }
+    }
+
+    #[must_use]
+    pub const fn resolve_bg(self, palette: TerminalPalette) -> TerminalColor {
+        match self {
+            Self::Default => palette.background,
+            Self::Indexed { index } if index < 16 => palette.ansi(index),
+            Self::Indexed { index } => TerminalColor::indexed(index),
+            Self::Rgb { red, green, blue } => TerminalColor::rgb(red, green, blue),
+        }
+    }
 }
 
 impl TerminalColor {

@@ -1,7 +1,11 @@
 //! N9: input sync — bidirectional group model (no source/target roles),
-//! membership fan-out, pause/stop and the AI/MCP opt-out.
+//! membership fan-out, pause/stop, per-target charset re-encoding and the
+//! AI/MCP opt-out.
+
+use std::sync::{Arc, Mutex};
 
 use tempfile::tempdir;
+use yshell_config::Encoding;
 use yshell_core::SessionState;
 
 use super::*;
@@ -33,6 +37,64 @@ fn join_group(runtime: &mut AppRuntime, tab_id: &str) {
     runtime
         .toggle_tab_receives_key_input(tab_id)
         .expect("join sync group");
+}
+
+/// Minimal recording shell: captures the exact bytes each runtime writes to
+/// its transport, so charset re-encoding can be asserted without the lossy
+/// UTF-8 echo produced by the ordinary test shell.
+#[derive(Debug)]
+struct RecordingShell {
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl yshell_ssh::ShellSession for RecordingShell {
+    fn is_connected(&self) -> bool {
+        true
+    }
+
+    fn poll_output(&mut self) -> yshell_ssh::SshResult<Vec<u8>> {
+        Ok(Vec::new())
+    }
+
+    fn write_input(&mut self, bytes: &[u8]) -> yshell_ssh::SshResult<()> {
+        self.writes
+            .lock()
+            .expect("recording shell writes lock")
+            .push(bytes.to_vec());
+        Ok(())
+    }
+
+    fn resize_pty(&mut self, _size: yshell_ssh::PtySize) -> yshell_ssh::SshResult<()> {
+        Ok(())
+    }
+
+    fn disconnect(&mut self) -> yshell_ssh::SshResult<()> {
+        Ok(())
+    }
+}
+
+fn record_session_writes(runtime: &mut AppRuntime, session_key: &str) -> Arc<Mutex<Vec<Vec<u8>>>> {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    runtime
+        .sessions
+        .get_mut(session_key)
+        .expect("runtime session")
+        .attach_shell_session(Box::new(RecordingShell {
+            writes: writes.clone(),
+        }));
+    writes
+}
+
+fn written_batches(writes: &Arc<Mutex<Vec<Vec<u8>>>>) -> Vec<Vec<u8>> {
+    writes.lock().expect("recording shell writes lock").clone()
+}
+
+fn set_session_encoding(runtime: &mut AppRuntime, session_key: &str, encoding: Encoding) {
+    runtime
+        .sessions
+        .get_mut(session_key)
+        .expect("runtime session")
+        .set_encoding(encoding);
 }
 
 #[test]
@@ -255,7 +317,7 @@ fn ai_input_opts_the_target_session_out_of_sync() {
     let before_other = target_text(&runtime, &sessions[2]);
     // MCP/AI 写入 tab1：tab1 自动退出同步，且这次输入不广播给其它成员。
     runtime
-        .mcp_send_terminal_input(&tabs[1], "ai-command", true)
+        .mcp_send_terminal_input(&tabs[1], "ai-command")
         .expect("ai input");
     let projection = runtime.projection();
     assert!(!runtime.input_sync.is_member(&tabs[1]));
@@ -370,8 +432,427 @@ fn new_tab_does_not_change_input_sync_state() {
 
     let closed = runtime.dismiss_quick_connect();
     assert!(!closed.quick_connect_visible);
-    assert_eq!(closed.tab_count, 2);
+    // Dismissing the layer keeps the new page (and its local shell): still 3 tabs.
+    assert_eq!(closed.tab_count, 3);
     assert!(closed.input_sync_active);
-    assert_eq!(closed.input_sync_target_count, 1);
+    // Focus stays on the new page (local shell, not a sync member): all group
+    // members remain targets.
+    assert_eq!(closed.input_sync_target_count, 2);
     assert_tab_invariants(&runtime);
+}
+
+#[test]
+fn literal_text_is_reencoded_in_each_synced_target_charset() {
+    let (_temp, mut runtime, tabs, sessions) = sync_setup(3);
+    runtime.activate_tab(&tabs[0]).expect("activate source");
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Utf8);
+    set_session_encoding(&mut runtime, &sessions[1], Encoding::Gbk);
+    set_session_encoding(&mut runtime, &sessions[2], Encoding::ShiftJis);
+    let source_writes = record_session_writes(&mut runtime, &sessions[0]);
+    let gbk_writes = record_session_writes(&mut runtime, &sessions[1]);
+    let shift_jis_writes = record_session_writes(&mut runtime, &sessions[2]);
+
+    // UTF-8 source -> GBK target: 中文 = D6 D0 CE C4.
+    runtime
+        .send_active_terminal_input("中文\n")
+        .expect("send to GBK target");
+    // UTF-8 source -> Shift_JIS target: 日本語 = 93 FA 96 7B 8C EA.
+    runtime
+        .send_active_terminal_input("日本語\n")
+        .expect("send to Shift_JIS target");
+
+    assert_eq!(
+        written_batches(&source_writes),
+        vec!["中文\n".as_bytes().to_vec(), "日本語\n".as_bytes().to_vec(),]
+    );
+    let gbk_batches = written_batches(&gbk_writes);
+    assert_eq!(
+        gbk_batches.first().cloned(),
+        Some(vec![0xD6, 0xD0, 0xCE, 0xC4, b'\n'])
+    );
+    let shift_jis_batches = written_batches(&shift_jis_writes);
+    assert_eq!(
+        shift_jis_batches.last().cloned(),
+        Some(vec![0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA, b'\n'])
+    );
+}
+
+#[test]
+fn alt_literal_text_reencodes_characters_and_keeps_raw_esc_prefix_per_target() {
+    let (_temp, mut runtime, tabs, sessions) = sync_setup(2);
+    runtime.activate_tab(&tabs[0]).expect("activate source");
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Utf8);
+    set_session_encoding(&mut runtime, &sessions[1], Encoding::Gbk);
+    let source_writes = record_session_writes(&mut runtime, &sessions[0]);
+    let target_writes = record_session_writes(&mut runtime, &sessions[1]);
+
+    // Alt+printable text is literal text in keys.rs: every character keeps its
+    // raw ESC prefix while the character itself is encoded per target.
+    let alt_text = runtime
+        .send_active_terminal_key("中", false, true, false, false)
+        .expect("alt literal text key");
+    assert!(alt_text.input_sync_notice_kind_text.is_empty());
+
+    let mut expected_source = vec![0x1b];
+    expected_source.extend_from_slice("中".as_bytes());
+    assert_eq!(written_batches(&source_writes), vec![expected_source]);
+    assert_eq!(
+        written_batches(&target_writes),
+        vec![vec![0x1b, 0xD6, 0xD0]]
+    );
+
+    // An unmappable Alt character drops its raw ESC prefix together with the
+    // character for that target (no stray ESC), reports it and keeps the member.
+    let unmappable = runtime
+        .send_active_terminal_key("😀", false, true, false, false)
+        .expect("alt emoji key");
+    assert_eq!(unmappable.status_kind, "terminal-input-unmappable");
+    assert!(
+        unmappable.status_text.contains("GBK"),
+        "{}",
+        unmappable.status_text
+    );
+    assert_eq!(written_batches(&target_writes).len(), 1);
+    assert!(runtime.input_sync.is_member(&tabs[1]));
+
+    runtime
+        .send_active_terminal_key("中", false, true, false, false)
+        .expect("alt GBK text next");
+    assert_eq!(
+        written_batches(&target_writes),
+        vec![vec![0x1b, 0xD6, 0xD0], vec![0x1b, 0xD6, 0xD0]]
+    );
+}
+
+#[test]
+fn gbk_source_text_is_reencoded_as_utf8_for_a_synced_target() {
+    let (_temp, mut runtime, tabs, sessions) = sync_setup(2);
+    runtime.activate_tab(&tabs[0]).expect("activate source");
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Gbk);
+    set_session_encoding(&mut runtime, &sessions[1], Encoding::Utf8);
+    let source_writes = record_session_writes(&mut runtime, &sessions[0]);
+    let target_writes = record_session_writes(&mut runtime, &sessions[1]);
+
+    runtime
+        .send_active_terminal_input("中文\n")
+        .expect("send from GBK source");
+
+    assert_eq!(
+        written_batches(&source_writes),
+        vec![vec![0xD6, 0xD0, 0xCE, 0xC4, b'\n']]
+    );
+    assert_eq!(
+        written_batches(&target_writes),
+        vec!["中文\n".as_bytes().to_vec()]
+    );
+}
+
+#[test]
+fn control_keys_and_escape_sequences_broadcast_raw_bytes_across_encodings() {
+    let (_temp, mut runtime, tabs, sessions) = sync_setup(2);
+    runtime.activate_tab(&tabs[0]).expect("activate source");
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Gbk);
+    set_session_encoding(&mut runtime, &sessions[1], Encoding::Utf8);
+    let source_writes = record_session_writes(&mut runtime, &sessions[0]);
+    let target_writes = record_session_writes(&mut runtime, &sessions[1]);
+
+    let ctrl_c = runtime
+        .send_active_terminal_key("c", true, false, false, false)
+        .expect("ctrl+c");
+    assert_eq!(ctrl_c.input_sync_notice_kind_text, "control-broadcast");
+    assert_eq!(ctrl_c.input_sync_notice_param_text, "Ctrl+C");
+
+    // Clear the control-broadcast notice before checking that the arrow key
+    // (a raw escape sequence) does not raise one.
+    runtime.stop_input_sync_command();
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    let arrow = runtime
+        .send_active_terminal_key("\u{F700}", false, false, false, false)
+        .expect("up arrow");
+    assert!(arrow.input_sync_notice_kind_text.is_empty());
+
+    assert_eq!(
+        written_batches(&source_writes),
+        vec![vec![0x03], vec![0x1b, b'[', b'A']]
+    );
+    assert_eq!(
+        written_batches(&target_writes),
+        vec![vec![0x03], vec![0x1b, b'[', b'A']]
+    );
+}
+
+#[test]
+fn single_byte_non_ascii_text_is_not_a_control_broadcast_notice() {
+    let (_temp, mut runtime, tabs, sessions) = sync_setup(2);
+    runtime.activate_tab(&tabs[0]).expect("activate source");
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Iso8859_1);
+    set_session_encoding(&mut runtime, &sessions[1], Encoding::Utf8);
+    let source_writes = record_session_writes(&mut runtime, &sessions[0]);
+    let target_writes = record_session_writes(&mut runtime, &sessions[1]);
+
+    // Latin-1 'é' is one byte (0xE9) on the wire, but still ordinary literal
+    // text; the old single-byte whitelist misclassified it as a control key.
+    let latin1 = runtime
+        .send_active_terminal_key("é", false, false, false, false)
+        .expect("Latin-1 text key");
+    assert!(latin1.input_sync_notice_kind_text.is_empty());
+
+    // Windows-1252 '€' is 0x80 on the wire; same ordinary-text semantics.
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Windows1252);
+    let windows1252 = runtime
+        .send_active_terminal_key("€", false, false, false, false)
+        .expect("Windows-1252 text key");
+    assert!(windows1252.input_sync_notice_kind_text.is_empty());
+
+    assert_eq!(
+        written_batches(&source_writes),
+        vec![vec![0xE9], vec![0x80]]
+    );
+    assert_eq!(
+        written_batches(&target_writes),
+        vec!["é".as_bytes().to_vec(), "€".as_bytes().to_vec()]
+    );
+}
+
+#[test]
+fn paste_and_bracketed_paste_reencode_inner_text_per_target() {
+    let (_temp, mut runtime, tabs, sessions) = sync_setup(2);
+    runtime.activate_tab(&tabs[0]).expect("activate source");
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Utf8);
+    set_session_encoding(&mut runtime, &sessions[1], Encoding::Gbk);
+    let source_writes = record_session_writes(&mut runtime, &sessions[0]);
+    let target_writes = record_session_writes(&mut runtime, &sessions[1]);
+
+    let pasted = runtime
+        .paste_text_into_terminal("中文")
+        .expect("paste text");
+    assert!(pasted.input_sync_notice_kind_text.is_empty());
+    let bracketed = runtime
+        .paste_text_into_terminal_bracketed("中文")
+        .expect("bracketed paste");
+    assert!(bracketed.input_sync_notice_kind_text.is_empty());
+
+    let source_batches = written_batches(&source_writes);
+    assert_eq!(source_batches.len(), 2);
+    assert_eq!(source_batches[0], "中文".as_bytes().to_vec());
+    let mut expected_source_bracketed = b"\x1b[200~".to_vec();
+    expected_source_bracketed.extend_from_slice("中文".as_bytes());
+    expected_source_bracketed.extend_from_slice(b"\x1b[201~");
+    assert_eq!(source_batches[1], expected_source_bracketed);
+
+    let target_batches = written_batches(&target_writes);
+    assert_eq!(target_batches.len(), 2);
+    assert_eq!(target_batches[0], vec![0xD6, 0xD0, 0xCE, 0xC4]);
+    let mut expected_target_bracketed = b"\x1b[200~".to_vec();
+    expected_target_bracketed.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]);
+    expected_target_bracketed.extend_from_slice(b"\x1b[201~");
+    assert_eq!(target_batches[1], expected_target_bracketed);
+}
+
+#[test]
+fn unmappable_text_is_skipped_per_target_with_a_report_and_no_placeholder_bytes() {
+    let (_temp, mut runtime, tabs, sessions) = sync_setup(3);
+    runtime.activate_tab(&tabs[0]).expect("activate source");
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Utf8);
+    set_session_encoding(&mut runtime, &sessions[1], Encoding::Gbk);
+    set_session_encoding(&mut runtime, &sessions[2], Encoding::Utf8);
+    let source_writes = record_session_writes(&mut runtime, &sessions[0]);
+    let gbk_writes = record_session_writes(&mut runtime, &sessions[1]);
+    let utf8_writes = record_session_writes(&mut runtime, &sessions[2]);
+
+    let projection = runtime
+        .send_active_terminal_input("中😀文")
+        .expect("send with emoji");
+    assert_eq!(projection.status_kind, "terminal-input-unmappable");
+    assert!(
+        projection.status_text.contains("GBK"),
+        "{}",
+        projection.status_text
+    );
+    assert!(
+        projection.status_text.contains("😀"),
+        "{}",
+        projection.status_text
+    );
+    assert!(
+        projection.status_text.contains("not sent"),
+        "{}",
+        projection.status_text
+    );
+    assert_eq!(projection.status_param_2, "1");
+
+    assert_eq!(
+        written_batches(&source_writes),
+        vec!["中😀文".as_bytes().to_vec()]
+    );
+    // GBK target receives only representable characters, in GBK bytes, never
+    // a replacement ('?') or placeholder byte for the skipped emoji.
+    assert_eq!(
+        written_batches(&gbk_writes),
+        vec![vec![0xD6, 0xD0, 0xCE, 0xC4]]
+    );
+    // The UTF-8 target can encode the full original text.
+    assert_eq!(
+        written_batches(&utf8_writes),
+        vec!["中😀文".as_bytes().to_vec()]
+    );
+}
+
+#[test]
+fn target_that_cannot_encode_any_character_gets_no_bytes_but_stays_in_sync() {
+    let (_temp, mut runtime, tabs, sessions) = sync_setup(2);
+    runtime.activate_tab(&tabs[0]).expect("activate source");
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Utf8);
+    set_session_encoding(&mut runtime, &sessions[1], Encoding::Gbk);
+    let source_writes = record_session_writes(&mut runtime, &sessions[0]);
+    let gbk_writes = record_session_writes(&mut runtime, &sessions[1]);
+
+    let projection = runtime
+        .send_active_terminal_input("😀")
+        .expect("send emoji only");
+    assert_eq!(projection.status_kind, "terminal-input-unmappable");
+    assert!(
+        projection.status_text.contains("GBK"),
+        "{}",
+        projection.status_text
+    );
+    assert_eq!(written_batches(&gbk_writes), Vec::<Vec<u8>>::new());
+    assert_eq!(
+        written_batches(&source_writes),
+        vec!["😀".as_bytes().to_vec()]
+    );
+    assert!(runtime.input_sync.is_member(&tabs[1]));
+
+    // Skipping the whole segment does not poison the target's encoder or
+    // remove it from the group: the next representable text arrives normally.
+    runtime
+        .send_active_terminal_input("中文")
+        .expect("send GBK text next");
+    assert_eq!(
+        written_batches(&gbk_writes),
+        vec![vec![0xD6, 0xD0, 0xCE, 0xC4]]
+    );
+    assert!(runtime.input_sync.is_member(&tabs[1]));
+}
+
+#[test]
+fn source_with_no_representable_bytes_still_delivers_original_text_to_target_charset() {
+    let (_temp, mut runtime, tabs, sessions) = sync_setup(2);
+    runtime.activate_tab(&tabs[0]).expect("activate source");
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Gbk);
+    set_session_encoding(&mut runtime, &sessions[1], Encoding::Utf8);
+    let source_writes = record_session_writes(&mut runtime, &sessions[0]);
+    let target_writes = record_session_writes(&mut runtime, &sessions[1]);
+
+    let projection = runtime
+        .send_active_terminal_input("😀")
+        .expect("send emoji from GBK source");
+    assert_eq!(projection.status_kind, "terminal-input-unmappable");
+    assert!(
+        projection.status_text.contains("GBK"),
+        "{}",
+        projection.status_text
+    );
+    assert_eq!(written_batches(&source_writes), Vec::<Vec<u8>>::new());
+    // Target re-encodes the original Unicode text, not the (empty) source bytes.
+    assert_eq!(
+        written_batches(&target_writes),
+        vec!["😀".as_bytes().to_vec()]
+    );
+}
+
+#[test]
+fn source_and_target_omissions_are_combined_into_one_status_message() {
+    let (_temp, mut runtime, tabs, sessions) = sync_setup(2);
+    runtime.activate_tab(&tabs[0]).expect("activate source");
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Gbk);
+    set_session_encoding(&mut runtime, &sessions[1], Encoding::Iso8859_1);
+    let source_writes = record_session_writes(&mut runtime, &sessions[0]);
+    let latin1_writes = record_session_writes(&mut runtime, &sessions[1]);
+
+    let projection = runtime
+        .send_active_terminal_input("中😀")
+        .expect("send partially unmappable text");
+    assert_eq!(projection.status_kind, "terminal-input-unmappable");
+    assert!(
+        projection.status_text.contains("GBK"),
+        "{}",
+        projection.status_text
+    );
+    assert!(
+        projection.status_text.contains("ISO-8859-1"),
+        "{}",
+        projection.status_text
+    );
+    assert_eq!(projection.status_text.matches("😀").count(), 2);
+    assert_eq!(projection.status_param_2, "3");
+    // Source GBK keeps 中 (D6 D0) and skips the emoji; Latin-1 cannot encode
+    // either character and sends nothing at all.
+    assert_eq!(written_batches(&source_writes), vec![vec![0xD6, 0xD0]]);
+    assert_eq!(written_batches(&latin1_writes), Vec::<Vec<u8>>::new());
+    assert!(runtime.input_sync.is_member(&tabs[1]));
+}
+
+#[test]
+fn disconnected_encoding_target_is_dropped_without_receiving_reencoded_text() {
+    let (_temp, mut runtime, tabs, sessions) = sync_setup(3);
+    runtime.activate_tab(&tabs[0]).expect("activate source");
+    for tab in &tabs {
+        join_group(&mut runtime, tab);
+    }
+    set_session_encoding(&mut runtime, &sessions[0], Encoding::Utf8);
+    set_session_encoding(&mut runtime, &sessions[1], Encoding::Gbk);
+    set_session_encoding(&mut runtime, &sessions[2], Encoding::Gbk);
+    let disconnected_writes = record_session_writes(&mut runtime, &sessions[1]);
+    let live_writes = record_session_writes(&mut runtime, &sessions[2]);
+    runtime
+        .sessions
+        .get_mut(&sessions[1])
+        .expect("member session")
+        .set_state(SessionState::Disconnected);
+
+    let projection = runtime
+        .send_active_terminal_input("中文")
+        .expect("send to remaining member");
+
+    assert_eq!(projection.input_sync_notice_kind_text, "member-removed");
+    assert!(!runtime.input_sync.is_member(&tabs[1]));
+    assert!(runtime.input_sync.is_member(&tabs[2]));
+    assert_eq!(written_batches(&disconnected_writes), Vec::<Vec<u8>>::new());
+    assert_eq!(
+        written_batches(&live_writes),
+        vec![vec![0xD6, 0xD0, 0xCE, 0xC4]]
+    );
 }

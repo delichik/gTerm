@@ -12,6 +12,7 @@ pub mod error;
 pub mod fs_entry;
 pub mod real;
 pub mod remote_edit;
+pub mod transfer_gate;
 pub mod transfer_queue;
 pub mod transfer_task;
 pub mod tree;
@@ -21,9 +22,10 @@ pub use error::{SftpError, SftpErrorKind, SftpResult};
 pub use fs_entry::{DirectoryListing, FsEntry, FsEntryKind};
 pub use real::RealSftpBackend;
 pub use remote_edit::{prepare_remote_edit_session, RemoteEditSession};
+pub use transfer_gate::{GateStatus, TransferGate};
 pub use transfer_queue::TransferQueue;
-pub use transfer_task::{TransferDirection, TransferStatus, TransferTask};
+pub use transfer_task::{ProgressUnit, TransferDirection, TransferStatus, TransferTask};
 pub use tree::{
-    BatchOpResult, OverwritePolicy, TransferItemKind, TransferProgress, TreeTransferOptions,
-    TreeTransferReport,
+    BatchOpResult, OverwritePolicy, TransferItemKind, TransferProgress, TreeResumeState, TreeRun,
+    TreeTransferOptions, TreeTransferReport,
 };

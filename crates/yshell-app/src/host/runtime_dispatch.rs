@@ -43,6 +43,15 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
         }
         "cancel_auth_prompt" => Ok(projection_json(&runtime.cancel_auth_prompt())),
         "submit_auth_prompt" => Ok(projection_json(&runtime.submit_auth_prompt())),
+        // Auth prompt "Remember password" checkbox (GPUI auth dialog emits
+        // this with the exact new boolean on click / Enter / Space). Runtime
+        // method existed since N4 but was not reachable over shell IPC.
+        "toggle_auth_prompt_remember_password" => {
+            let checked = arg_bool(&args, 0)?;
+            Ok(projection_json(
+                &runtime.toggle_auth_prompt_remember_password(checked),
+            ))
+        }
         "register_window" => {
             let window_id = arg_u64(&args, 0)?;
             runtime.register_window(window_id);
@@ -237,6 +246,8 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             .map(|p| projection_json(&p))
             .map_err(|e| e.to_string()),
         "dismiss_quick_connect" => Ok(projection_json(&runtime.dismiss_quick_connect())),
+        "close_quick_connect" => Ok(projection_json(&runtime.close_quick_connect())),
+        "open_new_tab" => Ok(projection_json(&runtime.open_new_tab())),
         "duplicate_selected_saved_session" => runtime
             .duplicate_selected_saved_session()
             .map(|p| projection_json(&p))
@@ -277,6 +288,11 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             .open_first_saved_session()
             .map(|p| projection_json(&p))
             .map_err(|e| e.to_string()),
+        // Local terminal tabs use the Host's real local PTY runtime
+        // (`yshell-local` -> default platform shell -> SessionRuntime), never a
+        // Shell-side fake PTY or a bypass of the Host session pipeline. The
+        // GPUI File menu / Ctrl+Shift+T / New Tab welcome button route here.
+        "open_local_terminal" => Ok(projection_json(&runtime.open_local_terminal())),
         "open_proxies_manager" => Ok(projection_json(&runtime.open_proxies_manager())),
         "open_quick_connect" => Ok(projection_json(&runtime.open_quick_connect())),
         "open_selected_saved_session" => runtime
@@ -318,6 +334,181 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             .quick_connect_history_clear()
             .map(|p| projection_json(&p))
             .map_err(|e| e.to_string()),
+        // --- Quick Connect protocol form + connection toolbar -----------------
+        "set_quick_connect_protocol" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.set_quick_connect_protocol(&a0)))
+        }
+        "update_quick_connect_field" => {
+            let a0 = arg_str(&args, 0)?;
+            let a1 = arg_str(&args, 1)?;
+            Ok(projection_json(
+                &runtime.update_quick_connect_field(&a0, &a1),
+            ))
+        }
+        "refresh_quick_connect_serial_ports" => Ok(projection_json(
+            &runtime.refresh_quick_connect_serial_ports(),
+        )),
+        "submit_quick_connect_form" => runtime
+            .submit_quick_connect_form()
+            .map(|p| projection_json(&p))
+            .map_err(|e| e.to_string()),
+        "save_quick_connect_as_session" => {
+            Ok(projection_json(&runtime.save_quick_connect_as_session()))
+        }
+        "save_active_connection_as_session" => Ok(projection_json(
+            &runtime.save_active_connection_as_session(),
+        )),
+        "set_active_connection_encoding" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_active_connection_encoding(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "set_new_page_quick_connect" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_new_page_quick_connect(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "serial_set_dtr" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.serial_set_dtr(a0)))
+        }
+        "serial_set_rts" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.serial_set_rts(a0)))
+        }
+        "serial_send_break" => Ok(projection_json(&runtime.serial_send_break())),
+        "serial_hex_toggle" => Ok(projection_json(&runtime.serial_hex_toggle())),
+        "serial_hex_clear" => Ok(projection_json(&runtime.serial_hex_clear())),
+        "serial_hex_send" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.serial_hex_send(&a0)))
+        }
+        "serial_set_hex_send_newline" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.serial_set_hex_send_newline(&a0)))
+        }
+        // --- Quick Commands (Host-persisted rows + dialog state) -------------
+        "open_quick_command_editor" => Ok(projection_json(&runtime.open_quick_command_editor())),
+        "edit_quick_command" => {
+            let id = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.edit_quick_command(&id)))
+        }
+        "duplicate_quick_command" => {
+            let id = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.duplicate_quick_command(&id)))
+        }
+        "update_quick_command_editor_field" => {
+            let field = arg_str(&args, 0)?;
+            let value = arg_str(&args, 1)?;
+            Ok(projection_json(
+                &runtime.update_quick_command_editor_field(&field, &value),
+            ))
+        }
+        "quick_command_editor_cancel" => {
+            Ok(projection_json(&runtime.quick_command_editor_cancel()))
+        }
+        "save_quick_command" => {
+            let id = arg_str(&args, 0)?;
+            let label = arg_str(&args, 1)?;
+            let command = arg_str(&args, 2)?;
+            Ok(projection_json(
+                &runtime.save_quick_command(&id, &label, &command),
+            ))
+        }
+        "quick_command_request_delete" => {
+            let id = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.quick_command_request_delete(&id)))
+        }
+        "quick_command_cancel_delete" => {
+            Ok(projection_json(&runtime.quick_command_cancel_delete()))
+        }
+        "quick_command_confirm_delete" => {
+            Ok(projection_json(&runtime.quick_command_confirm_delete()))
+        }
+        "move_quick_command" => {
+            let id = arg_str(&args, 0)?;
+            let delta = arg_i32(&args, 1)?;
+            Ok(projection_json(&runtime.move_quick_command(&id, delta)))
+        }
+        "run_quick_command" => {
+            let id = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.run_quick_command(&id)))
+        }
+        // --- Quick Command groups (Host-persisted groups + dialogs) ----------
+        "open_quick_command_editor_in_group" => {
+            let group_id = arg_str(&args, 0)?;
+            Ok(projection_json(
+                &runtime.open_quick_command_editor_in_group(&group_id),
+            ))
+        }
+        "open_quick_command_group_editor" => {
+            Ok(projection_json(&runtime.open_quick_command_group_editor()))
+        }
+        "edit_quick_command_group" => {
+            let id = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.edit_quick_command_group(&id)))
+        }
+        "update_quick_command_group_editor_field" => {
+            let field = arg_str(&args, 0)?;
+            let value = arg_str(&args, 1)?;
+            Ok(projection_json(
+                &runtime.update_quick_command_group_editor_field(&field, &value),
+            ))
+        }
+        "quick_command_group_editor_cancel" => Ok(projection_json(
+            &runtime.quick_command_group_editor_cancel(),
+        )),
+        "save_quick_command_group" => {
+            let id = arg_str(&args, 0)?;
+            let name = arg_str(&args, 1)?;
+            Ok(projection_json(
+                &runtime.save_quick_command_group(&id, &name),
+            ))
+        }
+        "move_quick_command_group" => {
+            let id = arg_str(&args, 0)?;
+            let delta = arg_i32(&args, 1)?;
+            Ok(projection_json(
+                &runtime.move_quick_command_group(&id, delta),
+            ))
+        }
+        "quick_command_group_request_delete" => {
+            let id = arg_str(&args, 0)?;
+            Ok(projection_json(
+                &runtime.quick_command_group_request_delete(&id),
+            ))
+        }
+        "quick_command_group_cancel_delete" => Ok(projection_json(
+            &runtime.quick_command_group_cancel_delete(),
+        )),
+        "quick_command_group_confirm_delete" => Ok(projection_json(
+            &runtime.quick_command_group_confirm_delete(),
+        )),
+        "open_quick_command_move_picker" => {
+            let command_id = arg_str(&args, 0)?;
+            Ok(projection_json(
+                &runtime.open_quick_command_move_picker(&command_id),
+            ))
+        }
+        "quick_command_move_confirm" => {
+            let group_id = arg_str(&args, 0)?;
+            Ok(projection_json(
+                &runtime.quick_command_confirm_move(&group_id),
+            ))
+        }
+        "quick_command_move_cancel" => Ok(projection_json(&runtime.quick_command_move_cancel())),
+        "move_quick_command_to_group" => {
+            let command_id = arg_str(&args, 0)?;
+            let group_id = arg_str(&args, 1)?;
+            Ok(projection_json(
+                &runtime.quick_command_move_to_group(&command_id, &group_id),
+            ))
+        }
         "reconnect_active_session" => runtime
             .reconnect_active_session()
             .map(|p| projection_json(&p))
@@ -428,6 +619,9 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
         "select_session_editor_appearance" => {
             Ok(projection_json(&runtime.select_session_editor_appearance()))
         }
+        "select_session_editor_connection" => {
+            Ok(projection_json(&runtime.select_session_editor_connection()))
+        }
         "select_session_editor_general" => {
             Ok(projection_json(&runtime.select_session_editor_general()))
         }
@@ -482,6 +676,10 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
         "set_editor_auth_method_password" => {
             Ok(projection_json(&runtime.set_editor_auth_method_password()))
         }
+        "set_editor_inherit_connection" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.set_editor_inherit_connection(a0)))
+        }
         "set_editor_proxy_mode_none" => Ok(projection_json(&runtime.set_editor_proxy_mode_none())),
         "set_editor_tunnel_kind_dynamic" => {
             Ok(projection_json(&runtime.set_editor_tunnel_kind_dynamic()))
@@ -513,6 +711,13 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "set_resident_in_tray" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_resident_in_tray(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
         "update_mcp_port" => {
             let a0 = arg_str(&args, 0)?;
             let port = a0
@@ -520,6 +725,33 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map_err(|_| format!("invalid MCP port `{a0}`"))?;
             runtime
                 .set_mcp_port(port)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "update_mcp_control_grant_minutes" => {
+            let a0 = arg_str(&args, 0)?;
+            let minutes = a0
+                .parse::<u32>()
+                .map_err(|_| format!("invalid MCP control grant minutes `{a0}`"))?;
+            runtime
+                .update_mcp_control_grant_minutes(minutes)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "update_mcp_consent_timeout_secs" => {
+            let a0 = arg_str(&args, 0)?;
+            let seconds = a0
+                .parse::<u32>()
+                .map_err(|_| format!("invalid MCP consent timeout seconds `{a0}`"))?;
+            runtime
+                .update_mcp_consent_timeout_secs(seconds)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "set_mcp_consent_timeout_allow" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_mcp_consent_timeout_allow(a0)
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
@@ -598,6 +830,20 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "set_terminal_search_case_sensitive" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_terminal_search_case_sensitive(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "set_terminal_search_whole_word" => {
+            let a0 = arg_bool(&args, 0)?;
+            runtime
+                .set_terminal_search_whole_word(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
         "set_ui_language" => {
             let a0 = arg_str(&args, 0)?;
             runtime
@@ -653,6 +899,31 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "rename_saved_folder" => {
+            let id = arg_str(&args, 0)?;
+            let name = arg_str(&args, 1)?;
+            runtime
+                .rename_saved_folder(&id, &name)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "delete_saved_folder" => {
+            let id = arg_str(&args, 0)?;
+            runtime
+                .delete_saved_folder(&id)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "move_saved_session_to_folder" => {
+            let session_id = arg_str(&args, 0)?;
+            let folder_id = arg_optional_str(&args, 1)?;
+            runtime
+                .move_saved_session_to_folder(&session_id, folder_id.as_deref())
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "expand_all_saved_folders" => Ok(projection_json(&runtime.expand_all_saved_folders())),
+        "collapse_all_saved_folders" => Ok(projection_json(&runtime.collapse_all_saved_folders())),
         "toggle_sftp" => Ok(projection_json(&runtime.toggle_sftp())),
         "toggle_sftp_hidden_files" => Ok(projection_json(&runtime.toggle_sftp_hidden_files())),
         "toggle_tunnels" => Ok(projection_json(&runtime.toggle_tunnels())),
@@ -675,6 +946,175 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
         "update_editor_port" => {
             let a0 = arg_str(&args, 0)?;
             Ok(projection_json(&runtime.update_editor_port(&a0)))
+        }
+        // --- Session editor protocol model (SSH / Telnet / serial) ------------
+        "set_editor_session_type_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_session_type_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_session_type_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            runtime
+                .select_editor_session_type_index(a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "set_editor_encoding_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_encoding_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_encoding_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(&runtime.select_editor_encoding_index(a0)))
+        }
+        "update_editor_telnet_host" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.update_editor_telnet_host(&a0)))
+        }
+        "update_editor_telnet_port" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.update_editor_telnet_port(&a0)))
+        }
+        "set_editor_telnet_local_echo_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_telnet_local_echo_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_telnet_local_echo_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_telnet_local_echo_index(a0),
+            ))
+        }
+        "update_editor_serial_port" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.update_editor_serial_port(&a0)))
+        }
+        "update_editor_serial_baud_rate" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .update_editor_serial_baud_rate(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "update_editor_serial_data_bits" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .update_editor_serial_data_bits(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "set_editor_serial_parity_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_serial_parity_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_serial_parity_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_serial_parity_index(a0),
+            ))
+        }
+        "set_editor_serial_stop_bits_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_serial_stop_bits_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_serial_stop_bits_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_serial_stop_bits_index(a0),
+            ))
+        }
+        "set_editor_serial_flow_control_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_serial_flow_control_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_serial_flow_control_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_serial_flow_control_index(a0),
+            ))
+        }
+        "set_editor_serial_newline_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_serial_newline_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_serial_newline_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_serial_newline_index(a0),
+            ))
+        }
+        "set_editor_serial_hex_send_newline_id" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .set_editor_serial_hex_send_newline_id(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "select_editor_serial_hex_send_newline_index" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.select_editor_serial_hex_send_newline_index(a0),
+            ))
+        }
+        "set_editor_serial_local_echo" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.set_editor_serial_local_echo(a0)))
+        }
+        "set_editor_serial_dtr" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.set_editor_serial_dtr(a0)))
+        }
+        "set_editor_serial_rts" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.set_editor_serial_rts(a0)))
+        }
+        "set_editor_serial_hex_display" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(&runtime.set_editor_serial_hex_display(a0)))
+        }
+        "set_editor_ssh_algorithm_enabled" => {
+            let category = arg_str(&args, 0)?;
+            let name = arg_str(&args, 1)?;
+            let enabled = arg_bool(&args, 2)?;
+            runtime
+                .set_editor_ssh_algorithm_enabled(&category, &name, enabled)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "move_editor_ssh_algorithm_up" => {
+            let category = arg_str(&args, 0)?;
+            let name = arg_str(&args, 1)?;
+            Ok(projection_json(
+                &runtime.move_editor_ssh_algorithm_up(&category, &name),
+            ))
+        }
+        "move_editor_ssh_algorithm_down" => {
+            let category = arg_str(&args, 0)?;
+            let name = arg_str(&args, 1)?;
+            Ok(projection_json(
+                &runtime.move_editor_ssh_algorithm_down(&category, &name),
+            ))
         }
         "update_quick_connect_input" => {
             let a0 = arg_str(&args, 0)?;
@@ -743,6 +1183,12 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 &runtime.update_settings_terminal_auto_copy(a0),
             ))
         }
+        "update_settings_terminal_wide_line_mode" => {
+            let a0 = arg_i32(&args, 0)?;
+            Ok(projection_json(
+                &runtime.update_settings_terminal_wide_line_mode(a0),
+            ))
+        }
         "update_settings_scrollback_lines" => {
             let a0 = arg_str(&args, 0)?;
             Ok(projection_json(
@@ -759,6 +1205,18 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             let a0 = arg_bool(&args, 0)?;
             Ok(projection_json(
                 &runtime.update_settings_sftp_show_hidden(a0),
+            ))
+        }
+        "update_settings_sftp_show_local_directory" => {
+            let a0 = arg_bool(&args, 0)?;
+            Ok(projection_json(
+                &runtime.update_settings_sftp_show_local_directory(a0),
+            ))
+        }
+        "update_settings_sftp_download_directory" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(
+                &runtime.update_settings_sftp_download_directory(&a0),
             ))
         }
         "update_settings_sftp_conflict_action" => {
@@ -786,6 +1244,25 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "set_keymap_binding" => {
+            let a0 = arg_str(&args, 0)?;
+            let a1 = arg_str(&args, 1)?;
+            runtime
+                .set_keymap_binding(&a0, &a1)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "reset_keymap_binding" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .reset_keymap_binding(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "reset_keymap_bindings" => runtime
+            .reset_keymap_bindings()
+            .map(|p| projection_json(&p))
+            .map_err(|e| e.to_string()),
         "open_master_password_dialog" => {
             let a0 = arg_str(&args, 0)?;
             Ok(projection_json(&runtime.open_master_password_dialog(&a0)))
@@ -829,6 +1306,13 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             &runtime.request_close_session_editor_modal(),
         )),
         "close_folder_editor" => Ok(projection_json(&runtime.close_folder_editor())),
+        "set_folder_editor_inherit" => {
+            let section = arg_str(&args, 0)?;
+            let inherit = arg_bool(&args, 1)?;
+            Ok(projection_json(
+                &runtime.set_folder_editor_inherit(&section, inherit),
+            ))
+        }
         "save_folder_editor" => runtime
             .save_folder_editor()
             .map(|p| projection_json(&p))
@@ -851,6 +1335,21 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .resolve_sftp_conflict(&a0)
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
+        }
+        // Host-authoritative MCP consent decision. The GPUI consent dialog and
+        // the legacy Slint confirm window both send [accept, dont_ask_again];
+        // the Host completes the blocked `request_control` worker and projects
+        // `mcp_consent_visible` / `mcp_controlling` only after this call.
+        "resolve_mcp_consent" => {
+            let accept = arg_bool(&args, 0)?;
+            let dont_ask_again = arg_bool(&args, 1).unwrap_or(false);
+            let decision = if accept {
+                crate::runtime::mcp::McpConsentDecision::Accept { dont_ask_again }
+            } else {
+                crate::runtime::mcp::McpConsentDecision::Reject
+            };
+            runtime.resolve_mcp_consent(decision);
+            Ok(projection_json(&runtime.projection()))
         }
         "cancel_sftp_conflict" => Ok(projection_json(&runtime.cancel_sftp_conflict())),
         "close_sftp_properties" => Ok(projection_json(&runtime.close_sftp_properties())),
@@ -890,6 +1389,32 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "open_folder_defaults_editor" => {
+            let a0 = arg_str(&args, 0)?;
+            runtime
+                .open_folder_defaults_editor(&a0)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "open_new_folder_editor" => {
+            let parent_id = arg_optional_str(&args, 0)?;
+            let parent_id = parent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            runtime
+                .open_new_folder_editor(parent_id)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "update_new_folder_editor_name" => {
+            let a0 = arg_str(&args, 0)?;
+            Ok(projection_json(&runtime.update_new_folder_editor_name(&a0)))
+        }
+        "save_new_folder_editor" => runtime
+            .save_new_folder_editor()
+            .map(|p| projection_json(&p))
+            .map_err(|e| e.to_string()),
         "open_private_keys_export_dialog" => {
             Ok(projection_json(&runtime.open_private_keys_export_dialog()))
         }
@@ -976,7 +1501,6 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             let a0 = arg_str(&args, 0)?;
             Ok(projection_json(&runtime.update_session_search(&a0)))
         }
-
         // --- D38 Remote Shell wiring: additive dispatch surface ---------------
         //
         // The out-of-process Shell (`remote_shell.rs`) needs Host methods for
@@ -1051,6 +1575,14 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 .map(|p| projection_json(&p))
                 .map_err(|e| e.to_string())
         }
+        "select_line_in_active_terminal_at" => {
+            let column = arg_u16(&args, 0)?;
+            let row = terminal_absolute_row(runtime, arg_i32(&args, 1)?)?;
+            runtime
+                .select_line_in_active_terminal(column, row)
+                .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
         "scroll_active_terminal_to_line" => {
             let line = arg_i32(&args, 0)?;
             runtime
@@ -1067,6 +1599,70 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             runtime
                 .send_active_terminal_key(&text, ctrl, alt, shift, meta)
                 .map(|p| projection_json(&p))
+                .map_err(|e| e.to_string())
+        }
+        "send_active_terminal_key_fast" => {
+            let text = arg_str(&args, 0)?;
+            let ctrl = arg_bool(&args, 1)?;
+            let alt = arg_bool(&args, 2)?;
+            let shift = arg_bool(&args, 3)?;
+            let meta = arg_bool(&args, 4)?;
+            runtime
+                .send_active_terminal_key_fast(&text, ctrl, alt, shift, meta)
+                .map_err(|e| e.to_string())
+        }
+        "scroll_active_terminal_fast" => {
+            let delta = arg_i32(&args, 0)?;
+            runtime
+                .scroll_active_terminal_fast(delta)
+                .map_err(|e| e.to_string())
+        }
+        "scroll_active_terminal_to_bottom_fast" => runtime
+            .scroll_active_terminal_to_bottom_fast()
+            .map_err(|e| e.to_string()),
+        "scroll_active_terminal_to_line_fast" => {
+            let line = arg_i32(&args, 0)?;
+            runtime
+                .scroll_active_terminal_to_line_fast(line)
+                .map_err(|e| e.to_string())
+        }
+        "scroll_pane_terminal_to_line_fast" => {
+            let window_id = arg_u64(&args, 0)?;
+            let pane_id = arg_u64(&args, 1)?;
+            let line = arg_i32(&args, 2)?;
+            runtime
+                .scroll_pane_terminal_to_line_fast(window_id, pane_id, line)
+                .map_err(|e| e.to_string())
+        }
+        "begin_active_terminal_selection_at_fast" => {
+            let column = u16::try_from(arg_i32(&args, 0)?.max(0)).unwrap_or(u16::MAX);
+            let row = terminal_absolute_row(runtime, arg_i32(&args, 1)?)?;
+            runtime
+                .begin_active_terminal_selection_fast(column, row)
+                .map_err(|e| e.to_string())
+        }
+        "update_active_terminal_selection_at_fast" => {
+            let column = u16::try_from(arg_i32(&args, 0)?.max(0)).unwrap_or(u16::MAX);
+            let row = terminal_absolute_row(runtime, arg_i32(&args, 1)?)?;
+            runtime
+                .update_active_terminal_selection_fast(column, row)
+                .map_err(|e| e.to_string())
+        }
+        "finish_active_terminal_selection_fast" => runtime
+            .finish_active_terminal_selection_fast()
+            .map_err(|e| e.to_string()),
+        "select_word_in_active_terminal_at_fast" => {
+            let column = u16::try_from(arg_i32(&args, 0)?.max(0)).unwrap_or(u16::MAX);
+            let row = terminal_absolute_row(runtime, arg_i32(&args, 1)?)?;
+            runtime
+                .select_word_in_active_terminal_fast(column, row)
+                .map_err(|e| e.to_string())
+        }
+        "select_line_in_active_terminal_at_fast" => {
+            let column = u16::try_from(arg_i32(&args, 0)?.max(0)).unwrap_or(u16::MAX);
+            let row = terminal_absolute_row(runtime, arg_i32(&args, 1)?)?;
+            runtime
+                .select_line_in_active_terminal_fast(column, row)
                 .map_err(|e| e.to_string())
         }
         "start_input_sync_mode" => {
@@ -1488,6 +2084,25 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
             let result = match action.as_str() {
                 "move-left" => runtime.move_panel(panel, yshell_config::PanelSide::Left, None),
                 "move-right" => runtime.move_panel(panel, yshell_config::PanelSide::Right, None),
+                "move-bottom" => runtime.move_panel(panel, yshell_config::PanelSide::Bottom, None),
+                "move-left-top" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::LeftTop)
+                }
+                "move-left-bottom" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::LeftBottom)
+                }
+                "move-bottom-left" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::BottomLeft)
+                }
+                "move-right-top" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::RightTop)
+                }
+                "move-right-bottom" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::RightBottom)
+                }
+                "move-bottom-right" => {
+                    runtime.move_panel_to_slot(panel, yshell_config::DockSlot::BottomRight)
+                }
                 "collapse" => runtime.set_panel_collapsed(panel, true),
                 "expand" => runtime.set_panel_collapsed(panel, false),
                 "collapse-toggle" => runtime.toggle_panel_collapsed(panel),
@@ -1576,6 +2191,18 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
                 Err(error) => Err(error.to_string()),
             }
         }
+        // Stage F（Q7）：按分屏叶（pane id）同步该叶自己会话的 PTY 尺寸；
+        // >2 叶时每个叶子的终端都能跟随自己的内容视口 resize。
+        "sync_window_pane_terminal_size" => {
+            let window_id = arg_u64(&args, 0)?;
+            let pane_id = arg_u64(&args, 1)?;
+            let columns = arg_u16(&args, 2)?;
+            let rows = arg_u16(&args, 3)?;
+            match runtime.sync_window_pane_terminal_size(window_id, pane_id, columns, rows) {
+                Ok(changed) => Ok(Value::Bool(changed)),
+                Err(error) => Err(error.to_string()),
+            }
+        }
         // D38 渲染对齐：该窗口活动会话冻结的终端外观（调色板 + 字体 + 字号）。
         // 与 in-process 的 `window_terminal_appearance` 同一数据源；Shell 用它
         // 同步自己的渲染器（字号变化后由 Shell 重新上报视口/PTY 尺寸）。
@@ -1596,6 +2223,92 @@ pub fn dispatch(runtime: &mut AppRuntime, method: &str, args: Value) -> Result<V
         }
         "connection_overlay_error_text" => {
             Ok(Value::String(runtime.connection_overlay_error_text()))
+        }
+        // --- Plugin UI / settings / session provider -------------------------
+        "plugin_set_enabled" => {
+            let id = arg_str(&args, 0)?;
+            let enabled = arg_bool(&args, 1)?;
+            runtime.plugin_set_enabled(&id, enabled)
+        }
+        "plugin_retry" => {
+            let id = arg_str(&args, 0)?;
+            runtime.plugin_retry(&id)
+        }
+        "plugin_refresh" => runtime.plugin_refresh(),
+        "plugin_install" => {
+            let source = arg_str(&args, 0)?;
+            runtime.plugin_install(&source)
+        }
+        "plugin_uninstall" => {
+            let id = arg_str(&args, 0)?;
+            runtime.plugin_uninstall(&id)
+        }
+        "plugin_setting_update" => {
+            let id = arg_str(&args, 0)?;
+            let key = arg_str(&args, 1)?;
+            let value = match arg_list(&args)?.get(2) {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Bool(flag)) => flag.to_string(),
+                Some(Value::Number(number)) => number.to_string(),
+                _ => return Err("args[2] string required".to_owned()),
+            };
+            runtime.plugin_setting_update(&id, &key, &value)
+        }
+        "plugin_setting_save" => {
+            let id = arg_str(&args, 0)?;
+            runtime.plugin_setting_save(&id)
+        }
+        "plugin_setting_cancel" => {
+            let id = arg_str(&args, 0)?;
+            runtime.plugin_setting_cancel(&id)
+        }
+        "plugin_ui_prompt_submit" => {
+            let prompt_id = arg_str(&args, 0)?;
+            let revision = arg_u64(&args, 1)?;
+            let raw = arg_list(&args)?
+                .get(2)
+                .ok_or_else(|| "args[2] answer_json required".to_owned())?
+                .clone();
+            let answer_json = match raw {
+                Value::String(text) => text,
+                other => other.to_string(),
+            };
+            let window_id = arg_optional_u64(&args, 3)?;
+            runtime.plugin_ui_prompt_submit(&prompt_id, revision, &answer_json, window_id)
+        }
+        "plugin_ui_prompt_cancel" => {
+            let prompt_id = arg_str(&args, 0)?;
+            let revision = arg_u64(&args, 1)?;
+            let window_id = arg_optional_u64(&args, 2)?;
+            runtime.plugin_ui_prompt_cancel(&prompt_id, revision, window_id)
+        }
+        "plugin_ui_asset" => {
+            let asset_id = arg_str(&args, 0)?;
+            let revision = arg_u64(&args, 1)?;
+            runtime.plugin_ui_asset(&asset_id, revision)
+        }
+        "plugin_session_start" => {
+            let plugin_id = arg_str(&args, 0)?;
+            let window_id = arg_u64(&args, 1)?;
+            runtime.plugin_session_start(&plugin_id, window_id)
+        }
+        "plugin_panel_describe" => runtime.plugin_panel_describe(),
+        "plugin_panel_action" => {
+            let plugin_id = arg_str(&args, 0)?;
+            let panel_id = arg_str(&args, 1)?;
+            let action = arg_str(&args, 2)?;
+            let raw = arg_list(&args)?.get(3).cloned().unwrap_or(Value::Null);
+            let payload_json = match raw {
+                Value::Null => String::new(),
+                Value::String(text) => text,
+                other => other.to_string(),
+            };
+            runtime.plugin_panel_action(&plugin_id, &panel_id, &action, &payload_json)
+        }
+        "plugin_panel_open" => {
+            let plugin_id = arg_str(&args, 0)?;
+            let panel_id = arg_str(&args, 1)?;
+            runtime.plugin_panel_open(&plugin_id, &panel_id)
         }
 
         other => super::dialog_dispatch::dispatch(runtime, other, args),
@@ -1643,6 +2356,18 @@ pub(crate) fn arg_bool(args: &Value, index: usize) -> Result<bool, String> {
 pub(crate) fn arg_u16(args: &Value, index: usize) -> Result<u16, String> {
     let value = arg_u64(args, index)?;
     u16::try_from(value).map_err(|_| format!("args[{index}] u16 required"))
+}
+
+/// Optional unsigned integer argument (`null` / missing means "not provided").
+fn arg_optional_u64(args: &Value, index: usize) -> Result<Option<u64>, String> {
+    match arg_list(args)?.get(index) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .or_else(|| value.as_i64().and_then(|number| u64::try_from(number).ok()))
+            .map(Some)
+            .ok_or_else(|| format!("args[{index}] integer required")),
+    }
 }
 
 /// Optional string argument (`null` / missing means "not provided").
@@ -1699,6 +2424,7 @@ fn panel_id_from_str(id: &str) -> Option<yshell_config::PanelId> {
         "tunnels" => Some(yshell_config::PanelId::Tunnels),
         "quick_commands" => Some(yshell_config::PanelId::QuickCommands),
         "transfers" => Some(yshell_config::PanelId::Transfers),
+        "plugins" => Some(yshell_config::PanelId::Plugins),
         _ => None,
     }
 }
@@ -1707,6 +2433,7 @@ fn panel_side_from_str(side: &str) -> Option<yshell_config::PanelSide> {
     match side {
         "left" => Some(yshell_config::PanelSide::Left),
         "right" => Some(yshell_config::PanelSide::Right),
+        "bottom" => Some(yshell_config::PanelSide::Bottom),
         _ => None,
     }
 }
@@ -1745,6 +2472,668 @@ mod tests {
                 )
                 .expect("secondary size dispatch");
                 assert_eq!(secondary, Value::Bool(false));
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    /// `set_resident_in_tray([bool])` persists `[ui] resident_in_tray` on the
+    /// Host, projects it back and leaves MCP untouched.
+    #[test]
+    fn set_resident_in_tray_arm_persists_and_projects_without_touching_mcp() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+                let on = dispatch(&mut runtime, "set_resident_in_tray", json!([true]))
+                    .expect("set_resident_in_tray(true)");
+                assert_eq!(on["settings_resident_in_tray"], Value::Bool(true));
+                // 常驻独立于 MCP：不会启用 MCP，也不改 mcp_enabled 的投影值。
+                assert_eq!(on["settings_mcp_enabled"], Value::Bool(false));
+                assert!(runtime.resident_in_tray());
+                assert!(!runtime.mcp_enabled());
+
+                let off = dispatch(&mut runtime, "set_resident_in_tray", json!([false]))
+                    .expect("set_resident_in_tray(false)");
+                assert_eq!(off["settings_resident_in_tray"], Value::Bool(false));
+                assert!(!runtime.resident_in_tray());
+
+                // 非 bool 参数被拒绝（与其他 bool 开关一致）。
+                assert!(dispatch(&mut runtime, "set_resident_in_tray", json!([])).is_err());
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    /// Saved Sessions drag/drop: `move_saved_session_to_folder([session_id,
+    /// folder_id?])` is Host-authoritative, persists the move and returns the
+    /// updated projection; invalid targets fail without faking success.
+    #[test]
+    fn move_saved_session_to_folder_dispatch_is_host_authoritative() {
+        use yshell_config::{ConfigDocument, ConfigStore, FolderProfile, SessionProfile};
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let store = ConfigStore::new(temp.path());
+                let mut document = ConfigDocument::default();
+                let mut root = FolderProfile::new("saved-sessions", "Saved Sessions");
+                root.sessions
+                    .push(SessionProfile::new("saved-one", "One", "one.example.test"));
+                let mut prod = FolderProfile::new("folder-prod", "Prod");
+                prod.sessions
+                    .push(SessionProfile::new("saved-db", "DB", "db.example.test"));
+                root.folders.push(prod);
+                document.folders.push(root);
+                store.save_all(&document).expect("save config");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+
+                let moved = dispatch(
+                    &mut runtime,
+                    "move_saved_session_to_folder",
+                    json!(["saved-one", "folder-prod"]),
+                )
+                .expect("move dispatch");
+                assert_eq!(moved["status_kind"], "session-moved");
+                let rows = moved["session_tree_rows"].as_array().expect("tree rows");
+                let prod_index = rows
+                    .iter()
+                    .position(|row| row["id"] == "folder-prod")
+                    .expect("prod row");
+                let moved_index = rows
+                    .iter()
+                    .position(|row| row["id"] == "saved-one")
+                    .expect("moved row");
+                assert!(moved_index > prod_index);
+                assert_eq!(rows[moved_index]["depth"], 2);
+                assert!(runtime
+                    .config_document
+                    .find_folder("folder-prod")
+                    .expect("prod")
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == "saved-one"));
+                assert!(runtime
+                    .config_document
+                    .find_folder("saved-sessions")
+                    .expect("root")
+                    .sessions
+                    .iter()
+                    .all(|session| session.id != "saved-one"));
+
+                // `null` means the Saved Sessions root.
+                let back = dispatch(
+                    &mut runtime,
+                    "move_saved_session_to_folder",
+                    json!(["saved-one", null]),
+                )
+                .expect("move back to root");
+                let rows = back["session_tree_rows"].as_array().expect("tree rows");
+                let one = rows
+                    .iter()
+                    .find(|row| row["id"] == "saved-one")
+                    .expect("moved back row");
+                assert_eq!(one["depth"], 1);
+                assert!(runtime
+                    .config_document
+                    .find_folder("saved-sessions")
+                    .expect("root")
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == "saved-one"));
+
+                // The explicit built-in root id targets the same folder.
+                let explicit_root = dispatch(
+                    &mut runtime,
+                    "move_saved_session_to_folder",
+                    json!(["saved-db", "saved-sessions"]),
+                )
+                .expect("explicit root id");
+                let rows = explicit_root["session_tree_rows"]
+                    .as_array()
+                    .expect("tree rows");
+                assert_eq!(
+                    rows.iter()
+                        .find(|row| row["id"] == "saved-db")
+                        .expect("db row")["depth"],
+                    1
+                );
+
+                let missing_folder = dispatch(
+                    &mut runtime,
+                    "move_saved_session_to_folder",
+                    json!(["saved-db", "folder-missing"]),
+                );
+                assert!(
+                    missing_folder.is_err(),
+                    "missing target must be an honest error"
+                );
+                let missing_session = dispatch(
+                    &mut runtime,
+                    "move_saved_session_to_folder",
+                    json!(["saved-missing", "folder-prod"]),
+                );
+                assert!(
+                    missing_session.is_err(),
+                    "missing session must be an honest error"
+                );
+                assert!(runtime
+                    .config_document
+                    .find_folder("folder-prod")
+                    .expect("prod")
+                    .sessions
+                    .is_empty());
+
+                // A fresh runtime reloads the persisted tree.
+                let reloaded = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime reload");
+                let rows = reloaded.projection().session_tree_rows;
+                assert!(rows
+                    .iter()
+                    .any(|row| row.id == "saved-db" && row.depth == 1));
+                assert!(rows
+                    .iter()
+                    .any(|row| row.id == "saved-one" && row.depth == 1));
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    /// B5: the `ui_language` / `set_ui_language` dispatch arms are
+    /// Host-authoritative — they normalize and persist the preference, project
+    /// it as `settings_language_text`, and a reopened runtime reads the
+    /// persisted value back. The Shell keeps no language state of its own.
+    #[test]
+    fn language_dispatch_normalizes_persists_and_reopens() {
+        use yshell_config::ConfigStore;
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+                assert_eq!(
+                    dispatch(&mut runtime, "ui_language", json!([])).expect("ui_language"),
+                    json!("system")
+                );
+                let en = dispatch(&mut runtime, "set_ui_language", json!(["en-US"]))
+                    .expect("set en-US dispatch");
+                assert_eq!(en["settings_language_text"], json!("en-US"));
+                assert_eq!(
+                    dispatch(&mut runtime, "ui_language", json!([])).expect("ui_language"),
+                    json!("en-US")
+                );
+                // Host normalizer aliases: `zh-hans` -> `zh-CN`, unknown -> `system`.
+                let zh = dispatch(&mut runtime, "set_ui_language", json!(["zh-hans"]))
+                    .expect("set zh-hans dispatch");
+                assert_eq!(zh["settings_language_text"], json!("zh-CN"));
+                let stored = ConfigStore::new(temp.path())
+                    .load_or_recover()
+                    .expect("reload config")
+                    .document
+                    .ui
+                    .language;
+                assert_eq!(stored, "zh-CN");
+                let sys = dispatch(&mut runtime, "set_ui_language", json!(["de-DE"]))
+                    .expect("set unknown dispatch");
+                assert_eq!(sys["settings_language_text"], json!("system"));
+
+                // Reopen from the same config directory: persisted `system`.
+                drop(runtime);
+                let mut reopened = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("reopen runtime");
+                assert_eq!(
+                    dispatch(&mut reopened, "ui_language", json!([])).expect("ui_language"),
+                    json!("system")
+                );
+                // A rejected argument (non-string) fails before mutating state.
+                let rejected = dispatch(&mut reopened, "set_ui_language", json!([42]));
+                assert!(rejected.is_err(), "non-string language must be rejected");
+                assert_eq!(
+                    dispatch(&mut reopened, "ui_language", json!([])).expect("ui_language"),
+                    json!("system")
+                );
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    #[test]
+    fn keymap_dispatch_arms_project_and_reset_overrides() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+                let set = dispatch(
+                    &mut runtime,
+                    "set_keymap_binding",
+                    json!(["find.open@app", "ctrl-alt-shift-f"]),
+                )
+                .expect("set_keymap_binding dispatch");
+                assert_eq!(
+                    set["keymap_overrides"]["find.open@app"],
+                    json!("ctrl-alt-shift-f")
+                );
+                // Empty chord is an explicit clear, projected as "".
+                let clear = dispatch(
+                    &mut runtime,
+                    "set_keymap_binding",
+                    json!(["find.open@window", ""]),
+                )
+                .expect("clear binding dispatch");
+                assert_eq!(clear["keymap_overrides"]["find.open@window"], json!(""));
+
+                let reset_one = dispatch(
+                    &mut runtime,
+                    "reset_keymap_binding",
+                    json!(["find.open@app"]),
+                )
+                .expect("reset_keymap_binding dispatch");
+                assert!(reset_one["keymap_overrides"].get("find.open@app").is_none());
+                assert_eq!(
+                    reset_one["keymap_overrides"]["find.open@window"],
+                    json!(""),
+                    "one reset keeps other overrides"
+                );
+
+                let reset_all = dispatch(&mut runtime, "reset_keymap_bindings", json!([]))
+                    .expect("reset_keymap_bindings dispatch");
+                assert_eq!(reset_all["keymap_overrides"], json!({}));
+                assert!(runtime.config_document.ui.keymap.is_empty());
+
+                // Strict argument shapes: invalid id/chord or missing args are
+                // honest errors and never mutate the stored map.
+                assert!(dispatch(
+                    &mut runtime,
+                    "set_keymap_binding",
+                    json!(["bad id", "ctrl-f"])
+                )
+                .is_err());
+                assert!(dispatch(
+                    &mut runtime,
+                    "set_keymap_binding",
+                    json!(["find.open@app", "ctrl shift f"])
+                )
+                .is_err());
+                assert!(dispatch(&mut runtime, "set_keymap_binding", json!(["only-id"])).is_err());
+                assert!(dispatch(&mut runtime, "reset_keymap_binding", json!([7])).is_err());
+                assert!(runtime.config_document.ui.keymap.is_empty());
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    /// Stage E / E6: Quick Command group methods are Host-authoritative through
+    /// the real ui_call table (exact arg shapes), persist to config.toml and
+    /// report honest status kinds.
+    #[test]
+    fn quick_command_group_dispatch_arms_are_host_authoritative() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+
+                let opened = dispatch(&mut runtime, "open_quick_command_group_editor", json!([]))
+                    .expect("open group editor");
+                assert_eq!(opened["quick_command_group_editor_visible"], json!(true));
+                let typed = dispatch(
+                    &mut runtime,
+                    "update_quick_command_group_editor_field",
+                    json!(["name", "Docker"]),
+                )
+                .expect("update group editor");
+                assert_eq!(
+                    typed["quick_command_group_editor_name_text"],
+                    json!("Docker")
+                );
+                let saved = dispatch(
+                    &mut runtime,
+                    "save_quick_command_group",
+                    json!(["", "Docker"]),
+                )
+                .expect("save group");
+                assert_eq!(saved["status_kind"], json!("quick-command-group-saved"));
+                assert_eq!(saved["quick_command_group_count"], json!(1));
+                let gid = saved["quick_command_groups"][0]["id"]
+                    .as_str()
+                    .expect("group id")
+                    .to_owned();
+                assert!(gid.starts_with("quick-command-group-"));
+
+                // Add a command seeded into the group, then move it out/in via
+                // the picker + direct Host move.
+                let opened = dispatch(
+                    &mut runtime,
+                    "open_quick_command_editor_in_group",
+                    json!([gid]),
+                )
+                .expect("open editor in group");
+                assert_eq!(opened["quick_command_editor_visible"], json!(true));
+                let saved = dispatch(
+                    &mut runtime,
+                    "save_quick_command",
+                    json!(["", "List containers", "docker ps -a"]),
+                )
+                .expect("save grouped command");
+                assert_eq!(saved["quick_command_rows"][0]["group_id"], json!(gid));
+                let row_id = saved["quick_command_rows"][0]["id"]
+                    .as_str()
+                    .expect("row id")
+                    .to_owned();
+
+                let picker = dispatch(
+                    &mut runtime,
+                    "open_quick_command_move_picker",
+                    json!([row_id]),
+                )
+                .expect("open move picker");
+                assert_eq!(picker["quick_command_move_visible"], json!(true));
+                assert_eq!(
+                    picker["quick_command_move_label_text"],
+                    json!("List containers")
+                );
+                let moved = dispatch(&mut runtime, "quick_command_move_confirm", json!([""]))
+                    .expect("move to ungrouped");
+                assert_eq!(
+                    moved["status_kind"],
+                    json!("quick-command-moved-to-ungrouped")
+                );
+                assert_eq!(moved["quick_command_rows"][0]["group_id"], json!(""));
+                let moved = dispatch(
+                    &mut runtime,
+                    "move_quick_command_to_group",
+                    json!([row_id, gid]),
+                )
+                .expect("move to group");
+                assert_eq!(moved["status_kind"], json!("quick-command-moved-to-group"));
+                assert_eq!(moved["status_param_2"], json!("Docker"));
+                assert_eq!(moved["quick_command_rows"][0]["group_id"], json!(gid));
+
+                // Rename + reorder through the dispatch table.
+                let edited = dispatch(&mut runtime, "edit_quick_command_group", json!([gid]))
+                    .expect("edit group");
+                assert_eq!(
+                    edited["quick_command_group_editor_name_text"],
+                    json!("Docker")
+                );
+                let renamed = dispatch(
+                    &mut runtime,
+                    "save_quick_command_group",
+                    json!([gid, "Containers"]),
+                )
+                .expect("rename group");
+                assert_eq!(renamed["status_kind"], json!("quick-command-group-updated"));
+                assert_eq!(
+                    renamed["quick_command_groups"][0]["name"],
+                    json!("Containers")
+                );
+                let reordered = dispatch(&mut runtime, "move_quick_command_group", json!([gid, 1]))
+                    .expect("reorder group (clamped)");
+                assert_eq!(
+                    reordered["quick_command_groups"][0]["name"],
+                    json!("Containers")
+                );
+
+                // Group delete keeps the command, moves it to Ungrouped.
+                let requested = dispatch(
+                    &mut runtime,
+                    "quick_command_group_request_delete",
+                    json!([gid]),
+                )
+                .expect("request group delete");
+                assert_eq!(requested["quick_command_group_delete_visible"], json!(true));
+                assert_eq!(
+                    requested["quick_command_group_delete_command_count"],
+                    json!(1)
+                );
+                let canceled =
+                    dispatch(&mut runtime, "quick_command_group_cancel_delete", json!([]))
+                        .expect("cancel group delete");
+                assert_eq!(canceled["quick_command_group_delete_visible"], json!(false));
+                let _ = dispatch(
+                    &mut runtime,
+                    "quick_command_group_request_delete",
+                    json!([gid]),
+                )
+                .expect("request group delete again");
+                let deleted = dispatch(
+                    &mut runtime,
+                    "quick_command_group_confirm_delete",
+                    json!([]),
+                )
+                .expect("confirm group delete");
+                assert_eq!(deleted["status_kind"], json!("quick-command-group-deleted"));
+                assert_eq!(deleted["quick_command_group_count"], json!(0));
+                assert_eq!(deleted["quick_command_count"], json!(1));
+                assert_eq!(deleted["quick_command_rows"][0]["group_id"], json!(""));
+
+                // Persisted on disk with the real TOML shape.
+                let raw =
+                    std::fs::read_to_string(temp.path().join("config.toml")).expect("config.toml");
+                assert!(raw.contains("[[quick_commands]]"), "{raw}");
+                assert!(raw.contains("docker ps -a"), "{raw}");
+                assert!(!raw.contains("[[quick_command_groups]]"), "{raw}");
+                // Unknown ids are honest.
+                let missing = dispatch(
+                    &mut runtime,
+                    "edit_quick_command_group",
+                    json!(["quick-command-group-missing"]),
+                )
+                .expect("missing group dispatch");
+                assert_eq!(missing["status_kind"], json!("quick-command-group-missing"));
+                // Wrong argument types fail before mutating state.
+                assert!(
+                    dispatch(&mut runtime, "save_quick_command_group", json!([42, "Bad"])).is_err()
+                );
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    /// Stage E / E6: the GPUI File > New Local Terminal / Ctrl+Shift+T path calls
+    /// this Host method. It must open a real local PTY tab through the same
+    /// session pipeline as SSH tabs (no Shell-side fake PTY): a local shell is
+    /// spawned, a real session runtime is attached and the projection reports a
+    /// connected terminal with live terminal frames.
+    #[test]
+    fn open_local_terminal_dispatch_spawns_a_real_local_shell_tab() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+                runtime.register_window(0);
+                let projection = dispatch(&mut runtime, "open_local_terminal", json!([]))
+                    .expect("open_local_terminal dispatch");
+                assert_eq!(
+                    projection["tab_count"],
+                    json!(1),
+                    "local terminal must open exactly one tab: {}",
+                    projection["status_text"]
+                );
+                assert_eq!(projection["has_active_session"], json!(true));
+                assert_eq!(projection["tabs"][0]["connected"], json!(true));
+                assert_eq!(projection["status_kind"], json!("session-connected"));
+                assert_ne!(
+                    projection["status_kind"],
+                    json!("local-terminal-start-failed")
+                );
+                let target = projection["status_connection_target_text"]
+                    .as_str()
+                    .expect("target text");
+                assert!(!target.is_empty(), "local shell name must be projected");
+                assert_ne!(projection["tabs"][0]["title"], json!("New Tab"));
+                assert!(projection["active_tab_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("tab-")));
+                assert!(
+                    runtime.sessions.values().any(|session| session.is_local()),
+                    "the new tab must be backed by a real local SessionRuntime"
+                );
+                // The Host reports live terminal projection for the local tab:
+                // a connected terminal body exists (first prompt / welcome).
+                assert_eq!(projection["terminal_title_has_session"], json!(true));
+                assert_eq!(projection["active_tab_mode_text"], json!("terminal"));
+                // Dropping the runtime releases the local shell; tabs disappear
+                // from a fresh runtime on the same config dir.
+                drop(runtime);
+                let reopened = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("reopened runtime");
+                let reopened_projection = reopened.projection();
+                assert_eq!(reopened_projection.tab_count, 0);
+                assert!(reopened.sessions.is_empty());
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    /// Serial advanced UiCall arms exist and behave honestly without a live
+    /// serial session: the newline selector validates its argument, nothing is
+    /// sent, and the serial advanced projection stays hidden.
+    #[test]
+    fn serial_advanced_arms_validate_arguments_and_stay_hidden_without_serial() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+                let projection =
+                    dispatch(&mut runtime, "serial_set_hex_send_newline", json!(["lf"]))
+                        .expect("newline dispatch without serial");
+                assert_eq!(projection["serial_advanced_visible"], json!(false));
+                assert_eq!(projection["serial_hex_send_newline_id"], json!("cr"));
+                assert!(dispatch(&mut runtime, "serial_set_hex_send_newline", json!([])).is_err());
+                assert!(dispatch(&mut runtime, "serial_set_hex_send_newline", json!([1])).is_err());
+
+                for (method, args) in [
+                    ("serial_hex_toggle", json!([])),
+                    ("serial_hex_clear", json!([])),
+                    ("serial_hex_send", json!(["48 65"])),
+                    ("serial_hex_send", json!(["zz"])),
+                    ("serial_set_dtr", json!([false])),
+                    ("serial_set_rts", json!([true])),
+                    ("serial_send_break", json!([])),
+                ] {
+                    let projection = dispatch(&mut runtime, method, args)
+                        .expect("serial advanced arm without serial");
+                    assert_eq!(projection["serial_advanced_visible"], json!(false));
+                    assert_eq!(projection["serial_hex_text"], json!(""));
+                    assert_eq!(projection["serial_advanced_error_text"], json!(""));
+                }
+                // Bool arms still require a JSON bool, not a string placeholder.
+                assert!(dispatch(&mut runtime, "serial_set_dtr", json!(["true"])).is_err());
+                assert!(dispatch(&mut runtime, "serial_hex_send", json!([])).is_err());
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    /// MCP same-conversation grant + consent timeout settings: decimal text /
+    /// bool arguments are parsed, persisted on the Host and returned in both
+    /// the active MCP fields and the Settings mirrors.
+    #[test]
+    fn mcp_grant_and_consent_timeout_arms_persist_and_project() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let temp = TempDir::new().expect("tempdir");
+                let mut runtime = AppRuntime::new_with_keychain(temp.path().to_path_buf(), None)
+                    .expect("runtime");
+                let baseline =
+                    dispatch(&mut runtime, "projection", json!([])).expect("baseline projection");
+                assert_eq!(baseline["mcp_control_grant_minutes"], json!(60));
+                assert_eq!(baseline["mcp_consent_timeout_secs"], json!(60));
+                assert_eq!(baseline["mcp_consent_timeout_allow"], json!(false));
+                assert_eq!(baseline["mcp_controlling"], json!(false));
+                assert_eq!(baseline["mcp_consent_visible"], json!(false));
+                assert_eq!(baseline["mcp_controlling_agent_name"], json!(""));
+                assert_eq!(baseline["mcp_controlling_agent_icon"], json!(""));
+                assert_eq!(baseline["mcp_consent_agent_name"], json!(""));
+                assert_eq!(baseline["mcp_consent_agent_icon"], json!(""));
+                assert_eq!(baseline["mcp_consent_target_title"], json!(""));
+                assert_eq!(baseline["mcp_consent_target_detail"], json!(""));
+                assert_eq!(baseline["mcp_consent_kind"], json!(""));
+                assert_eq!(
+                    baseline["settings_mcp_control_grant_minutes_text"],
+                    json!("60")
+                );
+                assert_eq!(
+                    baseline["settings_mcp_consent_timeout_secs_text"],
+                    json!("60")
+                );
+                assert_eq!(baseline["settings_mcp_consent_timeout_allow"], json!(false));
+
+                let granted = dispatch(
+                    &mut runtime,
+                    "update_mcp_control_grant_minutes",
+                    json!(["15"]),
+                )
+                .expect("update_mcp_control_grant_minutes");
+                assert_eq!(granted["mcp_control_grant_minutes"], json!(15));
+                assert_eq!(
+                    granted["settings_mcp_control_grant_minutes_text"],
+                    json!("15")
+                );
+                assert_eq!(runtime.config_document.ui.mcp_control_grant_minutes, 15);
+
+                let timeout = dispatch(
+                    &mut runtime,
+                    "update_mcp_consent_timeout_secs",
+                    json!(["30"]),
+                )
+                .expect("update_mcp_consent_timeout_secs");
+                assert_eq!(timeout["mcp_consent_timeout_secs"], json!(30));
+                assert_eq!(
+                    timeout["settings_mcp_consent_timeout_secs_text"],
+                    json!("30")
+                );
+                assert_eq!(runtime.config_document.ui.mcp_consent_timeout_secs, 30);
+
+                let allow = dispatch(&mut runtime, "set_mcp_consent_timeout_allow", json!([true]))
+                    .expect("set_mcp_consent_timeout_allow");
+                assert_eq!(allow["mcp_consent_timeout_allow"], json!(true));
+                assert_eq!(allow["settings_mcp_consent_timeout_allow"], json!(true));
+                assert!(runtime.config_document.ui.mcp_consent_timeout_allow);
+
+                // Non-decimal text / non-bool arguments are rejected.
+                assert!(dispatch(
+                    &mut runtime,
+                    "update_mcp_control_grant_minutes",
+                    json!(["abc"])
+                )
+                .is_err());
+                assert!(
+                    dispatch(&mut runtime, "update_mcp_control_grant_minutes", json!([])).is_err()
+                );
+                assert!(dispatch(
+                    &mut runtime,
+                    "update_mcp_consent_timeout_secs",
+                    json!(["-1"])
+                )
+                .is_err());
+                assert!(dispatch(
+                    &mut runtime,
+                    "set_mcp_consent_timeout_allow",
+                    json!(["true"])
+                )
+                .is_err());
             })
             .expect("spawn test thread")
             .join()

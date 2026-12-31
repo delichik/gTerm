@@ -1,20 +1,13 @@
 name: Build artifacts
 
-# Reusable workflow: build the portable archives and installers for every
-# supported platform, upload them as separate Actions artifacts, and aggregate
-# SHA256SUMS.txt. Called by ci.yml (packaging smoke test), release.yml
-# (publish) and dev-build.yml (dev draft).
+# Reusable workflow: build the portable archives and installers for the
+# selected platforms, upload them as separate Actions artifacts, and aggregate
+# SHA256SUMS.txt. Called by release.yml (main tag release) and dev-build.yml
+# (manual dev / dev/** draft build).
 
 on:
   workflow_call:
     inputs:
-      version:
-        description: >-
-          Version label used in artifact names. Leave empty to use the tag
-          name, YSHELL_RELEASE_VERSION or a dev label derived from the commit.
-        required: false
-        type: string
-        default: ""
       retention-days:
         description: How long the uploaded artifacts are kept.
         required: false
@@ -22,12 +15,25 @@ on:
         default: 90
       platforms:
         description: >-
-          JSON array of platform ids to build. Feature branches under
-          `dev/<system>/...` pass a single platform here so packaging only
-          builds that system; `dev` and releases keep the full matrix.
+          JSON array of platform ids to build (`windows-x86_64`,
+          `windows-aarch64`, `macos-x86_64`, `macos-aarch64`,
+          `linux-x86_64`, `linux-aarch64`). Dev builds pass the selected
+          OS/architecture subset; `dev` auto and releases use the full matrix.
         required: false
         type: string
-        default: '["windows-x86_64","macos-x86_64","macos-aarch64","linux-x86_64"]'
+        default: '["windows-x86_64","windows-aarch64","macos-x86_64","macos-aarch64","linux-x86_64","linux-aarch64"]'
+      save-cache:
+        description: Whether to save updated rust-cache entries after building.
+        required: false
+        type: boolean
+        default: true
+      fast-dev-profile:
+        description: >-
+          Override release profile to thin LTO and 16 codegen units for faster
+          dev builds (leaves fat LTO enabled for official releases).
+        required: false
+        type: boolean
+        default: false
     secrets:
       MACOS_CERT_P12_BASE64:
         required: false
@@ -65,9 +71,11 @@ jobs:
           set -euo pipefail
           ALL='[
             {"os":"windows-latest","target":"x86_64-pc-windows-msvc","platform":"windows-x86_64","formats":"portable,msi"},
+            {"os":"windows-11-arm","target":"aarch64-pc-windows-msvc","platform":"windows-aarch64","formats":"portable,msi"},
             {"os":"macos-latest","target":"x86_64-apple-darwin","platform":"macos-x86_64","formats":"portable,dmg"},
             {"os":"macos-latest","target":"aarch64-apple-darwin","platform":"macos-aarch64","formats":"portable,dmg"},
-            {"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","platform":"linux-x86_64","formats":"portable,deb,rpm"}
+            {"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","platform":"linux-x86_64","formats":"portable,deb,rpm"},
+            {"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","platform":"linux-aarch64","formats":"portable,deb,rpm"}
           ]'
           echo "requested platforms: $PLATFORMS"
           include=$(printf '%s' "$ALL" | jq -c --argjson wanted "$PLATFORMS" \
@@ -88,13 +96,53 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Configure dev release profile
+        if: inputs.fast-dev-profile
+        shell: bash
+        run: |
+          echo "CARGO_PROFILE_RELEASE_LTO=thin" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+
       - name: Set up build environment
         uses: ./.github/actions/setup-build-env
         with:
           targets: ${{ matrix.target }}
           cache-key: package-${{ matrix.platform }}
+          cache-save-if: ${{ inputs.save-cache }}
           # rpmbuild for the rpm package; deb uses cargo-deb below.
           extra-linux-packages: ${{ runner.os == 'Linux' && 'rpm' || '' }}
+
+      # windows-latest images ship WiX v3; the ARM64 Windows image does not.
+      # The official v3.14.1 binaries are managed/x86 and run on ARM64 Windows
+      # through emulation. Install only when no existing WiX v3 is found.
+      - name: Ensure WiX Toolset v3 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Get-Command candle.exe -ErrorAction SilentlyContinue) {
+            Write-Host "WiX v3 already on PATH: $((Get-Command candle.exe).Source)"
+            exit 0
+          }
+          $installed = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) |
+            Where-Object { $_ } |
+            ForEach-Object { Join-Path $_ 'WiX Toolset v3.14\bin\candle.exe' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+          if ($installed) {
+            Write-Host "WiX v3 already installed: $installed"
+            exit 0
+          }
+          $zip = Join-Path $env:RUNNER_TEMP 'wix314-binaries.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'wix314'
+          Invoke-WebRequest -Uri 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') {
+            throw "WiX v3.14.1 archive hash mismatch: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+          Write-Host "WiX v3.14.1 installed to $dest"
 
       - name: Install cargo-deb
         if: runner.os == 'Linux'
@@ -140,7 +188,6 @@ jobs:
       - name: Build portable archive and installers
         id: dist
         env:
-          YSHELL_RELEASE_VERSION: ${{ inputs.version }}
           YSHELL_MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           YSHELL_MACOS_API_KEY_ID: ${{ secrets.MACOS_API_KEY_ID }}
           YSHELL_MACOS_API_ISSUER_ID: ${{ secrets.MACOS_API_ISSUER_ID }}

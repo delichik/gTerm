@@ -41,7 +41,9 @@ impl AppRuntime {
                 new_folder,
             )
             .map_err(AppError::from_error)?;
+        let previous_inherit_connection = self.editor.inherit_connection;
         self.editor.target_folder_id = new_folder_id;
+        self.editor_on_target_folder_changed(previous_inherit_connection);
         self.new_folder_name.clear();
         self.set_status_kind(
             "session-folder-created",
@@ -84,6 +86,47 @@ impl AppRuntime {
         Ok(self.projection())
     }
 
+    pub fn create_saved_folder_in_parent(
+        &mut self,
+        parent_folder_id: Option<&str>,
+        name: &str,
+    ) -> AppResult<AppProjection> {
+        let parent_id = parent_folder_id.map(str::trim).filter(|id| !id.is_empty());
+        let Some(parent_id) = parent_id else {
+            return self.create_root_saved_folder(name);
+        };
+        let folder_name = name.trim().to_owned();
+        if folder_name.is_empty() {
+            return Err(AppError::new("new folder name must not be empty"));
+        }
+        if folder_name.contains('/') || folder_name.contains('\0') {
+            return Err(AppError::new(
+                "new folder name must not contain `/` or null characters",
+            ));
+        }
+        let parent_label = self
+            .target_saved_sessions_folder_mut(parent_id)?
+            .name
+            .clone();
+        let new_folder_id = self.next_folder_id(&folder_name);
+        self.config_store
+            .session_tree()
+            .create_folder(
+                &mut self.config_document.folders,
+                Some(parent_id),
+                FolderProfile::new(new_folder_id, folder_name.clone()),
+            )
+            .map_err(AppError::from_error)?;
+        self.collapsed_saved_folders.remove(parent_id);
+        self.set_status_kind(
+            "session-folder-created",
+            format!("Created folder `{folder_name}` under `{parent_label}`."),
+            folder_name,
+            parent_label,
+        );
+        Ok(self.projection())
+    }
+
     /// D12：在指定文件夹下打开"新建会话"编辑器（文件夹右键菜单 New Session Here）。
     pub fn start_new_saved_session_editor_in_folder(
         &mut self,
@@ -96,7 +139,9 @@ impl AppRuntime {
         }
         // 复用编辑器初始化，再改目标文件夹并重建主题基线；投影与 dirty 基线必须在这之后取。
         let _ = self.start_new_saved_session_editor();
+        let previous_inherit_connection = self.editor.inherit_connection;
         self.editor.target_folder_id = folder_id.to_owned();
+        self.editor_on_target_folder_changed(previous_inherit_connection);
         self.editor_set_theme_baseline(None);
         self.editor_baseline = Some(self.editor.clone());
         self.set_status_kind(
@@ -209,7 +254,7 @@ impl AppRuntime {
         self.set_status_kind(
             "session-saved",
             format!(
-                "Saved active runtime session as profile `{profile_id}`. Session tree now contains {saved_count} saved session(s)."
+                "Saved active runtime session as `{profile_id}`. Config now has {saved_count} saved session(s)."
             ),
             profile_id,
             saved_count,
@@ -220,13 +265,23 @@ impl AppRuntime {
     pub fn open_saved_session(&mut self, profile_id: &str) -> AppResult<AppProjection> {
         let profile = self
             .config_document
-            .find_session(profile_id)
-            .cloned()
+            .resolve_session(profile_id)
+            .map(|resolved| resolved.session)
             .ok_or_else(|| AppError::new(format!("saved session `{profile_id}` was not found")))?;
-        let runtime = SessionRuntime::from_profile(&profile, self.allocate_runtime_ordinal());
-        // 活动标签已经断开/未连接时直接占用它（不新开标签）。
-        let reuse_tab_id = self.reusable_active_tab_id();
-        self.activate_runtime_session_bound(runtime, reuse_tab_id)
+        // Global routing rule: reuse the focused tab only when it is reusable
+        // (local shell / new page / disconnected terminal or SFTP); otherwise
+        // open a fresh new page (local shell first) and leave the live tab
+        // untouched. The saved session type decides the transport path.
+        let Some(tab_id) = self.connection_target_tab_for_new_connection() else {
+            self.set_status_kind(
+                "local-terminal-start-failed",
+                "Could not start a local shell for the new tab.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            return Ok(self.projection());
+        };
+        self.activate_saved_profile(profile, Some(tab_id))
     }
 
     /// Opens a saved session directly as a two-column SFTP tab.
@@ -236,14 +291,24 @@ impl AppRuntime {
     pub fn open_saved_session_sftp(&mut self, profile_id: &str) -> AppResult<AppProjection> {
         let profile = self
             .config_document
-            .find_session(profile_id)
-            .cloned()
+            .resolve_session(profile_id)
+            .map(|resolved| resolved.session)
             .ok_or_else(|| AppError::new(format!("saved session `{profile_id}` was not found")))?;
+        if profile.session_type != yshell_config::SessionType::Ssh {
+            return Err(AppError::new("SFTP is only available for SSH sessions"));
+        }
         let mut runtime = SessionRuntime::from_profile(&profile, self.allocate_runtime_ordinal());
         runtime.set_view_mode(crate::session_runtime::SessionViewMode::Sftp);
-        // 活动标签已经断开/未连接时直接占用它（不新开标签）。
-        let reuse_tab_id = self.reusable_active_tab_id();
-        self.activate_runtime_session_bound(runtime, reuse_tab_id)
+        let Some(tab_id) = self.connection_target_tab_for_new_connection() else {
+            self.set_status_kind(
+                "local-terminal-start-failed",
+                "Could not start a local shell for the new tab.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            return Ok(self.projection());
+        };
+        self.activate_runtime_session_bound(runtime, Some(tab_id))
     }
 
     /// Saved-session context menu: Open SFTP for the selected profile.
@@ -282,11 +347,26 @@ impl AppRuntime {
     pub fn open_saved_session_in_new_tab(&mut self, profile_id: &str) -> AppResult<AppProjection> {
         let profile = self
             .config_document
-            .find_session(profile_id)
-            .cloned()
+            .resolve_session(profile_id)
+            .map(|resolved| resolved.session)
             .ok_or_else(|| AppError::new(format!("saved session `{profile_id}` was not found")))?;
-        let runtime = SessionRuntime::from_profile(&profile, self.allocate_runtime_ordinal());
-        self.activate_runtime_session_bound(runtime, None)
+        // Forced new tab: open a fresh new page (local shell first) and bind
+        // the saved session there. The previously focused tab is untouched.
+        let before = self.tabs.len();
+        let _ = self.open_new_page_with_local_shell();
+        if self.tabs.len() <= before {
+            self.set_status_kind(
+                "local-terminal-start-failed",
+                "Could not start a local shell for the new tab.".to_owned(),
+                String::new(),
+                String::new(),
+            );
+            return Ok(self.projection());
+        }
+        let Some(tab_id) = self.active_tab_id.clone() else {
+            return Ok(self.projection());
+        };
+        self.activate_saved_profile(profile, Some(tab_id))
     }
 
     /// Session tree context menu: clone the selected profile with a new id and sibling-unique name.
@@ -304,8 +384,42 @@ impl AppRuntime {
             .saved_session_parent_folder_id(&profile_id)
             .unwrap_or_else(|| SAVED_SESSIONS_FOLDER_ID.to_owned());
         let new_id = self.next_saved_profile_id(&source.host);
+        let cloned_own_auth = self
+            .config_document
+            .resolve_session_own_auth(&source)
+            .cloned()
+            .map(|mut auth| {
+                auth.id = yshell_config::generate_opaque_id("auth");
+                match &mut auth.method {
+                    yshell_config::AuthMethod::Password { secret_key }
+                    | yshell_config::AuthMethod::KeyboardInteractive { secret_key } => {
+                        let new_secret_key = yshell_config::generate_opaque_id("secret");
+                        if let Ok(secret) = self.resolve_secret_value(secret_key) {
+                            if self.store_secret_value(&new_secret_key, &secret).is_ok() {
+                                *secret_key = new_secret_key;
+                            }
+                        }
+                    }
+                    yshell_config::AuthMethod::PrivateKey {
+                        key_id: None,
+                        passphrase_secret_key: Some(secret_key),
+                        ..
+                    } => {
+                        let new_secret_key = yshell_config::generate_opaque_id("secret");
+                        if let Ok(secret) = self.resolve_secret_value(secret_key) {
+                            if self.store_secret_value(&new_secret_key, &secret).is_ok() {
+                                *secret_key = new_secret_key;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                auth
+            });
         let mut duplicate = source;
         duplicate.id = new_id.clone();
+        duplicate.auth = cloned_own_auth;
+        duplicate.auth_profile_id = None;
         duplicate.name = self.allocate_unique_session_name(
             &folder_id,
             &format!("{} Copy", duplicate.name),
@@ -331,6 +445,9 @@ impl AppRuntime {
         session_id: &str,
         new_name: &str,
     ) -> AppResult<AppProjection> {
+        if self.config_document.find_folder(session_id).is_some() {
+            return self.rename_saved_folder(session_id, new_name);
+        }
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
             return Err(AppError::new("session name cannot be empty"));
@@ -360,6 +477,182 @@ impl AppRuntime {
             String::new(),
         );
         Ok(self.projection())
+    }
+
+    pub fn rename_saved_folder(
+        &mut self,
+        folder_id: &str,
+        new_name: &str,
+    ) -> AppResult<AppProjection> {
+        if folder_id == SAVED_SESSIONS_FOLDER_ID {
+            return Err(AppError::new(
+                "the built-in Saved Sessions root cannot be renamed",
+            ));
+        }
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::new("folder name cannot be empty"));
+        }
+        if trimmed.contains('/') || trimmed.contains('\0') {
+            return Err(AppError::new(
+                "folder name must not contain `/` or null characters",
+            ));
+        }
+        self.config_store
+            .session_tree()
+            .rename_folder(&mut self.config_document.folders, folder_id, trimmed)
+            .map_err(AppError::from_error)?;
+        self.set_status_kind(
+            "session-renamed",
+            format!("Renamed folder to `{trimmed}`."),
+            trimmed.to_owned(),
+            String::new(),
+        );
+        Ok(self.projection())
+    }
+
+    /// Moves a saved session into `folder_id` and persists the session tree.
+    ///
+    /// `None`, an empty id, or the built-in `"saved-sessions"` id all target
+    /// the Saved Sessions root folder. The Host is authoritative: the session
+    /// is removed from its source folder, appended to the target folder and
+    /// the returned projection reflects the persisted location. Moving a
+    /// session into its current folder is a no-op. A sibling name collision in
+    /// the target folder renames the moved session (e.g. `web` -> `web 2`) so
+    /// neither profile is overwritten; every other field stays untouched.
+    pub fn move_saved_session_to_folder(
+        &mut self,
+        session_id: &str,
+        folder_id: Option<&str>,
+    ) -> AppResult<AppProjection> {
+        let session_id = session_id.trim();
+        let Some(source_folder_id) =
+            find_session_folder_id(&self.config_document.folders, session_id)
+        else {
+            return Err(AppError::new(format!(
+                "saved session `{session_id}` was not found"
+            )));
+        };
+        let target_folder_id = match folder_id.map(str::trim).filter(|id| !id.is_empty()) {
+            None | Some(SAVED_SESSIONS_FOLDER_ID) => {
+                // The built-in root is a real folder in the config document;
+                // create it on demand so "move to Saved Sessions" always has
+                // a destination, matching how saving a new session behaves.
+                self.ensure_saved_sessions_folder();
+                SAVED_SESSIONS_FOLDER_ID.to_owned()
+            }
+            Some(id) => {
+                if self.config_document.find_folder(id).is_none() {
+                    return Err(AppError::new(format!(
+                        "saved-session folder `{id}` was not found in the saved-session tree"
+                    )));
+                }
+                id.to_owned()
+            }
+        };
+        if source_folder_id == target_folder_id {
+            return Ok(self.projection());
+        }
+        let Some(session) = self.config_document.find_session(session_id).cloned() else {
+            return Err(AppError::new(format!(
+                "saved session `{session_id}` was not found"
+            )));
+        };
+        let target_label = self
+            .config_document
+            .find_folder(&target_folder_id)
+            .map(|folder| folder.name.clone())
+            .unwrap_or_default();
+        let original_name = session.name.clone();
+        // Sessions and sub-folders share one directory, so sibling names must
+        // stay unique. `allocate_unique_session_name` returns the unchanged
+        // name when there is no collision.
+        let target_name =
+            self.allocate_unique_session_name(&target_folder_id, &original_name, Some(session_id))?;
+        let moved = self
+            .config_store
+            .session_tree()
+            .move_session(
+                &mut self.config_document.folders,
+                session_id,
+                &target_folder_id,
+                &target_name,
+            )
+            .map_err(AppError::from_error)?;
+        self.selected_saved_session_id = Some(moved.id.clone());
+        self.selected_saved_folder_id = None;
+        let message = if moved.name == original_name {
+            format!("Moved saved session `{}` to `{target_label}`.", moved.name)
+        } else {
+            format!(
+                "Moved saved session `{}` to `{target_label}` as `{}`.",
+                original_name, moved.name
+            )
+        };
+        self.set_status_kind("session-moved", message, moved.name.clone(), target_label);
+        Ok(self.projection())
+    }
+
+    pub fn delete_saved_folder(&mut self, folder_id: &str) -> AppResult<AppProjection> {
+        if folder_id == SAVED_SESSIONS_FOLDER_ID {
+            return Err(AppError::new(
+                "the built-in Saved Sessions root cannot be deleted",
+            ));
+        }
+        let removed = self
+            .config_store
+            .session_tree()
+            .delete_folder(&mut self.config_document.folders, folder_id)
+            .map_err(AppError::from_error)?;
+        let mut candidate_refs = Vec::new();
+        super::auth::collect_folder_secret_refs(&removed, &mut candidate_refs);
+        if !candidate_refs.is_empty() {
+            let still_used = self.all_known_secret_refs();
+            for secret_key in candidate_refs {
+                if !still_used.contains(&secret_key) {
+                    let _ = self.delete_secret_value(&secret_key);
+                }
+            }
+        }
+        self.collapsed_saved_folders.remove(folder_id);
+        if self.selected_saved_folder_id.as_deref() == Some(folder_id) {
+            self.selected_saved_folder_id = None;
+        }
+        if let Some(selected_session) = self.selected_saved_session_id.as_deref() {
+            if self
+                .config_document
+                .find_session(selected_session)
+                .is_none()
+            {
+                self.selected_saved_session_id = None;
+            }
+        }
+        self.set_status_kind(
+            "session-deleted",
+            format!("Deleted folder `{}`.", removed.name),
+            removed.name,
+            String::new(),
+        );
+        Ok(self.projection())
+    }
+
+    pub fn expand_all_saved_folders(&mut self) -> AppProjection {
+        self.collapsed_saved_folders.clear();
+        self.projection()
+    }
+
+    pub fn collapse_all_saved_folders(&mut self) -> AppProjection {
+        fn collect_ids(folders: &[FolderProfile], out: &mut BTreeSet<String>) {
+            for folder in folders {
+                out.insert(folder.id.clone());
+                collect_ids(&folder.folders, out);
+            }
+        }
+        collect_ids(
+            &self.config_document.folders,
+            &mut self.collapsed_saved_folders,
+        );
+        self.projection()
     }
 
     /// 已保存会话所在目录的 id（用于同目录内的名称清洗与去重）。
@@ -429,6 +722,11 @@ impl AppRuntime {
     }
 
     pub fn delete_selected_saved_session(&mut self) -> AppResult<AppProjection> {
+        if self.selected_saved_session_id.is_none() {
+            if let Some(folder_id) = self.selected_saved_folder_id.clone() {
+                return self.delete_saved_folder(&folder_id);
+            }
+        }
         let profile_id = self
             .selected_saved_session_id
             .clone()
@@ -469,6 +767,18 @@ impl AppRuntime {
         }
         self.pending_close_tabs = None;
         self.selected_saved_session_id = self.first_saved_session_id();
+        let mut candidate_refs = Vec::new();
+        if let Some(auth) = self.config_document.resolve_session_own_auth(&removed) {
+            super::auth::collect_auth_secret_refs(auth, &mut candidate_refs);
+        }
+        if !candidate_refs.is_empty() {
+            let still_used = self.all_known_secret_refs();
+            for secret_key in candidate_refs {
+                if !still_used.contains(&secret_key) {
+                    let _ = self.delete_secret_value(&secret_key);
+                }
+            }
+        }
         let removed_id = removed.id;
         self.set_status_kind(
             "session-deleted",
@@ -699,33 +1009,12 @@ impl AppRuntime {
         self.recent_session_ids.truncate(8);
     }
 
-    pub(crate) fn next_saved_profile_id(&self, host: &str) -> String {
-        let mut stem = host
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() {
-                    ch.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_owned();
-        if stem.is_empty() {
-            stem = "session".to_owned();
-        }
-        let base = format!("saved-{stem}");
-        if self.config_document.find_session(&base).is_none() {
-            return base;
-        }
-        let mut ordinal = 2usize;
+    pub(crate) fn next_saved_profile_id(&self, _host: &str) -> String {
         loop {
-            let candidate = format!("{base}-{ordinal}");
+            let candidate = yshell_config::generate_opaque_id("saved-session");
             if self.config_document.find_session(&candidate).is_none() {
                 return candidate;
             }
-            ordinal += 1;
         }
     }
 
@@ -762,33 +1051,12 @@ impl AppRuntime {
         }
     }
 
-    pub(crate) fn next_folder_id(&self, name: &str) -> String {
-        let mut stem = name
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() {
-                    ch.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_owned();
-        if stem.is_empty() {
-            stem = "folder".to_owned();
-        }
-        let base = format!("folder-{stem}");
-        if self.config_document.find_folder(&base).is_none() {
-            return base;
-        }
-        let mut ordinal = 2usize;
+    pub(crate) fn next_folder_id(&self, _name: &str) -> String {
         loop {
-            let candidate = format!("{base}-{ordinal}");
+            let candidate = yshell_config::generate_opaque_id("folder");
             if self.config_document.find_folder(&candidate).is_none() {
                 return candidate;
             }
-            ordinal += 1;
         }
     }
 
@@ -915,6 +1183,9 @@ pub struct SessionTreeRow {
     pub selected: bool,
     /// Slint `Icon` name for session rows; empty for folders.
     pub icon_name: String,
+    /// Session transport type (`ssh` / `telnet` / `serial` / `local`); empty for folders.
+    #[serde(default)]
+    pub session_type: String,
 }
 
 pub(crate) const SAVED_SESSIONS_FOLDER_ID: &str = "saved-sessions";
@@ -1032,6 +1303,7 @@ pub(crate) fn collect_session_tree_rows(
                 expanded: false,
                 selected: projection.selected_session_id == Some(session.id.as_str()),
                 icon_name: session_tree_icon_name(session.icon.as_deref()).to_owned(),
+                session_type: session.session_type.as_str().to_owned(),
             });
         }
 
@@ -1058,6 +1330,7 @@ pub(crate) fn collect_session_tree_rows(
             expanded,
             selected: projection.selected_folder_id == Some(folder.id.as_str()),
             icon_name: String::new(),
+            session_type: String::new(),
         });
         if expanded {
             out.append(&mut session_rows);

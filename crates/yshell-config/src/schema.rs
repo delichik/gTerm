@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
+pub use yshell_encoding::Encoding;
 
 use crate::quick_connect::{parse_quick_connect, QuickConnectError};
 
@@ -12,6 +13,15 @@ use crate::quick_connect::{parse_quick_connect, QuickConnectError};
 /// * `2` — adds `[ui]`, `[quick_connect]`, managed `keys`, folder profile
 ///   overrides, and optional terminal theme fields.
 pub const SCHEMA_VERSION: u32 = 2;
+
+/// Maximum Quick Command label length (Unicode scalar values).
+pub const QUICK_COMMAND_LABEL_MAX_CHARS: usize = 80;
+/// Maximum Quick Command text length (Unicode scalar values).
+pub const QUICK_COMMAND_COMMAND_MAX_CHARS: usize = 4096;
+/// Maximum Quick Command group name length (Unicode scalar values).
+pub const QUICK_COMMAND_GROUP_NAME_MAX_CHARS: usize = 80;
+/// Maximum number of persisted Quick Command groups.
+pub const QUICK_COMMAND_GROUPS_MAX: usize = 64;
 
 /// Root TOML document persisted by the configuration store.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,17 +34,21 @@ pub struct ConfigDocument {
     /// `config.toml`. Still deserialized from legacy inline TOML for migration.
     #[serde(default, skip_serializing)]
     pub folders: Vec<FolderProfile>,
-    /// Saved auth profiles keyed by id.
-    #[serde(default)]
+    /// Saved auth profiles keyed by id (legacy inline config.toml migration only).
+    ///
+    /// Persisted auth now lives on [`SessionProfile::auth`] / [`FolderProfile::auth`].
+    #[serde(default, skip_serializing)]
     pub auth_profiles: BTreeMap<String, AuthProfile>,
     /// Saved proxy profiles keyed by id.
-    #[serde(default)]
+    ///
+    /// Persisted under `{config_dir}/proxies/*.toml`, not in `config.toml`.
+    #[serde(default, skip_serializing)]
     pub proxy_profiles: BTreeMap<String, ProxyProfile>,
     /// Default SFTP behavior inherited by sessions.
     #[serde(default)]
     pub sftp: SftpProfile,
-    /// Default tunnel behavior inherited by sessions.
-    #[serde(default)]
+    /// Legacy global tunnel defaults (tunnels live per-session / per-folder).
+    #[serde(default, skip_serializing)]
     pub tunnel: TunnelProfile,
     /// Default appearance behavior inherited by sessions.
     #[serde(default)]
@@ -57,6 +71,48 @@ pub struct ConfigDocument {
     /// Still deserialized from legacy inline TOML for migration.
     #[serde(default, skip_serializing)]
     pub keys: Vec<KeyProfile>,
+    /// User-managed Quick Command groups (display order = persisted order).
+    ///
+    /// Persisted inline in `config.toml` as `[[quick_command_groups]]`; omitted
+    /// when empty so flat/legacy configuration files stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_command_groups: Vec<QuickCommandGroupProfile>,
+    /// User-managed Quick Commands (`label` + terminal `command` text, plus an
+    /// optional `group_id` association; empty = ungrouped).
+    ///
+    /// Persisted inline in `config.toml` as `[[quick_commands]]`; omitted when
+    /// empty so existing configuration files stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_commands: Vec<QuickCommandProfile>,
+}
+
+/// One Quick Command group stored in `config.toml` (`[[quick_command_groups]]`).
+///
+/// Groups are a flat, ordered list; a command references its group through
+/// [`QuickCommandProfile::group_id`]. An empty/unknown `group_id` means the
+/// command is ungrouped, which is also how legacy flat configs load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickCommandGroupProfile {
+    /// Opaque stable identifier (`quick-command-group-XXXXXXXX`).
+    pub id: String,
+    /// Display name shown as the group header.
+    pub name: String,
+}
+
+/// One user-managed Quick Command row stored in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickCommandProfile {
+    /// Opaque stable identifier (`quick-command-XXXXXXXX`).
+    pub id: String,
+    /// Short display label shown on the Quick Commands panel row.
+    pub label: String,
+    /// Single-line terminal command text sent to the active terminal.
+    pub command: String,
+    /// Owning group id; empty means ungrouped. Optional for backward
+    /// compatibility: flat configs without groups deserialize with `""` and
+    /// keep every row.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group_id: String,
 }
 
 impl Default for ConfigDocument {
@@ -74,7 +130,35 @@ impl Default for ConfigDocument {
             ui: UiProfile::default(),
             quick_connect: QuickConnectProfile::default(),
             keys: Vec::new(),
+            quick_command_groups: Vec::new(),
+            quick_commands: Vec::new(),
         }
+    }
+}
+
+/// Page-level Custom markers persisted by the Folder Editor.
+///
+/// Each flag records that the user switched that editor page off Inherit, so
+/// reopening the editor keeps the page Custom even when the stored values
+/// happen to equal the inherited ones. The flags are optional in TOML
+/// (`#[serde(default)]`, omitted when all false) and never take part in
+/// inheritance resolution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderExplicitSections {
+    /// Appearance page (theme reference + fonts) is an explicit override.
+    pub appearance: bool,
+    /// Terminal page (scrollback limits) is an explicit override.
+    pub terminal: bool,
+    /// Logging page is an explicit override.
+    pub logging: bool,
+}
+
+impl FolderExplicitSections {
+    /// `true` when no page is marked Custom (the default state).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        !self.appearance && !self.terminal && !self.logging
     }
 }
 
@@ -98,7 +182,14 @@ pub struct FolderProfile {
     /// Appearance override for this folder and its descendants.
     #[serde(default)]
     pub appearance: Option<AppearanceProfile>,
-    /// Auth profile inherited by sessions below this folder.
+    /// Folder Editor page-level Custom markers. Optional and backward
+    /// compatible: older configs without the table load as all-`false`.
+    #[serde(default, skip_serializing_if = "FolderExplicitSections::is_default")]
+    pub explicit_sections: FolderExplicitSections,
+    /// Inline auth configuration inherited by sessions below this folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthProfile>,
+    /// Legacy auth profile id inherited by sessions below this folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_profile_id: Option<String>,
     /// Proxy profile inherited by sessions below this folder.
@@ -113,6 +204,18 @@ pub struct FolderProfile {
     /// Login script inherited by sessions below this folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_script: Option<LoginScriptProfile>,
+    /// SSH Connection page defaults for sessions below this folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_connection: Option<SshConnectionProfile>,
+    /// Telnet Connection page defaults for sessions below this folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet_connection: Option<TelnetConnectionProfile>,
+    /// Serial Connection page defaults for sessions below this folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_connection: Option<SerialConnectionProfile>,
+    /// SSH Authentication page defaults (username/auth/algorithms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_authentication: Option<SshAuthenticationProfile>,
     /// Free-form notes shown in the folder/session editor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
@@ -129,11 +232,17 @@ impl FolderProfile {
             terminal: None,
             logging: None,
             appearance: None,
+            explicit_sections: FolderExplicitSections::default(),
+            auth: None,
             auth_profile_id: None,
             proxy_profile_id: None,
             sftp: None,
             tunnel: None,
             login_script: None,
+            ssh_connection: None,
+            telnet_connection: None,
+            serial_connection: None,
+            ssh_authentication: None,
             notes: None,
         }
     }
@@ -193,7 +302,372 @@ impl FolderProfile {
     }
 }
 
-/// Saved SSH/SFTP session profile.
+/// Transport protocol of a saved session.
+///
+/// The session type is fixed once the session is created; switching protocols
+/// is a UI/Host concern and deliberately not modeled by the configuration
+/// layer. Legacy session files without a `type` field are SSH.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionType {
+    /// Secure Shell (the default for existing/legacy sessions).
+    #[default]
+    Ssh,
+    /// Telnet.
+    Telnet,
+    /// Local serial port.
+    Serial,
+    /// Local terminal using the platform default shell.
+    Local,
+}
+
+impl SessionType {
+    /// Stable snake_case identifier used in configuration files.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Telnet => "telnet",
+            Self::Serial => "serial",
+            Self::Local => "local",
+        }
+    }
+}
+
+impl fmt::Display for SessionType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How a Telnet session echoes locally typed characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TelnetLocalEcho {
+    /// Follow the Telnet negotiation/remote server (default).
+    #[default]
+    Auto,
+    /// Always echo locally.
+    ForceLocal,
+    /// Never echo locally.
+    Disabled,
+}
+
+/// Telnet-specific session options (`[telnet]` in a session file).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelnetProfile {
+    /// Local echo behavior; missing fields default to [`TelnetLocalEcho::Auto`].
+    pub local_echo: TelnetLocalEcho,
+}
+
+/// Serial port parity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialParity {
+    /// No parity.
+    #[default]
+    None,
+    /// Odd parity.
+    Odd,
+    /// Even parity.
+    Even,
+    /// Mark parity.
+    Mark,
+    /// Space parity.
+    Space,
+}
+
+/// Serial port stop bits (`one` or `two`; 1.5 stop bits are not supported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialStopBits {
+    /// One stop bit.
+    #[default]
+    One,
+    /// Two stop bits.
+    Two,
+}
+
+/// Serial port flow control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialFlowControl {
+    /// No flow control.
+    #[default]
+    None,
+    /// XON/XOFF software flow control.
+    Software,
+    /// RTS/CTS hardware flow control.
+    Hardware,
+}
+
+/// Newline sequence used by a serial session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialNewline {
+    /// Carriage return (`\r`; default).
+    #[default]
+    Cr,
+    /// Line feed (`\n`).
+    Lf,
+    /// Carriage return followed by line feed (`\r\n`).
+    CrLf,
+}
+
+/// Serial-port session options (`[serial]` in a session file).
+///
+/// Every field has a serde default so partial tables still parse; fields equal
+/// to their built-in default are omitted when serializing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerialProfile {
+    /// Serial port name, e.g. `COM3` or `/dev/ttyUSB0`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub port: String,
+    /// Baud rate; must be greater than zero.
+    #[serde(
+        default = "default_serial_baud_rate",
+        skip_serializing_if = "is_default_serial_baud_rate"
+    )]
+    pub baud_rate: u32,
+    /// Data bits (`5..=8`).
+    #[serde(
+        default = "default_serial_data_bits",
+        skip_serializing_if = "is_default_serial_data_bits"
+    )]
+    pub data_bits: u8,
+    /// Parity.
+    ///
+    /// Only `none`, `odd`, and `even` are supported by the serial transport;
+    /// legacy `mark`/`space` values still deserialize but are rejected by
+    /// [`SerialProfile::validate`].
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub parity: SerialParity,
+    /// Stop bits.
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub stop_bits: SerialStopBits,
+    /// Flow control.
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub flow_control: SerialFlowControl,
+    /// Echo locally typed characters.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_echo: bool,
+    /// Newline sequence for both directions.
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub newline: SerialNewline,
+    /// Assert DTR on open.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub dtr: bool,
+    /// Assert RTS on open.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub rts: bool,
+    /// Show received data as hex.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hex_display: bool,
+    /// Newline appended to hex input.
+    #[serde(default, skip_serializing_if = "is_default_value")]
+    pub hex_send_newline: SerialNewline,
+}
+
+impl Default for SerialProfile {
+    fn default() -> Self {
+        Self {
+            port: String::new(),
+            baud_rate: default_serial_baud_rate(),
+            data_bits: default_serial_data_bits(),
+            parity: SerialParity::default(),
+            stop_bits: SerialStopBits::default(),
+            flow_control: SerialFlowControl::default(),
+            local_echo: false,
+            newline: SerialNewline::default(),
+            dtr: true,
+            rts: true,
+            hex_display: false,
+            hex_send_newline: SerialNewline::default(),
+        }
+    }
+}
+
+/// Serial profile validation failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SerialProfileError {
+    /// `port` is empty or whitespace-only.
+    EmptyPort,
+    /// `baud_rate` is zero.
+    ZeroBaudRate,
+    /// `data_bits` is outside the supported `5..=8` range.
+    UnsupportedDataBits(u8),
+    /// The data-bits/stop-bits combination is not supported.
+    UnsupportedStopBits {
+        /// Configured data bits.
+        data_bits: u8,
+        /// Configured stop bits.
+        stop_bits: SerialStopBits,
+    },
+    /// Mark/space parity is not supported by the serial transport.
+    UnsupportedParity(SerialParity),
+}
+
+impl fmt::Display for SerialProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyPort => f.write_str("serial port must not be empty"),
+            Self::ZeroBaudRate => f.write_str("serial baud_rate must be greater than 0"),
+            Self::UnsupportedDataBits(data_bits) => {
+                write!(
+                    f,
+                    "serial data_bits {data_bits} is unsupported (expected 5..=8)"
+                )
+            }
+            Self::UnsupportedStopBits { data_bits, .. } => {
+                write!(
+                    f,
+                    "serial {data_bits} data bits with two stop bits is not supported"
+                )
+            }
+            Self::UnsupportedParity(parity) => {
+                let label = match parity {
+                    SerialParity::Mark => "mark",
+                    SerialParity::Space => "space",
+                    SerialParity::None => "none",
+                    SerialParity::Odd => "odd",
+                    SerialParity::Even => "even",
+                };
+                write!(
+                    f,
+                    "serial {label} parity is not supported (expected none, odd, or even)"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SerialProfileError {}
+
+impl SerialProfile {
+    /// Validates the serial parameters before a connection is attempted.
+    ///
+    /// Rejects an empty port, a zero baud rate, data bits outside `5..=8`, the
+    /// unsupported 5 data bits + 2 stop bits combination, and mark/space parity.
+    pub fn validate(&self) -> Result<(), SerialProfileError> {
+        if self.port.trim().is_empty() {
+            return Err(SerialProfileError::EmptyPort);
+        }
+        if self.baud_rate == 0 {
+            return Err(SerialProfileError::ZeroBaudRate);
+        }
+        if matches!(self.parity, SerialParity::Mark | SerialParity::Space) {
+            return Err(SerialProfileError::UnsupportedParity(self.parity));
+        }
+        if !(5..=8).contains(&self.data_bits) {
+            return Err(SerialProfileError::UnsupportedDataBits(self.data_bits));
+        }
+        if self.data_bits == 5 && self.stop_bits == SerialStopBits::Two {
+            return Err(SerialProfileError::UnsupportedStopBits {
+                data_bits: self.data_bits,
+                stop_bits: self.stop_bits,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// SSH connection-page defaults stored on a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshConnectionProfile {
+    /// Target host name or address.
+    pub host: String,
+    /// TCP port.
+    pub port: u16,
+    /// Character encoding used by the connection.
+    pub encoding: Encoding,
+}
+
+impl Default for SshConnectionProfile {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: default_ssh_port(),
+            encoding: Encoding::default(),
+        }
+    }
+}
+
+/// Telnet connection-page defaults stored on a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelnetConnectionProfile {
+    /// Target host name or address.
+    pub host: String,
+    /// TCP port (Telnet default 23).
+    pub port: u16,
+    /// Character encoding used by the connection.
+    pub encoding: Encoding,
+    /// Local echo behavior.
+    pub local_echo: TelnetLocalEcho,
+}
+
+impl Default for TelnetConnectionProfile {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: 23,
+            encoding: Encoding::default(),
+            local_echo: TelnetLocalEcho::default(),
+        }
+    }
+}
+
+/// Serial connection-page defaults stored on a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerialConnectionProfile {
+    /// Serial line settings.
+    pub serial: SerialProfile,
+    /// Character encoding used by the connection.
+    pub encoding: Encoding,
+}
+
+/// SSH authentication-page defaults stored on a folder.
+///
+/// One page covers username, auth method and the algorithm allowlist, matching
+/// the session editor's Authentication page (page-level Inherit/Custom).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshAuthenticationProfile {
+    /// Login user name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Inline auth profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthProfile>,
+    /// Legacy auth profile id lookup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_profile_id: Option<String>,
+    /// SSH algorithm allowlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub algorithms: Option<yshell_ssh::SshAlgorithmPolicy>,
+}
+
+/// Page-level Custom markers for saved sessions.
+///
+/// Connection and Authentication pages are stored as flat fields for
+/// backward compatibility, so an explicit page whose values happen to equal
+/// the inherited page needs a persisted marker. `SessionProfile` keeps this
+/// optional: configs without it infer the legacy behaviour (connection is
+/// explicit for SSH/Telnet/Serial; authentication is explicit when username,
+/// auth or algorithms are stored).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionExplicitPages {
+    /// Connection page (host/port/serial/telnet/encoding) is a local override.
+    pub connection: bool,
+    /// SSH Authentication page (username/auth/algorithms) is a local override.
+    pub authentication: bool,
+}
+
+/// Saved SSH/Telnet/serial/LOCAL session profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionProfile {
     pub id: String,
@@ -203,9 +677,11 @@ pub struct SessionProfile {
     pub port: u16,
     #[serde(default)]
     pub username: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_profile_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_profile_id: Option<String>,
     #[serde(default)]
     pub host_key_policy: Option<HostKeyPolicy>,
@@ -230,6 +706,32 @@ pub struct SessionProfile {
     pub notes: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Transport type (`type` in TOML). Missing on legacy SSH sessions → [`SessionType::Ssh`].
+    ///
+    /// The type is fixed once the session is created; the configuration layer
+    /// does not convert between types.
+    #[serde(default, rename = "type")]
+    pub session_type: SessionType,
+    /// Character encoding shared by every session type.
+    ///
+    /// Missing on legacy sessions → UTF-8.
+    #[serde(default)]
+    pub encoding: Encoding,
+    /// Telnet-specific options; `None` keeps the built-in defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet: Option<TelnetProfile>,
+    /// Serial-port options; `None` keeps the built-in defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<SerialProfile>,
+    /// Page-level Custom markers for the Connection and Authentication pages.
+    /// `None` on legacy sessions → inferred from stored values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_pages: Option<SessionExplicitPages>,
+    /// SSH algorithm policy; `None` selects the built-in modern defaults.
+    ///
+    /// Only meaningful for SSH sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithms: Option<yshell_ssh::SshAlgorithmPolicy>,
 }
 
 impl SessionProfile {
@@ -241,6 +743,7 @@ impl SessionProfile {
             host: host.into(),
             port: default_ssh_port(),
             username: None,
+            auth: None,
             auth_profile_id: None,
             proxy_profile_id: None,
             host_key_policy: None,
@@ -253,7 +756,88 @@ impl SessionProfile {
             login_script: None,
             notes: None,
             tags: Vec::new(),
+            session_type: SessionType::Ssh,
+            encoding: Encoding::default(),
+            telnet: None,
+            serial: None,
+            explicit_pages: None,
+            algorithms: None,
         }
+    }
+
+    /// Creates a saved Telnet session with the default Telnet options.
+    pub fn new_telnet(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+    ) -> Self {
+        let mut session = Self::new(id, name, host);
+        session.port = port;
+        session.session_type = SessionType::Telnet;
+        session.telnet = Some(TelnetProfile::default());
+        session
+    }
+
+    /// Creates a saved serial session from a [`SerialProfile`].
+    ///
+    /// `name` is the display title; the configured serial port is mirrored to
+    /// [`Self::host`] and [`Self::port`] is `0` because serial sessions do not
+    /// use a TCP port.
+    pub fn new_serial(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        profile: SerialProfile,
+    ) -> Self {
+        let mut session = Self::new(id, name, profile.port.clone());
+        session.port = 0;
+        session.session_type = SessionType::Serial;
+        session.serial = Some(profile);
+        session
+    }
+
+    /// Creates a saved local-terminal session (platform default shell).
+    pub fn new_local(id: impl Into<String>, name: impl Into<String>) -> Self {
+        let mut session = Self::new(id, name, "");
+        session.port = 0;
+        session.session_type = SessionType::Local;
+        session
+    }
+
+    /// Returns the SSH algorithm policy to use: the embedded policy, or the
+    /// built-in modern defaults when none is configured.
+    #[must_use]
+    pub fn effective_algorithms(&self) -> yshell_ssh::SshAlgorithmPolicy {
+        self.algorithms.clone().unwrap_or_default()
+    }
+
+    /// Returns the Telnet options to use: the embedded profile or defaults.
+    #[must_use]
+    pub fn effective_telnet(&self) -> TelnetProfile {
+        self.telnet.clone().unwrap_or_default()
+    }
+
+    /// Page-level Custom flags, inferring legacy behaviour when the saved
+    /// profile has no explicit marker.
+    #[must_use]
+    pub fn explicit_pages_or_inferred(&self) -> SessionExplicitPages {
+        if let Some(pages) = self.explicit_pages {
+            return pages;
+        }
+        SessionExplicitPages {
+            connection: self.session_type != SessionType::Local,
+            authentication: self.session_type == SessionType::Ssh
+                && (self.username.is_some()
+                    || self.auth.is_some()
+                    || self.auth_profile_id.is_some()
+                    || self.algorithms.is_some()),
+        }
+    }
+
+    /// Returns the serial options to use: the embedded profile or defaults.
+    #[must_use]
+    pub fn effective_serial(&self) -> SerialProfile {
+        self.serial.clone().unwrap_or_default()
     }
 
     /// Applies a partial batch edit to basic user-facing fields.
@@ -315,6 +899,13 @@ pub enum AuthMethod {
         #[serde(default)]
         passphrase_secret_key: Option<String>,
     },
+    /// Authenticate with a public key held by an installed plugin key provider
+    /// (`key.provider`). Only the provider and key identifiers are persisted;
+    /// the private key never leaves the plugin process.
+    PluginKey {
+        plugin_id: String,
+        key_id: String,
+    },
     Agent,
 }
 
@@ -336,6 +927,21 @@ impl AuthMethod {
             _ => None,
         }
     }
+
+    /// Returns the `(plugin_id, key_id)` pair when this is a plugin key method.
+    #[must_use]
+    pub fn plugin_key(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::PluginKey { plugin_id, key_id } => Some((plugin_id, key_id)),
+            _ => None,
+        }
+    }
+
+    /// Whether this method delegates signing to a plugin key provider.
+    #[must_use]
+    pub fn is_plugin_key(&self) -> bool {
+        matches!(self, Self::PluginKey { .. })
+    }
 }
 
 /// Where the private key material of a [`AuthMethod::PrivateKey`] comes from.
@@ -352,6 +958,11 @@ pub enum PrivateKeySource<'a> {
 pub struct ProxyProfile {
     pub id: String,
     pub name: String,
+    /// When set, the proxy endpoint is opened per connection by the installed
+    /// plugin `plugin_id` (`proxy.provider`); the host/port/credentials fields
+    /// below are ignored for plugin-backed profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
     #[serde(default)]
     pub protocol: ProxyProtocol,
     pub host: String,
@@ -363,6 +974,16 @@ pub struct ProxyProfile {
     pub resolve_dns_by_proxy: bool,
     #[serde(default)]
     pub password_secret_key: Option<String>,
+}
+
+impl ProxyProfile {
+    /// Whether this profile is backed by a plugin proxy provider.
+    #[must_use]
+    pub fn is_plugin_provider(&self) -> bool {
+        self.plugin_id
+            .as_deref()
+            .is_some_and(|plugin_id| !plugin_id.trim().is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -450,6 +1071,14 @@ pub struct TunnelForward {
     pub bind_port: u16,
     pub target_host: String,
     pub target_port: u16,
+    /// Dynamic (`-D`) only: SOCKS5 username for RFC 1929 authentication.
+    /// When set, the SOCKS5 listener requires username/password and rejects
+    /// no-auth clients. Stored in the config file (plain text), not a keychain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks5_username: Option<String>,
+    /// Dynamic (`-D`) only: SOCKS5 password paired with `socks5_username`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks5_password: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -542,6 +1171,17 @@ pub enum MultiLinePastePolicy {
     Block,
 }
 
+/// How terminal lines wider than the current viewport are displayed on resize / scrollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WideLineMode {
+    /// Keep narrower historical lines as-is and truncate wider lines at the right edge.
+    #[default]
+    Truncate,
+    /// Wrap lines wider than the current window into multiple display rows.
+    Wrap,
+}
+
 /// Application color mode (Settings → Appearance → App theme).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -602,6 +1242,35 @@ impl McpListenMode {
 pub const fn default_mcp_port() -> u16 {
     18765
 }
+
+/// Default lifetime (minutes) of an MCP control grant kept for the same
+/// conversation.
+pub const fn default_mcp_control_grant_minutes() -> u32 {
+    MCP_CONTROL_GRANT_MINUTES_DEFAULT
+}
+
+/// Default lifetime (minutes) of a same-conversation MCP control grant.
+pub const MCP_CONTROL_GRANT_MINUTES_DEFAULT: u32 = 60;
+
+/// Smallest accepted MCP control-grant lifetime (minutes).
+pub const MCP_CONTROL_GRANT_MINUTES_MIN: u32 = 1;
+
+/// Largest accepted MCP control-grant lifetime (minutes).
+pub const MCP_CONTROL_GRANT_MINUTES_MAX: u32 = 1440;
+
+/// Default auto-timeout (seconds) of an MCP consent prompt.
+pub const fn default_mcp_consent_timeout_secs() -> u32 {
+    MCP_CONSENT_TIMEOUT_SECS_DEFAULT
+}
+
+/// Default auto-timeout (seconds) of an MCP consent prompt.
+pub const MCP_CONSENT_TIMEOUT_SECS_DEFAULT: u32 = 60;
+
+/// Smallest accepted MCP consent auto-timeout (seconds).
+pub const MCP_CONSENT_TIMEOUT_SECS_MIN: u32 = 1;
+
+/// Largest accepted MCP consent auto-timeout (seconds).
+pub const MCP_CONSENT_TIMEOUT_SECS_MAX: u32 = 3600;
 
 /// Accent color preset (Settings → Appearance → App theme).
 ///
@@ -773,6 +1442,9 @@ pub struct UiProfile {
     /// What the new-tab action (`+`) opens.
     #[serde(default)]
     pub new_tab_mode: NewTabMode,
+    /// Whether the new-page action opens Quick Connect (default on).
+    #[serde(default = "default_true")]
+    pub new_page_quick_connect: bool,
     /// Docked panel layout shared by every window.
     #[serde(default)]
     pub layout: LayoutProfile,
@@ -806,6 +1478,9 @@ pub struct UiProfile {
     /// Copy a terminal selection to the clipboard as soon as it is made.
     #[serde(default)]
     pub terminal_auto_copy: bool,
+    /// How terminal lines wider than the viewport are handled on resize / scrollback.
+    #[serde(default)]
+    pub terminal_wide_line_mode: WideLineMode,
     /// Last directory shown in the Local files panel (absolute path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_directory: Option<String>,
@@ -818,6 +1493,13 @@ pub struct UiProfile {
     /// Confirm before quitting the application (last window close / Quit).
     #[serde(default = "default_true")]
     pub confirm_quit_app: bool,
+    /// Keep gTerm running in the Windows notification area (常驻托盘) after the
+    /// last window closes, so an enabled MCP endpoint stays reachable.
+    ///
+    /// Default off: closing the last window quits gTerm. Independent of
+    /// [`Self::mcp_enabled`] — residency never enables MCP by itself.
+    #[serde(default)]
+    pub resident_in_tray: bool,
     /// When true, the GUI hosts the local MCP IPC endpoint for `yshell --mcp`.
     /// Default off: MCP is opt-in from Settings → MCP.
     #[serde(default)]
@@ -844,6 +1526,20 @@ pub struct UiProfile {
     /// while [`Self::mcp_enabled`] is true.
     #[serde(default)]
     pub mcp_auto_approve_control: bool,
+    /// Same-conversation lifetime of an MCP control grant, in minutes
+    /// (`1..=1440`; default 60). `0` is sanitized back to the default and
+    /// values outside the range are clamped.
+    #[serde(default = "default_mcp_control_grant_minutes")]
+    pub mcp_control_grant_minutes: u32,
+    /// Seconds before an unanswered MCP consent prompt auto-resolves
+    /// (`1..=3600`; default 60). `0` is sanitized back to the default and
+    /// values outside the range are clamped.
+    #[serde(default = "default_mcp_consent_timeout_secs")]
+    pub mcp_consent_timeout_secs: u32,
+    /// Whether an MCP consent timeout **allows** the pending request; `false`
+    /// (default) rejects it.
+    #[serde(default)]
+    pub mcp_consent_timeout_allow: bool,
     /// Maximum number of SFTP transfers (uploads and downloads) that run at
     /// the same time.
     ///
@@ -851,12 +1547,28 @@ pub struct UiProfile {
     /// waits in the queue. `1` means "one transfer at a time".
     #[serde(default = "default_sftp_max_parallel_transfers")]
     pub sftp_max_parallel_transfers: usize,
+    /// Whether the SFTP workspace shows the local directory pane. When false
+    /// only the remote pane is shown and downloads land in
+    /// [`Self::sftp_download_directory`] (or the system Downloads folder).
+    #[serde(default = "default_true")]
+    pub sftp_show_local_directory: bool,
+    /// Default local directory for SFTP downloads while the local pane is
+    /// hidden. `None` (or an empty value) uses the system Downloads folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_download_directory: Option<String>,
+    /// Keyboard shortcut user overrides (`[ui.keymap]`): stable binding id ->
+    /// canonical chord string, or `""` for an explicitly cleared binding.
+    /// Missing ids inherit the built-in default; unknown/invalid entries are
+    /// ignored by the Shell (docs/design/shortcuts.md §5).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keymap: BTreeMap<String, String>,
 }
 
 impl Default for UiProfile {
     fn default() -> Self {
         Self {
             new_tab_mode: NewTabMode::default(),
+            new_page_quick_connect: true,
             layout: LayoutProfile::default(),
             multi_window_enabled: true,
             language: default_ui_language(),
@@ -867,10 +1579,12 @@ impl Default for UiProfile {
             terminal_right_click: RightClickAction::default(),
             terminal_multi_line_paste: MultiLinePastePolicy::default(),
             terminal_auto_copy: false,
+            terminal_wide_line_mode: WideLineMode::default(),
             local_directory: None,
             debug_logging: false,
             confirm_close_session: true,
             confirm_quit_app: true,
+            resident_in_tray: false,
             mcp_enabled: false,
             mcp_port: default_mcp_port(),
             mcp_listen: McpListenMode::default(),
@@ -878,7 +1592,13 @@ impl Default for UiProfile {
             mcp_view_user_connections: false,
             mcp_control_user_connections: false,
             mcp_auto_approve_control: false,
+            mcp_control_grant_minutes: MCP_CONTROL_GRANT_MINUTES_DEFAULT,
+            mcp_consent_timeout_secs: MCP_CONSENT_TIMEOUT_SECS_DEFAULT,
+            mcp_consent_timeout_allow: false,
             sftp_max_parallel_transfers: default_sftp_max_parallel_transfers(),
+            sftp_show_local_directory: true,
+            sftp_download_directory: None,
+            keymap: BTreeMap::new(),
         }
     }
 }
@@ -929,6 +1649,8 @@ pub enum PanelId {
     Tunnels,
     QuickCommands,
     Transfers,
+    /// Host-rendered panes contributed by `panel.provider` plugins.
+    Plugins,
 }
 
 impl PanelId {
@@ -942,6 +1664,7 @@ impl PanelId {
             Self::Tunnels => "tunnels",
             Self::QuickCommands => "quick_commands",
             Self::Transfers => "transfers",
+            Self::Plugins => "plugins",
         }
     }
 }
@@ -952,15 +1675,108 @@ impl fmt::Display for PanelId {
     }
 }
 
-/// Side of the main window a panel stack lives on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Side of the main window a dock region lives on (Left / Right / Bottom; no Top per D40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelSide {
     Left,
     Right,
+    Bottom,
 }
 
-/// A panel placed in a left/right stack along with its collapsed state.
+impl PanelSide {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
+/// Six JetBrains-style anchor slots on the left and right tool stripes (D40).
+///
+/// * Left stripe: `LeftTop` — `LeftBottom` (top section), `BottomLeft` (bottom corner).
+/// * Right stripe: `RightTop` — `RightBottom` (top section), `BottomRight` (bottom corner).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockSlot {
+    LeftTop,
+    LeftBottom,
+    RightTop,
+    RightBottom,
+    BottomLeft,
+    BottomRight,
+}
+
+impl DockSlot {
+    /// All six slots in canonical stripe order.
+    pub const ALL: [Self; 6] = [
+        Self::LeftTop,
+        Self::LeftBottom,
+        Self::BottomLeft,
+        Self::RightTop,
+        Self::RightBottom,
+        Self::BottomRight,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LeftTop => "left_top",
+            Self::LeftBottom => "left_bottom",
+            Self::RightTop => "right_top",
+            Self::RightBottom => "right_bottom",
+            Self::BottomLeft => "bottom_left",
+            Self::BottomRight => "bottom_right",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "left_top" | "left-top" => Some(Self::LeftTop),
+            "left_bottom" | "left-bottom" => Some(Self::LeftBottom),
+            "right_top" | "right-top" => Some(Self::RightTop),
+            "right_bottom" | "right-bottom" => Some(Self::RightBottom),
+            "bottom_left" | "bottom-left" => Some(Self::BottomLeft),
+            "bottom_right" | "bottom-right" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    /// The dock region (`Left`, `Right`, or `Bottom`) this slot renders into.
+    #[must_use]
+    pub const fn side(self) -> PanelSide {
+        match self {
+            Self::LeftTop | Self::LeftBottom => PanelSide::Left,
+            Self::RightTop | Self::RightBottom => PanelSide::Right,
+            Self::BottomLeft | Self::BottomRight => PanelSide::Bottom,
+        }
+    }
+
+    /// Paired slot sharing the same dock region.
+    #[must_use]
+    pub const fn pair(self) -> Self {
+        match self {
+            Self::LeftTop => Self::LeftBottom,
+            Self::LeftBottom => Self::LeftTop,
+            Self::RightTop => Self::RightBottom,
+            Self::RightBottom => Self::RightTop,
+            Self::BottomLeft => Self::BottomRight,
+            Self::BottomRight => Self::BottomLeft,
+        }
+    }
+}
+
+impl fmt::Display for DockSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A panel placed in a left/right stack along with its collapsed state (legacy N3 shape).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelSlot {
     /// Which panel occupies this slot.
@@ -972,28 +1788,50 @@ pub struct PanelSlot {
 
 /// Persisted dock layout (`[ui.layout]`).
 ///
-/// `left_ratios`/`right_ratios` hold stack split fractions (one per boundary,
-/// i.e. `panels.len() - 1` entries); an empty list means "split evenly".
+/// D40 adopts the 6-slot Tool Stripe + Left/Right/Bottom layout:
+/// `panel_slots` assigns each dockable panel to one of the 6 [`DockSlot`]s;
+/// `active_slots` records which single panel (if any) is currently open in each
+/// slot. Region dimensions (`left_width`, `right_width`, `bottom_height`) and
+/// paired split ratios (`left_split_ratio`, `right_split_ratio`,
+/// `bottom_split_ratio`) persist independently of which panel is open.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayoutProfile {
-    /// Left stack, top to bottom.
+    /// Legacy left stack, kept for backward-compatible config deserialization.
     #[serde(default = "default_left_panels")]
     pub left: Vec<PanelSlot>,
-    /// Right stack, top to bottom.
+    /// Legacy right stack, kept for backward-compatible config deserialization.
     #[serde(default = "default_right_panels")]
     pub right: Vec<PanelSlot>,
-    /// Vertical split ratios for the left stack.
+    /// Legacy vertical split ratios for the left stack.
     #[serde(default)]
     pub left_ratios: Vec<f32>,
-    /// Vertical split ratios for the right stack.
+    /// Legacy vertical split ratios for the right stack.
     #[serde(default)]
     pub right_ratios: Vec<f32>,
-    /// Persisted width of the left stack in logical pixels.
+    /// Persisted width of the left dock in logical pixels.
     #[serde(default = "default_left_width")]
     pub left_width: u32,
-    /// Persisted width of the right stack in logical pixels.
+    /// Persisted width of the right dock in logical pixels.
     #[serde(default = "default_right_width")]
     pub right_width: u32,
+    /// Persisted height of the bottom dock in logical pixels.
+    #[serde(default = "default_bottom_height")]
+    pub bottom_height: u32,
+    /// Split ratio (`LeftTop` share, 0..1) when both `LeftTop` and `LeftBottom` are open.
+    #[serde(default = "default_split_ratio")]
+    pub left_split_ratio: f32,
+    /// Split ratio (`RightTop` share, 0..1) when both `RightTop` and `RightBottom` are open.
+    #[serde(default = "default_split_ratio")]
+    pub right_split_ratio: f32,
+    /// Split ratio (`BottomLeft` share, 0..1) when both `BottomLeft` and `BottomRight` are open.
+    #[serde(default = "default_bottom_split_ratio")]
+    pub bottom_split_ratio: f32,
+    /// Slot assignment for each dockable panel.
+    #[serde(default = "default_panel_slots")]
+    pub panel_slots: BTreeMap<PanelId, DockSlot>,
+    /// Active (visible) panel per slot; absent slot means hidden.
+    #[serde(default = "default_active_slots")]
+    pub active_slots: BTreeMap<DockSlot, PanelId>,
     /// Side collapsed automatically in narrow windows, when the user pinned one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrow_collapsed_side: Option<PanelSide>,
@@ -1008,6 +1846,12 @@ impl Default for LayoutProfile {
             right_ratios: Vec::new(),
             left_width: default_left_width(),
             right_width: default_right_width(),
+            bottom_height: default_bottom_height(),
+            left_split_ratio: default_split_ratio(),
+            right_split_ratio: default_split_ratio(),
+            bottom_split_ratio: default_bottom_split_ratio(),
+            panel_slots: default_panel_slots(),
+            active_slots: default_active_slots(),
             narrow_collapsed_side: None,
         }
     }
@@ -1023,7 +1867,9 @@ pub struct QuickConnectProfile {
     #[serde(default = "default_quick_connect_limit")]
     pub limit: usize,
     /// Recently used targets, newest first. Targets are normalized on load.
-    #[serde(default)]
+    ///
+    /// Persisted in `{config_dir}/quick_connect_history.toml`, not in `config.toml`.
+    #[serde(default, skip_serializing)]
     pub history: Vec<QuickConnectEntry>,
 }
 
@@ -1073,6 +1919,9 @@ pub struct KeyProfile {
     /// Secret store reference holding the private key material.
     #[serde(default)]
     pub secret_ref: String,
+    /// Secret store reference holding an optional remembered passphrase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_secret_ref: Option<String>,
     /// Optional user comment (defaults to the key's own comment when absent).
     #[serde(default)]
     pub comment: Option<String>,
@@ -1221,6 +2070,34 @@ impl ConfigDocument {
         self.resolve_session_parts(session, &folder_chain)
     }
 
+    /// Returns the session's own configured auth (inline `session.auth` or legacy `auth_profiles` lookup).
+    #[must_use]
+    pub fn resolve_session_own_auth<'a>(
+        &'a self,
+        session: &'a SessionProfile,
+    ) -> Option<&'a AuthProfile> {
+        session.auth.as_ref().or_else(|| {
+            session
+                .auth_profile_id
+                .as_deref()
+                .and_then(|id| self.auth_profiles.get(id))
+        })
+    }
+
+    /// Returns a folder's own configured auth (inline `folder.auth` or legacy `auth_profiles` lookup).
+    #[must_use]
+    pub fn resolve_folder_own_auth<'a>(
+        &'a self,
+        folder: &'a FolderProfile,
+    ) -> Option<&'a AuthProfile> {
+        folder.auth.as_ref().or_else(|| {
+            folder
+                .auth_profile_id
+                .as_deref()
+                .and_then(|id| self.auth_profiles.get(id))
+        })
+    }
+
     /// Merges a session (or draft) over its nearest-first folder chain and the
     /// document defaults.
     fn resolve_session_parts(
@@ -1228,6 +2105,99 @@ impl ConfigDocument {
         session: &SessionProfile,
         folder_chain: &[&FolderProfile],
     ) -> ResolvedSessionProfile {
+        let mut resolved_session = session.clone();
+        let explicit = session.explicit_pages_or_inferred();
+
+        // --- Connection page: page-level inherit by session type -------------
+        if !explicit.connection {
+            match session.session_type {
+                SessionType::Ssh => {
+                    let connection = folder_chain
+                        .iter()
+                        .find_map(|folder| folder.ssh_connection.as_ref())
+                        .cloned()
+                        .unwrap_or_default();
+                    resolved_session.host = connection.host;
+                    resolved_session.port = connection.port;
+                    resolved_session.encoding = connection.encoding;
+                }
+                SessionType::Telnet => {
+                    let connection = folder_chain
+                        .iter()
+                        .find_map(|folder| folder.telnet_connection.as_ref())
+                        .cloned()
+                        .unwrap_or_default();
+                    resolved_session.host = connection.host;
+                    resolved_session.port = connection.port;
+                    resolved_session.encoding = connection.encoding;
+                    resolved_session.telnet = Some(TelnetProfile {
+                        local_echo: connection.local_echo,
+                    });
+                }
+                SessionType::Serial => {
+                    let connection = folder_chain
+                        .iter()
+                        .find_map(|folder| folder.serial_connection.as_ref())
+                        .cloned()
+                        .unwrap_or_default();
+                    resolved_session.host = connection.serial.port.clone();
+                    resolved_session.port = 0;
+                    resolved_session.encoding = connection.encoding;
+                    resolved_session.serial = Some(connection.serial);
+                }
+                SessionType::Local => {
+                    resolved_session.host.clear();
+                    resolved_session.port = 0;
+                    resolved_session.encoding = Encoding::Utf8;
+                }
+            }
+        }
+
+        // --- Authentication page (SSH): username + auth + algorithms --------
+        let auth = if session.session_type == SessionType::Ssh {
+            if !explicit.authentication {
+                let inherited = folder_chain.iter().find_map(|folder| {
+                    if let Some(page) = folder.ssh_authentication.as_ref() {
+                        Some((
+                            page.username.clone(),
+                            page.auth.clone(),
+                            page.auth_profile_id.clone(),
+                            page.algorithms.clone(),
+                        ))
+                    } else if folder.auth.is_some() || folder.auth_profile_id.is_some() {
+                        Some((
+                            None,
+                            folder.auth.clone(),
+                            folder.auth_profile_id.clone(),
+                            None,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let (username, own_auth, auth_profile_id, algorithms) =
+                    inherited.unwrap_or((None, None, None, None));
+                resolved_session.username = username;
+                resolved_session.auth = own_auth;
+                resolved_session.auth_profile_id = auth_profile_id;
+                resolved_session.algorithms = algorithms;
+            }
+            resolved_session.auth.clone().or_else(|| {
+                resolved_session
+                    .auth_profile_id
+                    .as_deref()
+                    .and_then(|id| self.auth_profiles.get(id))
+                    .cloned()
+            })
+        } else {
+            self.resolve_session_own_auth(session).cloned().or_else(|| {
+                folder_chain
+                    .iter()
+                    .find_map(|folder| self.resolve_folder_own_auth(folder))
+                    .cloned()
+            })
+        };
+
         let appearance = nearest_or(
             std::iter::once(session.appearance.as_ref())
                 .chain(folder_chain.iter().map(|folder| folder.appearance.as_ref())),
@@ -1241,11 +2211,6 @@ impl ConfigDocument {
         )
         .clone();
         let terminal = resolve_terminal_profile(session, folder_chain, &self.terminal);
-        let auth_profile_id = session.auth_profile_id.as_deref().or_else(|| {
-            folder_chain
-                .iter()
-                .find_map(|folder| folder.auth_profile_id.as_deref())
-        });
         let proxy_profile_id = session.proxy_profile_id.as_deref().or_else(|| {
             folder_chain
                 .iter()
@@ -1274,9 +2239,7 @@ impl ConfigDocument {
             .cloned();
 
         ResolvedSessionProfile {
-            auth: auth_profile_id
-                .and_then(|auth_id| self.auth_profiles.get(auth_id))
-                .cloned(),
+            auth,
             proxy: proxy_profile_id
                 .and_then(|proxy_id| self.proxy_profiles.get(proxy_id))
                 .cloned(),
@@ -1286,7 +2249,7 @@ impl ConfigDocument {
             logging,
             terminal,
             login_script,
-            session: session.clone(),
+            session: resolved_session,
         }
     }
 
@@ -1358,6 +2321,20 @@ impl ConfigDocument {
         if self.ui.mcp_port == 0 {
             self.ui.mcp_port = default_mcp_port();
         }
+        self.ui.mcp_control_grant_minutes = if self.ui.mcp_control_grant_minutes == 0 {
+            MCP_CONTROL_GRANT_MINUTES_DEFAULT
+        } else {
+            self.ui
+                .mcp_control_grant_minutes
+                .clamp(MCP_CONTROL_GRANT_MINUTES_MIN, MCP_CONTROL_GRANT_MINUTES_MAX)
+        };
+        self.ui.mcp_consent_timeout_secs = if self.ui.mcp_consent_timeout_secs == 0 {
+            MCP_CONSENT_TIMEOUT_SECS_DEFAULT
+        } else {
+            self.ui
+                .mcp_consent_timeout_secs
+                .clamp(MCP_CONSENT_TIMEOUT_SECS_MIN, MCP_CONSENT_TIMEOUT_SECS_MAX)
+        };
         // Control implies View (D34 / contract §14.3).
         if self.ui.mcp_control_user_connections {
             self.ui.mcp_view_user_connections = true;
@@ -1370,6 +2347,74 @@ impl ConfigDocument {
             let prefix = format!("folders[{}]", folder.id);
             sanitize_folder(folder, &prefix, &mut warnings);
         }
+        // Quick Command groups: normalize on load. Blank, multi-line or
+        // over-long names are dropped; missing/duplicate ids are repaired;
+        // entries beyond the group cap are dropped. Groups are independent of
+        // rows so legacy flat configs (no group table, no `group_id` field)
+        // load unchanged with every command ungrouped.
+        let mut seen_quick_command_group_ids = std::collections::BTreeSet::new();
+        self.quick_command_groups.retain_mut(|group| {
+            group.name = group.name.trim().to_owned();
+            if group.name.is_empty()
+                || group.name.chars().any(|ch| ch == '\n' || ch == '\r')
+                || group.name.chars().count() > QUICK_COMMAND_GROUP_NAME_MAX_CHARS
+            {
+                return false;
+            }
+            if group.id.trim().is_empty() || !seen_quick_command_group_ids.insert(group.id.clone())
+            {
+                group.id = crate::ids::generate_opaque_id("quick-command-group");
+                seen_quick_command_group_ids.insert(group.id.clone());
+            }
+            true
+        });
+        if self.quick_command_groups.len() > QUICK_COMMAND_GROUPS_MAX {
+            warnings.push(ConfigWarning::StorageNotice {
+                message: format!(
+                    "quick_commands: dropped {} group(s) beyond the maximum of {QUICK_COMMAND_GROUPS_MAX}",
+                    self.quick_command_groups.len() - QUICK_COMMAND_GROUPS_MAX
+                ),
+            });
+            self.quick_command_groups.truncate(QUICK_COMMAND_GROUPS_MAX);
+            seen_quick_command_group_ids = self
+                .quick_command_groups
+                .iter()
+                .map(|group| group.id.clone())
+                .collect();
+        }
+        // Quick Commands: normalize on load. Empty label/command rows cannot
+        // be run or edited meaningfully and are dropped; missing or duplicate
+        // ids are replaced so every row has a stable CRUD identity. Unknown
+        // group ids (deleted group / hand-edited TOML) fall back to ungrouped
+        // rather than dropping the command.
+        let mut seen_quick_command_ids = std::collections::BTreeSet::new();
+        self.quick_commands.retain_mut(|entry| {
+            entry.label = entry.label.trim().to_owned();
+            entry.command = entry.command.trim().to_owned();
+            entry.group_id = entry.group_id.trim().to_owned();
+            // The editor accepts single-line values only; rows hand-edited into
+            // a multi-line or over-long shape are dropped on load just like
+            // blank rows, so the persisted list always matches what the panel
+            // can edit and run.
+            if entry.label.is_empty()
+                || entry.command.is_empty()
+                || entry.label.chars().any(|ch| ch == '\n' || ch == '\r')
+                || entry.command.chars().any(|ch| ch == '\n' || ch == '\r')
+                || entry.label.chars().count() > QUICK_COMMAND_LABEL_MAX_CHARS
+                || entry.command.chars().count() > QUICK_COMMAND_COMMAND_MAX_CHARS
+            {
+                return false;
+            }
+            if entry.id.trim().is_empty() || !seen_quick_command_ids.insert(entry.id.clone()) {
+                entry.id = crate::ids::generate_opaque_id("quick-command");
+                seen_quick_command_ids.insert(entry.id.clone());
+            }
+            if !entry.group_id.is_empty() && !seen_quick_command_group_ids.contains(&entry.group_id)
+            {
+                entry.group_id.clear();
+            }
+            true
+        });
 
         warnings
     }
@@ -1736,6 +2781,17 @@ fn sanitize_tunnel_profile(profile: &mut TunnelProfile) {
             .take()
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+        forward.socks5_username = forward
+            .socks5_username
+            .take()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if forward.socks5_username.is_none() || forward.kind != TunnelForwardKind::Dynamic {
+            // Credentials only make sense for a Dynamic SOCKS5 listener and a
+            // password without a username can never authenticate.
+            forward.socks5_username = None;
+            forward.socks5_password = None;
+        }
     }
 }
 
@@ -1817,12 +2873,67 @@ const fn default_quick_connect_limit() -> usize {
     20
 }
 
+const fn default_serial_baud_rate() -> u32 {
+    115_200
+}
+
+const fn default_serial_data_bits() -> u8 {
+    8
+}
+
+fn is_default_serial_baud_rate(value: &u32) -> bool {
+    *value == default_serial_baud_rate()
+}
+
+fn is_default_serial_data_bits(value: &u8) -> bool {
+    *value == default_serial_data_bits()
+}
+
+fn is_default_value<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 const fn default_left_width() -> u32 {
     260
 }
 
 const fn default_right_width() -> u32 {
     280
+}
+
+const fn default_bottom_height() -> u32 {
+    260
+}
+
+const fn default_split_ratio() -> f32 {
+    0.5
+}
+
+const fn default_bottom_split_ratio() -> f32 {
+    0.62
+}
+
+fn default_panel_slots() -> BTreeMap<PanelId, DockSlot> {
+    BTreeMap::from([
+        (PanelId::Sessions, DockSlot::LeftTop),
+        (PanelId::Sftp, DockSlot::BottomLeft),
+        (PanelId::Transfers, DockSlot::BottomRight),
+        (PanelId::Tunnels, DockSlot::RightTop),
+        (PanelId::QuickCommands, DockSlot::RightBottom),
+        (PanelId::Plugins, DockSlot::LeftBottom),
+    ])
+}
+
+fn default_active_slots() -> BTreeMap<DockSlot, PanelId> {
+    BTreeMap::from([(DockSlot::LeftTop, PanelId::Sessions)])
 }
 
 fn default_left_panels() -> Vec<PanelSlot> {
@@ -1895,6 +3006,7 @@ mod tests {
                 left_width: 260,
                 right_width: 380,
                 narrow_collapsed_side: Some(PanelSide::Right),
+                ..LayoutProfile::default()
             },
             multi_window_enabled: false,
             reduce_motion: true,
@@ -1922,6 +3034,7 @@ mod tests {
             fingerprint: "SHA256:abc".to_owned(),
             public_key: "ssh-ed25519 AAAA work".to_owned(),
             secret_ref: "local://yshell/keys/key-1/material".to_owned(),
+            passphrase_secret_ref: None,
             comment: Some("work key".to_owned()),
         }];
         document.folders[0].terminal = Some(TerminalProfile {
@@ -1953,11 +3066,21 @@ mod tests {
             !toml.contains("[[keys]]") && !toml.contains("secret_ref"),
             "keys must not serialize into config.toml"
         );
+        assert!(
+            !toml.contains("auth_profiles")
+                && !toml.contains("proxy_profiles")
+                && !toml.contains("[[quick_connect.history]]")
+                && !toml.contains("[tunnel]"),
+            "externalized sections must not serialize into config.toml:\n{toml}"
+        );
         let parsed = ConfigDocument::from_toml_str(&toml).expect("parse");
 
         assert_eq!(parsed.ui, document.ui);
-        assert_eq!(parsed.quick_connect, document.quick_connect);
-        assert_eq!(parsed.auth_profiles, document.auth_profiles);
+        assert_eq!(parsed.quick_connect.enabled, document.quick_connect.enabled);
+        assert_eq!(parsed.quick_connect.limit, document.quick_connect.limit);
+        assert!(parsed.quick_connect.history.is_empty());
+        assert!(parsed.auth_profiles.is_empty());
+        assert!(parsed.proxy_profiles.is_empty());
         assert!(parsed.folders.is_empty());
         assert!(parsed.keys.is_empty());
     }
@@ -2095,24 +3218,30 @@ mod tests {
 
     #[test]
     fn keyboard_interactive_auth_profile_round_trips() {
+        let mut session = SessionProfile::new("s-kbdint", "Kbd", "example.test");
+        session.auth = Some(AuthProfile {
+            id: "auth-kbdint".to_owned(),
+            name: "Keyboard Interactive".to_owned(),
+            method: AuthMethod::KeyboardInteractive {
+                secret_key: "local://yshell/auth-kbdint/keyboard-interactive".to_owned(),
+            },
+        });
+
+        let session_toml = toml::to_string(&session).expect("serialize session");
+        let parsed_session: SessionProfile = toml::from_str(&session_toml).expect("parse session");
+        assert_eq!(parsed_session, session);
+
         let document = ConfigDocument {
             auth_profiles: BTreeMap::from([(
                 "auth-kbdint".to_owned(),
-                AuthProfile {
-                    id: "auth-kbdint".to_owned(),
-                    name: "Keyboard Interactive".to_owned(),
-                    method: AuthMethod::KeyboardInteractive {
-                        secret_key: "local://yshell/auth-kbdint/keyboard-interactive".to_owned(),
-                    },
-                },
+                session.auth.clone().expect("auth"),
             )]),
             ..ConfigDocument::default()
         };
-
-        let toml = document.to_toml_string().expect("serialize");
-        let parsed = ConfigDocument::from_toml_str(&toml).expect("parse");
-
-        assert_eq!(parsed, document);
+        let config_toml = document.to_toml_string().expect("serialize config");
+        assert!(!config_toml.contains("auth_profiles"));
+        let reparsed = ConfigDocument::from_toml_str(&config_toml).expect("parse");
+        assert!(reparsed.auth_profiles.is_empty());
     }
 
     #[test]
@@ -2190,6 +3319,13 @@ path = "/home/me/.ssh/id_ed25519"
         assert_eq!(parsed.terminal.scrollback_lines, 2_000);
         let session = parsed.find_session("legacy").expect("session survives");
         assert_eq!(session.host, "example.test");
+        // Legacy SSH sessions stay SSH with default encoding and no
+        // Telnet/serial/algorithm overrides.
+        assert_eq!(session.session_type, SessionType::Ssh);
+        assert_eq!(session.encoding, Encoding::default());
+        assert!(session.telnet.is_none());
+        assert!(session.serial.is_none());
+        assert!(session.algorithms.is_none());
         assert_eq!(
             session
                 .terminal
@@ -2344,6 +3480,10 @@ fallback_fonts = ["/fonts/only.ttf"]
         assert_eq!(defaulted.ui.layout.left_width, 260);
         assert_eq!(defaulted.ui.layout.right_width, 280);
         assert_eq!(defaulted.ui.layout.narrow_collapsed_side, None);
+        assert_eq!(
+            defaulted.ui.layout.panel_slots.get(&PanelId::Plugins),
+            Some(&DockSlot::LeftBottom)
+        );
 
         let document = ConfigDocument {
             ui: sample_ui(),
@@ -2403,6 +3543,24 @@ collapsed = true
     }
 
     #[test]
+    fn resident_in_tray_defaults_off_and_round_trips() {
+        // 旧配置没有这个字段：默认关闭（窗口全关即退出），且常驻不会顺带打开 MCP。
+        let defaulted = ConfigDocument::from_toml_str("schema_version = 2\n").expect("parse");
+        assert!(!defaulted.ui.resident_in_tray);
+        assert!(!defaulted.ui.mcp_enabled);
+        assert!(!UiProfile::default().resident_in_tray);
+
+        let mut document = ConfigDocument::default();
+        document.ui.resident_in_tray = true;
+        let toml = document.to_toml_string().expect("serialize");
+        assert!(toml.contains("resident_in_tray = true"));
+        let reparsed = ConfigDocument::from_toml_str(&toml).expect("parse");
+        assert!(reparsed.ui.resident_in_tray);
+        // 与 mcp_enabled 独立：常驻打开不代表 MCP 打开。
+        assert!(!reparsed.ui.mcp_enabled);
+    }
+
+    #[test]
     fn panel_id_serializes_as_snake_case() {
         let cases = [
             (PanelId::Sessions, "sessions"),
@@ -2411,6 +3569,7 @@ collapsed = true
             (PanelId::Tunnels, "tunnels"),
             (PanelId::QuickCommands, "quick_commands"),
             (PanelId::Transfers, "transfers"),
+            (PanelId::Plugins, "plugins"),
         ];
         for (panel, expected) in cases {
             let value = toml::Value::try_from(panel).expect("serialize");
@@ -2440,8 +3599,14 @@ collapsed = true
         };
 
         let toml = document.to_toml_string().expect("serialize");
+        assert!(!toml.contains("history"));
         let reparsed = ConfigDocument::from_toml_str(&toml).expect("parse");
-        assert_eq!(reparsed, document);
+        assert_eq!(
+            reparsed.quick_connect.enabled,
+            document.quick_connect.enabled
+        );
+        assert_eq!(reparsed.quick_connect.limit, document.quick_connect.limit);
+        assert!(reparsed.quick_connect.history.is_empty());
     }
 
     #[test]
@@ -2591,6 +3756,7 @@ host = "example.test"
             MultiLinePastePolicy::Ask
         );
         assert!(!document.ui.terminal_auto_copy);
+        assert_eq!(document.ui.terminal_wide_line_mode, WideLineMode::Truncate);
         assert_eq!(document.sftp.conflict_action, SftpConflictAction::Ask);
         assert!(document.sftp.show_hidden);
         assert!(document.sftp.external_editor.is_none());
@@ -2606,6 +3772,7 @@ terminal_middle_click = "do_nothing"
 terminal_right_click = "paste"
 terminal_multi_line_paste = "block"
 terminal_auto_copy = true
+terminal_wide_line_mode = "wrap"
 
 [sftp]
 show_hidden = false
@@ -2626,6 +3793,7 @@ external_editor = "code"
             MultiLinePastePolicy::Block
         );
         assert!(document.ui.terminal_auto_copy);
+        assert_eq!(document.ui.terminal_wide_line_mode, WideLineMode::Wrap);
         assert!(!document.sftp.show_hidden);
         assert_eq!(document.sftp.conflict_action, SftpConflictAction::Replace);
         assert_eq!(document.sftp.external_editor.as_deref(), Some("code"));
@@ -2634,6 +3802,37 @@ external_editor = "code"
         let reparsed = ConfigDocument::from_toml_str(&serialized).expect("reparse");
         assert_eq!(reparsed.ui, document.ui);
         assert_eq!(reparsed.sftp, document.sftp);
+    }
+
+    #[test]
+    fn sftp_local_directory_visibility_and_download_directory_round_trip() {
+        let defaulted = ConfigDocument::from_toml_str("schema_version = 2\n").expect("parse");
+        assert!(defaulted.ui.sftp_show_local_directory);
+        assert_eq!(defaulted.ui.sftp_download_directory, None);
+        assert!(UiProfile::default().sftp_show_local_directory);
+        assert_eq!(UiProfile::default().sftp_download_directory, None);
+
+        let document = ConfigDocument::from_toml_str(
+            r#"
+schema_version = 2
+
+[ui]
+sftp_show_local_directory = false
+sftp_download_directory = "D:\\Downloads\\yshell"
+"#,
+        )
+        .expect("parse");
+        assert!(!document.ui.sftp_show_local_directory);
+        assert_eq!(
+            document.ui.sftp_download_directory.as_deref(),
+            Some("D:\\Downloads\\yshell")
+        );
+
+        let serialized = document.to_toml_string().expect("serialize");
+        assert!(serialized.contains("sftp_show_local_directory = false"));
+        assert!(serialized.contains("sftp_download_directory = "));
+        let reparsed = ConfigDocument::from_toml_str(&serialized).expect("reparse");
+        assert_eq!(reparsed.ui, document.ui);
     }
 
     #[test]
@@ -2652,6 +3851,7 @@ external_editor = "code"
             ProxyProfile {
                 id: "proxy-folder".to_owned(),
                 name: "Folder proxy".to_owned(),
+                plugin_id: None,
                 protocol: ProxyProtocol::Socks5,
                 host: "proxy.test".to_owned(),
                 port: 1080,
@@ -2677,6 +3877,8 @@ external_editor = "code"
                 bind_port: 8080,
                 target_host: "db.test".to_owned(),
                 target_port: 5432,
+                socks5_username: None,
+                socks5_password: None,
             }],
         });
         folder.login_script = Some(LoginScriptProfile {
@@ -2722,6 +3924,162 @@ external_editor = "code"
             .login_script
             .as_ref()
             .is_some_and(LoginScriptProfile::is_empty));
+    }
+
+    #[test]
+    fn folder_connection_defaults_inherit_by_session_type() {
+        let mut document = ConfigDocument::default();
+        let mut folder = FolderProfile::new("ops", "Ops");
+        folder.ssh_connection = Some(SshConnectionProfile {
+            host: "ssh.ops.test".to_owned(),
+            port: 2222,
+            encoding: Encoding::Utf8,
+        });
+        folder.telnet_connection = Some(TelnetConnectionProfile {
+            host: "telnet.ops.test".to_owned(),
+            port: 2323,
+            encoding: Encoding::Utf8,
+            local_echo: TelnetLocalEcho::ForceLocal,
+        });
+        folder.serial_connection = Some(SerialConnectionProfile {
+            serial: SerialProfile {
+                port: "COM7".to_owned(),
+                baud_rate: 9600,
+                ..SerialProfile::default()
+            },
+            encoding: Encoding::Utf8,
+        });
+
+        let inherit = Some(SessionExplicitPages {
+            connection: false,
+            authentication: false,
+        });
+        let mut ssh = SessionProfile::new("ssh", "SSH", "ignored.example");
+        ssh.explicit_pages = inherit;
+        folder.sessions.push(ssh);
+        let mut telnet = SessionProfile::new_telnet("telnet", "Telnet", "ignored", 1);
+        telnet.explicit_pages = inherit;
+        folder.sessions.push(telnet);
+        let mut serial = SessionProfile::new_serial(
+            "serial",
+            "Serial",
+            SerialProfile {
+                port: "COM1".to_owned(),
+                ..SerialProfile::default()
+            },
+        );
+        serial.explicit_pages = inherit;
+        folder.sessions.push(serial);
+        let mut local = SessionProfile::new_local("local", "Local");
+        local.explicit_pages = inherit;
+        folder.sessions.push(local);
+
+        // Nearest folder wins over its parent.
+        let mut child = FolderProfile::new("child", "Child");
+        child.ssh_connection = Some(SshConnectionProfile {
+            host: "ssh.child.test".to_owned(),
+            port: 2200,
+            encoding: Encoding::Utf8,
+        });
+        let mut child_ssh = SessionProfile::new("child-ssh", "Child SSH", "ignored");
+        child_ssh.explicit_pages = inherit;
+        child.sessions.push(child_ssh);
+        folder.folders.push(child);
+        document.folders.push(folder);
+
+        let resolved = document.resolve_session("ssh").expect("ssh resolve");
+        assert_eq!(resolved.session.host, "ssh.ops.test");
+        assert_eq!(resolved.session.port, 2222);
+        let resolved = document.resolve_session("telnet").expect("telnet resolve");
+        assert_eq!(resolved.session.host, "telnet.ops.test");
+        assert_eq!(resolved.session.port, 2323);
+        assert_eq!(
+            resolved.session.effective_telnet().local_echo,
+            TelnetLocalEcho::ForceLocal
+        );
+        let resolved = document.resolve_session("serial").expect("serial resolve");
+        assert_eq!(resolved.session.host, "COM7");
+        assert_eq!(resolved.session.effective_serial().baud_rate, 9600);
+        assert_eq!(resolved.session.port, 0);
+        let local = document.resolve_session("local").expect("local resolve");
+        assert!(local.session.host.is_empty());
+        assert_eq!(local.session.port, 0);
+        let child = document
+            .resolve_session("child-ssh")
+            .expect("child resolve");
+        assert_eq!(child.session.host, "ssh.child.test");
+        assert_eq!(child.session.port, 2200);
+
+        // An explicit Connection page keeps the session's own values.
+        let explicit = SessionProfile::new("explicit", "Explicit", "own.example");
+        document.folders[0].sessions.push(explicit);
+        let resolved = document
+            .resolve_session("explicit")
+            .expect("explicit resolve");
+        assert_eq!(resolved.session.host, "own.example");
+        assert_eq!(resolved.session.port, 22);
+    }
+
+    #[test]
+    fn folder_authentication_page_inherits_username_auth_and_algorithms() {
+        let mut document = ConfigDocument::default();
+        let policy = yshell_ssh::SshAlgorithmPolicy::default();
+        let mut folder = FolderProfile::new("ops", "Ops");
+        folder.ssh_authentication = Some(SshAuthenticationProfile {
+            username: Some("ops-user".to_owned()),
+            auth: Some(AuthProfile {
+                id: "auth-ops".to_owned(),
+                name: "Ops agent".to_owned(),
+                method: AuthMethod::Agent,
+            }),
+            auth_profile_id: None,
+            algorithms: Some(policy.clone()),
+        });
+        let mut ssh = SessionProfile::new("ssh", "SSH", "host.test");
+        ssh.username = Some("own-user".to_owned());
+        ssh.explicit_pages = Some(SessionExplicitPages {
+            connection: true,
+            authentication: false,
+        });
+        folder.sessions.push(ssh);
+        document.folders.push(folder);
+
+        let resolved = document.resolve_session("ssh").expect("resolve");
+        assert_eq!(resolved.session.username.as_deref(), Some("ops-user"));
+        assert_eq!(
+            resolved.auth.as_ref().map(|auth| auth.id.as_str()),
+            Some("auth-ops")
+        );
+        assert_eq!(resolved.session.effective_algorithms(), policy);
+
+        // Draft preview with an inheriting Authentication page resolves the same.
+        let mut draft = SessionProfile::new("draft", "Draft", "host.test");
+        draft.explicit_pages = Some(SessionExplicitPages {
+            connection: true,
+            authentication: false,
+        });
+        let preview = document.resolve_session_draft(&draft, "ops");
+        assert_eq!(preview.session.username.as_deref(), Some("ops-user"));
+        assert!(preview.auth.is_some());
+    }
+
+    #[test]
+    fn legacy_session_without_markers_keeps_explicit_connection() {
+        let mut document = ConfigDocument::default();
+        let mut folder = FolderProfile::new("ops", "Ops");
+        folder.ssh_connection = Some(SshConnectionProfile {
+            host: "folder.test".to_owned(),
+            port: 2222,
+            encoding: Encoding::Utf8,
+        });
+        let legacy = SessionProfile::new("legacy", "Legacy", "legacy.test");
+        assert!(legacy.explicit_pages.is_none());
+        folder.sessions.push(legacy);
+        document.folders.push(folder);
+
+        let resolved = document.resolve_session("legacy").expect("resolve");
+        assert_eq!(resolved.session.host, "legacy.test");
+        assert_eq!(resolved.session.port, 22);
     }
 
     #[test]
@@ -2806,6 +4164,74 @@ forwards = [{ name = "  ", enabled = true, kind = "local", bind_host = "127.0.0.
         let session_tunnel = session.tunnel.as_ref().expect("session tunnel");
         assert!(session_tunnel.forwards[0].name.is_none());
         assert!(session_tunnel.forwards[0].enabled);
+    }
+
+    #[test]
+    fn tunnel_socks5_credentials_are_kept_only_for_dynamic_forwards_and_trimmed() {
+        let input = r##"
+schema_version = 2
+
+[[folders]]
+id = "f"
+name = "F"
+
+[folders.tunnel]
+forwards = [
+  { name = "socks", enabled = true, kind = "dynamic", bind_host = "127.0.0.1", bind_port = 1080, target_host = "", target_port = 0, socks5_username = "  alice  ", socks5_password = " p@ss word " },
+  { name = "local", enabled = true, kind = "local", bind_host = "127.0.0.1", bind_port = 8080, target_host = "db.test", target_port = 5432, socks5_username = "bob", socks5_password = "x" },
+  { name = "noauth", enabled = true, kind = "dynamic", bind_host = "127.0.0.1", bind_port = 1081, target_host = "", target_port = 0, socks5_username = "   ", socks5_password = "orphan" },
+]
+
+[[folders.sessions]]
+id = "s"
+name = "S"
+host = "h"
+"##;
+        let document = ConfigDocument::from_toml_str(input).expect("parse");
+        let forwards = &document.folders[0]
+            .tunnel
+            .as_ref()
+            .expect("tunnel")
+            .forwards;
+        assert_eq!(forwards[0].socks5_username.as_deref(), Some("alice"));
+        assert_eq!(
+            forwards[0].socks5_password.as_deref(),
+            Some(" p@ss word "),
+            "passwords are kept verbatim (spaces may be part of the secret)"
+        );
+        assert_eq!(forwards[1].socks5_username, None, "auth is Dynamic-only");
+        assert_eq!(forwards[1].socks5_password, None);
+        assert_eq!(
+            forwards[2].socks5_username, None,
+            "blank username = no auth"
+        );
+        assert_eq!(forwards[2].socks5_password, None);
+
+        // Session files serialize through the session store; verify the
+        // forward's own TOML keeps configured credentials and omits absent /
+        // orphaned ones (old configs without these fields stay unchanged).
+        let socks_toml = toml::to_string(&forwards[0]).expect("serialize socks forward");
+        assert!(socks_toml.contains("socks5_username = \"alice\""));
+        assert!(socks_toml.contains("socks5_password = \" p@ss word \""));
+        let local_toml = toml::to_string(&forwards[1]).expect("serialize local forward");
+        assert!(!local_toml.contains("socks5"), "{local_toml}");
+        let noauth_toml = toml::to_string(&forwards[2]).expect("serialize noauth forward");
+        assert!(!noauth_toml.contains("socks5"), "{noauth_toml}");
+        assert!(!noauth_toml.contains("orphan"), "{noauth_toml}");
+        // Legacy forwards without the auth fields still parse as no-auth.
+        let legacy = r#"kind = "dynamic"
+bind_host = "127.0.0.1"
+bind_port = 1080
+target_host = ""
+target_port = 0
+"#;
+        let parsed: TunnelForward = toml::from_str(legacy).expect("legacy forward");
+        assert_eq!(parsed.socks5_username, None);
+        assert_eq!(parsed.socks5_password, None);
+        assert!(
+            parsed.enabled,
+            "legacy forwards keep the default On-connect flag"
+        );
     }
 
     #[test]
@@ -2899,6 +4325,18 @@ ansi = ["#000000", "#111111", "#222222", "#333333", "#444444", "#555555", "#6666
 
     #[test]
     fn keys_resolve_by_id_in_memory_and_auth_round_trips() {
+        let auth = AuthProfile {
+            id: "auth-1".to_owned(),
+            name: "Ops".to_owned(),
+            method: AuthMethod::PrivateKey {
+                key_id: Some("key-1".to_owned()),
+                path: String::new(),
+                passphrase_secret_key: Some("local://yshell/keys/key-1/passphrase".to_owned()),
+            },
+        };
+        let mut session = SessionProfile::new("s-ops", "Ops", "ops.test");
+        session.auth = Some(auth.clone());
+
         let document = ConfigDocument {
             keys: vec![KeyProfile {
                 id: "key-1".to_owned(),
@@ -2907,22 +4345,10 @@ ansi = ["#000000", "#111111", "#222222", "#333333", "#444444", "#555555", "#6666
                 fingerprint: "SHA256:xyz".to_owned(),
                 public_key: "ssh-ed25519 AAAA ops".to_owned(),
                 secret_ref: "local://yshell/keys/key-1/material".to_owned(),
+                passphrase_secret_ref: None,
                 comment: None,
             }],
-            auth_profiles: BTreeMap::from([(
-                "auth-1".to_owned(),
-                AuthProfile {
-                    id: "auth-1".to_owned(),
-                    name: "Ops".to_owned(),
-                    method: AuthMethod::PrivateKey {
-                        key_id: Some("key-1".to_owned()),
-                        path: String::new(),
-                        passphrase_secret_key: Some(
-                            "local://yshell/keys/key-1/passphrase".to_owned(),
-                        ),
-                    },
-                },
-            )]),
+            auth_profiles: BTreeMap::from([("auth-1".to_owned(), auth)]),
             ..ConfigDocument::default()
         };
 
@@ -2930,9 +4356,58 @@ ansi = ["#000000", "#111111", "#222222", "#333333", "#444444", "#555555", "#6666
         let toml = document.to_toml_string().expect("serialize");
         let reparsed = ConfigDocument::from_toml_str(&toml).expect("parse");
         assert!(reparsed.keys.is_empty());
-        let auth = reparsed.auth_profiles.get("auth-1").expect("auth");
-        assert_eq!(auth.method.private_key_id(), Some("key-1"));
-        assert_eq!(auth.method.private_key_path(), None);
+        assert!(reparsed.auth_profiles.is_empty());
+
+        let session_toml = toml::to_string(&session).expect("serialize session");
+        let reparsed_session: SessionProfile =
+            toml::from_str(&session_toml).expect("parse session");
+        let parsed_auth = reparsed_session.auth.as_ref().expect("inline auth");
+        assert_eq!(parsed_auth.method.private_key_id(), Some("key-1"));
+        assert_eq!(parsed_auth.method.private_key_path(), None);
+    }
+
+    #[test]
+    fn inline_folder_and_session_auth_override_legacy_references() {
+        let mut document = ConfigDocument::default();
+        let mut folder = FolderProfile::new("folder-1", "Servers");
+        folder.auth = Some(AuthProfile {
+            id: "auth-folder".to_owned(),
+            name: "Folder Agent".to_owned(),
+            method: AuthMethod::Agent,
+        });
+        let inherited = SessionProfile::new("s-inherit", "Inherit", "inherit.test");
+        let mut custom = SessionProfile::new("s-custom", "Custom", "custom.test");
+        custom.auth = Some(AuthProfile {
+            id: "auth-custom".to_owned(),
+            name: "Custom Password".to_owned(),
+            method: AuthMethod::Password {
+                secret_key: "local://yshell/secret-1".to_owned(),
+            },
+        });
+        folder.sessions.push(inherited);
+        folder.sessions.push(custom);
+        document.folders.push(folder);
+
+        assert!(document
+            .resolve_folder_own_auth(&document.folders[0])
+            .is_some());
+        assert!(document
+            .resolve_session_own_auth(&document.folders[0].sessions[0])
+            .is_none());
+        assert!(document
+            .resolve_session_own_auth(&document.folders[0].sessions[1])
+            .is_some());
+
+        let resolved_inherit = document.resolve_session("s-inherit").expect("inherit");
+        assert_eq!(
+            resolved_inherit.auth.expect("inherited auth").name,
+            "Folder Agent"
+        );
+        let resolved_custom = document.resolve_session("s-custom").expect("custom");
+        assert_eq!(
+            resolved_custom.auth.expect("custom auth").name,
+            "Custom Password"
+        );
     }
 
     #[test]
@@ -2969,6 +4444,7 @@ key_id = "key-1"
                 fingerprint: "SHA256:x".to_owned(),
                 public_key: "ssh-ed25519 AAAA".to_owned(),
                 secret_ref: "local://yshell/keys/key-1/material".to_owned(),
+                passphrase_secret_ref: None,
                 comment: None,
             }],
             ..ConfigDocument::default()
@@ -3063,5 +4539,603 @@ key_id = "key-1"
         assert!(document.ui.mcp_view_user_connections);
         assert_eq!(document.ui.mcp_port, default_mcp_port());
         assert_eq!(document.ui.mcp_listen.bind_host(), "0.0.0.0");
+    }
+
+    #[test]
+    fn mcp_control_grant_and_consent_timeout_defaults_and_round_trip() {
+        // 旧配置缺字段：使用默认值（60 分钟 / 60 秒 / 超时拒绝）。
+        let parsed = ConfigDocument::from_toml_str("schema_version = 2\n").expect("parse");
+        assert_eq!(
+            parsed.ui.mcp_control_grant_minutes,
+            MCP_CONTROL_GRANT_MINUTES_DEFAULT
+        );
+        assert_eq!(
+            parsed.ui.mcp_consent_timeout_secs,
+            MCP_CONSENT_TIMEOUT_SECS_DEFAULT
+        );
+        assert!(!parsed.ui.mcp_consent_timeout_allow);
+        assert_eq!(
+            UiProfile::default().mcp_control_grant_minutes,
+            MCP_CONTROL_GRANT_MINUTES_DEFAULT
+        );
+        assert_eq!(
+            UiProfile::default().mcp_consent_timeout_secs,
+            MCP_CONSENT_TIMEOUT_SECS_DEFAULT
+        );
+        assert!(!UiProfile::default().mcp_consent_timeout_allow);
+        assert_eq!(default_mcp_control_grant_minutes(), 60);
+        assert_eq!(default_mcp_consent_timeout_secs(), 60);
+
+        let mut document = ConfigDocument::default();
+        document.ui.mcp_control_grant_minutes = 15;
+        document.ui.mcp_consent_timeout_secs = 30;
+        document.ui.mcp_consent_timeout_allow = true;
+        let toml = document.to_toml_string().expect("serialize");
+        assert!(toml.contains("mcp_control_grant_minutes = 15"));
+        assert!(toml.contains("mcp_consent_timeout_secs = 30"));
+        assert!(toml.contains("mcp_consent_timeout_allow = true"));
+        let reparsed = ConfigDocument::from_toml_str(&toml).expect("parse");
+        assert_eq!(reparsed.ui.mcp_control_grant_minutes, 15);
+        assert_eq!(reparsed.ui.mcp_consent_timeout_secs, 30);
+        assert!(reparsed.ui.mcp_consent_timeout_allow);
+    }
+
+    #[test]
+    fn sanitize_mcp_control_grant_and_consent_timeout_clamps_and_falls_back() {
+        let mut document = ConfigDocument::default();
+        // `0` falls back to the default.
+        document.ui.mcp_control_grant_minutes = 0;
+        document.ui.mcp_consent_timeout_secs = 0;
+        let _ = document.sanitize();
+        assert_eq!(
+            document.ui.mcp_control_grant_minutes,
+            MCP_CONTROL_GRANT_MINUTES_DEFAULT
+        );
+        assert_eq!(
+            document.ui.mcp_consent_timeout_secs,
+            MCP_CONSENT_TIMEOUT_SECS_DEFAULT
+        );
+
+        // Above the accepted range clamps to the maximum.
+        document.ui.mcp_control_grant_minutes = u32::MAX;
+        document.ui.mcp_consent_timeout_secs = u32::MAX;
+        let _ = document.sanitize();
+        assert_eq!(
+            document.ui.mcp_control_grant_minutes,
+            MCP_CONTROL_GRANT_MINUTES_MAX
+        );
+        assert_eq!(
+            document.ui.mcp_consent_timeout_secs,
+            MCP_CONSENT_TIMEOUT_SECS_MAX
+        );
+
+        // Values inside the range are preserved, and the allow flag is kept.
+        document.ui.mcp_control_grant_minutes = 1;
+        document.ui.mcp_consent_timeout_secs = 1;
+        document.ui.mcp_consent_timeout_allow = true;
+        let _ = document.sanitize();
+        assert_eq!(document.ui.mcp_control_grant_minutes, 1);
+        assert_eq!(document.ui.mcp_consent_timeout_secs, 1);
+        assert!(document.ui.mcp_consent_timeout_allow);
+    }
+
+    #[test]
+    fn legacy_ssh_session_toml_defaults_to_ssh_utf8_and_none() {
+        let input = r#"
+id = "legacy-ssh"
+name = "Legacy SSH"
+host = "legacy.example.test"
+port = 2200
+username = "deploy"
+auth_profile_id = "auth-legacy"
+host_key_policy = "strict"
+icon = "server"
+tags = ["prod", "web"]
+"#;
+
+        let session: SessionProfile =
+            toml::from_str(input).expect("legacy SSH session should parse");
+
+        assert_eq!(session.session_type, SessionType::Ssh);
+        assert_eq!(session.encoding, Encoding::default());
+        assert!(session.telnet.is_none());
+        assert!(session.serial.is_none());
+        assert!(session.algorithms.is_none());
+        assert_eq!(
+            session.effective_algorithms(),
+            yshell_ssh::SshAlgorithmPolicy::default()
+        );
+        assert_eq!(session.effective_telnet(), TelnetProfile::default());
+        assert_eq!(session.effective_serial(), SerialProfile::default());
+
+        // Existing SSH fields survive unchanged.
+        assert_eq!(session.id, "legacy-ssh");
+        assert_eq!(session.name, "Legacy SSH");
+        assert_eq!(session.host, "legacy.example.test");
+        assert_eq!(session.port, 2200);
+        assert_eq!(session.username.as_deref(), Some("deploy"));
+        assert_eq!(session.auth_profile_id.as_deref(), Some("auth-legacy"));
+        assert_eq!(session.host_key_policy, Some(HostKeyPolicy::Strict));
+        assert_eq!(session.icon.as_deref(), Some("server"));
+        assert_eq!(session.tags, ["prod", "web"]);
+    }
+
+    #[test]
+    fn ssh_session_profile_round_trips_with_algorithms() {
+        let mut session = SessionProfile::new("ssh-1", "Prod", "prod.example.test");
+        session.username = Some("deploy".to_owned());
+        session.port = 2222;
+        session.algorithms = Some(yshell_ssh::SshAlgorithmPolicy::default());
+
+        let toml = toml::to_string(&session).expect("serialize SSH session");
+        assert!(toml.contains("type = \"ssh\""), "{toml}");
+        assert!(toml.contains("encoding = "), "{toml}");
+        assert!(toml.contains("[algorithms]"), "{toml}");
+        assert!(!toml.contains("[telnet]"), "{toml}");
+        assert!(!toml.contains("[serial]"), "{toml}");
+
+        let parsed: SessionProfile = toml::from_str(&toml).expect("parse SSH session");
+        assert_eq!(parsed, session);
+        assert_eq!(parsed.session_type, SessionType::Ssh);
+        assert!(parsed.telnet.is_none());
+        assert!(parsed.serial.is_none());
+        assert!(parsed.algorithms.is_some());
+        assert_eq!(
+            parsed.effective_algorithms(),
+            yshell_ssh::SshAlgorithmPolicy::default()
+        );
+    }
+
+    #[test]
+    fn telnet_session_profile_round_trips() {
+        let mut session =
+            SessionProfile::new_telnet("telnet-1", "Router", "router.example.test", 2323);
+        assert_eq!(session.session_type, SessionType::Telnet);
+        assert_eq!(session.host, "router.example.test");
+        assert_eq!(session.port, 2323);
+        assert_eq!(session.telnet, Some(TelnetProfile::default()));
+        assert_eq!(session.encoding, Encoding::default());
+        assert!(session.serial.is_none());
+        assert!(session.algorithms.is_none());
+
+        session.telnet = Some(TelnetProfile {
+            local_echo: TelnetLocalEcho::ForceLocal,
+        });
+        let toml = toml::to_string(&session).expect("serialize Telnet session");
+        assert!(toml.contains("type = \"telnet\""), "{toml}");
+        assert!(toml.contains("local_echo = \"force_local\""), "{toml}");
+        assert!(!toml.contains("[serial]"), "{toml}");
+        assert!(!toml.contains("[algorithms]"), "{toml}");
+
+        let parsed: SessionProfile = toml::from_str(&toml).expect("parse Telnet session");
+        assert_eq!(parsed, session);
+        assert_eq!(parsed.session_type, SessionType::Telnet);
+        assert_eq!(
+            parsed.effective_telnet().local_echo,
+            TelnetLocalEcho::ForceLocal
+        );
+    }
+
+    fn custom_serial_profile() -> SerialProfile {
+        SerialProfile {
+            port: "COM7".to_owned(),
+            baud_rate: 921_600,
+            data_bits: 7,
+            parity: SerialParity::Even,
+            stop_bits: SerialStopBits::Two,
+            flow_control: SerialFlowControl::Hardware,
+            local_echo: true,
+            newline: SerialNewline::CrLf,
+            dtr: false,
+            rts: false,
+            hex_display: true,
+            hex_send_newline: SerialNewline::Lf,
+        }
+    }
+
+    #[test]
+    fn serial_session_profile_round_trips() {
+        let profile = custom_serial_profile();
+        assert_eq!(profile.validate(), Ok(()));
+        let session = SessionProfile::new_serial("serial-1", "Console", profile.clone());
+        assert_eq!(session.session_type, SessionType::Serial);
+        assert_eq!(session.name, "Console");
+        assert_eq!(session.host, "COM7");
+        assert_eq!(session.port, 0);
+        assert_eq!(session.serial.as_ref(), Some(&profile));
+        assert_eq!(session.encoding, Encoding::default());
+        assert!(session.telnet.is_none());
+        assert!(session.algorithms.is_none());
+        assert_eq!(session.effective_serial(), profile);
+
+        let toml = toml::to_string(&session).expect("serialize serial session");
+        assert!(toml.contains("type = \"serial\""), "{toml}");
+        assert!(toml.contains("[serial]"), "{toml}");
+        assert!(toml.contains("port = \"COM7\""), "{toml}");
+        assert!(toml.contains("parity = \"even\""), "{toml}");
+        assert!(toml.contains("stop_bits = \"two\""), "{toml}");
+        assert!(toml.contains("flow_control = \"hardware\""), "{toml}");
+        assert!(toml.contains("newline = \"cr_lf\""), "{toml}");
+        assert!(toml.contains("hex_send_newline = \"lf\""), "{toml}");
+        assert!(!toml.contains("[telnet]"), "{toml}");
+        assert!(!toml.contains("[algorithms]"), "{toml}");
+
+        let parsed: SessionProfile = toml::from_str(&toml).expect("parse serial session");
+        assert_eq!(parsed, session);
+        assert_eq!(parsed.session_type, SessionType::Serial);
+        assert_eq!(parsed.serial.as_ref(), Some(&profile));
+        assert_eq!(parsed.effective_serial(), profile);
+
+        // A serial session using only default values still round-trips as
+        // `Some(..)`: the empty `[serial]` table stays explicit on write.
+        let default_session = SessionProfile::new_serial(
+            "serial-default",
+            "Default serial",
+            SerialProfile::default(),
+        );
+        let default_toml =
+            toml::to_string(&default_session).expect("serialize default serial session");
+        assert!(default_toml.contains("[serial]"), "{default_toml}");
+        let parsed_default: SessionProfile =
+            toml::from_str(&default_toml).expect("parse default serial session");
+        assert_eq!(parsed_default, default_session);
+        assert_eq!(parsed_default.serial, Some(SerialProfile::default()));
+    }
+
+    #[test]
+    fn serial_profile_defaults_serde_and_toml_format() {
+        let defaulted = SerialProfile::default();
+        assert!(defaulted.port.is_empty());
+        assert_eq!(defaulted.baud_rate, 115_200);
+        assert_eq!(defaulted.data_bits, 8);
+        assert_eq!(defaulted.parity, SerialParity::None);
+        assert_eq!(defaulted.stop_bits, SerialStopBits::One);
+        assert_eq!(defaulted.flow_control, SerialFlowControl::None);
+        assert!(!defaulted.local_echo);
+        assert_eq!(defaulted.newline, SerialNewline::Cr);
+        assert!(defaulted.dtr);
+        assert!(defaulted.rts);
+        assert!(!defaulted.hex_display);
+        assert_eq!(defaulted.hex_send_newline, SerialNewline::Cr);
+
+        // A partial table fills every omitted field from the built-in defaults.
+        let parsed: SerialProfile =
+            toml::from_str("port = \"COM3\"\n").expect("parse partial serial profile");
+        assert_eq!(
+            parsed,
+            SerialProfile {
+                port: "COM3".to_owned(),
+                ..SerialProfile::default()
+            }
+        );
+        assert!(parsed.dtr);
+        assert!(parsed.rts);
+
+        // Default-valued fields are skipped when writing.
+        let minimal = toml::to_string(&SerialProfile {
+            port: "COM3".to_owned(),
+            ..SerialProfile::default()
+        })
+        .expect("serialize minimal serial profile");
+        assert!(minimal.contains("port = \"COM3\""), "{minimal}");
+        for omitted in [
+            "baud_rate",
+            "data_bits",
+            "parity",
+            "stop_bits",
+            "flow_control",
+            "local_echo",
+            "newline",
+            "dtr",
+            "rts",
+            "hex_display",
+            "hex_send_newline",
+        ] {
+            assert!(
+                !minimal.contains(omitted),
+                "default field `{omitted}` should be skipped: {minimal}"
+            );
+        }
+        let reparsed: SerialProfile =
+            toml::from_str(&minimal).expect("reparse minimal serial profile");
+        assert_eq!(
+            reparsed,
+            SerialProfile {
+                port: "COM3".to_owned(),
+                ..SerialProfile::default()
+            }
+        );
+
+        // Non-default values are written with their stable snake_case ids.
+        let custom = toml::to_string(&custom_serial_profile()).expect("serialize custom profile");
+        for expected in [
+            "port = \"COM7\"",
+            "baud_rate = ",
+            "data_bits = 7",
+            "parity = \"even\"",
+            "stop_bits = \"two\"",
+            "flow_control = \"hardware\"",
+            "local_echo = true",
+            "newline = \"cr_lf\"",
+            "dtr = false",
+            "rts = false",
+            "hex_display = true",
+            "hex_send_newline = \"lf\"",
+        ] {
+            assert!(
+                custom.contains(expected),
+                "missing `{expected}` in:\n{custom}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_type_and_serial_enum_string_ids() {
+        for (value, expected) in [
+            (SessionType::Ssh, "ssh"),
+            (SessionType::Telnet, "telnet"),
+            (SessionType::Serial, "serial"),
+            (SessionType::Local, "local"),
+        ] {
+            let serialized = toml::Value::try_from(value).expect("serialize session type");
+            assert_eq!(serialized.as_str(), Some(expected));
+            assert_eq!(value.to_string(), expected);
+            assert_eq!(value.as_str(), expected);
+        }
+        assert_eq!(SessionType::default(), SessionType::Ssh);
+        let local = SessionProfile::new_local("local-1", "Local");
+        assert_eq!(local.session_type, SessionType::Local);
+        assert_eq!(local.host, "");
+        assert_eq!(local.port, 0);
+        assert!(local.telnet.is_none() && local.serial.is_none());
+
+        for (value, expected) in [
+            (TelnetLocalEcho::Auto, "auto"),
+            (TelnetLocalEcho::ForceLocal, "force_local"),
+            (TelnetLocalEcho::Disabled, "disabled"),
+        ] {
+            let serialized = toml::Value::try_from(value).expect("serialize local echo");
+            assert_eq!(serialized.as_str(), Some(expected));
+        }
+        assert_eq!(TelnetLocalEcho::default(), TelnetLocalEcho::Auto);
+        assert_eq!(TelnetProfile::default().local_echo, TelnetLocalEcho::Auto);
+
+        for (value, expected) in [
+            (SerialParity::None, "none"),
+            (SerialParity::Odd, "odd"),
+            (SerialParity::Even, "even"),
+            (SerialParity::Mark, "mark"),
+            (SerialParity::Space, "space"),
+        ] {
+            let serialized = toml::Value::try_from(value).expect("serialize parity");
+            assert_eq!(serialized.as_str(), Some(expected));
+        }
+        assert_eq!(SerialParity::default(), SerialParity::None);
+
+        for (value, expected) in [(SerialStopBits::One, "one"), (SerialStopBits::Two, "two")] {
+            let serialized = toml::Value::try_from(value).expect("serialize stop bits");
+            assert_eq!(serialized.as_str(), Some(expected));
+        }
+        assert_eq!(SerialStopBits::default(), SerialStopBits::One);
+
+        for (value, expected) in [
+            (SerialFlowControl::None, "none"),
+            (SerialFlowControl::Software, "software"),
+            (SerialFlowControl::Hardware, "hardware"),
+        ] {
+            let serialized = toml::Value::try_from(value).expect("serialize flow control");
+            assert_eq!(serialized.as_str(), Some(expected));
+        }
+        assert_eq!(SerialFlowControl::default(), SerialFlowControl::None);
+
+        for (value, expected) in [
+            (SerialNewline::Cr, "cr"),
+            (SerialNewline::Lf, "lf"),
+            (SerialNewline::CrLf, "cr_lf"),
+        ] {
+            let serialized = toml::Value::try_from(value).expect("serialize newline");
+            assert_eq!(serialized.as_str(), Some(expected));
+        }
+        assert_eq!(SerialNewline::default(), SerialNewline::Cr);
+    }
+
+    #[test]
+    fn serial_profile_validation_rejects_invalid_parameters() {
+        let valid = SerialProfile {
+            port: "COM3".to_owned(),
+            ..SerialProfile::default()
+        };
+        assert_eq!(valid.validate(), Ok(()));
+
+        let empty = SerialProfile {
+            port: "   ".to_owned(),
+            ..SerialProfile::default()
+        };
+        assert_eq!(empty.validate(), Err(SerialProfileError::EmptyPort));
+        assert!(!empty
+            .validate()
+            .expect_err("empty port")
+            .to_string()
+            .is_empty());
+
+        let zero_baud = SerialProfile {
+            port: "COM3".to_owned(),
+            baud_rate: 0,
+            ..SerialProfile::default()
+        };
+        assert_eq!(zero_baud.validate(), Err(SerialProfileError::ZeroBaudRate));
+
+        for data_bits in [4, 9] {
+            let unsupported = SerialProfile {
+                port: "COM3".to_owned(),
+                data_bits,
+                ..SerialProfile::default()
+            };
+            assert_eq!(
+                unsupported.validate(),
+                Err(SerialProfileError::UnsupportedDataBits(data_bits))
+            );
+        }
+
+        let five_two = SerialProfile {
+            port: "COM3".to_owned(),
+            data_bits: 5,
+            stop_bits: SerialStopBits::Two,
+            ..SerialProfile::default()
+        };
+        assert_eq!(
+            five_two.validate(),
+            Err(SerialProfileError::UnsupportedStopBits {
+                data_bits: 5,
+                stop_bits: SerialStopBits::Two,
+            })
+        );
+        assert!(!five_two.validate().expect_err("5+2").to_string().is_empty());
+
+        let five_one = SerialProfile {
+            data_bits: 5,
+            ..valid.clone()
+        };
+        assert_eq!(five_one.validate(), Ok(()));
+        let eight_two = SerialProfile {
+            stop_bits: SerialStopBits::Two,
+            ..valid.clone()
+        };
+        assert_eq!(eight_two.validate(), Ok(()));
+        for data_bits in 5..=8 {
+            let profile = SerialProfile {
+                data_bits,
+                ..valid.clone()
+            };
+            assert_eq!(profile.validate(), Ok(()));
+        }
+
+        // Parity: none/odd/even are supported; mark/space are rejected with a
+        // clear error instead of failing only when the port is opened.
+        for parity in [SerialParity::None, SerialParity::Odd, SerialParity::Even] {
+            let profile = SerialProfile {
+                parity,
+                ..valid.clone()
+            };
+            assert_eq!(profile.validate(), Ok(()), "{parity:?}");
+        }
+        for parity in [SerialParity::Mark, SerialParity::Space] {
+            let profile = SerialProfile {
+                parity,
+                ..valid.clone()
+            };
+            assert_eq!(
+                profile.validate(),
+                Err(SerialProfileError::UnsupportedParity(parity))
+            );
+            let message = profile
+                .validate()
+                .expect_err("mark/space parity")
+                .to_string();
+            assert!(message.contains("not supported"), "{message}");
+            assert!(message.contains("none, odd, or even"), "{message}");
+        }
+        // Legacy configs that still contain mark/space keep parsing (no panic)
+        // and fail validation with the explicit unsupported-parity error.
+        let legacy: SerialProfile =
+            toml::from_str("port = \"COM3\"\nparity = \"mark\"\n").expect("legacy parity parses");
+        assert_eq!(legacy.parity, SerialParity::Mark);
+        assert_eq!(
+            legacy.validate(),
+            Err(SerialProfileError::UnsupportedParity(SerialParity::Mark))
+        );
+    }
+
+    #[test]
+    fn ui_new_page_quick_connect_defaults_on_and_round_trips() {
+        let defaulted = ConfigDocument::from_toml_str("schema_version = 2\n").expect("parse");
+        assert!(defaulted.ui.new_page_quick_connect);
+        assert!(UiProfile::default().new_page_quick_connect);
+
+        let disabled = ConfigDocument::from_toml_str(
+            "schema_version = 2\n\n[ui]\nnew_page_quick_connect = false\n",
+        )
+        .expect("parse");
+        assert!(!disabled.ui.new_page_quick_connect);
+
+        let toml = disabled.to_toml_string().expect("serialize");
+        assert!(toml.contains("new_page_quick_connect = false"), "{toml}");
+        let reparsed = ConfigDocument::from_toml_str(&toml).expect("reparse");
+        assert_eq!(reparsed.ui, disabled.ui);
+        assert!(!reparsed.ui.new_page_quick_connect);
+
+        let enabled_toml = ConfigDocument::default()
+            .to_toml_string()
+            .expect("serialize default");
+        assert!(
+            enabled_toml.contains("new_page_quick_connect = true"),
+            "{enabled_toml}"
+        );
+    }
+
+    #[test]
+    fn sanitize_preserves_telnet_and_serial_session_fields() {
+        let input = r#"
+schema_version = 2
+
+[[folders]]
+id = "proto"
+name = "Protocols"
+
+[[folders.sessions]]
+id = "telnet-1"
+name = "Router"
+host = "router.example.test"
+port = 2323
+type = "telnet"
+
+[folders.sessions.telnet]
+local_echo = "disabled"
+
+[[folders.sessions]]
+id = "serial-1"
+name = "Console"
+host = "COM7"
+port = 0
+type = "serial"
+
+[folders.sessions.serial]
+port = "COM7"
+baud_rate = 57600
+data_bits = 7
+parity = "even"
+"#;
+
+        let document = ConfigDocument::from_toml_str(input).expect("parse");
+        let telnet = document.find_session("telnet-1").expect("telnet session");
+        assert_eq!(telnet.session_type, SessionType::Telnet);
+        assert_eq!(
+            telnet.telnet,
+            Some(TelnetProfile {
+                local_echo: TelnetLocalEcho::Disabled,
+            })
+        );
+        assert_eq!(telnet.encoding, Encoding::default());
+
+        let serial = document.find_session("serial-1").expect("serial session");
+        assert_eq!(serial.session_type, SessionType::Serial);
+        let profile = serial.serial.as_ref().expect("serial profile");
+        assert_eq!(profile.port, "COM7");
+        assert_eq!(profile.baud_rate, 57_600);
+        assert_eq!(profile.data_bits, 7);
+        assert_eq!(profile.parity, SerialParity::Even);
+        // Unspecified serial fields keep their defaults through sanitize.
+        assert_eq!(profile.stop_bits, SerialStopBits::One);
+        assert_eq!(profile.flow_control, SerialFlowControl::None);
+        assert_eq!(profile.newline, SerialNewline::Cr);
+        assert!(profile.dtr);
+        assert!(profile.rts);
+
+        let resolved = document.resolve_session("serial-1").expect("resolve");
+        assert_eq!(resolved.session.session_type, SessionType::Serial);
+        assert_eq!(
+            resolved.session.effective_serial(),
+            serial.effective_serial()
+        );
     }
 }

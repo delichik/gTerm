@@ -19,7 +19,7 @@ use yshell_terminal::{
 };
 
 use crate::error::{AppError, AppResult};
-use crate::runtime::AppRuntime;
+use crate::runtime::{AppRuntime, TerminalAppearance};
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -103,15 +103,49 @@ impl ShellRegistry {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireCellColorCompat {
+    Semantic(yshell_terminal::CellColor),
+    LegacyRgb([u8; 3]),
+}
+
+fn deserialize_wire_cell_color<'de, D>(
+    deserializer: D,
+) -> Result<yshell_terminal::CellColor, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match WireCellColorCompat::deserialize(deserializer)? {
+        WireCellColorCompat::Semantic(color) => Ok(color),
+        WireCellColorCompat::LegacyRgb([r, g, b]) => Ok(yshell_terminal::CellColor::rgb(r, g, b)),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireTerminalCell {
     pub grapheme: String,
-    pub fg: [u8; 3],
-    pub bg: [u8; 3],
+    #[serde(deserialize_with = "deserialize_wire_cell_color")]
+    pub fg: yshell_terminal::CellColor,
+    #[serde(deserialize_with = "deserialize_wire_cell_color")]
+    pub bg: yshell_terminal::CellColor,
     pub bold: bool,
+    #[serde(default)]
+    pub dim: bool,
     pub italic: bool,
     pub underline: bool,
+    #[serde(default)]
+    pub reverse: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
     pub wide_continuation: bool,
+    /// Index into [`WireTerminalSnapshot::hyperlinks`] for an OSC 8 hyperlink
+    /// cell (`None` = plain text). Added after the initial wire format;
+    /// `#[serde(default)]` keeps older payloads decodable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperlink_id: Option<u32>,
 }
 
 /// Viewport-relative selection carried by [`WireTerminalSnapshot`].
@@ -167,6 +201,13 @@ pub struct WireTerminalSnapshot {
     /// `HostToShell` enum.
     #[serde(default)]
     pub appearance: Option<Box<WireTerminalAppearance>>,
+    /// Runtime-overridden default background color (e.g. OSC 11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_background: Option<[u8; 3]>,
+    /// OSC 8 hyperlink URI table referenced by `WireTerminalCell::hyperlink_id`
+    /// (deduplicated per snapshot). Empty for plain terminals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperlinks: Vec<String>,
 }
 
 /// Serializable color palette for a Shell-side [`yshell_terminal::TerminalRenderer`].
@@ -357,6 +398,15 @@ pub enum ShellToHost {
         window_id: u64,
         secondary: bool,
     },
+    /// Stage F（Q7）：一个 split leaf 自己的终端快照（按 `pane_id`）。
+    ///
+    /// 与旧 `GetTerminalSnapshot { secondary }` 并存：后者仍给 Slint fallback
+    /// 使用，GPUI 分屏的每个叶子（>2 叶）用本消息各自取自己的真实会话快照。
+    GetPaneTerminalSnapshot {
+        id: u64,
+        window_id: u64,
+        pane_id: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,7 +424,15 @@ pub enum HostToShell {
     },
     HostTickResult {
         id: u64,
+        /// Aggregate dirty (`ui_dirty || terminal_dirty`); kept for older Shells.
         dirty: bool,
+        /// UI/runtime state changed. Optional on the wire: an older Host only
+        /// sends `dirty`, in which case this is `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ui_dirty: Option<bool>,
+        /// Terminal output changed. Optional on the wire (see `ui_dirty`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_dirty: Option<bool>,
         window_count: u32,
         shutdown: bool,
     },
@@ -385,6 +443,13 @@ pub enum HostToShell {
     },
     TerminalSnapshot {
         id: u64,
+        snapshot: Option<WireTerminalSnapshot>,
+    },
+    /// Stage F（Q7）：`GetPaneTerminalSnapshot` 的回复；`pane_id` 原样回显，
+    /// `snapshot` 是该 leaf 自己会话的活动标签快照（无会话/无终端 = None）。
+    PaneTerminalSnapshot {
+        id: u64,
+        pane_id: u64,
         snapshot: Option<WireTerminalSnapshot>,
     },
     OpenWindow,
@@ -401,7 +466,8 @@ impl ShellToHost {
             Self::UiCall { id, .. }
             | Self::HostTick { id }
             | Self::GetProjection { id, .. }
-            | Self::GetTerminalSnapshot { id, .. } => Some(*id),
+            | Self::GetTerminalSnapshot { id, .. }
+            | Self::GetPaneTerminalSnapshot { id, .. } => Some(*id),
             Self::Attach { .. }
             | Self::Detach { .. }
             | Self::SetWindowCount { .. }
@@ -418,7 +484,8 @@ impl HostToShell {
             Self::UiCallResult { id, .. }
             | Self::HostTickResult { id, .. }
             | Self::Projection { id, .. }
-            | Self::TerminalSnapshot { id, .. } => Some(*id),
+            | Self::TerminalSnapshot { id, .. }
+            | Self::PaneTerminalSnapshot { id, .. } => Some(*id),
             Self::Attached { .. } | Self::OpenWindow | Self::Err { .. } => None,
         }
     }
@@ -588,13 +655,15 @@ pub fn handle_shell_stream(
                     let (tx, rx) = oneshot();
                     jobs.push(ShellJob::HostTick { reply: tx });
                     match rx.recv_timeout(Duration::from_secs(30)) {
-                        Ok(Ok((dirty, window_count, shutdown))) => write_msg(
+                        Ok(Ok(reply)) => write_msg(
                             &mut writer,
                             &HostToShell::HostTickResult {
                                 id,
-                                dirty,
-                                window_count,
-                                shutdown,
+                                dirty: reply.dirty,
+                                ui_dirty: Some(reply.ui_dirty),
+                                terminal_dirty: Some(reply.terminal_dirty),
+                                window_count: reply.window_count,
+                                shutdown: reply.shutdown,
                             },
                         )?,
                         Ok(Err(message)) => {
@@ -660,6 +729,37 @@ pub fn handle_shell_stream(
                         )?,
                     }
                 }
+                ShellToHost::GetPaneTerminalSnapshot {
+                    id,
+                    window_id,
+                    pane_id,
+                } => {
+                    let (tx, rx) = oneshot();
+                    jobs.push(ShellJob::GetPaneTerminalSnapshot {
+                        window_id,
+                        pane_id,
+                        reply: tx,
+                    });
+                    match rx.recv_timeout(Duration::from_secs(30)) {
+                        Ok(Ok(snapshot)) => write_msg(
+                            &mut writer,
+                            &HostToShell::PaneTerminalSnapshot {
+                                id,
+                                pane_id,
+                                snapshot,
+                            },
+                        )?,
+                        Ok(Err(message)) => {
+                            write_msg(&mut writer, &HostToShell::Err { message })?;
+                        }
+                        Err(_) => write_msg(
+                            &mut writer,
+                            &HostToShell::Err {
+                                message: "get pane snapshot timed out".into(),
+                            },
+                        )?,
+                    }
+                }
             }
         }
         Ok(())
@@ -708,35 +808,90 @@ pub fn capture_terminal_snapshot(
             .unwrap_or("")
             .to_owned()
     };
-    let rows = u16::try_from(snap.lines.len()).unwrap_or(u16::MAX);
-    let columns = snap
-        .lines
-        .first()
-        .map(|line| u16::try_from(line.len()).unwrap_or(u16::MAX))
-        .unwrap_or(0);
     let appearance = if secondary {
         runtime.window_secondary_terminal_appearance(window_id)
     } else {
         runtime.window_terminal_appearance(window_id)
-    }
-    .map(|appearance| Box::new(WireTerminalAppearance::from_runtime(&appearance)));
-    let mut cells = Vec::with_capacity(snap.lines.iter().map(|l| l.len()).sum());
+    };
+    Some(wire_snapshot_from_render(
+        session_key,
+        frame_id,
+        appearance.as_ref(),
+        snap,
+    ))
+}
+
+/// Stage F（Q7）：capture one split leaf's own terminal snapshot by `pane_id`.
+///
+/// Unlike [`capture_terminal_snapshot`] (primary / first non-focused secondary
+/// approximation kept for the Slint fallback), this resolves the leaf's own
+/// active-tab session through `window_pane_session`, so a 3+ leaf layout gets
+/// one real snapshot per leaf (distinct session / frame / text).
+#[must_use]
+pub fn capture_pane_terminal_snapshot(
+    runtime: &AppRuntime,
+    window_id: u64,
+    pane_id: u64,
+) -> Option<WireTerminalSnapshot> {
+    let session_key = runtime.window_pane_session(window_id, pane_id)?.to_owned();
+    let frame_id = runtime.window_pane_terminal_frame_id(window_id, pane_id);
+    let appearance = runtime.window_pane_terminal_appearance(window_id, pane_id);
+    let snap = runtime.window_pane_terminal_render_snapshot(window_id, pane_id)?;
+    Some(wire_snapshot_from_render(
+        session_key,
+        frame_id,
+        appearance.as_ref(),
+        snap,
+    ))
+}
+
+/// Shared wire encoding for a Host render snapshot: cells normalized to the
+/// widest visible row, OSC 8 URIs deduplicated into the hyperlink table, and
+/// the frozen session appearance attached. Used by the primary/secondary and
+/// the per-split-leaf captures alike (the bitmap payload is identical).
+fn wire_snapshot_from_render(
+    session_key: String,
+    frame_id: u64,
+    appearance: Option<&TerminalAppearance>,
+    snap: yshell_terminal::TerminalSnapshot<'_>,
+) -> WireTerminalSnapshot {
+    let rows = u16::try_from(snap.lines.len()).unwrap_or(u16::MAX);
+    let max_columns = snap.lines.iter().map(|line| line.len()).max().unwrap_or(0);
+    let columns = u16::try_from(max_columns).unwrap_or(u16::MAX);
+    let target_columns = usize::from(columns);
+    let appearance =
+        appearance.map(|appearance| Box::new(WireTerminalAppearance::from_runtime(appearance)));
+    let mut cells = Vec::with_capacity(usize::from(rows).saturating_mul(target_columns));
+    let mut hyperlinks: Vec<String> = Vec::new();
     for line in &snap.lines {
-        for cell in line.iter() {
-            let TerminalColor { red, green, blue } = cell.foreground;
-            let bg = cell.background;
+        let mut normalized = line.as_ref().to_vec();
+        yshell_terminal::normalize_line_width(&mut normalized, target_columns);
+        for cell in normalized {
+            let hyperlink_id = cell.hyperlink.as_deref().map(|uri| {
+                if let Some(index) = hyperlinks.iter().position(|known| known == uri) {
+                    u32::try_from(index).unwrap_or(u32::MAX)
+                } else {
+                    hyperlinks.push(uri.to_owned());
+                    u32::try_from(hyperlinks.len() - 1).unwrap_or(u32::MAX)
+                }
+            });
             cells.push(WireTerminalCell {
-                grapheme: cell.grapheme.clone(),
-                fg: [red, green, blue],
-                bg: [bg.red, bg.green, bg.blue],
+                grapheme: cell.grapheme,
+                fg: cell.foreground,
+                bg: cell.background,
                 bold: cell.bold,
+                dim: cell.dim,
                 italic: cell.italic,
                 underline: cell.underline,
+                reverse: cell.reverse,
+                hidden: cell.hidden,
+                strikethrough: cell.strikethrough,
                 wide_continuation: cell.wide_continuation,
+                hyperlink_id,
             });
         }
     }
-    Some(WireTerminalSnapshot {
+    WireTerminalSnapshot {
         session_key,
         frame_id,
         columns,
@@ -751,7 +906,9 @@ pub fn capture_terminal_snapshot(
             )
         }),
         appearance,
-    })
+        default_background: snap.default_background.map(wire_color),
+        hyperlinks,
+    }
 }
 
 /// Client used by the Shell process.
@@ -1127,6 +1284,32 @@ impl HostShellClient {
             ))),
         }
     }
+
+    /// Stage F（Q7）：fetch one split leaf's own terminal snapshot by pane id.
+    pub fn get_pane_terminal_snapshot(
+        &self,
+        window_id: u64,
+        pane_id: u64,
+    ) -> AppResult<Option<WireTerminalSnapshot>> {
+        let id = self.next_id();
+        match self.request(
+            ShellToHost::GetPaneTerminalSnapshot {
+                id,
+                window_id,
+                pane_id,
+            },
+            SHELL_IPC_QUERY_TIMEOUT,
+        )? {
+            HostToShell::PaneTerminalSnapshot {
+                pane_id: echoed,
+                snapshot,
+                ..
+            } if echoed == pane_id => Ok(snapshot),
+            other => Err(AppError::new(format!(
+                "unexpected pane snapshot reply: {other:?}"
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1298,6 +1481,7 @@ mod tests {
         let snapshot: WireTerminalSnapshot =
             serde_json::from_value(legacy).expect("legacy snapshot decodes");
         assert_eq!(snapshot.selection, None);
+        assert_eq!(snapshot.default_background, None);
         assert_eq!(snapshot.columns, 2);
     }
 
@@ -1312,11 +1496,18 @@ mod tests {
             cells: Vec::new(),
             selection: Some(WireSelection::new((1, 0), (3, 1))),
             appearance: None,
+            default_background: Some([0x1e, 0x1e, 0x2e]),
+            hyperlinks: Vec::new(),
         };
         let encoded = serde_json::to_value(&snapshot).expect("snapshot encodes");
         assert_eq!(encoded["selection"]["start"], serde_json::json!([1, 0]));
+        assert_eq!(
+            encoded["default_background"],
+            serde_json::json!([0x1e, 0x1e, 0x2e])
+        );
         let decoded: WireTerminalSnapshot = serde_json::from_value(encoded).expect("decodes");
         assert_eq!(decoded.selection, snapshot.selection);
+        assert_eq!(decoded.default_background, Some([0x1e, 0x1e, 0x2e]));
         let range = decoded
             .selection
             .expect("selection present")
@@ -1347,6 +1538,8 @@ mod tests {
             cells: Vec::new(),
             selection: None,
             appearance: Some(Box::new(appearance.clone())),
+            default_background: None,
+            hyperlinks: Vec::new(),
         };
         let encoded = serde_json::to_value(&snapshot).expect("snapshot encodes");
         let decoded: WireTerminalSnapshot = serde_json::from_value(encoded).expect("decodes");
@@ -1415,5 +1608,74 @@ mod tests {
         let encoded = serde_json::to_value(&wire).expect("font encodes");
         let decoded: WireFontSelection = serde_json::from_value(encoded).expect("font decodes");
         assert_eq!(decoded.to_font_selection(), file);
+    }
+
+    /// The split dirty fields are optional on the wire: an older Host (or a
+    /// test fixture) that only sends `dirty` still decodes (both `None`), and
+    /// the Host only emits them when present.
+    #[test]
+    fn host_tick_result_split_dirty_fields_are_optional() {
+        let legacy: HostToShell = serde_json::from_value(serde_json::json!({
+            "type": "host_tick_result",
+            "id": 4,
+            "dirty": true,
+            "window_count": 2,
+            "shutdown": false
+        }))
+        .expect("legacy tick decodes");
+        match legacy {
+            HostToShell::HostTickResult {
+                id,
+                dirty,
+                ui_dirty,
+                terminal_dirty,
+                window_count,
+                shutdown,
+            } => {
+                assert_eq!(id, 4);
+                assert!(dirty);
+                assert_eq!(ui_dirty, None);
+                assert_eq!(terminal_dirty, None);
+                assert_eq!(window_count, 2);
+                assert!(!shutdown);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let split: HostToShell = serde_json::from_value(serde_json::json!({
+            "type": "host_tick_result",
+            "id": 5,
+            "dirty": true,
+            "ui_dirty": false,
+            "terminal_dirty": true,
+            "window_count": 1,
+            "shutdown": false
+        }))
+        .expect("split tick decodes");
+        match split {
+            HostToShell::HostTickResult {
+                dirty,
+                ui_dirty,
+                terminal_dirty,
+                ..
+            } => {
+                assert!(dirty);
+                assert_eq!(ui_dirty, Some(false));
+                assert_eq!(terminal_dirty, Some(true));
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let legacy_shape = serde_json::to_value(HostToShell::HostTickResult {
+            id: 6,
+            dirty: false,
+            ui_dirty: None,
+            terminal_dirty: None,
+            window_count: 1,
+            shutdown: false,
+        })
+        .expect("legacy-shape tick encodes");
+        assert!(legacy_shape.get("ui_dirty").is_none());
+        assert!(legacy_shape.get("terminal_dirty").is_none());
     }
 }

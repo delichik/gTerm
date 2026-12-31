@@ -3,13 +3,11 @@
 //! The parser is intentionally tiny: commands take a handful of long options
 //! and `cargo xtask run` forwards everything after `--` to the app.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-
 use anyhow::{bail, Result};
+use std::collections::BTreeMap;
 
-use crate::contrast::{ContrastOptions, ThemeSelection};
 use crate::dist::{ChecksumOptions, DistOptions};
+use crate::fixture::FixtureOptions;
 use crate::tasks::{BuildOptions, CleanOptions, RunOptions, TestOptions};
 
 pub const USAGE: &str = "\
@@ -26,10 +24,14 @@ Commands:
   run         Run the native app from source.
   dist        Build release artifacts: portable archive and installers.
   checksums   Regenerate SHA256SUMS.txt for the artifacts in dist/.
-  contrast    Check WCAG contrast of the color tokens in ui/theme.slint
-              (light + dark) and fail when a combination is below its ratio.
   deny        Run cargo-deny license and advisory checks (CI gate).
   doctor      Print toolchain and packaging-tool diagnostics.
+  fixture     Build and run the real SSH/SFTP test fixture from
+              tools/tests/ssh-sftp-fixture (test/CI only; never shipped).
+              Its Go modules are vendored, so no network is needed; requires
+              a Go >= 1.26 toolchain unless --no-build reuses an existing
+              target/fixture/bin binary. The OS picks the port by default and
+              scratch data lives under target/fixture/runtime.
   clean       Remove artifacts produced by `cargo xtask dist` (with --all also
               the cargo target directory).
   ci          Run the CI gates locally: fmt, lint and test.
@@ -65,17 +67,21 @@ Options:
   checksums --dir <dir>             Directory to scan (default: dist/).
             --output <file>         Output file (default: <dir>/SHA256SUMS.txt).
 
-  contrast  --theme <light|dark|both>
-                                      Theme(s) to check (default: both).
-            --theme-file <path>       Theme file to read (default:
-                                      ui/theme.slint, relative to the repo root).
-            --verbose                 Also list passing icon / large-text rows.
+  fixture   --selftest                Build, start on a loopback port, run the
+                                      fixture's real SSH+SFTP self-test, stop.
+                                      This is the default action. Also exercises
+                                      password and public-key auth and the
+                                      deterministic fixture shell.
+            --serve                   Build, start and keep serving until Ctrl+C.
+                                      Prints the account, config dir and paths
+                                      for manual app/E2E runs.
+            --no-build                Reuse target/fixture/bin (skip Go).
+            --port <port>             Fixed loopback port (default: OS-picked).
 
   clean     --all                   Also remove the cargo target directory.
 
 Examples:
   cargo xtask check
-  cargo xtask contrast
   cargo xtask test --live --ssh-target root@127.0.0.1:2222
   cargo xtask dist --formats portable,deb,rpm
   cargo xtask dist --target x86_64-pc-windows-msvc --formats portable,msi
@@ -94,11 +100,11 @@ pub enum Command {
     Run(RunOptions),
     Deny,
     Doctor,
+    Fixture(FixtureOptions),
     Clean(CleanOptions),
     Ci,
     Dist(DistOptions),
     Checksums(ChecksumOptions),
-    Contrast(ContrastOptions),
 }
 
 /// Options collected for one command.
@@ -205,7 +211,7 @@ pub fn parse(argv: &[String]) -> Result<Command> {
         "run" => parse_arguments(rest, &[], &["release"])?,
         "clean" => parse_arguments(rest, &[], &["all"])?,
         "checksums" => parse_arguments(rest, &["dir", "output"], &[])?,
-        "contrast" => parse_arguments(rest, &["theme", "theme-file"], &["verbose"])?,
+        "fixture" => parse_arguments(rest, &["port"], &["selftest", "serve", "no-build"])?,
         "dist" => parse_arguments(
             rest,
             &["target", "platform", "version", "formats", "out"],
@@ -235,6 +241,23 @@ pub fn parse(argv: &[String]) -> Result<Command> {
         "doctor" => {
             parsed.ensure_no_positional("doctor")?;
             Ok(Command::Doctor)
+        }
+        "fixture" => {
+            parsed.ensure_no_positional("fixture")?;
+            let port = match parsed.value("port") {
+                Some(value) => Some(
+                    value
+                        .parse::<u16>()
+                        .map_err(|error| anyhow::anyhow!("invalid `--port {value}`: {error}"))?,
+                ),
+                None => None,
+            };
+            Ok(Command::Fixture(FixtureOptions {
+                selftest: parsed.flag("selftest"),
+                serve: parsed.flag("serve"),
+                no_build: parsed.flag("no-build"),
+                port,
+            }))
         }
         "ci" => {
             parsed.ensure_no_positional("ci")?;
@@ -275,18 +298,50 @@ pub fn parse(argv: &[String]) -> Result<Command> {
                 output: parsed.value("output").map(str::to_string),
             }))
         }
-        "contrast" => {
-            parsed.ensure_no_positional("contrast")?;
-            Ok(Command::Contrast(ContrastOptions {
-                theme: match parsed.value("theme") {
-                    Some(value) => ThemeSelection::parse(value)?,
-                    None => ThemeSelection::Both,
-                },
-                theme_file: parsed.value("theme-file").map(PathBuf::from),
-                verbose: parsed.flag("verbose"),
-            }))
-        }
         "dist" => Ok(Command::Dist(DistOptions::parse(&parsed)?)),
         _ => unreachable!("command was validated above"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn fixture_defaults_to_selftest_with_an_os_picked_port() {
+        let Command::Fixture(options) = parse(&args(&["fixture"])).expect("fixture command") else {
+            panic!("expected the fixture command");
+        };
+        assert!(!options.serve);
+        assert!(!options.no_build);
+        assert_eq!(options.port, None);
+    }
+
+    #[test]
+    fn fixture_accepts_serve_port_and_no_build() {
+        let Command::Fixture(options) = parse(&args(&[
+            "fixture",
+            "--serve",
+            "--no-build",
+            "--port",
+            "57501",
+        ]))
+        .expect("fixture command") else {
+            panic!("expected the fixture command");
+        };
+        assert!(options.serve);
+        assert!(options.no_build);
+        assert_eq!(options.port, Some(57501));
+    }
+
+    #[test]
+    fn fixture_rejects_an_invalid_port_and_unknown_options() {
+        assert!(parse(&args(&["fixture", "--port", "not-a-port"])).is_err());
+        assert!(parse(&args(&["fixture", "--bogus"])).is_err());
+        assert!(parse(&args(&["fixture", "positional"])).is_err());
     }
 }

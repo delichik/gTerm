@@ -89,7 +89,9 @@ impl Drop for JobObject {
                 .map(|pids| std::mem::take(&mut *pids))
                 .unwrap_or_default();
             for pid in pids {
-                if pid == 0 {
+                // Never signal PID 0 or 1: on POSIX `kill(-1, SIGKILL)` targets every
+                // process owned by the current user, including the test runner itself.
+                if pid <= 1 {
                     continue;
                 }
                 // Children run in their own process groups; killing the group

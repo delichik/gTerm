@@ -44,7 +44,10 @@ fn sftp_lifecycle_tracks_runtime_session_state() {
 
     let draft = runtime.handle_new_session();
     assert_eq!(draft.sftp_session_status_kind_text, "disconnected");
-    assert_eq!(draft.sftp_listing_kind_text, "refresh-needs-session");
+    // An unlinked tab still syncs its SFTP mirror to the session's real state
+    // (d496209: docked SFTP loading); a non-connected draft is `sync-disconnected`
+    // rather than the generic "refresh needs a session" placeholder.
+    assert_eq!(draft.sftp_listing_kind_text, "sync-disconnected");
 }
 
 #[test]

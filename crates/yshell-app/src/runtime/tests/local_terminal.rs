@@ -100,8 +100,8 @@ fn from_local_uses_local_ids_and_shell_name_targets() {
     let dropped = Arc::new(AtomicBool::new(false));
     let runtime = SessionRuntime::from_local(7, "zsh".to_owned(), injected_shell(dropped));
 
-    assert_eq!(runtime.session_id().as_str(), "local-7");
-    assert_eq!(runtime.tab_id().as_str(), "tab-local-7");
+    assert!(runtime.session_id().as_str().starts_with("session-"));
+    assert!(runtime.tab_id().as_str().starts_with("tab-"));
     assert!(runtime.is_local());
     assert_eq!(runtime.display_name, "zsh");
     assert_eq!(runtime.state, SessionState::Connected);
@@ -126,20 +126,20 @@ fn local_tab_attaches_shell_receives_input_and_drops_on_close() {
     );
 
     assert_eq!(projection.tab_count, 1);
-    assert_eq!(projection.active_tab_id, "tab-local-1");
+    assert!(projection.active_tab_id.starts_with("tab-"));
     assert_eq!(projection.tabs[0].title, "zsh");
     assert_eq!(projection.tabs[0].state_text, "connected");
     assert!(projection.has_active_session);
     assert!(!projection.quick_connect_visible);
     // 状态栏/目标摘要显示 shell 名，而不是占位 `user@example.com:22`。
     assert_eq!(projection.status_connection_target_text, "zsh");
-    assert_eq!(
-        runtime.active_session_id.as_deref(),
-        Some("local-1"),
-        "local session key"
-    );
+    let session_key = runtime
+        .active_session_id
+        .clone()
+        .expect("local session key");
+    assert!(session_key.starts_with("session-"));
 
-    let session = runtime.sessions.get("local-1").expect("local runtime");
+    let session = runtime.sessions.get(&session_key).expect("local runtime");
     assert_eq!(session.current_pty_size().columns, 100);
     assert_eq!(session.current_pty_size().rows, 30);
     assert!(session.visible_text().contains("local-shell-ready"));
@@ -147,11 +147,11 @@ fn local_tab_attaches_shell_receives_input_and_drops_on_close() {
     runtime
         .send_active_terminal_input("echo hi\n")
         .expect("local input");
-    assert!(runtime.sessions["local-1"]
+    assert!(runtime.sessions[&session_key]
         .visible_text()
         .contains("local-shell received: echo hi"));
 
-    runtime.close_tab_immediate("tab-local-1");
+    runtime.close_tab_immediate(&projection.active_tab_id);
 
     assert!(
         dropped.load(Ordering::SeqCst),
@@ -160,6 +160,49 @@ fn local_tab_attaches_shell_receives_input_and_drops_on_close() {
     assert!(runtime.tabs.is_empty());
     assert!(runtime.sessions.is_empty());
     assert!(runtime.active_session_id.is_none());
+}
+
+#[test]
+fn saved_local_session_uses_saved_identity_and_reuses_existing_local_tab() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 0);
+    let first_dropped = Arc::new(AtomicBool::new(false));
+    let first = runtime.open_local_terminal_with_shell(
+        "zsh",
+        test_size(100, 30),
+        injected_shell(Arc::clone(&first_dropped)),
+    );
+    let tab_id = first.active_tab_id.clone();
+
+    let profile = yshell_config::SessionProfile::new_local("local-saved", "Work Shell");
+    let projection = runtime
+        .open_saved_local_with_shell(
+            &profile,
+            "Work Shell",
+            test_size(110, 32),
+            injected_shell(Arc::new(AtomicBool::new(false))),
+            Some(tab_id.clone()),
+        )
+        .expect("open saved LOCAL session in the reusable local tab");
+    assert_eq!(projection.tab_count, 1);
+    assert_eq!(projection.active_tab_id, tab_id);
+    assert_eq!(
+        runtime.selected_saved_session_id.as_deref(),
+        Some("local-saved")
+    );
+    let session_key = runtime
+        .active_session_key()
+        .expect("active session")
+        .to_owned();
+    let session = runtime.sessions.get(&session_key).expect("local runtime");
+    assert!(session.is_local());
+    assert_eq!(session.display_name, "Work Shell");
+    assert!(matches!(
+        &session.source,
+        crate::session_runtime::SessionSource::SavedSession { profile_id }
+            if profile_id == "local-saved"
+    ));
+    assert!(first_dropped.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -273,6 +316,11 @@ fn local_shell_accepts_input_and_returns_output_over_the_pty() {
     assert_eq!(projection.tab_count, 1);
     assert_eq!(projection.tabs[0].title, "sh");
     assert_eq!(projection.tabs[0].state_text, "connected");
+    let tab_id = projection.active_tab_id.clone();
+    let session_key = runtime
+        .active_session_id
+        .clone()
+        .expect("local session key");
 
     runtime
         .send_active_terminal_input("echo __yshell_local_io__\n")
@@ -280,7 +328,7 @@ fn local_shell_accepts_input_and_returns_output_over_the_pty() {
     let mut seen = false;
     for _ in 0..300 {
         let _ = runtime.poll_all_terminal_outputs();
-        if runtime.sessions["local-1"]
+        if runtime.sessions[&session_key]
             .visible_text()
             .contains("__yshell_local_io__")
         {
@@ -291,7 +339,7 @@ fn local_shell_accepts_input_and_returns_output_over_the_pty() {
     }
     assert!(seen, "local PTY output should reach the terminal grid");
 
-    runtime.close_tab_immediate("tab-local-1");
+    runtime.close_tab_immediate(&tab_id);
     assert!(runtime.sessions.is_empty());
     assert!(runtime.tabs.is_empty());
 }
@@ -309,10 +357,14 @@ fn startup_opens_one_new_tab() {
     );
     assert_eq!(projection.tab_count, 1);
     assert!(projection.quick_connect_visible);
-    assert!(!projection.has_active_session);
+    assert!(
+        projection.has_active_session,
+        "the new page starts its local shell underneath: {}",
+        projection.status_text
+    );
     assert_eq!(projection.tabs[0].title, "New Tab");
     assert_eq!(projection.tabs[0].mode_text, "new");
-    assert!(runtime.sessions.is_empty());
+    assert_eq!(runtime.sessions.len(), 1);
     assert_eq!(runtime.tabs.len(), 1);
 
     // 第二次启动/恢复调用不重复创建标签。
@@ -323,7 +375,7 @@ fn startup_opens_one_new_tab() {
     );
     assert_eq!(second.tab_count, 1);
     assert!(second.quick_connect_visible);
-    assert_eq!(runtime.sessions.len(), 0);
+    assert_eq!(runtime.sessions.len(), 1);
     assert_eq!(runtime.tabs.len(), 1);
 }
 
@@ -337,11 +389,12 @@ fn real_startup_path_creates_one_new_tab() {
     assert!(started.quick_connect_visible);
     assert_eq!(started.tabs[0].title, "New Tab");
     assert_eq!(started.tabs[0].mode_text, "new");
+    assert!(started.has_active_session);
 
     let second = runtime.prepare_desktop_startup_workspace();
     assert_eq!(second.tab_count, 1);
     assert!(second.quick_connect_visible);
-    assert!(runtime.sessions.is_empty());
+    assert_eq!(runtime.sessions.len(), 1);
     assert_eq!(runtime.tabs.len(), 1);
 }
 
@@ -350,25 +403,31 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
     let temp = tempdir().expect("tempdir");
     let mut runtime = tab_runtime(temp.path(), 0);
     let dropped = Arc::new(AtomicBool::new(false));
-    runtime.open_local_terminal_with_shell(
+    let projection = runtime.open_local_terminal_with_shell(
         "bash",
         test_size(90, 24),
         injected_shell(Arc::clone(&dropped)),
     );
-    // 已连接时 Disconnect 可用，Reconnect 不可用。
-    let connected_menu = runtime.prepare_tab_context_menu("tab-local-1");
+    let tab_id = projection.active_tab_id;
+    let session_key = runtime
+        .active_session_id
+        .clone()
+        .expect("local session key");
+    // Local shells have no remote connection: both toolbar/menu actions are
+    // disabled (disconnect only targets live remote connections).
+    let connected_menu = runtime.prepare_tab_context_menu(&tab_id);
     assert!(!connected_menu.tab_menu_reconnect_enabled);
-    assert!(connected_menu.tab_menu_disconnect_enabled);
+    assert!(!connected_menu.tab_menu_disconnect_enabled);
 
     // 即使本地 shell 已退出（state=disconnected），Reconnect 也必须保持禁用；
     // 不能因为状态像断线的 SSH 会话就走重连路径。
     runtime
         .sessions
-        .get_mut("local-1")
+        .get_mut(&session_key)
         .expect("local runtime")
         .set_state(SessionState::Disconnected);
 
-    let menu = runtime.prepare_tab_context_menu("tab-local-1");
+    let menu = runtime.prepare_tab_context_menu(&tab_id);
     assert!(
         !menu.tab_menu_reconnect_enabled,
         "local tabs cannot reconnect"
@@ -376,18 +435,18 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
     assert!(!menu.tab_menu_disconnect_enabled);
 
     runtime
-        .reconnect_tab_session("tab-local-1")
+        .reconnect_tab_session(&tab_id)
         .expect("guarded reconnect is a no-op");
-    assert!(runtime.status_text.contains("cannot be reconnected"));
+    assert!(runtime.status_text.contains("no previous connection"));
     assert_eq!(runtime.tabs.len(), 1);
     assert_eq!(
-        runtime.sessions["local-1"].state,
+        runtime.sessions[&session_key].state,
         SessionState::Disconnected,
         "reconnect guard must not run an SSH connection or fake a connected state"
     );
     runtime
         .sessions
-        .get_mut("local-1")
+        .get_mut(&session_key)
         .expect("local runtime")
         .set_state(SessionState::Connected);
 
@@ -411,15 +470,97 @@ fn local_sessions_guard_reconnect_menu_auth_and_sftp_paths() {
     assert!(!projection.host_key_prompt_visible);
     assert!(projection
         .private_keys_deploy_summary_text
-        .contains("Open a session to the target host first"));
+        .contains("Connect to the target host first"));
     assert!(runtime.save_active_session().is_err());
 
     // 本地 shell 仍可用：守卫路径没有破坏输入/输出。
     runtime
         .send_active_terminal_input("guard-check\n")
         .expect("local shell input");
-    assert!(runtime.sessions["local-1"]
+    let session_key = runtime
+        .active_session_id
+        .clone()
+        .expect("local session key");
+    assert!(runtime.sessions[&session_key]
         .visible_text()
         .contains("guard-check"));
     assert!(!dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn opening_a_local_terminal_always_opens_a_new_tab_and_keeps_the_disconnected_tab() {
+    let temp = tempdir().expect("tempdir");
+    let mut runtime = tab_runtime(temp.path(), 1);
+    let tab_id = open_saved_tab(&mut runtime, "saved-0");
+    let old_session = runtime.tabs[0]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    runtime
+        .send_active_terminal_input("echo keep-for-local\n")
+        .expect("send ssh input");
+    let marker = "test-shell received input: echo keep-for-local";
+    assert!(runtime.sessions[&old_session]
+        .visible_text()
+        .contains(marker));
+    runtime
+        .disconnect_session_by_key(&old_session)
+        .expect("disconnect");
+    let disconnected_tab_key = runtime.tabs[0]
+        .session_id()
+        .expect("fallback local shell")
+        .to_owned();
+    assert!(runtime.sessions[&disconnected_tab_key].is_local());
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    // File → New Local Terminal is an explicit "new local terminal" action:
+    // it opens a new terminal tab and never replaces the existing tab.
+    let projection = runtime.open_local_terminal_with_shell(
+        "zsh",
+        test_size(100, 30),
+        injected_shell(Arc::clone(&dropped)),
+    );
+    assert_eq!(runtime.tabs.len(), 2, "a new local terminal tab is created");
+    assert_ne!(projection.active_tab_id, tab_id);
+    assert_eq!(projection.tab_count, 2);
+    let new_session = runtime
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == projection.active_tab_id)
+        .and_then(|tab| tab.session_id())
+        .expect("new terminal tab")
+        .to_owned();
+    assert_ne!(new_session, old_session);
+    assert_ne!(new_session, disconnected_tab_key);
+    // The previously disconnected tab (and its kept old screen) is untouched.
+    assert!(runtime.tabs.iter().any(|tab| tab.tab_id == tab_id));
+    assert!(runtime
+        .sessions
+        .get(&disconnected_tab_key)
+        .is_some_and(|session| session.is_local()));
+    assert!(runtime.sessions[&disconnected_tab_key]
+        .visible_text()
+        .contains(marker));
+    // The new local tab runs its own shell on a fresh screen.
+    assert_eq!(runtime.tabs[1].tab_id, projection.active_tab_id);
+    let new_session = runtime.tabs[1]
+        .session_id()
+        .expect("terminal tab")
+        .to_owned();
+    let session = runtime.sessions.get(&new_session).expect("local runtime");
+    assert!(session.is_local());
+    assert_eq!(session.current_pty_size().columns, 100);
+    assert_eq!(session.current_pty_size().rows, 30);
+    assert_eq!(session.terminal_grid.columns, 100);
+    assert_eq!(session.terminal_grid.rows, 30);
+    let text = session.visible_text();
+    assert!(
+        text.contains("local-shell-ready"),
+        "the new local shell's first output must render: {text}"
+    );
+    assert!(
+        !text.contains(marker),
+        "a new local terminal tab must not copy the old tab's screen: {text}"
+    );
+    assert_tab_invariants(&runtime);
 }

@@ -125,7 +125,7 @@ pub struct InstallerContext<'a> {
     pub work_dir: &'a Path,
     /// Host entry executable (`gterm`; headless, spawns the GUI Shell child).
     pub binary: &'a Path,
-    /// Thin role executables shipped beside [`Self::binary`] (GUI Shell /
+    /// Thin role executables shipped beside [`Self::binary`] (UI /
     /// SessionWorker / MCP daemon).
     pub role_binaries: &'a [PathBuf],
     pub version: &'a str,
@@ -139,7 +139,7 @@ pub struct InstallerContext<'a> {
 impl InstallerContext<'_> {
     /// Resolve the role executables as absolute paths for a packaging template.
     fn role_binary_paths(&self) -> Result<[String; 3]> {
-        let [shell, worker, daemon] = self.role_binaries else {
+        let [gpui_shell, worker, daemon] = self.role_binaries else {
             bail!(
                 "expected {} role binaries next to {}",
                 crate::dist::ROLE_BINARY_NAMES.len(),
@@ -147,7 +147,7 @@ impl InstallerContext<'_> {
             );
         };
         Ok([
-            absolute_path(shell)?,
+            absolute_path(gpui_shell)?,
             absolute_path(worker)?,
             absolute_path(daemon)?,
         ])
@@ -216,8 +216,7 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
     let template = ctx.root.join("packaging/windows/gterm.wxs");
     let version = msi_version(ctx.version);
     let binary_path = absolute_path(ctx.binary)?;
-    let [shell_bin, worker_bin, daemon_bin] = ctx.role_binary_paths()?;
-    let readme = absolute_path(&ctx.root.join("README.md"))?;
+    let [gpui_shell_bin, worker_bin, daemon_bin] = ctx.role_binary_paths()?;
     let license = absolute_path(&ctx.root.join("LICENSE"))?;
     let license_rtf = absolute_path(&license_rtf_path)?;
     let fonts = absolute_path(&fonts_dir)?;
@@ -228,10 +227,9 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         &[
             ("@VERSION@", version.as_str()),
             ("@BINARY@", binary_path.as_str()),
-            ("@SHELL_BIN@", shell_bin.as_str()),
+            ("@UI_SHELL_BIN@", gpui_shell_bin.as_str()),
             ("@SESSION_WORKER_BIN@", worker_bin.as_str()),
             ("@MCP_DAEMON_BIN@", daemon_bin.as_str()),
-            ("@README@", readme.as_str()),
             ("@LICENSE@", license.as_str()),
             ("@LICENSE_RTF@", license_rtf.as_str()),
             ("@FONTS_DIR@", fonts.as_str()),
@@ -245,7 +243,7 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
     let object = work.join("gterm.wixobj");
     let mut compile = Command::new(&candle);
     compile
-        .args(["-nologo", "-arch"])
+        .args(["-nologo", "-ext", "WixUtilExtension", "-arch"])
         .arg(ctx.arch.wix())
         .arg("-out")
         .arg(&object)
@@ -258,6 +256,8 @@ fn msi(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         "-nologo",
         "-ext",
         "WixUIExtension",
+        "-ext",
+        "WixUtilExtension",
         "-cultures:en-us",
         "-out",
     ])
@@ -290,7 +290,8 @@ fn dmg(ctx: &InstallerContext<'_>) -> Result<PathBuf> {
         fs::create_dir_all(&resources_dir)?;
 
         copy_file(ctx.binary, &macos_dir.join("gterm"), true)?;
-        // The Host entry (`gterm`) spawns these role executables as siblings.
+        // The Host entry (`gterm`) spawns these role executables as siblings
+        // (GPUI Shell, worker and MCP daemon).
         let mut staged_helpers = Vec::with_capacity(ctx.role_binaries.len());
         for role in ctx.role_binaries {
             let name = role
@@ -726,12 +727,16 @@ mod tests {
         let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
             .expect("read packaging/windows/gterm.wxs");
         assert!(
-            wxs.contains("@FONTS_DIR@"),
-            "MSI template must take a staged fonts directory"
+            !wxs.contains("Directory Id=\"FontsFolder\""),
+            "MSI must not use reserved Windows Installer property FontsFolder (redirects to %SystemRoot%\\Fonts)"
         );
         assert!(
-            wxs.contains("Name=\"fonts\""),
-            "MSI must install fonts next to the exe (resolve_fonts_dir)"
+            wxs.contains("Directory Id=\"GTermFontsFolder\" Name=\"fonts\""),
+            "MSI must install fonts into INSTALLFOLDER\\fonts\\ (resolve_fonts_dir)"
+        );
+        assert!(
+            wxs.contains("@FONTS_DIR@"),
+            "MSI template must take a staged fonts directory"
         );
         assert!(
             wxs.contains("ComponentRef Id=\"GTermFonts\""),
@@ -740,6 +745,246 @@ mod tests {
         assert!(
             wxs.contains("DejaVuSansMono.ttf"),
             "MSI must package the primary DejaVu face"
+        );
+        assert!(
+            wxs.contains("NotoSansMonoCJKsc-GB2312-Subset.otf"),
+            "MSI must package the bundled CJK fallback face"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_replaces_same_version_dev_builds() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+        assert!(
+            wxs.contains("AllowSameVersionUpgrades=\"yes\""),
+            "dev MSIs all use ProductVersion 0.0.0; without same-version upgrades Windows Installer keeps the old gterm.exe"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_excludes_repository_readme_and_keeps_license() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+        assert!(
+            !wxs.contains("@README@") && !wxs.contains("README.md") && !wxs.contains("GTermReadme"),
+            "MSI must not install the repository README.md into the application folder"
+        );
+        assert!(
+            wxs.contains("@LICENSE@") && wxs.contains("ComponentRef Id=\"GTermLicense\""),
+            "MSI must still ship the LICENSE file"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_supports_install_dir_and_basic_setup_options() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+        assert!(
+            !wxs.contains("WixUI_Minimal"),
+            "MSI must not use WixUI_Minimal, which hides install directory and option selection"
+        );
+        assert!(
+            wxs.contains("Property Id=\"WIXUI_INSTALLDIR\" Value=\"INSTALLFOLDER\""),
+            "MSI must allow selecting INSTALLFOLDER"
+        );
+        assert!(
+            wxs.contains("Dialog Id=\"GTermOptionsDlg\"")
+                && wxs.contains("DesktopShortcutCheckBox")
+                && wxs.contains("StartMenuShortcutCheckBox")
+                && wxs.contains("AddToPathCheckBox"),
+            "MSI must offer an options page for desktop/start-menu shortcuts and PATH"
+        );
+        for property in [
+            "INSTALLFOLDER",
+            "INSTALLDESKTOPSHORTCUT",
+            "INSTALLSTARTMENUSHORTCUT",
+            "ADDTOPATH",
+        ] {
+            let marker = format!("Property Id=\"{property}\"");
+            let line = wxs
+                .lines()
+                .find(|line| line.contains(&marker))
+                .unwrap_or_else(|| panic!("MSI must declare {property}"));
+            assert!(
+                line.contains("Secure=\"yes\""),
+                "{property} must be Secure=\"yes\" so UAC elevation preserves UI selections"
+            );
+        }
+        for component in ["GTermDesktopShortcut", "GTermShortcut", "GTermAddToPath"] {
+            assert!(
+                wxs.contains(&format!("Component Id=\"{component}\"")),
+                "MSI must define {component}"
+            );
+            assert!(
+                wxs.contains(&format!("ComponentRef Id=\"{component}\"")),
+                "MSI feature must reference {component}"
+            );
+        }
+        assert!(
+            wxs.contains("Directory Id=\"DesktopFolder\"")
+                && wxs.contains("Id=\"DesktopShortcut\""),
+            "MSI must support creating a Desktop shortcut"
+        );
+        assert!(
+            wxs.contains("WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT")
+                && wxs.contains("DllEntry=\"WixShellExec\""),
+            "MSI ExitDialog must offer launching gTerm on finish"
+        );
+
+        let rendered = render_template(
+            &root.join("packaging/windows/gterm.wxs"),
+            &[
+                ("@VERSION@", "0.1.0"),
+                ("@BINARY@", r"C:\build\gterm.exe"),
+                ("@UI_SHELL_BIN@", r"C:\build\gterm-ui.exe"),
+                ("@SESSION_WORKER_BIN@", r"C:\build\gterm-session-worker.exe"),
+                ("@MCP_DAEMON_BIN@", r"C:\build\gterm-mcp-daemon.exe"),
+                ("@LICENSE@", r"C:\build\LICENSE"),
+                ("@LICENSE_RTF@", r"C:\build\license.rtf"),
+                ("@FONTS_DIR@", r"C:\build\fonts"),
+                ("@THEMES_DIR@", r"C:\build\themes"),
+                ("@ICON@", r"C:\build\gterm.ico"),
+            ],
+        )
+        .expect("render gterm.wxs template");
+        assert!(
+            !rendered.contains('@'),
+            "rendered gterm.wxs must not leave unresolved @PLACEHOLDER@ markers"
+        );
+    }
+
+    #[test]
+    fn msi_wxs_uninstall_asks_to_keep_data_and_only_deletes_on_explicit_opt_out() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let wxs = fs::read_to_string(root.join("packaging/windows/gterm.wxs"))
+            .expect("read packaging/windows/gterm.wxs");
+
+        let dialog_start = wxs
+            .find("Dialog Id=\"GTermUninstallDlg\"")
+            .expect("uninstall must show GTermUninstallDlg before removing files");
+        let dialog_end = wxs[dialog_start..]
+            .find("</Dialog>")
+            .map(|offset| dialog_start + offset)
+            .expect("GTermUninstallDlg must be closed");
+        let dialog = &wxs[dialog_start..dialog_end];
+        assert!(
+            dialog.contains("Type=\"CheckBox\"")
+                && dialog.contains("Property=\"GTERM_KEEP_USER_DATA\"")
+                && dialog.contains("CheckBoxValue=\"1\""),
+            "uninstall dialog must bind a default-checked keep-data checkbox"
+        );
+        assert!(
+            dialog.contains("Keep my settings and session data"),
+            "uninstall dialog must clearly offer to keep settings and session data"
+        );
+        assert!(
+            dialog.contains("[PersonalFolder]gTerm"),
+            "uninstall dialog must show the default data folder that clearing the box deletes"
+        );
+        assert!(
+            wxs.contains("Property Id=\"GTERM_KEEP_USER_DATA\" Value=\"1\" Secure=\"yes\""),
+            "keeping data must be the default and survive elevation"
+        );
+        assert!(
+            wxs.contains("Property Id=\"GTERM_DELETE_USER_DATA\" Value=\"0\" Secure=\"yes\""),
+            "the deletion opt-in must default off and survive elevation"
+        );
+
+        assert!(
+            wxs.contains(
+                "Dialog=\"MaintenanceTypeDlg\" Control=\"RemoveButton\" Event=\"NewDialog\" Value=\"GTermUninstallDlg\""
+            ),
+            "MaintenanceTypeDlg Remove must enter the keep-data dialog"
+        );
+        assert!(
+            !wxs.contains(
+                "Dialog=\"MaintenanceTypeDlg\" Control=\"RemoveButton\" Event=\"NewDialog\" Value=\"VerifyReadyDlg\""
+            ),
+            "Remove must not bypass the data-choice dialog"
+        );
+        assert!(
+            wxs.contains(
+                "Dialog=\"GTermUninstallDlg\" Control=\"Next\" Property=\"GTERM_DELETE_USER_DATA\" Value=\"1\" Order=\"2\"><![CDATA[GTERM_KEEP_USER_DATA <> \"1\"]]>"
+            ),
+            "clearing the default-checked Keep box must opt into deletion on Next"
+        );
+        assert!(
+            wxs.contains(
+                "Dialog=\"GTermUninstallDlg\" Control=\"Next\" Property=\"GTERM_DELETE_USER_DATA\" Value=\"0\" Order=\"3\">GTERM_KEEP_USER_DATA = \"1\""
+            ),
+            "keeping the box checked must turn the deletion opt-in back off on Next"
+        );
+        assert!(
+            wxs.contains(
+                "Dialog=\"GTermUninstallDlg\" Control=\"Next\" Event=\"NewDialog\" Value=\"VerifyReadyDlg\" Order=\"4\""
+            ),
+            "the keep-data dialog must continue to VerifyReadyDlg"
+        );
+        assert!(
+            wxs.contains(
+                "Dialog=\"GTermUninstallDlg\" Control=\"Next\" Property=\"WixUI_InstallMode\" Value=\"Remove\" Order=\"1\""
+            ),
+            "direct /x uninstall must put VerifyReadyDlg into Remove mode so its Remove button is shown"
+        );
+        assert!(
+            wxs.contains(
+                "<Show Dialog=\"GTermUninstallDlg\" Before=\"ProgressDlg\">REMOVE=\"ALL\" AND Preselected = \"1\" AND NOT UPGRADINGPRODUCTCODE</Show>"
+            ),
+            "Apps & Features / msiexec /x preselects REMOVE=ALL and skips maintenance dialogs; the data choice must be shown before ProgressDlg in that direct flow"
+        );
+        assert!(
+            wxs.contains(
+                "Dialog=\"VerifyReadyDlg\" Control=\"Back\" Event=\"NewDialog\" Value=\"GTermUninstallDlg\""
+            ) && wxs.contains(
+                "Installed AND NOT PATCH AND WixUI_InstallMode = \"Remove\""
+            ),
+            "VerifyReady Back must return to the keep-data dialog in Remove mode"
+        );
+        assert!(
+            wxs.contains("Dialog=\"GTermUninstallDlg\" Control=\"Cancel\" Event=\"SpawnDialog\" Value=\"CancelDlg\"")
+                && wxs.contains("Dialog=\"GTermUninstallDlg\" Control=\"Back\" Event=\"NewDialog\" Value=\"MaintenanceTypeDlg\""),
+            "uninstall data choice must keep Back and Cancel paths"
+        );
+        assert!(
+            dialog.contains("<Condition Action=\"disable\">Preselected = \"1\"</Condition>"),
+            "the direct /x flow has no maintenance type page to go Back to"
+        );
+
+        assert!(
+            wxs.contains("xmlns:util=\"http://schemas.microsoft.com/wix/UtilExtension\"")
+                && wxs.contains("<util:RemoveFolderEx Id=\"RemoveDefaultUserData\"")
+                && wxs.contains("Property=\"gtermremovedatadir\"")
+                && wxs.contains("On=\"uninstall\""),
+            "MSI must use Util RemoveFolderEx for uninstall-only default data removal"
+        );
+        let action_start = wxs
+            .find("SetProperty Id=\"gtermremovedatadir\"")
+            .expect("execute sequence must compute the private uninstall data path");
+        let action_end = wxs[action_start..]
+            .find("</SetProperty>")
+            .map(|offset| action_start + offset)
+            .expect("SetProperty must be closed");
+        let action = &wxs[action_start..action_end];
+        assert!(
+            action.contains("Value=\"[PersonalFolder]gTerm\""),
+            "cleanup must target only the current user's default Documents\\gTerm folder"
+        );
+        assert!(
+            action.contains("After=\"AppSearch\"")
+                && action.contains("Sequence=\"execute\"")
+                && action.contains("REMOVE=\"ALL\"")
+                && action.contains("NOT UPGRADINGPRODUCTCODE")
+                && action.contains("GTERM_DELETE_USER_DATA = \"1\""),
+            "cleanup path must be set in the execute sequence only for opted-in full uninstall, never upgrade replacement"
+        );
+        assert!(
+            !wxs.contains("<Property Id=\"gtermremovedatadir\"")
+                && !action.contains("Secure=\"yes\""),
+            "computed uninstall path must stay a private execute-sequence property, not a command-line override"
         );
     }
 
@@ -780,7 +1025,7 @@ mod tests {
             "MSI template must configure the gterm.exe icon and shortcut"
         );
         for (placeholder, component) in [
-            ("@SHELL_BIN@", "GTermUiExecutable"),
+            ("@UI_SHELL_BIN@", "GTermUiExecutable"),
             ("@SESSION_WORKER_BIN@", "GTermSessionWorkerExecutable"),
             ("@MCP_DAEMON_BIN@", "GTermMcpDaemonExecutable"),
         ] {
@@ -801,6 +1046,13 @@ mod tests {
             !wxs.contains("@HOST_BIN@") && !wxs.contains("GTermHostExecutable"),
             "gterm.exe is the Host entry; there is no separate gterm-host binary"
         );
+        assert!(
+            !wxs.contains("@GPUI_SHELL_BIN@")
+                && !wxs.contains("GTermUiGpuiExecutable")
+                && !wxs.contains("GTermUiGpuiExe")
+                && !wxs.contains("gterm-ui-gpui"),
+            "MSI must not ship the old GPUI filename or Slint shell"
+        );
     }
 
     #[test]
@@ -818,6 +1070,92 @@ mod tests {
         assert!(
             portable.contains("xattr -dr com.apple.quarantine"),
             "PORTABLE.txt must document recursive quarantine removal for all role binaries"
+        );
+    }
+
+    #[test]
+    fn linux_packages_and_portable_docs_ship_gpui_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let spec = fs::read_to_string(root.join("packaging/linux/gterm.spec.in"))
+            .expect("read packaging/linux/gterm.spec.in");
+        for binary in [
+            "gterm",
+            "gterm-ui",
+            "gterm-session-worker",
+            "gterm-mcp-daemon",
+        ] {
+            assert!(
+                spec.contains(&format!("%{{buildroot}}/usr/bin/{binary}")),
+                "RPM spec %install must install {binary}"
+            );
+            assert!(
+                spec.lines()
+                    .any(|line| line.trim() == format!("/usr/bin/{binary}")),
+                "RPM spec %files must own /usr/bin/{binary}"
+            );
+        }
+        assert!(
+            !spec.contains("%{buildroot}/usr/bin/gterm-ui-gpui %")
+                && !spec
+                    .lines()
+                    .any(|line| line.trim() == "/usr/bin/gterm-ui-gpui"),
+            "RPM spec must not install or own the old GPUI filename"
+        );
+
+        let manifest = fs::read_to_string(root.join("crates/yshell-app/Cargo.toml"))
+            .expect("read crates/yshell-app/Cargo.toml");
+        assert!(
+            manifest.contains("[\"target/release/gterm-ui\", \"usr/bin/\", \"755\"]"),
+            "cargo-deb assets must include gterm-ui"
+        );
+        assert!(
+            !manifest.contains("[\"target/release/gterm-ui-gpui\", \"usr/bin/\", \"755\"]"),
+            "cargo-deb assets must not include the old GPUI filename"
+        );
+
+        let portable = fs::read_to_string(root.join("packaging/PORTABLE.txt"))
+            .expect("read packaging/PORTABLE.txt");
+        assert!(portable.contains("gterm-ui*"));
+        assert!(
+            !portable.contains("gterm-ui-gpui*"),
+            "PORTABLE.txt must not document the old GPUI filename"
+        );
+    }
+
+    #[test]
+    fn ui_is_a_windows_gui_binary_with_icon_and_version_resources() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let main = fs::read_to_string(root.join("crates/yshell-gpui/src/main.rs"))
+            .expect("read crates/yshell-gpui/src/main.rs");
+        assert!(
+            main.contains("windows_subsystem = \"windows\""),
+            "gterm-ui must use the Windows GUI subsystem so no console window appears"
+        );
+
+        let build = fs::read_to_string(root.join("crates/yshell-gpui/build.rs"))
+            .expect("read crates/yshell-gpui/build.rs");
+        for needle in [
+            "winresource::WindowsResource::new()",
+            "gterm-ui.ico",
+            "gterm.ico",
+            "compile_for(\"gterm-ui\")",
+        ] {
+            assert!(
+                build.contains(needle),
+                "GPUI build.rs must embed the Windows resources ({needle})"
+            );
+        }
+        assert!(
+            root.join("assets/icons/gterm-ui.ico").is_file()
+                && root.join("assets/icons/gterm.ico").is_file(),
+            "the UI role icon (resource ID 1) and main window icon (resource ID 2) must exist"
+        );
+
+        let manifest = fs::read_to_string(root.join("crates/yshell-gpui/Cargo.toml"))
+            .expect("read crates/yshell-gpui/Cargo.toml");
+        assert!(
+            manifest.contains("winresource"),
+            "yshell-gpui must declare the winresource build-dependency"
         );
     }
 }

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 
 use super::shell_ipc::WireTerminalSnapshot;
+use super::HostWakeup;
 
 pub enum ShellJob {
     Attach {
@@ -31,7 +32,7 @@ pub enum ShellJob {
         reply: Sender<Result<Value, String>>,
     },
     HostTick {
-        reply: Sender<Result<(bool, u32, bool), String>>,
+        reply: Sender<Result<HostTickReply, String>>,
     },
     GetProjection {
         window_id: u64,
@@ -42,11 +43,35 @@ pub enum ShellJob {
         secondary: bool,
         reply: Sender<Result<Option<WireTerminalSnapshot>, String>>,
     },
+    /// Stage F（Q7）：one split leaf's own terminal snapshot (by pane id).
+    GetPaneTerminalSnapshot {
+        window_id: u64,
+        pane_id: u64,
+        reply: Sender<Result<Option<WireTerminalSnapshot>, String>>,
+    },
+}
+
+/// Host-only result of one [`ShellJob::HostTick`]: the split dirty flags plus
+/// the legacy aggregate and window/shutdown state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostTickReply {
+    /// Legacy aggregate: `ui_dirty || terminal_dirty`.
+    pub dirty: bool,
+    /// Runtime/UI state changed (connections, SFTP, plugins, UiCall, ...):
+    /// the Shell must refetch the projection.
+    pub ui_dirty: bool,
+    /// Terminal output changed only: refetching terminal snapshots is enough.
+    pub terminal_dirty: bool,
+    /// Host-side total window count reported by the tick.
+    pub window_count: u32,
+    /// Host asks the Shell to exit (last window closed / Explicit shutdown).
+    pub shutdown: bool,
 }
 
 #[derive(Clone, Default)]
 pub struct ShellJobInbox {
     inner: Arc<Mutex<VecDeque<ShellJob>>>,
+    wakeup: Option<HostWakeup>,
 }
 
 impl ShellJobInbox {
@@ -55,9 +80,20 @@ impl ShellJobInbox {
         Self::default()
     }
 
+    #[must_use]
+    pub fn with_wakeup(wakeup: HostWakeup) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(VecDeque::new())),
+            wakeup: Some(wakeup),
+        }
+    }
+
     pub fn push(&self, job: ShellJob) {
         if let Ok(mut queue) = self.inner.lock() {
             queue.push_back(job);
+        }
+        if let Some(wakeup) = &self.wakeup {
+            wakeup.notify();
         }
     }
 

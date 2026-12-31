@@ -12,6 +12,10 @@ pub struct TransferTask {
     pub retry_count: u8,
     pub max_retries: u8,
     pub last_error: Option<String>,
+    /// How `bytes_done` / `total_bytes` are displayed. Regular transfers count
+    /// bytes; batch move/delete jobs count top-level items so their row shows
+    /// `done/total` instead of a meaningless `-1%` / `0 B`.
+    pub progress_unit: ProgressUnit,
 }
 
 impl TransferTask {
@@ -33,6 +37,7 @@ impl TransferTask {
             retry_count: 0,
             max_retries: 3,
             last_error: None,
+            progress_unit: ProgressUnit::Bytes,
         }
     }
 
@@ -43,6 +48,14 @@ impl TransferTask {
         }
         Some(((self.bytes_done.saturating_mul(100) / total).min(100)) as u8)
     }
+}
+
+/// Unit of a task's progress counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgressUnit {
+    #[default]
+    Bytes,
+    Items,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

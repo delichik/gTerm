@@ -3,7 +3,7 @@
 use crate::session_runtime::SessionRuntime;
 use crate::sftp_view::{format_sftp_size, sftp_kind_text};
 use std::env;
-use yshell_config::{PanelId, PanelSide};
+use yshell_config::PanelId;
 use yshell_core::SessionState;
 use yshell_sftp::FsEntryKind;
 
@@ -36,6 +36,80 @@ impl AppRuntime {
         projection
     }
 
+    /// 指定投影窗口的活动标签终端的（上行输入、下行输出）数据流动旗标，与
+    /// `projection()` 同源同语义：只有活动标签是 Terminal、且最近
+    /// `TERMINAL_ACTIVITY_HOLD` 内该会话有真实字节流动才为 true。`window_id`
+    /// 为 `None` 时按 `projection_active_tab_id()` 的回退规则使用全局活动标签。
+    fn terminal_activity_for_window_at(
+        &self,
+        window_id: Option<u64>,
+        now: std::time::Instant,
+    ) -> (bool, bool) {
+        let active_tab_id = window_id
+            .and_then(|id| self.window_active_tab(id).map(str::to_owned))
+            .or_else(|| self.active_tab_id.clone())
+            .unwrap_or_default();
+        let Some(index) = self.tab_index(&active_tab_id) else {
+            return (false, false);
+        };
+        let tab = &self.tabs[index];
+        let shows_terminal =
+            tab.kind.mode_text() == "terminal" || (tab.is_new_tab() && !tab.quick_connect_overlay);
+        if !shows_terminal {
+            return (false, false);
+        }
+        let Some(session_id) = tab.session_id() else {
+            return (false, false);
+        };
+        self.sessions
+            .get(session_id)
+            .map(|runtime| runtime.terminal_dataflow_at(now))
+            .unwrap_or((false, false))
+    }
+
+    /// Host tick 的数据流动衰减判定（真实时钟）：对比每个投影窗口当前活动
+    /// 终端的数据流动旗标与上次 tick 的值；只有"开始流动"或"保持窗口到期"
+    /// 的瞬间才返回 true（调用方置位 `ui_dirty` → 下发一次新投影）。持续输出
+    /// 期间旗标不变，不产生额外投影；空闲时也只是一次极小的 map 比较。
+    ///
+    /// 某个窗口键第一次出现时只建立基线、不置脏：连接首屏/窗口创建时的活动
+    /// 已随当次 UiCall 响应或窗口投影下发，GPUI 拿到的是实时旗标；tick 只负责
+    /// 之后的到期/再次起亮。这样 `poll_all_terminal_outputs_dirty` 在"刚连接、
+    /// 无新输出"时仍保持既有语义（不因首屏被同步读走的 MOTD 而多报 dirty）。
+    pub(crate) fn sync_terminal_activity_dirty(&mut self) -> bool {
+        self.sync_terminal_activity_dirty_at(std::time::Instant::now())
+    }
+
+    /// [`Self::sync_terminal_activity_dirty`] 的可注入时钟版本（单测用同一
+    /// 逻辑验证起亮/保持/到期，不需要 sleep）。
+    pub(crate) fn sync_terminal_activity_dirty_at(&mut self, now: std::time::Instant) -> bool {
+        let mut keys = std::collections::BTreeSet::new();
+        keys.insert(None);
+        keys.extend(self.windows.keys().map(|id| Some(*id)));
+        if let Some(id) = self.focused_window {
+            keys.insert(Some(id));
+        }
+        if let Some(id) = self.projection_window.get() {
+            keys.insert(Some(id));
+        }
+        if let Some(id) = self.main_window_id() {
+            keys.insert(Some(id));
+        }
+        let mut next = std::collections::BTreeMap::new();
+        let mut changed = false;
+        for key in keys {
+            let flags = self.terminal_activity_for_window_at(key, now);
+            if let Some(previous) = self.terminal_activity_reported.get(&key).copied() {
+                if previous != flags {
+                    changed = true;
+                }
+            }
+            next.insert(key, flags);
+        }
+        self.terminal_activity_reported = next;
+        changed
+    }
+
     /// Whether the projected window's active tab is a New Tab page.
     fn projection_quick_connect_visible(&self) -> bool {
         let tab_id = self.projection_active_tab_id();
@@ -43,27 +117,23 @@ impl AppRuntime {
             return false;
         }
         self.tab_index(&tab_id)
-            .is_some_and(|index| self.tabs[index].is_new_tab())
+            .is_some_and(|index| self.tabs[index].quick_connect_overlay)
     }
 
     pub fn projection(&self) -> AppProjection {
         let (editor_folder_label_text, editor_folder_id_text, editor_folder_known) =
             self.editor_folder_parts();
         let (editor_target_editing, editor_target_session_id_text) = self.editor_target_parts();
-        // SSH-1：会话编辑器 Key 认证的托管密钥清单与选中项。
-        let editor_key_entries = self.private_key_entries();
-        let editor_key_options = editor_key_entries
-            .iter()
-            .map(auth_key_option_data)
-            .collect::<Vec<_>>();
+        // SSH-1 / plugin key.provider：Key 认证的托管密钥与插件公钥清单以及选中项。
+        let editor_key_options = self.editor_key_options();
         let editor_selected_key_index = self
             .editor
             .key_id
             .as_deref()
             .and_then(|key_id| {
-                editor_key_entries
+                editor_key_options
                     .iter()
-                    .position(|entry| entry.id == key_id)
+                    .position(|option| option.id == key_id)
             })
             .map(|index| i32::try_from(index).unwrap_or(i32::MAX))
             .unwrap_or(-1);
@@ -71,7 +141,7 @@ impl AppRuntime {
             .editor
             .key_id
             .as_deref()
-            .is_some_and(|key_id| self.config_document.find_key(key_id).is_none());
+            .is_some_and(|key_id| !editor_key_options.iter().any(|option| option.id == key_id));
         // NET-1：会话编辑器代理下拉（托管条目）+ legacy 只读摘要。
         let editor_proxy_options = self.managed_proxy_options();
         let editor_selected_proxy_index = self.editor_proxy_selected_index(&editor_proxy_options);
@@ -86,6 +156,7 @@ impl AppRuntime {
             self.saved_session_selection_parts();
         let (inventory_rows_text, inventory_empty) = self.saved_session_inventory_parts();
         let session_tree_rows = self.session_tree_rows();
+        let saved_session_status_rows = self.saved_session_status_rows();
         let (recent_rows_text, recent_empty) = self.recent_sessions_parts();
         let (active_kind_text, active_name_text, active_state_text) = self.active_session_parts();
         let connection_overlay = self.connection_overlay_projection();
@@ -103,6 +174,22 @@ impl AppRuntime {
             .unwrap_or_default();
         let tab_has_disconnected = self.has_disconnected_tabs();
         let projection_window_active_tab = self.projection_active_tab_id();
+        // A fallback local shell is connected as a local PTY but the tab is
+        // honestly reporting a dropped remote connection.
+        let active_tab_is_local_shell_fallback = self
+            .tab_index(&projection_window_active_tab)
+            .is_some_and(|index| self.tabs[index].local_shell_fallback);
+        // A New Tab page always runs a local shell underneath its Quick Connect
+        // layer. With the layer hidden it behaves as a terminal for selection
+        // and dataflow projections (only the terminal data itself is exposed).
+        let active_tab_is_new_page_shell = self
+            .tab_index(&projection_window_active_tab)
+            .is_some_and(|index| {
+                let tab = &self.tabs[index];
+                tab.is_new_tab() && !tab.quick_connect_overlay && tab.session_id().is_some()
+            });
+        let active_tab_shows_terminal =
+            active_tab_mode_text == "terminal" || active_tab_is_new_page_shell;
         let projection_window = self.projection_window_id();
         let workspace_split = self.workspace_split_projection();
         let tab_menu_split_enabled = !projection_window_active_tab.is_empty()
@@ -164,6 +251,38 @@ impl AppRuntime {
         let terminal_viewport_columns = focus_terminal
             .map(|runtime| i32::from(runtime.terminal_viewport_metrics().columns))
             .unwrap_or(0);
+        // Status-bar selection readout: the focused terminal tab must actually
+        // be showing a connected terminal, and the Host selection is the single
+        // source of truth. Characters and display rows are both 0 (chip hidden)
+        // without an active selection, on a non-terminal tab, or after the
+        // session disconnects.
+        let terminal_selection_summary =
+            if active_tab_shows_terminal && !active_tab_is_local_shell_fallback {
+                focus_terminal
+                    .filter(|runtime| runtime.state == SessionState::Connected)
+                    .and_then(SessionRuntime::terminal_selection_summary)
+            } else {
+                None
+            };
+        let (terminal_selection_characters, terminal_selection_lines) = terminal_selection_summary
+            .map(|(characters, lines)| {
+                (
+                    i32::try_from(characters).unwrap_or(i32::MAX),
+                    i32::try_from(lines).unwrap_or(i32::MAX),
+                )
+            })
+            .unwrap_or((0, 0));
+        // 数据流动指示（上行输入 / 下行输出）：只看当前投影窗口活动标签的终端
+        // 会话，且只反映最近的单次字节流动窗口（Host tick 负责到期置脏）。
+        // 非终端标签（新标签 / Quick Connect / SFTP）永远两个都 idle，不沿用
+        // 其他 tab 或其他会话的活动。
+        let (terminal_input_activity, terminal_output_activity) = if active_tab_shows_terminal {
+            focus_terminal
+                .map(|runtime| runtime.terminal_dataflow_at(std::time::Instant::now()))
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
         // N6：终端日志（菜单/状态栏入口、REC 指示、弹窗字段）。
         let (
             terminal_logging_start_enabled,
@@ -210,6 +329,28 @@ impl AppRuntime {
         );
         let (quick_connect_input_text, quick_connect_error_text) =
             self.new_tab_parts_for(&self.projection_active_tab_id());
+        let quick_connect_protocol = self.quick_connect_protocol_for_projection();
+        let quick_connect_fields = self.quick_connect_fields_for_projection();
+        // Toolbar state for the focused leaf tab of the projected window.
+        let (
+            connection_toolbar_disconnect_enabled,
+            connection_toolbar_reconnect_enabled,
+            connection_toolbar_save_session_enabled,
+            connection_toolbar_encoding_enabled,
+            connection_toolbar_encoding_id,
+        ) = self.connection_toolbar_state(&self.projection_active_tab_id());
+        // Serial advanced strip for the focused tab: only a connected serial
+        // terminal reports visible=true; everything else gets empty defaults.
+        let (
+            serial_advanced_visible,
+            serial_dtr,
+            serial_rts,
+            serial_hex_display,
+            serial_hex_text,
+            serial_hex_send_newline_id,
+            serial_advanced_error_text,
+        ) = self.serial_advanced_state(&self.projection_active_tab_id());
+        let new_page_quick_connect = self.config_document.ui.new_page_quick_connect;
         // D37：QC 摘要的 kind/参数（页面走 `TextFormats.status-message`；文本留作回退）。
         let (
             quick_connect_summary_kind_text,
@@ -371,6 +512,37 @@ impl AppRuntime {
         } else {
             0
         };
+        // --- Session editor protocol model (SSH / Telnet / serial) -----------
+        let editor_session_type_text = self.editor_session_type_id().to_owned();
+        let editor_session_type_index = self.editor_session_type_index();
+        let editor_session_type_locked = self.editor_session_type_locked();
+        let editor_session_type_options = self.editor_session_type_options();
+        let editor_encoding_text = self.editor_encoding_id().to_owned();
+        let editor_encoding_index = self.editor_encoding_index();
+        let editor_encoding_options = self.editor_encoding_options();
+        let editor_host_text = self.editor_active_host().to_owned();
+        let editor_port_text = self.editor_active_port_text().to_owned();
+        let editor_telnet_local_echo_index = self.editor_telnet_local_echo_index();
+        let editor_telnet_local_echo_text = match self.editor.telnet.local_echo {
+            yshell_config::TelnetLocalEcho::Auto => "auto",
+            yshell_config::TelnetLocalEcho::ForceLocal => "force_local",
+            yshell_config::TelnetLocalEcho::Disabled => "disabled",
+        }
+        .to_owned();
+        let editor_serial_port_text = self.editor.serial.port.clone();
+        let editor_serial_baud_rate_text = self.editor.serial.baud_rate.to_string();
+        let editor_serial_data_bits_text = self.editor.serial.data_bits.to_string();
+        let editor_serial_parity_index = self.editor_serial_parity_index();
+        let editor_serial_stop_bits_index = self.editor_serial_stop_bits_index();
+        let editor_serial_flow_control_index = self.editor_serial_flow_control_index();
+        let editor_serial_newline_index = self.editor_serial_newline_index();
+        let editor_serial_hex_send_newline_index = self.editor_serial_hex_send_newline_index();
+        let editor_serial_local_echo = self.editor.serial.local_echo;
+        let editor_serial_dtr = self.editor.serial.dtr;
+        let editor_serial_rts = self.editor.serial.rts;
+        let editor_serial_hex_display = self.editor.serial.hex_display;
+        let editor_ssh_algorithm_rows = self.editor_ssh_algorithm_enabled_rows();
+        let editor_ssh_algorithm_options = self.editor_ssh_algorithm_options();
 
         AppProjection {
             config_dir_text: self.config_dir.display().to_string(),
@@ -385,8 +557,8 @@ impl AppRuntime {
             editor_folder_known,
             new_folder_name_text: self.new_folder_name.clone(),
             editor_name_text: self.editor.name.clone(),
-            editor_host_text: self.editor.host.clone(),
-            editor_port_text: self.editor.port_text.clone(),
+            editor_host_text,
+            editor_port_text,
             editor_username_text: self.editor.username.clone(),
             editor_auth_method_text: self.editor.auth_method.label().to_owned(),
             editor_password_text: String::new(),
@@ -425,6 +597,29 @@ impl AppRuntime {
             editor_tunnel_summary_rows_text: self.editor_tunnel_summary_rows_text(),
             editor_tunnel_summary_count: i32::try_from(self.editor.tunnels.len())
                 .unwrap_or(i32::MAX),
+            editor_session_type_text,
+            editor_session_type_index,
+            editor_session_type_locked,
+            editor_session_type_options,
+            editor_encoding_text,
+            editor_encoding_index,
+            editor_encoding_options,
+            editor_telnet_local_echo_index,
+            editor_telnet_local_echo_text,
+            editor_serial_port_text,
+            editor_serial_baud_rate_text,
+            editor_serial_data_bits_text,
+            editor_serial_parity_index,
+            editor_serial_stop_bits_index,
+            editor_serial_flow_control_index,
+            editor_serial_newline_index,
+            editor_serial_hex_send_newline_index,
+            editor_serial_local_echo,
+            editor_serial_dtr,
+            editor_serial_rts,
+            editor_serial_hex_display,
+            editor_ssh_algorithm_rows,
+            editor_ssh_algorithm_options,
             logging_enabled_text: self.logging_enabled_text(),
             logging_format_text: self.logging_format_text(),
             logging_directory_text: self.logging_directory_text(),
@@ -435,9 +630,12 @@ impl AppRuntime {
                 .settings_sftp_max_parallel_transfers_text
                 .clone(),
             settings_language_text: self.config_document.ui.language.clone(),
+            settings_reduce_motion: self.config_document.ui.reduce_motion,
+            keymap_overrides: self.config_document.ui.keymap.clone(),
             settings_debug_logging_enabled: self.config_document.ui.debug_logging,
             settings_confirm_close_session: self.config_document.ui.confirm_close_session,
             settings_confirm_quit_app: self.config_document.ui.confirm_quit_app,
+            settings_resident_in_tray: self.config_document.ui.resident_in_tray,
             settings_mcp_enabled: self.config_document.ui.mcp_enabled,
             settings_mcp_port_text: self.config_document.ui.mcp_port.to_string(),
             settings_mcp_listen_lan: self.config_document.ui.mcp_listen
@@ -449,11 +647,33 @@ impl AppRuntime {
                 .ui
                 .mcp_control_user_connections,
             settings_mcp_auto_approve_control: self.config_document.ui.mcp_auto_approve_control,
+            settings_mcp_control_grant_minutes_text: self
+                .config_document
+                .ui
+                .mcp_control_grant_minutes
+                .to_string(),
+            settings_mcp_consent_timeout_secs_text: self
+                .config_document
+                .ui
+                .mcp_consent_timeout_secs
+                .to_string(),
+            settings_mcp_consent_timeout_allow: self.config_document.ui.mcp_consent_timeout_allow,
             settings_mcp_status_text: self.mcp_status_kind().to_owned(),
             settings_mcp_boundaries_text: self.mcp_status_detail(),
-            settings_mcp_host_config_text: yshell_mcp::MCP_HOST_CONFIG_SNIPPET.to_owned(),
-            mcp_controlling: self.mcp.is_controlling(),
+            settings_mcp_host_config_text: self.mcp_host_config_text(),
+            mcp_controlling: self.mcp_controlling_for_tab(&projection_window_active_tab),
+            mcp_controlling_tab_id: self.mcp_active_tab_id().to_owned(),
             mcp_consent_visible: self.mcp.consent_visible(),
+            mcp_controlling_agent_name: self.mcp_active_agent_name().to_owned(),
+            mcp_controlling_agent_icon: self.mcp_active_agent_icon().to_owned(),
+            mcp_consent_agent_name: self.mcp_pending_agent_name().to_owned(),
+            mcp_consent_agent_icon: self.mcp_pending_agent_icon().to_owned(),
+            mcp_consent_target_title: self.mcp_pending_target_title().to_owned(),
+            mcp_consent_target_detail: self.mcp_pending_target_detail().to_owned(),
+            mcp_consent_kind: self.mcp_pending_kind().to_owned(),
+            mcp_control_grant_minutes: self.mcp_control_grant_minutes(),
+            mcp_consent_timeout_secs: self.mcp_consent_timeout_secs(),
+            mcp_consent_timeout_allow: self.mcp_consent_timeout_allow(),
             settings_debug_log_dir_text: self.debug_log_dir().display().to_string(),
             settings_terminal_status_kind_text: self.settings_terminal_status.kind_id().to_owned(),
             settings_terminal_status_field_text: self
@@ -496,6 +716,7 @@ impl AppRuntime {
             theme_editor_selection,
             theme_editor_ansi,
             folder_editor_visible: self.folder_editor.visible,
+            folder_editor_is_new: self.folder_editor.is_new,
             folder_editor_name_text: self.folder_editor.folder_name.clone(),
             folder_editor_path_text: self.folder_editor.folder_path.clone(),
             folder_editor_status_text: self.folder_editor.status_text.clone(),
@@ -505,6 +726,9 @@ impl AppRuntime {
             folder_editor_appearance_fields,
             folder_editor_terminal_fields,
             folder_editor_logging_fields,
+            folder_editor_inherit_appearance: self.folder_editor.inherit_appearance,
+            folder_editor_inherit_terminal: self.folder_editor.inherit_terminal,
+            folder_editor_inherit_logging: self.folder_editor.inherit_logging,
             saved_folder_selected: self.selected_saved_folder_id.is_some(),
             editor_appearance_fields,
             editor_terminal_fields,
@@ -520,6 +744,8 @@ impl AppRuntime {
             editor_passphrase_text: String::new(),
             editor_notes_text: self.editor.notes.clone(),
             editor_inherit_auth: self.editor.inherit_auth,
+            editor_inherit_connection: self.editor.inherit_connection,
+            editor_folder_defaults_active: self.editor.folder_defaults.is_some(),
             editor_inherit_login_script: self.editor.inherit_login_script,
             editor_inherit_proxy: self.editor.inherit_proxy,
             editor_inherit_tunnels: self.editor.inherit_tunnels,
@@ -602,9 +828,10 @@ impl AppRuntime {
             active_session_name_text: active_name_text,
             active_session_state_text: active_state_text,
             has_active_session: self.focus_terminal_runtime().is_some(),
-            active_session_connected: self
-                .focus_terminal_runtime()
-                .is_some_and(|session| session.state == SessionState::Connected),
+            active_session_connected: !active_tab_is_local_shell_fallback
+                && self
+                    .focus_terminal_runtime()
+                    .is_some_and(|session| session.state == SessionState::Connected),
             connection_overlay_visible: connection_overlay.visible,
             connection_overlay_target_text: connection_overlay.target,
             connection_overlay_stage_text: connection_overlay.stage,
@@ -629,6 +856,7 @@ impl AppRuntime {
             saved_session_inventory_query_text: self.session_search_query.trim().to_owned(),
             saved_session_inventory_empty: inventory_empty,
             session_tree_rows,
+            saved_session_status_rows,
             recent_sessions_rows_text: recent_rows_text,
             recent_sessions_empty: recent_empty,
             host_key_prompt_visible: self.pending_host_key_prompt.is_some(),
@@ -684,6 +912,12 @@ impl AppRuntime {
                     i32::try_from(self.active_connections_in_window(window_id)).unwrap_or(i32::MAX)
                 })
                 .unwrap_or(0),
+            // Last tab closed (single close / non-All scope / local shell exit):
+            // the projected window must go through the normal window-close path.
+            // Close All Tabs clears this request and opens a fresh new page.
+            window_close_requested: self
+                .projection_window_id()
+                .is_some_and(|window_id| self.requested_window_close == Some(window_id)),
             // WP4：分屏投影 + 菜单启用态。
             workspace_split,
             tab_menu_split_enabled,
@@ -727,10 +961,16 @@ impl AppRuntime {
                 .is_some_and(SessionRuntime::terminal_selection_active),
             terminal_has_selection: focus_terminal
                 .is_some_and(SessionRuntime::terminal_selection_active),
+            terminal_selection_characters,
+            terminal_selection_lines,
+            terminal_input_activity,
+            terminal_output_activity,
             terminal_has_scrollback: focus_terminal.is_some_and(SessionRuntime::has_scrollback),
             terminal_has_screen_content: focus_terminal
                 .is_some_and(SessionRuntime::has_screen_content),
             terminal_search_query_text: self.terminal_search_query.clone(),
+            terminal_search_case_sensitive: self.terminal_search_case_sensitive,
+            terminal_search_whole_word: self.terminal_search_whole_word,
             terminal_search_regex: self.terminal_search_regex,
             terminal_search_error_text: self.terminal_search_error.clone(),
             terminal_search_kind_text: terminal_search_kind_text.to_owned(),
@@ -768,6 +1008,7 @@ impl AppRuntime {
             sftp_sort_column_text: self.sftp_sort_column.label().to_ascii_lowercase(),
             sftp_sort_ascending: self.sftp_sort_ascending,
             sftp_show_hidden: self.sftp_show_hidden,
+            sftp_show_local_directory: self.config_document.ui.sftp_show_local_directory,
             sftp_item_summary_text: self.sftp_item_summary_text(),
             sftp_item_count: i32::try_from(sftp_item_count).unwrap_or(i32::MAX),
             sftp_dir_count: i32::try_from(sftp_dir_count).unwrap_or(i32::MAX),
@@ -777,7 +1018,8 @@ impl AppRuntime {
             sftp_selected_permissions_text: self.sftp_selected_permissions_text(),
             sftp_remote_edit_active: self.remote_edit_session.is_some(),
             // 远端文件下载中（加载指示器）：只投影文件名，句子在 Slint 侧拼（可翻译）。
-            sftp_remote_edit_loading: self.pending_remote_edit.is_some(),
+            sftp_remote_edit_loading: self.pending_remote_edit.is_some()
+                || self.is_sftp_listing_loading(),
             sftp_remote_edit_loading_text: self.pending_remote_edit.as_ref().map_or_else(
                 String::new,
                 |pending| {
@@ -887,6 +1129,7 @@ impl AppRuntime {
             sessions_visible: self.panel_visible(PanelId::Sessions),
             local_visible: self.panel_visible(PanelId::Local),
             transfers_visible: self.panel_visible(PanelId::Transfers),
+            plugins_visible: self.panel_visible(PanelId::Plugins),
             layout: layout_projection(&panel_view),
             // `YSHELL_VERSION` is set by build.rs to match `xtask dist` labels
             // (`YSHELL_RELEASE_VERSION` or `0.0.0-dev.<sha>`), not Cargo.toml 0.1.0.
@@ -894,12 +1137,126 @@ impl AppRuntime {
             quick_connect_visible: self.projection_quick_connect_visible(),
             quick_connect_input_text,
             quick_connect_error_text,
+            quick_connect_protocol,
+            quick_connect_fields,
             quick_connect_history_enabled: self.config_document.quick_connect.enabled,
             quick_connect_summary_text,
             quick_connect_summary_kind_text,
             quick_connect_summary_param_1_text,
             quick_connect_summary_param_2_text,
             quick_connect_rows,
+            connection_toolbar_disconnect_enabled,
+            connection_toolbar_reconnect_enabled,
+            connection_toolbar_save_session_enabled,
+            connection_toolbar_encoding_enabled,
+            connection_toolbar_encoding_id,
+            serial_advanced_visible,
+            serial_dtr,
+            serial_rts,
+            serial_hex_display,
+            serial_hex_text,
+            serial_hex_send_newline_id,
+            serial_advanced_error_text,
+            new_page_quick_connect,
+            // --- Quick Commands: persisted rows + Host-owned dialog state ----
+            quick_command_rows: self.quick_command_rows(),
+            quick_command_count: i32::try_from(self.config_document.quick_commands.len())
+                .unwrap_or(i32::MAX),
+            quick_command_run_enabled: self.quick_command_run_enabled(),
+            quick_command_editor_visible: self.quick_commands.editor.is_some(),
+            quick_command_editor_id_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.id.clone())
+                .unwrap_or_default(),
+            quick_command_editor_label_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .map(|editor| editor.label.clone())
+                .unwrap_or_default(),
+            quick_command_editor_command_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .map(|editor| editor.command.clone())
+                .unwrap_or_default(),
+            quick_command_editor_error_text: self
+                .quick_commands
+                .editor
+                .as_ref()
+                .map(|editor| editor.error_text.clone())
+                .unwrap_or_default(),
+            quick_command_delete_visible: self.quick_commands.delete.is_some(),
+            quick_command_delete_id_text: self
+                .quick_commands
+                .delete
+                .as_ref()
+                .map(|pending| pending.id.clone())
+                .unwrap_or_default(),
+            quick_command_delete_label_text: self
+                .quick_commands
+                .delete
+                .as_ref()
+                .map(|pending| pending.label.clone())
+                .unwrap_or_default(),
+            quick_command_groups: self.quick_command_groups(),
+            quick_command_group_count: i32::try_from(
+                self.config_document.quick_command_groups.len(),
+            )
+            .unwrap_or(i32::MAX),
+            quick_command_group_editor_visible: self.quick_commands.group_editor.is_some(),
+            quick_command_group_editor_id_text: self
+                .quick_commands
+                .group_editor
+                .as_ref()
+                .and_then(|editor| editor.id.clone())
+                .unwrap_or_default(),
+            quick_command_group_editor_name_text: self
+                .quick_commands
+                .group_editor
+                .as_ref()
+                .map(|editor| editor.name.clone())
+                .unwrap_or_default(),
+            quick_command_group_editor_error_text: self
+                .quick_commands
+                .group_editor
+                .as_ref()
+                .map(|editor| editor.error_text.clone())
+                .unwrap_or_default(),
+            quick_command_group_delete_visible: self.quick_commands.group_delete.is_some(),
+            quick_command_group_delete_id_text: self
+                .quick_commands
+                .group_delete
+                .as_ref()
+                .map(|pending| pending.id.clone())
+                .unwrap_or_default(),
+            quick_command_group_delete_name_text: self
+                .quick_commands
+                .group_delete
+                .as_ref()
+                .map(|pending| pending.name.clone())
+                .unwrap_or_default(),
+            quick_command_group_delete_command_count: self
+                .quick_commands
+                .group_delete
+                .as_ref()
+                .map(|pending| i32::try_from(pending.command_count).unwrap_or(i32::MAX))
+                .unwrap_or(0),
+            quick_command_move_visible: self.quick_commands.move_picker.is_some(),
+            quick_command_move_id_text: self
+                .quick_commands
+                .move_picker
+                .as_ref()
+                .map(|pending| pending.command_id.clone())
+                .unwrap_or_default(),
+            quick_command_move_label_text: self
+                .quick_commands
+                .move_picker
+                .as_ref()
+                .map(|pending| pending.label.clone())
+                .unwrap_or_default(),
             private_keys_modal_visible: private_keys.visible,
             private_keys_rows: private_keys.rows,
             private_keys_selected_index: private_keys.selected_index,
@@ -925,6 +1282,9 @@ impl AppRuntime {
             private_keys_passphrase_stored: private_keys.passphrase_stored,
             private_keys_passphrase_manage_enabled: private_keys.passphrase_manage_enabled,
             proxies_modal_visible: proxies.visible,
+            proxies_editor_visible: proxies.editor_visible,
+            proxies_editor_error_text: proxies.editor_error_text,
+            proxies_editor_session_seq: proxies.editor_session_seq,
             proxies_rows: proxies.rows,
             proxies_selected_index: proxies.selected_index,
             proxies_summary_text: proxies.summary_text,
@@ -1038,7 +1398,15 @@ impl AppRuntime {
                 self.settings_terminal_multi_line_paste,
             ),
             settings_terminal_auto_copy: self.settings_terminal_auto_copy,
+            settings_terminal_wide_line_mode_index: settings::wide_line_mode_index(
+                self.settings_terminal_wide_line_mode,
+            ),
             settings_sftp_show_hidden: self.settings_sftp_draft.show_hidden,
+            settings_sftp_show_local_directory: self.settings_sftp_draft.show_local_directory,
+            settings_sftp_download_directory_text: self
+                .settings_sftp_draft
+                .download_directory_text
+                .clone(),
             settings_sftp_conflict_index: self.settings_sftp_draft.conflict_index(),
             settings_sftp_editor_options,
             settings_sftp_editor_index: self.settings_sftp_draft.editor_index(),
@@ -1192,6 +1560,7 @@ impl AppRuntime {
             quit_confirm_details: self.quit_consequences().0,
             quit_confirm_note_text: self.quit_consequences().1,
             // --- managers-dialogs end
+            plugin_ui: self.plugin_ui_projection(),
         }
     }
 
@@ -1219,6 +1588,11 @@ impl AppRuntime {
     }
 
     pub(crate) fn active_session_parts(&self) -> (&'static str, String, String) {
+        if let Some(session_key) = self.focus_session_key() {
+            if let Some((title, _, state)) = self.fallback_session_display(session_key) {
+                return ("session", title, state);
+            }
+        }
         match self
             .focus_session_key()
             .and_then(|id| self.sessions.get(id))
@@ -1284,6 +1658,15 @@ impl AppRuntime {
             };
         };
         let session_key = session.session_id().as_str();
+        if let Some((_, target, _)) = self.fallback_session_display(session_key) {
+            // A fallback local shell keeps the old remote target on display but
+            // is honestly reported as disconnected (never as a connected remote).
+            return StatusConnectionProjection {
+                state: "disconnected".to_owned(),
+                target,
+                busy: false,
+            };
+        }
         let pending = self
             .pending_host_key_prompt
             .as_ref()
@@ -1331,8 +1714,9 @@ impl AppRuntime {
         match &self.selected_saved_session_id {
             Some(profile_id) => self
                 .config_document
-                .find_session(profile_id)
-                .map(|profile| {
+                .resolve_session(profile_id)
+                .map(|resolved| {
+                    let profile = resolved.session;
                     (
                         "profile".to_owned(),
                         profile.name.clone(),
@@ -1348,12 +1732,33 @@ impl AppRuntime {
                         profile_id.clone(),
                     )
                 }),
-            None => (
-                "none".to_owned(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
+            None => match &self.selected_saved_folder_id {
+                Some(folder_id) => self
+                    .config_document
+                    .find_folder(folder_id)
+                    .map(|folder| {
+                        (
+                            "folder".to_owned(),
+                            folder.name.clone(),
+                            String::new(),
+                            folder.id.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            "none".to_owned(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        )
+                    }),
+                None => (
+                    "none".to_owned(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            },
         }
     }
 
@@ -1400,6 +1805,11 @@ impl AppRuntime {
     }
 
     pub(crate) fn terminal_title_parts(&self) -> (bool, String) {
+        if let Some(session_key) = self.focus_session_key() {
+            if let Some((title, _, _)) = self.fallback_session_display(session_key) {
+                return (true, title);
+            }
+        }
         match self
             .focus_session_key()
             .and_then(|id| self.sessions.get(id))
@@ -1580,6 +1990,9 @@ struct PrivateKeysProjectionParts {
 /// NET-1：代理管理器页投影
 struct ProxiesProjectionParts {
     visible: bool,
+    editor_visible: bool,
+    editor_error_text: String,
+    editor_session_seq: i32,
     rows: Vec<ProxyRowData>,
     selected_index: i32,
     summary_text: String,
@@ -1706,6 +2119,18 @@ fn auth_key_option_data(entry: &PrivateKeyEntryInfo) -> AuthKeyOptionData {
 }
 
 impl AppRuntime {
+    /// Key choices for the session editor: managed keys first, then public
+    /// keys offered by running `key.provider` plugins.
+    pub(crate) fn editor_key_options(&self) -> Vec<AuthKeyOptionData> {
+        let mut options = self
+            .private_key_entries()
+            .iter()
+            .map(auth_key_option_data)
+            .collect::<Vec<_>>();
+        options.extend(self.plugin_key_options());
+        options
+    }
+
     fn private_keys_projection_parts(&self) -> PrivateKeysProjectionParts {
         let rows = self.private_key_row_data();
         let selected_index = rows
@@ -1742,7 +2167,7 @@ impl AppRuntime {
             .as_ref()
             .map(|entry| {
                 format!(
-                    "Removing `{}` deletes its private key material and passphrase from the secret store. Used by: {}.",
+                    "Removing `{}` deletes its key and passphrase from the secret store. Used by: {}.",
                     entry.label,
                     entry.used_by_label()
                 )
@@ -1759,9 +2184,9 @@ impl AppRuntime {
             .unwrap_or_default();
         let deploy_summary_text = match self.active_deploy_target() {
             Some(target) => format!(
-                "Append the public key to ~/.ssh/authorized_keys on {target} (idempotent; directory/file permissions are fixed)."
+                "Add the public key to ~/.ssh/authorized_keys on {target}. Safe to repeat; fixes permissions."
             ),
-            None => "Open a session to the target host first; the key is appended idempotently with permission fixes.".to_owned(),
+            None => "Connect to the target host first. The key is added safely; permissions are fixed.".to_owned(),
         };
         PrivateKeysProjectionParts {
             visible: self.private_keys_modal_visible,
@@ -1817,6 +2242,9 @@ impl AppRuntime {
             .and_then(|id| self.config_document.proxy_profiles.get(id));
         ProxiesProjectionParts {
             visible: self.proxies_modal_visible,
+            editor_visible: self.proxies_editor_visible,
+            editor_error_text: self.proxies_editor_error_text.clone(),
+            editor_session_seq: self.proxies_editor_session_seq,
             rows,
             selected_index,
             summary_text,
@@ -1847,18 +2275,16 @@ impl AppRuntime {
     }
 
     fn active_deploy_target(&self) -> Option<String> {
-        let session_key = self.focus_session_key()?;
-        let session = self.sessions.get(session_key)?;
-        // TAB-4：本地终端没有 SSH 目标，密钥部署入口不应显示可用目标。
-        if session.is_local() {
-            return None;
-        }
-        Some(format!(
-            "{}@{}:{}",
-            session.username_label(),
-            session.host_label(),
-            session.ssh_config.port
-        ))
+        // Keep the Deploy summary in lockstep with the real target chips and
+        // the selected `keys_deploy_target_index` (same deduped, host_label
+        // already includes the port). The old focus-session formatting both
+        // duplicated the port and ignored the selected chip.
+        let targets = self.private_key_deploy_targets();
+        let index = usize::try_from(self.keys_deploy_target_index).unwrap_or(0);
+        targets
+            .get(index)
+            .or_else(|| targets.first())
+            .map(|(_, label)| label.clone())
     }
 
     fn host_keys_projection_parts(&self) -> HostKeysProjectionParts {
@@ -1998,6 +2424,11 @@ pub struct TerminalFindAcrossRow {
 /// `ui/main_window.slint` (`@tr`), so every field here is either a raw value
 /// (host/path/count/enum id) or machine data assembled from values.
 // WP4：含 `workspace_split.ratio: f32`，故去掉 `Eq`（仍保留 `PartialEq`）。
+/// Missing legacy payloads default the new-page Quick Connect setting to on.
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppProjection {
     pub config_dir_text: String,
@@ -2042,6 +2473,68 @@ pub struct AppProjection {
     pub editor_tunnel_summary_kind_text: String,
     pub editor_tunnel_summary_rows_text: String,
     pub editor_tunnel_summary_count: i32,
+    /// Session editor: selected session type (`ssh` / `telnet` / `serial` / `local`).
+    #[serde(default)]
+    pub editor_session_type_text: String,
+    /// Session editor: session type index (0 SSH / 1 Telnet / 2 Serial / 3 Local).
+    #[serde(default)]
+    pub editor_session_type_index: i32,
+    /// Session editor: type is fixed once the session exists (editing a saved
+    /// session).
+    #[serde(default)]
+    pub editor_session_type_locked: bool,
+    /// Session editor: session type picker options.
+    #[serde(default)]
+    pub editor_session_type_options: Vec<EditorSessionTypeOptionData>,
+    /// Session editor: selected character encoding id.
+    #[serde(default)]
+    pub editor_encoding_text: String,
+    /// Session editor: index in `Encoding::ALL`.
+    #[serde(default)]
+    pub editor_encoding_index: i32,
+    /// Session editor: full encoding catalog.
+    #[serde(default)]
+    pub editor_encoding_options: Vec<EditorEncodingOptionData>,
+    /// Session editor: Telnet local echo choice index.
+    #[serde(default)]
+    pub editor_telnet_local_echo_index: i32,
+    /// Session editor: Telnet local echo id (`auto` / `force_local` /
+    /// `disabled`).
+    #[serde(default)]
+    pub editor_telnet_local_echo_text: String,
+    /// Session editor: serial port name.
+    #[serde(default)]
+    pub editor_serial_port_text: String,
+    /// Session editor: serial baud rate text.
+    #[serde(default)]
+    pub editor_serial_baud_rate_text: String,
+    /// Session editor: serial data bits text.
+    #[serde(default)]
+    pub editor_serial_data_bits_text: String,
+    #[serde(default)]
+    pub editor_serial_parity_index: i32,
+    #[serde(default)]
+    pub editor_serial_stop_bits_index: i32,
+    #[serde(default)]
+    pub editor_serial_flow_control_index: i32,
+    #[serde(default)]
+    pub editor_serial_newline_index: i32,
+    #[serde(default)]
+    pub editor_serial_hex_send_newline_index: i32,
+    #[serde(default)]
+    pub editor_serial_local_echo: bool,
+    #[serde(default)]
+    pub editor_serial_dtr: bool,
+    #[serde(default)]
+    pub editor_serial_rts: bool,
+    #[serde(default)]
+    pub editor_serial_hex_display: bool,
+    /// Session editor: enabled SSH algorithm allowlist rows in user order.
+    #[serde(default)]
+    pub editor_ssh_algorithm_rows: Vec<EditorSshAlgorithmRowData>,
+    /// Session editor: full SSH algorithm catalog with enabled flags.
+    #[serde(default)]
+    pub editor_ssh_algorithm_options: Vec<EditorSshAlgorithmOptionData>,
     pub logging_enabled_text: String,
     pub logging_format_text: String,
     pub logging_directory_text: String,
@@ -2052,12 +2545,24 @@ pub struct AppProjection {
     pub settings_sftp_max_parallel_transfers_text: String,
     /// UI language preference: `system` / `zh-CN` / `en-US`.
     pub settings_language_text: String,
+    /// Persisted `[ui] reduce_motion` preference (Host `set_reduce_motion`).
+    /// The GPUI Shell applies this to `gpui::App::set_reduce_motion` so the
+    /// Settings open transition (and any GPUI built-in animation) becomes a
+    /// single static frame.
+    pub settings_reduce_motion: bool,
+    /// Keyboard shortcut overrides (`[ui.keymap]`): stable binding id ->
+    /// canonical chord string, or `""` for an explicitly cleared binding.
+    #[serde(default)]
+    pub keymap_overrides: std::collections::BTreeMap<String, String>,
     /// Whether process debug logs are written under `{config_dir}/logs`.
     pub settings_debug_logging_enabled: bool,
     /// Whether closing a session with an active connection asks for confirmation.
     pub settings_confirm_close_session: bool,
     /// Whether quitting the application asks for confirmation.
     pub settings_confirm_quit_app: bool,
+    /// Windows：关闭最后一个窗口后 Host（含已启用的 MCP）继续驻留托盘。
+    /// 与 [`Self::settings_mcp_enabled`] 独立：常驻不会启用 MCP。
+    pub settings_resident_in_tray: bool,
     /// Whether the GUI hosts the MCP IPC endpoint.
     pub settings_mcp_enabled: bool,
     /// Settings → MCP → Port (decimal text for the input).
@@ -2072,6 +2577,17 @@ pub struct AppProjection {
     pub settings_mcp_control_user_connections: bool,
     /// Whether MCP `request_control` skips the consent dialog.
     pub settings_mcp_auto_approve_control: bool,
+    /// Settings → MCP → same-conversation control-grant lifetime (decimal
+    /// minutes text for the input).
+    #[serde(default)]
+    pub settings_mcp_control_grant_minutes_text: String,
+    /// Settings → MCP → consent auto-timeout (decimal seconds text).
+    #[serde(default)]
+    pub settings_mcp_consent_timeout_secs_text: String,
+    /// Settings → MCP → whether a consent timeout allows the pending request
+    /// (`false` rejects it).
+    #[serde(default)]
+    pub settings_mcp_consent_timeout_allow: bool,
     /// Settings → MCP status **kind id** (`disabled` / `starting` / `ready` /
     /// `failed` / `controlling` / `awaiting-consent`); the sentence is rendered
     /// by `TextFormats.settings-mcp-status` (see `AppRuntime::mcp_status_kind`).
@@ -2082,12 +2598,53 @@ pub struct AppProjection {
     /// `SettingsWindow` wiring lives in `dialog_windows.rs` (owned by a parallel
     /// task); the long product-boundaries copy is no longer shown in Settings.
     pub settings_mcp_boundaries_text: String,
-    /// Stdio MCP host config snippet.
+    /// HTTP MCP client config snippet generated from the configured
+    /// `mcp_listen` host + `mcp_port` (`/mcp` Streamable HTTP endpoint).
     pub settings_mcp_host_config_text: String,
-    /// AI currently holds the MCP control lock.
+    /// AI currently holds the MCP control lock for the projected window's
+    /// active tab (`AppRuntime::mcp_controlling_for_tab`).
     pub mcp_controlling: bool,
+    /// Host id of the tab targeted by the active MCP control, even while it is
+    /// in the background (empty when none).
+    #[serde(default)]
+    pub mcp_controlling_tab_id: String,
     /// MCP consent dialog should be visible.
     pub mcp_consent_visible: bool,
+    /// Display name of the agent currently controlling the projected window's
+    /// active tab (empty when none).
+    #[serde(default)]
+    pub mcp_controlling_agent_name: String,
+    /// Icon id of the agent currently controlling the projected window's
+    /// active tab (empty when none).
+    #[serde(default)]
+    pub mcp_controlling_agent_icon: String,
+    /// Display name of the agent waiting for consent (empty when none).
+    #[serde(default)]
+    pub mcp_consent_agent_name: String,
+    /// Icon id of the agent waiting for consent (empty when none).
+    #[serde(default)]
+    pub mcp_consent_agent_icon: String,
+    /// Title of the target the pending MCP consent would affect (empty when
+    /// none).
+    #[serde(default)]
+    pub mcp_consent_target_title: String,
+    /// Detail line for the pending MCP consent target (empty when none).
+    #[serde(default)]
+    pub mcp_consent_target_detail: String,
+    /// Pending MCP consent kind: `control` / `create` / `duplicate`, or empty
+    /// when no consent is pending.
+    #[serde(default)]
+    pub mcp_consent_kind: String,
+    /// Same-conversation lifetime of an MCP control grant, in minutes.
+    #[serde(default)]
+    pub mcp_control_grant_minutes: u32,
+    /// Seconds before an unanswered MCP consent prompt auto-resolves.
+    #[serde(default)]
+    pub mcp_consent_timeout_secs: u32,
+    /// Whether an unanswered MCP consent prompt allows (`true`) or denies
+    /// (`false`) the pending request.
+    #[serde(default)]
+    pub mcp_consent_timeout_allow: bool,
     /// Absolute path of the debug log directory.
     pub settings_debug_log_dir_text: String,
     pub settings_terminal_status_kind_text: String,
@@ -2135,6 +2692,8 @@ pub struct AppProjection {
     pub theme_editor_ansi: Vec<String>,
     // --- N5：Folder Editor ------------------------------------------------------
     pub folder_editor_visible: bool,
+    /// 新建文件夹模式：编辑器正在创建文件夹（名称为草稿，保存即创建）。
+    pub folder_editor_is_new: bool,
     pub folder_editor_name_text: String,
     pub folder_editor_path_text: String,
     pub folder_editor_status_text: String,
@@ -2145,6 +2704,12 @@ pub struct AppProjection {
     pub folder_editor_appearance_fields: Vec<TriStateFieldData>,
     pub folder_editor_terminal_fields: Vec<TriStateFieldData>,
     pub folder_editor_logging_fields: Vec<TriStateFieldData>,
+    /// Page-level Inherit switches of the Folder Editor (one per section):
+    /// `true` = the whole section follows the parent chain and saves no
+    /// override; `false` = every field of the section is an explicit override.
+    pub folder_editor_inherit_appearance: bool,
+    pub folder_editor_inherit_terminal: bool,
+    pub folder_editor_inherit_logging: bool,
     /// Selected saved-session tree node is a folder (menu entry enabling).
     pub saved_folder_selected: bool,
     // --- N5：Session Editor 外观/终端覆盖 ----------------------------------------
@@ -2173,6 +2738,10 @@ pub struct AppProjection {
     pub editor_passphrase_text: String,
     pub editor_notes_text: String,
     pub editor_inherit_auth: bool,
+    /// Connection page Inherit (host/port/serial/telnet/encoding per type).
+    pub editor_inherit_connection: bool,
+    /// The Session Editor is editing a folder's per-type default pages.
+    pub editor_folder_defaults_active: bool,
     pub editor_inherit_login_script: bool,
     pub editor_inherit_proxy: bool,
     pub editor_inherit_tunnels: bool,
@@ -2244,6 +2813,11 @@ pub struct AppProjection {
     /// Flattened sidebar session-tree rows in display order (the legacy text
     /// projections above are kept for Rust bindings but no longer rendered).
     pub session_tree_rows: Vec<SessionTreeRow>,
+    /// Sessions Manager: live per-saved-session connection status rows in
+    /// saved-profile order (`idle` / `connecting` / `connected` / `failed` /
+    /// `needs-auth` / `disconnected`); derived from the real runtime state of
+    /// tabs that are open, never fabricated.
+    pub saved_session_status_rows: Vec<SavedSessionStatusRow>,
     pub recent_sessions_rows_text: String,
     pub recent_sessions_empty: bool,
     pub host_key_prompt_visible: bool,
@@ -2302,6 +2876,9 @@ pub struct AppProjection {
     pub close_window_confirm_visible: bool,
     /// 窗口内处于 connected/connecting 的标签数。
     pub close_window_confirm_active_count: i32,
+    /// 该窗口的最后一个标签被关闭，Shell 应走正常窗口关闭流程
+    /// （`request_close_window`）。Close All Tabs 清空后重开新页时会清掉此请求。
+    pub window_close_requested: bool,
     // --- WP4：窗口内分屏 --------------------------------------------------------
     pub workspace_split: WorkspaceSplitProjection,
     /// 标签/View 菜单 Split Right/Down 是否可用。
@@ -2350,11 +2927,29 @@ pub struct AppProjection {
     /// W5-A3：活动终端是否存在可复制选区（Edit/Copy 菜单项状态，与
     /// `terminal_selection_active` 同源；后者继续供终端视图渲染选区浮层）。
     pub terminal_has_selection: bool,
+    /// 聚焦终端选区的字符数（与 `terminal_selection_text().chars().count()` 同源；
+    /// 换行也计入字符）。无选区 / 非终端标签 / 会话断开时为 0。
+    pub terminal_selection_characters: i32,
+    /// 聚焦终端选区覆盖的显示（网格）行数：归一化选区闭区间，空行与软换行
+    /// 的每一显示行各计 1 行。无选区 / 非终端标签 / 会话断开时为 0。
+    pub terminal_selection_lines: i32,
+    /// 数据流动指示（上行 / 发送输入）：当前投影窗口的活动标签是终端，且其
+    /// shell 在最近 `TERMINAL_ACTIVITY_HOLD` 内成功收到了非空输入字节。
+    /// 新标签 / Quick Connect / SFTP / 无活动终端时恒为 false。
+    pub terminal_input_activity: bool,
+    /// 数据流动指示（下行 / 接收输出）：当前投影窗口的活动标签是终端，且其
+    /// shell 在最近 `TERMINAL_ACTIVITY_HOLD` 内收到了非空输出字节并进入解析。
+    /// 新标签 / Quick Connect / SFTP / 无活动终端时恒为 false。
+    pub terminal_output_activity: bool,
     /// WP2：scrollback 非空（Clear Scrollback 启用条件）。
     pub terminal_has_scrollback: bool,
     /// WP2：当前屏幕有可见内容（Select/Copy Screen 启用条件）。
     pub terminal_has_screen_content: bool,
     pub terminal_search_query_text: String,
+    #[serde(default)]
+    pub terminal_search_case_sensitive: bool,
+    #[serde(default)]
+    pub terminal_search_whole_word: bool,
     pub terminal_search_regex: bool,
     pub terminal_search_error_text: String,
     pub terminal_search_kind_text: String,
@@ -2387,6 +2982,9 @@ pub struct AppProjection {
     pub sftp_sort_column_text: String,
     pub sftp_sort_ascending: bool,
     pub sftp_show_hidden: bool,
+    /// Whether the SFTP workspace shows the local directory pane
+    /// (`[ui] sftp_show_local_directory`).
+    pub sftp_show_local_directory: bool,
     pub sftp_item_summary_text: String,
     /// SFTP 汇总行计数（Slint 侧用 @tr 复数模板组装句子）。
     pub sftp_item_count: i32,
@@ -2482,6 +3080,9 @@ pub struct AppProjection {
     pub sessions_visible: bool,
     pub local_visible: bool,
     pub transfers_visible: bool,
+    /// Host-rendered plugin panes dock (`PanelId::Plugins`) visibility.
+    #[serde(default)]
+    pub plugins_visible: bool,
     /// N3：内容区布局投影（面板框 px 几何 + 断点标志）。
     pub layout: LayoutProjection,
     pub app_version_text: String,
@@ -2503,6 +3104,109 @@ pub struct AppProjection {
     pub quick_connect_summary_param_2_text: String,
     /// "最近连接"行（历史 + 已保存会话最近使用，已去重排序）。
     pub quick_connect_rows: Vec<QuickConnectRowData>,
+    /// Protocol currently shown by the Quick Connect form (`ssh` / `telnet` /
+    /// `serial`).
+    #[serde(default)]
+    pub quick_connect_protocol: String,
+    /// Fields of the focused tab's Quick Connect form draft.
+    #[serde(default)]
+    pub quick_connect_fields: Vec<QuickConnectFieldData>,
+    /// Connection toolbar: disconnect is available for a connected remote
+    /// terminal / online SFTP of the focused tab (not local shells).
+    #[serde(default)]
+    pub connection_toolbar_disconnect_enabled: bool,
+    /// Connection toolbar: the focused tab remembers a remote target to reconnect.
+    #[serde(default)]
+    pub connection_toolbar_reconnect_enabled: bool,
+    /// Connection toolbar: the focused tab's target was created manually
+    /// (manual SSH quick connect / manual Telnet / manual serial).
+    #[serde(default)]
+    pub connection_toolbar_save_session_enabled: bool,
+    /// Connection toolbar: encoding can be switched on the focused connected
+    /// SSH/Telnet/serial terminal.
+    #[serde(default)]
+    pub connection_toolbar_encoding_enabled: bool,
+    /// Connection toolbar: encoding id of the focused terminal (`utf-8` when
+    /// no remote terminal is focused).
+    #[serde(default)]
+    pub connection_toolbar_encoding_id: String,
+    /// Serial advanced strip: only the focused tab's connected serial terminal
+    /// shows it; a local fallback, SSH/Telnet or SFTP reports false.
+    #[serde(default)]
+    pub serial_advanced_visible: bool,
+    /// Serial advanced strip: last successfully applied DTR state.
+    #[serde(default)]
+    pub serial_dtr: bool,
+    /// Serial advanced strip: last successfully applied RTS state.
+    #[serde(default)]
+    pub serial_rts: bool,
+    /// Serial advanced strip: whether the raw HEX log block is shown.
+    #[serde(default)]
+    pub serial_hex_display: bool,
+    /// Serial advanced strip: bounded, formatted `RX`/`TX` hex-byte log.
+    #[serde(default)]
+    pub serial_hex_text: String,
+    /// Serial advanced strip: HEX-send newline choice (`cr` / `lf` / `crlf`).
+    #[serde(default)]
+    pub serial_hex_send_newline_id: String,
+    /// Serial advanced strip: latest advanced-operation error; empty when clean.
+    #[serde(default)]
+    pub serial_advanced_error_text: String,
+    /// `[ui] new_page_quick_connect`: whether future new pages show the Quick
+    /// Connect layer above their local shell (default true).
+    #[serde(default = "default_true_bool")]
+    pub new_page_quick_connect: bool,
+    // --- Quick Commands（Host 持久化的用户命令 + Host 所有的弹窗状态）----------
+    /// Persisted quick-command rows in display order (`[[quick_commands]]`).
+    pub quick_command_rows: Vec<QuickCommandRowData>,
+    /// Number of persisted quick-command rows.
+    pub quick_command_count: i32,
+    /// True when a focused terminal session is connected, so running a quick
+    /// command can write to it; false disables Run with an honest hint.
+    pub quick_command_run_enabled: bool,
+    /// Add/Edit dialog visible (`quick_command_editor_*`).
+    pub quick_command_editor_visible: bool,
+    /// Edited row id; empty when adding a new row.
+    pub quick_command_editor_id_text: String,
+    /// Editor label field (seed on open; updated via `update_quick_command_editor_field`).
+    pub quick_command_editor_label_text: String,
+    /// Editor command field (seed on open; updated via `update_quick_command_editor_field`).
+    pub quick_command_editor_command_text: String,
+    /// Inline editor validation / persistence error; empty when clean.
+    pub quick_command_editor_error_text: String,
+    /// Delete confirmation visible (`quick_command_delete_*`).
+    pub quick_command_delete_visible: bool,
+    /// Row id awaiting delete confirmation.
+    pub quick_command_delete_id_text: String,
+    /// Row label awaiting delete confirmation (shown in the red confirm).
+    pub quick_command_delete_label_text: String,
+    /// Persisted quick-command groups in display order (`[[quick_command_groups]]`).
+    pub quick_command_groups: Vec<QuickCommandGroupData>,
+    /// Number of persisted quick-command groups.
+    pub quick_command_group_count: i32,
+    /// Group add/rename dialog visible (`quick_command_group_editor_*`).
+    pub quick_command_group_editor_visible: bool,
+    /// Edited group id; empty when adding a new group.
+    pub quick_command_group_editor_id_text: String,
+    /// Group editor name field (seed on open; updated via
+    /// `update_quick_command_group_editor_field`).
+    pub quick_command_group_editor_name_text: String,
+    /// Group editor inline validation / persistence error.
+    pub quick_command_group_editor_error_text: String,
+    /// Group delete confirmation visible (`quick_command_group_delete_*`).
+    pub quick_command_group_delete_visible: bool,
+    /// Pending group id awaiting confirmation.
+    pub quick_command_group_delete_id_text: String,
+    /// Pending group name shown in the red confirmation.
+    pub quick_command_group_delete_name_text: String,
+    /// Number of quick commands that will be kept and moved to Ungrouped.
+    pub quick_command_group_delete_command_count: i32,
+    /// Move-command-to-group picker visible (`quick_command_move_*`).
+    pub quick_command_move_visible: bool,
+    /// Command id the picker will move.
+    pub quick_command_move_id_text: String,
+    /// Command label shown in the picker title.
+    pub quick_command_move_label_text: String,
     // --- N4：私钥页 ----------------------------------------------------------
     pub private_keys_modal_visible: bool,
     pub private_keys_rows: Vec<PrivateKeyRowData>,
@@ -2531,6 +3235,9 @@ pub struct AppProjection {
     pub private_keys_passphrase_manage_enabled: bool,
     // --- NET-1：代理管理器页 ---------------------------------------------------
     pub proxies_modal_visible: bool,
+    pub proxies_editor_visible: bool,
+    pub proxies_editor_error_text: String,
+    pub proxies_editor_session_seq: i32,
     pub proxies_rows: Vec<ProxyRowData>,
     pub proxies_selected_index: i32,
     pub proxies_summary_text: String,
@@ -2649,8 +3356,13 @@ pub struct AppProjection {
     pub settings_terminal_right_click_index: i32,
     pub settings_terminal_multi_line_paste_index: i32,
     pub settings_terminal_auto_copy: bool,
+    pub settings_terminal_wide_line_mode_index: i32,
     /// D33 SFTP defaults draft.
     pub settings_sftp_show_hidden: bool,
+    /// SFTP draft: show the local directory pane.
+    pub settings_sftp_show_local_directory: bool,
+    /// SFTP draft: default download directory text (empty = system Downloads).
+    pub settings_sftp_download_directory_text: String,
     pub settings_sftp_conflict_index: i32,
     pub settings_sftp_editor_options: Vec<String>,
     pub settings_sftp_editor_index: i32,
@@ -2735,6 +3447,9 @@ pub struct AppProjection {
     pub quit_confirm_details: Vec<String>,
     pub quit_confirm_note_text: String,
     // --- managers-dialogs end
+    /// Plugin UI projection: cards, active prompt (window-scoped) and panes.
+    #[serde(default)]
+    pub plugin_ui: yshell_plugin_wire::PluginUiProjection,
 }
 
 /// 单个面板框的 px 几何（Slint 侧 `PanelFrameData` 的同构体）。
@@ -2779,7 +3494,7 @@ impl PanelFrameData {
 /// N3：分栏手柄投影（Slint 侧 `SplitHandleData` 的同构体）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SplitHandleData {
-    /// "left" / "right"
+    /// "left" / "right" / "bottom"
     pub side: String,
     pub boundary: i32,
     pub x: i32,
@@ -2788,7 +3503,17 @@ pub struct SplitHandleData {
     pub height: i32,
 }
 
-/// N3：面板拖拽插入位置指示线。
+/// D40：左右图标条上的按钮投影。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StripeButtonData {
+    pub panel_id: String,
+    pub slot: String,
+    pub icon: String,
+    pub label: String,
+    pub active: bool,
+}
+
+/// N3：面板拖拽目标槽位高亮指示框。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PanelDragIndicator {
     pub x: i32,
@@ -2797,13 +3522,26 @@ pub struct PanelDragIndicator {
     pub height: i32,
 }
 
-/// N3：内容区布局投影（断点标志 + 面板框 + 分栏手柄 + 拖拽指示）。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// D40：内容区布局投影（图标条 + Left/Right/Bottom 面板框 + 分栏手柄 + 拖拽指示）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LayoutProjection {
+    pub stripe_width_px: i32,
     pub left_width_px: i32,
     pub right_width_px: i32,
+    pub bottom_height_px: i32,
     pub left_effective_width_px: i32,
     pub right_effective_width_px: i32,
+    pub bottom_effective_height_px: i32,
+    /// 同侧配对槽位同开时的内部上下/左右分割比例（0.20..0.80）。
+    /// `left_split_ratio` / `right_split_ratio` 为 Top 占比，`bottom_split_ratio`
+    /// 为 BottomLeft 占比。
+    #[serde(default = "default_split_ratio_half")]
+    pub left_split_ratio: f32,
+    #[serde(default = "default_split_ratio_half")]
+    pub right_split_ratio: f32,
+    #[serde(default = "default_split_ratio_bottom")]
+    pub bottom_split_ratio: f32,
+    pub sftp_docked_bottom: bool,
     pub nav_rail_active: bool,
     pub nav_rail_available: bool,
     pub dock_toggle_visible: bool,
@@ -2815,6 +3553,7 @@ pub struct LayoutProjection {
     pub tunnels_frame: PanelFrameData,
     pub quick_commands_frame: PanelFrameData,
     pub transfers_frame: PanelFrameData,
+    pub stripe_buttons: Vec<StripeButtonData>,
     pub split_handles: Vec<SplitHandleData>,
     pub drag_indicator: Option<PanelDragIndicator>,
 }
@@ -2827,12 +3566,27 @@ fn round_px(value: f32) -> i32 {
     }
 }
 
+fn default_split_ratio_half() -> f32 {
+    0.5
+}
+
+fn default_split_ratio_bottom() -> f32 {
+    0.62
+}
+
 fn layout_projection(view: &PanelLayoutView) -> LayoutProjection {
     LayoutProjection {
+        stripe_width_px: round_px(view.stripe_width),
         left_width_px: round_px(view.left_width),
         right_width_px: round_px(view.right_width),
+        bottom_height_px: round_px(view.bottom_height),
         left_effective_width_px: round_px(view.left_effective_width),
         right_effective_width_px: round_px(view.right_effective_width),
+        bottom_effective_height_px: round_px(view.bottom_effective_height),
+        left_split_ratio: view.left_split_ratio,
+        right_split_ratio: view.right_split_ratio,
+        bottom_split_ratio: view.bottom_split_ratio,
+        sftp_docked_bottom: view.sftp_docked_bottom,
         nav_rail_active: view.rail_active,
         nav_rail_available: view.rail_available,
         dock_toggle_visible: view.dock_toggle_visible,
@@ -2862,14 +3616,25 @@ fn layout_projection(view: &PanelLayoutView) -> LayoutProjection {
             .frame(PanelId::Transfers)
             .map(PanelFrameData::from_view)
             .unwrap_or_else(PanelFrameData::hidden),
+        stripe_buttons: view
+            .stripe_buttons
+            .iter()
+            .map(|button| {
+                let (icon, label) = super::panels::panel_stripe_meta(button.panel);
+                StripeButtonData {
+                    panel_id: button.panel.as_str().to_owned(),
+                    slot: button.slot.as_str().to_owned(),
+                    icon: icon.to_owned(),
+                    label: label.to_owned(),
+                    active: button.active,
+                }
+            })
+            .collect(),
         split_handles: view
             .split_handles
             .iter()
             .map(|handle| SplitHandleData {
-                side: match handle.side {
-                    PanelSide::Left => "left".to_owned(),
-                    PanelSide::Right => "right".to_owned(),
-                },
+                side: handle.side.as_str().to_owned(),
                 boundary: i32::try_from(handle.boundary).unwrap_or(i32::MAX),
                 x: round_px(handle.x),
                 y: round_px(handle.y),

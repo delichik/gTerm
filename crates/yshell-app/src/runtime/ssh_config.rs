@@ -9,7 +9,8 @@ use yshell_config::{
     AuthMethod as ConfigAuthMethod, ResolvedSessionProfile, TunnelForward, TunnelForwardKind,
 };
 use yshell_ssh::{
-    AuthMethod, ForwardingKind, HostKeyPolicy, ProxyConfig, SshConnectionConfig, TunnelConfig,
+    AuthMethod, ExternalSignerConfig, ForwardingKind, HostKeyPolicy, ProxyConfig,
+    ProxyProviderConfig, SshConnectionConfig, TunnelConfig,
 };
 
 use super::editor::SessionThemeDraft;
@@ -99,6 +100,12 @@ impl AppRuntime {
                         draft.key_id = Some(key_id.clone());
                     }
                 }
+                ConfigAuthMethod::PluginKey { plugin_id, key_id } => {
+                    // Reuse the existing Private key picker UI: plugin key
+                    // choices are surfaced as synthetic key options.
+                    draft.auth_method = EditorAuthMethod::PrivateKey;
+                    draft.key_id = Some(super::plugins::plugin_key_ref(plugin_id, key_id));
+                }
             }
         }
         // NET-1：托管代理（proxy_profile_id → 管理器条目）与旧 per-session 代理
@@ -147,9 +154,18 @@ impl AppRuntime {
                 self.build_ssh_config_from_resolved_session(&resolved)
             }
             SessionSource::QuickConnect | SessionSource::Draft => Ok(runtime.ssh_config.clone()),
+            // Manually created Telnet/serial targets never enter the SSH path.
+            SessionSource::Manual => Err(AppError::new(
+                "manual Telnet/serial sessions do not have an SSH configuration",
+            )),
             // TAB-4：本地终端没有 SSH 配置；误入连接路径时直接失败，绝不发网络请求。
             SessionSource::Local => Err(AppError::new(
                 "local terminal sessions do not have an SSH configuration",
+            )),
+            // Plugin-provided sessions carry their resolved config explicitly;
+            // never re-resolve through saved-session config.
+            SessionSource::Provider { .. } => Err(AppError::new(
+                "plugin-provided sessions resolve their SSH configuration through session.resolve",
             )),
         }
     }
@@ -174,11 +190,18 @@ impl AppRuntime {
         resolved: &ResolvedSessionProfile,
         password_override: Option<&str>,
     ) -> AppResult<SshConnectionConfig> {
+        if resolved.session.session_type != yshell_config::SessionType::Ssh {
+            return Err(AppError::new(format!(
+                "saved session `{}` is not an SSH session",
+                resolved.session.id
+            )));
+        }
         let username = resolved
             .session
             .username
             .clone()
             .unwrap_or_else(|| "user".to_owned());
+        let mut external_signer: Option<ExternalSignerConfig> = None;
         let auth = match resolved.auth.as_ref().map(|profile| &profile.method) {
             Some(ConfigAuthMethod::Password { secret_key }) => AuthMethod::Password {
                 username,
@@ -201,16 +224,46 @@ impl AppRuntime {
                 path,
                 passphrase_secret_key.as_deref(),
             )?,
+            Some(ConfigAuthMethod::PluginKey { plugin_id, key_id }) => {
+                if plugin_id.trim().is_empty() || key_id.trim().is_empty() {
+                    return Err(AppError::new(
+                        "plugin key auth requires both a plugin id and a key id",
+                    ));
+                }
+                external_signer = Some(ExternalSignerConfig {
+                    plugin_id: plugin_id.clone(),
+                    key_id: key_id.clone(),
+                });
+                // Placeholder username carrier; the real authentication uses
+                // the plugin external signer.
+                AuthMethod::Agent { username }
+            }
             Some(ConfigAuthMethod::Agent) | None => AuthMethod::Agent { username },
         };
         let mut config =
             SshConnectionConfig::new(resolved.session.host.clone(), resolved.session.port, auth);
+        config.external_signer = external_signer;
         config.host_key_policy = resolved
             .session
             .host_key_policy
             .map(config_host_key_policy_to_runtime)
             .unwrap_or(HostKeyPolicy::Strict);
-        config.proxy = self.build_proxy_config_from_resolved_session(resolved)?;
+        // SSH algorithm allowlists come from the saved session; None keeps the
+        // modern defaults (the SSH worker validates them before connecting).
+        config.algorithms = resolved.session.effective_algorithms();
+        // Validate the allowlists before any connection is attempted: an
+        // unknown/empty allowlist must surface a concrete error instead of
+        // silently falling back to other algorithms.
+        config.algorithms.validate_runtime().map_err(|error| {
+            AppError::new(format!(
+                "invalid SSH algorithm allowlist for saved session `{}`: {error}",
+                resolved.session.id
+            ))
+        })?;
+        let (proxy, proxy_provider) =
+            self.build_proxy_connection_from_resolved_session(resolved)?;
+        config.proxy = proxy;
+        config.proxy_provider = proxy_provider;
         config.tunnels = resolved
             .tunnel
             .forwards
@@ -278,6 +331,7 @@ impl AppRuntime {
         } else {
             self.editor.username.trim().to_owned()
         };
+        let mut external_signer: Option<ExternalSignerConfig> = None;
         let auth = match self.editor.auth_method {
             EditorAuthMethod::Agent => AuthMethod::Agent { username },
             EditorAuthMethod::Password => {
@@ -290,19 +344,28 @@ impl AppRuntime {
             }
             EditorAuthMethod::PrivateKey => {
                 if let Some(key_id) = self.editor.key_id.as_deref() {
-                    if self.config_document.find_key(key_id).is_none() {
+                    if let Some((plugin_id, provider_key_id)) =
+                        super::plugins::parse_plugin_key_ref(key_id)
+                    {
+                        external_signer = Some(ExternalSignerConfig {
+                            plugin_id,
+                            key_id: provider_key_id,
+                        });
+                        AuthMethod::Agent { username }
+                    } else if self.config_document.find_key(key_id).is_none() {
                         return Err(AppError::new(format!(
                             "the selected managed key `{key_id}` is no longer available; choose another key"
                         )));
-                    }
-                    // 与保存的托管密钥会话走同一条解析路径（材料物化 + 已存口令）。
-                    AuthMethod::PrivateKey {
-                        username,
-                        key_path: self
-                            .materialize_private_key_file(key_id)?
-                            .display()
-                            .to_string(),
-                        passphrase: self.private_key_passphrase(key_id),
+                    } else {
+                        // 与保存的托管密钥会话走同一条解析路径（材料物化 + 已存口令）。
+                        AuthMethod::PrivateKey {
+                            username,
+                            key_path: self
+                                .materialize_private_key_file(key_id)?
+                                .display()
+                                .to_string(),
+                            passphrase: self.private_key_passphrase(key_id),
+                        }
                     }
                 } else if !self.editor.legacy_key_path.trim().is_empty() {
                     AuthMethod::PrivateKey {
@@ -318,12 +381,15 @@ impl AppRuntime {
             }
         };
         let mut config = SshConnectionConfig::new(host.to_owned(), port, auth);
+        config.external_signer = external_signer;
         // 会话编辑器不再选择主机密钥策略：`SshConnectionConfig::new` 的默认值即
         // Strict（known_hosts 严格校验）；测试/自动化的 accept-any 覆盖由
         // `effective_ssh_config` 的 `host_key_policy_override` 统一施加。
         // 旧配置里的 `host_key_policy` 仅在按已保存会话解析时生效（见上方
         // `build_ssh_config_from_resolved_session_inner`），编辑器草稿不携带它。
-        config.proxy = self.build_proxy_config_from_editor()?;
+        let (proxy, proxy_provider) = self.build_proxy_connection_from_editor()?;
+        config.proxy = proxy;
+        config.proxy_provider = proxy_provider;
         config.tunnels = self
             .editor
             .tunnels
@@ -334,23 +400,25 @@ impl AppRuntime {
         Ok(self.effective_ssh_config(&config))
     }
 
-    pub(crate) fn build_proxy_config_from_resolved_session(
+    pub(crate) fn build_proxy_connection_from_resolved_session(
         &self,
         resolved: &ResolvedSessionProfile,
-    ) -> AppResult<ProxyConfig> {
+    ) -> AppResult<(ProxyConfig, Option<ProxyProviderConfig>)> {
         let Some(proxy) = &resolved.proxy else {
-            return Ok(ProxyConfig::None);
+            return Ok((ProxyConfig::None, None));
         };
-        self.proxy_config_from_profile(proxy)
+        self.proxy_connection_config_from_profile(proxy)
     }
 
     /// NET-1：会话编辑器草稿的代理配置。
     ///
     /// `Managed` 从管理器条目解析；`Legacy` 保留旧 per-session 引用（仍可连接）；
     /// `None` 关闭代理。编辑会话永远不会创建/改写代理条目。
-    pub(crate) fn build_proxy_config_from_editor(&self) -> AppResult<ProxyConfig> {
+    pub(crate) fn build_proxy_connection_from_editor(
+        &self,
+    ) -> AppResult<(ProxyConfig, Option<ProxyProviderConfig>)> {
         let proxy_id = match self.editor.proxy_mode {
-            EditorProxyMode::None => return Ok(ProxyConfig::None),
+            EditorProxyMode::None => return Ok((ProxyConfig::None, None)),
             EditorProxyMode::Managed | EditorProxyMode::Legacy => self
                 .editor
                 .proxy_profile_id
@@ -367,14 +435,48 @@ impl AppRuntime {
                 ),
             }));
         };
-        self.proxy_config_from_profile(profile)
+        self.proxy_connection_config_from_profile(profile)
+    }
+
+    /// Resolves a profile to either a concrete proxy config or a plugin proxy
+    /// provider reference that the Host connect worker opens per connection.
+    fn proxy_connection_config_from_profile(
+        &self,
+        profile: &yshell_config::ProxyProfile,
+    ) -> AppResult<(ProxyConfig, Option<ProxyProviderConfig>)> {
+        if profile.is_plugin_provider() {
+            let plugin_id = profile
+                .plugin_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            return Ok((ProxyConfig::None, Some(ProxyProviderConfig { plugin_id })));
+        }
+        Ok((self.proxy_config_from_profile(profile)?, None))
+    }
+
+    pub(crate) fn editor_existing_auth_profile(&self) -> Option<yshell_config::AuthProfile> {
+        if let Some(session_id) = self.editor.target_session_id.as_deref() {
+            if let Some(session) = self.config_document.find_session(session_id) {
+                if let Some(auth) = self.config_document.resolve_session_own_auth(session) {
+                    return Some(auth.clone());
+                }
+            }
+        }
+        if let Some(auth_profile_id) = self.editor_auth_profile_id() {
+            if let Some(auth) = self.config_document.auth_profiles.get(&auth_profile_id) {
+                return Some(auth.clone());
+            }
+        }
+        self.editor_parent_resolved().auth
     }
 
     pub(crate) fn build_auth_profile_for_editor(
         &self,
         auth_profile_id: &str,
     ) -> AppResult<yshell_config::AuthProfile> {
-        let existing = self.config_document.auth_profiles.get(auth_profile_id);
+        let existing = self.editor_existing_auth_profile();
         let method = match self.editor.auth_method {
             EditorAuthMethod::Agent => ConfigAuthMethod::Agent,
             EditorAuthMethod::Password => {
@@ -382,7 +484,7 @@ impl AppRuntime {
                     auth_profile_id,
                     "password",
                     false,
-                    existing,
+                    existing.as_ref(),
                 )?;
                 ConfigAuthMethod::Password { secret_key }
             }
@@ -391,29 +493,37 @@ impl AppRuntime {
                     auth_profile_id,
                     "keyboard-interactive",
                     true,
-                    existing,
+                    existing.as_ref(),
                 )?;
                 ConfigAuthMethod::KeyboardInteractive { secret_key }
             }
             EditorAuthMethod::PrivateKey => {
                 if let Some(key_id) = self.editor.key_id.as_deref() {
-                    if self.config_document.find_key(key_id).is_none() {
+                    if let Some((plugin_id, provider_key_id)) =
+                        super::plugins::parse_plugin_key_ref(key_id)
+                    {
+                        ConfigAuthMethod::PluginKey {
+                            plugin_id,
+                            key_id: provider_key_id,
+                        }
+                    } else if self.config_document.find_key(key_id).is_none() {
                         return Err(AppError::new(format!(
                             "the selected managed key `{key_id}` is no longer available; choose another key"
                         )));
-                    }
-                    // SSH-1：会话只保存 key_id；私钥材料/口令由密钥管理器与 secret store
-                    // 负责，不再写入会话级 path/passphrase。
-                    ConfigAuthMethod::PrivateKey {
-                        key_id: Some(key_id.to_owned()),
-                        path: String::new(),
-                        passphrase_secret_key: None,
+                    } else {
+                        // SSH-1：会话只保存 key_id；私钥材料/口令由密钥管理器与 secret store
+                        // 负责，不再写入会话级 path/passphrase。
+                        ConfigAuthMethod::PrivateKey {
+                            key_id: Some(key_id.to_owned()),
+                            path: String::new(),
+                            passphrase_secret_key: None,
+                        }
                     }
                 } else if !self.editor.legacy_key_path.trim().is_empty() {
                     // 旧 path-only 会话保持可连接：未选择托管密钥时原样保留 path（以及
                     // 已保存口令的 secret 引用），避免仅改名/改端口就破坏旧配置。
                     let passphrase_secret_key = if self.editor.legacy_key_has_passphrase {
-                        existing.and_then(|profile| match &profile.method {
+                        existing.as_ref().and_then(|profile| match &profile.method {
                             ConfigAuthMethod::PrivateKey {
                                 passphrase_secret_key,
                                 ..
@@ -460,23 +570,14 @@ impl AppRuntime {
                 "password auth requires a password value"
             }));
         }
-        let Some(auth_profile_id) = self.editor_auth_profile_id() else {
-            return Err(AppError::new(if keyboard_interactive {
-                "keyboard-interactive auth requires a response value"
-            } else {
-                "password auth requires a password value"
-            }));
-        };
         let secret_key = self
-            .config_document
-            .auth_profiles
-            .get(&auth_profile_id)
+            .editor_existing_auth_profile()
             .and_then(|profile| match &profile.method {
                 ConfigAuthMethod::Password { secret_key } if !keyboard_interactive => {
-                    Some(secret_key.as_str())
+                    Some(secret_key.clone())
                 }
                 ConfigAuthMethod::KeyboardInteractive { secret_key } if keyboard_interactive => {
-                    Some(secret_key.as_str())
+                    Some(secret_key.clone())
                 }
                 _ => None,
             })
@@ -487,7 +588,7 @@ impl AppRuntime {
                     "password auth requires a password value"
                 })
             })?;
-        self.resolve_secret_value(secret_key)
+        self.resolve_secret_value(&secret_key)
     }
 
     /// SSH-1：legacy path-only 私钥的已存口令（旧会话保持可连接）。
@@ -495,20 +596,15 @@ impl AppRuntime {
         if !self.editor.legacy_key_has_passphrase {
             return Ok(None);
         }
-        let Some(auth_profile_id) = self.editor_auth_profile_id() else {
-            return Ok(None);
-        };
-        let Some(secret_key) = self
-            .config_document
-            .auth_profiles
-            .get(&auth_profile_id)
-            .and_then(|profile| match &profile.method {
-                ConfigAuthMethod::PrivateKey {
-                    passphrase_secret_key,
-                    ..
-                } => passphrase_secret_key.clone(),
-                _ => None,
-            })
+        let Some(secret_key) =
+            self.editor_existing_auth_profile()
+                .and_then(|profile| match &profile.method {
+                    ConfigAuthMethod::PrivateKey {
+                        passphrase_secret_key,
+                        ..
+                    } => passphrase_secret_key.clone(),
+                    _ => None,
+                })
         else {
             return Ok(None);
         };
@@ -522,26 +618,27 @@ impl AppRuntime {
         keyboard_interactive: bool,
         existing: Option<&yshell_config::AuthProfile>,
     ) -> AppResult<String> {
+        let existing_secret_key = existing.and_then(|profile| match &profile.method {
+            ConfigAuthMethod::Password { secret_key } if !keyboard_interactive => {
+                Some(secret_key.clone())
+            }
+            ConfigAuthMethod::KeyboardInteractive { secret_key } if keyboard_interactive => {
+                Some(secret_key.clone())
+            }
+            _ => None,
+        });
         if !self.editor.password.is_empty() {
-            let secret_key = format!("local://yshell/{auth_profile_id}/{key_suffix}");
+            let secret_key = existing_secret_key
+                .filter(|key| !key.trim().is_empty())
+                .unwrap_or_else(|| yshell_config::generate_opaque_id("secret"));
             self.store_secret_value(&secret_key, &self.editor.password)?;
             return Ok(secret_key);
         }
         if self.editor.has_stored_password {
-            if let Some(profile) = existing {
-                match &profile.method {
-                    ConfigAuthMethod::Password { secret_key } if !keyboard_interactive => {
-                        return Ok(secret_key.clone());
-                    }
-                    ConfigAuthMethod::KeyboardInteractive { secret_key }
-                        if keyboard_interactive =>
-                    {
-                        return Ok(secret_key.clone());
-                    }
-                    _ => {}
-                }
+            if let Some(secret_key) = existing_secret_key {
+                return Ok(secret_key);
             }
-            // Stable key when the profile id is unchanged but method metadata drifted.
+            // Legacy fallback when the profile id is unchanged but method metadata drifted.
             // Never return a reference that resolves to nothing: a dangling secret
             // key makes the session look "configured" while every connect ends in a
             // password prompt (or, worse, an empty password attempt).
@@ -564,6 +661,11 @@ impl AppRuntime {
 
     pub(crate) fn run_editor_auth_test(&mut self) -> AppResult<EditorAuthTestStatus> {
         let ssh_config = self.build_ssh_config_from_editor()?;
+        if ssh_config.uses_plugin_provider() {
+            return Err(AppError::new(
+                "Auth Test is not available for plugin keys or plugin proxies. Save the session and connect to test it.",
+            ));
+        }
         let host_label = format!(
             "{}@{}:{}",
             ssh_config.username(),
@@ -576,7 +678,7 @@ impl AppRuntime {
         let connected = shell.is_connected();
         let startup_output = shell.poll_output().map_err(AppError::from_error)?;
         shell.disconnect().map_err(AppError::from_error)?;
-        let startup_snippet = String::from_utf8_lossy(&startup_output)
+        let startup_snippet = strip_terminal_escapes(&String::from_utf8_lossy(&startup_output))
             .split_whitespace()
             .take(18)
             .collect::<Vec<_>>()
@@ -627,6 +729,8 @@ impl AppRuntime {
             bind_port,
             target_host,
             target_port,
+            socks5_username: None,
+            socks5_password: None,
         })
     }
 }
@@ -673,6 +777,18 @@ pub(crate) fn tunnel_forward_summary_body(forward: &TunnelForward) -> String {
 }
 
 pub(crate) fn tunnel_forward_to_config(forward: TunnelForward) -> TunnelConfig {
+    let socks5_auth = if forward.kind == TunnelForwardKind::Dynamic {
+        forward
+            .socks5_username
+            .clone()
+            .filter(|username| !username.trim().is_empty())
+            .map(|username| yshell_ssh::Socks5Auth {
+                username,
+                password: forward.socks5_password.clone().unwrap_or_default(),
+            })
+    } else {
+        None
+    };
     TunnelConfig {
         id: format!(
             "{}-{}-{}",
@@ -689,6 +805,8 @@ pub(crate) fn tunnel_forward_to_config(forward: TunnelForward) -> TunnelConfig {
         listen_port: forward.bind_port,
         target_host: forward.target_host,
         target_port: forward.target_port,
+        socks5_auth,
+        auto_start: forward.enabled,
     }
 }
 
@@ -705,5 +823,67 @@ pub(crate) fn tunnel_config_summary(config: &TunnelConfig) -> String {
             "remote {}:{} -> {}:{}",
             config.listen_host, config.listen_port, config.target_host, config.target_port
         ),
+    }
+}
+
+/// Remove terminal escape sequences from a short diagnostic snippet (for
+/// example the Auth Test startup banner). Keeps printable text, collapses
+/// other control characters to spaces; handles CSI (`ESC [` ... final byte),
+/// OSC (`ESC ]` ... BEL or ST) and simple two-byte escapes.
+fn strip_terminal_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if ch == '\r' || ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_terminal_escapes;
+
+    #[test]
+    fn startup_snippet_strips_sgr_and_control_sequences() {
+        let raw = "\u{1b}[1;36m==== fixture ====\u{1b}[0m\n\u{1b}[33mready\u{1b}[0m\u{07}";
+        assert_eq!(strip_terminal_escapes(raw), "==== fixture ==== ready");
+        assert!(!strip_terminal_escapes(raw).contains('\u{1b}'));
+    }
+
+    #[test]
+    fn startup_snippet_keeps_plain_text_and_drops_other_controls() {
+        assert_eq!(strip_terminal_escapes("plain  text\u{08}"), "plain  text");
+        assert_eq!(strip_terminal_escapes("a\u{1b}]0;title\u{07}b"), "ab");
     }
 }

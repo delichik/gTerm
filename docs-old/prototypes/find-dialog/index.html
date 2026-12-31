@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>gTerm — Find (Modeless Dialog, Xshell Style)</title>
+  <link rel="stylesheet" href="../_theme.css">
+  <link rel="stylesheet" href="../form.css">
+  <link rel="stylesheet" href="../_chrome.css">
+  <link rel="stylesheet" href="../_proto.css">
+  <style>
+    body { margin: 0; padding: 24px; background: var(--window-bg); color: var(--text-primary); font-family: var(--font-ui); }
+    .meta { max-width: 680px; margin: 0 0 12px; font-size: 13px; color: var(--text-secondary); }
+    .meta a { color: var(--text-primary); }
+    .dialog {
+      width: 460px; display: flex; flex-direction: column;
+      background: var(--window-bg); border: 1px solid var(--card-stroke); border-radius: 8px;
+      box-shadow: 0 12px 32px rgba(0,0,0,0.28); overflow: hidden;
+    }
+    .dlg-title {
+      height: 36px; padding: 0 12px 0 16px; display: flex; align-items: center; justify-content: space-between;
+      border-bottom: 1px solid var(--divider); font-size: 13px; font-weight: 600;
+    }
+    .dlg-body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 12px; }
+    .row { display: flex; align-items: center; gap: 8px; }
+    .row label.lbl { width: 72px; font-size: 13px; color: var(--text-secondary); flex-shrink: 0; }
+    .row input[type=text] {
+      flex: 1; height: 32px; padding: 0 10px; border-radius: 4px;
+      border: 1px solid var(--card-stroke); background: var(--card-fill);
+      color: var(--text-primary); font: inherit; font-size: 13px;
+    }
+    .grid { display: grid; grid-template-columns: 1fr auto; gap: 16px; align-items: start; }
+    .opts { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+    .opts label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+    .right-col { display: flex; flex-direction: column; gap: 10px; min-width: 132px; }
+    .dir-box {
+      border: 1px solid var(--card-stroke); border-radius: 6px; padding: 8px 10px;
+      background: var(--card-fill); display: flex; flex-direction: column; gap: 6px; font-size: 12px;
+    }
+    .dir-box .cap { color: var(--text-secondary); font-weight: 600; margin-bottom: 2px; }
+    .dir-radios { display: flex; gap: 12px; }
+    .dir-radios label { display: flex; align-items: center; gap: 4px; cursor: pointer; font-size: 13px; }
+    .btns { display: flex; flex-direction: column; gap: 6px; }
+    button {
+      height: 32px; padding: 0 14px; border-radius: 4px;
+      border: 1px solid var(--card-stroke); background: var(--card-fill);
+      color: var(--text-primary); font: inherit; font-size: 13px; cursor: pointer;
+    }
+    button.accent { background: var(--accent); color: var(--accent-text); border-color: transparent; font-weight: 600; }
+    .summary { font-size: 12px; color: var(--text-secondary); min-height: 16px; }
+    .across-list {
+      border: 1px solid var(--card-stroke); border-radius: 6px; background: var(--card-fill);
+      max-height: 160px; overflow: auto; display: none; flex-direction: column;
+    }
+    .across-list.open { display: flex; }
+    .match-row {
+      padding: 6px 10px; border-bottom: 1px solid var(--divider); font-size: 12px;
+      display: flex; flex-direction: column; gap: 2px; cursor: default;
+    }
+    .match-row:last-child { border-bottom: 0; }
+    .match-row:hover { background: var(--subtle-hover); }
+    .match-row .tab { font-weight: 600; color: var(--text-primary); }
+    .match-row .snip { font-family: ui-monospace, monospace; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  </style>
+</head>
+<body>
+  <p class="meta">
+    <strong>Find (Modeless Dialog)</strong> · 参考 Xshell 设计：非模态独立浮窗（不阻塞主窗口和其他窗口操作），支持区分大小写、全词匹配、正则表达式、向上/向下方向搜索与跨标签页搜索。
+    <a href="../index.html">prototypes index</a> · <a href="../main-shell/workspace/terminal.html">terminal</a>
+  </p>
+
+  <div class="dialog" role="dialog" aria-label="Find">
+    <div class="dlg-title">
+      <span>Find</span>
+      <button type="button" style="height:26px;padding:0 8px;border:0;background:transparent">✕</button>
+    </div>
+    <div class="dlg-body">
+      <div class="row">
+        <label class="lbl" for="q">Find what:</label>
+        <input id="q" type="text" value="error" placeholder="Search terminal text">
+      </div>
+      <div class="grid">
+        <div class="opts">
+          <label><input type="checkbox"> Match case</label>
+          <label><input type="checkbox"> Match whole word</label>
+          <label><input type="checkbox"> Regular expression</label>
+          <label><input type="checkbox" id="acrossToggle"> Search across all tabs</label>
+        </div>
+        <div class="right-col">
+          <div class="dir-box">
+            <span class="cap">Direction</span>
+            <div class="dir-radios">
+              <label><input type="radio" name="dir" value="up"> Up</label>
+              <label><input type="radio" name="dir" value="down" checked> Down</label>
+            </div>
+          </div>
+          <div class="btns">
+            <button type="button" class="accent">Find</button>
+            <button type="button">Close</button>
+          </div>
+        </div>
+      </div>
+      <div class="summary">2 / 5 matches</div>
+      <div class="across-list" id="acrossList">
+        <div class="match-row"><span class="tab">prod-edge</span><span class="snip">Oct 30 14:01:02 edge nginx[882]: error open() failed</span></div>
+        <div class="match-row"><span class="tab">staging-web</span><span class="snip">TLS handshake error: certificate expired</span></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    document.getElementById("acrossToggle").addEventListener("change", function (e) {
+      document.getElementById("acrossList").classList.toggle("open", e.target.checked);
+    });
+  </script>
+</body>
+</html>

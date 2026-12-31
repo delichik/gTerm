@@ -1,6 +1,6 @@
 //! Ensure a Host OS process is running, then attach Shell.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,11 +12,6 @@ use super::bridge::{load_host_bridge, HostBridgeInfo};
 use super::roles::role_exe;
 
 use super::shell_ipc::HostShellClient;
-
-/// When set to a truthy value, GUI keeps an in-process Host facade (tests / debugging).
-pub fn inprocess_host_requested() -> bool {
-    env_flag("YSHELL_TEST_INPROCESS_HOST")
-}
 
 /// Reads a debug/test environment flag (`1` / `true` / `yes` / `on`).
 ///
@@ -107,19 +102,268 @@ fn live_host_bridge(config_dir: &Path) -> Option<HostBridgeInfo> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn platform_names() -> (&'static str, &'static str, &'static str) {
+        if cfg!(windows) {
+            ("gterm.exe", "gterm-ui.exe", "gterm-ui-gpui.exe")
+        } else {
+            ("gterm", "gterm-ui", "gterm-ui-gpui")
+        }
+    }
+
+    #[test]
+    fn ui_sibling_is_the_only_candidate_even_when_old_gpui_sibling_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host_name, ui_name, old_gpui_name) = platform_names();
+        let host = dir.path().join(host_name);
+        let ui = dir.path().join(ui_name);
+        let old_gpui = dir.path().join(old_gpui_name);
+        fs::write(&host, b"").expect("write host placeholder");
+        fs::write(&ui, b"").expect("write UI placeholder");
+        fs::write(&old_gpui, b"").expect("write old GPUI placeholder");
+
+        let candidates = shell_launch_candidates_for(Some(&host));
+        assert_eq!(
+            candidates,
+            vec![ShellLaunchCandidate {
+                kind: ShellKind::Ui,
+                exe: ui,
+            }],
+            "only the official gterm-ui sibling may become a launch candidate"
+        );
+    }
+
+    #[test]
+    fn missing_ui_sibling_yields_no_candidates_even_if_old_gpui_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host_name, _, old_gpui_name) = platform_names();
+        let host = dir.path().join(host_name);
+        let old_gpui = dir.path().join(old_gpui_name);
+        fs::write(&host, b"").expect("write host placeholder");
+        fs::write(&old_gpui, b"").expect("write old GPUI placeholder");
+
+        let candidates = shell_launch_candidates_for(Some(&host));
+        assert!(
+            candidates.is_empty(),
+            "a missing gterm-ui sibling must fail instead of falling back to the old GPUI name or the Host executable: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn ui_sibling_mirrors_the_host_executable_extension() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = dir.path().join("gterm.exe");
+        let ui = dir.path().join("gterm-ui.exe");
+        fs::write(&host, b"").expect("write host placeholder");
+        fs::write(&ui, b"").expect("write UI placeholder");
+
+        let candidates = shell_launch_candidates_for(Some(&host));
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].kind, ShellKind::Ui);
+        assert_eq!(candidates[0].exe, ui);
+        assert_eq!(
+            candidates[0]
+                .exe
+                .extension()
+                .and_then(|value| value.to_str()),
+            Some("exe")
+        );
+    }
+
+    #[test]
+    fn no_host_executable_means_no_gui_shell_candidates() {
+        assert!(
+            shell_launch_candidates_for(None).is_empty(),
+            "without a Host executable there is no GPUI sibling to launch"
+        );
+    }
+
+    #[test]
+    fn candidates_never_resolve_to_the_host_executable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host_name, _, _) = platform_names();
+        let host = dir.path().join(host_name);
+        fs::write(&host, b"").expect("write host placeholder");
+
+        let candidates = shell_launch_candidates_for(Some(&host));
+        assert_eq!(
+            candidates,
+            Vec::<ShellLaunchCandidate>::new(),
+            "the Host entry must never be reused as its own GUI Shell"
+        );
+    }
+
+    #[test]
+    fn shell_exit_before_attach_is_a_startup_failure_and_attached_exit_shuts_down() {
+        use ShellExitOutcome::{Exhausted, Ignore, Shutdown};
+
+        // The only GUI Shell (GPUI) died before attaching -> startup failed.
+        assert_eq!(shell_exit_outcome(false, 0), Exhausted);
+        // A Shell that attached and then exited still shuts the Host down.
+        assert_eq!(shell_exit_outcome(true, 0), Shutdown);
+        assert_eq!(shell_exit_outcome(true, 1), Shutdown);
+        // Another live Shell is attached: a dead child does not trigger a
+        // shutdown.
+        assert_eq!(shell_exit_outcome(false, 1), Ignore);
+    }
+
+    /// The old `YSHELL_TEST_INPROCESS_HOST=1` escape hatch (Slint-only in-process
+    /// Host facade inside `gterm-ui`) was removed: the GPUI Shell is the only
+    /// Host-spawned GUI child, and the legacy Slint binary is not part of the
+    /// launch path. Keep it from silently coming back as an alternate
+    /// environment-driven product path. Doc comments are allowed to mention
+    /// the removed switch.
+    #[test]
+    fn inprocess_slint_debug_escape_hatch_stays_removed() {
+        // Built from pieces so this guard's own source never contains the
+        // contiguous removed switch name it is looking for.
+        const REMOVED_SWITCH: &str = concat!("YSHELL_TEST_INPROCESS", "_HOST");
+
+        fn scan(dir: &Path, hits: &mut Vec<String>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    scan(&path, hits);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let source = fs::read_to_string(&path).unwrap_or_default();
+                    for (index, line) in source.lines().enumerate() {
+                        let trimmed = line.trim_start();
+                        if trimmed.starts_with("//") {
+                            continue;
+                        }
+                        if line.contains(REMOVED_SWITCH) {
+                            hits.push(format!("{}:{}", path.display(), index + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits = Vec::new();
+        scan(&src, &mut hits);
+        assert!(
+            hits.is_empty(),
+            "{REMOVED_SWITCH} must not be read by product code anymore: {hits:?}"
+        );
+    }
+}
+
 /// Connect a Shell client to the ensured Host.
 pub fn connect_shell_client(config_dir: &Path) -> AppResult<HostShellClient> {
     let _ = ensure_host_process(config_dir)?;
     HostShellClient::connect(config_dir)
 }
 
-/// Spawn the GUI Shell child (`yshell-shell --attach …`) for the Host entry.
+/// Which GUI Shell implementation a launch candidate is.
 ///
-/// The Host writes `host-bridge.json` before spawning, so the child can attach
-/// immediately. Its stderr is appended to `{config_dir}/shell-stderr.log` for
-/// diagnostics (children run without a console).
-pub fn spawn_shell(config_dir: &Path) -> AppResult<std::process::Child> {
-    let exe = role_exe(ProcessRole::Shell);
+/// The official UI is the GPUI `gterm-ui` binary. The old `gterm-ui-gpui`
+/// filename is not a launch candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    /// Official GPUI UI: the only GUI Shell `gterm` launches.
+    Ui,
+}
+
+impl ShellKind {
+    /// Base file name (without the platform executable extension).
+    #[must_use]
+    pub const fn exe_base_name(self) -> &'static str {
+        match self {
+            Self::Ui => "gterm-ui",
+        }
+    }
+}
+
+/// One resolved GUI Shell executable and its launch priority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellLaunchCandidate {
+    pub kind: ShellKind,
+    pub exe: PathBuf,
+}
+
+/// What the Host should do after a spawned Shell process exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellExitOutcome {
+    /// A Shell attached at some point (or is attached now): the GUI is gone, so
+    /// shut the Host down (existing behaviour).
+    Shutdown,
+    /// The GUI Shell exited before attaching: startup failed.
+    Exhausted,
+    /// Another Shell is still attached; this child was not the active GUI.
+    Ignore,
+}
+
+/// Decide how to react to a Shell exit. Pure so the GPUI-only launch policy is
+/// unit testable without spawning processes.
+#[must_use]
+pub fn shell_exit_outcome(ever_attached: bool, attached_now: usize) -> ShellExitOutcome {
+    if ever_attached {
+        ShellExitOutcome::Shutdown
+    } else if attached_now > 0 {
+        ShellExitOutcome::Ignore
+    } else {
+        ShellExitOutcome::Exhausted
+    }
+}
+
+fn sibling_exe(current: &Path, base: &str) -> PathBuf {
+    let file_name = match current.extension() {
+        Some(extension) => format!("{base}.{}", extension.to_string_lossy()),
+        None => base.to_owned(),
+    };
+    match current.parent() {
+        Some(dir) => dir.join(&file_name),
+        None => PathBuf::from(file_name),
+    }
+}
+
+/// Resolve the GUI Shell launch candidates for a Host executable.
+///
+/// The only candidate is the `gterm-ui` sibling next to the Host entry.
+/// There is deliberately no fallback to the current Host executable (that
+/// would re-enter the Host instead of showing a window) and no fallback to the
+/// removed `gterm-ui-gpui` binary. A missing UI sibling yields an empty list,
+/// which the Host reports as a clear startup error.
+#[must_use]
+pub fn shell_launch_candidates_for(current_exe: Option<&Path>) -> Vec<ShellLaunchCandidate> {
+    let mut candidates = Vec::new();
+    if let Some(current) = current_exe {
+        let ui = sibling_exe(current, ShellKind::Ui.exe_base_name());
+        if ui.is_file() {
+            candidates.push(ShellLaunchCandidate {
+                kind: ShellKind::Ui,
+                exe: ui,
+            });
+        }
+    }
+    candidates
+}
+
+/// Candidates for this Host process (official gterm-ui only).
+#[must_use]
+pub fn shell_launch_candidates() -> Vec<ShellLaunchCandidate> {
+    shell_launch_candidates_for(std::env::current_exe().ok().as_deref())
+}
+
+/// Spawn the official UI candidate with the attach protocol.
+///
+/// The gterm-ui process is a Host-spawned child and receives
+/// `--config-dir <dir> --attach`; stderr is appended to `shell-stderr.log`.
+pub fn spawn_shell_candidate(
+    config_dir: &Path,
+    candidate: &ShellLaunchCandidate,
+) -> AppResult<std::process::Child> {
+    spawn_shell_exe(config_dir, &candidate.exe)
+}
+
+fn spawn_shell_exe(config_dir: &Path, exe: &Path) -> AppResult<std::process::Child> {
     // Never fall back to the Host entry for the Shell role: that would run the
     // GUI inside the Host process. Dev builds must build the role binaries
     // (`cargo xtask build`) or ship them next to the entry.
@@ -127,10 +371,14 @@ pub fn spawn_shell(config_dir: &Path) -> AppResult<std::process::Child> {
         .ok()
         .is_some_and(|current| current == exe)
     {
-        return Err(AppError::new(
-            "GUI Shell binary `gterm-ui` is missing next to the Host entry; \
-             build the workspace binaries (`cargo xtask build`) or reinstall",
-        ));
+        let name = exe
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "gterm-ui".to_owned());
+        return Err(AppError::new(format!(
+            "GUI Shell binary `{name}` is missing next to the Host entry; \
+             build the workspace binaries (`cargo xtask build`) or reinstall"
+        )));
     }
     let stderr = std::fs::OpenOptions::new()
         .create(true)
@@ -138,7 +386,7 @@ pub fn spawn_shell(config_dir: &Path) -> AppResult<std::process::Child> {
         .open(config_dir.join("shell-stderr.log"))
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
-    let mut cmd = Command::new(&exe);
+    let mut cmd = Command::new(exe);
     cmd.arg("--config-dir")
         .arg(config_dir)
         .arg("--attach")

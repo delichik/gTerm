@@ -13,7 +13,6 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -23,8 +22,10 @@ use crate::{
         name_collides, names_equal_ignore_case, sanitize_entry_name, validate_entry_name, NameError,
     },
     schema::{
-        AppearanceProfile, FolderProfile, LoggingProfile, LoginScriptProfile, SessionProfile,
-        SftpProfile, TerminalProfile, TunnelProfile,
+        AppearanceProfile, AuthProfile, FolderExplicitSections, FolderProfile, LoggingProfile,
+        LoginScriptProfile, SerialConnectionProfile, SessionProfile, SftpProfile,
+        SshAuthenticationProfile, SshConnectionProfile, TelnetConnectionProfile, TerminalProfile,
+        TunnelProfile,
     },
 };
 
@@ -95,6 +96,11 @@ struct FolderMetaFile {
     pub logging: Option<LoggingProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<AppearanceProfile>,
+    /// Folder Editor page-level Custom markers (optional in older files).
+    #[serde(default, skip_serializing_if = "FolderExplicitSections::is_default")]
+    pub explicit_sections: FolderExplicitSections,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +111,14 @@ struct FolderMetaFile {
     pub tunnel: Option<TunnelProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_script: Option<LoginScriptProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_connection: Option<SshConnectionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet_connection: Option<TelnetConnectionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_connection: Option<SerialConnectionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_authentication: Option<SshAuthenticationProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -239,6 +253,37 @@ impl SessionTreeStore {
         self.write_folder_meta(&path, folder)
     }
 
+    /// Renames a folder on disk and in memory (rejects duplicate sibling names).
+    pub fn rename_folder(
+        &self,
+        folders: &mut [FolderProfile],
+        folder_id: &str,
+        new_name: &str,
+    ) -> Result<PathBuf, SessionTreeError> {
+        let validated = validate_entry_name(new_name)?;
+        let old_path = self.path_for_folder(folders, folder_id)?;
+        let parent_dir = old_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.root.clone());
+        let new_path = parent_dir.join(&validated);
+        if old_path != new_path && new_path.exists() {
+            return Err(SessionTreeError::Ambiguous(format!(
+                "a folder named `{validated}` already exists"
+            )));
+        }
+        if old_path != new_path && old_path.exists() {
+            fs::rename(&old_path, &new_path)?;
+        } else {
+            fs::create_dir_all(&new_path)?;
+        }
+        let folder = find_folder_mut(folders, folder_id)
+            .ok_or_else(|| SessionTreeError::NotFound(folder_id.to_owned()))?;
+        folder.name = validated;
+        self.write_folder_meta(&new_path, folder)?;
+        Ok(new_path)
+    }
+
     /// Writes (or renames) a session file under its parent folder.
     ///
     /// `folders` must already contain the updated session profile. When the
@@ -339,6 +384,102 @@ impl SessionTreeStore {
         Ok(())
     }
 
+    /// Moves a saved session into `target_folder_id`, persisting it under
+    /// `new_name`, and mirrors the move in the in-memory tree.
+    ///
+    /// The file is renamed before the in-memory tree is touched; the rename is
+    /// rolled back if writing the moved profile fails. `new_name` must not
+    /// collide with another session or sub-folder of the target (callers
+    /// allocate a sibling-unique name first). Moving a session into its
+    /// current folder only renames it.
+    pub fn move_session(
+        &self,
+        folders: &mut [FolderProfile],
+        session_id: &str,
+        target_folder_id: &str,
+        new_name: &str,
+    ) -> Result<SessionProfile, SessionTreeError> {
+        let validated = validate_entry_name(new_name)?;
+        let (source_folder_id, session) = find_session_with_parent(folders, session_id)
+            .map(|(folder_id, session)| (folder_id.to_owned(), session.clone()))
+            .ok_or_else(|| SessionTreeError::NotFound(session_id.to_owned()))?;
+        let target_folder = find_folder(folders, target_folder_id)
+            .ok_or_else(|| SessionTreeError::NotFound(target_folder_id.to_owned()))?;
+        if source_folder_id == target_folder_id {
+            if session.name == validated {
+                return Ok(session);
+            }
+            let mut updated = session;
+            updated.name = validated;
+            self.update_session(folders, updated)?;
+            return find_session(folders, session_id)
+                .cloned()
+                .ok_or_else(|| SessionTreeError::NotFound(session_id.to_owned()));
+        }
+        let sibling_names: Vec<&str> = target_folder
+            .sessions
+            .iter()
+            .filter(|candidate| candidate.id != session_id)
+            .map(|candidate| candidate.name.as_str())
+            .chain(
+                target_folder
+                    .folders
+                    .iter()
+                    .map(|folder| folder.name.as_str()),
+            )
+            .collect();
+        if name_collides(&validated, sibling_names) {
+            return Err(NameError::Collision { name: validated }.into());
+        }
+        let old_path = self
+            .path_for_folder(folders, &source_folder_id)?
+            .join(format!("{}.toml", session.name));
+        let target_dir = self.ensure_folder(folders, target_folder_id)?;
+        let new_path = target_dir.join(format!("{validated}.toml"));
+        if new_path.exists() {
+            return Err(NameError::Collision { name: validated }.into());
+        }
+        let renamed_file = old_path.exists();
+        if renamed_file {
+            fs::rename(&old_path, &new_path)?;
+        }
+        let mut moved = session;
+        moved.name = validated.clone();
+        // The file name and the persisted `name` field must agree; rewrite the
+        // renamed file (or create it when the source had no file yet).
+        if let Err(error) = atomic_write_toml(&new_path, &moved) {
+            if renamed_file {
+                let _ = fs::rename(&new_path, &old_path);
+            } else {
+                let _ = fs::remove_file(&new_path);
+            }
+            return Err(error);
+        }
+        // From here on the file lives in the target folder; mirror that in
+        // memory and roll the file back if the in-memory tree cannot follow.
+        let Some(removed) = remove_session(folders, session_id) else {
+            if renamed_file {
+                let _ = fs::rename(&new_path, &old_path);
+            } else {
+                let _ = fs::remove_file(&new_path);
+            }
+            return Err(SessionTreeError::NotFound(session_id.to_owned()));
+        };
+        let Some(target) = find_folder_mut(folders, target_folder_id) else {
+            if let Some(source) = find_folder_mut(folders, &source_folder_id) {
+                source.sessions.push(removed);
+            }
+            if renamed_file {
+                let _ = fs::rename(&new_path, &old_path);
+            } else {
+                let _ = fs::remove_file(&new_path);
+            }
+            return Err(SessionTreeError::NotFound(target_folder_id.to_owned()));
+        };
+        target.sessions.push(moved.clone());
+        Ok(moved)
+    }
+
     /// Removes a session from memory and deletes its file.
     pub fn delete_session(
         &self,
@@ -421,11 +562,17 @@ impl SessionTreeStore {
             terminal: folder.terminal.clone(),
             logging: folder.logging.clone(),
             appearance: folder.appearance.clone(),
+            explicit_sections: folder.explicit_sections,
+            auth: folder.auth.clone(),
             auth_profile_id: folder.auth_profile_id.clone(),
             proxy_profile_id: folder.proxy_profile_id.clone(),
             sftp: folder.sftp.clone(),
             tunnel: folder.tunnel.clone(),
             login_script: folder.login_script.clone(),
+            ssh_connection: folder.ssh_connection.clone(),
+            telnet_connection: folder.telnet_connection.clone(),
+            serial_connection: folder.serial_connection.clone(),
+            ssh_authentication: folder.ssh_authentication.clone(),
             notes: folder.notes.clone(),
         };
         atomic_write_toml(&folder_path.join(FOLDER_META_FILE_NAME), &meta)
@@ -478,11 +625,17 @@ impl SessionTreeStore {
                         terminal: None,
                         logging: None,
                         appearance: None,
+                        explicit_sections: FolderExplicitSections::default(),
+                        auth: None,
                         auth_profile_id: None,
                         proxy_profile_id: None,
                         sftp: None,
                         tunnel: None,
                         login_script: None,
+                        ssh_connection: None,
+                        telnet_connection: None,
+                        serial_connection: None,
+                        ssh_authentication: None,
                         notes: None,
                     }
                 }
@@ -493,11 +646,17 @@ impl SessionTreeStore {
                 terminal: None,
                 logging: None,
                 appearance: None,
+                explicit_sections: FolderExplicitSections::default(),
+                auth: None,
                 auth_profile_id: None,
                 proxy_profile_id: None,
                 sftp: None,
                 tunnel: None,
                 login_script: None,
+                ssh_connection: None,
+                telnet_connection: None,
+                serial_connection: None,
+                ssh_authentication: None,
                 notes: None,
             }
         };
@@ -556,11 +715,17 @@ impl SessionTreeStore {
             terminal: meta.terminal,
             logging: meta.logging,
             appearance: meta.appearance,
+            explicit_sections: meta.explicit_sections,
+            auth: meta.auth,
             auth_profile_id: meta.auth_profile_id,
             proxy_profile_id: meta.proxy_profile_id,
             sftp: meta.sftp,
             tunnel: meta.tunnel,
             login_script: meta.login_script,
+            ssh_connection: meta.ssh_connection,
+            telnet_connection: meta.telnet_connection,
+            serial_connection: meta.serial_connection,
+            ssh_authentication: meta.ssh_authentication,
             notes: meta.notes,
         })
     }
@@ -583,42 +748,12 @@ fn load_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     toml::from_str(&input).map_err(|error| format!("failed to parse {}: {error}", path.display()))
 }
 
-fn synthesize_folder_id(name: &str) -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let stem = sanitize_id_stem(name);
-    format!("folder-{stem}-{millis}")
+fn synthesize_folder_id(_name: &str) -> String {
+    crate::ids::generate_opaque_id("folder")
 }
 
-fn synthesize_session_id(name: &str) -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let stem = sanitize_id_stem(name);
-    format!("saved-{stem}-{millis}")
-}
-
-fn sanitize_id_stem(name: &str) -> String {
-    let stem = name
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_owned();
-    if stem.is_empty() {
-        "item".to_owned()
-    } else {
-        stem
-    }
+fn synthesize_session_id(_name: &str) -> String {
+    crate::ids::generate_opaque_id("saved-session")
 }
 
 fn folder_name_segments(folders: &[FolderProfile], folder_id: &str) -> Option<Vec<String>> {
@@ -720,7 +855,11 @@ fn remove_folder(folders: &mut Vec<FolderProfile>, id: &str) -> Option<FolderPro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{LoginStep, LoginStepAction, TunnelForward, TunnelForwardKind};
+    use crate::schema::{
+        AuthMethod, Encoding, LoginStep, LoginStepAction, SerialFlowControl, SerialNewline,
+        SerialParity, SerialProfile, SerialStopBits, SessionType, TelnetLocalEcho, TelnetProfile,
+        TunnelForward, TunnelForwardKind,
+    };
     use tempfile::TempDir;
 
     fn sample_tree() -> Vec<FolderProfile> {
@@ -773,6 +912,8 @@ mod tests {
                 bind_port: 8080,
                 target_host: "db.test".to_owned(),
                 target_port: 5432,
+                socks5_username: None,
+                socks5_password: None,
             }],
         });
         folder.login_script = Some(LoginScriptProfile {
@@ -783,6 +924,31 @@ mod tests {
                     tokens: false,
                 },
             }],
+        });
+        folder.ssh_connection = Some(SshConnectionProfile {
+            host: "ssh.dev.test".to_owned(),
+            port: 2222,
+            encoding: Encoding::Utf8,
+        });
+        folder.telnet_connection = Some(TelnetConnectionProfile {
+            host: "telnet.dev.test".to_owned(),
+            port: 2323,
+            encoding: Encoding::Utf8,
+            local_echo: TelnetLocalEcho::Disabled,
+        });
+        folder.serial_connection = Some(SerialConnectionProfile {
+            serial: SerialProfile {
+                port: "COM9".to_owned(),
+                baud_rate: 57600,
+                ..SerialProfile::default()
+            },
+            encoding: Encoding::Utf8,
+        });
+        folder.ssh_authentication = Some(SshAuthenticationProfile {
+            username: Some("dev-user".to_owned()),
+            auth: None,
+            auth_profile_id: None,
+            algorithms: None,
         });
         let mut session = SessionProfile::new("saved-dev", "Dev box", "dev.test");
         session.icon = Some("server".to_owned());
@@ -801,6 +967,80 @@ mod tests {
             "login"
         );
         assert_eq!(folder.sessions[0].icon.as_deref(), Some("server"));
+        assert_eq!(
+            folder.ssh_connection.as_ref().expect("ssh connection").port,
+            2222
+        );
+        assert_eq!(
+            folder
+                .telnet_connection
+                .as_ref()
+                .expect("telnet connection")
+                .local_echo,
+            TelnetLocalEcho::Disabled
+        );
+        assert_eq!(
+            folder
+                .serial_connection
+                .as_ref()
+                .expect("serial connection")
+                .serial
+                .baud_rate,
+            57600
+        );
+        assert_eq!(
+            folder
+                .ssh_authentication
+                .as_ref()
+                .expect("ssh authentication")
+                .username
+                .as_deref(),
+            Some("dev-user")
+        );
+    }
+
+    #[test]
+    fn folder_and_session_inline_auth_round_trips() {
+        let temp = TempDir::new().expect("tempdir");
+        let store = SessionTreeStore::new(temp.path());
+
+        let mut folder = FolderProfile::new("folder-auth", "AuthFolder");
+        folder.auth = Some(AuthProfile {
+            id: "auth-folder".to_owned(),
+            name: "Folder Password".to_owned(),
+            method: AuthMethod::Password {
+                secret_key: "local://yshell/auth/folder/password".to_owned(),
+            },
+        });
+        let mut session = SessionProfile::new("saved-auth", "api", "api.example.test");
+        session.auth = Some(AuthProfile {
+            id: "auth-session".to_owned(),
+            name: "Session Key".to_owned(),
+            method: AuthMethod::PrivateKey {
+                key_id: Some("key-1".to_owned()),
+                path: String::new(),
+                passphrase_secret_key: None,
+            },
+        });
+        folder.sessions.push(session);
+
+        store.write_tree(&[folder]).expect("write");
+        let (loaded, warnings) = store.load();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].auth.as_ref().expect("folder auth").name,
+            "Folder Password"
+        );
+        assert_eq!(
+            loaded[0].sessions[0]
+                .auth
+                .as_ref()
+                .expect("session auth")
+                .method
+                .private_key_id(),
+            Some("key-1")
+        );
     }
 
     #[test]
@@ -832,5 +1072,133 @@ mod tests {
         store.update_session(&mut folders, updated).expect("rename");
         assert!(!temp.path().join("sessions/Prod/web.toml").exists());
         assert!(temp.path().join("sessions/Prod/portal.toml").exists());
+    }
+
+    #[test]
+    fn legacy_ssh_session_file_loads_with_new_field_defaults() {
+        let temp = TempDir::new().expect("tempdir");
+        let store = SessionTreeStore::new(temp.path());
+        let folder_dir = temp.path().join("sessions/Prod");
+        fs::create_dir_all(&folder_dir).expect("mkdir");
+        fs::write(folder_dir.join(".folder.toml"), "id = \"folder-prod\"\n").expect("meta");
+        fs::write(
+            folder_dir.join("Web.toml"),
+            r#"
+id = "legacy-web"
+name = "Web"
+host = "web.example.test"
+port = 2222
+username = "deploy"
+tags = ["prod"]
+"#,
+        )
+        .expect("legacy session");
+
+        let (folders, warnings) = store.load();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let session = &folders[0].sessions[0];
+        assert_eq!(
+            session.name, "Web",
+            "the file stem remains the display name"
+        );
+        assert_eq!(session.session_type, SessionType::Ssh);
+        assert_eq!(session.encoding, Encoding::default());
+        assert!(session.telnet.is_none());
+        assert!(session.serial.is_none());
+        assert!(session.algorithms.is_none());
+        assert_eq!(session.host, "web.example.test");
+        assert_eq!(session.port, 2222);
+        assert_eq!(session.username.as_deref(), Some("deploy"));
+        assert_eq!(session.tags, ["prod"]);
+
+        // Rewriting the legacy file adds the explicit type/encoding and loads
+        // back to the same SSH session.
+        store.write_tree(&folders).expect("rewrite");
+        let rewritten = fs::read_to_string(folder_dir.join("Web.toml")).expect("rewritten file");
+        assert!(rewritten.contains("type = \"ssh\""), "{rewritten}");
+        assert!(rewritten.contains("encoding = "), "{rewritten}");
+        let (reloaded, warnings) = store.load();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(reloaded, folders);
+    }
+
+    #[test]
+    fn telnet_and_serial_sessions_round_trip_through_session_tree() {
+        let temp = TempDir::new().expect("tempdir");
+        let store = SessionTreeStore::new(temp.path());
+        let mut folder = FolderProfile::new("folder-proto", "Protocols");
+        let mut telnet =
+            SessionProfile::new_telnet("telnet-1", "Router", "router.example.test", 2323);
+        telnet.telnet = Some(TelnetProfile {
+            local_echo: TelnetLocalEcho::Disabled,
+        });
+        let serial = SessionProfile::new_serial(
+            "serial-1",
+            "Console",
+            SerialProfile {
+                port: "COM7".to_owned(),
+                baud_rate: 115_200,
+                data_bits: 8,
+                parity: SerialParity::Even,
+                stop_bits: SerialStopBits::Two,
+                flow_control: SerialFlowControl::Hardware,
+                local_echo: true,
+                newline: SerialNewline::CrLf,
+                dtr: false,
+                rts: false,
+                hex_display: true,
+                hex_send_newline: SerialNewline::Lf,
+            },
+        );
+        let local = SessionProfile::new_local("local-1", "Local Shell");
+        folder.sessions.push(telnet.clone());
+        folder.sessions.push(serial.clone());
+        folder.sessions.push(local.clone());
+        store.write_tree(&[folder]).expect("write");
+
+        let (loaded, warnings) = store.load();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(loaded.len(), 1);
+        let loaded_telnet = loaded[0]
+            .sessions
+            .iter()
+            .find(|session| session.id == "telnet-1")
+            .expect("telnet session");
+        assert_eq!(loaded_telnet, &telnet);
+        assert_eq!(loaded_telnet.session_type, SessionType::Telnet);
+        assert_eq!(
+            loaded_telnet
+                .telnet
+                .as_ref()
+                .expect("telnet profile")
+                .local_echo,
+            TelnetLocalEcho::Disabled
+        );
+
+        let loaded_serial = loaded[0]
+            .sessions
+            .iter()
+            .find(|session| session.id == "serial-1")
+            .expect("serial session");
+        assert_eq!(loaded_serial, &serial);
+        assert_eq!(loaded_serial.session_type, SessionType::Serial);
+        assert_eq!(loaded_serial.host, "COM7");
+        assert_eq!(loaded_serial.port, 0);
+        assert_eq!(loaded_serial.effective_serial().port, "COM7");
+        let loaded_local = loaded[0]
+            .sessions
+            .iter()
+            .find(|session| session.id == "local-1")
+            .expect("local session");
+        assert_eq!(loaded_local, &local);
+        assert_eq!(loaded_local.session_type, SessionType::Local);
+        assert_eq!(
+            loaded_serial
+                .serial
+                .as_ref()
+                .expect("serial profile")
+                .newline,
+            SerialNewline::CrLf
+        );
     }
 }

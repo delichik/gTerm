@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::algorithms::SshAlgorithmPolicy;
 use crate::auth::{AuthAttempt, AuthMethod, AuthMethods, KeyboardInteractivePrompter};
 use crate::channel::ShellSession;
 use crate::error::{SshError, SshResult};
@@ -10,6 +11,27 @@ use crate::host_key::{HostKeyPolicy, KnownHosts};
 use crate::proxy::ProxyConfig;
 use crate::pty::PtyConfig;
 use crate::real::RealSshAdapter;
+
+/// Reference to a plugin-provided SSH public key (`key.provider`).
+///
+/// The private key stays inside the plugin process; a connection using this
+/// source authenticates through [`crate::ExternalSigner`] against the public
+/// key returned by the plugin's `key.list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSignerConfig {
+    pub plugin_id: String,
+    pub key_id: String,
+}
+
+/// Reference to a plugin-provided proxy (`proxy.provider`).
+///
+/// A concrete [`ProxyConfig`] is produced by the Host connect worker through
+/// the plugin's `proxy.open` before TCP connect; this reference is never used
+/// by the low-level SSH transport directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyProviderConfig {
+    pub plugin_id: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshConnectionConfig {
@@ -22,6 +44,18 @@ pub struct SshConnectionConfig {
     pub pty: PtyConfig,
     pub tunnels: Vec<TunnelConfig>,
     pub connect_timeout: Duration,
+    /// Ordered per-connection SSH algorithm allowlists applied before every
+    /// real handshake (including SFTP transports created from this config).
+    pub algorithms: SshAlgorithmPolicy,
+    /// Authenticate with the public key of this plugin key provider. When set,
+    /// `auth` supplies only the placeholder username (normally
+    /// [`AuthMethod::Agent`]); the real method is publickey with the external
+    /// signer.
+    pub external_signer: Option<ExternalSignerConfig>,
+    /// Open the proxy endpoint through this plugin proxy provider for each
+    /// connection. The Host connect worker replaces it with a concrete
+    /// [`ProxyConfig`] before connecting.
+    pub proxy_provider: Option<ProxyProviderConfig>,
 }
 
 impl SshConnectionConfig {
@@ -36,7 +70,19 @@ impl SshConnectionConfig {
             pty: PtyConfig::default(),
             tunnels: Vec::new(),
             connect_timeout: Duration::from_secs(30),
+            algorithms: SshAlgorithmPolicy::default(),
+            external_signer: None,
+            proxy_provider: None,
         }
+    }
+
+    /// Whether connecting requires Host-side plugin coordination (external SSH
+    /// signer or plugin proxy). These connections run in-process so the Host
+    /// plugin hub is directly reachable; the out-of-process SessionWorker has
+    /// no plugin RPC channel.
+    #[must_use]
+    pub fn uses_plugin_provider(&self) -> bool {
+        self.external_signer.is_some() || self.proxy_provider.is_some()
     }
 
     pub fn username(&self) -> &str {
@@ -55,6 +101,9 @@ impl SshConnectionConfig {
         if self.username().trim().is_empty() {
             return Err(SshError::configuration("ssh username must not be empty"));
         }
+        self.algorithms.validate_runtime().map_err(|error| {
+            SshError::configuration(format!("invalid SSH algorithm allowlist: {error}"))
+        })?;
         Ok(())
     }
 }
@@ -205,6 +254,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algorithms::{SshAlgorithmCategory, SshAlgorithmError};
     use crate::error::SshErrorKind;
 
     #[test]
@@ -220,5 +270,49 @@ mod tests {
             config.validate().unwrap_err().kind,
             SshErrorKind::Configuration
         );
+    }
+
+    #[test]
+    fn new_config_starts_with_the_modern_default_algorithms() {
+        let config = SshConnectionConfig::new(
+            "example.invalid",
+            22,
+            AuthMethod::Agent {
+                username: "alice".to_owned(),
+            },
+        );
+        assert_eq!(config.algorithms, SshAlgorithmPolicy::default());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_algorithm_allowlists_before_connecting() {
+        let mut config = SshConnectionConfig::new(
+            "example.invalid",
+            22,
+            AuthMethod::Agent {
+                username: "alice".to_owned(),
+            },
+        );
+        config.algorithms.kex.clear();
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.kind, SshErrorKind::Configuration);
+        assert!(error.message.contains("invalid SSH algorithm allowlist"));
+        assert!(error.message.contains("KEX"));
+        assert_eq!(
+            config.algorithms.validate_runtime().unwrap_err(),
+            SshAlgorithmError::EmptyList {
+                category: SshAlgorithmCategory::Kex,
+            }
+        );
+
+        config.algorithms = SshAlgorithmPolicy {
+            mac: vec!["not-a-real-mac".to_owned()],
+            ..SshAlgorithmPolicy::default()
+        };
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.kind, SshErrorKind::Configuration);
+        assert!(error.message.contains("MAC"));
+        assert!(error.message.contains("not-a-real-mac"));
     }
 }

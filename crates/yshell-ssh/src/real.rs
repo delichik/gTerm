@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use ssh2::{Channel, KeyboardInteractivePrompt, MethodType, Session};
 
 use crate::{
+    algorithms::{apply_algorithm_preferences, SshAlgorithmCategory, SshAlgorithmPolicy},
     auth::{
         AuthAttempt, AuthAttemptKind, AuthMethods, AuthProblemKind, KeyboardInteractiveChallenge,
         KeyboardInteractivePrompter, KeyboardInteractiveResponse, Prompt, ScriptedPrompter,
@@ -24,8 +25,9 @@ use crate::{
     error::{SshError, SshErrorKind, SshResult},
     forwarding::TunnelConfig,
     host_key::{HostKeyPolicy, KnownHosts},
-    proxy::ProxyConfig,
+    proxy::{connect_via_proxy, ProxyConfig},
     pty::PtySize,
+    signer::{ExternalPublicKey, ExternalSigner, SignerError},
     AuthMethod, PtyConfig,
 };
 
@@ -64,56 +66,34 @@ fn notify_connection_stage(stage: RealConnectionStage) {
     });
 }
 
-/// Prefer modern KEX algorithms so libssh2 does not lead with DH-GEX and fail
-/// with `Session(-5) Unable to exchange encryption keys` against hosts that
-/// reject or mishandle that path (notably OpenSSH >= 10 defaults).
+/// Compatibility wrapper that applies the modern default [`SshAlgorithmPolicy`]
+/// (all five categories, including KEX) to `session` before the handshake.
 ///
-/// On Windows this only helps when libssh2 is built with OpenSSL
-/// (`ssh2` features `vendored-openssl` + `openssl-on-win32`); the WinCNG
-/// backend cannot offer curve25519/ECDH at all.
-///
-/// Unsupported names are ignored by libssh2; if a whole preference string is
-/// unsupported we try a shorter list. Keep `ext-info-c` /
-/// `kex-strict-c-v00@openssh.com` out of these strings — libssh2 1.11.1+
+/// It uses the same strict [`apply_algorithm_preferences`] path as real
+/// connections: no shorter preference list is ever tried and no libssh2 default
+/// is substituted by this function. Keep `ext-info-c` /
+/// `kex-strict-c-v00@openssh.com` out of the allowlist — libssh2 1.11.1+
 /// re-appends them inside `method_pref`.
-/// Applies the preferred KEX method list to a session before the handshake.
 ///
-/// The native terminal path does this to avoid DH-GEX-first handshake failures
-/// (libssh2 "Session(-5)"). The SFTP backend opens its own connection for
-/// transfer jobs, so it needs the same treatment — otherwise every upload /
-/// download / delete job fails on servers that require modern KEX, while
-/// browsing (which reuses the terminal's transport) keeps working.
+/// The original `-> ()` signature is kept for existing callers. On failure the
+/// error is logged and the caller should abort before `handshake`; new code
+/// should call [`apply_algorithm_preferences`] with
+/// `SshConnectionConfig::algorithms` directly and propagate the error.
 pub fn apply_preferred_kex_methods(session: &Session) {
-    const PREFS: &[&str] = &[
-        "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group14-sha256,diffie-hellman-group-exchange-sha256",
-        "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,diffie-hellman-group14-sha256",
-        "curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group14-sha256",
-        "curve25519-sha256,curve25519-sha256@libssh.org",
-    ];
-    for prefs in PREFS {
-        match session.method_pref(MethodType::Kex, prefs) {
-            Ok(()) => {
-                tracing::debug!(
-                    target: "yshell::ssh",
-                    prefs,
-                    "applied preferred SSH KEX method list before handshake"
-                );
-                return;
-            }
-            Err(error) => {
-                tracing::debug!(
-                    target: "yshell::ssh",
-                    prefs,
-                    %error,
-                    "preferred KEX list rejected by libssh2; trying a shorter list"
-                );
-            }
-        }
+    let policy = SshAlgorithmPolicy::default();
+    match apply_algorithm_preferences(session, &policy) {
+        Ok(()) => tracing::debug!(
+            target: "yshell::ssh",
+            "applied the default ordered SSH algorithm allowlists before handshake"
+        ),
+        Err(error) => tracing::error!(
+            target: "yshell::ssh",
+            kind = ?error.kind,
+            error = %error.message,
+            "failed to apply the default SSH algorithm allowlists before handshake; \
+             no shorter fallback list will be applied"
+        ),
     }
-    tracing::warn!(
-        target: "yshell::ssh",
-        "could not set preferred KEX methods; handshake will use libssh2 defaults"
-    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +120,8 @@ pub struct RealConnectionPlan {
     pub tunnels: Vec<TunnelConfig>,
     pub pty: PtyConfig,
     pub connect_timeout: Duration,
+    /// Ordered algorithm allowlists captured from the connection config.
+    pub algorithms: SshAlgorithmPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +267,7 @@ impl RealSshAdapter {
             tunnels: config.tunnels.clone(),
             pty: config.pty.clone(),
             connect_timeout: config.connect_timeout,
+            algorithms: config.algorithms.clone(),
         })
     }
 
@@ -761,7 +744,6 @@ impl SshAdapter for RealSshAdapter {
         session: &mut Self::Session,
         attempt: AuthAttempt,
     ) -> SshResult<()> {
-        ensure_single_attempt_supported(session)?;
         if attempt.username().trim().is_empty() {
             return Err(SshError::configuration("ssh username must not be empty"));
         }
@@ -803,7 +785,6 @@ impl SshAdapter for RealSshAdapter {
         username: &str,
         prompter: &mut dyn KeyboardInteractivePrompter,
     ) -> SshResult<()> {
-        ensure_single_attempt_supported(session)?;
         if username.trim().is_empty() {
             return Err(SshError::configuration("ssh username must not be empty"));
         }
@@ -828,17 +809,6 @@ impl SshAdapter for RealSshAdapter {
             "Single-attempt native authentication completed; the transport was released.",
         );
         Ok(())
-    }
-}
-
-fn ensure_single_attempt_supported(session: &RealConnectionAttempt) -> SshResult<()> {
-    if matches!(session.plan.proxy, ProxyConfig::None) {
-        Ok(())
-    } else {
-        Err(SshError::new(
-            SshErrorKind::Proxy,
-            "single-attempt authentication does not support proxy negotiation yet",
-        ))
     }
 }
 
@@ -964,19 +934,15 @@ impl RealShellSessionPlaceholder {
     }
 
     fn try_start_live_shell(&mut self) -> SshResult<()> {
-        // `TcpConnect` = the socket has not been opened yet (the scaffold no
-        // longer dials), `SshHandshake` = a caller advanced past the dial.
+        // `ProxyNegotiation` / `TcpConnect` = the socket has not been opened
+        // yet (the scaffold no longer dials), `SshHandshake` = a caller
+        // advanced past the dial.
         if !matches!(
             self.attempt.stage,
-            RealConnectionStage::TcpConnect | RealConnectionStage::SshHandshake
+            RealConnectionStage::ProxyNegotiation
+                | RealConnectionStage::TcpConnect
+                | RealConnectionStage::SshHandshake
         ) {
-            return Ok(());
-        }
-        if !matches!(self.attempt.plan.proxy, ProxyConfig::None) {
-            tracing::debug!(
-                target: "yshell::ssh",
-                "live shell handoff is not available while proxy negotiation is still scaffold-only"
-            );
             return Ok(());
         }
         if !self.attempt.plan.tunnels.is_empty() {
@@ -1647,8 +1613,15 @@ impl RealNativeShellSession {
         }
         // 会话始终是非阻塞的（`open_shell` 里 `set_blocking(false)`）。这里不要
         // 临时切到 `set_blocking(true)`：底层 socket 仍是非阻塞，libssh2 在"阻塞
-        // 模式"下排空 incoming 时会直接失败（`Failure while draining incoming flow`），
-        // 表现为交互输入第二个字符就断流。改为 WouldBlock 重试，保持全非阻塞。
+        // 模式"下排空 incoming 时会直接失败（`Failure while draining incoming flow`）。
+        // 也绝不要调用 `channel.flush()`：ssh2 的 `Write::flush` 映射到
+        // libssh2 的 channel flush API（stream 0），它不是刷新发送缓冲，而是**丢弃**
+        // 该通道尚未读取的 stdout 数据，并按 `packet->data_len - 13` 退还接收窗口；
+        // 对小于 13 字节的短包（例如单字符回显）该减法下溢成一个约 4 GiB 的
+        // window-adjust，服务端判为非法窗口更新并关闭连接，客户端随后看到
+        // `transport read ([Session(-43)] transport read)`（写路径里则是
+        // `Failure while draining incoming flow`）。`libssh2_channel_write_ex`
+        // 已经同步送出数据，无需（也不应）flush。
         let mut remaining = bytes;
         let mut retries = 0u32;
         while !remaining.is_empty() {
@@ -1684,35 +1657,8 @@ impl RealNativeShellSession {
                 }
             }
         }
-        // 按键包很小，不 flush 时 libssh2 可能攒在发送缓冲里；配合 Nagle 会把
-        // 交互延迟拉到几十毫秒，体感明显慢于 Xshell。flush 同样按非阻塞重试。
-        retries = 0;
-        loop {
-            match self.channel.flush() {
-                Ok(()) => {
-                    self.last_activity = Instant::now();
-                    return Ok(());
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    retries += 1;
-                    if retries > 500 {
-                        return Err(SshError::new(
-                            SshErrorKind::Io,
-                            "SSH shell flush stalled while waiting for backpressure to clear"
-                                .to_owned(),
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => {
-                    self.mark_closed_after_transport_error();
-                    return Err(SshError::new(
-                        SshErrorKind::Io,
-                        format!("failed to flush bytes into SSH shell: {error}"),
-                    ));
-                }
-            }
-        }
+        self.last_activity = Instant::now();
+        Ok(())
     }
 
     fn resize_pty(&mut self, size: PtySize) -> SshResult<()> {
@@ -1804,15 +1750,89 @@ impl SshTransport {
     /// shell channel, so an SFTP-only tab can connect without allocating a PTY.
     pub fn connect(config: &SshConnectionConfig) -> SshResult<Self> {
         config.validate()?;
-        if !matches!(config.proxy, ProxyConfig::None) {
-            return Err(SshError::new(
-                SshErrorKind::Unsupported,
-                "native SSH transport does not support proxy negotiation yet",
-            ));
-        }
         let plan = RealSshAdapter.plan_connection(config)?;
         let mut attempt = RealConnectionAttempt::prepared(plan);
         let session = connect_authenticated_native_session(&mut attempt)?;
+        session.set_timeout(session_timeout_ms(config.connect_timeout));
+        Ok(Self {
+            session,
+            connect_timeout: config.connect_timeout,
+            closed: Arc::new(AtomicBool::new(false)),
+            shell_attached: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Like [`Self::connect`], but a configured keyboard-interactive method is
+    /// answered live through `prompter` (one `respond` call per server
+    /// challenge round) instead of the single-secret prompter.
+    ///
+    /// This is the connect primitive behind per-round interactive
+    /// keyboard-interactive prompts: the server's `SSH_MSG_USERAUTH_INFO_REQUEST`
+    /// rounds arrive sequentially on the connecting thread, each `respond` call
+    /// may block until the user submits that round, and cancelling aborts the
+    /// authentication flow. Other authentication methods behave exactly like
+    /// [`Self::connect`] (the prompter is only consulted for
+    /// `AuthMethod::KeyboardInteractive`).
+    pub fn connect_with_interactive_keyboard(
+        config: &SshConnectionConfig,
+        prompter: &mut dyn KeyboardInteractivePrompter,
+    ) -> SshResult<Self> {
+        config.validate()?;
+        let plan = RealSshAdapter.plan_connection(config)?;
+        let mut attempt = RealConnectionAttempt::prepared(plan);
+        let session = connect_authenticated_native_session_with_prompter(&mut attempt, prompter)?;
+        session.set_timeout(session_timeout_ms(config.connect_timeout));
+        Ok(Self {
+            session,
+            connect_timeout: config.connect_timeout,
+            closed: Arc::new(AtomicBool::new(false)),
+            shell_attached: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Like [`Self::connect`], but authenticates with a public key whose
+    /// private half is held by an external signer (for example a plugin).
+    ///
+    /// `config.auth` supplies only the username; the real authentication is
+    /// the SSH `publickey` method with `public_key`. TCP connect, the SSH
+    /// handshake and the configured host-key verification all complete before
+    /// the signer is asked for a signature. `public_key.algorithm` must be
+    /// `ssh-ed25519`.
+    ///
+    /// The signer receives the raw SSH challenge and returns the bare
+    /// signature (no SSH string wrapper). Signer cancellation and signer
+    /// failures surface as `SshErrorKind::Configuration` errors, never as
+    /// `AuthProblemKind::InvalidCredentials`.
+    pub fn connect_with_external_signer(
+        config: &SshConnectionConfig,
+        public_key: &ExternalPublicKey,
+        signer: &mut dyn ExternalSigner,
+    ) -> SshResult<Self> {
+        Self::connect_with_external_signer_cancellable(config, public_key, signer, &|| false)
+    }
+
+    /// Like [`Self::connect_with_external_signer`], with a cancellation probe
+    /// consulted before each signature request. Once it returns `true` the
+    /// signer is not called and the connection fails with the same
+    /// non-credential error as [`SignerError::Cancelled`].
+    pub fn connect_with_external_signer_cancellable(
+        config: &SshConnectionConfig,
+        public_key: &ExternalPublicKey,
+        signer: &mut dyn ExternalSigner,
+        cancel: &dyn Fn() -> bool,
+    ) -> SshResult<Self> {
+        config.validate()?;
+        public_key.validate().map_err(|error| {
+            SshError::configuration(format!("invalid external SSH public key: {error}"))
+        })?;
+        let plan = RealSshAdapter.plan_connection(config)?;
+        let mut attempt = RealConnectionAttempt::prepared(plan);
+        let session = connect_authenticated_native_session_with_external_signer(
+            &mut attempt,
+            public_key,
+            signer,
+            cancel,
+        )?;
         session.set_timeout(session_timeout_ms(config.connect_timeout));
         Ok(Self {
             session,
@@ -1835,6 +1855,14 @@ impl SshTransport {
     #[must_use]
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// A cloned handle to the same live SSH session (`ssh2::Session` is
+    /// `Clone + Send + Sync` and internally synchronized). Used by the real
+    /// tunnel engine, which runs over the same connection as the shell.
+    #[must_use]
+    pub fn session_handle(&self) -> Session {
+        self.session.clone()
     }
 
     #[must_use]
@@ -2140,34 +2168,15 @@ impl ShellSession for SshTransportShellSession {
                 }
             }
         }
-        retries = 0;
-        loop {
-            match self.channel.flush() {
-                Ok(()) => {
-                    self.last_activity = Instant::now();
-                    return Ok(());
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    retries += 1;
-                    if retries > 500 {
-                        return Err(SshError::new(
-                            SshErrorKind::Io,
-                            "SSH shell flush stalled while waiting for backpressure to clear"
-                                .to_owned(),
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => {
-                    self.closed = true;
-                    self.transport.mark_closed();
-                    return Err(SshError::new(
-                        SshErrorKind::Io,
-                        format!("failed to flush bytes into SSH shell: {error}"),
-                    ));
-                }
-            }
-        }
+        // Do NOT call `channel.flush()` here: see the note in
+        // `RealNativeShellSession::write_input`. ssh2 maps `Write::flush` to
+        // libssh2's channel flush API, which discards unread stdout and emits a
+        // corrupt ~4 GiB receive-window refund for short echo packets, making
+        // the server drop the connection (`transport read [Session(-43)]`).
+        // `channel.write` already transmits synchronously; WouldBlock is
+        // retried above while staying non-blocking.
+        self.last_activity = Instant::now();
+        Ok(())
     }
 
     fn resize_pty(&mut self, size: PtySize) -> SshResult<()> {
@@ -2212,6 +2221,112 @@ fn connect_authenticated_native_session(attempt: &mut RealConnectionAttempt) -> 
     Ok(session)
 }
 
+fn connect_authenticated_native_session_with_prompter(
+    attempt: &mut RealConnectionAttempt,
+    prompter: &mut dyn KeyboardInteractivePrompter,
+) -> SshResult<Session> {
+    let session = establish_native_session(attempt)?;
+    authenticate_native_session_with_prompter(&session, attempt, prompter)?;
+    Ok(session)
+}
+
+fn connect_authenticated_native_session_with_external_signer(
+    attempt: &mut RealConnectionAttempt,
+    public_key: &ExternalPublicKey,
+    signer: &mut dyn ExternalSigner,
+    cancel: &dyn Fn() -> bool,
+) -> SshResult<Session> {
+    // Handshake + host-key verification happen here, before any signing.
+    let session = establish_native_session(attempt)?;
+    authenticate_native_session_with_external_signer(
+        &session, attempt, public_key, signer, cancel,
+    )?;
+    Ok(session)
+}
+
+fn authenticate_native_session_with_external_signer(
+    session: &Session,
+    attempt: &mut RealConnectionAttempt,
+    public_key: &ExternalPublicKey,
+    signer: &mut dyn ExternalSigner,
+    cancel: &dyn Fn() -> bool,
+) -> SshResult<()> {
+    let username = attempt.plan.username.clone();
+    let action = RealTransportAction::Authenticate {
+        username: username.clone(),
+        strategy: attempt.plan.auth_strategy.clone(),
+    };
+    let (return_code, signer_error) = crate::signer::userauth_publickey_with_external_signer(
+        session, &username, public_key, signer, cancel,
+    );
+    let outcome = if return_code == 0 {
+        Ok(())
+    } else {
+        Err(ssh2::Error::from_errno(ssh2::ErrorCode::Session(
+            return_code,
+        )))
+    };
+    if let Some(signer_error) = signer_error.as_ref() {
+        if !session.authenticated() {
+            let message = external_signer_failure_message(&username, signer_error);
+            return Err(external_signer_auth_error(attempt, message));
+        }
+    }
+    // No signer failure: the server or transport rejected the request. Use the
+    // normal libssh2 classification for that case (a key the server refuses is
+    // still a credential rejection, not a signer failure).
+    finish_native_auth_call(
+        session,
+        attempt,
+        action,
+        AuthAttemptKind::PublicKey,
+        NativeAuthCall {
+            outcome,
+            cancelled: false,
+            prompt_log: None,
+        },
+        format!(
+            "external signer public-key authentication succeeded as `{username}` using `{}`",
+            public_key.algorithm
+        ),
+    )
+}
+
+/// Human readable message for a failure produced by the external signer itself.
+fn external_signer_failure_message(username: &str, error: &SignerError) -> String {
+    match error {
+        SignerError::Cancelled => format!(
+            "external signer cancelled SSH public-key authentication as `{username}`"
+        ),
+        SignerError::UnsupportedAlgorithm(algorithm) => format!(
+            "external signer failed: SSH public key algorithm `{algorithm}` is not supported for `{username}`"
+        ),
+        SignerError::Failed(detail) => format!(
+            "external signer failed while signing the SSH authentication challenge for `{username}`: {detail}"
+        ),
+    }
+}
+
+/// Records a signer-side failure without classifying it as invalid credentials.
+fn external_signer_auth_error(attempt: &mut RealConnectionAttempt, message: String) -> SshError {
+    tracing::warn!(
+        target: "yshell::ssh",
+        username = %attempt.plan.username,
+        error = %message,
+        elapsed_ms = attempt.started_at.elapsed().as_millis(),
+        "external signer SSH authentication failed"
+    );
+    let action = RealTransportAction::Authenticate {
+        username: attempt.plan.username.clone(),
+        strategy: attempt.plan.auth_strategy.clone(),
+    };
+    attempt.record_action(action, RealTransportActionOutcome::Failed, message.clone());
+    attempt.mark_failed(message.clone());
+    SshError::configuration(message)
+        .with_connection_stage(RealConnectionStage::Authentication.label())
+        .with_auth_methods(attempt.auth_methods)
+}
+
 /// Logs the negotiated transport parameters once the handshake succeeded.
 ///
 /// This is the line to look at when a server "should work" but does not: the
@@ -2242,6 +2357,32 @@ fn log_native_negotiation(
     );
 }
 
+/// Formats the configured allowlists for handshake diagnostics.
+fn describe_configured_algorithm_allowlists(policy: &SshAlgorithmPolicy) -> String {
+    SshAlgorithmCategory::ALL
+        .iter()
+        .map(|category| {
+            format!(
+                "{}={}",
+                category.label(),
+                policy.preference_string(*category)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Whether a libssh2 handshake error is an algorithm negotiation/exchange
+/// failure: -5 `LIBSSH2_ERROR_KEX_FAILURE`, -8
+/// `LIBSSH2_ERROR_KEY_EXCHANGE_FAILURE`, -33 `LIBSSH2_ERROR_METHOD_NOT_SUPPORTED`.
+///
+/// libssh2 does not expose the server's KEXINIT offer lists on failure, so this
+/// only classifies the client-side error code; it never claims to know which
+/// algorithms the server offered.
+fn is_algorithm_negotiation_error(error: &ssh2::Error) -> bool {
+    matches!(error.code(), ssh2::ErrorCode::Session(-5 | -8 | -33))
+}
+
 /// TCP connect + SSH handshake + host key verification + auth-method discovery.
 fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Session> {
     // Compatibility context first: which server, which auth method, which host
@@ -2258,14 +2399,50 @@ fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Se
         connect_timeout_s = attempt.plan.connect_timeout.as_secs(),
         "ssh connection attempt starting"
     );
-    attempt.advance_to(
-        RealConnectionStage::TcpConnect,
-        "Opening a TCP socket for the SSH session.",
-    );
-    let stream = connect_native_stream(&attempt.plan).map_err(|error| {
-        attempt.mark_failed(error.message.clone());
-        error.with_connection_stage(RealConnectionStage::TcpConnect.label())
-    })?;
+    let stream = if matches!(attempt.plan.proxy, ProxyConfig::None) {
+        attempt.advance_to(
+            RealConnectionStage::TcpConnect,
+            "Opening a TCP socket for the SSH session.",
+        );
+        connect_native_stream(&attempt.plan).map_err(|error| {
+            attempt.mark_failed(error.message.clone());
+            error.with_connection_stage(RealConnectionStage::TcpConnect.label())
+        })?
+    } else {
+        let protocol = attempt.plan.proxy.label();
+        let proxy_address = attempt
+            .plan
+            .proxy
+            .address()
+            .unwrap_or("<missing-proxy-address>")
+            .to_owned();
+        attempt.advance_to(
+            RealConnectionStage::ProxyNegotiation,
+            format!("Connecting through `{protocol}` proxy `{proxy_address}`."),
+        );
+        let stream = connect_via_proxy(
+            &attempt.plan.proxy,
+            &attempt.plan.host,
+            attempt.plan.port,
+            attempt.plan.connect_timeout,
+        )
+        .map_err(|error| {
+            attempt.mark_failed(error.message.clone());
+            error.with_connection_stage(RealConnectionStage::ProxyNegotiation.label())
+        })?;
+        attempt.record_action(
+            RealTransportAction::NegotiateProxy {
+                protocol,
+                address: proxy_address.clone(),
+            },
+            RealTransportActionOutcome::Completed,
+            format!(
+                "Established `{protocol}` proxy tunnel via `{proxy_address}` to `{}:{}`.",
+                attempt.plan.host, attempt.plan.port
+            ),
+        );
+        stream
+    };
     // Peek the server's version line before libssh2 swallows it: "which server
     // rejected us" is the first thing a compatibility report needs.
     let server_version = peek_server_version(&stream);
@@ -2296,8 +2473,27 @@ fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Se
     })?;
     session.set_tcp_stream(stream);
     session.set_timeout(session_timeout_ms(attempt.plan.connect_timeout));
-    // Prefer modern KEX before handshake to avoid DH-GEX-first Session(-5) failures.
-    apply_preferred_kex_methods(&session);
+    // Apply the per-connection allowlists strictly before any handshake bytes
+    // are exchanged. Failure must abort the connection; never retry a shorter
+    // list or fall back to libssh2's own defaults.
+    if let Err(error) = apply_algorithm_preferences(&session, &attempt.plan.algorithms) {
+        tracing::warn!(
+            target: "yshell::ssh",
+            server = %format!("{}:{}", attempt.plan.host, attempt.plan.port),
+            kind = ?error.kind,
+            error = %error.message,
+            "refusing to start SSH handshake because the configured algorithm allowlist could not be applied"
+        );
+        return Err(native_stage_error(
+            attempt,
+            RealConnectionStage::SshHandshake,
+            error.kind,
+            format!(
+                "failed to apply the configured SSH algorithm allowlist before handshake: {}",
+                error.message
+            ),
+        ));
+    }
     if let Err(error) = session.handshake() {
         let auth_banner = session.banner().unwrap_or("");
         // Record what the server said and what we support: an algorithm
@@ -2311,12 +2507,29 @@ fn establish_native_session(attempt: &mut RealConnectionAttempt) -> SshResult<Se
             error = %error,
             client_kex = ?session.supported_algs(MethodType::Kex).ok(),
             client_host_key = ?session.supported_algs(MethodType::HostKey).ok(),
+            configured_kex = %attempt.plan.algorithms.preference_string(SshAlgorithmCategory::Kex),
+            configured_host_key = %attempt.plan.algorithms.preference_string(SshAlgorithmCategory::HostKey),
+            configured_cipher = %attempt.plan.algorithms.preference_string(SshAlgorithmCategory::Cipher),
+            configured_mac = %attempt.plan.algorithms.preference_string(SshAlgorithmCategory::Mac),
+            configured_compression = %attempt.plan.algorithms.preference_string(SshAlgorithmCategory::Compression),
             elapsed_ms = attempt.started_at.elapsed().as_millis(),
             "ssh handshake failed"
         );
         let message = match server_version.as_deref() {
             Some(version) => format!("SSH handshake failed: {error} (server: {version})"),
             None => format!("SSH handshake failed: {error}"),
+        };
+        let configured_allowlists =
+            describe_configured_algorithm_allowlists(&attempt.plan.algorithms);
+        // We can classify the client-side libssh2 error code, but libssh2 does
+        // not expose the server's offer lists on failure: never pretend we
+        // know which side lacked a match. No fallback algorithms are tried.
+        let message = if is_algorithm_negotiation_error(&error) {
+            format!(
+                "{message}. SSH algorithm negotiation failed with the configured allowlist ({configured_allowlists}); no fallback algorithms were attempted"
+            )
+        } else {
+            format!("{message}. Configured SSH algorithm allowlist: {configured_allowlists}")
         };
         return Err(native_stage_error(
             attempt,
@@ -2542,7 +2755,11 @@ fn verify_native_host_key(session: &Session, attempt: &mut RealConnectionAttempt
         server = %server,
         algorithm = %presented.algorithm,
         fingerprint = %presented.fingerprint,
-        known = attempt.plan.known_hosts.get(&attempt.plan.host, attempt.plan.port).is_some(),
+        known = attempt
+            .plan
+            .known_hosts
+            .get(&attempt.plan.host, attempt.plan.port, &presented.algorithm)
+            .is_some(),
         policy = attempt.plan.host_key_policy.label(),
         elapsed_ms = attempt.started_at.elapsed().as_millis(),
         "ssh host key presented"
@@ -2622,7 +2839,7 @@ fn native_host_key_problem(
     port: u16,
     presented: &crate::host_key::HostKeyFingerprint,
 ) -> Option<crate::error::HostKeyProblem> {
-    match known_hosts.get(host, port) {
+    match known_hosts.get(host, port, &presented.algorithm) {
         Some(expected) if expected.matches(presented) => None,
         Some(expected) => Some(crate::error::HostKeyProblem::Changed {
             host: host.to_owned(),
@@ -2665,6 +2882,40 @@ fn authenticate_native_session(
         kind,
         call,
         detail,
+    )
+}
+
+/// Configured auth, except that `keyboard-interactive` is driven by the live
+/// per-round `prompter` instead of [`SingleSecretPrompter`].
+fn authenticate_native_session_with_prompter(
+    session: &Session,
+    attempt: &mut RealConnectionAttempt,
+    prompter: &mut dyn KeyboardInteractivePrompter,
+) -> SshResult<()> {
+    let AuthMethod::KeyboardInteractive { username, .. } = &attempt.plan.auth else {
+        return authenticate_native_session(session, attempt);
+    };
+    let username = username.clone();
+    // Interactive rounds are typed by a human, so a gap between two server
+    // challenges can exceed the connect timeout. libssh2's socket timeout
+    // would otherwise elapse while the prompter waits for the user (observed:
+    // a >30 s pause before submitting round 2 made a server-accepted
+    // keyboard-interactive auth return OtherMethodRequired). Disable the
+    // timeout for the interactive auth call; the caller restores
+    // `config.connect_timeout` once the transport is authenticated, and the
+    // Host's connect-job watchdog / cancel path still bounds the attempt.
+    session.set_timeout(0);
+    let call = native_keyboard_interactive_call(session, &username, prompter);
+    finish_native_auth_call(
+        session,
+        attempt,
+        RealTransportAction::Authenticate {
+            username: username.clone(),
+            strategy: RealAuthStrategy::KeyboardInteractive,
+        },
+        AuthAttemptKind::KeyboardInteractive,
+        call,
+        format!("native keyboard-interactive authentication succeeded as `{username}`"),
     )
 }
 
@@ -2740,6 +2991,7 @@ fn native_stage_error(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
     use std::time::Duration;
@@ -2747,16 +2999,49 @@ mod tests {
     use crate::{
         AuthAttempt, AuthMethod, AuthMethods, AuthProblemKind, ForwardingKind,
         KeyboardInteractiveChallenge, Prompt, ProxyConfig, ShellClient, ShellSession, SshAdapter,
-        SshClient, SshConnectionConfig, SshErrorKind, TunnelConfig,
+        SshClient, SshConnectionConfig, SshErrorKind, SshTransport, TunnelConfig,
     };
 
     use super::{
         classify_native_auth_problem, describe_challenges, describe_channel_read_failure,
-        drain_read_stream_raw, native_host_key_problem, native_stage_error, session_timeout_ms,
-        should_send_keepalive, ssh2_error_code, strategy_from_attempt, RealAuthStrategy,
-        RealConnectionAttempt, RealConnectionStage, RealSshAdapter, RealTransportActionOutcome,
-        MAX_DRAIN_BYTES_PER_POLL, NATIVE_SSH_DISCONNECT_TIMEOUT,
+        describe_configured_algorithm_allowlists, drain_read_stream_raw,
+        is_algorithm_negotiation_error, native_host_key_problem, native_stage_error,
+        session_timeout_ms, should_send_keepalive, ssh2_error_code, strategy_from_attempt,
+        RealAuthStrategy, RealConnectionAttempt, RealConnectionStage, RealSshAdapter,
+        RealTransportActionOutcome, MAX_DRAIN_BYTES_PER_POLL, NATIVE_SSH_DISCONNECT_TIMEOUT,
     };
+
+    #[test]
+    fn handshake_diagnostics_name_the_configured_allowlists() {
+        let policy = crate::algorithms::SshAlgorithmPolicy::default();
+        let described = describe_configured_algorithm_allowlists(&policy);
+        for category in crate::algorithms::SshAlgorithmCategory::ALL {
+            assert!(described.contains(&format!(
+                "{}={}",
+                category.label(),
+                policy.preference_string(category)
+            )));
+        }
+        assert!(described.contains("KEX=curve25519-sha256"));
+        assert!(described.contains("Compression=none"));
+
+        assert!(is_algorithm_negotiation_error(&ssh2::Error::new(
+            ssh2::ErrorCode::Session(-5),
+            "kex failure"
+        )));
+        assert!(is_algorithm_negotiation_error(&ssh2::Error::new(
+            ssh2::ErrorCode::Session(-8),
+            "key exchange failure"
+        )));
+        assert!(is_algorithm_negotiation_error(&ssh2::Error::new(
+            ssh2::ErrorCode::Session(-33),
+            "method not supported"
+        )));
+        assert!(!is_algorithm_negotiation_error(&ssh2::Error::new(
+            ssh2::ErrorCode::Session(-9),
+            "timeout"
+        )));
+    }
 
     #[test]
     fn real_backend_open_shell_reports_handshake_failure_for_non_ssh_listener() {
@@ -2916,6 +3201,36 @@ mod tests {
     }
 
     #[test]
+    fn known_host_key_problem_treats_another_algorithm_as_unknown_not_changed() {
+        let ed25519 = crate::host_key::HostKeyFingerprint {
+            algorithm: "ssh-ed25519".to_owned(),
+            fingerprint: "SHA256:ed25519".to_owned(),
+        };
+        let ecdsa = crate::host_key::HostKeyFingerprint {
+            algorithm: "ecdsa-sha2-nistp256".to_owned(),
+            fingerprint: "SHA256:ecdsa".to_owned(),
+        };
+        let mut known_hosts = crate::host_key::KnownHosts::new();
+        known_hosts.pin("switch.example.test", 22, ed25519);
+
+        assert_eq!(
+            native_host_key_problem(&known_hosts, "switch.example.test", 22, &ecdsa),
+            Some(crate::error::HostKeyProblem::Unknown {
+                host: "switch.example.test".to_owned(),
+                port: 22,
+                presented: ecdsa,
+            })
+        );
+        assert_eq!(
+            known_hosts.get("switch.example.test", 22, "ssh-ed25519"),
+            Some(&crate::host_key::HostKeyFingerprint {
+                algorithm: "ssh-ed25519".to_owned(),
+                fingerprint: "SHA256:ed25519".to_owned(),
+            })
+        );
+    }
+
+    #[test]
     fn real_adapter_can_build_connection_plan_before_transport_exists() {
         let adapter = RealSshAdapter;
         let config = SshConnectionConfig::new(
@@ -2984,6 +3299,29 @@ mod tests {
 
     #[test]
     fn real_backend_uses_proxy_negotiation_stage_when_proxy_is_configured() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind socks5 stub");
+        let proxy_address = listener.local_addr().expect("proxy addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept proxy client");
+            let mut hdr = [0u8; 2];
+            socket.read_exact(&mut hdr).expect("greeting hdr");
+            let mut methods = vec![0u8; usize::from(hdr[1])];
+            socket.read_exact(&mut methods).expect("methods");
+            socket.write_all(&[0x05, 0x00]).expect("method reply");
+            let mut req_hdr = [0u8; 4];
+            socket.read_exact(&mut req_hdr).expect("connect hdr");
+            assert_eq!(req_hdr, [0x05, 0x01, 0x00, 0x03]);
+            let mut dlen = [0u8; 1];
+            socket.read_exact(&mut dlen).expect("dlen");
+            let mut domain = vec![0u8; usize::from(dlen[0]) + 2];
+            socket.read_exact(&mut domain).expect("domain+port");
+            // Report tunnel open, then close immediately so libssh2 fails at
+            // the SSH handshake stage (proving proxy negotiation succeeded).
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 22])
+                .expect("connect reply");
+        });
+
         let client = ShellClient::with_real_backend();
         let mut config = SshConnectionConfig::new(
             "example.test",
@@ -2993,26 +3331,18 @@ mod tests {
             },
         );
         config.proxy = ProxyConfig::Socks5 {
-            address: "127.0.0.1:1080".to_owned(),
+            address: proxy_address,
             username: None,
             password: None,
             resolve_dns_by_proxy: true,
         };
 
-        let mut shell = client.open_shell(&config).expect("real shell scaffold");
-        assert_eq!(shell.attempt.stage, RealConnectionStage::ProxyNegotiation);
-        // D1：连接计划/阶段推进只进 tracing 日志，不再经 poll_output 进入终端。
-        assert!(shell.poll_output().expect("prepared output").is_empty());
-        assert!(shell.poll_output().expect("plan output").is_empty());
-        assert_eq!(
-            shell
-                .attempt
-                .latest_action_record()
-                .expect("action record")
-                .action
-                .summary(),
-            "proxy:socks5@127.0.0.1:1080"
-        );
+        let error = client
+            .open_shell(&config)
+            .expect_err("stub closes right after proxy tunnel opens");
+        assert_eq!(error.kind, SshErrorKind::Handshake);
+        assert_eq!(error.connection_stage, Some("ssh-handshake"));
+        server.join().expect("socks5 stub");
     }
 
     #[test]
@@ -3208,6 +3538,8 @@ mod tests {
                 listen_port: 15432,
                 target_host: "db.internal".to_owned(),
                 target_port: 5432,
+                socks5_auth: None,
+                auto_start: false,
             },
             TunnelConfig {
                 id: "dynamic-socks".to_owned(),
@@ -3216,6 +3548,8 @@ mod tests {
                 listen_port: 19050,
                 target_host: String::new(),
                 target_port: 0,
+                socks5_auth: None,
+                auto_start: false,
             },
         ];
 
@@ -3472,11 +3806,22 @@ mod tests {
     }
 
     #[test]
-    fn single_attempt_authentication_rejects_proxy_plans_before_transport() {
+    fn single_attempt_authentication_connects_through_configured_proxy() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind rejecting proxy");
+        let proxy_address = listener.local_addr().expect("proxy addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut hdr = [0u8; 2];
+            socket.read_exact(&mut hdr).expect("greeting hdr");
+            let mut methods = vec![0u8; usize::from(hdr[1])];
+            socket.read_exact(&mut methods).expect("methods");
+            socket.write_all(&[0x05, 0xff]).expect("reject methods");
+        });
+
         let adapter = RealSshAdapter;
         let mut config = localhost_agent_config(22);
         config.proxy = ProxyConfig::Socks5 {
-            address: "127.0.0.1:1080".to_owned(),
+            address: proxy_address,
             username: None,
             password: None,
             resolve_dns_by_proxy: true,
@@ -3491,9 +3836,40 @@ mod tests {
                     username: "alice".to_owned(),
                 },
             )
-            .expect_err("proxy negotiation is not wired for single-attempt auth");
+            .expect_err("proxy rejected auth methods");
 
         assert_eq!(error.kind, SshErrorKind::Proxy);
+        assert_eq!(error.connection_stage, Some("proxy-negotiation"));
+        assert_eq!(attempt.stage, RealConnectionStage::Failed);
+        server.join().expect("proxy server");
+    }
+
+    #[test]
+    fn ssh_transport_connect_negotiates_through_http_connect_proxy() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind http proxy");
+        let proxy_address = listener.local_addr().expect("proxy addr").to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 512];
+            let read = socket.read(&mut buf).expect("read CONNECT");
+            let request = String::from_utf8_lossy(&buf[..read]);
+            assert!(request.starts_with("CONNECT 127.0.0.1:22 HTTP/1.1\r\n"));
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .expect("write 200");
+        });
+
+        let mut config = localhost_agent_config(22);
+        config.proxy = ProxyConfig::HttpConnect {
+            address: proxy_address,
+            username: None,
+            password: None,
+        };
+        let error = SshTransport::connect(&config)
+            .expect_err("stub closes right after HTTP 200 so handshake fails");
+        assert_eq!(error.kind, SshErrorKind::Handshake);
+        assert_eq!(error.connection_stage, Some("ssh-handshake"));
+        server.join().expect("http proxy");
     }
 
     #[test]
@@ -3731,5 +4107,40 @@ mod tests {
             queue.pop_front().as_deref(),
             Some(b"fatal message\n".as_slice())
         );
+    }
+
+    /// Regression (Stage E / P2 -43): `write_input` must never call
+    /// `channel.flush()` on an interactive shell channel.
+    ///
+    /// ssh2's `Write::flush` maps to `libssh2_channel_flush_ex(stream 0)`,
+    /// which is not a send-buffer flush: it discards unread stdout packets
+    /// and refunds the receive window with `packet->data_len - 13`. For short
+    /// echo packets (< 13 bytes) that subtracts below zero, wraps to a ~4 GiB
+    /// window adjustment, and the peer closes the connection with an invalid
+    /// window update -- surfacing as `transport read ([Session(-43)])` or
+    /// `Failure while draining incoming flow` during rapid per-key typing.
+    ///
+    /// Both shell implementations are guarded: `RealNativeShellSession`
+    /// (in-process) and `SshTransportShellSession` (SessionWorker). The
+    /// production half of this source file (everything before `mod tests`)
+    /// must not reference `self.channel.flush()` or `libssh2_channel_flush_ex`.
+    #[test]
+    fn shell_write_input_never_flushes_the_received_stream() {
+        let source = include_str!("real.rs");
+        let production = source
+            .split_once("#[cfg(test)]")
+            .map_or(source, |(production, _)| production);
+        assert!(
+            !production.contains("self.channel.flush()"),
+            "channel.flush() discards received stdout and corrupts the receive window"
+        );
+        assert!(
+            !production.contains("libssh2_channel_flush"),
+            "libssh2_channel_flush_ex is not a send-buffer flush; never call it on the shell channel"
+        );
+        // Sanity: the guard really is looking at production code, which must
+        // contain both write_input implementations.
+        assert!(production.contains("impl ShellSession for RealShellSessionPlaceholder"));
+        assert!(production.contains("impl ShellSession for SshTransportShellSession"));
     }
 }

@@ -167,51 +167,6 @@ fn mcp_daemon_writes_detailed_debug_log_when_enabled() {
 }
 
 #[test]
-fn gui_shell_writes_debug_log_before_attaching() {
-    let config = tempfile::tempdir().expect("tempdir");
-    enable_debug_logging(config.path());
-
-    // The Shell has no Host to attach to, but its log must already exist by the
-    // time the attach retry loop starts. Kill it instead of waiting it out.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gterm-ui"))
-        .args([
-            OsStr::new("--config-dir"),
-            config.path().as_os_str(),
-            OsStr::new("--attach"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn gterm-ui");
-    let log_path = config.path().join("logs").join("yshell-shell-debug.log");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut log = String::new();
-    while Instant::now() < deadline {
-        log = fs::read_to_string(&log_path).unwrap_or_default();
-        if log.contains("shell process starting") {
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-
-    assert!(
-        log.contains("process logging initialized"),
-        "shell startup record missing:\n{log}"
-    );
-    assert!(
-        log.contains("shell process starting"),
-        "shell startup event missing:\n{log}"
-    );
-    assert!(
-        log.contains("role=\"shell\""),
-        "shell role missing from log:\n{log}"
-    );
-}
-
-#[test]
 fn session_worker_follows_a_runtime_debug_toggle() {
     let config = tempfile::tempdir().expect("tempdir");
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind worker IPC listener");

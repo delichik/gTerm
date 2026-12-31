@@ -1,0 +1,18 @@
+[package]
+name = "gterm-plugin-example-session"
+version = "0.1.0"
+description = "Runnable yshell plugin example: a session.provider demo built on yshell-plugin-sdk"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "gterm-plugin-example-session"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+yshell-plugin-sdk = { path = "../../crates/yshell-plugin-sdk" }

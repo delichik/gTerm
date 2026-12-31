@@ -6,7 +6,9 @@
 //! * Terminal → SFTP: close the shell channel (the remote shell process ends),
 //!   keep TCP + SSH auth, open the SFTP subsystem on the same transport.
 //! * SFTP → Terminal: drop the SFTP channel, open a fresh shell/PTY channel on
-//!   the same transport. The terminal screen is intentionally new.
+//!   the same transport. The terminal screen is intentionally new, unless this
+//!   runtime carried over the tab's previous terminal screen from an abandoned
+//!   Terminal tab (then that screen is kept).
 
 use crate::error::{AppError, AppResult};
 use crate::runtime::tabs::TabKind;
@@ -15,16 +17,13 @@ use crate::session_runtime::SessionViewMode;
 use super::*;
 
 impl AppRuntime {
-    /// Terminal content/tab menu: convert the focused tab to SFTP.
+    /// Terminal context menu "Transfer Files" / Session > File Transfer / `Ctrl+Shift+S`:
+    /// D40 toggles the SFTP Dock panel (default `BottomLeft`) instead of replacing the terminal tab.
     pub fn switch_active_tab_to_sftp(&mut self) -> AppResult<AppProjection> {
-        let tab_id = self
-            .active_tab_id
-            .clone()
-            .ok_or_else(|| AppError::new("no active tab to convert"))?;
-        self.switch_tab_to_sftp(&tab_id)
+        self.toggle_sftp_panel()
     }
 
-    /// SFTP content/tab menu: convert the focused tab to Terminal.
+    /// Legacy SFTP-to-Terminal conversion (D40 removes SFTP tabs; kept for compatibility).
     pub fn switch_active_tab_to_terminal(&mut self) -> AppResult<AppProjection> {
         let tab_id = self
             .active_tab_id
@@ -47,9 +46,13 @@ impl AppRuntime {
         if !self.session_has_active_connection(session_key) {
             return false;
         }
-        self.sessions
-            .get(session_key)
-            .is_some_and(|runtime| !runtime.is_local() && runtime.transport.is_some())
+        self.sessions.get(session_key).is_some_and(|runtime| {
+            !runtime.is_local()
+                && !matches!(
+                    &runtime.source,
+                    crate::session_runtime::SessionSource::Provider { .. }
+                )
+        })
     }
 
     /// Whether a tab can switch to Terminal right now.
@@ -82,6 +85,16 @@ impl AppRuntime {
         if !self.session_has_active_connection(&session_key) {
             return Err(AppError::new(
                 "connect the terminal before switching to SFTP",
+            ));
+        }
+        if self.sessions.get(&session_key).is_some_and(|runtime| {
+            matches!(
+                &runtime.source,
+                crate::session_runtime::SessionSource::Provider { .. }
+            )
+        }) {
+            return Err(AppError::new(
+                "SFTP is not available for plugin-provided sessions",
             ));
         }
         // Production requires the shared transport: reconnecting instead would
@@ -161,7 +174,11 @@ impl AppRuntime {
                 .get_mut(&session_key)
                 .ok_or_else(|| AppError::new("active runtime session is missing"))?;
             runtime.set_view_mode(SessionViewMode::Terminal);
-            runtime.clear_visible_terminal();
+            // 正常 SFTP 标签切回终端沿用清屏语义；只有从旧 Terminal 标签承接了
+            // 屏幕的 runtime 第一次切回终端时保留那块旧屏幕。
+            if !runtime.take_carried_terminal_screen() {
+                runtime.clear_visible_terminal();
+            }
             self.tabs[index].kind = TabKind::Terminal {
                 session_id: session_key.clone(),
             };
@@ -212,7 +229,11 @@ impl AppRuntime {
                 .get_mut(&session_key)
                 .ok_or_else(|| AppError::new("active runtime session is missing"))?;
             runtime.set_view_mode(SessionViewMode::Terminal);
-            runtime.clear_visible_terminal();
+            // 正常 SFTP 标签切回终端沿用清屏语义；只有从旧 Terminal 标签承接了
+            // 屏幕的 runtime 第一次切回终端时保留那块旧屏幕。
+            if !runtime.take_carried_terminal_screen() {
+                runtime.clear_visible_terminal();
+            }
             runtime.attach_shell_session(shell);
             let _ = runtime
                 .resize_shell_pty(viewport.columns, viewport.rows)

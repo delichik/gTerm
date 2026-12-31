@@ -238,6 +238,8 @@ fn projection_state_flags_track_session_and_selection() {
     assert!(!welcome.has_saved_selection);
     assert!(!welcome.sftp_available);
     assert!(!welcome.terminal_has_selection);
+    assert_eq!(welcome.terminal_selection_characters, 0);
+    assert_eq!(welcome.terminal_selection_lines, 0);
 
     // 快速连接坎：有活动会话且已连接，但还没有选区/保存选中项。
     let connected = runtime
@@ -248,13 +250,23 @@ fn projection_state_flags_track_session_and_selection() {
     assert!(!connected.has_saved_selection);
     assert!(!connected.terminal_has_selection);
     assert!(connected.sftp_available);
+    assert_eq!(connected.terminal_selection_characters, 0);
+    assert_eq!(connected.terminal_selection_lines, 0);
 
     // 终端全选 → Copy 蝜坕项的选区开关跟隝。
+    let _ = runtime
+        .send_active_terminal_input("hello\n")
+        .expect("feed output");
     let selected = runtime
         .select_all_active_terminal()
         .expect("select all terminal");
     assert!(selected.terminal_has_selection);
     assert!(selected.terminal_selection_active);
+    assert!(selected.terminal_selection_characters > 0);
+    assert!(selected.terminal_selection_lines > 1);
+    // Select-all no longer replaces the primary status message; the selection
+    // statistics live in their own projection fields for the status-bar chip.
+    assert_ne!(selected.status_kind, "terminal-selected-all");
 
     // 保存活动会话会选中新 profile → Edit/Update/Delete 蝜坕项坯用。
     let saved = runtime.save_active_session().expect("save active session");
@@ -266,6 +278,9 @@ fn projection_state_flags_track_session_and_selection() {
         .expect("disconnect active session");
     assert!(disconnected.has_active_session);
     assert!(!disconnected.active_session_connected);
+    // The selection statistics disappear when the session disconnects.
+    assert_eq!(disconnected.terminal_selection_characters, 0);
+    assert_eq!(disconnected.terminal_selection_lines, 0);
 
     // SFTP 生命周期进入 ready → SFTP 擝作项坯用。
     runtime.sftp_session = SftpSessionLifecycle::Ready {
@@ -285,12 +300,14 @@ fn quick_connect_visible_projection_follows_the_new_tab_mode() {
     assert_eq!(startup.tab_count, 1);
     assert_eq!(startup.active_tab_mode_text, "new");
 
-    // 关闭 New Tab：零标签仍合法。
+    // Closing the Quick Connect layer only hides it: the tab and its local
+    // shell stay (no empty workspace).
     let closed = runtime.dismiss_quick_connect();
     assert!(!closed.quick_connect_visible);
-    assert_eq!(closed.tab_count, 0);
-    assert!(closed.tabs.is_empty());
-    assert_eq!(closed.active_tab_id, "");
+    assert_eq!(closed.tab_count, 1);
+    assert!(!closed.tabs.is_empty());
+    assert_eq!(closed.active_tab_mode_text, "new");
+    assert!(closed.has_active_session);
 
     // 连接终端：追加标签，QC 页不可见。
     let connected = runtime
@@ -301,16 +318,19 @@ fn quick_connect_visible_projection_follows_the_new_tab_mode() {
     assert_eq!(connected.active_tab_mode_text, "terminal");
     let tab_id = connected.active_tab_id.clone();
 
-    // 打开 New Tab：数量 +1，活动标签切到 New Tab。
+    // Focused tab is a live remote terminal: open_quick_connect opens a new
+    // page (local shell first), +1 tab, focus moves there.
     let opened = runtime.open_quick_connect();
     assert!(opened.quick_connect_visible);
     assert_eq!(opened.tab_count, 2);
     assert_ne!(opened.active_tab_id, tab_id);
     assert_eq!(opened.active_tab_mode_text, "new");
 
-    // 关闭后回到终端标签。
+    // Dismiss only hides the layer; the new page remains the focused tab with
+    // its local shell underneath.
     let dismissed = runtime.dismiss_quick_connect();
     assert!(!dismissed.quick_connect_visible);
-    assert_eq!(dismissed.tab_count, 1);
-    assert_eq!(dismissed.active_tab_id, tab_id);
+    assert_eq!(dismissed.tab_count, 2);
+    assert_eq!(dismissed.active_tab_id, opened.active_tab_id);
+    assert_ne!(dismissed.active_tab_id, tab_id);
 }

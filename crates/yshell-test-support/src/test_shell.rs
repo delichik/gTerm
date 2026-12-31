@@ -41,7 +41,7 @@ impl TestShellSession {
         let mut pending_output = VecDeque::new();
         pending_output.push_back(
             format!(
-                "Connecting to {}:{} as {}\n",
+                "Connecting to {}:{} as {}\r\n",
                 config.host,
                 config.port,
                 config.username()
@@ -50,7 +50,7 @@ impl TestShellSession {
         );
         pending_output.push_back(
             format!(
-                "Test shell established with TERM={} and size={}x{}\n",
+                "Test shell established with TERM={} and size={}x{}\r\n",
                 config.pty.term, config.pty.size.columns, config.pty.size.rows
             )
             .into_bytes(),
@@ -123,9 +123,11 @@ impl ShellSession for TestShellSession {
             ));
         }
         self.written_inputs.push(bytes.to_vec());
-        let printable = String::from_utf8_lossy(bytes).replace('\r', "\\r");
+        let printable = String::from_utf8_lossy(bytes)
+            .replace('\r', "\\r")
+            .replace('\n', "\r\n");
         self.pending_output
-            .push_back(format!("test-shell received input: {printable}\n$ ").into_bytes());
+            .push_back(format!("test-shell received input: {printable}\r\n$ ").into_bytes());
         Ok(())
     }
 
@@ -138,7 +140,7 @@ impl ShellSession for TestShellSession {
         }
         self.pty_size = size;
         self.pending_output.push_back(
-            format!("test-shell resized to {}x{}\n$ ", size.columns, size.rows).into_bytes(),
+            format!("test-shell resized to {}x{}\r\n$ ", size.columns, size.rows).into_bytes(),
         );
         Ok(())
     }

@@ -13,7 +13,9 @@ use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey};
 use yshell_config::HostKeyPolicy as ConfigHostKeyPolicy;
 use yshell_config::KeyProfile;
 use yshell_secret::SecretRef;
-use yshell_ssh::{ExecOutput, HostKeyPolicy, KnownHosts, SshAdapter, SshClient, SshResult};
+use yshell_ssh::{
+    ExecOutput, HostKeyPolicy, KnownHostId, KnownHosts, SshAdapter, SshClient, SshResult,
+};
 
 use super::*;
 
@@ -23,20 +25,20 @@ impl AppRuntime {
             .persistent_known_hosts
             .snapshot()
             .into_iter()
-            .filter_map(|(key, fingerprint)| {
-                let (host, port_text) = key.rsplit_once(':')?;
-                let host = host.to_owned();
-                let port = port_text.parse::<u16>().ok()?;
-                Some(KnownHostEntryInfo {
-                    key,
-                    host,
-                    port,
-                    algorithm: fingerprint.algorithm,
-                    fingerprint: fingerprint.fingerprint,
-                })
+            .map(|(id, fingerprint)| KnownHostEntryInfo {
+                host: id.host,
+                port: id.port,
+                algorithm: fingerprint.algorithm,
+                fingerprint: fingerprint.fingerprint,
             })
             .collect::<Vec<_>>();
-        entries.sort_by(|left, right| left.key.cmp(&right.key));
+        entries.sort_by(|left, right| {
+            (&left.host, left.port, &left.algorithm).cmp(&(
+                &right.host,
+                right.port,
+                &right.algorithm,
+            ))
+        });
         entries
     }
 
@@ -56,13 +58,27 @@ impl AppRuntime {
             .0
             .get(&SecretRef::new(secret_key))
             .map_err(AppError::from_error)?;
-        let value = secret.expose_secret();
-        if value.is_empty() {
+        let raw = secret.expose_secret();
+        if raw.is_empty() {
             return Err(AppError::new(format!(
                 "the saved secret `{secret_key}` is empty; re-enter it in the session editor"
             )));
         }
-        Ok(value.to_owned())
+        if yshell_secret::is_encrypted_envelope(raw) {
+            let password = self
+                .security_state
+                .read_encryption_password(&self.config_dir)?;
+            let plaintext = yshell_secret::decrypt_secret_envelope(&password, secret_key, raw)
+                .map_err(AppError::from_error)?;
+            if plaintext.is_empty() {
+                return Err(AppError::new(format!(
+                    "the saved secret `{secret_key}` is empty; re-enter it in the session editor"
+                )));
+            }
+            Ok(plaintext)
+        } else {
+            Ok(raw.to_owned())
+        }
     }
 
     pub(crate) fn resolve_secret_value_with_override(
@@ -82,10 +98,111 @@ impl AppRuntime {
                 "saving secret `{secret_key}` requires an enabled secret store"
             ))
         })?;
+        let password = self
+            .security_state
+            .resolve_or_create_encryption_password(&self.config_dir)?;
+        let encrypted = yshell_secret::encrypt_secret_envelope(&password, secret_key, value)
+            .map_err(AppError::from_error)?;
         keychain
             .0
-            .put(SecretRef::new(secret_key), value.into())
+            .put(SecretRef::new(secret_key), encrypted.into())
             .map_err(AppError::from_error)
+    }
+
+    /// Collects every secret reference owned by managed private keys, auth profiles, and saved sessions.
+    pub(crate) fn all_known_secret_refs(&self) -> Vec<String> {
+        let mut refs = Vec::new();
+        for key in &self.config_document.keys {
+            let material_ref = if key.secret_ref.trim().is_empty() {
+                key_secret_ref(&key.id, KeySecretKind::Material)
+            } else {
+                key.secret_ref.clone()
+            };
+            refs.push(material_ref);
+            refs.push(key_passphrase_secret_ref(key));
+            refs.push(key_secret_ref(&key.id, KeySecretKind::Passphrase));
+        }
+        for folder in &self.config_document.folders {
+            collect_folder_secret_refs(folder, &mut refs);
+        }
+        for profile in self.config_document.auth_profiles.values() {
+            collect_auth_secret_refs(profile, &mut refs);
+        }
+        for proxy in self.config_document.proxy_profiles.values() {
+            if let Some(secret_key) = proxy
+                .password_secret_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+            {
+                refs.push(secret_key.to_owned());
+            }
+        }
+        // Plugin settings store secret references as ordinary string values
+        // (`plugin:<id>:<setting>`); include them so master-password changes and
+        // resets never miss plugin-owned secrets.
+        let plugin_store = yshell_config::PluginStore::new(&self.config_dir);
+        if let Ok(ids) = plugin_store.list_settings_ids() {
+            for id in ids {
+                let Ok(settings) = plugin_store.load_settings(&id) else {
+                    continue;
+                };
+                for value in settings.values.values() {
+                    if let toml::Value::String(text) = value {
+                        if text.starts_with("plugin:") {
+                            refs.push(text.clone());
+                        }
+                    }
+                }
+            }
+        }
+        refs.sort();
+        refs.dedup();
+        refs
+    }
+
+    /// Re-encrypts all existing stored secrets from `old_password` (if any) to `new_password`.
+    pub(crate) fn reencrypt_stored_secrets(
+        &self,
+        old_password: Option<&str>,
+        new_password: &str,
+    ) -> AppResult<()> {
+        let Some(keychain) = self.keychain.as_ref() else {
+            return Ok(());
+        };
+        for secret_key in self.all_known_secret_refs() {
+            let raw = match keychain.0.get(&SecretRef::new(&secret_key)) {
+                Ok(secret) => secret.expose_secret().to_owned(),
+                Err(yshell_secret::SecretError::NotFound(_)) => continue,
+                Err(error) => return Err(AppError::from_error(error)),
+            };
+            let plaintext = if yshell_secret::is_encrypted_envelope(&raw) {
+                let Some(old_pw) = old_password else {
+                    continue;
+                };
+                yshell_secret::decrypt_secret_envelope(old_pw, &secret_key, &raw)
+                    .map_err(AppError::from_error)?
+            } else {
+                raw
+            };
+            let encrypted =
+                yshell_secret::encrypt_secret_envelope(new_password, &secret_key, &plaintext)
+                    .map_err(AppError::from_error)?;
+            keychain
+                .0
+                .put(SecretRef::new(&secret_key), encrypted.into())
+                .map_err(AppError::from_error)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes all stored secrets on master password Reset.
+    pub(crate) fn clear_all_stored_secrets(&self) {
+        let Some(keychain) = self.keychain.as_ref() else {
+            return;
+        };
+        for secret_key in self.all_known_secret_refs() {
+            let _ = keychain.0.delete(&SecretRef::new(&secret_key));
+        }
     }
 
     pub(crate) fn delete_secret_value(&self, secret_key: &str) -> AppResult<()> {
@@ -144,13 +261,16 @@ impl AppRuntime {
         profile: &KeyProfile,
         used_by: &BTreeMap<String, Vec<String>>,
     ) -> PrivateKeyEntryInfo {
-        let material_ref = key_secret_ref(&profile.id, KeySecretKind::Material);
-        let passphrase_ref = key_secret_ref(&profile.id, KeySecretKind::Passphrase);
         let material_ref = if profile.secret_ref.trim().is_empty() {
-            material_ref
+            key_secret_ref(&profile.id, KeySecretKind::Material)
         } else {
             profile.secret_ref.clone()
         };
+        let passphrase_ref = key_passphrase_secret_ref(profile);
+        let passphrase_stored = self.secret_value_exists(&passphrase_ref)
+            || (profile.passphrase_secret_ref.is_some()
+                && self
+                    .secret_value_exists(&key_secret_ref(&profile.id, KeySecretKind::Passphrase)));
         PrivateKeyEntryInfo {
             id: profile.id.clone(),
             label: profile.label.clone(),
@@ -160,13 +280,25 @@ impl AppRuntime {
             comment: profile.comment.clone().unwrap_or_default(),
             secret_ref: material_ref.clone(),
             material_present: self.secret_value_exists(&material_ref),
-            passphrase_stored: self.secret_value_exists(&passphrase_ref),
+            passphrase_stored,
             used_by: used_by.get(&profile.id).cloned().unwrap_or_default(),
         }
     }
 
     pub(crate) fn secret_value_exists(&self, secret_key: &str) -> bool {
-        self.resolve_secret_value(secret_key).is_ok()
+        // Projection only needs to know whether a non-empty secret *record*
+        // exists. Do not decrypt the envelope here: every read runs a 100k
+        // iteration PBKDF2 KDF, and projections call this repeatedly (once per
+        // key for material and passphrase). Decrypting on each projection made
+        // encrypted key generation look like a Host hang (BUG-15-A).
+        let Some(keychain) = self.keychain.as_ref() else {
+            return false;
+        };
+        keychain
+            .0
+            .get(&SecretRef::new(secret_key))
+            .map(|secret| !secret.expose_secret().is_empty())
+            .unwrap_or(false)
     }
 
     /// 导入私钥材料（OpenSSH 文本）：解析 → 派生公钥/指纹 → 材料（与可选口令）
@@ -187,18 +319,19 @@ impl AppRuntime {
             .map_err(|error| AppError::new(format!("import failed: {}", error.message())))?;
         let passphrase = passphrase.filter(|value| !value.is_empty());
         let key_id = self.allocate_private_key_id();
-        let material_ref = key_secret_ref(&key_id, KeySecretKind::Material);
-        let passphrase_ref = key_secret_ref(&key_id, KeySecretKind::Passphrase);
+        let material_ref = yshell_config::generate_opaque_id("secret");
         self.store_secret_value(&material_ref, material)?;
-        if remember_passphrase {
+        let passphrase_secret_ref = if remember_passphrase {
             if let Some(passphrase) = passphrase {
+                let passphrase_ref = yshell_config::generate_opaque_id("secret");
                 self.store_secret_value(&passphrase_ref, passphrase)?;
+                Some(passphrase_ref)
             } else {
-                let _ = self.delete_secret_value(&passphrase_ref);
+                None
             }
         } else {
-            let _ = self.delete_secret_value(&passphrase_ref);
-        }
+            None
+        };
         let base_label = private_key_label(label, &parsed.comment, &key_id);
         let unique_label = self.allocate_unique_key_label(&base_label);
         let profile = KeyProfile {
@@ -208,6 +341,7 @@ impl AppRuntime {
             fingerprint: parsed.fingerprint.clone(),
             public_key: parsed.public_key.clone(),
             secret_ref: material_ref,
+            passphrase_secret_ref,
             comment: if parsed.comment.is_empty() {
                 None
             } else {
@@ -231,6 +365,7 @@ impl AppRuntime {
         let entry = self
             .private_key_entry(key_id)
             .ok_or_else(|| AppError::new(format!("managed key `{key_id}` was not found")))?;
+        let stored_profile = self.config_document.find_key(key_id).cloned();
         if !entry.used_by.is_empty() && !force {
             return Err(AppError::new(format!(
                 "managed key `{}` is still used by {} saved session(s): {}. Reassign those sessions first, or confirm removal.",
@@ -245,9 +380,23 @@ impl AppRuntime {
             entry.secret_ref.clone()
         };
         self.delete_secret_value(&material_ref)?;
-        let passphrase_ref = key_secret_ref(key_id, KeySecretKind::Passphrase);
-        if passphrase_ref != material_ref {
-            self.delete_secret_value(&passphrase_ref)?;
+        if let Some(passphrase_ref) = stored_profile
+            .as_ref()
+            .and_then(|profile| profile.passphrase_secret_ref.as_deref())
+            .filter(|value| !value.trim().is_empty())
+        {
+            if passphrase_ref != material_ref {
+                self.delete_secret_value(passphrase_ref)?;
+            }
+        }
+        let legacy_passphrase_ref = key_secret_ref(key_id, KeySecretKind::Passphrase);
+        if legacy_passphrase_ref != material_ref
+            && stored_profile
+                .as_ref()
+                .and_then(|profile| profile.passphrase_secret_ref.as_deref())
+                != Some(legacy_passphrase_ref.as_str())
+        {
+            self.delete_secret_value(&legacy_passphrase_ref)?;
         }
         self.key_catalog
             .delete_key(key_id)
@@ -290,6 +439,11 @@ impl AppRuntime {
         if passphrase.is_empty() {
             return Err(AppError::new("a passphrase to remember must not be empty"));
         }
+        let mut profile = self
+            .config_document
+            .find_key(key_id)
+            .cloned()
+            .ok_or_else(|| AppError::new(format!("managed key `{key_id}` was not found")))?;
         let material = self.private_key_material(key_id)?;
         parse_private_key_material(&material, Some(passphrase)).map_err(|error| {
             AppError::new(format!(
@@ -297,10 +451,17 @@ impl AppRuntime {
                 error.message()
             ))
         })?;
-        self.store_secret_value(
-            &key_secret_ref(key_id, KeySecretKind::Passphrase),
-            passphrase,
-        )?;
+        let passphrase_ref = profile
+            .passphrase_secret_ref
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| yshell_config::generate_opaque_id("secret"));
+        self.store_secret_value(&passphrase_ref, passphrase)?;
+        profile.passphrase_secret_ref = Some(passphrase_ref);
+        self.key_catalog
+            .save_key(profile)
+            .map_err(AppError::from_error)?;
+        self.config_document.keys = self.key_catalog.to_vec();
         self.private_key_entry(key_id)
             .ok_or_else(|| AppError::new(format!("managed key `{key_id}` was not found")))
     }
@@ -310,7 +471,27 @@ impl AppRuntime {
         &mut self,
         key_id: &str,
     ) -> AppResult<PrivateKeyEntryInfo> {
-        self.delete_secret_value(&key_secret_ref(key_id, KeySecretKind::Passphrase))?;
+        let mut profile = self
+            .config_document
+            .find_key(key_id)
+            .cloned()
+            .ok_or_else(|| AppError::new(format!("managed key `{key_id}` was not found")))?;
+        if let Some(passphrase_ref) = profile
+            .passphrase_secret_ref
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            self.delete_secret_value(passphrase_ref)?;
+        }
+        let legacy_passphrase_ref = key_secret_ref(key_id, KeySecretKind::Passphrase);
+        if profile.passphrase_secret_ref.as_deref() != Some(legacy_passphrase_ref.as_str()) {
+            self.delete_secret_value(&legacy_passphrase_ref)?;
+        }
+        profile.passphrase_secret_ref = None;
+        self.key_catalog
+            .save_key(profile)
+            .map_err(AppError::from_error)?;
+        self.config_document.keys = self.key_catalog.to_vec();
         self.private_key_entry(key_id)
             .ok_or_else(|| AppError::new(format!("managed key `{key_id}` was not found")))
     }
@@ -335,6 +516,12 @@ impl AppRuntime {
     /// 已保存的口令（未保存时 `None`；不报错）。
     #[must_use]
     pub(crate) fn private_key_passphrase(&self, key_id: &str) -> Option<String> {
+        if let Some(profile) = self.config_document.find_key(key_id) {
+            let passphrase_ref = key_passphrase_secret_ref(profile);
+            if let Ok(passphrase) = self.resolve_secret_value(&passphrase_ref) {
+                return Some(passphrase);
+            }
+        }
         self.resolve_secret_value(&key_secret_ref(key_id, KeySecretKind::Passphrase))
             .ok()
     }
@@ -412,15 +599,13 @@ impl AppRuntime {
         Ok(AuthorizedKeysDeployment::new(public_key))
     }
 
-    /// 下一个稳定的托管 key id（`key-1`、`key-2`…，避免与现有 id 冲突）。
+    /// 下一个稳定的托管 key id（`key-<digits>`，避免与现有 id 冲突）。
     fn allocate_private_key_id(&self) -> String {
-        let mut next = self.config_document.keys.len() + 1;
         loop {
-            let candidate = format!("key-{next}");
+            let candidate = yshell_config::generate_opaque_id("key");
             if self.config_document.find_key(&candidate).is_none() {
                 return candidate;
             }
-            next += 1;
         }
     }
 
@@ -447,10 +632,7 @@ fn collect_key_usage(
     used_by: &mut BTreeMap<String, Vec<String>>,
 ) {
     for session in &folder.sessions {
-        let Some(auth_id) = session.auth_profile_id.as_deref() else {
-            continue;
-        };
-        let Some(auth) = document.auth_profiles.get(auth_id) else {
+        let Some(auth) = document.resolve_session_own_auth(session) else {
             continue;
         };
         let Some(key_id) = auth.method.private_key_id() else {
@@ -463,6 +645,51 @@ fn collect_key_usage(
     }
     for child in &folder.folders {
         collect_key_usage(child, document, used_by);
+    }
+}
+
+pub(crate) fn collect_auth_secret_refs(
+    profile: &yshell_config::AuthProfile,
+    refs: &mut Vec<String>,
+) {
+    match &profile.method {
+        yshell_config::AuthMethod::Password { secret_key }
+        | yshell_config::AuthMethod::KeyboardInteractive { secret_key }
+            if !secret_key.trim().is_empty() =>
+        {
+            refs.push(secret_key.clone());
+        }
+        yshell_config::AuthMethod::PrivateKey {
+            passphrase_secret_key: Some(secret_key),
+            ..
+        } if !secret_key.trim().is_empty() => {
+            refs.push(secret_key.clone());
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_folder_secret_refs(
+    folder: &yshell_config::FolderProfile,
+    refs: &mut Vec<String>,
+) {
+    if let Some(auth) = &folder.auth {
+        collect_auth_secret_refs(auth, refs);
+    }
+    if let Some(auth) = folder
+        .ssh_authentication
+        .as_ref()
+        .and_then(|page| page.auth.as_ref())
+    {
+        collect_auth_secret_refs(auth, refs);
+    }
+    for session in &folder.sessions {
+        if let Some(auth) = &session.auth {
+            collect_auth_secret_refs(auth, refs);
+        }
+    }
+    for child in &folder.folders {
+        collect_folder_secret_refs(child, refs);
     }
 }
 
@@ -516,6 +743,14 @@ pub(crate) fn key_secret_ref(key_id: &str, kind: KeySecretKind) -> String {
         KeySecretKind::Passphrase => "passphrase",
     };
     format!("local://yshell/keys/{key_id}/{suffix}")
+}
+
+fn key_passphrase_secret_ref(profile: &KeyProfile) -> String {
+    profile
+        .passphrase_secret_ref
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| key_secret_ref(&profile.id, KeySecretKind::Passphrase))
 }
 
 /// 私钥解析/派生结果（导入、"测试"、连接路径共用）。
@@ -855,7 +1090,6 @@ pub(crate) fn deploy_authorized_keys_with_client<A: SshAdapter>(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KnownHostEntryInfo {
-    pub(crate) key: String,
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) algorithm: String,
@@ -1253,16 +1487,15 @@ impl AppRuntime {
             .map(|(session_key, session)| {
                 (
                     session_key.clone(),
-                    format!(
-                        "{}@{}:{}",
-                        session.username_label(),
-                        session.host_label(),
-                        session.ssh_config.port
-                    ),
+                    format!("{}@{}", session.username_label(), session.host_label()),
                 )
             })
             .collect::<Vec<_>>();
         targets.sort_by(|left, right| left.1.cmp(&right.1));
+        // Multiple live tab aliases can point at the same endpoint. Show each
+        // deploy target once (first session key wins) instead of repeating an
+        // identical `user@host:port` label in the target chips.
+        targets.dedup_by(|left, right| left.1 == right.1);
         targets
     }
 
@@ -1355,12 +1588,7 @@ impl AppRuntime {
             return self.projection();
         }
         let ssh_config = session.ssh_config.clone();
-        let target = format!(
-            "{}@{}:{}",
-            session.username_label(),
-            session.host_label(),
-            ssh_config.port
-        );
+        let target = format!("{}@{}", session.username_label(), session.host_label());
         match self.deploy_authorized_keys_over_backend(&ssh_config, &deployment) {
             Ok(output) if output.exit_status == 0 => {
                 self.private_keys_deploy_confirm_visible = false;
@@ -1629,11 +1857,17 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// 解析 `host:port <公钥行 | SHA256:指纹>` 行并写入 persistent known hosts。
+    /// 解析 `host:port <公钥行 | SHA256:指纹>` 行。
     ///
-    /// 返回 `(写入条数, 跳过行及原因)`；不落盘、不写状态（调用方负责）。
-    fn apply_host_key_lines(&mut self, text: &str) -> (usize, Vec<String>) {
-        let mut imported = 0usize;
+    /// 返回 `(可写入条目, 跳过行及原因)`；不落盘、不写状态（调用方负责）。
+    fn parse_host_key_lines(
+        &self,
+        text: &str,
+    ) -> (
+        Vec<(String, u16, yshell_ssh::HostKeyFingerprint)>,
+        Vec<String>,
+    ) {
+        let mut entries = Vec::new();
         let mut failures = Vec::new();
         for line in text.lines() {
             let line = line.trim();
@@ -1676,22 +1910,26 @@ impl AppRuntime {
             let Some((algorithm, fingerprint)) = fingerprint else {
                 continue;
             };
-            self.persistent_known_hosts.pin(
-                host,
+            entries.push((
+                host.to_owned(),
                 port,
                 yshell_ssh::HostKeyFingerprint {
                     algorithm,
                     fingerprint,
                 },
-            );
-            imported += 1;
+            ));
         }
-        (imported, failures)
+        (entries, failures)
     }
 
     /// 导入主机密钥：每行 `host:port <公钥行>` 或 `host:port <SHA256:指纹>`。
     pub fn import_host_keys_from_text(&mut self) -> AppProjection {
-        let (imported, failures) = self.apply_host_key_lines(&self.host_keys_import_text.clone());
+        let text = self.host_keys_import_text.clone();
+        let (parsed, failures) = self.parse_host_key_lines(&text);
+        let imported = parsed.len();
+        for (host, port, fingerprint) in parsed {
+            self.persistent_known_hosts.pin(&host, port, fingerprint);
+        }
         if imported > 0 {
             if let Err(error) = self
                 .config_store
@@ -1799,8 +2037,10 @@ impl AppRuntime {
         let selected = self
             .selected_host_key_entry()
             .ok_or_else(|| AppError::new("no host key is currently selected"))?;
+        // The manager's destructive confirmation explicitly removes the whole
+        // selected host:port group (all saved algorithms for that endpoint).
         self.persistent_known_hosts
-            .remove(&selected.host, selected.port);
+            .remove_host(&selected.host, selected.port);
         self.config_store
             .save_known_hosts(&self.persistent_known_hosts)
             .map_err(AppError::from_error)?;
@@ -2020,7 +2260,7 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// 行右键 Edit：用现有条目预填 Add 单字段窗（保存时替换旧条目）。
+    /// 行右键 Edit：用现有条目预填 Add 单字段窗（保存时替换这个算法的旧条目）。
     pub fn open_host_keys_edit_dialog(&mut self, group: i32, entry: i32) -> AppProjection {
         let groups = self.host_key_group_data();
         let Some(group_index) = usize::try_from(group)
@@ -2039,7 +2279,11 @@ impl AppRuntime {
         let key = &selected.entries[entry_index];
         let target = format!("{}:{}", selected.host, selected.port);
         self.hosts_add_visible = true;
-        self.hosts_add_edit_target = Some(target.clone());
+        self.hosts_add_edit_target = Some(KnownHostId::new(
+            &selected.host,
+            selected.port,
+            &key.algorithm,
+        ));
         self.hosts_add_text = format!("{target} {} {}", key.algorithm, key.fingerprint);
         self.hosts_add_error_text.clear();
         self.host_keys_selected_group = Some(group_index);
@@ -2062,7 +2306,7 @@ impl AppRuntime {
         self.projection()
     }
 
-    /// Add/Edit 提交：解析粘贴行 → pin；Edit 时若 host:port 变化则删掉旧条目。
+    /// Add/Edit 提交：解析粘贴行 → pin；Edit 时删掉不再引用的旧算法条目。
     pub fn submit_host_keys_add_dialog(&mut self) -> AppProjection {
         let text = self.hosts_add_text.trim().to_owned();
         if text.is_empty() {
@@ -2076,7 +2320,8 @@ impl AppRuntime {
             return self.projection();
         }
         let requested_target = Self::first_host_key_target(&text);
-        let (imported, failures) = self.apply_host_key_lines(&text);
+        let (parsed, failures) = self.parse_host_key_lines(&text);
+        let imported = parsed.len();
         if imported == 0 {
             let reason = if failures.is_empty() {
                 "the entry could not be parsed".to_owned()
@@ -2094,15 +2339,20 @@ impl AppRuntime {
         }
         let mut removed_old = false;
         let was_edit = self.hosts_add_edit_target.is_some();
-        if let Some(old_target) = self.hosts_add_edit_target.take() {
-            if requested_target.as_deref() != Some(old_target.as_str()) {
-                if let Some((host, port_text)) = old_target.rsplit_once(':') {
-                    if let Ok(port) = port_text.parse::<u16>() {
-                        self.persistent_known_hosts.remove(host, port);
-                        removed_old = true;
-                    }
-                }
+        if let Some(old_key) = self.hosts_add_edit_target.take() {
+            let still_present = parsed.iter().any(|(host, port, fingerprint)| {
+                *port == old_key.port
+                    && host == &old_key.host
+                    && fingerprint.algorithm == old_key.algorithm
+            });
+            if !still_present {
+                self.persistent_known_hosts
+                    .remove(&old_key.host, old_key.port, &old_key.algorithm);
+                removed_old = true;
             }
+        }
+        for (host, port, fingerprint) in parsed {
+            self.persistent_known_hosts.pin(&host, port, fingerprint);
         }
         if let Err(error) = self
             .config_store
@@ -2198,7 +2448,11 @@ impl AppRuntime {
                 return self.projection();
             }
         };
-        let (imported, failures) = self.apply_host_key_lines(&text);
+        let (parsed, failures) = self.parse_host_key_lines(&text);
+        let imported = parsed.len();
+        for (host, port, fingerprint) in parsed {
+            self.persistent_known_hosts.pin(&host, port, fingerprint);
+        }
         if imported > 0 {
             if let Err(error) = self
                 .config_store
@@ -2514,7 +2768,12 @@ impl AppRuntime {
     ) -> AppResult<String> {
         let algorithm = match algorithm_index {
             0 => Algorithm::Ed25519,
-            1 => Algorithm::Rsa { hash: None },
+            // `PrivateKey::random` rejects a hashless RSA algorithm; OpenSSH
+            // RSA keys normally advertise rsa-sha2-512/256. Use SHA-256 as the
+            // advertised hash so RSA 4096 generation yields a usable key.
+            1 => Algorithm::Rsa {
+                hash: Some(HashAlg::Sha256),
+            },
             other => {
                 return Err(AppError::new(format!(
                     "unsupported key algorithm index {other}"
@@ -2561,6 +2820,7 @@ impl AppRuntime {
         self.keys_import_visible = false;
         self.keys_import_paste_text.clear();
         self.private_keys_import_passphrase.clear();
+        self.private_keys_remember_import_passphrase = false;
         self.projection()
     }
 
@@ -2619,7 +2879,8 @@ impl AppRuntime {
         } else {
             Some(passphrase.as_str())
         };
-        match self.import_private_key(&label, &material, passphrase, true) {
+        let remember = self.private_keys_remember_import_passphrase;
+        match self.import_private_key(&label, &material, passphrase, remember) {
             Ok(entry) => {
                 self.private_keys_selected_id = Some(entry.id.clone());
                 self.keys_import_visible = false;
@@ -2627,6 +2888,7 @@ impl AppRuntime {
                 self.private_keys_import_label.clear();
                 self.private_keys_import_path.clear();
                 self.private_keys_import_passphrase.clear();
+                self.private_keys_remember_import_passphrase = false;
                 let detail = format!("{} · {}", entry.algorithm, entry.fingerprint);
                 let text = format!("Imported `{}` ({detail}).", entry.label);
                 self.set_status_kind(
@@ -3012,19 +3274,16 @@ mod tests {
             .import_private_key("Work key", ED25519_PLAIN, None, false)
             .expect("import");
 
-        assert_eq!(entry.id, "key-1");
+        assert!(entry.id.starts_with("key-"));
         assert_eq!(entry.label, "Work key");
         assert_eq!(entry.algorithm, "ssh-ed25519");
         assert_eq!(entry.fingerprint, ED25519_PLAIN_FINGERPRINT);
         assert!(entry.material_present);
         assert!(!entry.passphrase_stored);
         assert!(entry.used_by.is_empty());
-        assert_eq!(
-            entry.secret_ref,
-            key_secret_ref("key-1", KeySecretKind::Material)
-        );
+        assert!(entry.secret_ref.starts_with("secret-"));
 
-        let material = runtime.private_key_material("key-1").expect("material");
+        let material = runtime.private_key_material(&entry.id).expect("material");
         assert_eq!(material, ED25519_PLAIN.trim());
 
         // 元数据落在 keys/<label>.toml；私钥材料只在 keychain。
@@ -3043,7 +3302,7 @@ mod tests {
             .load_or_recover()
             .expect("reload")
             .document;
-        let stored = reloaded.find_key("key-1").expect("persisted key");
+        let stored = reloaded.find_key(&entry.id).expect("persisted key");
         assert_eq!(stored.label, "Work key");
         assert_eq!(stored.public_key, ED25519_PLAIN_PUBLIC);
 
@@ -3182,7 +3441,7 @@ mod tests {
         let path = runtime
             .materialize_private_key_file(&entry.id)
             .expect("materialize");
-        assert!(path.ends_with("keys/key-1.key"));
+        assert!(path.ends_with(format!("keys/{}.key", entry.id)));
         assert_eq!(
             fs::read_to_string(&path).expect("read"),
             ED25519_PLAIN.trim()
@@ -3368,6 +3627,57 @@ mod tests {
     }
 
     #[test]
+    fn host_keys_keep_each_algorithm_independently_when_editing_and_removing() {
+        let (_temp, mut runtime) = test_runtime_with_keychain();
+        runtime.open_host_keys_manager();
+        for line in [
+            "multi.example.com:22 ssh-ed25519 SHA256:ed25519",
+            "multi.example.com:22 ecdsa-sha2-nistp256 SHA256:ecdsa",
+        ] {
+            runtime.open_host_keys_add_dialog();
+            runtime.update_host_keys_add_text(line);
+            let _ = runtime.submit_host_keys_add_dialog();
+        }
+        assert_eq!(runtime.known_host_entries().len(), 2);
+        let groups = runtime.host_key_group_data();
+        assert_eq!(groups.len(), 1, "both algorithms share one host:port group");
+        assert_eq!(groups[0].entries.len(), 2);
+
+        // Editing the ed25519 row to another algorithm replaces only that
+        // algorithm for the same host:port; ECDSA stays saved.
+        let ed25519_index = groups[0]
+            .entries
+            .iter()
+            .position(|entry| entry.algorithm == "ssh-ed25519")
+            .expect("ed25519 row");
+        runtime.open_host_keys_edit_dialog(0, ed25519_index as i32);
+        runtime.update_host_keys_add_text("multi.example.com:22 ssh-rsa SHA256:rsa");
+        let _ = runtime.submit_host_keys_add_dialog();
+        let algorithms = runtime
+            .known_host_entries()
+            .into_iter()
+            .map(|entry| entry.algorithm)
+            .collect::<Vec<_>>();
+        assert_eq!(algorithms, vec!["ecdsa-sha2-nistp256", "ssh-rsa"]);
+
+        // The manager's remove action targets the selected host:port group;
+        // both saved algorithms for that endpoint are deleted together.
+        let groups = runtime.host_key_group_data();
+        let ecdsa_index = groups[0]
+            .entries
+            .iter()
+            .position(|entry| entry.algorithm == "ecdsa-sha2-nistp256")
+            .expect("ecdsa row");
+        runtime.select_host_key(0, ecdsa_index as i32);
+        let projection = runtime
+            .remove_selected_host_key()
+            .expect("remove selected host key");
+        assert_eq!(projection.host_keys_key_count, 0);
+        let remaining = runtime.known_host_entries();
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
     fn host_keys_context_menu_tracks_target_and_removes_it() {
         let (_temp, mut runtime) = test_runtime_with_keychain();
         runtime.open_host_keys_manager();
@@ -3505,5 +3815,78 @@ mod tests {
         let projection = runtime.projection();
         assert!(projection.theme_manager_visible);
         assert!(!projection.themes_font_options.is_empty());
+    }
+
+    #[test]
+    fn generate_rsa_with_passphrase_produces_a_usable_managed_key() {
+        // Regression: Algorithm::Rsa { hash: None } was rejected by
+        // ssh-key's PrivateKey::random ("unknown algorithm"), leaving the RSA
+        // generate form stuck on an error. A hash-qualified RSA 4096 key must
+        // generate, store its passphrase, and show the result page.
+        let (_temp, mut runtime) = test_runtime_with_keychain();
+        let _ = runtime.open_private_keys_manager();
+        let _ = runtime.open_private_keys_generate_dialog();
+        let selected = runtime.select_private_keys_generate_algorithm(1);
+        assert_eq!(selected.keys_generate_algorithm_index, 1);
+        let _ = runtime.update_private_keys_generate_label("rsa-pass");
+        let _ = runtime.update_private_keys_generate_passphrase("pass1234");
+        let _ = runtime.update_private_keys_generate_confirm("pass1234");
+        let projection = runtime.generate_private_key_from_form();
+        assert_eq!(projection.keys_generate_error_text, "");
+        assert!(projection.keys_generate_result_visible);
+        assert_eq!(projection.keys_generate_result_label_text, "rsa-pass");
+        assert!(projection
+            .keys_generate_fingerprint_text
+            .starts_with("SHA256:"));
+        assert!(projection
+            .keys_generate_public_key_text
+            .starts_with("ssh-rsa "));
+        assert_eq!(projection.private_keys_rows.len(), 1);
+        assert!(projection.private_keys_rows[0].passphrase_stored);
+        let material = runtime
+            .private_key_material(&projection.private_keys_rows[0].id)
+            .expect("RSA material");
+        assert!(material.contains("BEGIN OPENSSH PRIVATE KEY"));
+    }
+
+    #[test]
+    fn import_dialog_honours_remember_flag_and_resets_it() {
+        let (_temp, mut runtime) = test_runtime_with_keychain();
+        let _ = runtime.open_private_keys_manager();
+        let _ = runtime.open_private_keys_import_dialog();
+        let _ = runtime.select_private_keys_import_tab(1);
+        let _ = runtime.update_private_keys_import_paste_text(ED25519_LOCKED);
+        let _ = runtime.update_private_keys_import_label("no-remember");
+        let _ = runtime.update_private_keys_import_passphrase(ED25519_LOCKED_PASSPHRASE);
+        let off = runtime.toggle_private_keys_remember_import_passphrase(false);
+        assert!(!off.private_keys_remember_import_passphrase);
+        let projection = runtime.import_private_key_from_dialog();
+        assert!(!projection.keys_import_visible);
+        assert_eq!(projection.private_keys_rows.len(), 1);
+        assert!(!projection.private_keys_rows[0].passphrase_stored);
+        assert!(!projection.private_keys_remember_import_passphrase);
+        let first_file = runtime
+            .config_store
+            .keys_dir()
+            .join(format!("{}.toml", projection.private_keys_rows[0].label));
+        let body = std::fs::read_to_string(&first_file).expect("key metadata");
+        assert!(!body.contains("passphrase_secret_ref"));
+
+        // ON must store the passphrase and then reset the toggle so the next
+        // Import starts with an explicit choice again.
+        let _ = runtime.open_private_keys_import_dialog();
+        let _ = runtime.select_private_keys_import_tab(1);
+        let _ = runtime.update_private_keys_import_paste_text(ED25519_LOCKED);
+        let _ = runtime.update_private_keys_import_label("with-remember");
+        let _ = runtime.update_private_keys_import_passphrase(ED25519_LOCKED_PASSPHRASE);
+        let on = runtime.toggle_private_keys_remember_import_passphrase(true);
+        assert!(on.private_keys_remember_import_passphrase);
+        let projection = runtime.import_private_key_from_dialog();
+        assert!(!projection.keys_import_visible);
+        assert!(projection
+            .private_keys_rows
+            .iter()
+            .any(|row| row.label == "with-remember" && row.passphrase_stored));
+        assert!(!projection.private_keys_remember_import_passphrase);
     }
 }

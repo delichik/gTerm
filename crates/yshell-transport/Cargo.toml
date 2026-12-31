@@ -1,0 +1,18 @@
+[package]
+name = "yshell-transport"
+version = "0.1.0"
+description = "Telnet and serial interactive transports"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serial2 = "=0.2.38"
+tracing.workspace = true
+yshell-ssh = { path = "../yshell-ssh" }
